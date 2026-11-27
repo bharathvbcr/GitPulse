@@ -166,6 +166,17 @@ pub enum PeerResolutionError {
     NotFound {
         target: String,
     },
+    /// A `provider:<name>` selector with no live peer of that provider besides the sender.
+    NoLiveProviderPeers {
+        target: String,
+        provider: String,
+    },
+    /// A `provider:<name>` selector that matches more live peers than one fan-out may reach.
+    TooManyTargets {
+        target: String,
+        matched: usize,
+        cap: usize,
+    },
     Bus(CommandError),
 }
 
@@ -193,6 +204,16 @@ impl PeerResolutionError {
             }
             Self::NotFound { target } => CommandError::from(format!(
                 "peer_not_found: no live or resumable peer matched '{target}'"
+            )),
+            Self::NoLiveProviderPeers { target, provider } => CommandError::from(format!(
+                "no_live_provider_peers: '{target}' matched no live '{provider}' peer other than the sender; nothing was sent"
+            )),
+            Self::TooManyTargets {
+                target,
+                matched,
+                cap,
+            } => CommandError::from(format!(
+                "too_many_targets: '{target}' matched {matched} live peers, more than the fan-out cap of {cap}; nothing was sent, name peers explicitly"
             )),
             Self::Bus(err) => err,
         }
@@ -2205,6 +2226,65 @@ pub(crate) fn is_antigravity_presence_locked(homes: &[PathBuf], session_id: &str
     }
 }
 
+/// A record untouched this long, and provably dead, is dropped by the next peer write.
+pub(crate) const PEER_PRUNE_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+/// Most dead-ness probes one peer write makes, so the hook's hot path stays bounded.
+const MAX_PRUNE_PROBES: usize = 32;
+
+/// Drops records older than [`PEER_PRUNE_AFTER_MS`] that `is_dead` proves dead, never
+/// `keep_peer_id`. Age is tested first, so a registry of fresh records probes nothing, and at
+/// most [`MAX_PRUNE_PROBES`] records are probed per call (the rest wait for a later write).
+fn prune_dead_peers(
+    peers: &mut Vec<PeerRecord>,
+    keep_peer_id: &str,
+    now: u64,
+    is_dead: &dyn Fn(&PeerRecord) -> bool,
+) {
+    let mut probes = 0usize;
+    peers.retain(|p| {
+        if p.peer_id == keep_peer_id || now.saturating_sub(p.updated_at_ms) < PEER_PRUNE_AFTER_MS {
+            return true;
+        }
+        if probes >= MAX_PRUNE_PROBES {
+            return true;
+        }
+        probes += 1;
+        !is_dead(p)
+    });
+}
+
+/// Whether a record's session is provably gone: no resumable transcript and either its process
+/// (pid and start time) is gone, or its Antigravity presence lock is unheld. A record that
+/// cannot be proven dead (no pid, an unreadable process, no Antigravity home) is kept.
+fn peer_provably_dead(p: &PeerRecord) -> bool {
+    let sid = p.provider_session_id.as_deref();
+    if sid.is_some_and(|s| crate::workbench::conversation::has_saved_transcript(&p.provider, s)) {
+        return false;
+    }
+    if let (Some(pid), Some(start_ns)) = (p.pid, p.proc_start_ns) {
+        if !matches!(
+            crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+            crate::workbench::process_birth::Liveness::Gone
+        ) {
+            return false;
+        }
+        return !sid.is_some_and(|s| {
+            providers_match(&p.provider, "agy")
+                && is_antigravity_presence_locked(
+                    &crate::workbench::conversation::antigravity_homes(),
+                    s,
+                )
+        });
+    }
+    let homes = crate::workbench::conversation::antigravity_homes();
+    providers_match(&p.provider, "agy")
+        && !homes.is_empty()
+        && sid.is_some_and(|s| {
+            crate::workbench::terminal_command::is_canonical_uuid(s)
+                && !is_antigravity_presence_locked(&homes, s)
+        })
+}
+
 /// Upserts a peer record in `<git-common-dir>/gitpulse/lanes/peers.json` under `.bus.lock`.
 ///
 /// This applies no ownership check. It is the path of the hook, the app and managed sessions,
@@ -2407,6 +2487,7 @@ fn upsert_peer_checked(
             next
         };
 
+        prune_dead_peers(&mut state.peers, &record.peer_id, now, &peer_provably_dead);
         state.peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
         let bytes = serde_json::to_vec_pretty(&state)
             .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
@@ -2652,6 +2733,88 @@ pub(crate) fn list_reconciled_peers_from_observation(
     alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
     has_transcript: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Vec<ReconciledPeer>, CommandError> {
+    list_reconciled_peers_with_tree(
+        repo_path,
+        agy_homes,
+        live_obs,
+        alive_probe,
+        has_transcript,
+        &|pid| {
+            let pid = i32::try_from(pid).ok()?;
+            crate::sysload::procscan::parent_of(pid)
+                .and_then(|(ppid, start_us)| Some((u32::try_from(ppid).ok()?, start_us)))
+        },
+    )
+}
+
+/// Whether two spellings name one checkout: equal after trimming, or the same canonical path.
+fn same_checkout(a: &str, b: &str) -> bool {
+    let (a, b) = (
+        a.trim().trim_end_matches('/'),
+        b.trim().trim_end_matches('/'),
+    );
+    a == b || matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+}
+
+/// A coarse age, such as `3d 4h`, `2h 5m` or `7m`.
+fn age_label(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    let (days, hours, mins) = (minutes / 1_440, (minutes / 60) % 24, minutes % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m")
+    }
+}
+
+/// Most parent hops walked when relating a recorded pid to a scanned session.
+const MAX_PEER_TREE_DEPTH: usize = 16;
+
+/// Whether `ancestor` is a proper ancestor of `pid`, walking `parent_of` (pid to
+/// `(ppid, start_us)`). The walk stops at the first other scanned session (a nested session is
+/// not part of its parent's record) and at a parent that started after its child (a reused pid),
+/// and is bounded by [`MAX_PEER_TREE_DEPTH`].
+fn is_process_ancestor(
+    ancestor: u32,
+    pid: u32,
+    scanned: &BTreeSet<u32>,
+    parent_of: &dyn Fn(u32) -> Option<(u32, u64)>,
+) -> bool {
+    let Some((mut at, mut child_start)) = parent_of(pid) else {
+        return false;
+    };
+    for _ in 0..MAX_PEER_TREE_DEPTH {
+        if at <= 1 {
+            return false;
+        }
+        let Some((next, start)) = parent_of(at) else {
+            return false;
+        };
+        if start != 0 && child_start != 0 && start > child_start {
+            return false;
+        }
+        if at == ancestor {
+            return true;
+        }
+        if scanned.contains(&at) {
+            return false;
+        }
+        child_start = start;
+        at = next;
+    }
+    false
+}
+
+pub(crate) fn list_reconciled_peers_with_tree(
+    repo_path: &str,
+    agy_homes: &[PathBuf],
+    live_obs: &crate::insights::live_sessions::Observation,
+    alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
+    has_transcript: &dyn Fn(&str, &str) -> bool,
+    parent_of: &dyn Fn(u32) -> Option<(u32, u64)>,
+) -> Result<Vec<ReconciledPeer>, CommandError> {
     let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let repo_common = resolve_git_common_dir(&repo).ok();
     let stored: PeersState = with_bus_lock(&lanes_dir, false, || {
@@ -2728,7 +2891,46 @@ pub(crate) fn list_reconciled_peers_from_observation(
     let mut covered_pids = BTreeSet::new();
     let mut covered_sids = BTreeSet::new();
 
-    for mut peer in stored.peers {
+    // A hook records its parent, which can be a shell between it and the agent, so a record
+    // can carry a pid that is not the scanned session's but is its ancestor or descendant.
+    // Such a record is that session: it is live and the scanned row is not a second peer.
+    let scanned_pids: BTreeSet<u32> = live_facet
+        .worktrees
+        .iter()
+        .flat_map(|wt| wt.sessions.iter().map(|s| s.pid))
+        .collect();
+    let mut related_cover: HashMap<usize, u32> = HashMap::new();
+    for (idx, peer) in stored.peers.iter().enumerate() {
+        let Some(pid) = peer.pid else { continue };
+        if peer.turn_state == "exited" || scanned_pids.contains(&pid) {
+            continue;
+        }
+        if let Some(start_ns) = peer.proc_start_ns {
+            if !matches!(
+                alive_probe(pid, u128::from(start_ns)),
+                crate::workbench::process_birth::Liveness::Alive
+            ) {
+                continue;
+            }
+        }
+        let peer_wt = peer.worktree_path.trim().trim_end_matches('/');
+        let claimed: BTreeSet<u32> = related_cover.values().copied().collect();
+        let hit = live_facet
+            .worktrees
+            .iter()
+            .filter(|wt| same_checkout(&wt.path, peer_wt))
+            .flat_map(|wt| wt.sessions.iter())
+            .filter(|s| !claimed.contains(&s.pid) && providers_match(&peer.provider, &s.kind))
+            .find(|s| {
+                is_process_ancestor(s.pid, pid, &scanned_pids, parent_of)
+                    || is_process_ancestor(pid, s.pid, &scanned_pids, parent_of)
+            });
+        if let Some(sess) = hit {
+            related_cover.insert(idx, sess.pid);
+        }
+    }
+
+    for (idx, mut peer) in stored.peers.into_iter().enumerate() {
         peer.provider = canonical_provider(&peer.provider);
         peer.surface = canonical_surface(&peer.surface);
         if peer.branch.is_none() {
@@ -2749,6 +2951,11 @@ pub(crate) fn list_reconciled_peers_from_observation(
 
         let mut is_alive = false;
         let mut unknown_reason: Option<String> = None;
+
+        if let Some(scanned_pid) = related_cover.get(&idx) {
+            covered_pids.insert(*scanned_pid);
+            is_alive = true;
+        }
 
         if let Some(ref s) = sid_lower {
             if live_by_sid.contains_key(s)
@@ -2788,7 +2995,11 @@ pub(crate) fn list_reconciled_peers_from_observation(
                 .as_deref()
                 .is_some_and(|s| has_transcript(&peer.provider, s));
             if resumable {
-                ("resumable".to_string(), None)
+                let idle_ms = now_epoch_ms().saturating_sub(peer.updated_at_ms);
+                (
+                    "resumable".to_string(),
+                    Some(format!("last active {} ago", age_label(idle_ms))),
+                )
             } else {
                 ("exited".to_string(), None)
             }
@@ -2895,6 +3106,62 @@ pub fn find_bus_sender(repo_path: &str, target: &str) -> Result<Option<String>, 
             .find(|m| m.from_agent == clean)
             .map(|m| m.from_agent.clone()))
     })
+}
+
+/// The most live peers one provider-class fan-out may reach.
+pub const MAX_FANOUT_TARGETS: usize = 32;
+
+/// The canonical provider a `provider:<name>` selector names, or `None` when `target` is not
+/// that form. `provider:` with no name is not a selector for any provider.
+pub fn provider_class_of(target: &str) -> Option<String> {
+    let clean = target.trim();
+    let head = clean.get(.."provider:".len())?;
+    if !head.eq_ignore_ascii_case("provider:") {
+        return None;
+    }
+    let name = canonical_provider(&clean["provider:".len()..]);
+    (!name.is_empty()).then_some(name)
+}
+
+/// Resolves `provider:<name>` to every live peer of that provider except the sender (matched by
+/// peer id or role, as the `all` broadcast excludes it). It fails closed: no such peer is
+/// [`PeerResolutionError::NoLiveProviderPeers`], and more than [`MAX_FANOUT_TARGETS`] is
+/// [`PeerResolutionError::TooManyTargets`], never a silent empty or truncated send.
+pub fn resolve_provider_class(
+    peers: &[ReconciledPeer],
+    target: &str,
+    from_peer: &str,
+) -> Result<Vec<ReconciledPeer>, PeerResolutionError> {
+    let Some(provider) = provider_class_of(target) else {
+        return Err(PeerResolutionError::NotFound {
+            target: target.trim().to_string(),
+        });
+    };
+    let from = from_peer.trim();
+    let matched: Vec<ReconciledPeer> = peers
+        .iter()
+        .filter(|p| {
+            p.liveness == "live"
+                && providers_match(&p.record.provider, &provider)
+                && p.record.peer_id != from
+                && p.record.role.as_deref() != Some(from)
+        })
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return Err(PeerResolutionError::NoLiveProviderPeers {
+            target: target.trim().to_string(),
+            provider,
+        });
+    }
+    if matched.len() > MAX_FANOUT_TARGETS {
+        return Err(PeerResolutionError::TooManyTargets {
+            target: target.trim().to_string(),
+            matched: matched.len(),
+            cap: MAX_FANOUT_TARGETS,
+        });
+    }
+    Ok(matched)
 }
 
 pub(crate) fn resolve_target_from_list(
@@ -6489,6 +6756,512 @@ mod tests {
                 .iter()
                 .any(|c| c.overlapping_files.iter().any(|p| p == "src/shared.rs")),
             "expected file-claims.jsonl + lane claim overlap in Layer 1: {radar:?}"
+        );
+    }
+
+    /* ── a2a-bus: duplicate peers, pruning, provider-class fan-out, Cursor ── */
+
+    fn live_row(kind: &str, pid: u32, cwd: &str) -> crate::insights::LiveSession {
+        crate::insights::LiveSession {
+            kind: kind.into(),
+            pid,
+            entrypoint: String::new(),
+            status: "running".into(),
+            cwd: cwd.into(),
+            tree: None,
+            run_id: None,
+            parent_pid: None,
+            session_id: None,
+            proc_start: None,
+            registry_cwd: None,
+            start_us: None,
+            is_caller: false,
+            ide_hosted: false,
+            terminal_session_id: None,
+        }
+    }
+
+    fn obs_of(
+        kind: &str,
+        live: Vec<crate::insights::LiveSession>,
+    ) -> crate::insights::live_sessions::Observation {
+        vec![crate::insights::live_sessions::KindObservation {
+            kind: kind.into(),
+            ok: true,
+            live,
+            ..Default::default()
+        }]
+    }
+
+    fn gone(_: u32, _: u128) -> crate::workbench::process_birth::Liveness {
+        crate::workbench::process_birth::Liveness::Gone
+    }
+
+    fn peers_of(
+        anchor: &str,
+        obs: &crate::insights::live_sessions::Observation,
+        tree: &dyn Fn(u32) -> Option<(u32, u64)>,
+    ) -> Vec<ReconciledPeer> {
+        list_reconciled_peers_with_tree(anchor, &[], obs, &gone, &|_, _| false, tree).unwrap()
+    }
+
+    /// A hook records its parent pid, which is a shell between it and the agent when the hook
+    /// runs under `sh -c`. The scan sees the agent. They are one session.
+    #[test]
+    fn a_hook_record_whose_pid_is_the_scanned_sessions_ancestor_is_one_peer_not_two() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let me = std::process::id();
+        let (ppid, _) = crate::sysload::procscan::parent_of(me as i32).expect("own parent");
+        let record = upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("0f0e0d0c-0b0a-4909-8807-060504030201".into()),
+                worktree_path: anchor.into(),
+                pid: Some(ppid as u32),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let obs = obs_of("claude", vec![live_row("claude", me, anchor)]);
+        let reconciled =
+            list_reconciled_peers_from_observation(anchor, &[], &obs, &gone, &|_, _| false)
+                .unwrap();
+        let claude: Vec<&ReconciledPeer> = reconciled
+            .iter()
+            .filter(|p| p.record.provider == "claude")
+            .collect();
+        assert_eq!(claude.len(), 1, "one session, one peer: {reconciled:?}");
+        assert_eq!(claude[0].record.peer_id, record.peer_id);
+        assert_eq!(
+            claude[0].liveness, "live",
+            "a live session is never shown behind an exited record"
+        );
+    }
+
+    #[test]
+    fn a_hook_record_that_is_a_descendant_or_ancestor_covers_only_the_session_it_belongs_to() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        // 4000 -> 5001 (session) -> 5002 (nested session) -> 5003 (shell).
+        let tree = |pid: u32| match pid {
+            4000 => Some((900, 10)),
+            5001 => Some((4000, 20)),
+            5002 => Some((5001, 30)),
+            5003 => Some((5002, 40)),
+            _ => None,
+        };
+        let obs = obs_of(
+            "claude",
+            vec![
+                live_row("claude", 5001, anchor),
+                live_row("claude", 5002, anchor),
+            ],
+        );
+        let register = |sid: &str, pid: u32| {
+            upsert_peer(
+                anchor,
+                PeerUpsert {
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: Some(sid.into()),
+                    worktree_path: anchor.into(),
+                    pid: Some(pid),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        // A shell under the nested session belongs to the nested session only.
+        let shell = register("11111111-1111-4111-8111-111111111111", 5003);
+        let found = peers_of(anchor, &obs, &tree);
+        let pids: Vec<Option<u32>> = found.iter().map(|p| p.record.pid).collect();
+        assert!(
+            pids.contains(&Some(5001)),
+            "the parent session stays visible: {found:?}"
+        );
+        assert!(
+            !pids.contains(&Some(5002)),
+            "the nested session is the shell's: {found:?}"
+        );
+        assert_eq!(
+            found
+                .iter()
+                .find(|p| p.record.peer_id == shell.peer_id)
+                .unwrap()
+                .liveness,
+            "live"
+        );
+        // An ancestor record reaches the parent session but stops at the nested one.
+        deregister_peer(anchor, &shell.peer_id).unwrap();
+        let ancestor = register("22222222-2222-4222-8222-222222222222", 4000);
+        let found = peers_of(anchor, &obs, &tree);
+        let pids: Vec<Option<u32>> = found.iter().map(|p| p.record.pid).collect();
+        assert!(!pids.contains(&Some(5001)), "{found:?}");
+        assert!(
+            pids.contains(&Some(5002)),
+            "the nested session stays visible: {found:?}"
+        );
+        assert_eq!(
+            found
+                .iter()
+                .find(|p| p.record.peer_id == ancestor.peer_id)
+                .unwrap()
+                .liveness,
+            "live"
+        );
+    }
+
+    #[test]
+    fn a_reused_pid_that_started_after_the_session_is_not_its_record() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        // Pid 6000 is the session's parent by the table but started after it: a reused pid.
+        let tree = |pid: u32| match pid {
+            5001 => Some((6000, 20)),
+            6000 => Some((1, 900)),
+            _ => None,
+        };
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("33333333-3333-4333-8333-333333333333".into()),
+                worktree_path: anchor.into(),
+                pid: Some(6000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let obs = obs_of("claude", vec![live_row("claude", 5001, anchor)]);
+        let found = peers_of(anchor, &obs, &tree);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.record.pid == Some(5001) && p.liveness == "live"),
+            "the scanned session must stay its own peer: {found:?}"
+        );
+    }
+
+    /// Another provider's, or another worktree's, record is never related by pid alone.
+    #[test]
+    fn a_related_pid_in_another_provider_or_worktree_does_not_cover_a_session() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let tree = |pid: u32| match pid {
+            5001 => Some((4000, 20)),
+            4000 => Some((1, 10)),
+            _ => None,
+        };
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "codex".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("44444444-4444-4444-8444-444444444444".into()),
+                worktree_path: anchor.into(),
+                pid: Some(4000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let obs = obs_of("claude", vec![live_row("claude", 5001, anchor)]);
+        let found = peers_of(anchor, &obs, &tree);
+        assert!(
+            found
+                .iter()
+                .any(|p| p.record.pid == Some(5001) && p.record.provider == "claude"),
+            "{found:?}"
+        );
+    }
+
+    fn peer_json(
+        id: &str,
+        provider: &str,
+        pid: Option<u32>,
+        start_ns: Option<u64>,
+        updated: u64,
+    ) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "peer_id": id,
+            "provider": provider,
+            "surface": "external_cli",
+            "worktree_path": "/w",
+            "turn_state": "idle",
+            "updated_at_ms": updated,
+        });
+        if let Some(p) = pid {
+            v["pid"] = p.into();
+        }
+        if let Some(s) = start_ns {
+            v["proc_start_ns"] = s.into();
+        }
+        v
+    }
+
+    #[test]
+    fn a_peer_write_prunes_old_provably_dead_records_and_keeps_everything_else() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        fs::create_dir_all(&lanes_dir).unwrap();
+        let now = now_epoch_ms();
+        let old = now - PEER_PRUNE_AFTER_MS - 60_000;
+        let me = std::process::id();
+        let my_start = crate::workbench::process_birth::started_unix_nanos(me).expect("own start");
+        let state = serde_json::json!({ "peers": [
+            // Old, process gone: pruned.
+            peer_json("claude:old-dead", "claude", Some(2_000_000_000), Some(1), old),
+            // Old but its process is alive: kept.
+            peer_json("claude:old-alive", "claude", Some(me), Some(my_start), old),
+            // Old but nothing proves it dead (no pid): kept.
+            peer_json("claude:old-unproven", "claude", None, None, old),
+            // Dead but recent: kept until it is a day old.
+            peer_json("claude:new-dead", "claude", Some(2_000_000_000), Some(1), now - 60_000),
+        ]});
+        fs::write(
+            lanes_dir.join(PEERS_FILE),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "claude".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("55555555-5555-4555-8555-555555555555".into()),
+                worktree_path: anchor.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let written: PeersState =
+            read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024).unwrap();
+        let ids: BTreeSet<&str> = written.peers.iter().map(|p| p.peer_id.as_str()).collect();
+        assert!(!ids.contains("claude:old-dead"), "{ids:?}");
+        for kept in ["claude:old-alive", "claude:old-unproven", "claude:new-dead"] {
+            assert!(ids.contains(kept), "{kept} must be kept: {ids:?}");
+        }
+        assert!(
+            ids.contains("claude:55555555-5555-4555-8555-555555555555"),
+            "{ids:?}"
+        );
+    }
+
+    #[test]
+    fn pruning_probes_only_old_records_never_the_one_written_and_is_bounded() {
+        let now = 10 * PEER_PRUNE_AFTER_MS;
+        let mut peers: Vec<PeerRecord> = (0..(MAX_PRUNE_PROBES + 8))
+            .map(|i| {
+                serde_json::from_value(peer_json(
+                    &format!("claude:dead-{i:03}"),
+                    "claude",
+                    None,
+                    None,
+                    1,
+                ))
+                .unwrap()
+            })
+            .collect();
+        peers.push(
+            serde_json::from_value(peer_json("claude:fresh", "claude", None, None, now - 1))
+                .unwrap(),
+        );
+        let probed = std::cell::Cell::new(0usize);
+        prune_dead_peers(&mut peers, "claude:dead-000", now, &|_| {
+            probed.set(probed.get() + 1);
+            true
+        });
+        assert_eq!(
+            probed.get(),
+            MAX_PRUNE_PROBES,
+            "the probe budget is the bound"
+        );
+        assert!(
+            peers.iter().any(|p| p.peer_id == "claude:fresh"),
+            "recent record is not probed"
+        );
+        assert!(
+            peers.iter().any(|p| p.peer_id == "claude:dead-000"),
+            "the written record is kept"
+        );
+        assert_eq!(
+            peers.len(),
+            9,
+            "unprobed old records wait for a later write"
+        );
+    }
+
+    #[test]
+    fn a_resumable_peer_reports_how_long_it_has_been_idle() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        fs::create_dir_all(&lanes_dir).unwrap();
+        let three_days = 3 * 24 * 60 * 60 * 1000 + 5 * 60 * 60 * 1000;
+        let mut rec = peer_json(
+            "claude:resumable",
+            "claude",
+            Some(2_000_000_000),
+            Some(1),
+            now_epoch_ms() - three_days,
+        );
+        rec["provider_session_id"] = "66666666-6666-4666-8666-666666666666".into();
+        rec["worktree_path"] = anchor.into();
+        fs::write(
+            lanes_dir.join(PEERS_FILE),
+            serde_json::to_vec(&serde_json::json!({ "peers": [rec] })).unwrap(),
+        )
+        .unwrap();
+        let found = list_reconciled_peers_with(anchor, &[], &gone, &|_, _| true).unwrap();
+        let p = found
+            .iter()
+            .find(|p| p.record.peer_id == "claude:resumable")
+            .unwrap();
+        assert_eq!(p.liveness, "resumable");
+        assert_eq!(p.liveness_reason.as_deref(), Some("last active 3d 5h ago"));
+    }
+
+    fn reconciled(id: &str, provider: &str, liveness: &str, role: Option<&str>) -> ReconciledPeer {
+        let mut v = peer_json(id, provider, None, None, 1);
+        if let Some(r) = role {
+            v["role"] = r.into();
+        }
+        v["liveness"] = liveness.into();
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn provider_class_selects_every_live_peer_of_that_provider_except_the_sender() {
+        let peers = vec![
+            reconciled("agy:a", "agy", "live", None),
+            reconciled("agy:b", "antigravity", "live", None),
+            reconciled("agy:sender", "agy", "live", None),
+            reconciled("agy:gone", "agy", "exited", None),
+            reconciled("agy:old", "agy", "resumable", None),
+            reconciled("claude:x", "claude", "live", None),
+        ];
+        let ids = |sel: &str, from: &str| -> Vec<String> {
+            resolve_provider_class(&peers, sel, from)
+                .unwrap()
+                .into_iter()
+                .map(|p| p.record.peer_id)
+                .collect()
+        };
+        assert_eq!(ids("provider:agy", "agy:sender"), ["agy:a", "agy:b"]);
+        assert_eq!(
+            ids(" Provider:Antigravity ", "agy:sender"),
+            ["agy:a", "agy:b"]
+        );
+        assert_eq!(ids("provider:claude", "agy:sender"), ["claude:x"]);
+        // The sender is also excluded by the role it registered under.
+        let with_role = vec![
+            reconciled("claude:1", "claude", "live", Some("planner")),
+            reconciled("claude:2", "claude", "live", None),
+        ];
+        let got = resolve_provider_class(&with_role, "provider:claude", "planner").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].record.peer_id, "claude:2");
+        // A bare provider name is still ambiguous, not a fan-out.
+        assert!(matches!(
+            resolve_target_from_list(&peers, "agy"),
+            Err(PeerResolutionError::AmbiguousPeer { .. })
+        ));
+    }
+
+    #[test]
+    fn provider_class_with_nobody_to_reach_is_a_clear_error_never_silence() {
+        let peers = vec![
+            reconciled("agy:sender", "agy", "live", None),
+            reconciled("agy:gone", "agy", "exited", None),
+        ];
+        for (sel, provider) in [("provider:agy", "agy"), ("provider:codex", "codex")] {
+            let err = resolve_provider_class(&peers, sel, "agy:sender").unwrap_err();
+            assert_eq!(
+                err,
+                PeerResolutionError::NoLiveProviderPeers {
+                    target: sel.into(),
+                    provider: provider.into()
+                }
+            );
+            let message = err.into_command_error().into_message();
+            assert!(message.starts_with("no_live_provider_peers:"), "{message}");
+            assert!(message.contains("nothing was sent"), "{message}");
+        }
+        assert!(provider_class_of("provider:").is_none());
+        assert!(provider_class_of("agy").is_none());
+        assert!(provider_class_of("providers:agy").is_none());
+        assert!(matches!(
+            resolve_provider_class(&peers, "provider:", "x"),
+            Err(PeerResolutionError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn provider_class_fan_out_is_capped_loudly_at_thirty_two() {
+        let many = |n: usize| -> Vec<ReconciledPeer> {
+            (0..n)
+                .map(|i| reconciled(&format!("agy:{i:02}"), "agy", "live", None))
+                .collect()
+        };
+        assert_eq!(
+            resolve_provider_class(&many(MAX_FANOUT_TARGETS), "provider:agy", "x")
+                .unwrap()
+                .len(),
+            32
+        );
+        let err =
+            resolve_provider_class(&many(MAX_FANOUT_TARGETS + 1), "provider:agy", "x").unwrap_err();
+        assert_eq!(
+            err,
+            PeerResolutionError::TooManyTargets {
+                target: "provider:agy".into(),
+                matched: 33,
+                cap: 32
+            }
+        );
+        assert!(err
+            .into_command_error()
+            .into_message()
+            .starts_with("too_many_targets:"));
+    }
+
+    /// A scanned Cursor session is the provider `cursor`, as the hook path records it, and a
+    /// stored hook record of that provider is matched by name in any case.
+    #[test]
+    fn a_scanned_cursor_session_is_the_cursor_provider_the_hook_path_records() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let mut app = live_row("cursor", 7001, anchor);
+        app.ide_hosted = true;
+        let obs = obs_of("cursor", vec![app, live_row("cursor", 7002, anchor)]);
+        let found = peers_of(anchor, &obs, &|_| None);
+        let cursor: Vec<&ReconciledPeer> = found
+            .iter()
+            .filter(|p| p.record.provider == "cursor")
+            .collect();
+        assert_eq!(cursor.len(), 2, "{found:?}");
+        let by_pid = |pid: u32| cursor.iter().find(|p| p.record.pid == Some(pid)).unwrap();
+        assert_eq!(by_pid(7001).record.surface, "ide");
+        assert_eq!(by_pid(7002).record.surface, "external_cli");
+        assert_eq!(by_pid(7002).record.peer_id, "cursor:pid-7002");
+        assert!(providers_match("Cursor", "cursor"));
+        assert_eq!(canonical_provider("cursor"), "cursor");
+        assert_eq!(
+            resolve_provider_class(&found, "provider:cursor", "x")
+                .unwrap()
+                .len(),
+            2
         );
     }
 }
