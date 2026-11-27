@@ -51,7 +51,7 @@ Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent co
 - **Notifications**, an attention inbox and a menu-bar status glyph.
 - **Managed runs that survive quitting** (hosted `manvi serve`), on Unix.
 - **Mavi threads**: structured Claude Code conversations (local or SSH) with inline approvals, explicit `AskUserQuestion` choice cards (unanswered or declined questions are never treated as consent), child terminal tab cards, and cleanup via `cmd_mavi_close_thread_children` on forget.
-- **MCP server for agents**: 66 tools (55 `waylode_*` — with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them — and 11 `devmap_*`), 4 prompts and `waylode://`
+- **MCP server for agents**: 80 tools (69 `waylode_*` — with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them — and 11 `devmap_*`), 4 prompts and `waylode://`
   resources (plus `gitpulse://` alias), with plugins for Claude Code, Codex, Cursor and Antigravity. See the [agents guide](AGENTS_GUIDE.md).
 - **Agent reads of shells you opened** (opt-in, off by default): `allow_agent_shell_reads` lets MCP callers
   read secret-scrubbed output from your shell sessions in the same trusted repository.

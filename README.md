@@ -38,7 +38,7 @@ native Rust and Tauri 2 app with a Svelte 5 frontend, free and dual-licensed und
 Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll
 to find out what happened. Waylode is organised around the work itself: repositories, worktrees,
 tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents
-through the same facts over MCP (77 tools).
+through the same facts over MCP (80 tools).
 
 When you run several agents across several repositories, these are the problems Waylode is built for:
 
@@ -100,7 +100,7 @@ The [feature reference](docs/FEATURES.md) lists every area.
 4. Open a repository and review **Trust and Open**. Trust allows its hooks,
    helpers, and project tools to run with your account permissions.
 5. Connect your coding agents via **Settings → Agents → Connect your agent** to link
-   the bundled `waylode-mcp` (77 tools) and `waylode-hook` binaries into `~/.local/bin`
+   the bundled `waylode-mcp` (80 tools) and `waylode-hook` binaries into `~/.local/bin`
    without needing a source checkout or Rust toolchain.
 
 GitHub CLI, DevMap, Manvi, and local model servers are optional; install the

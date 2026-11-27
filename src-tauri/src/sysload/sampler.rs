@@ -611,7 +611,7 @@ fn reader_status_with_fallback(
     tick: TickStats,
     choice: ProfileChoice,
 ) -> HostLoadStatus {
-    let primary_status = reader_status(primary, role, problems.clone(), tick.clone(), choice);
+    let primary_status = reader_status(primary, role, problems.clone(), tick, choice);
     if primary_status.sensor.state.governs() {
         return primary_status;
     }

@@ -3582,7 +3582,7 @@ fn build_tools() -> Vec<Value> {
                     "base_oid": { "type": ["string", "null"] },
                     "started": {
                         "type": "boolean",
-                        "description": "True only when an agent was launched by this call. False when no spawn was requested, and when the Waylode app did not answer (see warning)"
+                        "description": "True only when the spawn outcome proves a process is running. False when no spawn was requested, when the Waylode app did not answer, and for the pending outcomes spawn_requested, queued_for_main_wake and launch_scheduled, where nothing is running yet (see warning)"
                     },
                     "warning": { "type": "string" },
                     "warnings": { "type": "array", "items": { "type": "string" } },
@@ -3637,7 +3637,10 @@ fn build_tools() -> Vec<Value> {
                             "branch", "created_at_ms"
                         ]
                     },
-                    "spawn_outcome": { "type": ["string", "null"] }
+                    "spawn_outcome": {
+                        "type": ["string", "null"],
+                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), owner_offline_queued (the app did not answer and nothing is recorded), or woken_immediately. Only woken_immediately means a process is running; see started"
+                    }
                 },
                 "required": [
                     "ok", "task_id", "task_updated", "provider", "to_agent",
@@ -3750,7 +3753,11 @@ fn build_tools() -> Vec<Value> {
                     "liveness": { "type": "string" },
                     "delivery_outcome": {
                         "type": "string",
-                        "description": "What happened to the wake: paused_hop_limit, woken_immediately, queued_for_next_turn, queued_for_hook_boundary, requires_resume, bus_only, already_delivered, broadcast_delivered, fanout_delivered, partial_delivery, or delivery_failed"
+                        "description": DELIVERY_OUTCOME_DESCRIPTION
+                    },
+                    "auto_wake_suppressed": {
+                        "type": "boolean",
+                        "description": "True when the message was deposited but is at its hop limit, so it never auto-wakes a Stop waiter or an agy tab; the recipient sees it only when it reads its inbox or at a hook boundary. For a fan-out or broadcast, true when any recipient is at its limit"
                     },
                     "replayed": {
                         "type": "boolean",
@@ -3758,7 +3765,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "mailbox": {
                         "type": "object",
-                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, hop_limit, no_live_peers, or failed"
+                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, failed, or already_delivered (an exact retry that was not deposited again). A message at its hop limit is still deposited: see auto_wake_suppressed"
                     },
                     "hop": { "type": "integer", "minimum": 0 },
                     "max_hops": { "type": "integer", "minimum": 1 },
@@ -3794,7 +3801,7 @@ fn build_tools() -> Vec<Value> {
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
                     "to_peer": { "type": "string" },
-                    "delivery_outcome": { "type": "string" },
+                    "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
                     "mailbox": { "type": "object" },
                     "message": { "type": "object" }
                 },
@@ -3818,7 +3825,7 @@ fn build_tools() -> Vec<Value> {
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
                     "to_peer": { "type": "string" },
-                    "delivery_outcome": { "type": "string" },
+                    "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
                     "mailbox": { "type": "object" },
                     "message": { "type": "object" }
                 },
@@ -4721,6 +4728,38 @@ fn with_sessions_run_lookup<T>(f: impl FnOnce(&dyn Fn(&str) -> Option<String>) -
             .map(str::to_owned)
     };
     f(&lookup)
+}
+
+/// The values of `delivery_outcome` on `waylode_agent_send`, `waylode_agent_handoff` and
+/// `waylode_agent_result`: one wording, so the three schemas cannot drift apart.
+const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a live recipient was reached. queued_for_next_turn: a managed run will see it on its next turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read. wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is being woken to deliver it. requires_resume: the recipient is resumable, not live. paused_hop_limit: deposited at the hop limit with auto_wake_suppressed true. bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out";
+
+/// The desktop answers a kickoff spawn with a request, not a running process: the terminal tab
+/// that spawns it has not answered yet (`spawn_requested`), the main window is still being
+/// woken (`queued_for_main_wake`), or the managed launch runs on a worker thread
+/// (`launch_scheduled`). `started` is true only for an outcome that proves a process is running.
+const KICKOFF_PENDING_OUTCOMES: [&str; 3] = [
+    "spawn_requested",
+    "queued_for_main_wake",
+    "launch_scheduled",
+];
+
+fn kickoff_spawn_report(
+    spawn_requested: bool,
+    delivery_outcome: Option<&str>,
+) -> crate::engine::handoff::SpawnReport {
+    let mut report = crate::engine::handoff::spawn_report(spawn_requested, delivery_outcome);
+    if let Some(pending) = delivery_outcome
+        .filter(|outcome| spawn_requested && KICKOFF_PENDING_OUTCOMES.contains(outcome))
+    {
+        report.started = false;
+        report.warning = Some(format!(
+            "No agent is running yet ({pending}): the Waylode app accepted the spawn request and \
+             will launch it, or may still refuse it. Check waylode_terminal_list or \
+             waylode_agent_peers before relying on it."
+        ));
+    }
+    report
 }
 
 #[cfg(not(test))]
@@ -6328,8 +6367,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
 
             // A queued-offline spawn started nothing: say so, instead of letting a success
             // flag stand for a running agent.
-            let spawn =
-                crate::engine::handoff::spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
+            let spawn = kickoff_spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
             let mut result = json!({
                 "ok": true,
                 "task_id": a.task_id,
@@ -7245,15 +7283,13 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
                                                 &["git", "branch", "-D", branch],
                                             )
                                             .is_ok()
-                                            {
-                                                if crate::engine::git_cli::git_text(
+                                                && crate::engine::git_cli::git_text(
                                                     &repo,
                                                     &["branch", "-D", branch],
                                                 )
                                                 .is_ok()
-                                                {
-                                                    branch_deleted = true;
-                                                }
+                                            {
+                                                branch_deleted = true;
                                             }
                                         }
                                         Err(err) => {
@@ -14054,6 +14090,29 @@ mod tests {
                 intake::MAX_REASON_CHARS,
             ),
         ]
+    }
+
+    #[test]
+    fn a_kickoff_spawn_that_has_only_been_requested_is_not_started() {
+        for pending in [
+            "spawn_requested",
+            "queued_for_main_wake",
+            "launch_scheduled",
+        ] {
+            let report = kickoff_spawn_report(true, Some(pending));
+            assert!(!report.started, "{pending} launched nothing yet");
+            assert!(
+                report
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains(pending)),
+                "{pending} must say what is pending: {:?}",
+                report.warning
+            );
+        }
+        assert!(kickoff_spawn_report(true, Some("woken_immediately")).started);
+        assert!(!kickoff_spawn_report(false, None).started);
+        assert!(!kickoff_spawn_report(true, Some("owner_offline_queued")).started);
     }
 
     #[test]
