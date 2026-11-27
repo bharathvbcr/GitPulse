@@ -133,7 +133,7 @@ function ipcReturnedTypes(): Map<string, string> {
   for (const file of rustFiles(RUST_ROOT)) {
     const source = readFileSync(file, "utf8");
     const commands = source.matchAll(
-      /#\[tauri::command[^\]]*\][\s\S]{0,400}?fn\s+(\w+)\s*\([\s\S]*?\)\s*->\s*([^{]+)\{/g,
+      /#\[tauri::command[^\]]*\][\s\S]{0,400}?fn\s+(\w+)\s*\([^{]*?\)\s*->\s*([^{]+)\{/g,
     );
     for (const command of commands) {
       for (const name of command[2].match(/\b[A-Z][A-Za-z0-9_]+\b/g) ?? []) {
