@@ -3,6 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
+import { parseUnifiedDiff } from "../diff/wordDiff";
+import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "DiffViewer.svelte"),
@@ -120,5 +122,42 @@ describe("DiffViewer source contracts", () => {
       expect(start).toBeGreaterThan(-1);
       expect(source.slice(start, end), `the effect around ${marker} reads $repoStore`).not.toContain("$repoStore");
     }
+  });
+
+  it("supports Viewed file toggle checkboxes and non-overlapping hunk context expansion", () => {
+    expect(source).toContain('data-testid="diff-viewed-toggle"');
+    expect(source).toContain('data-testid="diff-file-viewed-toggle"');
+    expect(source).toContain('data-testid="diff-expand-above"');
+    expect(source).toContain('data-testid="diff-expand-below"');
+
+    const raw = [
+      "diff --git a/a.ts b/a.ts",
+      "--- a/a.ts",
+      "+++ b/a.ts",
+      "@@ -4,2 +4,2 @@",
+      " line4",
+      "+line5",
+      "@@ -9,1 +10,1 @@",
+      " line9",
+    ].join("\n");
+    const base = parseUnifiedDiff(raw);
+    const fileLines = new Map<string, readonly string[]>([
+      [
+        "a.ts",
+        ["line1", "line2", "line3", "line4", "line5", "line6", "line7", "line8", "line9", "line10", "line11"],
+      ],
+    ]);
+    const expanded = expandDiffLinesWithContext(
+      base,
+      "a.ts",
+      fileLines,
+      new Map([
+        ["a.ts\u00000", 2],
+        ["a.ts\u00001", 10], // should clamp strictly to gap after line5 (lines 6..9)
+      ]),
+      new Map([["a.ts\u00001", 5]]),
+    );
+    const newNos = expanded.lines.filter((l) => l.newNo !== undefined).map((l) => l.newNo);
+    expect(newNos).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
   });
 });

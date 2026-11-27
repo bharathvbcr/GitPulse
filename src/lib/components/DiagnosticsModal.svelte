@@ -196,7 +196,7 @@
   function daemonNoticeFor(status: DaemonStatus): string | null {
     if (status.error) return `The attribution daemon couldn't be checked: ${redactDiagnosticText(String(status.error))}`;
     if (!status.running || !status.mismatch) return null;
-    return `A gitpulsed from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
+    return `A wayloded from another version (${redactDiagnosticText(String(status.version ?? "unknown"))}, this app is ${redactDiagnosticText(String(status.app_version))}) is running${status.pid ? ` as pid ${status.pid}` : ""}. Restart it so it writes with this version's rules.`;
   }
 
   async function loadBackendContext(generation: number): Promise<void> {

@@ -63,6 +63,7 @@
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
+  import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { DEFERRED_DELETE_MS, TaskBatch, UNDO_OFFER_MS, bounded, defer, describeTaskAction, MAX_TASK_SELECTION, type TaskAction, type TaskChanges, type UndoPlan } from "../workbench/taskActions";
@@ -128,6 +129,11 @@
   /** Each loaded card's parent and subtask progress, read with the verdicts. A card absent here is unknown, not childless. */
   let lineage = $state<ReadonlyMap<string, CardLineage>>(new Map());
   let lineageError = $state("");
+  /** DAG dependency readiness for loaded cards (`items.readiness`). */
+  let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
+  const COLUMN_RENDER_CAP = 200;
+  let columnRenderLimit = $state<Partial<Record<TaskStatus, number>>>({});
+  let listRenderLimit = $state(COLUMN_RENDER_CAP);
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -240,7 +246,7 @@
   // `JSON.stringify(facet)`, not `facet`: the Filters selects write a field in
   // place, which reading the object alone does not track, so a filter change
   // used to leave a selection it had hidden — for a bulk Delete to act on.
-  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; });
+  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; columnRenderLimit = {}; listRenderLimit = COLUMN_RENDER_CAP; });
   // An undo offer belongs to the board it was made on. A pending deletion is
   // not withdrawn by a scope change: it is still the reader's to undo.
   $effect(() => { JSON.stringify(scope); untrack(() => offerUndo(null)); });
@@ -765,6 +771,18 @@
     const items = (displayColumns[status]?.items ?? []).filter(cardVisible);
     return boardSort === "priority" ? sortByPriority(items) : items;
   }
+  function renderCap(status: TaskStatus): number {
+    return columnRenderLimit[status] ?? COLUMN_RENDER_CAP;
+  }
+  function showMoreRendered(status: TaskStatus) {
+    columnRenderLimit = {
+      ...columnRenderLimit,
+      [status]: renderCap(status) + COLUMN_RENDER_CAP,
+    };
+  }
+  function showMoreListRendered() {
+    listRenderLimit += COLUMN_RENDER_CAP;
+  }
   /** The list keeps a relevance ranking as ranked; otherwise it follows the reader's order across every status. */
   function listOrder(): "priority" | "board" {
     return ranking && order === "relevance" ? "board" : boardSort;
@@ -1045,9 +1063,25 @@
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
+  async function loadReadiness(ids: string[], generation: number) {
+    if (ids.length === 0) {
+      if (generation === revision && !disposed) readiness = new Map();
+      return;
+    }
+    try {
+      const read = await checkTasksReadiness(ids);
+      if (generation === revision && !disposed) readiness = new Map(read);
+    } catch {
+      if (generation === revision && !disposed) readiness = new Map();
+    }
+  }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
-    cardRun = Promise.all([loadVerdicts(ids, generation), loadLineage(ids, generation)]).then(() => undefined);
+    cardRun = Promise.all([
+      loadVerdicts(ids, generation),
+      loadLineage(ids, generation),
+      loadReadiness(ids, generation),
+    ]).then(() => undefined);
   }
   /**
    * The latest card reads. The background read awaits them, as it does the fill,
@@ -2713,6 +2747,7 @@
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
+    {@render readinessMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
     {#if (chrome.kind && cardFields.has("type")) || (chrome.owner && cardFields.has("owner")) || (dueLabel(chrome.due) && cardFields.has("due"))}
       <div class="card-extra">
@@ -2753,12 +2788,26 @@
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}>{flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
+    {@render readinessMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
     {#if face.repo && cardFields.has("repo")}<span class="muted">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</span>{/if}
     {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
     {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
     {@render matchHint(card)}
   </button>
+{/snippet}
+{#snippet readinessMark(card: TaskCard)}
+  {@const check = readiness.get(card.id)}
+  {#if check?.ok && !check.readiness.ready}
+    {@const blockerCount = check.readiness.blocked_by.length}
+    {@const blockerNames = check.readiness.blocked_by.map((b) => b.title || b.id).join(", ")}
+    {@const detail = blockerCount > 0
+      ? `Blocked by ${blockerCount} task${blockerCount === 1 ? "" : "s"}: ${blockerNames}`
+      : `${check.readiness.open_subtask_count} open subtask${check.readiness.open_subtask_count === 1 ? "" : "s"}`}
+    <span class="gp-chip" data-kind="label" data-tone="warn" data-testid="card-blocked" title={detail}>
+      {blockerCount > 0 ? `Blocked (${blockerCount})` : `Subtasks (${check.readiness.open_subtask_count})`}
+    </span>
+  {/if}
 {/snippet}
 {#snippet lineageMarks(card: TaskCard)}
   <!-- Where the card sits in a task tree. A card the lineage read did not name
@@ -3367,7 +3416,23 @@
             </div>
           {/each}
         {:else}
-          {#each listCards as card (card.id)}{@render listRow(card)}{/each}
+          {@const drawnList = listCards.slice(0, listRenderLimit)}
+          {@const hiddenListRendered = Math.max(0, listCards.length - drawnList.length)}
+          {#each drawnList as card (card.id)}{@render listRow(card)}{/each}
+          {#if hiddenListRendered > 0}
+            <div class="px-1 pt-1">
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-variant="ghost"
+                data-testid="task-column-show-more"
+                onclick={showMoreListRendered}
+              >
+                Show more ({Math.min(COLUMN_RENDER_CAP, hiddenListRendered)} of {hiddenListRendered} more)
+              </button>
+            </div>
+          {/if}
         {/if}
         {#each shown as status (status)}{@render columnPaging(status, true)}{/each}
       </div>
@@ -3386,7 +3451,9 @@
             <h3 class="lane-title">{group.label}<span>{group.cards.length}</span></h3>
             <div class="lane-cells" style={laneGrid}>
               {#each shown as status (status)}
-                {@const drawn = group.cards.filter((card) => card.status === status)}
+                {@const allDrawn = group.cards.filter((card) => card.status === status)}
+                {@const drawn = allDrawn.slice(0, renderCap(status))}
+                {@const hiddenRendered = Math.max(0, allDrawn.length - drawn.length)}
                 <section
                   class="column lane-cell"
                   class:drop-target={drag !== null && drag.over === status && drag.lane === group.key}
@@ -3402,6 +3469,20 @@
                     {/each}
                     {#if insertAtEnd(status, group.key, drawn)}<div class="insert" aria-hidden="true"></div>{/if}
                   </div>
+                  {#if hiddenRendered > 0}
+                    <div class="px-1 pt-1">
+                      <button
+                        type="button"
+                        class="gp-btn w-full"
+                        data-size="sm"
+                        data-variant="ghost"
+                        data-testid="task-column-show-more"
+                        onclick={() => showMoreRendered(status)}
+                      >
+                        Show more ({Math.min(COLUMN_RENDER_CAP, hiddenRendered)} of {hiddenRendered} more)
+                      </button>
+                    </div>
+                  {/if}
                 </section>
               {/each}
             </div>
@@ -3412,15 +3493,14 @@
         </div>
       </div>
     {:else}
-      <!-- Every loaded card is drawn (Load all budgets against MAX_CANDIDATES on
-           that premise). Windowing the column with a fixed row height was tried
-           and refused: a card's height follows its title, chips and labels, so
-           the window drifted off the cards; and the drop, Home/End, nudge and
-           move-across code finds cards in the DOM, so an unmounted card lost
-           the focus a keyboard move hands back to it. -->
+      <!-- Each column renders up to COLUMN_RENDER_CAP cards initially, with
+           incremental "Show more" expansion to avoid mounting thousands of
+           unvirtualized DOM nodes at once. -->
       <div class="columns" aria-busy={blank || moving} data-testid="task-columns">
         {#each shown as status (status)}
-          {@const drawn = visibleIn(status)}
+          {@const allVisible = visibleIn(status)}
+          {@const drawn = allVisible.slice(0, renderCap(status))}
+          {@const hiddenRendered = Math.max(0, allVisible.length - drawn.length)}
           <section
             class="column"
             class:drop-target={drag !== null && drag.over === status}
@@ -3443,6 +3523,20 @@
                   {@render boardCard(card, status)}
                 {/each}
                 {#if insertAtEnd(status, "", drawn)}<div class="insert" aria-hidden="true"></div>{/if}
+              </div>
+            {/if}
+            {#if hiddenRendered > 0}
+              <div class="px-1 pt-1">
+                <button
+                  type="button"
+                  class="gp-btn w-full"
+                  data-size="sm"
+                  data-variant="ghost"
+                  data-testid="task-column-show-more"
+                  onclick={() => showMoreRendered(status)}
+                >
+                  Show more ({Math.min(COLUMN_RENDER_CAP, hiddenRendered)} of {hiddenRendered} more)
+                </button>
               </div>
             {/if}
             {@render columnPaging(status)}

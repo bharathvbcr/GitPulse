@@ -212,19 +212,22 @@
   let terminated = $state(false);
   let discoveringServers = $state(false);
   let serverDiscovery = $state<LocalServerDiscovery | null>(null);
+  let discoveryError = $state<string | null>(null);
   let discoverySeq = 0;
 
   async function refreshLocalServers(repoPath = $currentRepoPath) {
     const seq = ++discoverySeq;
     discoveringServers = true;
+    discoveryError = null;
     try {
       const result = await browserIpc.discoverLocalServers(repoPath);
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = result;
       }
-    } catch {
+    } catch (cause) {
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = null;
+        discoveryError = `Couldn't detect local servers: ${describeError(cause, "browser")}`;
       }
     } finally {
       if (!disposed && seq === discoverySeq) {
@@ -459,18 +462,23 @@
       const picked = await browserIpc.inspectPoint(tabId, x, y, rect.width, rect.height);
       const croppedBase64 = await cropSnapshotToElementBase64(snapshot.data_url, picked);
       let imagePath = snapshot.path;
+      let cropSaveError: string | null = null;
       if (croppedBase64) {
         try {
           imagePath = await invoke<string>("cmd_terminal_save_clipboard_image", {
             tabId,
             pngBase64: croppedBase64,
           });
-        } catch {
+        } catch (cause) {
           imagePath = snapshot.path;
+          cropSaveError = describeError(cause, "browser");
         }
       }
       if (!disposed) {
         cancelPickElement();
+        if (cropSaveError) {
+          error = `Attached full snapshot; couldn't save cropped element screenshot: ${cropSaveError}`;
+        }
         onSendToAgent(formatPickedElementReference(imagePath, picked));
       }
     } catch (cause) {
@@ -635,6 +643,11 @@
             {/if}
           </div>
         {:else if !terminated}
+          {#if discoveryError}
+            <div class="max-w-md rounded border border-danger/30 bg-danger/10 px-3 py-1.5 text-micro text-danger" role="alert" data-testid="browser-server-discovery-error" style="overflow-wrap:anywhere">
+              {discoveryError}
+            </div>
+          {/if}
           <button
             type="button"
             class="gp-btn text-micro!"
@@ -643,7 +656,7 @@
             onclick={() => refreshLocalServers()}
           >
             <RefreshCw size={11} class={discoveringServers ? "animate-spin" : ""} />
-            <span>{discoveringServers ? "Scanning ports…" : "Detect local servers"}</span>
+            <span>{discoveringServers ? "Scanning ports…" : discoveryError ? "Retry server detection" : "Detect local servers"}</span>
           </button>
         {/if}
       </div>

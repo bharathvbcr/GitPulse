@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalDock from "./TerminalDock.svelte";
+import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -259,5 +259,25 @@ describe("App hosts the terminal as a dock, not a view", () => {
     expect(app).toContain("$derived($repoStore.terminalOpen)");
     expect(app).not.toContain("interfaceStore.terminalDockOpen");
     expect(app).not.toContain("interfaceStore.setTerminalDockOpen");
+  });
+
+  it("bounds hidden idle TerminalPanel mounts via LRU cap while pinning active, awaited, and agent tabs", () => {
+    const candidates = new Set(["tab-0", "tab-1", "tab-2", "tab-3", "tab-4", "tab-5", "tab-6"]);
+    const pinned = new Set(["tab-6"]);
+    const result = pruneHostedTerminalsLru(
+      candidates,
+      ["tab-4", "tab-3", "tab-2", "tab-1", "tab-0", "tab-6"],
+      "tab-5",
+      true,
+      pinned,
+      MAX_HOSTED_IDLE_PANELS,
+    );
+    expect(result.hosted.has("tab-5")).toBe(true);
+    expect(result.hosted.has("tab-6")).toBe(true);
+    expect(result.hosted.has("tab-0")).toBe(false);
+    expect(result.order[0]).toBe("tab-5");
+    expect([...result.hosted].filter((id) => id !== "tab-5" && id !== "tab-6")).toHaveLength(
+      MAX_HOSTED_IDLE_PANELS,
+    );
   });
 });

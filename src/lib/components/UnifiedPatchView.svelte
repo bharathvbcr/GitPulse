@@ -46,9 +46,11 @@
   });
 
   let expandedMap = $state<Record<string, boolean>>({});
-  let showAllLines = $state<Record<string, boolean>>({});
+  let lineLimits = $state<Record<string, number>>({});
 
   const MAX_LINES_PER_FILE = 400;
+  const LINE_CHUNK_SIZE = 400;
+  const MAX_RENDERED_LINES_PER_FILE = 2000;
 
   function formatByteCount(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -63,12 +65,15 @@
       initial[`${i}:${files[i].path}`] = expandAll || i < 2;
     }
     expandedMap = initial;
-    showAllLines = {};
+    lineLimits = {};
     fileFilter = "";
   });
 
   function isExpanded(key: string): boolean {
-    return expandedMap[key] ?? false;
+    if (key in expandedMap) return expandedMap[key];
+    const sep = key.indexOf(":");
+    const index = sep > 0 ? Number(key.slice(0, sep)) : -1;
+    return files.length <= defaultExpandLimit || (index >= 0 && index < 2);
   }
 
   function toggleFile(key: string) {
@@ -198,9 +203,13 @@
                 No line hunks (mode/rename change only).
               </div>
             {:else}
-              {@const fullLines = showAllLines[key] ?? false}
+              {@const requestedLimit = lineLimits[key] ?? MAX_LINES_PER_FILE}
+              {@const limit = Math.min(requestedLimit, MAX_RENDERED_LINES_PER_FILE)}
               {@const totalLines = file.hunks.reduce((acc, h) => acc + h.lines.length, 0)}
-              {@const limit = fullLines ? Number.MAX_SAFE_INTEGER : MAX_LINES_PER_FILE}
+              {@const shownLines = Math.min(limit, totalLines)}
+              {@const remaining = Math.max(0, totalLines - shownLines)}
+              {@const canExpandMore = limit < MAX_RENDERED_LINES_PER_FILE}
+              {@const nextStep = Math.min(LINE_CHUNK_SIZE, Math.max(0, MAX_RENDERED_LINES_PER_FILE - shownLines), remaining)}
               <div class="overflow-x-auto font-mono text-micro leading-[18px] pb-1">
                 {#each file.hunks as hunk, hunkIdx (hunkIdx)}
                   {@const priorLines = file.hunks.slice(0, hunkIdx).reduce((acc, h) => acc + h.lines.length, 0)}
@@ -226,17 +235,21 @@
                     {/each}
                   {/if}
                 {/each}
-                {#if !fullLines && totalLines > MAX_LINES_PER_FILE}
-                  <div class="px-2.5 py-1.5 flex items-center justify-between text-micro text-textMuted">
-                    <span>Showing first {MAX_LINES_PER_FILE} of {totalLines} lines in {file.path}</span>
-                    <button
-                      type="button"
-                      class="gp-btn"
-                      data-size="sm"
-                      onclick={() => (showAllLines = { ...showAllLines, [key]: true })}
-                    >
-                      Show all
-                    </button>
+                {#if remaining > 0}
+                  <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro text-textMuted">
+                    {#if canExpandMore}
+                      <span>Showing first {shownLines} of {totalLines} lines in {file.path}</span>
+                      <button
+                        type="button"
+                        class="gp-btn shrink-0"
+                        data-size="sm"
+                        onclick={() => (lineLimits = { ...lineLimits, [key]: Math.min(MAX_RENDERED_LINES_PER_FILE, shownLines + LINE_CHUNK_SIZE) })}
+                      >
+                        Show {nextStep} more
+                      </button>
+                    {:else}
+                      <span>Showing first {shownLines} of {totalLines} lines in {file.path} (capped at {MAX_RENDERED_LINES_PER_FILE} lines)</span>
+                    {/if}
                   </div>
                 {/if}
               </div>

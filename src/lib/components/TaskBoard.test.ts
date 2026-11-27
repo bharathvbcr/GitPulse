@@ -53,6 +53,13 @@ describe("TaskBoard source contracts", () => {
     expect(source).not.toContain("<VirtualList");
   });
 
+  it("caps initial rendered cards per column at 200 with Show more and surfaces DAG blocked badges", () => {
+    expect(source).toContain("const COLUMN_RENDER_CAP = 200;");
+    expect(source).toContain('data-testid="task-column-show-more"');
+    expect(source).toContain("checkTasksReadiness");
+    expect(source).toContain('data-testid="card-blocked"');
+  });
+
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
     expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
     for (const dialect of ["archive-toggle", "hint-action", "chip-remove", "class=\"tab-close\"", "agents-chip", "gp-pill", "gp-btn-primary", "gp-btn-danger", 'class="link"']) {
