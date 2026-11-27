@@ -546,6 +546,14 @@ impl LandQueueRegistry {
         let mut rebuilds = 0usize;
 
         loop {
+            remaining.retain(|&idx| {
+                if batch[idx].is_canceled() {
+                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                    false
+                } else {
+                    true
+                }
+            });
             if remaining.is_empty() {
                 break;
             }
@@ -553,6 +561,24 @@ impl LandQueueRegistry {
             // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
             let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
                 Ok(guard) => guard,
+                Err(LandError::Canceled) => {
+                    let mut canceled_any = false;
+                    remaining.retain(|&idx| {
+                        if batch[idx].is_canceled() {
+                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            canceled_any = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !canceled_any {
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                        }
+                    }
+                    continue;
+                }
                 Err(err) => {
                     for idx in remaining.drain(..) {
                         final_outcomes[idx] = Some(Err(err.clone()));
@@ -659,7 +685,7 @@ impl LandQueueRegistry {
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
-                let mut gate = allow_all_gate;
+                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
                 if let Err(failure) =
                     verify_in_scratch(&repo, &attempt.cur_tip, &mut |_, _| Ok(()), &mut gate)
                 {
@@ -820,6 +846,20 @@ impl LandQueueRegistry {
             let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
             }));
+            match &res {
+                Ok(outcome) if outcome.reverted_by.is_none() => {
+                    drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
+                }
+                Err(LandError::Conflict { .. }) => {
+                    create_conflict_proposal_best_effort(
+                        &repo,
+                        &key.target_branch,
+                        &entry.req.source_oid,
+                        &entry.req.branch,
+                    );
+                }
+                _ => {}
+            }
             entry.deliver(res);
         }
     }
@@ -887,7 +927,7 @@ impl LandQueueRegistry {
 
             let mut verified_tip = None;
             if req.verify_in_scratch {
-                let mut gate = allow_all_gate;
+                let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
                 verify_in_scratch(&req.repo, &attempt.cur_tip, &mut |_, _| Ok(()), &mut gate)
                     .map_err(map_integrate_failure)?;
                 verified_tip = Some(attempt.cur_tip.clone());
@@ -1114,7 +1154,7 @@ impl LandQueueRegistry {
                 ));
                 continue;
             } else {
-                let mut gate = allow_all_gate;
+                let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
                 let hooks =
                     active_commit_hooks(repo, &mut gate).map_err(|e| LandError::Failed {
                         message: e.into_message(),
@@ -1240,7 +1280,7 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut gate = allow_all_gate;
+        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
         let is_verified = match verified_tip {
             Some(vt) => {
                 already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
@@ -1538,8 +1578,109 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-fn allow_all_gate(_: &[&str]) -> Result<(), CommandError> {
-    Ok(())
+fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
+    let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+    crate::harness::guard_command(repo_str, &argv)
+        .map(|_| ())
+        .map_err(CommandError::plain)
+}
+
+fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str) {
+    if !crate::engine::land_proposals::is_full_lowercase_oid(source_oid) {
+        return;
+    }
+    if let Err(err) = crate::engine::land_proposals::drop_proposal(repo, target_branch, source_oid) {
+        log::warn!(
+            target: "land_queue",
+            "failed to drop proposal ref for {target_branch}/{source_oid}: {}",
+            err.message()
+        );
+    }
+}
+
+fn create_conflict_proposal_best_effort(
+    repo: &Path,
+    target_branch: &str,
+    source_oid: &str,
+    requested_by: &str,
+) {
+    use crate::engine::land_proposals::{
+        create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
+        CreateProposalRequest, ProposedFileInput, MAX_PROPOSAL_FILES, MAX_PROPOSAL_FILE_BYTES,
+    };
+
+    if !is_full_lowercase_oid(source_oid) {
+        return;
+    }
+    let Ok(tip_oid) = read_target_tip(repo, target_branch) else {
+        return;
+    };
+    if !is_full_lowercase_oid(&tip_oid) {
+        return;
+    }
+    let inspection = match inspect_merge_conflicts_quarantined(repo, &tip_oid, source_oid) {
+        Ok(inspection) => inspection,
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to inspect conflict proposal for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+            return;
+        }
+    };
+    if inspection.clean || inspection.conflicts.is_empty() {
+        return;
+    }
+    let files: Vec<ProposedFileInput> = inspection
+        .conflicts
+        .into_iter()
+        .filter_map(|conflict| {
+            let bytes = conflict.conflict_blob_bytes?;
+            if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+                return None;
+            }
+            let mode = conflict
+                .conflict_blob_mode
+                .filter(|m| matches!(m.as_str(), "100644" | "100755" | "120000"))
+                .unwrap_or_else(|| "100644".to_string());
+            Some(ProposedFileInput {
+                path: conflict.key.path,
+                mode,
+                bytes,
+            })
+        })
+        .take(MAX_PROPOSAL_FILES)
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let requester = if requested_by.trim().is_empty() {
+        "land-queue"
+    } else {
+        requested_by
+    };
+    if let Err(err) = create_proposal(
+        repo,
+        &CreateProposalRequest {
+            branch: target_branch.to_string(),
+            tip_oid,
+            source_commit_oid: source_oid.to_string(),
+            resolver: "land-queue".to_string(),
+            requested_by: requester.to_string(),
+            files,
+            expected_old_oid: None,
+        },
+    ) {
+        log::warn!(
+            target: "land_queue",
+            "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
+            err.message()
+        );
+    }
 }
 
 fn map_integrate_failure(failure: IntegrateFailure) -> LandError {
@@ -2285,6 +2426,22 @@ impl LandTicketStore {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<LandTicketGuard, LandError> {
+        self.acquire_at_key_with(repo_key, target_branch, paths, branch_wide, ttl, timeout, || {
+            cancel.is_some_and(|c| c.load(Ordering::Acquire))
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_at_key_with(
+        &self,
+        repo_key: &str,
+        target_branch: &str,
+        paths: &[String],
+        branch_wide: bool,
+        ttl: Duration,
+        timeout: Duration,
+        is_canceled: impl Fn() -> bool,
+    ) -> Result<LandTicketGuard, LandError> {
         let sorted_keys = build_sorted_ticket_keys(paths, branch_wide);
         let actual_branch_wide = sorted_keys.len() == 1 && sorted_keys[0] == TICKET_BRANCH_WIDE_KEY;
         let holder_id = format!(
@@ -2339,7 +2496,7 @@ impl LandTicketStore {
         };
 
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if is_canceled() {
                 guard.release();
                 return Err(LandError::Canceled);
             }
@@ -2445,14 +2602,21 @@ fn acquire_batch_ticket(
         return Ok(None);
     }
     let store = LandTicketStore::for_repo(repo)?;
-    let guard = store.acquire(
-        repo,
+    let repo_key = resolve_git_common_dir(repo)
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .or_else(|| repo.canonicalize().ok())
+        .unwrap_or_else(|| repo.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let guard = store.acquire_at_key_with(
+        &repo_key,
         &key.target_branch,
         &paths,
         branch_wide,
         DEFAULT_TICKET_TTL,
         DEFAULT_TICKET_WAIT_TIMEOUT,
-        None,
+        || remaining.iter().any(|&idx| batch[idx].is_canceled()),
     )?;
     Ok(Some(guard))
 }
@@ -2628,6 +2792,16 @@ fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
 }
 
 fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, LandError> {
+    submit_inner_with_spawner(registry, req, |name, body| {
+        crate::supervisor::spawn_one_of_many(name, "land-queue", body).map(|_| ())
+    })
+}
+
+fn submit_inner_with_spawner(
+    registry: RegistryRef,
+    req: LandRequest,
+    spawn_worker_fn: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> Result<LandOutcome, LandError> {
     if req
         .cancel
         .as_ref()
@@ -2661,12 +2835,12 @@ fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, 
             done_cv: Condvar::new(),
         });
 
-        let (lane, spawn_worker) = if let Some(existing) = inner.lanes.get(&key) {
-            (Arc::clone(existing), false)
+        let (lane, prev_key_state, spawn_worker) = if let Some(existing) = inner.lanes.get(&key) {
+            (Arc::clone(existing), None, false)
         } else {
-            let initial_size = inner
-                .key_states
-                .remove(&key)
+            let prev_key_state = inner.key_states.remove(&key);
+            let initial_size = prev_key_state
+                .as_ref()
                 .map(|ks| ks.max_size)
                 .unwrap_or(registry.config.initial_max_size)
                 .clamp(1, registry.config.hard_cap);
@@ -2677,7 +2851,7 @@ fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, 
                 max_size: Mutex::new(initial_size),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
-            (created, true)
+            (created, prev_key_state, true)
         };
 
         {
@@ -2692,14 +2866,23 @@ fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, 
         if spawn_worker {
             let worker_registry = registry.clone();
             let worker_lane = Arc::clone(&lane);
-            crate::supervisor::spawn_one_of_many(
+            if let Err(e) = spawn_worker_fn(
                 format!("land-queue-{}", key.target_branch),
-                "land-queue",
-                move || LandQueueRegistry::run_lane(worker_registry, worker_lane),
-            )
-            .map_err(|e| LandError::Failed {
-                message: format!("failed to spawn land queue worker: {e}"),
-            })?;
+                Box::new(move || LandQueueRegistry::run_lane(worker_registry, worker_lane)),
+            ) {
+                inner.lanes.remove(&key);
+                if let Some(ks) = prev_key_state {
+                    inner.key_states.insert(key.clone(), ks);
+                }
+                let mut q = lane
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.retain(|item| item.id != entry.id);
+                return Err(LandError::Failed {
+                    message: format!("failed to spawn land queue worker: {e}"),
+                });
+            }
         }
         (lane, entry)
     };
@@ -3489,5 +3672,172 @@ mod tests {
         );
         assert_eq!(git(repo, &["show", "main:a.txt"]), "alpha");
         assert_eq!(git(repo, &["show", "main:b.txt"]), "beta");
+    }
+
+    #[test]
+    fn submit_rolls_back_lane_on_worker_spawn_failure_and_recovers() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "spawn-fail", "sf.txt", "ok\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let err = submit_inner_with_spawner(
+            RegistryRef::Arc(Arc::clone(&registry)),
+            LandRequest::new(repo, "spawn-fail", "main", &oid),
+            |_name, _body| Err(std::io::Error::other("simulated thread spawn failure")),
+        )
+        .expect_err("spawn failure must surface an error");
+        assert!(matches!(err, LandError::Failed { .. }), "{err:?}");
+
+        let key = lane_key(repo, "main");
+        assert!(
+            !registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lanes
+                .contains_key(&key),
+            "failed worker spawn must roll back inner.lanes so the branch is not wedged"
+        );
+
+        let recovered = registry
+            .submit(LandRequest::new(repo, "spawn-fail", "main", oid))
+            .expect("subsequent submit must spawn a fresh worker and succeed");
+        assert!(!recovered.already_landed);
+        assert_eq!(git(repo, &["show", "main:sf.txt"]), "ok");
+    }
+
+    #[test]
+    fn policy_gate_refuses_untrusted_repo_during_land_and_verify() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "untrusted-lane", "u.txt", "blocked\n", &base);
+
+        crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo, "untrusted-lane", "main", oid);
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("harness policy gate must refuse untrusted repo");
+        assert!(
+            matches!(err, LandError::Failed { .. }),
+            "expected Failed from policy gate refusal, got {err:?}"
+        );
+        crate::test_support::trust_repo(repo);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "target branch must not move when policy gate refuses"
+        );
+    }
+
+    #[test]
+    fn acquire_batch_ticket_honors_cancel_while_waiting_for_held_ticket() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_canceled = make_branch_commit(repo, "c-hot", "hot.txt", "c\n", &base);
+        let oid_clean = make_branch_commit(repo, "ok-lane", "ok.txt", "ok\n", &base);
+
+        let store = LandTicketStore::for_repo(repo).unwrap();
+        let mut held = store
+            .acquire(
+                repo,
+                "main",
+                &["hot.txt".into()],
+                false,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                None,
+            )
+            .unwrap();
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+            window: Duration::from_millis(80),
+            ..LandQueueConfig::default()
+        }));
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
+        req_canceled.hot_files = vec!["hot.txt".into()];
+        req_canceled.cancel = Some(Arc::clone(&cancel_flag));
+
+        let req_clean = LandRequest::new(repo, "ok-lane", "main", oid_clean);
+
+        let reg1 = Arc::clone(&registry);
+        let reg2 = Arc::clone(&registry);
+        let h_canceled = std::thread::spawn(move || reg1.submit(req_canceled));
+        let h_clean = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            reg2.submit(req_clean)
+        });
+
+        // Wait past the 80ms batch window so the batch enters acquire_batch_ticket,
+        // then cancel the blocked ticket waiter while `held` is still held.
+        std::thread::sleep(Duration::from_millis(160));
+        cancel_flag.store(true, Ordering::Release);
+
+        let canceled_res = h_canceled.join().unwrap();
+        assert!(
+            matches!(canceled_res, Err(LandError::Canceled)),
+            "canceled lane waiting on batch ticket must return Canceled, got {canceled_res:?}"
+        );
+
+        let clean_res = h_clean.join().unwrap().expect("non-canceled sibling lands");
+        assert!(!clean_res.already_landed);
+        held.release();
+    }
+
+    #[test]
+    fn conflict_creates_proposal_and_subsequent_land_drops_proposal() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_ours = make_branch_commit(repo, "ours-lane", "shared.txt", "ours\n", &base);
+        let oid_theirs = make_branch_commit(repo, "theirs-lane", "shared.txt", "theirs\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        registry
+            .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
+            .expect("first lane lands cleanly");
+
+        let conflict_res = registry
+            .submit(LandRequest::new(
+                repo,
+                "theirs-lane",
+                "main",
+                &oid_theirs,
+            ))
+            .expect_err("conflicting lane must return Conflict");
+        assert!(matches!(conflict_res, LandError::Conflict { .. }));
+
+        let proposals = crate::engine::land_proposals::list_proposals(repo, Some("main")).unwrap();
+        assert_eq!(proposals.len(), 1, "conflict must create one proposal ref");
+        assert_eq!(proposals[0].source_commit_oid, oid_theirs);
+        let pkg = crate::engine::land_proposals::read_proposal(repo, "main", &oid_theirs)
+            .unwrap()
+            .expect("proposal readable");
+        assert_eq!(pkg.files.len(), 1);
+        assert_eq!(pkg.files[0].path, "shared.txt");
+
+        // Reset main (and its checked-out tree) back to base so theirs-lane lands cleanly
+        // and verify landing drops the proposal ref for oid_theirs.
+        git(repo, &["reset", "--hard", &base]);
+        let landed = registry
+            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .expect("clean re-submit lands");
+        assert!(!landed.already_landed);
+
+        let after_proposals =
+            crate::engine::land_proposals::list_proposals(repo, Some("main")).unwrap();
+        assert!(
+            after_proposals.is_empty(),
+            "landing must drop proposal ref for {oid_theirs}: {after_proposals:?}"
+        );
     }
 }

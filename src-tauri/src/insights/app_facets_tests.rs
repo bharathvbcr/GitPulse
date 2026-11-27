@@ -588,10 +588,11 @@ fn a_repository_asked_for_through_a_link_is_read_at_its_canonical_path() {
     );
 }
 
-/// The app runs an agent's read in the class the agent's own scan runs in
-/// (`waylode-mcp` is a background process), not at the UI's priority.
+/// The app runs an agent's read in the Reactive class (never Background, so
+/// background memory shedding and the background reserve do not starve it, and
+/// never Interactive).
 #[test]
-fn the_apps_reads_for_an_mcp_process_run_in_the_background_class() {
+fn the_apps_reads_for_an_mcp_process_run_in_the_reactive_class() {
     use crate::engine::process::spawn_log::classed_spawns_in;
     use crate::engine::worktree::status_reads::{self, StatusBackend};
     let farm = farm(2, false);
@@ -610,8 +611,8 @@ fn the_apps_reads_for_an_mcp_process_run_in_the_background_class() {
     for (argv, class) in worktree_classes {
         assert_eq!(
             class,
-            crate::engine::process::Admission::Background,
-            "{argv:?} ran at the UI's priority"
+            crate::engine::process::Admission::Reactive,
+            "{argv:?} ran in wrong admission class"
         );
     }
     let status_spawns: Vec<_> = farm
@@ -637,10 +638,61 @@ fn the_apps_reads_for_an_mcp_process_run_in_the_background_class() {
         assert_eq!(backend, StatusBackend::Gix);
         assert_eq!(
             class,
-            crate::engine::process::Admission::Background,
-            "in-process status read ran at the UI's priority"
+            crate::engine::process::Admission::Reactive,
+            "in-process status read ran in wrong admission class"
         );
     }
+}
+
+#[test]
+fn tracked_abandoned_slots_recover_when_stale_and_clean_cache_serves_during_saturation() {
+    use std::sync::atomic::AtomicBool;
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static TRACKER: AbandonedTracker = AbandonedTracker::new(&COUNT);
+    static RELEASED: AtomicBool = AtomicBool::new(false);
+
+    let wait = crate::test_support::coverage_relaxed(Duration::from_millis(50));
+    for _ in 0..MAX_ABANDONED {
+        serve_bounded_with_tracker(&TRACKER, Duration::from_secs(60), "/r".into(), wait, || {
+            crate::test_support::env::wait_until(Duration::from_secs(30), || {
+                RELEASED.load(Ordering::Acquire)
+            });
+            unscanned("/r".into(), "stand-in")
+        })
+        .expect("timed-out read returns unscanned");
+    }
+    assert_eq!(COUNT.load(Ordering::Acquire), MAX_ABANDONED);
+
+    // Before stale_after elapses, a 5th request is refused.
+    let refused =
+        serve_bounded_with_tracker(&TRACKER, Duration::from_secs(60), "/r".into(), wait, || {
+            unscanned("/r".into(), "ok")
+        });
+    assert!(refused.is_err());
+
+    // Once stale_after elapses (Duration::ZERO in test), stale slots are reclaimed and the
+    // tracker recovers without underflowing when the old threads later exit.
+    let recovered =
+        serve_bounded_with_tracker(&TRACKER, Duration::ZERO, "/r".into(), Duration::from_secs(2), || {
+            unscanned("/r".into(), "recovered")
+        })
+        .expect("stale abandoned slots must reclaim and recover");
+    assert!(recovered.not_scanned[0].reason.contains("recovered"));
+
+    RELEASED.store(true, Ordering::Release);
+    assert!(
+        crate::test_support::env::wait_until(Duration::from_secs(10), || {
+            TRACKER.slots.lock().unwrap().is_empty() && COUNT.load(Ordering::Acquire) == 0
+        }),
+        "abandoned count must settle cleanly to 0 without underflow"
+    );
+
+    // Verify clean cached facets are served when fresh, and positives are never cached.
+    let farm = farm(1, false);
+    let clean = ask(&farm, &CollisionMemo::new(MEMO_TTL));
+    remember_clean_facets(&farm.repo, &clean);
+    let cached = cached_clean_facets(&farm.repo, APP_TTL).expect("clean facets cached");
+    assert_eq!(cached.repo, farm.repo);
 }
 
 /// Status reads (subprocesses or in-process `gix`) started anywhere in the

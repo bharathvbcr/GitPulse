@@ -36,7 +36,8 @@ pub const UNVERIFIED_HOST_REASON: &str =
     "Could not check an older terminal host for this session; it may still be running there.";
 
 /// Maximum rows kept on disk and in memory so the ledger stays strictly bounded.
-pub const MAX_LEDGER_ROWS: usize = 64;
+/// Must be at least `super::MAX_PTY_SESSIONS` so live sessions are never squeezed.
+pub const MAX_LEDGER_ROWS: usize = 256;
 /// Maximum byte length accepted for one JSONL line before treating it as corrupt.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Maximum length retained when preserving a corrupt raw line across unrelated writes.
@@ -1805,7 +1806,8 @@ fn enforce_bound(entries: &mut Vec<Entry>) -> Vec<Entry> {
             evicted.push(entries.remove(pos));
             continue;
         }
-        evicted.push(entries.remove(0));
+        // Never evict live `Running` sessions even if active count exceeds MAX_LEDGER_ROWS.
+        break;
     }
     evicted
 }
@@ -2234,15 +2236,11 @@ mod tests {
             0
         );
 
-        // Exceeding MAX_LEDGER_ROWS never lets stored line count surpass MAX_LEDGER_ROWS.
+        // Exceeding MAX_LEDGER_ROWS evicts finished rows so stored line count stays at MAX_LEDGER_ROWS.
         for i in 0..(MAX_LEDGER_ROWS + 15) {
-            reloaded.record_spawn(spawn_spec(
-                &format!("term-bound-{i}"),
-                "claude",
-                Some(UUID_1),
-                &repo,
-                None,
-            ));
+            let id = format!("term-bound-{i}");
+            reloaded.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), &repo, None));
+            exit_facts(&reloaded, &id, false, Some(0), None, None, true);
         }
         let line_count = fs::read_to_string(&ledger_path).unwrap().lines().count();
         assert_eq!(line_count, MAX_LEDGER_ROWS);
@@ -2372,13 +2370,9 @@ mod tests {
         let ledger = SessionLedger::open(&ledger_path);
         let extra = 7;
         for i in 0..(MAX_LEDGER_ROWS + extra) {
-            ledger.record_spawn(spawn_spec(
-                &format!("term-arch-{i}"),
-                "claude",
-                Some(UUID_1),
-                dir.path(),
-                None,
-            ));
+            let id = format!("term-arch-{i}");
+            ledger.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), dir.path(), None));
+            exit_facts(&ledger, &id, false, Some(0), None, None, true);
         }
         assert_eq!(
             fs::read_to_string(&ledger_path).unwrap().lines().count(),
@@ -2782,6 +2776,34 @@ mod tests {
                 .all(|(_, s, _)| *s != SessionEndState::Unreadable),
             "the corrupt line went first"
         );
+    }
+
+    #[test]
+    fn ledger_bound_exceeds_max_pty_sessions_and_never_evicts_running_rows() {
+        const { assert!(MAX_LEDGER_ROWS >= crate::terminal::MAX_PTY_SESSIONS) };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE));
+        let mut running_ids = Vec::new();
+        for i in 0..(MAX_LEDGER_ROWS + 5) {
+            let term_id = format!("running-{i}");
+            let row_id = ledger.record_spawn(spawn_spec(
+                &term_id,
+                "claude",
+                Some(UUID_1),
+                dir.path(),
+                None,
+            ));
+            running_ids.push(row_id);
+        }
+        for row_id in &running_ids {
+            assert_eq!(
+                state_of(&ledger, row_id),
+                (SessionEndState::Running, false),
+                "Running row {row_id} must never be evicted"
+            );
+        }
+        assert_eq!(ledger.raw_states().len(), MAX_LEDGER_ROWS + 5);
     }
 
     #[test]

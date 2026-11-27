@@ -796,3 +796,71 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
         ]
     );
 }
+
+#[test]
+fn coinstalled_devmap_mcp_auto_injects_waylode_mcp_no_devmap_env() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![
+        ("/fake/bin/claude", false, NOT_FOUND),
+        ("/fake/bin/codex", false, NOT_FOUND),
+    ]);
+    runner.get.borrow_mut().extend([
+        (
+            "/fake/bin/claude".to_string(),
+            "devmap".to_string(),
+            true,
+            "devmap:\n  Command: /usr/local/bin/devmap\n".to_string(),
+        ),
+        (
+            "/fake/bin/codex".to_string(),
+            "devmap".to_string(),
+            true,
+            "{\"name\":\"devmap\",\"transport\":{\"type\":\"stdio\",\"command\":\"/usr/local/bin/devmap\"}}".to_string(),
+        ),
+    ]);
+    let out = apply(&env(&fx, &runner, &both));
+    let mcp = fx.bundle.join("waylode-mcp").to_string_lossy().into_owned();
+    let to_strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        runner.adds(),
+        vec![
+            (
+                "/fake/bin/claude".to_string(),
+                to_strings(&[
+                    "mcp",
+                    "add",
+                    "--scope",
+                    "user",
+                    "waylode",
+                    "-e",
+                    "WAYLODE_MCP_NO_DEVMAP=1",
+                    "--",
+                    &mcp
+                ])
+            ),
+            (
+                "/fake/bin/codex".to_string(),
+                to_strings(&[
+                    "mcp",
+                    "add",
+                    "waylode",
+                    "--env",
+                    "WAYLODE_MCP_NO_DEVMAP=1",
+                    "--",
+                    &mcp
+                ])
+            ),
+        ]
+    );
+    assert!(action(&out.plan, "register:claude")
+        .target
+        .contains("WAYLODE_MCP_NO_DEVMAP=1"));
+    assert!(action(&out.plan, "register:codex")
+        .target
+        .contains("WAYLODE_MCP_NO_DEVMAP=1"));
+    assert_eq!(
+        shell_quote("bad;id$(rm)"),
+        "'bad;id$(rm)'",
+        "shell_quote must single-quote shell metacharacters"
+    );
+}
