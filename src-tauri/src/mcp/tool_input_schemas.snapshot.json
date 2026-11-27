@@ -666,6 +666,97 @@
     ],
     "type": "object"
   },
+  "waylode_agent_handoff": {
+    "additionalProperties": false,
+    "properties": {
+      "acceptance": {
+        "description": "What the receiver must show for the work to count as done (required: at least one criterion) (each item at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "branch": {
+        "description": "Branch the work belongs on (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "files": {
+        "description": "Repository-relative files the work concerns; with include_uncommitted, each is added to the snapshot even if untracked (each item at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "from_peer": {
+        "description": "Sender peer or agent identifier handing the work off (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "handoff_id": {
+        "description": "Optional handoff id (1-64 ASCII letters, digits, '-' or '_'; generated when omitted). A handoff id is used once (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "include_uncommitted": {
+        "description": "Share the sender's tracked changes plus the named files as a commit under refs/waylode/handoffs/<handoff_id>, without touching the sender's index, worktree or branch (default false)",
+        "type": "boolean"
+      },
+      "notes": {
+        "description": "Free-form context for the receiver (at most 4096 bytes, UTF-8)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "steps": {
+        "description": "Suggested steps for the receiver (each item at most 8192 bytes, UTF-8)",
+        "items": {
+          "maxLength": 8192,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "task_id": {
+        "description": "Board task this handoff is for (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "One-line statement of the work being handed off (at most 200 bytes, UTF-8)",
+        "maxLength": 200,
+        "minLength": 1,
+        "type": "string"
+      },
+      "to_peer": {
+        "description": "Receiving peer selector (peer_id, provider_session_id, role, branch, or a bare provider when unambiguous) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "from_peer",
+      "to_peer",
+      "title"
+    ],
+    "type": "object"
+  },
   "waylode_agent_inbox": {
     "additionalProperties": false,
     "properties": {
@@ -884,6 +975,75 @@
     },
     "required": [
       "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_agent_result": {
+    "additionalProperties": false,
+    "properties": {
+      "branch": {
+        "description": "Branch holding the work (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "evidence": {
+        "description": "Commands run or checks made, one line each (each item at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "from_peer": {
+        "description": "Sender peer or agent identifier reporting the result (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "handoff_id": {
+        "description": "The handoff_id this answers, from the handoff message (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "head_oid": {
+        "description": "Full 40 or 64 digit commit id the work ends at (required for 'done') (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "status": {
+        "description": "How the handoff ended ('done', 'blocked', 'failed' or 'cancelled'). 'done' is accepted only with a head_oid that exists here and descends from the handoff's base_oid",
+        "enum": [
+          "done",
+          "blocked",
+          "failed",
+          "cancelled"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "summary": {
+        "description": "What was done or why it stopped (at most 4000 bytes, UTF-8)",
+        "maxLength": 4000,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "from_peer",
+      "handoff_id",
+      "status",
+      "summary"
     ],
     "type": "object"
   },

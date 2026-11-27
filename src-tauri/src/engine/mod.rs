@@ -11,6 +11,7 @@ pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;
 pub mod gix_status;
+pub mod handoff;
 pub mod land_proposals;
 pub mod land_queue;
 pub mod merge_tree;
