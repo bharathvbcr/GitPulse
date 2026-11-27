@@ -39,6 +39,7 @@
 
 <script lang="ts">
   import { onMount, tick, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import {
     PanelLeftClose,
@@ -78,6 +79,12 @@
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import LazyView from "./LazyView.svelte";
   import { explorerLens, setEditorLens, toggleBlameLens } from "../files/explorerLens";
+  import {
+    clearExplorerBrowseFolder,
+    explorerBrowseFolder,
+    isExplorerBrowseFolder,
+    syncBrowseFolderWithRepo,
+  } from "../files/explorerFolder";
   import { htmlViewModeRequest, matchHtmlViewMode } from "../files/htmlPreview";
   import { matchSvgViewMode, svgViewModeRequest } from "../files/svgPreview";
   import { sidebarExplorerDocked } from "../sidebar/layoutStore";
@@ -137,8 +144,11 @@
 
   let openTabs = $derived(tabState.tabs);
   let activeTabPath = $derived(tabState.active);
+  const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
+  const isBrowseFolder = $derived(browseFolderPath !== null);
+  const activeRoot = $derived(browseFolderPath ?? $currentRepoPath);
   /** The open file's document: its text, its one draft, and a refused save's conflict. */
-  const activeDoc = $derived(documentIn($openDocuments, $currentRepoPath, activeTabPath));
+  const activeDoc = $derived(documentIn($openDocuments, activeRoot, activeTabPath));
   /**
    * A reload of the open file (a status change, an agent edit, a refused save)
    * swaps the blob in place, so the viewer keeps its scroll, selection, find
@@ -152,7 +162,7 @@
   let activeTabDirty = $derived(activeDraft !== undefined);
   /** True when `path` carries a draft in the repository on screen; tracked when read in a template. */
   function isTabDirty(path: string): boolean {
-    return documentIn($openDocuments, $currentRepoPath, path)?.draft != null;
+    return documentIn($openDocuments, activeRoot, path)?.draft != null;
   }
   /** The same question, answered from the store as it is now (for state transitions, which must not wait for a render). */
   function isDirtyHere(path: string): boolean {
@@ -191,7 +201,7 @@
   let pathSegments = $derived.by(() => (activeTabPath ? activeTabPath.split("/") : []));
 
   let activeStatus = $derived.by(() => {
-    if (!activeTabPath) return null;
+    if (!activeTabPath || isBrowseFolder) return null;
     return $repoStore.statuses.find((s) => s.path === activeTabPath) ?? null;
   });
 
@@ -210,6 +220,7 @@
     // Open tabs outlive this component (the cache, then storage), so they are
     // claimed in the store whether or not they are on screen.
     claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+    if (isExplorerBrowseFolder(repo)) return;
     savePersistedEditorTabs(repo, {
       tabs: tabState.tabs.map((tab) => ({ path: tab.path, preview: tab.preview })),
       active: tabState.active,
@@ -356,6 +367,9 @@
     // when it settles.
     const repo = hydratedRepo;
     if (!repo || !path) throw new Error("No active file to save");
+    if (isExplorerBrowseFolder(repo)) {
+      throw new Error("Browsed folders are read-only");
+    }
     const repositoryChanged = () => {
       if ($repoStore.currentPath !== repo) {
         throw new Error("Repository changed before save; the editor draft was kept");
@@ -564,9 +578,25 @@
     }
   }
 
+  async function openOtherRepo(repoRoot: string, relativePath: string | null) {
+    clearExplorerBrowseFolder();
+    const opened = await repoStore.openRepo(repoRoot);
+    if (!opened) return;
+    if (relativePath) {
+      repoStore.selectFilePath(relativePath);
+    }
+  }
+
   $effect(() => {
     const repo = $currentRepoPath;
+    untrack(() => syncBrowseFolderWithRepo(repo));
+  });
+
+  $effect(() => {
+    const repo = activeRoot;
     if (repo === hydratedRepo) return;
+    const prevRepo = hydratedRepo;
+    const prevWasBrowse = prevRepo !== null && prevRepo !== $currentRepoPath;
     if (hydratedRepo) untrack(() => persistTabs(hydratedRepo));
     viewerLease?.release();
     hydratedRepo = repo;
@@ -580,8 +610,19 @@
       prevLoadKey = "";
       return;
     }
+    const browsingNow = isExplorerBrowseFolder(repo);
+    if (browsingNow && untrack(() => $explorerLens.lens === "blame")) {
+      setEditorLens("edit");
+    }
+    // When switching directly from a repository into browse mode while this
+    // viewer is already mounted, keep the stale repo selection from being
+    // re-applied against the plain folder. A fresh mount (prevRepo === null)
+    // keeps `""` so a file chosen from SidebarExplorerPane opens immediately.
+    if (browsingNow && prevRepo !== null) {
+      lastAppliedStoreFile = get(repoStore).selectedFilePath ?? "";
+    }
     let cached = tabCache.get(repo);
-    if (!cached) {
+    if (!cached && !browsingNow) {
       const disk = loadPersistedEditorTabs(repo);
       if (disk && disk.tabs.length > 0) {
         cached = {
@@ -605,6 +646,12 @@
       }
       // Tabs restored from storage are open before any mutation announces them.
       claimDocuments(repo, HOLDER, tabState.tabs.map((tab) => tab.path));
+      // Leaving a read-only browse folder restores the repository's own active tab
+      // so a browse-only file name does not try to load inside the Git repository.
+      if (prevWasBrowse && !browsingNow) {
+        lastAppliedStoreFile = tabState.active ?? "";
+        repoStore.selectFilePath(tabState.active);
+      }
     });
     prevLoadKey = "";
   });
@@ -637,7 +684,7 @@
   const pinAsk = $derived($pinRequest);
   $effect(() => {
     const ask = pinAsk;
-    const repo = $currentRepoPath;
+    const repo = activeRoot;
     if (!ask || !repo) return;
     untrack(() => {
       if (hydratedRepo !== repo || !consumePin(repo, ask.path)) return;
@@ -686,7 +733,7 @@
   // loaded and drops it once no host shows it. Declared before the read below,
   // which needs the hold in place.
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = activeRoot;
     const path = tabState.active;
     if (!repo || !path) return;
     return holdDocument(repo, path, HOLDER);
@@ -696,7 +743,7 @@
   // terminal split, which this page's own handlers never see.
   $effect(() => {
     const docs = $openDocuments;
-    const repo = $currentRepoPath;
+    const repo = activeRoot;
     const tabs = tabState.tabs;
     if (!repo) return;
     untrack(() => {
@@ -711,10 +758,12 @@
   });
 
   const activeStatusCode = $derived(
-    tabState.active ? ($repoStore.statuses.find((s) => s.path === tabState.active)?.status_code ?? "") : "",
+    tabState.active && !isBrowseFolder
+      ? ($repoStore.statuses.find((s) => s.path === tabState.active)?.status_code ?? "")
+      : "",
   );
   $effect(() => {
-    const repo = $currentRepoPath;
+    const repo = activeRoot;
     const path = tabState.active;
     const code = activeStatusCode;
     const key = `${repo ?? ""}\u0000${path ?? ""}\u0000${code}`;
@@ -845,7 +894,7 @@
         {#each openTabs as tab (tab.path)}
           {@const isActive = tab.path === activeTabPath}
           {@const tabDirty = isTabDirty(tab.path)}
-          {@const tabKind = classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
+          {@const tabKind = isBrowseFolder ? "clean" : classifyFileChange($repoStore.statuses.find((s) => s.path === tab.path))}
           <div
             role="tab"
             data-editor-tab={tab.path}
@@ -996,6 +1045,7 @@
           <Copy size={12} />
         </button>
 
+        {#if !isBrowseFolder}
         <button
           type="button"
           onclick={openActiveInDefaultApp}
@@ -1035,6 +1085,11 @@
           <GitCommit size={11} />
           <span>Blame</span>
         </button>
+        {:else}
+        <span class="px-1.5 py-0.5 rounded bg-surface border border-edge text-micro text-textMuted" data-testid="file-viewer-readonly-badge">
+          Read-only folder
+        </span>
+        {/if}
       </div>
     </div>
   {/if}
@@ -1045,6 +1100,8 @@
       revealRequest={$treeRevealRequest}
       onSelectFile={(path) => previewFile(path)}
       onPinFile={(path) => pinFile(path)}
+      onOpenRepo={openOtherRepo}
+      supportsBrowseFolder={true}
     />
   {/snippet}
 
@@ -1098,6 +1155,8 @@
           <MediaViewer
             filePath={activeTabPath}
             blob={activeBlob}
+            repoPath={activeRoot}
+            readOnly={isBrowseFolder}
             draftContent={activeDraft?.content ?? null}
             dirty={activeTabDirty}
             onSave={(newContent) => saveDraft(activeTabPath, newContent)}

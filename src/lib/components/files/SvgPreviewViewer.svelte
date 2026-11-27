@@ -26,6 +26,7 @@
     FileImage,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
+  import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { observeResize } from "../../dom/observeResize";
   import { openInDefaultApp } from "../../desktop/openInShell";
@@ -74,6 +75,7 @@
     filePath,
     blob,
     repoPathOverride = null,
+    readOnly = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -95,6 +97,7 @@
       eol?: LineEnding | null;
     };
     repoPathOverride?: string | null;
+    readOnly?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -105,7 +108,8 @@
   } = $props();
 
   const repoPath = $derived(repoPathOverride ?? $currentRepoPath);
-  const extracted = $derived(extractSvgBlobText(blob));
+  const extractedRaw = $derived(extractSvgBlobText(blob));
+  const extracted = $derived(readOnly ? { ...extractedRaw, fromBase64: true } : extractedRaw);
   const sourceContent = $derived(extracted.text);
   const rawContent = $derived(draftContent ?? sourceContent);
 
@@ -367,6 +371,9 @@
       { repoPath: repo, filePath: file },
       async (r, p) => {
         try {
+          if (isExplorerBrowseFolder(r)) {
+            return await getFolderFileBlob(r, p, false);
+          }
           return await invoke<FileBlob>("cmd_get_file_blob", {
             repoPath: r,
             filePath: p,
@@ -1111,10 +1118,12 @@
               <Code size={12} />
               <span>Open Code</span>
             </button>
+            {#if !readOnly}
             <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={openExternally}>
               <ExternalLink size={12} />
               <span>Open in app</span>
             </button>
+            {/if}
           </div>
         </div>
       {:else if effectiveParseError}
@@ -1373,6 +1382,7 @@
             {/if}
           </button>
 
+          {#if !readOnly}
           <button
             type="button"
             onclick={openExternally}
@@ -1386,6 +1396,7 @@
             <ExternalLink size={11} />
             <span class="hidden @3xl/svgview:inline">Open in app</span>
           </button>
+          {/if}
         </div>
       </div>
     </div>

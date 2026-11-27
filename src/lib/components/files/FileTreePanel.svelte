@@ -4,11 +4,15 @@
   import { rowHeight } from "../../ui/density";
   import { currentRepoPath, repoStore, type FileStatus } from "../../stores/repoStore";
   import { currentHeadTip } from "../../stores/headTip";
-  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import { listFolderFiles, listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import {
+    AlertCircle,
+    ArrowLeft,
     ChevronDown,
     ChevronRight,
+    CornerDownLeft,
     Folder,
+    FolderGit2,
     FolderOpen,
     Search,
     FilePlus,
@@ -44,8 +48,22 @@
     parentDirectoryRowIndex,
     type FileRow,
   } from "../../files/fileTree";
-  import { filterPathsByFileQuery, parseFileQuery } from "../../files/fileQuery";
-  import { REVEAL_TTL_MS } from "../../files/revealRequests";
+  import {
+    classifyExplorerPathInput,
+    filterPathsByFileQuery,
+    parseFileQuery,
+  } from "../../files/fileQuery";
+  import {
+    clearExplorerBrowseFolder,
+    explorerBrowseFolder,
+    resolvePathTarget,
+    setExplorerBrowseFolder,
+    syncBrowseFolderWithRepo,
+    type ResolvedPathTarget,
+  } from "../../files/explorerFolder";
+  import { displayName, isCaseInsensitiveFs, sameRepo } from "../../repos/paths";
+  import { requestPin } from "../../files/pinRequests";
+  import { requestReveal, requestTreeReveal, REVEAL_TTL_MS } from "../../files/revealRequests";
   import { consumeSearchFocus, explorerLens, showExplorerRail, type ExplorerRail } from "../../files/explorerLens";
   import {
     CONTENTS_TOGGLE_LABEL,
@@ -92,6 +110,8 @@
     repoPath = null,
     onSelectFile,
     onPinFile,
+    onOpenRepo,
+    supportsBrowseFolder = false,
     selectedFile = null,
     revealRequest = null,
     contentQuery = $bindable(""),
@@ -102,6 +122,10 @@
     repoPath?: string | null;
     onSelectFile?: (path: string) => void;
     onPinFile?: (path: string) => void;
+    /** Optional callback for switching to another Git repository (e.g. pasted external repo path). */
+    onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
+    /** True when the host opens files from `$explorerBrowseFolder` itself (e.g. FileViewer / SidebarExplorerPane). */
+    supportsBrowseFolder?: boolean;
     selectedFile?: string | null;
     /**
      * A directory the surrounding view wants brought into view — the file
@@ -119,8 +143,11 @@
   } = $props();
 
   const EMPTY_STATUSES: readonly FileStatus[] = [];
-  const effectiveRepoPath = $derived(repoPath ?? $currentRepoPath);
+  const baseRepoPath = $derived(repoPath ?? $currentRepoPath);
   const isOverrideRepo = $derived(Boolean(repoPath && repoPath !== $currentRepoPath));
+  const activeBrowseFolder = $derived(!isOverrideRepo ? $explorerBrowseFolder : null);
+  const isBrowseFolder = $derived(activeBrowseFolder !== null);
+  const effectiveRepoPath = $derived(activeBrowseFolder?.folderPath ?? baseRepoPath);
 
   let ROW_HEIGHT = $derived(rowHeight("fileTree", $densityStore));
   const OVERSCAN = 12;
@@ -205,9 +232,26 @@
   }
 
   function selectMode(next: ExplorerRail) {
+    if (next === "search" && isBrowseFolder) return;
     showExplorerRail(next);
     void tick().then(() => fieldEl?.focus());
   }
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => {
+      pathOpenGuard?.cancel();
+      pathOpenGuard = null;
+      pathOpening = false;
+      syncBrowseFolderWithRepo(repo);
+    });
+  });
+
+  $effect(() => {
+    if (isBrowseFolder && contentMode) {
+      showExplorerRail("files");
+    }
+  });
 
   function handleFieldKeydown(e: KeyboardEvent) {
     if (contentMode) {
@@ -226,6 +270,11 @@
       }
       // The tree is hidden in Contents mode: its arrow keys would move a
       // selection nobody can see, and the field's own caret keys stay put.
+      return;
+    }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitNameSearch();
       return;
     }
     handleKeydown(e);
@@ -253,7 +302,7 @@
   // the same array does not notify, so everything below recomputes on a status
   // change and not on a file click, a loading flag or a background tab.
   const statuses = $derived($repoStore.statuses);
-  const effectiveStatuses = $derived(isOverrideRepo ? EMPTY_STATUSES : statuses);
+  const effectiveStatuses = $derived(isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES : statuses);
 
   let statusMap = $derived.by(() => {
     const map = new Map<string, FileStatus>();
@@ -275,7 +324,303 @@
 
   let dirtyDirs = $derived.by(() => dirtyAncestorCounts(effectiveStatuses.map((s) => s.path)));
 
-  let parsedQuery = $derived.by(() => parseFileQuery(debouncedQuery));
+  const pathIntent = $derived(contentMode ? null : classifyExplorerPathInput(query, effectiveRepoPath));
+  const externalPathIntent = $derived(pathIntent?.kind === "external" ? pathIntent : null);
+  let parsedQuery = $derived.by(() => parseFileQuery(debouncedQuery, effectiveRepoPath));
+
+  let pathProbe = $state<{
+    rawPath: string;
+    status: "loading" | "resolved" | "error";
+    target: ResolvedPathTarget | null;
+    error: string | null;
+  } | null>(null);
+  let pathProbeGuard: AsyncGuard | null = null;
+  let pathOpenGuard: AsyncGuard | null = null;
+  let pathOpening = $state(false);
+  let pathActionError = $state<string | null>(null);
+
+  function exitBrowseFolder() {
+    pathOpenGuard?.cancel();
+    pathOpenGuard = null;
+    pathOpening = false;
+    inflight?.cancel();
+    clearExplorerBrowseFolder();
+  }
+
+  $effect(() => {
+    const intent = externalPathIntent;
+    const base = effectiveRepoPath;
+    pathProbeGuard?.cancel();
+    pathProbeGuard = null;
+    if (!intent) {
+      untrack(() => {
+        pathProbe = null;
+        pathActionError = null;
+      });
+      return;
+    }
+    const guard = createAsyncGuard();
+    pathProbeGuard = guard;
+    const raw = intent.rawPath;
+    untrack(() => {
+      pathActionError = null;
+      pathProbe = { rawPath: raw, status: "loading", target: null, error: null };
+    });
+    const timer = window.setTimeout(() => {
+      void resolvePathTarget(raw, base).then(
+        (target) => {
+          if (!guard.isLive()) return;
+          pathProbe = { rawPath: raw, status: "resolved", target, error: null };
+        },
+        (err: unknown) => {
+          if (!guard.isLive()) return;
+          pathProbe = { rawPath: raw, status: "error", target: null, error: formatError(err) };
+        },
+      );
+    }, 160);
+    return () => {
+      window.clearTimeout(timer);
+      guard.cancel();
+    };
+  });
+
+  const externalTarget = $derived(
+    externalPathIntent && pathProbe?.rawPath === externalPathIntent.rawPath ? pathProbe : null,
+  );
+  const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+
+  function openDirectoryInTree(dirPath: string) {
+    const clean = dirPath.replace(/^\/+|\/+$/g, "");
+    if (!clean) return;
+    const next = { ...collapsed };
+    for (const dir of [...ancestorsOf(clean), clean]) next[dir] = false;
+    collapsed = next;
+    locatePath = clean;
+  }
+
+  async function openFolderBrowse(
+    folderPath: string,
+    fileName: string | null,
+    line: number | null,
+    column: number | null,
+    guard: AsyncGuard,
+    originRepo: string | null,
+  ) {
+    if (!isOverrideRepo) inflight?.cancel();
+    const listing = await listFolderFiles(folderPath);
+    if (!guard.isLive() || $currentRepoPath !== originRepo) return;
+    if (!isOverrideRepo) {
+      files = listing.files;
+      listedRepo = listing.folderPath;
+      hasLoaded = true;
+      errorMsg = null;
+    }
+    // Clear any stale Git-repo file selection unconditionally before entering
+    // browse mode so FileViewer never loads the old repo's file or treats a
+    // same-basename target file (e.g. README.md) as an unchanged selection.
+    repoStore.selectFilePath(null);
+    setExplorerBrowseFolder({
+      folderPath: listing.folderPath,
+      sourceRepoPath: originRepo,
+      truncated: listing.truncated,
+    });
+    clearNames();
+    await tick();
+    if (!guard.isLive() || $currentRepoPath !== originRepo) return;
+    if (!supportsBrowseFolder || isOverrideRepo) {
+      if (fileName) {
+        if (line !== null) requestReveal(fileName, line, column);
+        repoStore.selectFilePath(fileName);
+      }
+      repoStore.setActiveTab("code", "explorer");
+      return;
+    }
+    if (fileName) {
+      if (line !== null) requestReveal(fileName, line, column);
+      chooseFile(fileName);
+    }
+  }
+
+  async function openGitRepoTarget(
+    repoRoot: string,
+    relativePath: string | null,
+    isDir: boolean,
+    line: number | null,
+    column: number | null,
+    guard: AsyncGuard,
+  ) {
+    clearExplorerBrowseFolder();
+    clearNames();
+    if (!isDir && relativePath && line !== null) {
+      requestReveal(relativePath, line, column);
+    }
+    if (typeof onOpenRepo === "function") {
+      await onOpenRepo(repoRoot, isDir ? null : relativePath);
+      if (guard.isLive() && isDir && relativePath) {
+        requestTreeReveal(relativePath);
+      }
+      return;
+    }
+    const opened = await repoStore.openRepo(repoRoot);
+    if (!opened || !guard.isLive()) return;
+    if (!isDir && relativePath) {
+      repoStore.selectFilePath(relativePath);
+      repoStore.setActiveTab("code", "explorer");
+    } else if (isDir && relativePath) {
+      requestTreeReveal(relativePath);
+      repoStore.setActiveTab("code", "explorer");
+    }
+  }
+
+  async function submitExternalPath(overrideFolder?: string | null) {
+    const intent = externalPathIntent;
+    if (!intent && !overrideFolder) return;
+    pathOpenGuard?.cancel();
+    const guard = createAsyncGuard();
+    pathOpenGuard = guard;
+    const originRepo = $currentRepoPath;
+    pathOpening = true;
+    pathActionError = null;
+    try {
+      if (overrideFolder) {
+        await openFolderBrowse(overrideFolder, null, null, null, guard, originRepo);
+        return;
+      }
+      if (!intent) return;
+      const target =
+        pathProbe?.rawPath === intent.rawPath &&
+        pathProbe.status === "resolved" &&
+        pathProbe.target
+          ? pathProbe.target
+          : await resolvePathTarget(intent.rawPath, effectiveRepoPath);
+      if (!guard.isLive() || $currentRepoPath !== originRepo) return;
+      pathProbe = { rawPath: intent.rawPath, status: "resolved", target, error: null };
+
+      if (!target.exists) {
+        pathActionError = "Path not found";
+        return;
+      }
+
+      if (target.gitRoot) {
+        const inBaseRepo =
+          baseRepoPath !== null &&
+          sameRepo(target.gitRoot, baseRepoPath, pathOpts);
+        if (inBaseRepo) {
+          if (isBrowseFolder) clearExplorerBrowseFolder();
+          clearNames();
+          await tick();
+          if (!guard.isLive() || $currentRepoPath !== originRepo) return;
+          if (target.targetKind === "file" && target.relativeToGitRoot) {
+            if (intent.line !== null) {
+              requestReveal(target.relativeToGitRoot, intent.line, intent.column);
+            }
+            chooseFile(target.relativeToGitRoot);
+          } else if (target.targetKind === "directory" && target.relativeToGitRoot) {
+            openDirectoryInTree(target.relativeToGitRoot);
+          }
+          return;
+        }
+        await openGitRepoTarget(
+          target.gitRoot,
+          target.relativeToGitRoot,
+          target.targetKind === "directory",
+          intent.line,
+          intent.column,
+          guard,
+        );
+        return;
+      }
+
+      if (!target.folderPath) {
+        pathActionError = "This path cannot be opened as a folder.";
+        return;
+      }
+      await openFolderBrowse(
+        target.folderPath,
+        target.targetKind === "file" ? target.fileName : null,
+        intent.line,
+        intent.column,
+        guard,
+        originRepo,
+      );
+    } catch (err: unknown) {
+      if (guard.isLive()) {
+        pathActionError = formatError(err);
+      }
+    } finally {
+      if (pathOpenGuard === guard) {
+        pathOpenGuard = null;
+        pathOpening = false;
+      }
+    }
+  }
+
+  function findExactListedFile(relativePath: string): string | null {
+    if (!relativePath) return null;
+    if (listedPaths.includes(relativePath)) return relativePath;
+    if (pathOpts.caseInsensitive) {
+      const lower = relativePath.toLowerCase();
+      return listedPaths.find((candidate) => candidate.toLowerCase() === lower) ?? null;
+    }
+    return null;
+  }
+
+  function findExactListedDir(relativePath: string): string | null {
+    const clean = relativePath.replace(/^\/+|\/+$/g, "");
+    if (!clean) return null;
+    const prefix = `${clean}/`;
+    const match = listedPaths.find((candidate) =>
+      pathOpts.caseInsensitive
+        ? candidate.toLowerCase().startsWith(prefix.toLowerCase())
+        : candidate.startsWith(prefix),
+    );
+    if (!match) return null;
+    return match.slice(0, clean.length);
+  }
+
+  function submitNameSearch() {
+    if (externalPathIntent) {
+      void submitExternalPath();
+      return;
+    }
+    if (query !== debouncedQuery) {
+      applyQuery.cancel();
+      debouncedQuery = query;
+    }
+    if (pathIntent?.kind === "in-root" && pathIntent.relativePath !== null) {
+      const exactFile = findExactListedFile(pathIntent.relativePath);
+      if (exactFile) {
+        if (pathIntent.line !== null) {
+          requestReveal(exactFile, pathIntent.line, pathIntent.column);
+        }
+        clearNames();
+        chooseFile(exactFile);
+        return;
+      }
+      const exactDir = findExactListedDir(pathIntent.relativePath);
+      if (exactDir) {
+        clearNames();
+        openDirectoryInTree(exactDir);
+        return;
+      }
+    }
+    if (selectedIndex >= 0 && selectedIndex < rows.length) {
+      rowAction(rows[selectedIndex]);
+      return;
+    }
+    const immediateQuery = parseFileQuery(query, effectiveRepoPath);
+    const immediateMatches = filterPathsByFileQuery(listedPaths, immediateQuery).paths;
+    if (immediateMatches.length === 1) {
+      if (pathIntent?.line != null) {
+        requestReveal(immediateMatches[0], pathIntent.line, pathIntent.column);
+      }
+      chooseFile(immediateMatches[0]);
+      return;
+    }
+    if (rows.length === 1) {
+      rowAction(rows[0]);
+    }
+  }
 
   // Available extensions in current repo for quick filter chips
   let availableExts = $derived.by(() => {
@@ -299,11 +644,11 @@
    * back (this panel's own create, move and delete) or is retrying a failure.
    * Everything else lets the shared listing decide whether it is still current.
    */
-  async function loadFiles(repo: string, force = false) {
+  async function loadFiles(repo: string, force = false, folderMode = false) {
     inflight?.cancel();
     const guard = createAsyncGuard();
     inflight = guard;
-    const held = force ? null : peekRepoListing(repo);
+    const held = force || folderMode ? null : peekRepoListing(repo);
     if (held) {
       // Re-entering the view with nothing changed: no call, and no blank frame.
       files = held;
@@ -320,11 +665,30 @@
     isLoading = true;
     errorMsg = null;
     try {
-      const list = await listRepoFiles(repo, { force });
-      if (!guard.isLive()) return;
-      files = list;
-      listedRepo = repo;
-      hasLoaded = true;
+      if (folderMode) {
+        const listing = await listFolderFiles(repo);
+        if (!guard.isLive()) return;
+        files = listing.files;
+        listedRepo = listing.folderPath;
+        hasLoaded = true;
+        if (
+          activeBrowseFolder &&
+          (activeBrowseFolder.folderPath !== listing.folderPath ||
+            activeBrowseFolder.truncated !== listing.truncated)
+        ) {
+          setExplorerBrowseFolder({
+            ...activeBrowseFolder,
+            folderPath: listing.folderPath,
+            truncated: listing.truncated,
+          });
+        }
+      } else {
+        const list = await listRepoFiles(repo, { force });
+        if (!guard.isLive()) return;
+        files = list;
+        listedRepo = repo;
+        hasLoaded = true;
+      }
     } catch (err: unknown) {
       if (!guard.isLive()) return;
       // The rows of an earlier successful listing stay; the banner says they
@@ -337,7 +701,10 @@
   }
 
   $effect(() => {
-    return () => inflight?.cancel();
+    return () => {
+      inflight?.cancel();
+      pathOpenGuard?.cancel();
+    };
   });
 
   // `$repoStore.x` inside an effect tracks the whole store, and the store
@@ -346,7 +713,7 @@
   // (see `currentHeadTip`) compare by value, so the listing below reloads only
   // when the repository, the set of dirty paths, or HEAD changes.
   const repoStatusKey = $derived(statusPathKey(statuses));
-  const statusMembership = $derived(isOverrideRepo ? "" : repoStatusKey);
+  const statusMembership = $derived(isOverrideRepo || isBrowseFolder ? "" : repoStatusKey);
 
   // A new repository starts with every folder expanded again.
   $effect(() => {
@@ -358,6 +725,7 @@
   // the effect above.
   $effect(() => {
     const repo = effectiveRepoPath;
+    const folderMode = isBrowseFolder;
     void statusMembership;
     void $currentHeadTip;
     untrack(() => {
@@ -371,7 +739,11 @@
         selectedIndex = -1;
         return;
       }
-      void loadFiles(repo);
+      if (folderMode && repo === listedRepo && hasLoaded && !errorMsg) {
+        inflight?.cancel();
+        return;
+      }
+      void loadFiles(repo, false, folderMode);
     });
   });
 
@@ -427,7 +799,7 @@
    * field it wraps into the space it has, and it steps aside as soon as there
    * is a query to look at.
    */
-  const QUERY_SYNTAX = "name · *.ts glob · /regex/ · ~fuzzy · is:staged";
+  const QUERY_SYNTAX = "name · /path/to/file · *.ts glob · /regex/ · ~fuzzy · is:staged";
 
   /**
    * `mark` is the same letter the row badges use, so the chip that filters to
@@ -518,6 +890,11 @@
   }
 
   function chooseFile(path: string) {
+    if (isBrowseFolder && !supportsBrowseFolder) {
+      repoStore.selectFilePath(path);
+      repoStore.setActiveTab("code", "explorer");
+      return;
+    }
     if (typeof onSelectFile === "function") {
       onSelectFile(path);
     } else {
@@ -530,7 +907,10 @@
       consumeReveal(path);
     }
     requestHtmlViewMode(effectiveRepoPath, path, mode);
-    if (typeof onSelectFile === "function") {
+    if (isBrowseFolder && !supportsBrowseFolder) {
+      repoStore.selectFilePath(path);
+      repoStore.setActiveTab("code", "explorer");
+    } else if (typeof onSelectFile === "function") {
       onSelectFile(path);
     } else {
       repoStore.selectFilePath(path);
@@ -544,7 +924,10 @@
       consumeReveal(path);
     }
     requestSvgViewMode(effectiveRepoPath, path, mode);
-    if (typeof onSelectFile === "function") {
+    if (isBrowseFolder && !supportsBrowseFolder) {
+      repoStore.selectFilePath(path);
+      repoStore.setActiveTab("code", "explorer");
+    } else if (typeof onSelectFile === "function") {
       onSelectFile(path);
     } else {
       repoStore.selectFilePath(path);
@@ -563,6 +946,12 @@
   }
 
   function pinFile(path: string) {
+    if (isBrowseFolder && !supportsBrowseFolder) {
+      if (effectiveRepoPath) requestPin(effectiveRepoPath, path);
+      repoStore.selectFilePath(path);
+      repoStore.setActiveTab("code", "explorer");
+      return;
+    }
     if (typeof onPinFile === "function") {
       onPinFile(path);
     } else {
@@ -1088,6 +1477,7 @@
       </span>
     </div>
     <div class="flex items-center gap-0.5 shrink-0">
+      {#if !isBrowseFolder}
       <button
         type="button"
         onclick={() => createNewFile("")}
@@ -1108,6 +1498,7 @@
       >
         <FolderPlus size={13} />
       </button>
+      {/if}
       <button
         type="button"
         onclick={allCollapsed ? expandAll : collapseAll}
@@ -1135,6 +1526,38 @@
     </div>
     <ScrollCue target={explorerChrome} axis="x" />
   </div>
+
+  {#if activeBrowseFolder}
+    <div
+      data-testid="explorer-browse-banner"
+      class="mx-2 mt-1 px-2 py-1 rounded-lg border border-edge bg-surface/80 flex items-center justify-between gap-1.5 shrink-0 min-w-0"
+    >
+      <div class="flex items-center gap-1.5 min-w-0" title={activeBrowseFolder.folderPath}>
+        <FolderOpen size={12} class="text-warn shrink-0" />
+        <span class="font-medium text-textPrimary truncate">{displayName(activeBrowseFolder.folderPath)}</span>
+        <span class="px-1 py-0.2 rounded bg-background border border-edge text-micro text-textMuted shrink-0">Folder</span>
+        {#if activeBrowseFolder.truncated}
+          <span
+            class="px-1 py-0.2 rounded bg-warn/15 text-warn text-micro font-medium shrink-0"
+            title="Folder listing hit its file or depth limit; showing partial results"
+            data-testid="explorer-browse-truncated"
+          >Partial</span>
+        {/if}
+      </div>
+      {#if baseRepoPath}
+        <button
+          type="button"
+          data-testid="explorer-browse-back"
+          onclick={exitBrowseFolder}
+          class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-micro text-accent hover:bg-accent/15 transition-colors shrink-0"
+          title="Return to active repository"
+        >
+          <ArrowLeft size={11} />
+          <span>Back to repo</span>
+        </button>
+      {/if}
+    </div>
+  {/if}
 
   <div class="px-2 pt-2 pb-1.5 shrink-0 max-h-[min(16rem,45%)] overflow-y-auto overscroll-contain space-y-1.5">
     <!-- The pill is the field: its edge carries focus, the input inside it
@@ -1175,10 +1598,11 @@
       <button
         type="button"
         onclick={() => selectMode(toggledSearchMode(mode))}
+        disabled={isBrowseFolder}
         aria-pressed={contentMode}
         aria-label={CONTENTS_TOGGLE_LABEL}
-        title={contentsToggleTitle(mode)}
-        class="gp-icon-btn shrink-0 rounded-full {contentMode ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
+        title={isBrowseFolder ? "Content search is unavailable when browsing a plain folder" : contentsToggleTitle(mode)}
+        class="gp-icon-btn shrink-0 rounded-full {contentMode ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'} disabled:opacity-40 disabled:cursor-not-allowed"
         data-size="sm"
         data-explorer-contents-toggle
       >
@@ -1195,6 +1619,94 @@
     {#if contentMode}
       <!-- Contents mode: the query has no grammar to teach, and its options and
            honesty notes sit with the results below. -->
+    {:else if externalPathIntent}
+      {@const probe = externalTarget}
+      {@const target = probe?.target ?? null}
+      <div class="space-y-1" data-testid="explorer-path-suggestion">
+        {#if probe?.status === "resolved" && target && !target.exists}
+          <div
+            role="status"
+            data-testid="explorer-path-missing"
+            class="px-2 py-1.5 rounded-lg border border-warn/40 bg-warn/10 text-meta text-warn space-y-1"
+          >
+            <div class="flex items-center gap-1.5">
+              <AlertCircle size={12} class="shrink-0" />
+              <span class="font-medium">Path not found</span>
+            </div>
+            <div class="text-micro text-textMuted font-mono truncate" title={target.canonicalPath}>
+              {target.canonicalPath}
+            </div>
+            {#if target.folderPath}
+              <button
+                type="button"
+                data-testid="explorer-path-ancestor"
+                disabled={pathOpening}
+                onclick={() => void submitExternalPath(target.folderPath)}
+                class="gp-btn w-full justify-between text-micro"
+                data-size="sm"
+              >
+                <span class="truncate">Open nearest folder {displayName(target.folderPath)}</span>
+                <CornerDownLeft size={10} class="shrink-0 opacity-70" />
+              </button>
+            {/if}
+          </div>
+        {:else if probe?.status === "error"}
+          <div role="alert" data-testid="explorer-path-error" class="px-2 py-1.5 rounded-lg border border-danger/40 bg-danger/10 text-meta text-danger flex items-start gap-1.5">
+            <AlertCircle size={12} class="shrink-0 mt-0.5" />
+            <span class="wrap-break-word">{probe.error}</span>
+          </div>
+        {:else}
+          <button
+            type="button"
+            data-testid="explorer-path-action"
+            disabled={pathOpening}
+            onclick={() => void submitExternalPath()}
+            class="w-full text-left px-2 py-1.5 rounded-lg border border-accent/40 bg-accent/10 hover:bg-accent/15 transition-colors flex items-center gap-2 min-w-0 disabled:opacity-60"
+            title={target?.canonicalPath ?? externalPathIntent.rawPath}
+          >
+            {#if target?.gitRoot}
+              <FolderGit2 size={13} class="text-accent shrink-0" />
+            {:else}
+              <FolderOpen size={13} class="text-accent shrink-0" />
+            {/if}
+            <div class="flex-1 min-w-0">
+              <div class="text-meta font-medium text-textPrimary truncate">
+                {#if pathOpening}
+                  Opening…
+                {:else if target?.gitRoot}
+                  Open repo {displayName(target.gitRoot)}
+                {:else if target?.folderPath}
+                  Open folder {displayName(target.folderPath)}
+                {:else}
+                  Open path {externalPathIntent.displayName}…
+                {/if}
+              </div>
+              <div class="text-micro text-textMuted font-mono truncate">
+                {#if target?.gitRoot && target.targetKind === "file" && target.relativeToGitRoot}
+                  and open {target.relativeToGitRoot}
+                {:else if target && !target.gitRoot && target.targetKind === "file" && target.fileName}
+                  and open {target.fileName}
+                {:else if target?.folderPath}
+                  {target.folderPath}
+                {:else}
+                  {externalPathIntent.displayFolder || externalPathIntent.rawPath}
+                {/if}
+              </div>
+            </div>
+            <span
+              class="px-1 py-0.5 rounded border border-edge bg-background/80 text-micro font-mono text-textMuted shrink-0 inline-flex items-center"
+              aria-hidden="true"
+            >
+              <CornerDownLeft size={10} />
+            </span>
+          </button>
+        {/if}
+        {#if pathActionError}
+          <p role="alert" data-testid="explorer-path-action-error" class="text-meta text-danger px-1">
+            {pathActionError}
+          </p>
+        {/if}
+      </div>
     {:else if parsedQuery.error}
       <p class="text-meta text-danger px-1">{parsedQuery.error}</p>
     {:else if filterTruncated}
@@ -1289,7 +1801,7 @@
     >
       <div class="flex items-center justify-between gap-2">
         <span>{describeFailure({ verb: "refresh", object: "the file list" }, errorMsg).headline} Showing the last successful listing.</span>
-        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true); }}>Try again</button>
+        <button type="button" class="gp-btn shrink-0" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
       </div>
       <div class="text-textMuted truncate" title={errorMsg}>{errorMsg}</div>
     </div>
@@ -1317,14 +1829,22 @@
       <div class="h-full flex flex-col items-center justify-center gap-2 text-xs p-4 text-center">
         <span class="font-medium text-danger">{describeFailure({ verb: "list", object: "the files" }, errorMsg).headline}</span>
         <span class="text-textMuted">{errorMsg}</span>
-        <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true); }}>Try again</button>
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => { if (effectiveRepoPath) void loadFiles(effectiveRepoPath, true, isBrowseFolder); }}>Try again</button>
       </div>
     {:else if rows.length === 0}
-      <EmptyState
-        icon={Search}
-        title={isFiltering ? "No matching files" : "Workspace is empty"}
-        hint={isFiltering ? "Try clearing or relaxing your search/status filter." : "No files detected in this repository."}
-      />
+      {#if externalPathIntent}
+        <EmptyState
+          icon={FolderOpen}
+          title="External path"
+          hint="Press Enter or click the path action above to open this folder or file."
+        />
+      {:else}
+        <EmptyState
+          icon={Search}
+          title={isFiltering ? "No matching files" : isBrowseFolder ? "Folder is empty" : "Workspace is empty"}
+          hint={isFiltering ? "Try clearing or relaxing your search/status filter." : isBrowseFolder ? "No files detected in this folder." : "No files detected in this repository."}
+        />
+      {/if}
     {:else}
       <div bind:this={containerEl} class="h-full">
         <VirtualList
@@ -1513,23 +2033,25 @@
     <div class="gp-menu-sep" role="separator"></div>
 
     {#if row.kind === "dir"}
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => createNewFile(row.path)}>
-        <FilePlus size={13} class="text-accent" />
-        <span>New file in folder…</span>
-      </button>
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => createNewFolder(row.path)}>
-        <FolderPlus size={13} class="text-accent" />
-        <span>New folder in folder…</span>
-      </button>
-      <div class="gp-menu-sep" role="separator"></div>
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
-        <PencilLine size={13} class="text-textMuted" />
-        <span>Rename or move folder…</span>
-      </button>
-      <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
-        <Trash2 size={13} />
-        <span>Delete folder…</span>
-      </button>
+      {#if !isBrowseFolder}
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => createNewFile(row.path)}>
+          <FilePlus size={13} class="text-accent" />
+          <span>New file in folder…</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => createNewFolder(row.path)}>
+          <FolderPlus size={13} class="text-accent" />
+          <span>New folder in folder…</span>
+        </button>
+        <div class="gp-menu-sep" role="separator"></div>
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
+          <PencilLine size={13} class="text-textMuted" />
+          <span>Rename or move folder…</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
+          <Trash2 size={13} />
+          <span>Delete folder…</span>
+        </button>
+      {/if}
     {:else}
       {#if isHtmlFile(row.path)}
         <button
@@ -1599,54 +2121,58 @@
           <span>Open in viewer</span>
         </button>
       {/if}
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>
-        <SquareArrowOutUpRight size={13} class="text-textMuted" />
-        <span>Open in editor</span>
-      </button>
+      {#if !isBrowseFolder}
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInExternalEditor(row.path)}>
+          <SquareArrowOutUpRight size={13} class="text-textMuted" />
+          <span>Open in editor</span>
+        </button>
 
-      {#if status}
-        {#if status.is_staged}
-          <button type="button" role="menuitem" class="gp-menu-item text-warn" onclick={() => unstageFile(row.path)}>
-            <Undo2 size={13} />
-            <span>Unstage changes</span>
-          </button>
+        {#if status}
+          {#if status.is_staged}
+            <button type="button" role="menuitem" class="gp-menu-item text-warn" onclick={() => unstageFile(row.path)}>
+              <Undo2 size={13} />
+              <span>Unstage changes</span>
+            </button>
+          {/if}
+          {#if hasUnstagedChanges(status)}
+            <button type="button" role="menuitem" class="gp-menu-item text-ok" onclick={() => stageFile(row.path)}>
+              <Check size={13} />
+              <span>Stage file</span>
+            </button>
+            <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => discardFile(row.path)}>
+              <Undo2 size={13} />
+              <span>Discard changes…</span>
+            </button>
+          {/if}
         {/if}
-        {#if hasUnstagedChanges(status)}
-          <button type="button" role="menuitem" class="gp-menu-item text-ok" onclick={() => stageFile(row.path)}>
-            <Check size={13} />
-            <span>Stage file</span>
-          </button>
-          <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => discardFile(row.path)}>
-            <Undo2 size={13} />
-            <span>Discard changes…</span>
-          </button>
-        {/if}
+
+        <div class="gp-menu-sep" role="separator"></div>
+
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
+          <Layers size={13} class="text-info" />
+          <span>View in diff tab</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
+          <GitCommit size={13} class="text-accent" />
+          <span>View Git blame</span>
+        </button>
+
+        <div class="gp-menu-sep" role="separator"></div>
+
+        <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
+          <PencilLine size={13} class="text-textMuted" />
+          <span>Rename or move…</span>
+        </button>
+        <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
+          <Trash2 size={13} />
+          <span>Delete file…</span>
+        </button>
       {/if}
-
-      <div class="gp-menu-sep" role="separator"></div>
-
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('history', 'diff'); closeContextMenu(); }}>
-        <Layers size={13} class="text-info" />
-        <span>View in diff tab</span>
-      </button>
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => { repoStore.selectFilePath(row.path); repoStore.setActiveTab('code', 'blame'); closeContextMenu(); }}>
-        <GitCommit size={13} class="text-accent" />
-        <span>View Git blame</span>
-      </button>
-
-      <div class="gp-menu-sep" role="separator"></div>
-
-      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => movePath(row)}>
-        <PencilLine size={13} class="text-textMuted" />
-        <span>Rename or move…</span>
-      </button>
-      <button type="button" role="menuitem" class="gp-menu-item text-danger" onclick={() => deletePath(row)}>
-        <Trash2 size={13} />
-        <span>Delete file…</span>
-      </button>
     {/if}
 
-    <div class="gp-menu-sep" role="separator"></div>
+    {#if !isBrowseFolder || row.kind !== "dir"}
+      <div class="gp-menu-sep" role="separator"></div>
+    {/if}
 
     <button type="button" role="menuitem" class="gp-menu-item" onclick={() => void copyPath(row.path)}>
       <Copy size={13} class="text-textMuted" />
@@ -1660,10 +2186,12 @@
       </button>
     {/if}
 
-    <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInSystem(row.path)}>
-      <ExternalLink size={13} class="text-textMuted" />
-      <span>Open with default app</span>
-    </button>
+    {#if !isBrowseFolder}
+      <button type="button" role="menuitem" class="gp-menu-item" onclick={() => openInSystem(row.path)}>
+        <ExternalLink size={13} class="text-textMuted" />
+        <span>Open with default app</span>
+      </button>
+    {/if}
     <button type="button" role="menuitem" class="gp-menu-item" onclick={() => revealInFinder(row.path)}>
       <FolderOpen size={13} class="text-textMuted" />
       <span>Reveal in file manager</span>

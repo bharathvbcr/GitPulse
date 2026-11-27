@@ -56,6 +56,7 @@
     filePath,
     blob,
     repoPathOverride = null,
+    readOnly = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -78,6 +79,7 @@
       eol?: LineEnding | null;
     };
     repoPathOverride?: string | null;
+    readOnly?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -169,7 +171,7 @@
     const path = filePath;
     let cancelled = false;
     backlinks = [];
-    if (!repo || !path) return;
+    if (!repo || !path || readOnly) return;
     void docsBacklinks(repo, path)
       .then((hits) => {
         if (!cancelled) backlinks = hits;
@@ -556,6 +558,7 @@
         {/if}
       </button>
 
+      {#if !readOnly}
       <button
         type="button"
         onclick={openInMarkDev}
@@ -568,6 +571,7 @@
         <ExternalLink size={11} />
         <span class="hidden @4xl/markdev:inline">Open in MarkDev</span>
       </button>
+      {/if}
     </div>
       </div>
     </div>
@@ -649,6 +653,7 @@
           eol={blob.eol ?? null}
           invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
           diskBase={blob.disk_base ?? null}
+          {readOnly}
           {draftContent}
           {dirty}
           {onSave}
@@ -683,6 +688,7 @@
             eol={blob.eol ?? null}
             invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
             diskBase={blob.disk_base ?? null}
+            {readOnly}
             {draftContent}
             {dirty}
             {onSave}

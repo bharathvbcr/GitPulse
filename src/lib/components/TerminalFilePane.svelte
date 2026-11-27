@@ -31,6 +31,7 @@
     editDocument,
     hasDraft,
     holdDocument,
+    isDocumentReadOnly,
     isHeldElsewhere,
     loadDocument,
     openDocuments,
@@ -157,6 +158,7 @@
 
   const doc = $derived(documentIn($openDocuments, repoPath, filePath));
   const activeBlob = $derived(doc?.blob ?? null);
+  const isReadOnly = $derived(Boolean(doc?.readOnly) || isDocumentReadOnly(repoPath, filePath));
   const isLoading = $derived(reading || Boolean(doc?.loading));
   const currentDraft = $derived(doc?.draft ?? null);
   const isDirty = $derived(Boolean(currentDraft));
@@ -947,6 +949,7 @@
               {filePath}
               blob={activeBlob}
               {repoPath}
+              readOnly={isReadOnly}
               draftContent={currentDraft?.content ?? null}
               dirty={isDirty}
               onSave={(content) => saveFile(content)}

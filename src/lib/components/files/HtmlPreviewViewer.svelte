@@ -27,6 +27,7 @@
     AlertTriangle,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
+  import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { observeResize } from "../../dom/observeResize";
   import { openInDefaultApp } from "../../desktop/openInShell";
@@ -69,6 +70,7 @@
     filePath,
     blob,
     repoPathOverride = null,
+    readOnly = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -90,6 +92,7 @@
       eol?: LineEnding | null;
     };
     repoPathOverride?: string | null;
+    readOnly?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -314,6 +317,9 @@
       { repoPath: repo, filePath: file },
       async (r, p) => {
         try {
+          if (isExplorerBrowseFolder(r)) {
+            return await getFolderFileBlob(r, p, false);
+          }
           return await invoke<FileBlob>("cmd_get_file_blob", {
             repoPath: r,
             filePath: p,
@@ -785,10 +791,12 @@
             <Code size={12} />
             <span>Open Code</span>
           </button>
+          {#if !readOnly}
           <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={openInBrowser}>
             <ExternalLink size={12} />
             <span>Open in browser</span>
           </button>
+          {/if}
         </div>
       </div>
     {:else if !frameDimensions && zoom === 100}
@@ -993,6 +1001,7 @@
             {/if}
           </button>
 
+          {#if !readOnly}
           <button
             type="button"
             onclick={openInBrowser}
@@ -1006,6 +1015,7 @@
             <ExternalLink size={11} />
             <span class="hidden @3xl/htmlview:inline">Open in browser</span>
           </button>
+          {/if}
         </div>
       </div>
     </div>
@@ -1086,6 +1096,7 @@
           eol={blob.eol ?? null}
           invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
           diskBase={blob.disk_base ?? null}
+          {readOnly}
           {draftContent}
           {dirty}
           {onSave}
@@ -1119,6 +1130,7 @@
             eol={blob.eol ?? null}
             invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
             diskBase={blob.disk_base ?? null}
+            {readOnly}
             {draftContent}
             {dirty}
             {onSave}
