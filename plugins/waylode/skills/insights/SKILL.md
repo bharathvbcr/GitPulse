@@ -11,7 +11,7 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **77 canonical tools** (**66 `waylode_*`** + **11 `devmap_*`**) and **4 MCP Prompts** (**42** read-only tools with `readOnlyHint: true`, and **35** mutating tools — **28** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 11 embedded `devmap_*` tools and expose only the **66 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
+Waylode's `waylode-mcp` server exposes **78 canonical tools** (**67 `waylode_*`** + **11 `devmap_*`**) and **4 MCP Prompts** (**43** read-only tools with `readOnlyHint: true`, and **35** mutating tools — **28** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 11 embedded `devmap_*` tools and expose only the **67 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
 Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
 
@@ -64,7 +64,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
-| `waylode_agent_peers`, `waylode_agent_peek`, `waylode_inbox_read` | read | Discover peers, non-destructive inbox peek (`acked: false`), and read structured inbox `threads` + `lanes` |
+| `waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`, `waylode_inbox_read` | read | Discover peers (with a `discovery` report and `capability` filter), non-destructive inbox peek (`acked: false`), per-message delivery receipts (mailbox state, readers, expiry notices), and read structured inbox `threads` + `lanes` |
 | `waylode_agent_register`, `waylode_agent_send`, `waylode_agent_inbox`, `waylode_agent_wait`, `waylode_agent_deregister`, `waylode_inbox_post`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | write | Peer registration, direct/multi-peer/broadcast (`to_peer: "all"`) A2A messaging, ack drain, bounded `<=45s` waits, deregister, and structured asks |
 
 ### Task board, parallel kickoff, terminals, and browser (see `waylode:tasks`, `waylode:parallel-tasks`, `waylode:terminal`, `waylode:wrap-up`)

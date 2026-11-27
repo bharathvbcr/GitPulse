@@ -118,6 +118,15 @@ pub struct PeerRecord {
     pub proc_start_ns: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
+    /// Model the peer runs on, as the peer reported it (untrusted, display only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Short capability tokens the peer advertised (see [`PeerPresence`]); untrusted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// One sanitized line of what the peer is doing, at most [`MAX_STATUS_NOTE_CHARS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<String>,
     pub updated_at_ms: u64,
 }
 
@@ -1208,9 +1217,18 @@ fn is_reserved_steward_name(name: &str) -> bool {
 /// notice). The mailbox trusts it, so `require_agent_sender` keeps agents from using it.
 pub const GITPULSE_SENDER_NAME: &str = "gitpulse";
 
-/// Only the exact name is reserved, not `gitpulse:<x>`, because peer ids may use that form.
+/// Sender of a delivery notice (`post_delivery_notice`): a peer-id form, so it is not caught by the
+/// exact-name rule below, but reserved by [`require_agent_sender`] all the same.
+pub const DELIVERY_NOTICE_SENDER: &str = "gitpulse:delivery";
+/// Kind of a delivery notice. Reserved for [`post_delivery_notice`], and skipped when a thread's
+/// hop and ceiling are derived, so a notice can never reset or lower what an agent has climbed.
+pub const DELIVERY_NOTICE_KIND: &str = "delivery_expired";
+
+/// Only the exact name is reserved, not `gitpulse:<x>`, because peer ids may use that form; the
+/// one exception is [`DELIVERY_NOTICE_SENDER`].
 fn is_reserved_gitpulse_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(GITPULSE_SENDER_NAME)
+        || name.trim().eq_ignore_ascii_case(DELIVERY_NOTICE_SENDER)
 }
 
 /// Message kinds reserved for [`MessageOrigin::SystemSteward`].
@@ -1285,6 +1303,7 @@ pub fn post_thread_message(
         None,
         1,
         DEFAULT_MAX_HOPS,
+        false,
         false,
     )
 }
@@ -1361,6 +1380,7 @@ pub fn post_peer_message_in_reply_to(
         hop,
         max_hops,
         true,
+        false,
     )
 }
 
@@ -1382,12 +1402,18 @@ fn post_message_locked(
     hop: u32,
     max_hops: u32,
     derive_hops: bool,
+    system_notice: bool,
 ) -> Result<AgentBusMessage, CommandError> {
-    if origin == MessageOrigin::Agent {
+    if origin == MessageOrigin::Agent && !system_notice {
         require_agent_sender(from_agent)?;
         if is_reserved_steward_kind(kind) {
             return Err(CommandError::from(
                 "kind is reserved for GitPulse's Manvi system steward",
+            ));
+        }
+        if kind.trim().eq_ignore_ascii_case(DELIVERY_NOTICE_KIND) {
+            return Err(CommandError::from(
+                "kind is reserved for GitPulse's delivery notices",
             ));
         }
         if let Some(tk) = thread_key {
@@ -1553,6 +1579,9 @@ fn post_message_locked(
                 .messages
                 .iter()
                 .filter(|m| m.thread_key.as_deref() == Some(tk.as_str()))
+                // A delivery notice is no turn of the conversation: counting it would let one
+                // reset the hop climb to its own hop.
+                .filter(|m| m.kind != DELIVERY_NOTICE_KIND)
             {
                 if let Some(row_max) = row.max_hops.filter(|_| binds_ceiling(row)) {
                     ceiling = ceiling.min(row_max.max(1));
@@ -2450,6 +2479,9 @@ fn upsert_peer_checked(
                 pid: update.pid.or(prev.pid),
                 proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
                 transcript_path: transcript_path.or_else(|| prev.transcript_path.clone()),
+                model: prev.model.clone(),
+                capabilities: prev.capabilities.clone(),
+                status_note: prev.status_note.clone(),
                 updated_at_ms: now,
             };
             let mut next_cmp = next.clone();
@@ -2481,6 +2513,9 @@ fn upsert_peer_checked(
                 pid: update.pid,
                 proc_start_ns: update.proc_start_ns,
                 transcript_path,
+                model: None,
+                capabilities: Vec::new(),
+                status_note: None,
                 updated_at_ms: now,
             };
             state.peers.push(next.clone());
@@ -2497,6 +2532,190 @@ fn upsert_peer_checked(
         Ok(Ok(record))
     })?;
     outcome
+}
+
+/// Most capability tokens a peer may advertise.
+pub const MAX_PEER_CAPABILITIES: usize = 16;
+/// Longest capability token, in bytes.
+pub const MAX_CAPABILITY_LEN: usize = 32;
+/// Longest `status_note`, in characters.
+pub const MAX_STATUS_NOTE_CHARS: usize = 280;
+/// Longest `model`, in bytes.
+pub const MAX_PEER_MODEL_LEN: usize = 64;
+
+/// Optional presence a peer advertises about itself, applied by [`update_peer_presence`].
+/// Everything in it is the peer's own, untrusted, claim: it is bounded and sanitized here and
+/// only ever displayed, never used to grant anything. `None` leaves a field as it was; an empty
+/// value clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PeerPresence {
+    pub model: Option<String>,
+    pub capabilities: Option<Vec<String>>,
+    pub status_note: Option<String>,
+}
+
+impl PeerPresence {
+    /// Whether the update changes anything.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.model.is_none() && self.capabilities.is_none() && self.status_note.is_none()
+    }
+
+    /// Bounds and sanitizes every field, refusing what cannot be made safe (a control character
+    /// or an over-long model, a malformed or over-numerous capability list). A note is cut to
+    /// [`MAX_STATUS_NOTE_CHARS`] with control characters and runs of whitespace flattened.
+    pub fn sanitized(self) -> Result<Self, CommandError> {
+        let model = match self.model.as_deref().map(str::trim) {
+            None => None,
+            Some("") => Some(String::new()),
+            Some(m) => {
+                if m.chars().any(char::is_control) {
+                    return Err(CommandError::from(
+                        "model must not contain control characters",
+                    ));
+                }
+                Some(sanitize_token("model", m, MAX_PEER_MODEL_LEN)?)
+            }
+        };
+        let capabilities = match self.capabilities {
+            None => None,
+            Some(list) => {
+                if list.len() > MAX_PEER_CAPABILITIES * 2 {
+                    return Err(CommandError::from(format!(
+                        "capabilities exceeds maximum of {MAX_PEER_CAPABILITIES} items"
+                    )));
+                }
+                let mut set = BTreeSet::new();
+                for raw in &list {
+                    let token = raw.trim().to_ascii_lowercase();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    let valid = token.len() <= MAX_CAPABILITY_LEN
+                        && token.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'+')
+                        });
+                    if !valid {
+                        return Err(CommandError::from(format!(
+                            "capability '{}' must be 1 to {MAX_CAPABILITY_LEN} characters of a-z, 0-9, '-', '_', '.', ':', '/' or '+'",
+                            raw.chars().take(40).collect::<String>()
+                        )));
+                    }
+                    set.insert(token);
+                }
+                if set.len() > MAX_PEER_CAPABILITIES {
+                    return Err(CommandError::from(format!(
+                        "capabilities exceeds maximum of {MAX_PEER_CAPABILITIES} distinct items"
+                    )));
+                }
+                Some(set.into_iter().collect())
+            }
+        };
+        let status_note = self.status_note.map(|note| {
+            let flat: String = note
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            flat.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(MAX_STATUS_NOTE_CHARS)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        });
+        Ok(Self {
+            model,
+            capabilities,
+            status_note,
+        })
+    }
+}
+
+/// Applies a presence update (sanitized here) to the record `peer_id`, under the bus lock, and
+/// returns the record. `PeerUpsert` stays as it is so no existing caller changes; a
+/// registration that carries presence upserts first and then calls this.
+pub fn update_peer_presence(
+    repo_path: &str,
+    peer_id: &str,
+    presence: PeerPresence,
+) -> Result<PeerRecord, CommandError> {
+    let presence = presence.sanitized()?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, true, || {
+        let peers_path = lanes_dir.join(PEERS_FILE);
+        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
+        let Some(record) = state.peers.iter_mut().find(|p| p.peer_id == peer_id) else {
+            return Err(CommandError::from(format!(
+                "peer_not_found: no registered peer '{peer_id}'"
+            )));
+        };
+        let before = record.clone();
+        if let Some(model) = presence.model.clone() {
+            record.model = (!model.is_empty()).then_some(model);
+        }
+        if let Some(caps) = presence.capabilities.clone() {
+            record.capabilities = caps;
+        }
+        if let Some(note) = presence.status_note.clone() {
+            record.status_note = (!note.is_empty()).then_some(note);
+        }
+        if *record == before {
+            return Ok(before);
+        }
+        record.updated_at_ms = now_epoch_ms();
+        let updated = record.clone();
+        let bytes = serde_json::to_vec_pretty(&state)
+            .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
+        write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
+            CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
+        })?;
+        Ok(updated)
+    })
+}
+
+/// The records in `peers.json` exactly as stored: no liveness reconciliation and no
+/// process-scanned sessions, so a caller can tell a hook- or tool-registered peer from one that
+/// only a scan found. Read-only and cheap.
+pub fn list_stored_peers(repo_path: &str) -> Result<Vec<PeerRecord>, CommandError> {
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let state: PeersState = with_bus_lock(&lanes_dir, false, || {
+        read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
+    })?;
+    Ok(state.peers)
+}
+
+/// Posts the notice that a message the sender addressed was never read: a row of kind
+/// [`DELIVERY_NOTICE_KIND`] from [`DELIVERY_NOTICE_SENDER`] to `to_agent`. Both names are reserved,
+/// so this is the only way such a row gets on the bus. It carries no hop of its own and is
+/// skipped when a thread's hop is derived (it uses none of the thread's budget and cannot reset
+/// it), and it is idempotent on `msg_id`: an exact retry returns the row already stored.
+pub fn post_delivery_notice(
+    repo_path: &str,
+    to_agent: &str,
+    thread_key: Option<&str>,
+    body: &str,
+    msg_id: &str,
+) -> Result<AgentBusMessage, CommandError> {
+    post_message_locked(
+        repo_path,
+        MessageOrigin::Agent,
+        DELIVERY_NOTICE_SENDER,
+        Some(to_agent),
+        thread_key,
+        DELIVERY_NOTICE_KIND,
+        body,
+        None,
+        Some(msg_id),
+        None,
+        1,
+        DEFAULT_MAX_HOPS,
+        false,
+        true,
+    )
 }
 
 /// Who is writing a peer record. See [`upsert_peer_as`].
@@ -3065,6 +3284,9 @@ pub(crate) fn list_reconciled_peers_with_tree(
                     pid: Some(sess.pid),
                     proc_start_ns: None,
                     transcript_path: None,
+                    model: None,
+                    capabilities: Vec::new(),
+                    status_note: None,
                     updated_at_ms: now_epoch_ms(),
                 },
                 liveness: "live".into(),
@@ -4888,6 +5110,9 @@ mod tests {
                     pid: Some(101),
                     proc_start_ns: Some(1000),
                     transcript_path: None,
+                    model: None,
+                    capabilities: Vec::new(),
+                    status_note: None,
                     updated_at_ms: 10,
                 },
                 liveness: "live".into(),
@@ -4909,6 +5134,9 @@ mod tests {
                     pid: Some(102),
                     proc_start_ns: Some(2000),
                     transcript_path: None,
+                    model: None,
+                    capabilities: Vec::new(),
+                    status_note: None,
                     updated_at_ms: 20,
                 },
                 liveness: "live".into(),

@@ -11,16 +11,15 @@
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
 use crate::engine::agent_bus::{
-    self, AgentBusMessage, ClaimConflict, PeerResolutionError, PeerUpsert,
+    self, AgentBusMessage, ClaimConflict, PeerPresence, PeerRecord, PeerResolutionError,
+    PeerUpsert, ReconciledPeer,
 };
 use crate::ipc_error::CommandError;
 use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -239,6 +238,15 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         agent_bus::require_role_not_steward(explicit_role).map_err(CommandError::into_message)?;
     }
 
+    // Bounded and sanitized before anything is written, so a bad value half-applies nothing.
+    let presence = PeerPresence {
+        model: a.model.clone(),
+        capabilities: a.capabilities.clone(),
+        status_note: a.status_note.clone(),
+    }
+    .sanitized()
+    .map_err(CommandError::into_message)?;
+
     crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
 
     let worktree_pb =
@@ -356,7 +364,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     });
     let auto_wake = a.wake_mode.as_deref().map(|mode| mode == "auto");
 
-    let peer = agent_bus::upsert_peer(
+    let mut peer = agent_bus::upsert_peer(
         &a.repo_path,
         PeerUpsert {
             peer_id,
@@ -376,6 +384,12 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
         },
     )
     .map_err(CommandError::into_message)?;
+    // Registering again is how a peer updates its status, so a presence field present here
+    // replaces the stored one (an empty value clears it).
+    if !presence.is_empty() {
+        peer = agent_bus::update_peer_presence(&a.repo_path, &peer.peer_id, presence)
+            .map_err(CommandError::into_message)?;
+    }
 
     let claim_conflicts: Vec<ClaimConflict> =
         if a.claimed_files.is_some() || a.claimed_symbols.is_some() {
@@ -412,18 +426,156 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
         .map_err(CommandError::into_message)?;
     let mut peers =
         agent_bus::list_reconciled_peers(&a.repo_path).map_err(CommandError::into_message)?;
+    // Counted before any filter, so an empty answer can say what the filters hid.
+    let known = peers.clone();
+    let include_exited = a.include_exited.unwrap_or(false);
     if let Some(ref provider) = a.provider {
         peers.retain(|p| agent_bus::providers_match(&p.record.provider, provider));
     }
-    if !a.include_exited.unwrap_or(false) {
+    if !include_exited {
         peers.retain(|p| p.liveness != "exited");
     }
+    let capability = a
+        .capability
+        .as_deref()
+        .map(|c| c.trim().to_ascii_lowercase())
+        .filter(|c| !c.is_empty());
+    if let Some(ref wanted) = capability {
+        peers.retain(|p| p.record.capabilities.iter().any(|c| c == wanted));
+    }
+    let discovery = discovery_report(
+        &a.repo_path,
+        &known,
+        peers.len(),
+        a.provider.as_deref(),
+        capability.as_deref(),
+        include_exited,
+    );
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
         "total": peers.len(),
         "peers": peers,
+        "discovery": discovery,
     }))
+}
+
+/// Why a peer listing is what it is: how many peers each provider has and whether a hook (or a
+/// registration) or only a process scan found them, whether the Antigravity plugin is staged, and
+/// what to do about an empty answer. Cheap (one read of `peers.json` and of two plugin files)
+/// and infallible: a part that cannot be read is reported as unknown, never as an error, so it
+/// can never fail the listing it explains.
+fn discovery_report(
+    repo_path: &str,
+    known: &[ReconciledPeer],
+    returned: usize,
+    provider_filter: Option<&str>,
+    capability_filter: Option<&str>,
+    include_exited: bool,
+) -> Value {
+    let stored: Option<BTreeSet<String>> = agent_bus::list_stored_peers(repo_path)
+        .ok()
+        .map(|records| records.into_iter().map(|p| p.peer_id).collect());
+    let mut by_provider: std::collections::BTreeMap<String, (u64, u64, u64)> = Default::default();
+    for peer in known {
+        let counts = by_provider
+            .entry(agent_bus::canonical_provider(&peer.record.provider))
+            .or_default();
+        match &stored {
+            Some(ids) if ids.contains(&peer.record.peer_id) => counts.0 += 1,
+            Some(_) => counts.1 += 1,
+            None => counts.2 += 1,
+        }
+    }
+    let providers: serde_json::Map<String, Value> = by_provider
+        .iter()
+        .map(|(provider, (hook, scan, unknown))| {
+            let mut entry = json!({ "hook_registered": hook, "scan_only": scan });
+            if *unknown > 0 {
+                entry["unclassified"] = json!(unknown);
+            }
+            (provider.clone(), entry)
+        })
+        .collect();
+    let scan_only: u64 = by_provider.values().map(|c| c.1).sum();
+    let exited_hidden = if include_exited {
+        0
+    } else {
+        known.iter().filter(|p| p.liveness == "exited").count()
+    };
+    let plugin = crate::workbench::agy_plugin::staged_plugin_status();
+    let wants_agy = provider_filter.is_none_or(|p| agent_bus::providers_match(p, "agy"));
+    let has_provider = |wanted: &str| {
+        known
+            .iter()
+            .any(|p| agent_bus::providers_match(&p.record.provider, wanted))
+    };
+
+    let mut hints: Vec<String> = Vec::new();
+    if known.is_empty() {
+        hints.push(
+            "No peers are registered or detected for this repository. A session appears here once its hooks fire (open it from Waylode, or enable Configure agents) or it calls waylode_agent_register."
+                .into(),
+        );
+    }
+    if let Some(provider) = provider_filter {
+        if !has_provider(provider) && !known.is_empty() {
+            hints.push(format!(
+                "No {provider} peer is registered or detected here; the peers listed without the provider filter are other providers."
+            ));
+        }
+    }
+    if wants_agy && !plugin.staged && !has_provider("agy") {
+        hints.push(
+            "Antigravity plugin not staged: open Waylode once or enable Configure agents, so Antigravity sessions register through its hooks."
+                .into(),
+        );
+    } else if provider_filter.is_some_and(|p| agent_bus::providers_match(p, "agy"))
+        && returned == 0
+        && !has_provider("agy")
+    {
+        hints.push(
+            "The Antigravity plugin is staged but no Antigravity session has registered: start one in a worktree of this repository (a session already running needs a restart to load the plugin), or have it call waylode_agent_register with provider agy."
+                .into(),
+        );
+    }
+    if returned == 0 && exited_hidden > 0 {
+        hints.push(format!(
+            "{exited_hidden} exited peer(s) are hidden; pass include_exited=true to list them."
+        ));
+    }
+    if let Some(capability) = capability_filter {
+        if returned == 0 && !known.is_empty() {
+            hints.push(format!(
+                "No listed peer advertises capability '{capability}'; peers set capabilities through waylode_agent_register."
+            ));
+        }
+    }
+    if scan_only > 0 {
+        hints.push(format!(
+            "{scan_only} peer(s) were found only by a process scan, with no registration: they cannot be woken automatically and carry no role; ask them to call waylode_agent_register."
+        ));
+    }
+    if stored.is_none() {
+        hints.push(
+            "The registered-peer records could not be read, so hook-registered and scan-only peers are not told apart."
+                .into(),
+        );
+    }
+
+    json!({
+        "known_peers": known.len(),
+        "returned": returned,
+        "exited_hidden": exited_hidden,
+        "providers": providers,
+        "antigravity_plugin": {
+            "staged": plugin.staged,
+            "plugin_dir": plugin.plugin_dir,
+            "marker_present": plugin.marker_present,
+            "hooks_present": plugin.hooks_present,
+        },
+        "hints": hints,
+    })
 }
 
 pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<Value, String> {
@@ -658,16 +810,12 @@ fn deliver_to_target(
     } else {
         delivered_outcome(&delivery_key)
     };
-    let already_read = !at_limit && message.read_by.contains(&target.peer_id);
-    let mailbox = if at_limit {
-        json!({
-            "deposited": false,
-            "reason": "hop_limit",
-            "detail": "The message is at its hop limit, so it is recorded on the bus only and not deposited in the recipient's mailbox; the recipient can still read it with waylode_agent_inbox.",
-            "duplicate": false,
-            "overflow_notice": false,
-        })
-    } else if cached_outcome.is_some() || already_read {
+    let already_read = message.read_by.contains(&target.peer_id);
+    // An at-limit message is deposited like any other, so the recipient's peer-inbox hook shows
+    // it at its next boundary. Only the auto-wake is withheld: the Stop waiter refuses it
+    // (`hooks::deliver::wake_filter`) and no desktop delivery is attempted below, which is what
+    // keeps a reply loop from running on its own.
+    let mailbox = if cached_outcome.is_some() || already_read {
         json!({
             "deposited": false,
             "reason": "already_delivered",
@@ -760,6 +908,7 @@ fn deliver_to_target(
         "replayed": replayed,
         "hop": hop,
         "max_hops": max_hops,
+        "auto_wake_suppressed": at_limit,
         "truncated_in_mailbox": truncated_in_mailbox,
         "mailbox": mailbox,
         "message": message,
@@ -1036,6 +1185,9 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .and_then(|v| v["max_hops"].as_u64())
         .map(|h| h as u32)
         .unwrap_or(max_hops);
+    let summary_auto_wake_suppressed = deliveries
+        .iter()
+        .any(|d| d["auto_wake_suppressed"].as_bool().unwrap_or(false));
     let summary_truncated = deliveries
         .iter()
         .any(|d| d["truncated_in_mailbox"].as_bool().unwrap_or(false));
@@ -1077,6 +1229,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "replayed": false,
         "hop": summary_hop,
         "max_hops": summary_max_hops,
+        "auto_wake_suppressed": summary_auto_wake_suppressed,
         "truncated_in_mailbox": summary_truncated,
         "mailbox": summary_mailbox,
         "message": summary_message,
@@ -1518,9 +1671,109 @@ fn collect_deduped_peer_inbox(
     ))
 }
 
+/// Bus kind of the notice a sender gets when a message it sent expired unread.
+const DELIVERY_EXPIRED_KIND: &str = agent_bus::DELIVERY_NOTICE_KIND;
+/// Most expiry notices posted by one call.
+const MAX_EXPIRY_NOTICES_PER_CALL: usize = 16;
+/// How often a wait or inbox read sweeps every mailbox for expired messages (the sweep reads one
+/// directory per session, so it is not run on every poll).
+const EXPIRY_SWEEP_EVERY_MS: u64 = 30_000;
+
+static LAST_EXPIRY_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The bus msg_id of the notice for message `msg_id`: derived, so posting the same notice again
+/// is the exact retry the bus answers with the stored row instead of a second row.
+fn expiry_notice_msg_id(msg_id: &str) -> String {
+    let prefix = "exp-";
+    let room = 64usize.saturating_sub(prefix.len());
+    format!("{prefix}{}", msg_id.chars().take(room).collect::<String>())
+}
+
+/// Tells the senders of peer messages that expired unread in a mailbox (see
+/// `Mailbox::expired_peer_notices`): posts a `delivery_expired` row addressed to each sender, on
+/// the original thread, and forgets the record once it is on the bus. Idempotent (the row's
+/// msg_id is derived from the message's, and a record is forgotten only after its post), bounded
+/// to [`MAX_EXPIRY_NOTICES_PER_CALL`] a call, and best effort: a record that cannot be posted
+/// now stays for the next call. Only records that belong to `repo_path`'s bus are posted.
+/// Also sweeps the mailbox for expired messages, at most every [`EXPIRY_SWEEP_EVERY_MS`].
+fn settle_expired_delivery_notices(repo_path: &str) {
+    let Ok(mb) = Mailbox::at_default() else {
+        return;
+    };
+    let now = SystemTime::now();
+    let now_ms = u64::try_from(now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()))
+        .unwrap_or(u64::MAX);
+    let last = LAST_EXPIRY_SWEEP_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(last) >= EXPIRY_SWEEP_EVERY_MS
+        && LAST_EXPIRY_SWEEP_MS
+            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        mb.sweep_expired(now);
+    }
+    post_expired_delivery_notices(&mb, repo_path, now);
+}
+
+fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime) {
+    let notices = mb.expired_peer_notices(now);
+    if notices.is_empty() {
+        return;
+    }
+    let Ok(this_bus) = agent_bus::lanes_messages_path(repo_path, false) else {
+        return;
+    };
+    let mut posted = 0usize;
+    for notice in notices {
+        if posted >= MAX_EXPIRY_NOTICES_PER_CALL {
+            break;
+        }
+        let repo_root = notice.repo_root.trim();
+        if repo_root.is_empty()
+            || crate::repository_trust::require(Path::new(repo_root)).is_err()
+            || agent_bus::lanes_messages_path(repo_root, false)
+                .ok()
+                .as_ref()
+                != Some(&this_bus)
+        {
+            continue;
+        }
+        let body = format!(
+            "Delivery expired: your message {} to session {} (hop {} of {}) was not read within {} minutes and was removed from that session's mailbox. It is still on the bus, so the recipient can read it with waylode_agent_inbox; resend it, or ask another peer, if it is still needed.",
+            notice.msg_id,
+            notice.session,
+            notice.hop,
+            notice.max_hops,
+            crate::agent_mailbox::PENDING_TTL.as_secs() / 60,
+        );
+        let thread = Some(notice.thread_key.as_str()).filter(|t| !t.trim().is_empty());
+        match agent_bus::post_delivery_notice(
+            repo_path,
+            &notice.from_peer,
+            thread,
+            &body,
+            &expiry_notice_msg_id(&notice.msg_id),
+        ) {
+            Ok(_) => {
+                mb.settle_expired_peer_notice(&notice);
+                posted += 1;
+            }
+            Err(error) => log::debug!(
+                target: "mailbox",
+                "could not post the expiry notice for {}: {}",
+                notice.msg_id,
+                error.into_message()
+            ),
+        }
+    }
+    if posted > 0 {
+        notify_in_process_waiters();
+    }
+}
+
 pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
+    settle_expired_delivery_notices(&a.repo_path);
     // Reading is a peek unless the caller asks to acknowledge: any caller may name any peer in
     // for_peer, so a default acknowledgement would let one agent consume another's messages.
     let ack = a.ack.unwrap_or(false);
@@ -1585,6 +1838,153 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
     }))
 }
 
+/// Most messages one `waylode_agent_status` call reports.
+const STATUS_MAX_MESSAGES: usize = 64;
+
+/// Whether the peer `for_peer` names is `to`: its id, or a role, session or terminal id that the
+/// stored record for `to` carries.
+fn status_peer_matches(for_peer: &str, to: &str, stored: &[PeerRecord]) -> bool {
+    if to.eq_ignore_ascii_case(for_peer) {
+        return true;
+    }
+    stored.iter().any(|p| {
+        p.peer_id == to
+            && (p.role.as_deref() == Some(for_peer)
+                || p.provider_session_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(for_peer))
+                || p.terminal_session_id.as_deref() == Some(for_peer))
+    })
+}
+
+/// The mailbox session behind a recipient peer id: its stored session id, else the session id the
+/// peer id itself spells (`<provider>:<uuid>`).
+fn status_recipient_session(to: &str, stored: &[PeerRecord]) -> Option<String> {
+    stored
+        .iter()
+        .find(|p| p.peer_id == to)
+        .and_then(|p| p.provider_session_id.clone())
+        .or_else(|| to.split_once(':').map(|(_, rest)| rest.to_string()))
+        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+        .map(|s| s.to_ascii_lowercase())
+}
+
+/// Read-only receipts for what was sent: per bus message and recipient, the bus row, who has read
+/// it, where the recipient session's mailbox holds it (`pending`, `claimed`, `absent`, or
+/// `expired` when a `delivery_expired` notice says it was deleted unread) and that notice.
+pub(crate) fn handle_agent_status(a: super::AgentStatusArgs) -> Result<Value, String> {
+    crate::repository_trust::require(Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let msg_id = a.msg_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let thread_key = a
+        .thread_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if msg_id.is_none() && thread_key.is_none() {
+        return Err("missing_selector: pass msg_id or thread_key".to_string());
+    }
+    let for_peer = a
+        .for_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut rows: Vec<AgentBusMessage> = match msg_id {
+        Some(id) => agent_bus::get_message_by_id(&a.repo_path, id)
+            .map_err(CommandError::into_message)?
+            .into_iter()
+            .filter(|m| thread_key.is_none_or(|tk| m.thread_key.as_deref() == Some(tk)))
+            .collect(),
+        None => {
+            agent_bus::read_thread_messages(&a.repo_path, thread_key, None, 0)
+                .map_err(CommandError::into_message)?
+                .messages
+        }
+    };
+    rows.sort_by_key(|m| m.seq);
+    let is_notice = |m: &AgentBusMessage| m.kind == DELIVERY_EXPIRED_KIND;
+    let notices_in_page: Vec<AgentBusMessage> =
+        rows.iter().filter(|m| is_notice(m)).cloned().collect();
+    let stored = agent_bus::list_stored_peers(&a.repo_path).unwrap_or_default();
+    rows.retain(|m| !is_notice(m));
+    if let Some(peer) = for_peer {
+        rows.retain(|m| {
+            m.to_agent
+                .as_deref()
+                .is_none_or(|to| status_peer_matches(peer, to, &stored))
+        });
+    }
+    let total = rows.len();
+    rows.truncate(STATUS_MAX_MESSAGES);
+
+    let mailbox = Mailbox::at_default().ok();
+    let mut messages = Vec::with_capacity(rows.len());
+    for m in &rows {
+        let id = m.msg_id.clone().unwrap_or_else(|| format!("msg-{}", m.seq));
+        let notice_id = expiry_notice_msg_id(&id);
+        let notice = notices_in_page
+            .iter()
+            .find(|n| n.msg_id.as_deref() == Some(notice_id.as_str()))
+            .cloned()
+            .or_else(|| {
+                agent_bus::get_message_by_id(&a.repo_path, &notice_id)
+                    .ok()
+                    .flatten()
+            });
+        let recipients: Vec<Value> = m
+            .to_agent
+            .iter()
+            .map(|to| {
+                let session = status_recipient_session(to, &stored);
+                let state = match (&mailbox, &session) {
+                    (None, _) => "unavailable",
+                    (_, None) => "no_session",
+                    (Some(mb), Some(sid)) => match mb.status(sid, &id) {
+                        crate::agent_mailbox::Delivery::Pending => "pending",
+                        crate::agent_mailbox::Delivery::Claimed => "claimed",
+                        crate::agent_mailbox::Delivery::Absent if notice.is_some() => "expired",
+                        crate::agent_mailbox::Delivery::Absent => "absent",
+                    },
+                };
+                json!({
+                    "peer_id": to,
+                    "session_id": session,
+                    "read": m.read_by.iter().any(|r| r == to),
+                    "mailbox": state,
+                })
+            })
+            .collect();
+        messages.push(json!({
+            "seq": m.seq,
+            "msg_id": id,
+            "kind": m.kind,
+            "from": m.from_agent,
+            "to": m.to_agent,
+            "broadcast": m.to_agent.is_none(),
+            "thread_key": m.thread_key,
+            "hop": m.hop,
+            "max_hops": m.max_hops,
+            "auto_wake_suppressed": matches!((m.hop, m.max_hops), (Some(h), Some(max)) if h >= max),
+            "created_at_ms": m.created_at_ms,
+            "read_by": m.read_by,
+            "recipients": recipients,
+            "delivery_expired": notice,
+        }));
+    }
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "msg_id": msg_id,
+        "thread_key": thread_key,
+        "for_peer": for_peer,
+        "total": total,
+        "shown": messages.len(),
+        "truncated": total > messages.len(),
+        "messages": messages,
+    }))
+}
+
 pub(crate) fn handle_agent_wait(a: super::AgentWaitArgs) -> Result<Value, String> {
     handle_agent_wait_with_counter(a, &ACTIVE_WAIT_CALLS, effective_call_budget_ms())
 }
@@ -1604,6 +2004,7 @@ pub(crate) fn handle_agent_wait_with_counter(
     let since_mailbox_ms = a.since_mailbox_ms;
     let include_broadcasts = a.include_broadcasts.unwrap_or(false);
     let started = Instant::now();
+    settle_expired_delivery_notices(&a.repo_path);
 
     let (initial, resolved_sid) = collect_deduped_peer_inbox(
         &a.repo_path,
@@ -1731,6 +2132,7 @@ pub(crate) fn handle_agent_wait_with_counter(
             }
         }
 
+        settle_expired_delivery_notices(&a.repo_path);
         let (polled, _) = collect_deduped_peer_inbox(
             &a.repo_path,
             &a.for_peer,

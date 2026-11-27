@@ -537,7 +537,7 @@ fn system_steward_envelope_never_wakes_idle_stop_and_renders_escaped_governor_xm
         .try_claim_batch(SESSION, 4, SystemTime::now())
         .unwrap();
     assert_eq!(claimed.len(), 1);
-    let rendered = render_message(&claimed[0], None);
+    let rendered = render_message(&claimed[0], None, None);
     assert!(rendered.contains("<waylode-system-steward "), "{rendered}");
     assert!(rendered.contains("trust=\"host_governor\""), "{rendered}");
     assert!(rendered.contains("tier=\"severe\""), "{rendered}");
@@ -556,4 +556,63 @@ fn a_delivered_peer_message_tells_the_reader_to_reply_with_in_reply_to_its_msg_i
         "{rendered}"
     );
     assert!(rendered.contains("msg_id=\"req-7\""), "{rendered}");
+}
+
+#[test]
+fn a_peer_message_names_the_readers_own_peer_id_and_tells_it_to_reply_as_that_peer() {
+    let (_dir, mailbox) = mailbox();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "msg-self-id",
+            "who am I",
+            EnvelopeProvenance::PeerAgent {
+                msg_id: "msg-self-id".into(),
+                from_peer: "agy:sender".into(),
+                provider: "agy".into(),
+                branch: "main".into(),
+                thread_key: String::new(),
+                hop: 1,
+                max_hops: 6,
+                truncated_in_bus: false,
+                repo_root: String::new(),
+            },
+            SystemTime::now(),
+        )
+        .unwrap();
+    let claimed = mailbox
+        .try_claim_batch(SESSION, 4, SystemTime::now())
+        .unwrap();
+    let rendered = render_message(&claimed[0], None, Some("claude:6f1c2a7e"));
+    assert!(rendered.contains(" to=\"claude:6f1c2a7e\""), "{rendered}");
+    assert!(
+        rendered.contains("with from_peer=\"claude:6f1c2a7e\" and in_reply_to=\"msg-self-id\""),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn the_recipient_attribute_is_escaped_and_absent_without_a_recipient() {
+    let hostile = format_peer_xml_to(
+        "m",
+        "claude:a",
+        "claude",
+        "main",
+        "",
+        1,
+        2,
+        Some("x\" onload=\"<y>"),
+        "b",
+    );
+    assert!(
+        hostile.contains(" to=\"x&quot; onload=&quot;&lt;y&gt;\""),
+        "{hostile}"
+    );
+    assert!(!hostile.contains("onload=\"<y>"), "{hostile}");
+
+    let legacy = format_peer_xml("m", "claude:a", "claude", "main", "", 1, 2, "b");
+    assert!(!legacy.contains(" to=\""), "{legacy}");
+    assert!(!legacy.contains("from_peer="), "{legacy}");
+    let blank = format_peer_xml_to("m", "claude:a", "claude", "main", "", 1, 2, Some("  "), "b");
+    assert_eq!(blank, legacy);
 }

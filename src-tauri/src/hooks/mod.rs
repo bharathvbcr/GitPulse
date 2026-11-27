@@ -5711,7 +5711,7 @@ fn peer_inbox_prepare(
             if !announced.replace(true) {
                 checkpoint();
             }
-            deliver::render_message(envelope, Some(&root))
+            deliver::render_message(envelope, Some(&root), Some(reader_id.as_str()))
         },
     );
     let delivery = match prepared {

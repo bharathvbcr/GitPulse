@@ -1654,7 +1654,7 @@ fn adv_forged_same_uid_human_confirmed_sidecar_downgrades_to_untrusted_peer_xml(
         claimed[0].provenance
     );
 
-    let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
         rendered.contains("<waylode-peer-message trust=\"unverified_peer_agent\""),
         "forged envelope must render as untrusted peer XML: {rendered}"
@@ -1692,7 +1692,7 @@ fn a_human_message_claimed_in_another_process_stays_human_while_no_broker_listen
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].provenance, EnvelopeProvenance::HumanConfirmed);
     assert!(claimed[0].human_verified, "{:?}", claimed[0]);
-    let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
         !rendered.contains("unverified_peer_agent"),
         "a person's message rendered as an untrusted peer's: {rendered}"
@@ -1854,7 +1854,7 @@ fn adv_tampered_body_cross_session_replay_and_owner_restart_all_downgrade_human_
         created_at_ms: 1,
         human_verified: false,
     };
-    let rendered = crate::hooks::deliver::render_message(&unverified, None);
+    let rendered = crate::hooks::deliver::render_message(&unverified, None, None);
     assert!(rendered.contains("unverified_peer_agent"));
     assert!(!rendered.contains("They previewed and approved"));
 }
@@ -1890,4 +1890,105 @@ fn adv_toctou_swap_between_prepare_and_commit_is_rejected() {
         committed.is_empty(),
         "commit MUST reject an envelope tampered with after prepare_delivery"
     );
+}
+
+#[test]
+fn an_unread_peer_message_that_expires_leaves_one_record_for_its_sender_and_a_human_one_none() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let provenance = EnvelopeProvenance::PeerAgent {
+        msg_id: "exp-1".into(),
+        from_peer: "claude:coder".into(),
+        provider: "claude".into(),
+        branch: String::new(),
+        thread_key: "t-1".into(),
+        hop: 2,
+        max_hops: 6,
+        truncated_in_bus: false,
+        repo_root: "/tmp/repo".into(),
+    };
+    mailbox
+        .deposit_with_provenance(SESSION, "exp-1", "peer body", provenance.clone(), now)
+        .unwrap();
+    mailbox
+        .deposit(SESSION, "ui-1", "a person's note", now)
+        .unwrap();
+    assert!(mailbox.expired_peer_notices(now).is_empty());
+
+    let late = now + PENDING_TTL + Duration::from_secs(60);
+    // Both expire; any path that sweeps the session records the peer message, and sweeping
+    // again finds nothing new to record.
+    assert!(!mailbox.has_pending(SESSION, late).unwrap());
+    assert!(!mailbox.has_pending(SESSION, late).unwrap());
+    let notices = mailbox.expired_peer_notices(late);
+    assert_eq!(
+        notices,
+        vec![ExpiredPeerNotice {
+            session: SESSION.into(),
+            msg_id: "exp-1".into(),
+            from_peer: "claude:coder".into(),
+            thread_key: "t-1".into(),
+            repo_root: "/tmp/repo".into(),
+            hop: 2,
+            max_hops: 6,
+        }]
+    );
+    // Re-reading does not consume the record; settling it does.
+    assert_eq!(mailbox.expired_peer_notices(late).len(), 1);
+    mailbox.settle_expired_peer_notice(&notices[0]);
+    assert!(mailbox.expired_peer_notices(late).is_empty());
+}
+
+#[test]
+fn a_claimed_peer_message_is_never_reported_expired() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "claimed-1",
+            "read in time",
+            peer_provenance("claimed-1", 1, 6),
+            now,
+        )
+        .unwrap();
+    assert_eq!(mailbox.try_claim_batch(SESSION, 4, now).unwrap().len(), 1);
+    let late = now + CLAIMED_TTL + Duration::from_secs(60);
+    assert!(!mailbox.has_pending(SESSION, late).unwrap());
+    assert!(mailbox.expired_peer_notices(late).is_empty());
+}
+
+#[test]
+fn a_sweep_reaches_a_session_nobody_has_touched_and_the_records_are_bounded() {
+    let (_dir, mailbox) = mailbox();
+    let now = SystemTime::now();
+    let total = MAX_EXPIRED_NOTICES + 6;
+    for n in 0..total {
+        let id = format!("bulk-{n}");
+        mailbox
+            .deposit_with_provenance(
+                &session_n(n + 1),
+                &id,
+                "body",
+                peer_provenance(&id, 1, 6),
+                now,
+            )
+            .unwrap();
+    }
+    mailbox.sweep_expired(now + PENDING_TTL + Duration::from_secs(60));
+    let notices = mailbox.expired_peer_notices(now + PENDING_TTL + Duration::from_secs(60));
+    assert_eq!(
+        notices.len(),
+        MAX_EXPIRED_NOTICES,
+        "the records stop at their cap while every expired file is still deleted"
+    );
+    for n in 0..total {
+        assert_eq!(
+            mailbox.status(&session_n(n + 1), &format!("bulk-{n}")),
+            Delivery::Absent
+        );
+    }
+    // A record nobody settled is dropped once it is old, not kept forever.
+    let much_later = now + PENDING_TTL + EXPIRED_NOTICE_TTL + Duration::from_secs(120);
+    assert!(mailbox.expired_peer_notices(much_later).is_empty());
 }
