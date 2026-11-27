@@ -658,16 +658,12 @@ fn deliver_to_target(
     } else {
         delivered_outcome(&delivery_key)
     };
-    let already_read = !at_limit && message.read_by.contains(&target.peer_id);
-    let mailbox = if at_limit {
-        json!({
-            "deposited": false,
-            "reason": "hop_limit",
-            "detail": "The message is at its hop limit, so it is recorded on the bus only and not deposited in the recipient's mailbox; the recipient can still read it with waylode_agent_inbox.",
-            "duplicate": false,
-            "overflow_notice": false,
-        })
-    } else if cached_outcome.is_some() || already_read {
+    let already_read = message.read_by.contains(&target.peer_id);
+    // An at-limit message is deposited like any other, so the recipient's peer-inbox hook shows
+    // it at its next boundary. Only the auto-wake is withheld: the Stop waiter refuses it
+    // (`hooks::deliver::wake_filter`) and no desktop delivery is attempted below, which is what
+    // keeps a reply loop from running on its own.
+    let mailbox = if cached_outcome.is_some() || already_read {
         json!({
             "deposited": false,
             "reason": "already_delivered",
@@ -760,6 +756,7 @@ fn deliver_to_target(
         "replayed": replayed,
         "hop": hop,
         "max_hops": max_hops,
+        "auto_wake_suppressed": at_limit,
         "truncated_in_mailbox": truncated_in_mailbox,
         "mailbox": mailbox,
         "message": message,
@@ -1036,6 +1033,9 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .and_then(|v| v["max_hops"].as_u64())
         .map(|h| h as u32)
         .unwrap_or(max_hops);
+    let summary_auto_wake_suppressed = deliveries
+        .iter()
+        .any(|d| d["auto_wake_suppressed"].as_bool().unwrap_or(false));
     let summary_truncated = deliveries
         .iter()
         .any(|d| d["truncated_in_mailbox"].as_bool().unwrap_or(false));
@@ -1077,6 +1077,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "replayed": false,
         "hop": summary_hop,
         "max_hops": summary_max_hops,
+        "auto_wake_suppressed": summary_auto_wake_suppressed,
         "truncated_in_mailbox": summary_truncated,
         "mailbox": summary_mailbox,
         "message": summary_message,

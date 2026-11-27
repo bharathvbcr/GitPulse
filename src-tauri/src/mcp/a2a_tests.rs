@@ -833,12 +833,14 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     assert_eq!(sent["hop"], 1);
     assert_eq!(sent["delivery_outcome"], "paused_hop_limit");
 
-    // At its limit the envelope is not deposited: the bus row is the record.
+    // At its limit the envelope is deposited (the peer-inbox hook shows it) but never wakes.
     let mb = Mailbox::at_default().expect("mailbox");
-    assert!(mb
-        .peek_pending(sid, 16, SystemTime::now())
-        .expect("peek mailbox")
-        .is_empty());
+    assert_eq!(
+        mb.peek_pending(sid, 16, SystemTime::now())
+            .expect("peek mailbox")
+            .len(),
+        1
+    );
 
     // Under the limit the same caller's message is deposited with peer provenance.
     let sent = handle_tool_call(
@@ -857,14 +859,20 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     let pending = mb
         .peek_pending(sid, 16, SystemTime::now())
         .expect("peek mailbox");
-    assert_eq!(pending.len(), 1);
+    assert_eq!(pending.len(), 2, "the at-limit message and this one: {pending:?}");
     assert!(
-        matches!(
-            pending[0].provenance,
+        pending.iter().all(|p| matches!(
+            p.provenance,
             crate::agent_mailbox::EnvelopeProvenance::PeerAgent { hop: 1, .. }
-        ),
-        "an MCP send must deposit peer provenance, got {:?}",
-        pending[0].provenance
+        )),
+        "an MCP send must deposit peer provenance, got {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|p| matches!(
+            p.provenance,
+            crate::agent_mailbox::EnvelopeProvenance::PeerAgent { max_hops: 8, .. }
+        )),
+        "{pending:?}"
     );
 }
 
@@ -1901,7 +1909,7 @@ fn paging_an_inbox_by_next_since_seq_returns_every_bus_row_when_the_page_is_cut(
 }
 
 #[test]
-fn a_send_at_its_hop_limit_is_not_deposited_and_says_why() {
+fn a_send_at_its_hop_limit_is_deposited_but_never_auto_wakes_and_says_so() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03";
     register_inbox_peer(&repo, sid, "limit-target");
@@ -1911,16 +1919,43 @@ fn a_send_at_its_hop_limit_is_not_deposited_and_says_why() {
     )
     .expect("send at the limit");
     assert_eq!(sent["delivery_outcome"], "paused_hop_limit", "{sent}");
-    assert_eq!(sent["mailbox"]["deposited"], false, "{sent}");
-    assert_eq!(sent["mailbox"]["reason"], "hop_limit", "{sent}");
+    assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+    assert_eq!(sent["auto_wake_suppressed"], true, "{sent}");
     let pending = Mailbox::at_default()
         .expect("mailbox")
         .peek_pending(sid, 16, SystemTime::now())
         .expect("peek mailbox");
+    assert_eq!(pending.len(), 1, "the peer-inbox hook must be able to show it: {pending:?}");
     assert!(
-        pending.is_empty(),
-        "the mailbox must stay empty: {pending:?}"
+        !crate::hooks::deliver::wake_filter(&pending[0].provenance),
+        "an at-limit message must never auto-wake a Stop waiter"
     );
+    // A retry of the same message does not deposit a second copy.
+    let retry = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "limit-target", "body": "last hop", "max_hops": 1,
+                "msg_id": sent["msg_id"] }),
+    )
+    .expect("retry at the limit");
+    assert_eq!(retry["auto_wake_suppressed"], true, "{retry}");
+    let pending = Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(sid, 16, SystemTime::now())
+        .expect("peek mailbox");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
+#[test]
+fn a_send_under_its_hop_limit_does_not_report_auto_wake_suppressed() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa13";
+    register_inbox_peer(&repo, sid, "room-target");
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "room-target", "body": "plenty of room", "max_hops": 8 }),
+    )
+    .expect("send with room");
+    assert_eq!(sent["auto_wake_suppressed"], false, "{sent}");
 }
 
 #[test]
