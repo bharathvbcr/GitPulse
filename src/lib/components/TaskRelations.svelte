@@ -542,7 +542,7 @@
               {#each readiness.blocked_by as blocker, i (blocker.id)}
                 {#if i > 0}, {/if}<button
                   type="button"
-                  class="gp-btn readiness-link"
+                  class="gp-btn"
                   data-variant="ghost"
                   data-size="inline"
                   onclick={() => requestTaskOpen(blocker.id)}
@@ -867,6 +867,4 @@
   .add input{flex:1}
   .add button,.add select{flex-shrink:0}
   .results .pick{cursor:pointer;text-align:left;width:100%}
-  .readiness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 0}
-  .readiness-link{display:inline;padding:0;vertical-align:baseline}
-</style>
+  .readiness-row{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:4px 0}</style>

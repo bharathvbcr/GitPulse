@@ -294,9 +294,9 @@
           {@const meta = TOUR_CHAPTERS[stepId]}
           <button
             type="button"
-            class="tour-pill"
-            class:tour-pill-done={index < $tour.step}
-            class:tour-pill-current={index === $tour.step}
+            class="tour-seg"
+            class:tour-seg-done={index < $tour.step}
+            class:tour-seg-current={index === $tour.step}
             aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}
             aria-current={index === $tour.step ? "step" : undefined}
             title={`${index + 1}. ${meta.shortLabel}`}
@@ -501,9 +501,7 @@
           </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
-            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>
-              <ShieldCheck size={14} /> Open Privacy &amp; Permissions
-            </button>
+            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Privacy &amp; Permissions</button>
           </div>
           {#if settingsVisited}
             <p role="status" class="tour-success">
@@ -591,7 +589,7 @@
         </div>
       {/if}
 
-      <footer class="flex items-center justify-between gap-3 pt-3 border-t border-border shrink-0">
+      <footer class="flex items-center justify-between gap-3 pt-3 shrink-0">
         <button type="button" class="gp-btn" onclick={() => tour.dismiss()}>Later</button>
         <div class="flex gap-2">
           <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
@@ -614,10 +612,10 @@
   .tour-card { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: hidden; padding: 24px; display: flex; flex-direction: column; gap: 14px; pointer-events: auto; }
   .tour-coach { position: absolute; width: min(400px, calc(100vw - 32px)); padding: 20px; }
   .tour-spotlight { position: fixed; border: 2px solid var(--color-accent); border-radius: var(--gp-r-md); box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 15%, transparent); pointer-events: none; }
-  .tour-pill { flex: 1; height: 6px; border-radius: 9999px; background: var(--color-border); transition: background-color var(--gp-dur-fast) var(--gp-ease-effect), opacity var(--gp-dur-fast) var(--gp-ease-effect); cursor: pointer; }
-  .tour-pill:hover { opacity: 0.85; }
-  .tour-pill-done { background: color-mix(in srgb, var(--color-accent) 60%, transparent); }
-  .tour-pill-current { background: var(--color-accent); }
+  .tour-seg { flex: 1; height: 6px; border-radius: var(--gp-r-full); background: var(--color-border); transition: background-color var(--gp-dur-fast) var(--gp-ease-effect), opacity var(--gp-dur-fast) var(--gp-ease-effect); cursor: pointer; }
+  .tour-seg:hover { opacity: 0.85; }
+  .tour-seg-done { background: color-mix(in srgb, var(--color-accent) 60%, transparent); }
+  .tour-seg-current { background: var(--color-accent); }
   .tour-tile { border: 1px solid var(--color-edge); background: color-mix(in srgb, var(--color-surfaceHover) 45%, transparent); border-radius: var(--gp-r-md); padding: 10px 12px; }
   .tour-success { display: flex; align-items: flex-start; gap: 8px; color: var(--color-textPrimary); }
   .tour-success :global(svg) { flex-shrink: 0; margin-top: 3px; color: var(--color-accent); }
