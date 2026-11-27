@@ -37,6 +37,42 @@ fn shipped_commands() -> Vec<(String, String)> {
         .collect()
 }
 
+/// A payload shaped as https://cursor.com/docs/hooks documents it. Every hook
+/// carries `conversation_id`, `hook_event_name`, `cursor_version` and
+/// `workspace_roots`; only `sessionStart` also carries `session_id`, and only
+/// the tool hooks carry `cwd`.
+fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
+    let root = repo.to_string_lossy();
+    let mut payload = json!({
+        "conversation_id": SESSION,
+        "generation_id": "gen-1",
+        "model": "model",
+        "hook_event_name": event,
+        "cursor_version": "2.0.0",
+        "workspace_roots": [root],
+    });
+    let extra = match event {
+        "sessionStart" => json!({
+            "session_id": SESSION,
+            "is_background_agent": false,
+            "composer_mode": "agent",
+        }),
+        _ => json!({
+            "tool_name": "Shell",
+            "tool_input": { "command": "npm test" },
+            "tool_output": "{}",
+            "tool_use_id": "abc123",
+            "cwd": root,
+            "duration": 5,
+        }),
+    };
+    payload
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    payload
+}
+
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
@@ -72,12 +108,7 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
                 SystemTime::now(),
             )
             .unwrap();
-        let input = HookInput::from_value(&json!({
-            "cursor_version": "2.0.0",
-            "hook_event_name": event,
-            "session_id": SESSION,
-            "cwd": repo.to_string_lossy(),
-        }));
+        let input = HookInput::from_value(&cursor_payload(&event, &repo));
         assert_eq!(
             input.host,
             HostKind::Cursor,

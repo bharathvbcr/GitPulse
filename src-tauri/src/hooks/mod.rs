@@ -460,6 +460,9 @@ impl HookInput {
         let session_id = first_non_empty([
             string_at(Some(value), "session_id"),
             string_at(Some(value), "conversationId"),
+            // Cursor names the conversation `conversation_id` on every hook;
+            // only `sessionStart` also carries `session_id`.
+            string_at(Some(value), "conversation_id"),
         ]);
         let tool_name = first_non_empty([
             string_at(Some(value), "tool_name"),
