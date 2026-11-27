@@ -114,6 +114,22 @@ export const WaylodeCrypto = {
     return init;
   },
 
+  async tunnelHandshakeComplete(
+    sessionId: string,
+    msg2B64: string,
+  ): Promise<{ session_id: string; handshake_hash_b64: string }> {
+    if (!sessionId || !msg2B64) {
+      throw new Error("tunnelHandshakeComplete requires non-empty sessionId and msg2B64.");
+    }
+    const binding = resolveNativeBinding();
+    if (typeof binding.tunnelHandshakeComplete !== "function") {
+      throw new Error("Fail-closed: Native tunnelHandshakeComplete unavailable in this build.");
+    }
+    const result = await binding.tunnelHandshakeComplete(sessionId, msg2B64);
+    assertNoRawKeyMaterial(result, "tunnelHandshakeComplete");
+    return result;
+  },
+
   async tunnelEncrypt(sessionId: string, plaintextB64: string): Promise<string> {
     return resolveNativeBinding().tunnelEncrypt(sessionId, plaintextB64);
   },

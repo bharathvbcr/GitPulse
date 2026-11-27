@@ -181,6 +181,10 @@ export interface NativeWaylodeCryptoBinding {
     session_id: string;
     handshake_init_b64: string;
   }>;
+  tunnelHandshakeComplete(
+    sessionId: string,
+    msg2B64: string,
+  ): Promise<{ session_id: string; handshake_hash_b64: string }>;
   tunnelEncrypt(sessionId: string, plaintextB64: string): Promise<string>;
   tunnelDecrypt(sessionId: string, ciphertextB64: string): Promise<string>;
   tunnelClose(sessionId: string): Promise<void>;

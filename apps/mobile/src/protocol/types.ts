@@ -6,6 +6,7 @@ import {
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
+import { assertSecureRelayUrl } from "../client/noiseRelayTransport";
 
 export {
   assertValidSignedApprovalDecision,
@@ -501,5 +502,6 @@ export function parsePairingQrPayload(raw: string): PairingQrPayload {
   if (typeof obj.expires_at_ms !== "number") {
     throw new Error("Invalid pairing QR payload: missing numeric expires_at_ms.");
   }
+  assertSecureRelayUrl(obj.relay_url as string);
   return obj as unknown as PairingQrPayload;
 }

@@ -108,6 +108,16 @@ class WaylodeCryptoModule : Module() {
             )
         }
 
+        AsyncFunction("tunnelHandshakeComplete") { sessionId: String, msg2B64: String ->
+            val msg2 = Base64.decode(msg2B64, Base64.DEFAULT)
+            require(msg2.isNotEmpty()) { "Invalid base64 Noise IK msg2 payload" }
+            val handshakeHashB64 = WaylodeRustBridge.tunnelHandshakeComplete(sessionId, msg2)
+            mapOf(
+                "session_id" to sessionId,
+                "handshake_hash_b64" to handshakeHashB64,
+            )
+        }
+
         AsyncFunction("tunnelEncrypt") { sessionId: String, plaintextB64: String ->
             val plaintext = Base64.decode(plaintextB64, Base64.DEFAULT)
             WaylodeRustBridge.tunnelEncrypt(sessionId, plaintext)

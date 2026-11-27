@@ -402,15 +402,12 @@ impl HostNoiseManager {
             self.sessions.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
         }
-        if let Some((_, epoch_str)) = frame.stream_id.rsplit_once(':') {
-            if let Ok(epoch) = epoch_str.parse::<u64>() {
-                if epoch != self.host_epoch {
-                    return Err(ProtocolError::BindingMismatch(format!(
-                        "host_epoch mismatch: expected {}, got {epoch}",
-                        self.host_epoch
-                    )));
-                }
-            }
+        let expected_stream_id = self.stream_id();
+        if frame.stream_id != expected_stream_id {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "stream_id mismatch: expected {expected_stream_id}, got {}",
+                frame.stream_id
+            )));
         }
         let session = self.sessions.get_mut(&frame.from_device).ok_or_else(|| {
             ProtocolError::Noise(format!("no Noise session for '{}'", frame.from_device))
@@ -881,4 +878,100 @@ pub(crate) fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use waylode_protocol::crypto::{
+        ed25519_public_from_secret, issue_device_certificate, issue_revocation_list,
+        x25519_public_from_secret,
+    };
+    use waylode_protocol::wire::DeviceKind;
+
+    #[test]
+    fn open_from_mobile_rejects_mismatched_and_malformed_stream_id() {
+        let now = now_unix_secs();
+        let identity_seed = [0x11u8; 32];
+        let identity_pub = ed25519_public_from_secret(&identity_seed);
+        let mob_ed_pub = ed25519_public_from_secret(&[0x22u8; 32]);
+        let mob_x_secret = [0x33u8; 32];
+        let mob_x_pub = x25519_public_from_secret(&mob_x_secret);
+        let host_x_secret = [0x44u8; 32];
+        let host_x_pub = x25519_public_from_secret(&host_x_secret);
+
+        let mob_cert = issue_device_certificate(
+            &identity_seed,
+            "mob-iphone-1",
+            DeviceKind::Mobile,
+            "iPhone",
+            &mob_ed_pub,
+            &mob_x_pub,
+            None,
+            now - 60,
+            now + 3600,
+        )
+        .unwrap();
+        let rev_list =
+            issue_revocation_list(&identity_seed, 1, now - 60, now + 3600, vec![]).unwrap();
+        let mut rev_cache = RevocationCache::new(identity_pub, Duration::from_secs(300));
+        rev_cache.update(rev_list, now).unwrap();
+
+        let mut host_mgr = HostNoiseManager::new("host-mac-1", 42);
+        let expected_stream_id = host_mgr.stream_id();
+        assert_eq!(expected_stream_id, "host-mac-1:42");
+
+        let mut init_hs = NoiseHandshake::new_initiator_pinned(
+            &mob_x_secret,
+            &host_x_pub,
+            &expected_stream_id,
+            host_mgr.host_epoch(),
+        )
+        .unwrap();
+        let msg1 = init_hs.write_message(&[]).unwrap();
+        let msg2 = host_mgr
+            .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+            .unwrap();
+        let _ = init_hs.read_message(&msg2).unwrap();
+        let mut mob_session = init_hs.into_transport().unwrap();
+
+        let event = ControlPlaneEvent::Ping { ts_ms: 1234 };
+        let wire_ct = mob_session
+            .encrypt(&serde_json::to_vec(&event).unwrap())
+            .unwrap();
+        let seq = mob_session.send_seq();
+        let valid_frame = OuterFrame {
+            v: GPTF_VERSION,
+            frame_id: format!("{expected_stream_id}:{seq}"),
+            stream_id: expected_stream_id.clone(),
+            seq,
+            from_device: "mob-iphone-1".into(),
+            to_devices: vec!["host-mac-1".into()],
+            ttl_sec: 60,
+            class: FrameClass::Control,
+            ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(wire_ct),
+        };
+
+        for bad_stream_id in [
+            "host-mac-1:41",
+            "host-mac-1:43",
+            "other-host:42",
+            "malformed_no_colon",
+            "host-mac-1:not_a_u64",
+            "",
+        ] {
+            let mut bad_frame = valid_frame.clone();
+            bad_frame.stream_id = bad_stream_id.to_string();
+            let err = host_mgr
+                .open_from_mobile(&bad_frame, &rev_cache)
+                .expect_err("mismatched or malformed stream_id must fail closed");
+            assert!(
+                matches!(err, ProtocolError::BindingMismatch(_)),
+                "expected BindingMismatch for stream_id={bad_stream_id:?}, got {err:?}"
+            );
+        }
+
+        // Genuine frame still opens cleanly (rejected frames did not consume seq in replay window).
+        assert_eq!(host_mgr.open_from_mobile(&valid_frame, &rev_cache).unwrap(), event);
+    }
 }
