@@ -1196,9 +1196,18 @@ fn is_reserved_steward_name(name: &str) -> bool {
 /// notice). The mailbox trusts it, so `require_agent_sender` keeps agents from using it.
 pub const GITPULSE_SENDER_NAME: &str = "gitpulse";
 
-/// Only the exact name is reserved, not `gitpulse:<x>`, because peer ids may use that form.
+/// Sender of a delivery notice (`post_delivery_notice`): a peer-id form, so it is not caught by the
+/// exact-name rule below, but reserved by [`require_agent_sender`] all the same.
+pub const DELIVERY_NOTICE_SENDER: &str = "gitpulse:delivery";
+/// Kind of a delivery notice. Reserved for [`post_delivery_notice`], and skipped when a thread's
+/// hop and ceiling are derived, so a notice can never reset or lower what an agent has climbed.
+pub const DELIVERY_NOTICE_KIND: &str = "delivery_expired";
+
+/// Only the exact name is reserved, not `gitpulse:<x>`, because peer ids may use that form; the
+/// one exception is [`DELIVERY_NOTICE_SENDER`].
 fn is_reserved_gitpulse_name(name: &str) -> bool {
     name.trim().eq_ignore_ascii_case(GITPULSE_SENDER_NAME)
+        || name.trim().eq_ignore_ascii_case(DELIVERY_NOTICE_SENDER)
 }
 
 /// Message kinds reserved for [`MessageOrigin::SystemSteward`].
@@ -1273,6 +1282,7 @@ pub fn post_thread_message(
         None,
         1,
         DEFAULT_MAX_HOPS,
+        false,
         false,
     )
 }
@@ -1349,6 +1359,7 @@ pub fn post_peer_message_in_reply_to(
         hop,
         max_hops,
         true,
+        false,
     )
 }
 
@@ -1370,12 +1381,18 @@ fn post_message_locked(
     hop: u32,
     max_hops: u32,
     derive_hops: bool,
+    system_notice: bool,
 ) -> Result<AgentBusMessage, CommandError> {
-    if origin == MessageOrigin::Agent {
+    if origin == MessageOrigin::Agent && !system_notice {
         require_agent_sender(from_agent)?;
         if is_reserved_steward_kind(kind) {
             return Err(CommandError::from(
                 "kind is reserved for GitPulse's Manvi system steward",
+            ));
+        }
+        if kind.trim().eq_ignore_ascii_case(DELIVERY_NOTICE_KIND) {
+            return Err(CommandError::from(
+                "kind is reserved for GitPulse's delivery notices",
             ));
         }
         if let Some(tk) = thread_key {
@@ -1541,6 +1558,9 @@ fn post_message_locked(
                 .messages
                 .iter()
                 .filter(|m| m.thread_key.as_deref() == Some(tk.as_str()))
+                // A delivery notice is no turn of the conversation: counting it would let one
+                // reset the hop climb to its own hop.
+                .filter(|m| m.kind != DELIVERY_NOTICE_KIND)
             {
                 if let Some(row_max) = row.max_hops.filter(|_| binds_ceiling(row)) {
                     ceiling = ceiling.min(row_max.max(1));
@@ -2587,26 +2607,25 @@ pub fn list_stored_peers(repo_path: &str) -> Result<Vec<PeerRecord>, CommandErro
     Ok(state.peers)
 }
 
-/// Posts the notice that a message the sender addressed was never read: a bus row from
-/// `from_agent` to `to_agent` that, unlike [`post_peer_message`], does not climb the thread's
-/// hop (it uses none of the thread's budget) and is idempotent on `msg_id`: an exact retry
-/// returns the row already stored instead of a second one.
+/// Posts the notice that a message the sender addressed was never read: a row of kind
+/// [`DELIVERY_NOTICE_KIND`] from [`DELIVERY_NOTICE_SENDER`] to `to_agent`. Both names are reserved,
+/// so this is the only way such a row gets on the bus. It carries no hop of its own and is
+/// skipped when a thread's hop is derived (it uses none of the thread's budget and cannot reset
+/// it), and it is idempotent on `msg_id`: an exact retry returns the row already stored.
 pub fn post_delivery_notice(
     repo_path: &str,
-    from_agent: &str,
     to_agent: &str,
     thread_key: Option<&str>,
-    kind: &str,
     body: &str,
     msg_id: &str,
 ) -> Result<AgentBusMessage, CommandError> {
     post_message_locked(
         repo_path,
         MessageOrigin::Agent,
-        from_agent,
+        DELIVERY_NOTICE_SENDER,
         Some(to_agent),
         thread_key,
-        kind,
+        DELIVERY_NOTICE_KIND,
         body,
         None,
         Some(msg_id),
@@ -2614,6 +2633,7 @@ pub fn post_delivery_notice(
         1,
         DEFAULT_MAX_HOPS,
         false,
+        true,
     )
 }
 

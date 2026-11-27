@@ -859,7 +859,11 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     let pending = mb
         .peek_pending(sid, 16, SystemTime::now())
         .expect("peek mailbox");
-    assert_eq!(pending.len(), 2, "the at-limit message and this one: {pending:?}");
+    assert_eq!(
+        pending.len(),
+        2,
+        "the at-limit message and this one: {pending:?}"
+    );
     assert!(
         pending.iter().all(|p| matches!(
             p.provenance,
@@ -1925,7 +1929,11 @@ fn a_send_at_its_hop_limit_is_deposited_but_never_auto_wakes_and_says_so() {
         .expect("mailbox")
         .peek_pending(sid, 16, SystemTime::now())
         .expect("peek mailbox");
-    assert_eq!(pending.len(), 1, "the peer-inbox hook must be able to show it: {pending:?}");
+    assert_eq!(
+        pending.len(),
+        1,
+        "the peer-inbox hook must be able to show it: {pending:?}"
+    );
     assert!(
         !crate::hooks::deliver::wake_filter(&pending[0].provenance),
         "an at-limit message must never auto-wake a Stop waiter"
@@ -2425,10 +2433,8 @@ fn a_delivery_notice_is_idempotent_on_its_id_and_does_not_climb_the_thread_hop()
     let post = || {
         crate::engine::agent_bus::post_delivery_notice(
             &repo,
-            "gitpulse:delivery",
             &sender,
             Some("idem-thread"),
-            "delivery_expired",
             "notice body",
             "exp-idem-msg",
         )
@@ -2777,4 +2783,68 @@ fn a_peers_file_written_before_presence_existed_still_reads_and_writes_clean() {
         crate::engine::agent_bus::PeerPresence::default(),
     );
     assert!(missing.is_err());
+}
+
+#[test]
+fn a_delivery_notice_can_neither_reset_nor_lower_the_hop_climb_of_its_thread() {
+    let (_dir, repo) = trusted_git_repo();
+    register_inbox_peer(
+        &repo,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa33",
+        "climb-target",
+    );
+    let at_limit = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "climb-target", "body": "third bounce",
+                "thread_key": "climb-thread", "hop": 3, "max_hops": 3, "msg_id": "climb-1" }),
+    )
+    .expect("send at the limit");
+    assert_eq!(
+        at_limit["delivery_outcome"], "paused_hop_limit",
+        "{at_limit}"
+    );
+
+    crate::engine::agent_bus::post_delivery_notice(
+        &repo,
+        "claude:a",
+        Some("climb-thread"),
+        "notice",
+        "exp-climb-0",
+    )
+    .expect("notice on the thread");
+
+    let next = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "climb-target", "body": "after the notice",
+                "thread_key": "climb-thread", "msg_id": "climb-2" }),
+    )
+    .expect("next send on the thread");
+    assert_eq!(
+        next["hop"], 4,
+        "the notice must not reset the climb: {next}"
+    );
+    assert_eq!(next["delivery_outcome"], "paused_hop_limit", "{next}");
+}
+
+#[test]
+fn an_agent_cannot_post_the_delivery_notice_kind_or_sender() {
+    let (_dir, repo) = trusted_git_repo();
+    register_inbox_peer(
+        &repo,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43",
+        "forge-target",
+    );
+    let forged_kind = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "forge-target", "body": "x",
+                "kind": "delivery_expired" }),
+    )
+    .expect_err("the notice kind is reserved");
+    assert!(forged_kind.contains("reserved"), "{forged_kind}");
+    let forged_sender = send_json(
+        &repo,
+        json!({ "from_peer": "gitpulse:delivery", "to_peer": "forge-target", "body": "x" }),
+    )
+    .expect_err("the notice sender is reserved");
+    assert!(forged_sender.contains("reserved"), "{forged_sender}");
 }

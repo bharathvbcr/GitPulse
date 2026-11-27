@@ -730,7 +730,7 @@
     "additionalProperties": false,
     "properties": {
       "capability": {
-        "description": "x",
+        "description": "Optional capability filter: only peers that advertised this capability token through waylode_agent_register (at most 32 bytes, UTF-8)",
         "maxLength": 32,
         "minLength": 1,
         "type": "string"
@@ -772,7 +772,7 @@
         "type": "string"
       },
       "capabilities": {
-        "description": "x",
+        "description": "Short capability tokens other peers can filter by (a-z, 0-9, '-', '_', '.', ':', '/', '+'; at most 16 tokens of 32 bytes; an empty list clears them). Registering again replaces them (each item at most 32 bytes, UTF-8)",
         "items": {
           "maxLength": 32,
           "type": "string"
@@ -799,7 +799,7 @@
         "type": "array"
       },
       "model": {
-        "description": "x",
+        "description": "Model this peer runs on, shown to other peers (at most 64 bytes; an empty string clears it). Registering again updates it (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "type": "string"
       },
@@ -851,7 +851,7 @@
         "type": "string"
       },
       "status_note": {
-        "description": "x",
+        "description": "One line on what this peer is doing, shown to other peers (cut to 280 characters; an empty string clears it). Register again to update it (at most 1120 bytes, UTF-8)",
         "maxLength": 1120,
         "type": "string"
       },
@@ -971,25 +971,25 @@
     "additionalProperties": false,
     "properties": {
       "for_peer": {
-        "description": "x",
+        "description": "Optional recipient filter: peer_id, role, or session id of one recipient (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "msg_id": {
-        "description": "x",
+        "description": "The msg_id of a sent message to report on (pass this or thread_key) (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "repo_path": {
-        "description": "x",
+        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
       },
       "thread_key": {
-        "description": "x",
+        "description": "Report on every retained message of this thread (pass this or msg_id) (at most 80 bytes, UTF-8)",
         "maxLength": 80,
         "minLength": 1,
         "type": "string"

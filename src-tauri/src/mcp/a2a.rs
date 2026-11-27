@@ -1671,11 +1671,8 @@ fn collect_deduped_peer_inbox(
     ))
 }
 
-/// Sender name of a delivery notice. It is a peer-id form, not the reserved name `gitpulse`, so
-/// an agent can still not post as GitPulse itself; the row says what happened and grants nothing.
-const DELIVERY_NOTICE_SENDER: &str = "gitpulse:delivery";
 /// Bus kind of the notice a sender gets when a message it sent expired unread.
-const DELIVERY_EXPIRED_KIND: &str = "delivery_expired";
+const DELIVERY_EXPIRED_KIND: &str = agent_bus::DELIVERY_NOTICE_KIND;
 /// Most expiry notices posted by one call.
 const MAX_EXPIRY_NOTICES_PER_CALL: usize = 16;
 /// How often a wait or inbox read sweeps every mailbox for expired messages (the sweep reads one
@@ -1751,10 +1748,8 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
         let thread = Some(notice.thread_key.as_str()).filter(|t| !t.trim().is_empty());
         match agent_bus::post_delivery_notice(
             repo_path,
-            DELIVERY_NOTICE_SENDER,
             &notice.from_peer,
             thread,
-            DELIVERY_EXPIRED_KIND,
             &body,
             &expiry_notice_msg_id(&notice.msg_id),
         ) {
