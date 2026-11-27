@@ -39,6 +39,8 @@ function handlers(): NativeMenuHandlers & { calls: string[] } {
     releaseNotes: () => calls.push("releaseNotes"),
     reportIssue: () => calls.push("reportIssue"),
     setupTools: () => calls.push("setupTools"),
+    walkthrough: () => calls.push("walkthrough"),
+    permissions: () => calls.push("permissions"),
     zoomIn: () => calls.push("zoomIn"),
     zoomOut: () => calls.push("zoomOut"),
     resetZoom: () => calls.push("resetZoom"),
@@ -268,6 +270,8 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
     ["next-repo-tab", "nextRepoTab", "nextTab"],
     ["prev-repo-tab", "prevRepoTab", "prevTab"],
     ["reopen-repo-tab", "reopenRepoTab", "reopenTab"],
+    ["walkthrough", "walkthrough", "walkthrough"],
+    ["permissions", "permissions", "permissions"],
   ];
 
   for (const [id, , label] of ROUTES) {

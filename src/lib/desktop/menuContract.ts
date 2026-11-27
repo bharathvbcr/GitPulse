@@ -93,7 +93,7 @@ export const MENU_ACTION_IDS: readonly string[] = [
   "rename-branch", "operation-continue", "operation-abort", "operation-skip",
   "copy-repo-path", "copy-branch", "copy-commit", "reveal-repo", "open-remote",
   "open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "zoom-in", "zoom-out",
+  "release-notes", "report-issue", "setup-tools", "walkthrough", "permissions", "zoom-in", "zoom-out",
   "reset-zoom", "refresh", "toggle-theme", "theme-system", "theme-light",
   "theme-dark", "tab-work", "tab-history", "tab-code", "tab-insights", "tab-mavi", "fleet", "agents",
   "terminal-dock", "fetch", "pull", "push", "stash", "stash-pop",

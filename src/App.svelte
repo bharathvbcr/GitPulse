@@ -73,6 +73,7 @@
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
+  import { openSettingsSection } from "./lib/ui/settingsSectionRequest";
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
@@ -949,6 +950,8 @@
       releaseNotes: () => openHelpPage("releases"),
       reportIssue: () => openHelpPage("issues/new/choose"),
       setupTools: openToolsSetup,
+      walkthrough: () => window.dispatchEvent(new CustomEvent("waylode:open-walkthrough")),
+      permissions: () => openSettingsSection("permissions"),
       zoomIn: () => interfaceStore.zoomIn(),
       zoomOut: () => interfaceStore.zoomOut(),
       resetZoom: () => interfaceStore.resetZoom(),

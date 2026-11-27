@@ -90,6 +90,8 @@ function buildHandlers() {
     releaseNotes: vi.fn(),
     reportIssue: vi.fn(),
     setupTools: vi.fn(),
+    walkthrough: vi.fn(),
+    permissions: vi.fn(),
     zoomIn: vi.fn(),
     zoomOut: vi.fn(),
     resetZoom: vi.fn(),
