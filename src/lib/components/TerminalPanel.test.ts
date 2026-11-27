@@ -764,3 +764,39 @@ describe("TerminalPanel reads a failed listing as failed, not empty", () => {
     expect(bridge).toContain("retryListing(() => adoptDetachedSessions(");
   });
 });
+
+describe("TerminalPanel cross-repo and folderMode split wiring", () => {
+  it("threads folderMode through openFileSplitFor, selectInFilePane, and TerminalFilePane, and routes external Code-view opens via prop", () => {
+    const splitFn = source.slice(
+      source.indexOf("function openFileSplitFor("),
+      source.indexOf("function tabIdForBackendSession("),
+    );
+    expect(splitFn).toContain("folderMode?: boolean;");
+    expect(splitFn).toContain("const folderMode = Boolean(options?.folderMode);");
+    expect(splitFn).toContain("cleanCheckout,\n          folderMode,");
+    expect(splitFn).toContain("{ checkout: cleanCheckout, fallbackPath: options?.fallbackPath, folderMode }");
+
+    const selectFn = source.slice(
+      source.indexOf("function selectInFilePane("),
+      source.indexOf("function openFromExplorerSidebar("),
+    );
+    expect(selectFn).toContain("const folderMode = Boolean(current.folderMode);");
+    expect(selectFn).toContain("fileTabFor(tabState, filePath, current.checkout, folderMode)");
+
+    expect(source).toContain("folderMode={Boolean(tab.folderMode)}");
+    expect(source).toContain("onOpenExternalInCodeView?: (");
+    expect(source).toContain("tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))");
+    expect(source).toContain("onOpenExternalInCodeView(tab.checkout ?? repoPath ?? \"\", fp, line, Boolean(tab.folderMode))");
+  });
+
+  it("wires 5-arg onOpenFileSplit, onRevealDirectory, and docked ExplorerRail revealRequest to TerminalSession", () => {
+    expect(source).toContain('import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";');
+    expect(source).toContain("revealRequest={$treeRevealRequest}");
+    expect(source).toContain("onOpenFileSplit={(path, line, column, fallbackPath, extra) =>");
+    expect(source).toContain("checkout: extra?.checkout ?? tab.checkout,");
+    expect(source).toContain("folderMode: extra?.folderMode ?? false,");
+    expect(source).toContain("onRevealDirectory={(dirPath) => {");
+    expect(source).toContain("if (!explorerSidebarOpen) terminalExplorerSidebar.setOpen(true);");
+    expect(source).toContain("if (dirPath) requestTreeReveal(dirPath);");
+  });
+});

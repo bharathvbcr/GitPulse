@@ -76,6 +76,7 @@
     blob,
     repoPathOverride = null,
     readOnly = false,
+    folderMode = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -98,6 +99,7 @@
     };
     repoPathOverride?: string | null;
     readOnly?: boolean;
+    folderMode?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -341,7 +343,7 @@
   // automatically without re-fetching per keystroke; include `canvasSurface` only when
   // a child `.svg` image needs matching `currentColor` ink.
   const assetSignature = $derived(
-    `${repoPath ?? ""}\0${filePath}\0${blob.disk_base ?? ""}\0${refreshNonce}\0${hasLocalSvgRef ? canvasSurface : ""}\0${prepared.stats.localImageRefs.join("|")}`,
+    `${repoPath ?? ""}\0${filePath}\0${folderMode ? "1" : "0"}\0${blob.disk_base ?? ""}\0${refreshNonce}\0${hasLocalSvgRef ? canvasSurface : ""}\0${prepared.stats.localImageRefs.join("|")}`,
   );
 
   $effect(() => {
@@ -350,6 +352,7 @@
     const file = filePath;
     const svg = previewedContent;
     const canvas = canvasSurface;
+    const useFolderBlob = folderMode;
     const hasLocalRefs = prepared.stats.localImageRefs.length > 0;
     if (!hasLocalRefs || !repo || !file || prepared.tooLarge || prepared.empty) {
       assetGuard?.cancel();
@@ -371,7 +374,7 @@
       { repoPath: repo, filePath: file },
       async (r, p) => {
         try {
-          if (isExplorerBrowseFolder(r)) {
+          if (useFolderBlob || isExplorerBrowseFolder(r)) {
             return await getFolderFileBlob(r, p, false);
           }
           return await invoke<FileBlob>("cmd_get_file_blob", {

@@ -588,6 +588,13 @@
       debouncedQuery = query;
     }
     if (pathIntent?.kind === "in-root" && pathIntent.relativePath !== null) {
+      if (pathIntent.relativePath === "") {
+        clearNames();
+        selectedIndex = -1;
+        scrollTop = 0;
+        if (containerEl) containerEl.scrollTop = 0;
+        return;
+      }
       const exactFile = findExactListedFile(pathIntent.relativePath);
       if (exactFile) {
         if (pathIntent.line !== null) {

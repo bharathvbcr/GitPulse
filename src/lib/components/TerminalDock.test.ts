@@ -68,6 +68,27 @@ describe("TerminalDock", () => {
     expect(source).toContain("addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch)");
   });
 
+  it("routes cross-repo and browse-folder Code-view navigation through onOpenExternalInCodeView", () => {
+    expect(source).toContain("onOpenExternalInCodeView: openExternalInCodeView");
+    const inRepo = source.slice(
+      source.indexOf("function openInCodeView("),
+      source.indexOf("async function openExternalInCodeView("),
+    );
+    expect(inRepo).toContain("clearExplorerBrowseFolder();");
+    const handler = source.slice(
+      source.indexOf("async function openExternalInCodeView("),
+      source.indexOf("function openExplorerPage("),
+    );
+    expect(handler).toContain("listFolderFiles(rootPath)");
+    expect(handler).toContain("repoStore.selectFilePath(null)");
+    expect(handler).toContain("setExplorerBrowseFolder({");
+    expect(handler).toContain("sourceRepoPath: $currentRepoPath");
+    expect(handler).toContain("await repoStore.openRepo(rootPath)");
+    expect(handler).toContain("sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })");
+    expect(handler).toContain("clearExplorerBrowseFolder();");
+    expect(handler).toContain('repoStore.setActiveTab("code", "explorer")');
+  });
+
   it("a clicked session alert jumps through the same owner as Go to", () => {
     // It called `record.reveal()` directly: the tab was selected inside
     // whichever repository's panel held it, hidden if that was not the

@@ -21,6 +21,7 @@
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
+  import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { resolveFileOpen, sidebarNavStore, type ResolvedFileOpen, type SidebarFileOpenTarget } from "../sidebar/layoutStore";
   import { lastSurface } from "../ui/lastSurface";
@@ -291,6 +292,7 @@
     onToggleDockMode,
     onGoToSession,
     onOpenInCodeView,
+    onOpenExternalInCodeView,
     onOpenExplorerPage,
     onCreateAgentWorktree,
     checkouts = [],
@@ -315,6 +317,16 @@
      */
     onGoToSession?: (session: TerminalSessionRecord) => Promise<FocusOutcome>;
     onOpenInCodeView?: (path: string, line: number | null) => void;
+    /**
+     * Opens a cross-repo or read-only browse-folder file in the main Code view.
+     * Supplied by the dock so this panel stays decoupled from repository state.
+     */
+    onOpenExternalInCodeView?: (
+      rootPath: string,
+      filePath: string,
+      line: number | null,
+      folderMode: boolean,
+    ) => void | Promise<void>;
     /**
      * Shows the full Explorer page in the main window. The docked Explorer's
      * header button and a double-click on its empty space call it; without
@@ -2887,6 +2899,7 @@
       focus?: boolean;
       anchorId?: string;
       checkout?: string;
+      folderMode?: boolean;
       fallbackPath?: string;
       direction?: SplitDirection;
       position?: "before" | "after";
@@ -2902,6 +2915,7 @@
     const shouldFocus = options?.focus ?? false;
     const anchorGroup = anchorId ? findGroupForPane(splitGroups, anchorId) : null;
     const cleanCheckout = options?.checkout?.trim() || undefined;
+    const folderMode = Boolean(options?.folderMode);
     const groupFileTab = anchorGroup
       ? fileTabFor(
           {
@@ -2910,6 +2924,7 @@
           },
           filePath,
           cleanCheckout,
+          folderMode,
         )
       : undefined;
     const ungroupedFileTab = !groupFileTab
@@ -2920,6 +2935,7 @@
           },
           filePath,
           cleanCheckout,
+          folderMode,
         )
       : undefined;
     const anyFileTab = groupFileTab ?? ungroupedFileTab;
@@ -2936,7 +2952,7 @@
             filePath ?? reuseCandidate.filePath,
             line,
             column,
-            { checkout: cleanCheckout, fallbackPath: options?.fallbackPath },
+            { checkout: cleanCheckout, fallbackPath: options?.fallbackPath, folderMode },
           );
           return {
             state: shouldFocus ? activateTab(updated, reuseCandidate.id) : updated,
@@ -2947,6 +2963,7 @@
           filePath,
           fallbackPath: options?.fallbackPath,
           checkout: cleanCheckout,
+          folderMode,
           line,
           column,
           reuseExisting: false,
@@ -3406,17 +3423,19 @@
    */
   function selectInFilePane(tab: TerminalTab, filePath: string, line: number | null, column: number | null) {
     const current = tabState.tabs.find((candidate) => candidate.id === tab.id) ?? tab;
+    const folderMode = Boolean(current.folderMode);
     if (canRepointFileTab(current, filePath)) {
-      tabState = setTabFile(tabState, current.id, filePath, line, column);
+      tabState = setTabFile(tabState, current.id, filePath, line, column, { folderMode });
       return;
     }
-    if (!canCreateKind("file") && !fileTabFor(tabState, filePath, current.checkout)) {
+    if (!canCreateKind("file") && !fileTabFor(tabState, filePath, current.checkout, folderMode)) {
       sessionError = capacityTitleFor("file");
       return;
     }
     const opened = openFileTab(tabState, {
       filePath,
       checkout: current.checkout,
+      folderMode,
       line,
       column,
       reuseExisting: true,
@@ -7059,6 +7078,7 @@
             <ExplorerRail
               repoPath={activeTab?.checkout ?? repoPath}
               selectedFile={activeExplorerFile}
+              revealRequest={$treeRevealRequest}
               onSelectFile={(p) => openFromExplorerSidebar(p, null, null)}
               onPinFile={(p) => openFromExplorerSidebar(p, null, null, true)}
               onSelectMatch={(p, line, col) => openFromExplorerSidebar(p, line, col)}
@@ -7497,12 +7517,19 @@
               revealLine={tab.revealLine ?? null}
               revealColumn={tab.revealColumn ?? null}
               revealSeq={tab.revealSeq ?? 0}
+              folderMode={Boolean(tab.folderMode)}
               defaultExplorerOpen={explorerSidebarOpen ? false : undefined}
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
               onSelectFile={(fp, line, col) => selectInFilePane(tab, fp, line ?? null, col ?? null)}
               onKeepFile={(fp) => keepFileShown(fp, tab.checkout, tab.id)}
-              onResolvedPath={(fp) => (tabState = setTabFile(tabState, tab.id, fp, null, null, { preserveReveal: true }))}
-              onOpenInCodeView={onOpenInCodeView}
+              onResolvedPath={(fp) => (tabState = setTabFile(tabState, tab.id, fp, null, null, { preserveReveal: true, folderMode: tab.folderMode }))}
+              onOpenInCodeView={
+                tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))
+                  ? (onOpenExternalInCodeView
+                      ? (fp, line) => void onOpenExternalInCodeView(tab.checkout ?? repoPath ?? "", fp, line, Boolean(tab.folderMode))
+                      : undefined)
+                  : onOpenInCodeView
+              }
               onOpenExplorerPage={onOpenExplorerPage}
               onDockToSidebar={explorerSidebarOpen ? undefined : () => dockFileTabToSidebar(tab.id)}
               onSendToAgent={sendReferenceToAgent}
@@ -7529,7 +7556,20 @@
               onscreen={paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })}
               onTitle={(title) => (tabState = setTabTitle(tabState, tab.id, title))}
               onChord={handleChord}
-              onOpenFileSplit={(path, line, column, fallbackPath) => Boolean(openFileSplitFor(path, line, column, { focus: false, anchorId: tab.id, checkout: tab.checkout, fallbackPath }) === undefined)}
+              onOpenFileSplit={(path, line, column, fallbackPath, extra) =>
+                Boolean(
+                  openFileSplitFor(path, line, column, {
+                    focus: false,
+                    anchorId: tab.id,
+                    checkout: extra?.checkout ?? tab.checkout,
+                    folderMode: extra?.folderMode ?? false,
+                    fallbackPath,
+                  }) === undefined,
+                )}
+              onRevealDirectory={(dirPath) => {
+                if (!explorerSidebarOpen) terminalExplorerSidebar.setOpen(true);
+                if (dirPath) requestTreeReveal(dirPath);
+              }}
               onOpenSnippetSplit={(title, content) => openSnippetSplitFor(title, content) === undefined}
               onSendToAgent={sendReferenceToAgent}
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}

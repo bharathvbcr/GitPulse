@@ -1,13 +1,17 @@
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { ChevronDown, PanelBottom } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import type { MutationTarget } from "../repos/storeTypes";
   import { reportFailure } from "../stores/mutationOutcome";
   import { toastStore } from "../stores/toastStore";
+  import { formatError } from "../ui/formatError";
+  import { clearExplorerBrowseFolder, setExplorerBrowseFolder } from "../files/explorerFolder";
+  import { listFolderFiles } from "../files/repoListing";
   import { worktreeSetupNotices } from "../branches/types";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   import {
@@ -20,7 +24,7 @@
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
-  import { isCaseInsensitiveFs } from "../repos/paths";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { requestReveal } from "../files/revealRequests";
@@ -249,9 +253,51 @@
   });
 
   function openInCodeView(path: string, line: number | null) {
+    clearExplorerBrowseFolder();
     requestReveal(path, line, null);
     repoStore.selectFilePath(path);
     repoStore.setActiveTab("code");
+  }
+
+  /**
+   * Opens a cross-repo or read-only browse-folder file from a split pane in
+   * the main Code view. Owned by the dock so TerminalPanel stays decoupled
+   * from `repoStore`.
+   */
+  async function openExternalInCodeView(
+    rootPath: string,
+    filePath: string,
+    line: number | null,
+    folderMode: boolean,
+  ): Promise<void> {
+    if (!rootPath || !filePath) return;
+    if (folderMode) {
+      try {
+        const listing = await listFolderFiles(rootPath);
+        repoStore.selectFilePath(null);
+        setExplorerBrowseFolder({
+          folderPath: listing.folderPath,
+          sourceRepoPath: $currentRepoPath,
+          truncated: listing.truncated,
+        });
+        if (line !== null) requestReveal(filePath, line, null);
+        repoStore.selectFilePath(filePath);
+        repoStore.setActiveTab("code", "explorer");
+      } catch (err: unknown) {
+        toastStore.error(formatError(err));
+      }
+      return;
+    }
+    const opened = await repoStore.openRepo(rootPath);
+    if (!opened) return;
+    const activePath = get(currentRepoPath);
+    if (!activePath || !sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })) {
+      return;
+    }
+    clearExplorerBrowseFolder();
+    if (line !== null) requestReveal(filePath, line, null);
+    repoStore.selectFilePath(filePath);
+    repoStore.setActiveTab("code", "explorer");
   }
 
   /** The docked Explorer's way to the full Explorer page. */
@@ -481,6 +527,7 @@
               onToggleDockMode: () => panelModes.toggle("dock"),
               onGoToSession: goToSession,
               onOpenInCodeView: openInCodeView,
+              onOpenExternalInCodeView: openExternalInCodeView,
               onOpenExplorerPage: openExplorerPage,
               onCreateAgentWorktree: (targetPath: string, newBranch: string) =>
                 addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch),

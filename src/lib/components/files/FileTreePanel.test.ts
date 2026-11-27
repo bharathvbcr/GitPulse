@@ -206,6 +206,8 @@ describe("FileTreePanel source contracts", () => {
     expect(keydown).toContain("submitNameSearch()");
     const submitName = functionBody(source, "submitNameSearch");
     expect(submitName).toContain("submitExternalPath()");
+    expect(submitName).toContain('if (pathIntent.relativePath === "")');
+    expect(submitName).toContain("clearNames()");
     expect(submitName).toContain("findExactListedFile(");
     expect(submitName).toContain("findExactListedDir(");
   });

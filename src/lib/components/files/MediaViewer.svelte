@@ -27,6 +27,7 @@
     blob,
     repoPath = null,
     readOnly = false,
+    folderMode = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -50,6 +51,7 @@
     };
     repoPath?: string | null;
     readOnly?: boolean;
+    folderMode?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -130,6 +132,7 @@
       blob,
       repoPathOverride: effectiveRepoPath,
       readOnly,
+      folderMode,
       draftContent,
       dirty,
       onSave,
@@ -251,6 +254,7 @@
       blob,
       repoPathOverride: effectiveRepoPath,
       readOnly,
+      folderMode,
       draftContent,
       dirty,
       onSave,
