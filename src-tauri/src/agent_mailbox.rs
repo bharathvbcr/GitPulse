@@ -1207,6 +1207,24 @@ impl Mailbox {
         }
     }
 
+    /// [`Self::sweep_expired`] unless a sweep ran within `every`, in any process: the stamp is a file
+    /// in the mailbox root, because a hook is a fresh process on every call and so cannot keep the
+    /// time in memory. Whether a sweep ran.
+    pub(crate) fn sweep_expired_throttled(&self, now: SystemTime, every: Duration) -> bool {
+        let stamp = self.root.join(".last-sweep");
+        let due = std::fs::metadata(&stamp)
+            .and_then(|meta| meta.modified())
+            .map_or(true, |modified| age(now, modified) >= every);
+        if !due {
+            return false;
+        }
+        self.sweep_expired(now);
+        // Written after the sweep, which is what creates the root, and with changing content so the
+        // modification time moves on every filesystem.
+        let _ = std::fs::write(&stamp, millis(now).to_string());
+        true
+    }
+
     /// The peer messages that expired unread and whose sender has not been told yet, oldest
     /// first, at most [`MAX_EXPIRED_NOTICES`]. A record nobody settled within
     /// [`EXPIRED_NOTICE_TTL`], or one that no longer parses, is deleted rather than kept forever.

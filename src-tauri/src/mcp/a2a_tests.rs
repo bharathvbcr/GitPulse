@@ -2848,3 +2848,212 @@ fn an_agent_cannot_post_the_delivery_notice_kind_or_sender() {
     .expect_err("the notice sender is reserved");
     assert!(forged_sender.contains("reserved"), "{forged_sender}");
 }
+
+fn register_agy_peer(repo: &str, sid: &str, role: &str, surface: &str) {
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "agy",
+            "surface": surface,
+            "provider_session_id": sid,
+            "role": role,
+            "pid": std::process::id(),
+        }),
+    )
+    .expect("register agy peer");
+}
+
+fn pending_for(sid: &str) -> usize {
+    Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(sid, 16, SystemTime::now())
+        .expect("peek mailbox")
+        .len()
+}
+
+/// Rewrites the stored record of `sid` as last updated `age_ms` ago.
+fn age_peer_record(repo: &str, sid: &str, age_ms: u64) {
+    let path = std::path::Path::new(repo).join(".git/gitpulse/lanes/peers.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let now_ms = crate::engine::agent_bus::now_epoch_ms();
+    for peer in doc["peers"].as_array_mut().unwrap() {
+        if peer["provider_session_id"] == sid {
+            peer["updated_at_ms"] = json!(now_ms - age_ms);
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+#[test]
+fn a_reply_past_the_hop_limit_stays_on_the_bus_and_is_not_deposited() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa41";
+    register_inbox_peer(&repo, sid, "past-limit-target");
+    let last = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "past-limit-target", "body": "the last turn",
+                "thread_key": "past-limit", "hop": 2, "max_hops": 2, "msg_id": "past-1" }),
+    )
+    .expect("send at the limit");
+    assert_eq!(last["mailbox"]["deposited"], true, "{last}");
+    assert_eq!(pending_for(sid), 1);
+
+    let beyond = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "past-limit-target", "body": "one more",
+                "thread_key": "past-limit", "msg_id": "past-2" }),
+    )
+    .expect("send past the limit");
+    assert_eq!(beyond["hop"], 3, "{beyond}");
+    assert_eq!(beyond["delivery_outcome"], "paused_hop_limit", "{beyond}");
+    assert_eq!(beyond["mailbox"]["deposited"], false, "{beyond}");
+    assert_eq!(beyond["mailbox"]["reason"], "hop_limit", "{beyond}");
+    assert_eq!(
+        pending_for(sid),
+        1,
+        "nothing was deposited for the past-limit row"
+    );
+    let on_bus = crate::engine::agent_bus::get_message_by_id(&repo, "past-2").expect("bus");
+    assert!(on_bus.is_some(), "the row is still on the bus");
+}
+
+#[test]
+fn provider_fan_out_reaches_every_live_peer_of_the_provider_and_nobody_else() {
+    let (_dir, repo) = trusted_git_repo();
+    let (agy_one, agy_two, claude) = (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa51",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa52",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa53",
+    );
+    register_agy_peer(&repo, agy_one, "agy-one", "terminal");
+    register_agy_peer(&repo, agy_two, "agy-two", "terminal");
+    register_inbox_peer(&repo, claude, "claude-one");
+
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:agy", "body": "all agy, please sync",
+                "msg_id": "fan-1" }),
+    )
+    .expect("provider fan-out");
+    assert_eq!(sent["to_peer"], "provider:agy", "{sent}");
+    assert_eq!(sent["delivered_count"], 2, "{sent}");
+    assert_eq!(sent["delivery_outcome"], "fanout_delivered", "{sent}");
+    assert_eq!(pending_for(agy_one), 1, "{sent}");
+    assert_eq!(pending_for(agy_two), 1, "{sent}");
+    assert_eq!(pending_for(claude), 0, "{sent}");
+
+    let none = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:cursor", "body": "anyone?" }),
+    )
+    .expect_err("no live peer of that provider fails closed");
+    assert!(none.contains("cursor"), "{none}");
+
+    // `provider:` is a prefix only: an id that merely contains a colon is a plain selector.
+    let colon = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "remote:alice", "body": "hi" }),
+    )
+    .expect_err("an unknown remote id is not found");
+    assert!(!colon.contains("provider"), "{colon}");
+}
+
+#[test]
+fn a_dormant_ide_conversation_is_hidden_counted_and_never_fanned_out_to() {
+    let (_dir, repo) = trusted_git_repo();
+    let (live, dormant) = (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa61",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa62",
+    );
+    register_agy_peer(&repo, live, "agy-live", "terminal");
+    register_agy_peer(&repo, dormant, "agy-ide-old", "ide");
+    age_peer_record(&repo, dormant, 50 * 60 * 60 * 1000);
+
+    let listed = handle_tool_call("waylode_agent_peers", &json!({ "repo_path": repo }))
+        .expect("default listing");
+    let ids: Vec<&str> = listed["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["provider_session_id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![live], "{listed}");
+    assert_eq!(listed["discovery"]["dormant_hidden"], 1, "{listed}");
+
+    let everything = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "include_exited": true }),
+    )
+    .expect("full listing");
+    let dormant_row = everything["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider_session_id"] == dormant)
+        .expect("dormant listed when asked for");
+    assert_eq!(dormant_row["liveness"], "dormant", "{everything}");
+
+    let fanned = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:agy", "body": "sync" }),
+    )
+    .expect("fan-out");
+    assert_eq!(fanned["delivered_count"], 1, "{fanned}");
+    assert_eq!(
+        pending_for(dormant),
+        0,
+        "never fanned out to a dormant conversation"
+    );
+
+    // Named exactly, it is still reachable on its next human turn.
+    let direct = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": format!("agy:{dormant}"), "body": "when you are back" }),
+    )
+    .expect("direct send");
+    assert_eq!(direct["liveness"], "dormant", "{direct}");
+    assert_eq!(
+        direct["delivery_outcome"], "queued_for_next_turn",
+        "{direct}"
+    );
+    assert_eq!(pending_for(dormant), 1, "{direct}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
+    use crate::desktop::instance::{claim, Claim};
+    let (_dir, repo) = trusted_git_repo();
+    let profile = tempfile::Builder::new()
+        .prefix("gpko")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary socket"),
+    };
+    owner.attach_agent_deliver(std::sync::Arc::new(move |_req| Ok(json!({ "ok": true }))));
+
+    let res = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "claude:lead",
+            "to_agent": "agy:worker",
+            "task_id": "gp-a2a-no-outcome",
+            "provider": "agy",
+            "branch": "main",
+            "spawn": "terminal",
+            "instructions": "Do the thing.",
+        }),
+    )
+    .expect("kickoff with spawn=terminal");
+    assert_eq!(res["spawn_outcome"], "queued_for_hook_boundary", "{res}");
+
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}

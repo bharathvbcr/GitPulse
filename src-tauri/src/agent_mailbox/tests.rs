@@ -1992,3 +1992,25 @@ fn a_sweep_reaches_a_session_nobody_has_touched_and_the_records_are_bounded() {
     let much_later = now + PENDING_TTL + EXPIRED_NOTICE_TTL + Duration::from_secs(120);
     assert!(mailbox.expired_peer_notices(much_later).is_empty());
 }
+
+#[test]
+fn a_throttled_sweep_runs_at_most_once_per_interval_whatever_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let every = Duration::from_secs(30);
+    let now = SystemTime::now();
+    let first = Mailbox::new(dir.path().join("agent-mailbox"));
+    assert!(
+        first.sweep_expired_throttled(now, every),
+        "the first sweep is due"
+    );
+    // A second mailbox over the same root stands for the next hook process: no memory shared.
+    let next_process = Mailbox::new(dir.path().join("agent-mailbox"));
+    assert!(
+        !next_process.sweep_expired_throttled(now, every),
+        "a sweep inside the interval is skipped, from any process"
+    );
+    assert!(
+        next_process.sweep_expired_throttled(now + every + Duration::from_secs(1), every),
+        "and due again once the interval has passed"
+    );
+}
