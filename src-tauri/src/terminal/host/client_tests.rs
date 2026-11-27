@@ -597,3 +597,46 @@ fn a_probe_from_a_later_protocol_records_what_the_older_host_still_holds() {
     client.inner.probe_other_protocols_for(4);
     assert!(client.legacy_hosts().is_empty());
 }
+
+#[test]
+fn probing_also_discovers_and_controls_legacy_ptyd_in_legacy_dir() {
+    use crate::terminal::host::legacy::LegacyStatus;
+    const { assert!(PROTOCOL > 4, "this build is the later protocol") };
+    let primary_dir = tempfile::Builder::new()
+        .prefix("ph-primary")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let fake_legacy = FakeHost::start_on(4);
+    let client = HostClient::new(HostConfig {
+        dir: primary_dir.path().to_path_buf(),
+        binary: None,
+        idle_exit: None,
+        log_dir: None,
+    });
+
+    client
+        .inner
+        .probe_other_protocols_in(PROTOCOL, Some(fake_legacy.dir.path()));
+    let hosts = client.legacy_hosts();
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(
+        hosts[0].socket,
+        fake_legacy
+            .dir
+            .path()
+            .join(crate::terminal::host::socket_name(4))
+    );
+    assert!(matches!(
+        &hosts[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1 && sessions[0].id == "term-live"
+    ));
+
+    let rescanned = client.legacy_rescan();
+    assert_eq!(rescanned.len(), 1);
+    assert!(matches!(
+        &rescanned[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1
+    ));
+
+    client.legacy_kill(4, "term-live").unwrap();
+}

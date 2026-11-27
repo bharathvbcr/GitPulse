@@ -217,27 +217,44 @@ pub struct LegacyScan {
 /// and, for each, reports what could be learned. A host whose protocol this
 /// build has no dialect for is reported as such, without being connected to.
 pub fn discover(dir: &Path, current: u32) -> LegacyScan {
-    let mut sockets: Vec<(u32, PathBuf)> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
-            .flatten()
-            .filter_map(|entry| {
-                let protocol = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(super::socket_protocol)?;
-                (protocol != current).then(|| (protocol, entry.path()))
-            })
-            .collect(),
-        Err(_) => Vec::new(),
+    discover_with_legacy(dir, None, current)
+}
+
+/// Scans `primary` (skipping `current`) alongside an optional `legacy` host
+/// directory (such as `GitPulse/pty-host`), so surviving pre-rename
+/// `gitpulse-ptyd` hosts remain discoverable after profile migration.
+pub fn discover_with_legacy(primary: &Path, legacy: Option<&Path>, current: u32) -> LegacyScan {
+    let mut sockets: Vec<(u32, PathBuf, PathBuf)> = Vec::new();
+    let mut push_dir = |dir: &Path, skip_current: bool| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Some(protocol) = entry
+                .file_name()
+                .to_str()
+                .and_then(super::socket_protocol)
+            else {
+                continue;
+            };
+            if skip_current && protocol == current {
+                continue;
+            }
+            sockets.push((protocol, entry.path(), dir.to_path_buf()));
+        }
     };
+    push_dir(primary, true);
+    if let Some(legacy_dir) = legacy.filter(|dir| *dir != primary) {
+        push_dir(legacy_dir, false);
+    }
     sockets.sort();
     let truncated = sockets.len() > MAX_SOCKETS;
     sockets.truncate(MAX_SOCKETS);
     let hosts = sockets
         .into_iter()
-        .map(|(protocol, socket)| LegacyHostReport {
+        .map(|(protocol, socket, dir)| LegacyHostReport {
             protocol,
-            status: inspect(dir, protocol),
+            status: inspect(&dir, protocol),
             socket,
         })
         .collect();

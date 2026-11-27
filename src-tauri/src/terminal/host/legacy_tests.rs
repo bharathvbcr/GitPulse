@@ -643,3 +643,17 @@ fn a_listed_host_that_is_gone_leaves_the_record_but_a_failure_stays_one() {
     assert_eq!(listed.after_rescan(failed.clone()), Some(failed));
     assert_eq!(listed.after_rescan(listed.clone()), Some(listed));
 }
+
+#[test]
+fn discover_with_legacy_scans_legacy_dir_alongside_primary() {
+    let primary = short_tempdir();
+    let fake_legacy = Fake::v4(well_behaved());
+    let scan = discover_with_legacy(primary.path(), Some(fake_legacy.dir()), proto::PROTOCOL);
+    assert_eq!(scan.hosts.len(), 1, "{:?}", scan.hosts);
+    assert_eq!(scan.hosts[0].protocol, 4);
+    assert_eq!(
+        scan.hosts[0].socket,
+        fake_legacy.dir().join(super::super::socket_name(4))
+    );
+    assert!(matches!(scan.hosts[0].status, LegacyStatus::Listed { .. }));
+}

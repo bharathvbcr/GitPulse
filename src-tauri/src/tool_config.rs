@@ -2023,17 +2023,23 @@ pub enum ProfileMigrationOutcome {
     BlockedByLiveProcess(String),
 }
 
-fn dir_has_entries(dir: &Path) -> Result<bool, String> {
-    let mut entries = match fs::read_dir(dir) {
+fn is_single_instance_artifact(name: &std::ffi::OsStr) -> bool {
+    name == "instance.lock" || name == "instance.sock"
+}
+
+fn dir_has_profile_entries(dir: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
     };
-    Ok(entries
-        .next()
-        .transpose()
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
-        .is_some())
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        if !is_single_instance_artifact(&entry.file_name()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
@@ -2125,7 +2131,7 @@ pub fn migrate_profile_in(
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
         return Ok(ProfileMigrationOutcome::NothingToMigrate);
     }
-    if dir_has_entries(target_dir)? {
+    if dir_has_profile_entries(target_dir)? {
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
     }
     if let Some(holder) = check_legacy_locks(legacy_dir)? {
@@ -2157,12 +2163,30 @@ pub fn migrate_profile_in(
         ));
     }
     if target_dir.exists() {
-        if let Err(err) = fs::remove_dir(target_dir) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "cannot replace empty target {}: {err}",
-                target_dir.display()
-            ));
+        // Empty `target_dir` can be replaced atomically; if it holds only
+        // single-instance artifacts (`instance.lock`, `instance.sock`) created
+        // before migration ran, move each migrated entry into `target_dir` so
+        // the live lock/socket remains intact.
+        if fs::remove_dir(target_dir).is_err() {
+            let entries = fs::read_dir(&staging)
+                .map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
+                let dest = target_dir.join(entry.file_name());
+                if dest.exists() {
+                    continue;
+                }
+                if let Err(err) = fs::rename(entry.path(), &dest) {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(format!(
+                        "cannot move {} to {}: {err}",
+                        entry.path().display(),
+                        dest.display()
+                    ));
+                }
+            }
+            let _ = fs::remove_dir(&staging);
+            return Ok(ProfileMigrationOutcome::Copied { files });
         }
     }
     if let Err(err) = fs::rename(&staging, target_dir) {
@@ -2176,40 +2200,119 @@ pub fn migrate_profile_in(
     Ok(ProfileMigrationOutcome::Copied { files })
 }
 
-/// First-run profile migration on startup before locks or SQLite stores open.
-/// Failures are logged and never stop the app from starting.
-pub fn migrate_profile_dir() {
+/// Bundle-ID-gated profile migration, matching `identity_migration::run`:
+/// unbundled binaries (`cargo run`, `tauri dev`, tests) and non-shipped bundle
+/// identifiers must never migrate the user's real `Application Support/GitPulse`.
+pub fn migrate_profile_in_for_bundle(
+    legacy_dir: &Path,
+    target_dir: &Path,
+    own_identifier: Option<&str>,
+    shipped_identifier: &str,
+) -> Result<ProfileMigrationOutcome, String> {
+    if own_identifier != Some(shipped_identifier) {
+        return Ok(ProfileMigrationOutcome::NothingToMigrate);
+    }
+    migrate_profile_in(legacy_dir, target_dir)
+}
+
+/// Resolves the running binary's bundle identifier for migration gating.
+/// On macOS, unbundled binaries (`cargo run`, `tauri dev`, tests) report `None`
+/// from `NSBundle::mainBundle().bundleIdentifier()`.
+pub fn current_bundle_identifier(config_identifier: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = config_identifier;
+        objc2_foundation::NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|identifier| identifier.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        config_identifier.map(str::to_owned)
+    }
+}
+
+/// Runs `migrate` and handles `BlockedByLiveProcess` via `on_blocked` (return
+/// `true` to retry, `false` to abort startup so Waylode never boots into an
+/// empty `Waylode/` profile that would permanently lock out migration with
+/// `TargetAlreadyExists`).
+pub fn resolve_profile_migration_with(
+    legacy_display: &Path,
+    target_display: &Path,
+    mut migrate: impl FnMut() -> Result<ProfileMigrationOutcome, String>,
+    mut on_blocked: impl FnMut(&str) -> bool,
+) -> Result<ProfileMigrationOutcome, String> {
+    loop {
+        match migrate() {
+            Ok(ProfileMigrationOutcome::Copied { files }) => {
+                invalidate_cache();
+                log::info!(
+                    target: "setup",
+                    "migrated {files} profile files from {} to {}",
+                    legacy_display.display(),
+                    target_display.display()
+                );
+                return Ok(ProfileMigrationOutcome::Copied { files });
+            }
+            Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
+                log::warn!(
+                    target: "setup",
+                    "profile migration from {} blocked ({reason})",
+                    legacy_display.display()
+                );
+                if on_blocked(&reason) {
+                    continue;
+                }
+                return Err(reason);
+            }
+            Ok(other) => return Ok(other),
+            Err(error) => {
+                log::warn!(
+                    target: "setup",
+                    "profile migration from {} failed: {error}",
+                    legacy_display.display()
+                );
+                return Ok(ProfileMigrationOutcome::NothingToMigrate);
+            }
+        }
+    }
+}
+
+/// First-run profile migration on startup after single-instance ownership is
+/// established and before locks or SQLite stores open in `Waylode/`.
+///
+/// Only the shipped bundle identifier migrates. Returns `Err(reason)` if a live
+/// legacy GitPulse process (such as `gitpulse-ptyd`) holds a lock and the user
+/// declines to retry so startup aborts cleanly rather than creating an empty
+/// `Waylode/` profile that would permanently trigger `TargetAlreadyExists`.
+pub fn migrate_profile_dir(
+    config_identifier: Option<&str>,
+    on_blocked: impl FnMut(&str) -> bool,
+) -> Result<(), String> {
     if crate::env_compat::var_os_compat(TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV).is_some() {
-        return;
+        return Ok(());
+    }
+    let own = current_bundle_identifier(config_identifier);
+    if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
+        return Ok(());
     }
     let (Some(legacy), Some(target)) = (legacy_config_dir(), default_config_dir()) else {
-        return;
+        return Ok(());
     };
-    match migrate_profile_in(&legacy, &target) {
-        Ok(ProfileMigrationOutcome::Copied { files }) => {
-            log::info!(
-                target: "setup",
-                "migrated {files} profile files from {} to {}",
-                legacy.display(),
-                target.display()
-            );
-        }
-        Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
-            log::warn!(
-                target: "setup",
-                "skipped profile migration from {} ({reason})",
-                legacy.display()
-            );
-        }
-        Ok(_) => {}
-        Err(error) => {
-            log::warn!(
-                target: "setup",
-                "profile migration from {} failed: {error}",
-                legacy.display()
-            );
-        }
-    }
+    resolve_profile_migration_with(
+        &legacy,
+        &target,
+        || {
+            migrate_profile_in_for_bundle(
+                &legacy,
+                &target,
+                own.as_deref(),
+                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
+            )
+        },
+        on_blocked,
+    )
+    .map(|_| ())
 }
 
 fn explicit_config_path(var_name: &str) -> Option<Result<PathBuf, String>> {
@@ -5204,6 +5307,122 @@ mod model_setting_tests {
             assert!(!target.exists());
             drop(held);
         }
+    }
+
+    #[test]
+    fn profile_migration_respects_shipped_bundle_id_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+        for non_shipped in [
+            None,
+            Some("dev.vbcr.waylode.e2e"),
+            Some("dev.vbcr.gitpulse"),
+            Some("com.gitpulse.desktop"),
+        ] {
+            let outcome = migrate_profile_in_for_bundle(
+                &legacy,
+                &target,
+                non_shipped,
+                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
+            )
+            .unwrap();
+            assert_eq!(outcome, ProfileMigrationOutcome::NothingToMigrate);
+            assert!(!target.exists(), "target must stay absent for {non_shipped:?}");
+        }
+
+        let outcome = migrate_profile_in_for_bundle(
+            &legacy,
+            &target,
+            Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER),
+            crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
+        )
+        .unwrap();
+        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 1 });
+        assert!(target.join("tools.json").exists());
+    }
+
+    #[test]
+    fn profile_migration_tolerates_single_instance_lock_and_socket_in_target() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("nested")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("nested/workbench.sqlite"), "db").unwrap();
+
+        // Single-instance ownership creates Waylode/instance.lock and instance.sock
+        // before profile migration runs; this must not trigger TargetAlreadyExists.
+        let held = match crate::daemon_lock::acquire_named(&target, "instance.lock", "0.2.0") {
+            crate::daemon_lock::Acquire::Held(lock) => lock,
+            other => panic!("failed to acquire target instance.lock: {other:?}"),
+        };
+        fs::write(target.join("instance.sock"), "").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 2 });
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("nested/workbench.sqlite")).unwrap(),
+            "db"
+        );
+        assert!(target.join("instance.lock").exists());
+        assert!(target.join("instance.sock").exists());
+        drop(held);
+    }
+
+    #[test]
+    fn profile_migration_blocked_by_live_process_aborts_or_retries_without_lockout() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+        let mut held = Some(
+            match crate::daemon_lock::acquire_named(&legacy.join("pty-host"), "ptyd-v4.lock", "0.1.0")
+            {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("failed to acquire legacy ptyd lock: {other:?}"),
+            },
+        );
+
+        // User chooses Quit -> returns Err so Waylode never boots into an empty
+        // Waylode/ profile that would permanently trigger TargetAlreadyExists.
+        let mut prompted = Vec::new();
+        let aborted = resolve_profile_migration_with(
+            &legacy,
+            &target,
+            || migrate_profile_in(&legacy, &target),
+            |reason| {
+                prompted.push(reason.to_string());
+                false
+            },
+        );
+        assert!(aborted.is_err());
+        assert_eq!(prompted.len(), 1);
+        assert!(prompted[0].contains("ptyd-v4.lock"), "{prompted:?}");
+        assert!(!target.exists());
+
+        // User stops gitpulse-ptyd and clicks Retry -> migration succeeds cleanly.
+        let retried = resolve_profile_migration_with(
+            &legacy,
+            &target,
+            || migrate_profile_in(&legacy, &target),
+            |_| {
+                drop(held.take());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(retried, ProfileMigrationOutcome::Copied { files: 1 });
+        assert!(target.join("tools.json").exists());
     }
 
     #[test]
