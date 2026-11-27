@@ -2512,4 +2512,42 @@ mod tests {
             "one store holds the wake, not two"
         );
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn serve_kickoff_spawn_reports_a_request_not_a_start_when_main_is_live() {
+        use tauri::{WebviewUrl, WebviewWindowBuilder};
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let ans = serve_kickoff_spawn(
+            app.handle(),
+            &repo,
+            "req-live",
+            "terminal",
+            Some("claude"),
+            Some("main"),
+            Some("inspect"),
+            None,
+            None,
+        )
+        .expect("serve_kickoff_spawn");
+        assert_eq!(
+            ans["delivery_outcome"], "spawn_requested",
+            "the tab that spawns the terminal has not answered yet: {ans}"
+        );
+        assert_eq!(desktop.hibernation.pending_len(), 0);
+    }
 }

@@ -135,6 +135,8 @@ pub(crate) fn banner_delivery_outcome(auto_wake: bool, turn_state: &str) -> &'st
 
 /// The macOS banner for a wake: the heading is fixed by the alert hub, so the
 /// sender goes in the detail. Keyed by the terminal session so a click opens it.
+/// It names no event, so it is informational: an `agent_needs_input` would
+/// stand as a blocking question on the tab, which a pending message is not.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn wake_notice(wake: &PeerWake) -> Option<crate::alerts::Notice> {
     let key = wake.session_id.as_deref()?;
@@ -142,13 +144,21 @@ pub(crate) fn wake_notice(wake: &PeerWake) -> Option<crate::alerts::Notice> {
         return None;
     }
     let from = wake.from_peer.as_deref().unwrap_or("a peer");
-    Some(crate::alerts::bridge::screen_prompt_notice(
-        key,
-        "Waylode",
-        None,
-        "agent_needs_input",
-        Some(format!("Message from {from} for your agy session")),
-    ))
+    Some(crate::alerts::Notice {
+        key: key.to_owned(),
+        origin: crate::alerts::Origin::Hook,
+        label: "Waylode".to_owned(),
+        place: None,
+        event: None,
+        detail: Some(format!("Message from {from} for your agy session")),
+        is_agent: true,
+        channel: crate::alerts::bridge::HOOK_CHANNEL,
+        subject: None,
+        subagent: false,
+        agent_id: None,
+        fully_idle: None,
+        provider_session_id: wake.provider_session_id.clone(),
+    })
 }
 
 /// What a tab learns when it mounts: the wakes waiting for it, and the `auto_wake`
@@ -188,8 +198,11 @@ pub fn inbox_pending(
 /// Persists the pill's Auto-wake choice on the peer record bound to `session_id`.
 /// Only a person's click reaches this (the command is the IPC path), so it is a
 /// `PeerWriter::Person` write. It updates an existing record and never creates
-/// one, so a tab no peer record names is refused rather than registered.
+/// one, so a tab no peer record names is refused rather than registered, and it
+/// needs the repository's trust grant like every other peers.json write.
 pub fn set_auto_wake(repo: &str, session_id: &str, enabled: bool) -> Result<bool, String> {
+    crate::repository_trust::require(std::path::Path::new(repo))
+        .map_err(|e| e.message().to_string())?;
     let record = peer_for_tab(repo, session_id)
         .ok_or_else(|| "no agy peer record is bound to this terminal".to_string())?;
     let updated = crate::engine::agent_bus::upsert_peer_as(
@@ -286,6 +299,10 @@ mod tests {
     fn the_banner_names_the_sender_and_is_keyed_by_the_tab() {
         let notice = wake_notice(&wake("m1", "term-1")).expect("a valid key");
         assert_eq!(notice.key, "term-1");
+        assert!(
+            notice.event.is_none(),
+            "a pending message must not stand as a blocking question"
+        );
         assert!(notice.detail.as_deref().unwrap().contains("claude:other"));
         let mut bad = wake("m1", "bad key!");
         assert!(wake_notice(&bad).is_none());
@@ -327,6 +344,68 @@ mod tests {
             "the Rust side now sees what the toggle shows"
         );
         assert_eq!(set_auto_wake(repo, "term-pill", false), Ok(false));
+    }
+
+    #[test]
+    fn auto_wake_is_refused_in_a_repository_that_is_not_trusted() {
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap();
+        // The fixture's git init trusts it; withdraw that. The peer record exists,
+        // and the write is still refused.
+        registered_agy(repo, false);
+        crate::repository_trust::revoke(repo).unwrap();
+        assert!(set_auto_wake(repo, "term-pill", true).is_err());
+        crate::test_support::trust_repo(repo_dir.path());
+        let queue = PeerWakeQueue::default();
+        assert_eq!(
+            inbox_pending(&queue, "term-pill", None, Some(repo)).auto_wake,
+            Some(false),
+            "the refused write left the record as it was"
+        );
+    }
+
+    #[test]
+    fn a_wake_leaves_the_pending_list_when_the_real_mailbox_claims_it() {
+        use crate::agent_mailbox::Mailbox;
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", &home)
+            .set("XDG_CONFIG_HOME", home.join(".config"));
+        let conversation = "3b1f6a52-84c0-4d9e-b7a1-2c5d9e0f4a68";
+        let mailbox = Mailbox::at_default().unwrap();
+        // The bus `msg_id` is the mailbox's request id (mcp/a2a.rs deposits it so).
+        mailbox
+            .deposit(
+                conversation,
+                "msg-real",
+                "hello",
+                std::time::SystemTime::now(),
+            )
+            .unwrap();
+        let mut held = wake("msg-real", "term-real");
+        held.provider_session_id = Some(conversation.into());
+        let queue = PeerWakeQueue::default();
+        queue.push(held);
+        assert_eq!(
+            queue
+                .pending_for("term-real", None, mailbox_still_pending)
+                .len(),
+            1,
+            "an unclaimed message keeps its wake"
+        );
+        assert!(mailbox
+            .mark_claimed_by_id(conversation, "msg-real", std::time::SystemTime::now())
+            .unwrap());
+        assert!(
+            queue
+                .pending_for("term-real", None, mailbox_still_pending)
+                .is_empty(),
+            "a claimed message drops its wake"
+        );
+        assert_eq!(queue.len(), 0);
     }
 
     #[test]
