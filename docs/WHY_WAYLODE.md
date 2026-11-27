@@ -15,7 +15,7 @@ and to the agents doing the work.
 Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to
 find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks,
 sessions, code and machine load. It shows that state to you in the UI, and to your agents through the
-same facts over MCP (66 tools).
+same facts over MCP (80 tools).
 
 | Chat-centred agent apps | Waylode |
 |---|---|
@@ -94,7 +94,7 @@ Legend: ✅ stated by the official source · ◐ partial (the limit is named) ·
 | Full git GUI (graph, blame, conflicts, reflog) | ✅ | ❌ | ◐ diff/commit/PR | ? | ? | ◐ diff/checks | ◐ |
 | GitHub PRs / Actions | ✅ review, merge, dispatch, rerun | ◐ PR/CI card | ◐ | ◐ | ? | ◐ | ? |
 | Terminal with splits and sessions that survive quit | ✅ (Unix: `waylode-ptyd`) | ◐ | ? | ◐ | ? | ◐ | ◐ |
-| MCP server exposed to agents | ✅ 66 tools | ? | ? | ? | ? | ❌ | ? |
+| MCP server exposed to agents | ✅ 80 tools | ? | ? | ? | ? | ❌ | ? |
 | Local-first, no telemetry | ✅ local-first; "zero telemetry" is the README's claim (no analytics dependency found; not audited) | ◐ opt-out | ? | ? | ? | ◐ PostHog | ? |
 | Cloud / remote execution | Not in this release | ✅ cloud, SSH | ✅ LAN/Tailscale | ◐ | ✅ cloud VMs | Cloud shutting down | ✅ |
 
@@ -120,7 +120,7 @@ These pages were read through a summarizing fetcher. Re-verify every ✅ before 
 | Load-aware scheduling | ✅ | ? | ? | ? | ? |
 | Full git GUI | ✅ | ◐ panel, blame, conflict buttons | ? | ✅ graph and blame | ✅ graph, blame, conflicts, reflog |
 | GitHub PRs / Actions | ✅ both | ◐ links | ◐ cloud PR review | ✅ PRs; Actions ? | ✅ PRs (4 hosts); Actions ? |
-| MCP server for agents | ✅ 66 tools | ? | ? | ✅ 22 tools | ? (`gittower` CLI + Agent Skill) |
+| MCP server for agents | ✅ 80 tools | ? | ? | ✅ 22 tools | ? (`gittower` CLI + Agent Skill) |
 | Cloud / remote execution | Not in this release | ? | ✅ Oz cloud agents | ◐ remote environments | ? |
 
 ### What the tables show

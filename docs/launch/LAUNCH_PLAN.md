@@ -35,7 +35,7 @@ the app against this list yet. The rehearsal in §10 is where each demo path get
 > people and to the agents doing the work.** Most agent apps are organised around a chat transcript:
 > one agent, one conversation, and you scroll to find out what happened. Waylode is organised around
 > the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state
-> to you in the UI, and to your agents through the same facts over MCP (65 tools).
+> to you in the UI, and to your agents through the same facts over MCP (80 tools).
 
 Show this as a two-column contrast, on slide 4 and in the 0:20–0:45 part of the video:
 
@@ -114,7 +114,7 @@ This table needs verification before publishing. Legend: ✅ stated by the offic
 | Full git GUI (graph, blame, conflicts, reflog) | ✅ | ❌ | ◐ diff/commit/PR | ? | ? | ◐ diff/checks | ◐ |
 | GitHub PRs / Actions | ✅ review, merge, dispatch, rerun | ◐ PR/CI card | ◐ | ◐ | ? | ◐ | ? |
 | Terminal with splits and sessions that survive quit | ✅ (Unix: `gitpulse-ptyd`) | ◐ | ? | ◐ | ? | ◐ | ◐ |
-| MCP server exposed to agents | ✅ 65 tools | ? | ? | ? | ? | ❌ | ? |
+| MCP server exposed to agents | ✅ 80 tools | ? | ? | ? | ? | ❌ | ? |
 | Local-first, no telemetry | ✅ local-first; "zero telemetry" is the README's claim (no analytics dependency found; not audited) | ◐ opt-out | ? | ? | ? | ◐ PostHog | ? |
 | Cloud / remote execution | **Labs** (ssh runners) | ✅ cloud, SSH | ✅ LAN/Tailscale | ◐ | ✅ cloud VMs | Cloud shutting down | ✅ |
 
@@ -140,7 +140,7 @@ These pages were read through a summarizing fetcher. Re-verify every ✅ before 
 | Load-aware scheduling | ✅ | ? | ? | ? | ? |
 | Full git GUI | ✅ | ◐ panel, blame, conflict buttons | ? | ✅ graph and blame | ✅ graph, blame, conflicts, reflog |
 | GitHub PRs / Actions | ✅ both | ◐ links | ◐ cloud PR review | ✅ PRs; Actions ? | ✅ PRs (4 hosts); Actions ? |
-| MCP server for agents | ✅ 65 tools | ? | ? | ✅ 22 tools | ? (`gittower` CLI + Agent Skill) |
+| MCP server for agents | ✅ 80 tools | ? | ? | ✅ 22 tools | ? (`gittower` CLI + Agent Skill) |
 | Cloud / remote execution | Labs | ? | ✅ Oz cloud agents | ◐ remote environments | ? |
 
 **What this changes in the pitch:**
@@ -239,7 +239,7 @@ Demo locations come from code. Each one gets confirmed during rehearsal.
 | Merge-conflict prediction between worktrees, in a quarantine | Shipped | `gitpulse_merge_conflicts` |
 | Notifications, attention inbox, menu-bar status glyph | Shipped | Menu bar; Settings → Layout |
 | Managed runs that survive quit (hosted `manvi serve`) | Shipped (Unix) | Quit with an agent running |
-| MCP server for agents: **65 tools**, 4 prompts, `gitpulse://` resources; plugins for Claude, Codex, Cursor and Antigravity | Shipped | Agent calling `gitpulse_insights` |
+| MCP server for agents: **80 tools**, 4 prompts, `gitpulse://` resources; plugins for Claude, Codex, Cursor and Antigravity | Shipped | Agent calling `gitpulse_insights` |
 | Agents reading output from shells the user opened (opt-in) | In flight | Settings |
 
 ### 3.3 Agent guards with Manvi
@@ -397,7 +397,7 @@ Labs test counts (those were grep counts, not test results).
 
 | Metric | Value | Evidence (HEAD) |
 |---|---|---|
-| MCP tools for agents | 66 (55 `waylode_*` + 11 `devmap_*`) | Key count of `src-tauri/src/mcp/tool_input_schemas.snapshot.json` |
+| MCP tools for agents | 80 (69 `waylode_*` + 11 `devmap_*`) | Key count of `src-tauri/src/mcp/tool_input_schemas.snapshot.json` |
 | MCP prompts | 4 | `src-tauri/src/mcp/prompts.rs` |
 | Native commands | 330+ | `generate_handler!` in `src-tauri/src/lib.rs` |
 | Views and sections | 5 and 11 | `src/lib/views/viewRegistry.ts` |
@@ -590,7 +590,7 @@ that depend on in-flight features with `[IF LANDED]`.
 13. **Insights and customization:** two-up
 14. **Comparison:** the §2 table, dated, with the "where others are stronger" footnote
 15. **Labs preview and roadmap:** clearly labelled future
-16. **Free, local-first, open source:** numbers (65 MCP tools, 6 launchers …), download link
+16. **Free, local-first, open source:** numbers (80 MCP tools, 6 launchers …), download link
 
 Build it with the Slides artifact type or a `.pptx`, whichever you prefer (§11, decision 4).
 

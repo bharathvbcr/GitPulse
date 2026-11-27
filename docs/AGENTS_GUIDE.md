@@ -23,7 +23,7 @@ direct registration, not both.
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
 `waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 66 tools and 4 prompts. The hooks are what enforce the guards, so a
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 80 tools and 4 prompts. The hooks are what enforce the guards, so a
 missing `waylode-hook` leaves them off while sessions look normal. `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
