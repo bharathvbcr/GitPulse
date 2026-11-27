@@ -1077,6 +1077,7 @@ export function auditHostRegistrations({ home = homedir(), claudeDir, env = proc
   /** @type {string[]} */
   const scanned = [];
 
+  /** @param {unknown} servers */
   const hasLegacyServer = (servers) => {
     if (!isRecord(servers)) return false;
     if ("gitpulse" in servers) return true;
