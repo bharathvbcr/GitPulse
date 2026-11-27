@@ -6793,6 +6793,8 @@ mod adv_l5_tests;
 #[cfg(all(test, unix))]
 mod adv_w3c_tests;
 #[cfg(test)]
+mod cursor_peer_inbox_tests;
+#[cfg(test)]
 mod hidden_channel_tests;
 #[cfg(test)]
 mod notify_adv_tests;

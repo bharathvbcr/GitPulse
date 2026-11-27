@@ -69,6 +69,31 @@ describe("native Codex plugin package", () => {
   });
 });
 
+describe("Codex peer-inbox push delivery", () => {
+  // Source: https://developers.openai.com/codex/hooks. An enabled plugin's
+  // bundled hooks come from `hooks/hooks.json` (or the manifest's `hooks`
+  // path), use Claude's event schema, and `SessionStart`, `UserPromptSubmit`
+  // and `Stop` can add context. This package's shared hooks file already speaks
+  // that format, so the manifest names it rather than relying on the default.
+  const hooksFile = path.join(PLUGIN, "hooks", "hooks.json");
+  type Entry = { hooks: Array<{ command: string }> };
+  const events = () => (readJson(hooksFile).hooks as Record<string, Entry[]>);
+  const commands = (event: string) => events()[event].flatMap((entry) => entry.hooks.map((hook) => hook.command));
+
+  it("names the shared hooks file in the manifest", () => {
+    const manifest = readJson(path.join(PLUGIN, ".codex-plugin", "plugin.json"));
+    expect(manifest.hooks).toBe("./hooks/hooks.json");
+    expect(existsSync(path.resolve(PLUGIN, String(manifest.hooks)))).toBe(true);
+  });
+
+  it("delivers peer messages when a session starts, on each prompt, and after tool calls", () => {
+    for (const event of ["SessionStart", "UserPromptSubmit", "PostToolUse"]) {
+      expect(commands(event), event).toContain("waylode-hook peer-inbox");
+    }
+    expect(commands("Stop")).toContain("waylode-hook deliver");
+  });
+});
+
 describe("Codex marketplace and app-bundle discovery", () => {
   it("publishes Waylode as an installable repo plugin", () => {
     const marketplace = readJson(path.join(ROOT, ".agents", "plugins", "marketplace.json"));
