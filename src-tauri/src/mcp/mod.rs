@@ -4738,8 +4738,11 @@ const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_imm
 /// that spawns it has not answered yet (`spawn_requested`), the main window is still being
 /// woken (`queued_for_main_wake`), or the managed launch runs on a worker thread
 /// (`launch_scheduled`). `started` is true only for an outcome that proves a process is running.
-const KICKOFF_PENDING_OUTCOMES: [&str; 3] =
-    ["spawn_requested", "queued_for_main_wake", "launch_scheduled"];
+const KICKOFF_PENDING_OUTCOMES: [&str; 3] = [
+    "spawn_requested",
+    "queued_for_main_wake",
+    "launch_scheduled",
+];
 
 fn kickoff_spawn_report(
     spawn_requested: bool,
@@ -14091,11 +14094,18 @@ mod tests {
 
     #[test]
     fn a_kickoff_spawn_that_has_only_been_requested_is_not_started() {
-        for pending in ["spawn_requested", "queued_for_main_wake", "launch_scheduled"] {
+        for pending in [
+            "spawn_requested",
+            "queued_for_main_wake",
+            "launch_scheduled",
+        ] {
             let report = kickoff_spawn_report(true, Some(pending));
             assert!(!report.started, "{pending} launched nothing yet");
             assert!(
-                report.warning.as_deref().is_some_and(|w| w.contains(pending)),
+                report
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains(pending)),
                 "{pending} must say what is pending: {:?}",
                 report.warning
             );

@@ -1820,7 +1820,10 @@ mod tests {
         };
         let xml = managed_peer_xml("m-1", &m, "managed:run_1");
         assert!(xml.contains(" to=\"managed:run_1\""), "{xml}");
-        assert!(xml.contains("from_peer=\"managed:run_1\" and in_reply_to=\"m-1\""), "{xml}");
+        assert!(
+            xml.contains("from_peer=\"managed:run_1\" and in_reply_to=\"m-1\""),
+            "{xml}"
+        );
     }
 
     #[test]
