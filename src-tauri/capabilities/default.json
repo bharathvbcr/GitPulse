@@ -335,6 +335,8 @@
     "allow-cmd-terminal-context",
     "allow-cmd-terminal-conversations",
     "allow-cmd-terminal-deliver-peer",
+    "allow-cmd-peer-inbox-pending",
+    "allow-cmd-peer-set-auto-wake",
     "allow-cmd-terminal-detach",
     "allow-cmd-terminal-save-clipboard-image",
     "allow-cmd-terminal-incidents",

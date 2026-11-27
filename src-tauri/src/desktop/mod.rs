@@ -11,6 +11,7 @@ pub mod instance;
 pub mod launch;
 pub mod launch_agent;
 mod menu;
+pub mod peer_wake;
 pub mod permissions;
 pub mod popover;
 pub mod pressure;
@@ -57,6 +58,7 @@ pub struct DesktopState {
     tray_glyph: Mutex<Option<GlyphVariant>>,
     popover: popover::Presence,
     pub hibernation: hibernate::HibernationState,
+    pub peer_wakes: peer_wake::PeerWakeQueue,
 }
 
 #[derive(Clone, Serialize)]
@@ -874,30 +876,23 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     if peer.record.provider == "agy" && peer.record.turn_state != "working" {
         if let Some(tid) = peer.record.terminal_session_id.as_deref() {
             let main_live = !should_queue_for_main(app) && app.get_webview_window("main").is_some();
-            let agy_foreground = main_live
-                && app
-                    .try_state::<crate::terminal::TerminalSessions>()
-                    .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
-                    .is_some_and(|ctx| {
-                        crate::terminal::is_agy_foreground_process(ctx.process.as_deref())
-                    });
+            // The PTY lives in this process, so its foreground is known even
+            // while the window is hibernated.
+            let agy_foreground = app
+                .try_state::<crate::terminal::TerminalSessions>()
+                .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
+                .is_some_and(|ctx| {
+                    crate::terminal::is_agy_foreground_process(ctx.process.as_deref())
+                });
             if agy_foreground {
-                let _ = app.emit(
-                    PEER_INBOX_EVENT,
-                    serde_json::json!({
-                        "session_id": peer.record.terminal_session_id,
-                        "provider_session_id": peer.record.provider_session_id,
-                        "peer_id": peer.record.peer_id,
-                        "from_peer": msg.as_ref().map(|m| m.from_agent.as_str()),
-                        "msg_id": msg_id,
-                        "repo": repo,
-                    }),
+                let outcome = schedule_agy_banner_wake(
+                    app,
+                    &peer.record,
+                    msg.as_ref().map(|m| m.from_agent.as_str()),
+                    msg_id,
+                    repo,
+                    main_live,
                 );
-                let outcome = if peer.record.auto_wake && peer.record.turn_state == "idle" {
-                    "woken_immediately"
-                } else {
-                    "awaiting_banner_confirm"
-                };
                 return Ok(serde_json::json!({
                     "ok": true,
                     "delivery_outcome": outcome,
@@ -964,7 +959,9 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
             let outcome = if main_was_live {
                 app.emit(AGENT_KICKOFF_EVENT, payload)
                     .map_err(|e| format!("could not emit kickoff request: {e}"))?;
-                "woken_immediately"
+                // The tab that spawns the terminal answers this event later, and
+                // may still queue or refuse it; nothing has launched yet.
+                "spawn_requested"
             } else {
                 if let Some(desktop) = app.try_state::<DesktopState>() {
                     desktop
@@ -1090,7 +1087,9 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "branch": branch,
                 "worktree_path": effective_cwd,
                 "run_id": run_id,
-                "delivery_outcome": "woken_immediately",
+                // `runs.launch_managed` runs on the worker thread started above and
+                // only logs a failure, so the run has not started when this returns.
+                "delivery_outcome": "launch_scheduled",
             }))
         }
         other => Err(format!("unsupported spawn surface '{other}'")),
@@ -1129,6 +1128,40 @@ pub fn is_main_ready<R: Runtime>(app: &AppHandle<R>) -> bool {
         && app.try_state::<DesktopState>().is_some_and(|desktop| {
             desktop.hibernation.is_main_ready() && !desktop.hibernation.is_hibernated_or_absent()
         })
+}
+
+/// Records a wake for a hosted `agy` tab, posts the macOS banner, and tells a
+/// mounted tab now. Nothing has been written to the PTY when this returns: the
+/// tab's pill (or its auto-wake) does that later, so the outcome says the wake
+/// is scheduled, or queued while the window is hibernated.
+#[cfg(target_os = "macos")]
+fn schedule_agy_banner_wake<R: Runtime>(
+    app: &AppHandle<R>,
+    peer: &crate::engine::agent_bus::PeerRecord,
+    from_peer: Option<&str>,
+    msg_id: &str,
+    repo: &str,
+    main_live: bool,
+) -> &'static str {
+    let wake = peer_wake::PeerWake {
+        session_id: peer.terminal_session_id.clone(),
+        provider_session_id: peer.provider_session_id.clone(),
+        peer_id: peer.peer_id.clone(),
+        from_peer: from_peer.map(str::to_owned),
+        msg_id: msg_id.to_owned(),
+        repo: repo.to_owned(),
+    };
+    if let Some(desktop) = app.try_state::<DesktopState>() {
+        desktop.peer_wakes.push(wake.clone());
+    }
+    if let Some(notice) = peer_wake::wake_notice(&wake) {
+        crate::alerts::offer(notice);
+    }
+    if !main_live {
+        return "queued_for_main_wake";
+    }
+    let _ = app.emit(PEER_INBOX_EVENT, &wake);
+    peer_wake::banner_delivery_outcome(peer.auto_wake, &peer.turn_state)
 }
 
 fn should_queue_for_main<R: Runtime>(app: &AppHandle<R>) -> bool {
@@ -2389,5 +2422,94 @@ mod tests {
             drained.as_slice(),
             [hibernate::PendingMainEvent::AgentKickoff(_)]
         ));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn agy_record(auto_wake: bool, turn_state: &str) -> crate::engine::agent_bus::PeerRecord {
+        crate::engine::agent_bus::PeerRecord {
+            peer_id: "agy:wake-test".into(),
+            provider: "agy".into(),
+            surface: "terminal".into(),
+            provider_session_id: Some("99999999-9999-4999-8999-999999999911".into()),
+            terminal_session_id: Some("term-wake-1".into()),
+            run_id: None,
+            worktree_path: "/r".into(),
+            branch: None,
+            role: None,
+            turn_state: turn_state.into(),
+            auto_wake,
+            pid: None,
+            proc_start_ns: None,
+            transcript_path: None,
+            updated_at_ms: 0,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_window_gets_a_scheduled_wake_never_a_claimed_immediate_one() {
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let idle_auto = schedule_agy_banner_wake(
+            app.handle(),
+            &agy_record(true, "idle"),
+            Some("claude:sender"),
+            "msg-live",
+            "/r",
+            true,
+        );
+        assert_eq!(idle_auto, "wake_scheduled");
+        let desktop = app.state::<DesktopState>();
+        let held = desktop
+            .peer_wakes
+            .pending_for("term-wake-1", None, |_| true);
+        assert_eq!(
+            held.len(),
+            1,
+            "the wake is kept until the mailbox claims it"
+        );
+        assert_eq!(held[0].from_peer.as_deref(), Some("claude:sender"));
+        let manual = schedule_agy_banner_wake(
+            app.handle(),
+            &agy_record(false, "idle"),
+            None,
+            "msg-manual",
+            "/r",
+            true,
+        );
+        assert_eq!(manual, "awaiting_banner_confirm");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_hibernated_window_keeps_the_wake_for_the_tab_to_pull() {
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .build(crate::context())
+            .unwrap();
+        let outcome = schedule_agy_banner_wake(
+            app.handle(),
+            &agy_record(true, "idle"),
+            Some("claude:sender"),
+            "msg-asleep",
+            "/r",
+            false,
+        );
+        assert_eq!(outcome, "queued_for_main_wake");
+        let desktop = app.state::<DesktopState>();
+        assert_eq!(
+            desktop
+                .peer_wakes
+                .pending_for("term-wake-1", None, |_| true)
+                .len(),
+            1
+        );
+        assert_eq!(
+            desktop.hibernation.pending_len(),
+            0,
+            "one store holds the wake, not two"
+        );
     }
 }

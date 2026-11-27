@@ -265,6 +265,34 @@ pub async fn cmd_terminal_deliver_peer(
     crate::terminal::deliver_peer_wake_async(&state, session_id, provider_session_id).await
 }
 
+/// Peer-inbox wakes waiting for an `agy` tab, and the `auto_wake` its peer
+/// record holds. A tab calls this when it mounts or learns its conversation id,
+/// so a wake that arrived while it was unmounted or the window hibernated is not lost.
+#[tauri::command(async)]
+pub async fn cmd_peer_inbox_pending(
+    desktop: State<'_, crate::desktop::DesktopState>,
+    session_id: String,
+    provider_session_id: Option<String>,
+    repo_path: Option<String>,
+) -> Result<crate::desktop::peer_wake::PeerInboxPending, String> {
+    Ok(crate::desktop::peer_wake::inbox_pending(
+        &desktop.peer_wakes,
+        &session_id,
+        provider_session_id.as_deref(),
+        repo_path.as_deref(),
+    ))
+}
+
+/// Stores the pill's Auto-wake choice on the tab's peer record (a person's write).
+#[tauri::command(async)]
+pub async fn cmd_peer_set_auto_wake(
+    repo_path: String,
+    session_id: String,
+    enabled: bool,
+) -> Result<bool, String> {
+    crate::desktop::peer_wake::set_auto_wake(&repo_path, &session_id, enabled)
+}
+
 /// Resizes a live session's PTY to the frontend grid.
 #[tauri::command(async)]
 pub async fn cmd_terminal_resize(

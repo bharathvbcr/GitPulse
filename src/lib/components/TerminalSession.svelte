@@ -173,7 +173,16 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, clean, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, sessionActivity } from "../terminal/sessionActivity";
+  import {
+    fetchPeerInboxPending,
+    newestWakeFor,
+    parsePeerWake,
+    peerWakeMatchesTab,
+    peerWakeSender,
+    persistPeerAutoWake,
+    type PeerWake,
+  } from "../terminal/peerInbox";
   import { bindTerminalRunThread } from "../workbench/client";
   import { attachWebglAddon, createGpuRenderer, type GpuRenderer, type GpuState } from "../terminal/gpuRenderer";
   import { xtermLogger } from "../terminal/xtermLogger";
@@ -2435,28 +2444,20 @@
     if (isTauri()) {
       void listen("gitpulse-peer-inbox", (event) => {
         if (disposed || launcher !== "agy") return;
-        const raw =
-          event.payload && typeof event.payload === "object"
-            ? (event.payload as Record<string, unknown>)
-            : null;
-        if (!raw) return;
-        const targetSession = typeof raw.session_id === "string" ? raw.session_id : null;
-        const targetProviderSession =
-          typeof raw.provider_session_id === "string" ? raw.provider_session_id.toLowerCase() : null;
+        const wake = parsePeerWake(event.payload);
+        if (!wake) return;
         const currentProvider =
           (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ??
           hostedId;
-        const matchesTerminal = Boolean(nativeSessionId && targetSession === nativeSessionId);
-        const matchesConversation = Boolean(
-          currentProvider &&
-            targetProviderSession &&
-            currentProvider.toLowerCase() === targetProviderSession,
-        );
-        if (!matchesTerminal && !matchesConversation) return;
-        peerInboxGeneration += 1;
-        peerInboxArrivedAt = Date.now();
-        peerInboxPending = true;
-        peerInboxSender = clean(raw.from_peer ?? raw.peer_id, 64);
+        if (
+          !peerWakeMatchesTab(wake, {
+            sessionId: nativeSessionId || null,
+            providerSessionId: currentProvider ?? null,
+          })
+        ) {
+          return;
+        }
+        showPeerWake(wake);
       })
         .then((stop) => {
           if (disposed) stop();
@@ -2844,6 +2845,54 @@
     liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL ? hostedId : null),
   );
 
+  /** Raises the pill for `wake` and re-arms the single-shot auto-wake. */
+  function showPeerWake(wake: PeerWake) {
+    peerInboxGeneration += 1;
+    peerInboxArrivedAt = Date.now();
+    peerInboxPending = true;
+    peerInboxSender = peerWakeSender(wake);
+  }
+
+  /**
+   * The wake event is transient: a tab that was unmounted, or a window that was
+   * hibernated, never saw it. The backend keeps each wake until the mailbox
+   * claims it, so ask for what is waiting once this tab knows its terminal id,
+   * and again when its conversation id arrives.
+   */
+  $effect(() => {
+    if (launcher !== "agy") return;
+    const sessionId = activePtyId;
+    const providerSessionId = effectiveProviderSessionId;
+    if (!sessionId || !isTauri()) return;
+    untrack(() => {
+      void fetchPeerInboxPending(sessionId, providerSessionId, workPath)
+        .then((pending) => {
+          if (disposed) return;
+          // Only ever turns the toggle on: a kickoff session starts armed even
+          // when its record has not caught up.
+          if (pending.autoWake === true) peerAutoWake = true;
+          const wake = newestWakeFor(pending, { sessionId, providerSessionId });
+          if (wake && !peerInboxPending && !peerDelivering) showPeerWake(wake);
+        })
+        .catch(() => {});
+    });
+  });
+
+  /** A person's click: flip the toggle and store it on the peer record, or put it back. */
+  async function togglePeerAutoWake(): Promise<void> {
+    const sessionId = activePtyId;
+    const next = !peerAutoWake;
+    peerAutoWake = next;
+    if (!sessionId) return;
+    try {
+      await persistPeerAutoWake(workPath, sessionId, next);
+    } catch (err: unknown) {
+      if (disposed) return;
+      peerAutoWake = !next;
+      warning = describeError(err, "terminal");
+    }
+  }
+
   function dismissPeerInbox() {
     peerInboxPending = false;
     if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
@@ -3064,7 +3113,7 @@
           type="button"
           class="gp-btn py-0.5! px-2! text-xs!"
           aria-pressed={peerAutoWake}
-          onclick={() => (peerAutoWake = !peerAutoWake)}
+          onclick={() => void togglePeerAutoWake()}
         >
           {peerAutoWake ? "Auto-wake: On" : "Auto-wake: Off"}
         </button>
