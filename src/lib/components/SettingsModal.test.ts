@@ -369,7 +369,7 @@ describe("SettingsModal restore defaults", () => {
 
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [...(source + appearanceSource + permissionsSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -382,6 +382,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     // external-tools.
     expect(nestedSettings(source)).toEqual([]);
     expect(nestedSettings(appearanceSource)).toEqual([]);
+    expect(nestedSettings(permissionsSource)).toEqual([]);
     expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
     expect(nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>')).toEqual([]);
   });
@@ -427,7 +428,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     for (const id of stamped) {
       if (soleControl.has(id)) continue;
       expect(
-        prose(source + appearanceSource),
+        prose(source + appearanceSource + permissionsSource),
         `data-setting="${id}" is not gated on the filter`,
       ).toContain(`data-setting="${id}" hidden={!shown("${id}")}`);
     }

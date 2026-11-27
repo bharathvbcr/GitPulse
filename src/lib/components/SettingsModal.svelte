@@ -47,7 +47,6 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
-    isSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import { matchSettings, unsupportedSettingIds } from "../ui/settingsCatalog";
@@ -76,6 +75,8 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
+  import PermissionsSettings from "./PermissionsSettings.svelte";
+  import { settingsSectionRequest, takeSettingsSectionRequest } from "../ui/settingsSectionRequest";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
@@ -321,6 +322,15 @@
   }
 
   $effect(() => {
+    if ($settingsSectionRequest === null || !isOpen) return;
+    const section = takeSettingsSectionRequest();
+    if (section) {
+      query = "";
+      activeSection = section;
+    }
+  });
+
+  $effect(() => {
     // Reading the store is what re-runs this for a request that arrives later.
     if ($manviFocusRequest === null || !isOpen) return;
     const id = takeManviFocusFor("settings");
@@ -503,6 +513,7 @@
     diff: FileCode,
     analysis: FlaskConical,
     agents: Plug,
+    permissions: Lock,
     hygiene: ShieldCheck,
     updates: RefreshCw,
   };
@@ -1463,6 +1474,8 @@
                   </div>
                 </section>
                 </div>
+              {:else if entry.id === "permissions"}
+                <PermissionsSettings active={isOpen && activeSection === "permissions"} {shown} filtering={query.trim() !== ""} />
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
