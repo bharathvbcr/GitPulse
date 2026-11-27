@@ -1992,3 +1992,59 @@ fn a_sweep_reaches_a_session_nobody_has_touched_and_the_records_are_bounded() {
     let much_later = now + PENDING_TTL + EXPIRED_NOTICE_TTL + Duration::from_secs(120);
     assert!(mailbox.expired_peer_notices(much_later).is_empty());
 }
+
+#[test]
+fn a_throttled_sweep_runs_at_most_once_per_interval_whatever_the_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let every = Duration::from_secs(30);
+    let now = SystemTime::now();
+    let first = Mailbox::new(dir.path().join("agent-mailbox"));
+    assert!(
+        first.sweep_expired_throttled(now, every),
+        "the first sweep is due"
+    );
+    // A second mailbox over the same root stands for the next hook process: no memory shared.
+    let next_process = Mailbox::new(dir.path().join("agent-mailbox"));
+    assert!(
+        !next_process.sweep_expired_throttled(now, every),
+        "a sweep inside the interval is skipped, from any process"
+    );
+    assert!(
+        next_process.sweep_expired_throttled(now + every + Duration::from_secs(1), every),
+        "and due again once the interval has passed"
+    );
+}
+
+#[test]
+fn a_pending_message_at_its_hop_limit_does_not_count_as_a_reason_to_wake() {
+    let (_dir, mailbox) = {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::new(dir.path().join("agent-mailbox"));
+        (dir, mailbox)
+    };
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "at-limit",
+            "last turn",
+            peer_provenance("at-limit", 3, 3),
+            now,
+        )
+        .unwrap();
+    assert_eq!(mailbox.pending(SESSION), 1);
+    assert!(
+        !mailbox.has_pending(SESSION, now).unwrap(),
+        "an at-limit message is pending but never a reason to type a wake prompt"
+    );
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "under-limit",
+            "more to do",
+            peer_provenance("under-limit", 1, 3),
+            now,
+        )
+        .unwrap();
+    assert!(mailbox.has_pending(SESSION, now).unwrap());
+}

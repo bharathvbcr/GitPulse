@@ -5423,25 +5423,50 @@ fn fast_head_branch(worktree_root: &Path) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// The pid a hook records as its agent: the nearest agent session above it, which is not its
+/// parent when the hook runs through `sh -c` or a wrapper, and otherwise the parent. `parent_of`
+/// reads one process's `(ppid, start_us)` and `is_agent` says whether a pid is an agent
+/// session, both injected so a test can give a process chain.
+fn agent_pid_above_hook(
+    me: u32,
+    parent: u32,
+    parent_of: &dyn Fn(i32) -> Option<(i32, u64)>,
+    is_agent: &dyn Fn(i32) -> bool,
+) -> u32 {
+    let start_us = parent_of(me as i32).map_or(0, |(_, start_us)| start_us);
+    crate::sysload::procscan::agent_ancestor_of(
+        me as i32,
+        parent as i32,
+        start_us,
+        parent_of,
+        is_agent,
+    )
+    .and_then(|pid| u32::try_from(pid).ok())
+    .unwrap_or(parent)
+}
+
 fn parent_agent_process_identity() -> (Option<u32>, Option<u64>) {
     #[cfg(unix)]
-    {
+    let parent = {
         // SAFETY: `getppid` has no preconditions and cannot fail.
         let ppid = unsafe { libc::getppid() };
-        if ppid > 1 {
-            let pid = ppid as u32;
-            let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
-            return (Some(pid), start_ns);
-        }
-    }
+        (ppid > 1).then_some(ppid as u32)
+    };
     #[cfg(windows)]
-    {
-        if let Some(pid) = crate::workbench::process_birth::parent_pid() {
-            let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
-            return (Some(pid), start_ns);
-        }
-    }
-    (None, None)
+    let parent = crate::workbench::process_birth::parent_pid();
+    #[cfg(not(any(unix, windows)))]
+    let parent: Option<u32> = None;
+    let Some(parent) = parent else {
+        return (None, None);
+    };
+    let pid = agent_pid_above_hook(
+        std::process::id(),
+        parent,
+        &crate::sysload::procscan::parent_of,
+        &crate::sysload::procscan::is_agent_process,
+    );
+    let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
+    (Some(pid), start_ns)
 }
 
 fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) {
@@ -5688,6 +5713,9 @@ fn peer_inbox_prepare(
     };
 
     let reader_id = upsert_hook_peer(&root, input, "working");
+    // A sender that talks only through hooks learns that its message expired unread here: the
+    // notice is posted and left in its mailbox, ahead of the "anything waiting?" check below.
+    crate::mcp::a2a::settle_expired_delivery_notices_in(mailbox, &root.to_string_lossy());
     let fresh_user_turn = advance_turn_boundary(mailbox, input);
     if crate::agent_mailbox::session_key(&input.session_id).is_err() {
         return (None, fresh_user_turn);
@@ -6791,6 +6819,8 @@ fn truncate_marked(mut text: String, limit: usize) -> String {
     text
 }
 
+#[cfg(test)]
+mod a2a_loop_tests;
 #[cfg(test)]
 mod adv_l5_tests;
 #[cfg(all(test, unix))]

@@ -608,11 +608,15 @@ struct IdePeerRecord {
     pid: Option<u32>,
     #[serde(default)]
     proc_start_ns: Option<u64>,
+    #[serde(default)]
+    updated_at_ms: u64,
 }
 
 /// Supplements `facet` with live Antigravity IDE sessions recorded in
 /// `<git-common-dir>/gitpulse/lanes/peers.json` whose presence lock is actively
-/// held (or whose `(pid, proc_start_ns)` is alive and `turn_state != "exited"`).
+/// held (or whose `(pid, proc_start_ns)` is alive, `turn_state != "exited"` and which was
+/// active within [`crate::engine::agent_bus::IDE_ACTIVE_WINDOW_MS`]: every conversation of an IDE
+/// window records the IDE's one pid, so a live pid alone proves nothing about one conversation).
 /// Strictly read-only: never takes `.bus.lock` or writes any files.
 pub(crate) fn augment_ide_peers(worktree_paths: &[String], facet: &mut LiveSessionFacet) {
     let agy_homes = crate::workbench::conversation::antigravity_homes();
@@ -708,6 +712,10 @@ pub(crate) fn augment_ide_peers_in(
                 crate::engine::agent_bus::is_antigravity_presence_locked(agy_homes, sid)
             });
             let pid_alive = peer.turn_state != "exited"
+                && crate::engine::agent_bus::ide_recently_active(
+                    peer.updated_at_ms,
+                    crate::engine::agent_bus::now_epoch_ms(),
+                )
                 && match (peer.pid, peer.proc_start_ns) {
                     (Some(pid), Some(start_ns)) => {
                         matches!(alive_probe(pid, u128::from(start_ns)), Liveness::Alive)
@@ -2706,5 +2714,63 @@ mod tests {
         }
         drop(lock_file);
         drop(lock_file_2);
+    }
+
+    /// Every conversation of one IDE window records the IDE's language-server pid, so a live
+    /// pid must not surface a conversation nobody has touched for days: only its own
+    /// presence lock, or recent activity, does.
+    #[test]
+    fn augment_ide_peers_skips_a_conversation_that_only_shares_the_live_ide_pid() {
+        let repo = crate::test_support::git_repo();
+        let repo_str = repo.path().to_string_lossy().into_owned();
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo.path()).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        let agy_home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(agy_home.path().join("presence")).unwrap();
+
+        let (recent, stale) = (
+            "aaaaaaaa-2222-4222-8333-444444444444",
+            "bbbbbbbb-2222-4222-8333-444444444444",
+        );
+        let now_ms = crate::engine::agent_bus::now_epoch_ms();
+        let record = |sid: &str, updated_at_ms: u64| {
+            serde_json::json!({
+                "peer_id": format!("agy:{sid}"),
+                "provider": "agy",
+                "surface": "ide",
+                "provider_session_id": sid,
+                "pid": 40908,
+                "proc_start_ns": 1,
+                "worktree_path": repo_str,
+                "turn_state": "idle",
+                "updated_at_ms": updated_at_ms,
+            })
+        };
+        let fifty_hours_ms = 50 * 60 * 60 * 1000;
+        std::fs::write(
+            lanes_dir.join("peers.json"),
+            serde_json::to_vec_pretty(&serde_json::json!({
+                "peers": [record(recent, now_ms), record(stale, now_ms - fifty_hours_ms)]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let obs = from_scan(&[], &[]);
+        let mut facet = attribute_with(&obs, std::slice::from_ref(&repo_str), &[], &[]);
+        augment_ide_peers_in(
+            std::slice::from_ref(&repo_str),
+            &[agy_home.path().to_path_buf()],
+            &|_, _| Liveness::Alive,
+            &mut facet,
+        );
+
+        let sids: Vec<Option<&str>> = facet
+            .worktrees
+            .iter()
+            .flat_map(|w| w.sessions.iter().map(|s| s.session_id.as_deref()))
+            .collect();
+        assert_eq!(sids, vec![Some(recent)], "{facet:?}");
     }
 }

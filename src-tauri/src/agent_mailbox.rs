@@ -375,6 +375,21 @@ pub(crate) enum EnvelopeProvenance {
     },
 }
 
+impl EnvelopeProvenance {
+    /// Whether delivering this envelope may wake or continue a host that is idle: a person's
+    /// message always, a peer's only while it is under its hop limit (the message at the limit is
+    /// shown to a running turn and is never a reason to start one), and a steward directive
+    /// never (waking a quiet session under host pressure would add load). The one answer behind
+    /// every continue-or-wake decision.
+    pub(crate) fn can_wake(&self) -> bool {
+        match self {
+            Self::HumanConfirmed => true,
+            Self::PeerAgent { hop, max_hops, .. } => hop < max_hops,
+            Self::SystemSteward { .. } => false,
+        }
+    }
+}
+
 fn same_steward_repo(existing_root: &str, new_root: &str) -> bool {
     let a = existing_root.trim();
     let b = new_root.trim();
@@ -1207,6 +1222,26 @@ impl Mailbox {
         }
     }
 
+    /// [`Self::sweep_expired`] unless a sweep ran within `every`, in any process: the stamp is a file
+    /// in the mailbox root, because a hook is a fresh process on every call and so cannot keep the
+    /// time in memory. Whether a sweep ran.
+    pub(crate) fn sweep_expired_throttled(&self, now: SystemTime, every: Duration) -> bool {
+        let stamp = self.root.join(".last-sweep");
+        let due = std::fs::metadata(&stamp)
+            .and_then(|meta| meta.modified())
+            .map_or(true, |modified| age(now, modified) >= every);
+        if !due {
+            return false;
+        }
+        // Stamped before the sweep, so a hook that arrives while it runs does not queue a second
+        // one on the root lock; with changing content so the modification time moves everywhere.
+        if private_dir(&self.root).is_ok() {
+            let _ = std::fs::write(&stamp, millis(now).to_string());
+        }
+        self.sweep_expired(now);
+        true
+    }
+
     /// The peer messages that expired unread and whose sender has not been told yet, oldest
     /// first, at most [`MAX_EXPIRED_NOTICES`]. A record nobody settled within
     /// [`EXPIRED_NOTICE_TTL`], or one that no longer parses, is deleted rather than kept forever.
@@ -1805,22 +1840,15 @@ impl Mailbox {
         Ok(false)
     }
 
-    /// Checks whether unread pending messages exist for `session` without
-    /// claiming them (used by `cmd_terminal_deliver_peer` so modal prompts do
-    /// not drop messages).
+    /// Checks whether unread pending messages that may wake the session exist for it, without
+    /// claiming them (used by `cmd_terminal_deliver_peer` so modal prompts do not drop messages).
+    /// A message at its hop limit, or a steward directive, is pending but is not a reason to
+    /// type a wake prompt into the terminal: it is shown to a turn already running, never starts
+    /// one ([`EnvelopeProvenance::can_wake`]).
     pub(crate) fn has_pending(&self, session: &str, now: SystemTime) -> Result<bool, MailboxError> {
-        let key = session_key(session)?;
-        let dir = self.root.join(&key);
-        match std::fs::symlink_metadata(&dir) {
-            Ok(_) => private_dir(&dir)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(io("could not look at the session's mailbox", &e)),
-        }
-        let _session_lock = self.lock_session(&key)?;
-        self.expire_session(&key, &dir, now);
-        Ok(regular_files(&dir)
-            .iter()
-            .any(|(n, _)| n.starts_with("p-") && parse_message_name(n).is_some()))
+        Ok(!self
+            .peek_named(session, 1, now, EnvelopeProvenance::can_wake)?
+            .is_empty())
     }
 
     fn read_u64_counter(&self, subdir: &str, session_uuid: &str) -> Result<u64, MailboxError> {

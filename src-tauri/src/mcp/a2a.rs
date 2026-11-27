@@ -183,7 +183,7 @@ pub(crate) fn dispatch_kickoff_spawn(
         Some(Ok(reply)) => Ok(KickoffSpawnOutcome {
             delivery_outcome: reply["delivery_outcome"]
                 .as_str()
-                .unwrap_or("woken_immediately")
+                .unwrap_or("queued_for_hook_boundary")
                 .to_string(),
             run_id: reply["run_id"]
                 .as_str()
@@ -421,6 +421,31 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     }))
 }
 
+/// Why the default peer listing leaves a peer out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HideReason {
+    Exited,
+    /// An Antigravity IDE conversation nobody is in right now.
+    Dormant,
+    /// A resumable session untouched for longer than [`agent_bus::PEER_PRUNE_AFTER_MS`].
+    StaleResumable,
+}
+
+/// Why `peer` is hidden unless the caller asks for `include_exited`, or `None` when it is listed.
+pub(crate) fn default_hide_reason(peer: &ReconciledPeer, now_ms: u64) -> Option<HideReason> {
+    match peer.liveness.as_str() {
+        "exited" => Some(HideReason::Exited),
+        "dormant" => Some(HideReason::Dormant),
+        "resumable"
+            if now_ms.saturating_sub(peer.record.updated_at_ms)
+                > agent_bus::PEER_PRUNE_AFTER_MS =>
+        {
+            Some(HideReason::StaleResumable)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -432,8 +457,19 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     if let Some(ref provider) = a.provider {
         peers.retain(|p| agent_bus::providers_match(&p.record.provider, provider));
     }
+    // What the default listing leaves out is counted, never dropped silently: exited peers, IDE
+    // conversations that are only dormant, and resumable ones untouched for over a day.
+    let now_ms = agent_bus::now_epoch_ms();
+    let (mut dormant_hidden, mut stale_resumable_hidden) = (0usize, 0usize);
     if !include_exited {
-        peers.retain(|p| p.liveness != "exited");
+        for peer in &peers {
+            match default_hide_reason(peer, now_ms) {
+                Some(HideReason::Dormant) => dormant_hidden += 1,
+                Some(HideReason::StaleResumable) => stale_resumable_hidden += 1,
+                Some(HideReason::Exited) | None => {}
+            }
+        }
+        peers.retain(|p| default_hide_reason(p, now_ms).is_none());
     }
     let capability = a
         .capability
@@ -443,7 +479,7 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     if let Some(ref wanted) = capability {
         peers.retain(|p| p.record.capabilities.iter().any(|c| c == wanted));
     }
-    let discovery = discovery_report(
+    let mut discovery = discovery_report(
         &a.repo_path,
         &known,
         peers.len(),
@@ -451,6 +487,15 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
         capability.as_deref(),
         include_exited,
     );
+    discovery["dormant_hidden"] = json!(dormant_hidden);
+    discovery["stale_resumable_hidden"] = json!(stale_resumable_hidden);
+    if dormant_hidden + stale_resumable_hidden > 0 {
+        if let Some(hints) = discovery["hints"].as_array_mut() {
+            hints.push(json!(format!(
+                "{dormant_hidden} dormant IDE conversation(s) and {stale_resumable_hidden} resumable session(s) idle for over a day are hidden; pass include_exited=true to list them."
+            )));
+        }
+    }
     Ok(json!({
         "ok": true,
         "repo_path": a.repo_path,
@@ -799,6 +844,10 @@ fn deliver_to_target(
         repo_root: root_repo.to_string(),
     };
     let at_limit = hop >= max_hops;
+    // A message at the limit is the last turn of the thread. A reply to it is past the limit and
+    // stays on the bus: deposited, it would be shown to a peer that is mid-turn, which would answer
+    // it in turn, and two such peers would keep the thread going with no wake involved.
+    let past_limit = hop > max_hops;
     let delivery_key = (
         root_repo.to_string(),
         target.peer_id.clone(),
@@ -811,11 +860,19 @@ fn deliver_to_target(
         delivered_outcome(&delivery_key)
     };
     let already_read = message.read_by.contains(&target.peer_id);
-    // An at-limit message is deposited like any other, so the recipient's peer-inbox hook shows
-    // it at its next boundary. Only the auto-wake is withheld: the Stop waiter refuses it
-    // (`hooks::deliver::wake_filter`) and no desktop delivery is attempted below, which is what
-    // keeps a reply loop from running on its own.
-    let mailbox = if cached_outcome.is_some() || already_read {
+    // A message exactly at its limit is deposited like any other, so the recipient's peer-inbox
+    // hook shows it at its next boundary. Only the auto-wake is withheld: no continuation or
+    // wake follows a delivery at the limit (`hooks::deliver::wake_filter`), and no desktop
+    // delivery is attempted below. Past the limit nothing is deposited at all.
+    let mailbox = if past_limit {
+        json!({
+            "deposited": false,
+            "reason": "hop_limit",
+            "detail": "This message is past the thread's hop limit, so it is on the bus only: the thread is paused. A person, or a new thread, resumes it; the recipient can still read it with waylode_agent_inbox.",
+            "duplicate": false,
+            "overflow_notice": false,
+        })
+    } else if cached_outcome.is_some() || already_read {
         json!({
             "deposited": false,
             "reason": "already_delivered",
@@ -876,10 +933,11 @@ fn deliver_to_target(
     } else if !deposited {
         "bus_only".to_string()
     } else if target.liveness != "live" {
-        if target.liveness == "resumable" {
-            "requires_resume".to_string()
-        } else {
-            "queued_for_hook_boundary".to_string()
+        match target.liveness.as_str() {
+            "resumable" => "requires_resume".to_string(),
+            // An IDE conversation nobody is in right now reads the deposit on its next human turn.
+            "dormant" => "queued_for_next_turn".to_string(),
+            _ => "queued_for_hook_boundary".to_string(),
         }
     } else {
         let listening = target
@@ -987,9 +1045,13 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| a.repo_path.clone());
 
+    // `provider:<name>` is a prefix only (peer ids such as `remote:<handle>` contain colons),
+    // and fans out to every live peer of that provider like `all` does to every live peer.
+    let provider_class = to_peer_opt.and_then(agent_bus::provider_class_of);
+
     // Single peer path (exact legacy behavior & response shape).
     if let Some(selector) = to_peer_opt {
-        if !selector.eq_ignore_ascii_case("all") {
+        if !selector.eq_ignore_ascii_case("all") && provider_class.is_none() {
             let target = resolve_send_target(&a.repo_path, selector)?;
             return deliver_to_target(
                 &a.repo_path,
@@ -1014,17 +1076,26 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     let mut failed_count = 0usize;
     let mut first_success: Option<Value> = None;
 
-    if is_broadcast {
+    if is_broadcast || provider_class.is_some() {
         let reconciled = agent_bus::list_reconciled_peers(&a.repo_path)
             .map_err(CommandError::into_message)?;
         let from_trimmed = a.from_peer.trim();
-        let targets: Vec<SendTarget> = reconciled
+        let chosen: Vec<ReconciledPeer> = match to_peer_opt.filter(|_| provider_class.is_some()) {
+            Some(selector) => {
+                agent_bus::resolve_provider_class(&reconciled, selector, from_trimmed)
+                    .map_err(|e| e.into_command_error().into_message())?
+            }
+            None => reconciled
+                .into_iter()
+                .filter(|p| {
+                    p.liveness == "live"
+                        && p.record.peer_id != from_trimmed
+                        && p.record.role.as_deref() != Some(from_trimmed)
+                })
+                .collect(),
+        };
+        let targets: Vec<SendTarget> = chosen
             .into_iter()
-            .filter(|p| {
-                p.liveness == "live"
-                    && p.record.peer_id != from_trimmed
-                    && p.record.role.as_deref() != Some(from_trimmed)
-            })
             .map(|p| SendTarget {
                 peer_id: p.record.peer_id,
                 branch: p.record.branch,
@@ -1166,6 +1237,8 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
 
     let summary_target = if is_broadcast {
         "all".to_string()
+    } else if let Some(provider) = &provider_class {
+        format!("provider:{provider}")
     } else {
         format!("peers:{delivered_count}")
     };
@@ -1679,8 +1752,6 @@ const MAX_EXPIRY_NOTICES_PER_CALL: usize = 16;
 /// directory per session, so it is not run on every poll).
 const EXPIRY_SWEEP_EVERY_MS: u64 = 30_000;
 
-static LAST_EXPIRY_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
-
 /// The bus msg_id of the notice for message `msg_id`: derived, so posting the same notice again
 /// is the exact retry the bus answers with the stored row instead of a second row.
 fn expiry_notice_msg_id(msg_id: &str) -> String {
@@ -1696,22 +1767,40 @@ fn expiry_notice_msg_id(msg_id: &str) -> String {
 /// to [`MAX_EXPIRY_NOTICES_PER_CALL`] a call, and best effort: a record that cannot be posted
 /// now stays for the next call. Only records that belong to `repo_path`'s bus are posted.
 /// Also sweeps the mailbox for expired messages, at most every [`EXPIRY_SWEEP_EVERY_MS`].
-fn settle_expired_delivery_notices(repo_path: &str) {
-    let Ok(mb) = Mailbox::at_default() else {
-        return;
-    };
-    let now = SystemTime::now();
-    let now_ms = u64::try_from(now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis()))
-        .unwrap_or(u64::MAX);
-    let last = LAST_EXPIRY_SWEEP_MS.load(Ordering::Relaxed);
-    if now_ms.saturating_sub(last) >= EXPIRY_SWEEP_EVERY_MS
-        && LAST_EXPIRY_SWEEP_MS
-            .compare_exchange(last, now_ms, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
-        mb.sweep_expired(now);
+///
+/// Reached from the MCP inbox and wait calls and from the `peer-inbox` hook, so a sender that
+/// only ever talks through hooks learns too. The sweep is throttled through a stamp in the mailbox
+/// root, not in memory: a hook is a new process on every call.
+pub(crate) fn settle_expired_delivery_notices(repo_path: &str) {
+    if let Ok(mb) = Mailbox::at_default() {
+        settle_expired_delivery_notices_in(&mb, repo_path);
     }
-    post_expired_delivery_notices(&mb, repo_path, now);
+}
+
+/// [`settle_expired_delivery_notices`] on a given mailbox, which the hook already holds.
+pub(crate) fn settle_expired_delivery_notices_in(mb: &Mailbox, repo_path: &str) {
+    let now = SystemTime::now();
+    mb.sweep_expired_throttled(now, Duration::from_millis(EXPIRY_SWEEP_EVERY_MS));
+    post_expired_delivery_notices(mb, repo_path, now);
+}
+
+/// The session whose mailbox should hold the notice for `from_peer`: the uuid of a
+/// `<provider>:<session>` id, else the one stored peer with that id or role. `None` when the
+/// sender names no session (or several), so the notice stays on the bus only.
+fn notice_recipient_session(repo_path: &str, from_peer: &str) -> Option<String> {
+    let id = from_peer.trim();
+    if let Some((_, tail)) = id.split_once(':') {
+        if crate::workbench::terminal_command::is_canonical_uuid(tail) {
+            return Some(tail.to_ascii_lowercase());
+        }
+    }
+    let mut sessions = agent_bus::list_stored_peers(repo_path)
+        .ok()?
+        .into_iter()
+        .filter(|p| p.peer_id == id || p.role.as_deref() == Some(id))
+        .filter_map(|p| p.provider_session_id);
+    let first = sessions.next()?;
+    sessions.next().is_none().then_some(first)
 }
 
 fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime) {
@@ -1726,6 +1815,11 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
     for notice in notices {
         if posted >= MAX_EXPIRY_NOTICES_PER_CALL {
             break;
+        }
+        // A delivery notice that itself expired unread is not worth a notice about a notice.
+        if notice.from_peer == agent_bus::DELIVERY_NOTICE_SENDER {
+            mb.settle_expired_peer_notice(&notice);
+            continue;
         }
         let repo_root = notice.repo_root.trim();
         if repo_root.is_empty()
@@ -1754,8 +1848,43 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
             &expiry_notice_msg_id(&notice.msg_id),
         ) {
             Ok(_) => {
-                mb.settle_expired_peer_notice(&notice);
-                posted += 1;
+                // Left on the sender's mailbox too, so its next boundary shows it. It is dated at
+                // its own limit, which no wake or continuation ever follows, and it carries the
+                // reserved notice sender, so nothing a peer wrote is in it.
+                let kept = notice_recipient_session(repo_path, &notice.from_peer)
+                    .map(|session| {
+                        let limit = notice.max_hops.max(1);
+                        let notice_id = expiry_notice_msg_id(&notice.msg_id);
+                        mb.deposit_with_provenance(
+                            &session,
+                            &notice_id,
+                            &body,
+                            EnvelopeProvenance::PeerAgent {
+                                msg_id: notice_id.clone(),
+                                from_peer: agent_bus::DELIVERY_NOTICE_SENDER.to_string(),
+                                provider: "waylode".to_string(),
+                                branch: String::new(),
+                                thread_key: notice.thread_key.clone(),
+                                hop: limit,
+                                max_hops: limit,
+                                truncated_in_bus: false,
+                                repo_root: repo_root.to_string(),
+                            },
+                            now,
+                        )
+                    })
+                    .is_some_and(|deposit| {
+                        matches!(
+                            deposit,
+                            Err(MailboxError::Io(_) | MailboxError::Insecure(_))
+                        )
+                    });
+                // A mailbox that could not be written is tried again by the next call; any other
+                // refusal (full, invalid) will not change, and the bus row says it all.
+                if !kept {
+                    mb.settle_expired_peer_notice(&notice);
+                    posted += 1;
+                }
             }
             Err(error) => log::debug!(
                 target: "mailbox",

@@ -2240,6 +2240,34 @@ pub(crate) fn parent_of(pid: i32) -> Option<(i32, u64)> {
     os::pid_ppid_start(pid)
 }
 
+/// Whether `pid` is an agent session (Claude Code, Antigravity, Codex...), judged from its own
+/// executable and arguments, so a hook can walk up its parents without a scan of the whole table.
+pub(crate) fn is_agent_process(pid: i32) -> bool {
+    let (Some(exec), Some(argv)) = (exec_path_of(pid), argv_of_pid(pid)) else {
+        return false;
+    };
+    classify_argv(&exec, &argv).is_some()
+}
+
+/// The nearest agent session above a process (`pid`, parent `ppid`, started `start_us`), walking
+/// parents with `parent_of` and judging each with `is_agent`. The same walk, with the same
+/// reused-pid and depth guards, as the session scan's `parent_pid`.
+pub(crate) fn agent_ancestor_of(
+    pid: i32,
+    ppid: i32,
+    start_us: u64,
+    parent_of: &dyn Fn(i32) -> Option<(i32, u64)>,
+    is_agent: &dyn Fn(i32) -> bool,
+) -> Option<i32> {
+    nearest_agent_ancestor(
+        pid,
+        ppid,
+        start_us,
+        |at| parent_of(at).map(|(ppid, start_us)| ProcLink { ppid, start_us }),
+        is_agent,
+    )
+}
+
 /// Every process as `(pid, ppid, start_us)`, at most `limit` of them, for a
 /// caller that walks descendants once (a shutdown that looks for what
 /// inherited a background priority). Empty when the platform cannot list.

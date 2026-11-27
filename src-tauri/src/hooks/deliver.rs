@@ -372,11 +372,7 @@ fn recognized_pool(input: &HookInput) -> Option<(WaitPool, Option<std::path::Pat
 /// `SystemSteward` never wakes an idle stopped session (waking a quiet session
 /// under host pressure would add load).
 pub(crate) fn wake_filter(prov: &EnvelopeProvenance) -> bool {
-    match prov {
-        EnvelopeProvenance::HumanConfirmed => true,
-        EnvelopeProvenance::PeerAgent { hop, max_hops, .. } => hop < max_hops,
-        EnvelopeProvenance::SystemSteward { .. } => false,
-    }
+    prov.can_wake()
 }
 
 /// The answer to an Antigravity `Stop`, which `deliver` shares with
@@ -431,10 +427,12 @@ pub(super) fn run_in_pool(
     if crate::agent_mailbox::session_key(&input.session_id).is_err() {
         return Ok(HookOutput::silent());
     }
-    let reader_id = format!("claude:{}", input.session_id.to_ascii_lowercase());
+    // An Antigravity stop reads under its own peer id, which `claim_stop_continuation` derives
+    // from the host's provider; the Claude waiter below is the only reader named `claude:`.
     if input.is_antigravity() {
         return antigravity_stop(mailbox, input, trusted_root);
     }
+    let reader_id = format!("claude:{}", input.session_id.to_ascii_lowercase());
     match mailbox.wait_in_pool_filtered(&input.session_id, wait, pool, wake_filter) {
         Ok(EnvelopeWait::Message(envelope)) => Err(HookError::Wake(format_claimed_message(
             &envelope,
