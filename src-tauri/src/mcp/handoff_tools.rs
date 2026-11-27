@@ -99,7 +99,12 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
 
     let snapshot = if include {
         crate::harness::guard_command(&a.repo_path, &["git", "update-ref", &work_ref, &base_oid])?;
-        let snap = handoff::snapshot_work(repo, &handoff_id, &envelope.files, false)?;
+        let snap = handoff::snapshot_work(
+            repo,
+            &handoff_id,
+            &envelope.files,
+            a.force_ignored.unwrap_or(false),
+        )?;
         envelope.base_oid = snap.base_oid.clone();
         envelope.work_ref = Some(snap.work_ref.clone());
         envelope.work_oid = Some(snap.work_oid.clone());

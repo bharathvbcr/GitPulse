@@ -1560,7 +1560,7 @@ tool_args! {
             PEER_PROVIDERS,
         ),
         include_exited: Option<bool> = Spec::flag(
-            "Include exited non-resumable peers in addition to live and resumable sessions (default false)",
+            "Also list what the default listing hides: exited non-resumable peers, dormant Antigravity IDE conversations (nobody is in them right now), and resumable sessions idle for over 24 hours. The default listing counts what it hid under discovery (exited_hidden, dormant_hidden, stale_resumable_hidden) (default false)",
         ),
         capability: Option<String> = Spec::bytes(
             "Optional capability filter: only peers that advertised this capability token through waylode_agent_register",
@@ -1667,7 +1667,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         from_peer: String = Spec::bytes("Sender peer or agent identifier", 1, 128),
         to_peer: Option<String> = Spec::bytes(
-            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). Provide either to_peer or to_peers",
+            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. Provide either to_peer or to_peers",
             1,
             128,
         ),
@@ -1719,7 +1719,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         from_peer: String = Spec::bytes("Sender peer or agent identifier handing the work off", 1, 128),
         to_peer: String = Spec::bytes(
-            "Receiving peer selector (peer_id, provider_session_id, role, branch, or a bare provider when unambiguous)",
+            "Receiving peer selector (peer_id, provider_session_id, role, branch, or a bare provider when unambiguous). A single selector prefers a live peer over a dormant or resumable one. 'provider:<name>' fans out to every live peer of that provider except the sender (prefix only, live peers only, at most 32)",
             1,
             128,
         ),
@@ -1753,6 +1753,9 @@ tool_args! {
             "Optional handoff id (1-64 ASCII letters, digits, '-' or '_'; generated when omitted). A handoff id is used once",
             1,
             64,
+        ),
+        force_ignored: Option<bool> = Spec::flag(
+            "With include_uncommitted, also snapshot named files the repository's .gitignore ignores (default false: they are refused). It never overrides secret-like names (.env, keys, credentials): those are always refused",
         ),
     }
 }
@@ -3639,7 +3642,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "spawn_outcome": {
                         "type": ["string", "null"],
-                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), owner_offline_queued (the app did not answer and nothing is recorded), or woken_immediately. Only woken_immediately means a process is running; see started"
+                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), or owner_offline_queued (the app did not answer and nothing is recorded). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
                     }
                 },
                 "required": [
@@ -3687,6 +3690,8 @@ fn build_tools() -> Vec<Value> {
                             "known_peers": { "type": "integer", "minimum": 0 },
                             "returned": { "type": "integer", "minimum": 0 },
                             "exited_hidden": { "type": "integer", "minimum": 0 },
+                            "dormant_hidden": { "type": "integer", "minimum": 0, "description": "Dormant Antigravity IDE conversations the default listing left out" },
+                            "stale_resumable_hidden": { "type": "integer", "minimum": 0, "description": "Resumable sessions idle for over 24 hours that the default listing left out" },
                             "providers": { "type": "object" },
                             "antigravity_plugin": {
                                 "type": "object",
@@ -3701,7 +3706,7 @@ fn build_tools() -> Vec<Value> {
                             "hints": { "type": "array", "items": { "type": "string" } }
                         },
                         "required": [
-                            "known_peers", "returned", "exited_hidden", "providers",
+                            "known_peers", "returned", "exited_hidden", "dormant_hidden", "stale_resumable_hidden", "providers",
                             "antigravity_plugin", "hints"
                         ]
                     }
@@ -3765,7 +3770,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "mailbox": {
                         "type": "object",
-                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, failed, or already_delivered (an exact retry that was not deposited again). A message at its hop limit is still deposited: see auto_wake_suppressed"
+                        "description": "Whether the envelope was deposited in the recipient's mailbox. reason is null when deposited, else one of no_session, unavailable, full, refused, no_live_peers, failed, hop_limit (a message past the thread's hop limit: on the bus only, not deposited), or already_delivered (an exact retry that was not deposited again). A message exactly at its hop limit is still deposited and shown at the recipient's next hook boundary, but never wakes anyone: see auto_wake_suppressed"
                     },
                     "hop": { "type": "integer", "minimum": 0 },
                     "max_hops": { "type": "integer", "minimum": 1 },
@@ -3786,7 +3791,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_handoff",
             "Hand work to another agent with a base commit and optional uncommitted snapshot",
-            "Hand a piece of work to another peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid",
+            "Hand a piece of work to another peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid. The snapshot refuses secret-like names (.env, keys, credentials) and, unless force_ignored is set, files the repository ignores. The ref is deleted when a verified done or a cancelled result closes the handoff, and refs nobody answered for 14 days are swept whenever a new handoff is created",
             AgentHandoffArgs::properties(),
             &AgentHandoffArgs::required(),
             json!({
@@ -3798,6 +3803,17 @@ fn build_tools() -> Vec<Value> {
                     "base_oid": { "type": "string" },
                     "work_ref": { "type": ["string", "null"] },
                     "work_oid": { "type": ["string", "null"] },
+                    "repo_path": { "type": "string" },
+                    "liveness": { "type": "string" },
+                    "auto_wake_suppressed": { "type": "boolean", "description": "True when the message is at or past its hop limit, so it never auto-wakes anyone" },
+                    "replayed": { "type": "boolean" },
+                    "hop": { "type": "integer", "minimum": 0 },
+                    "max_hops": { "type": "integer", "minimum": 1 },
+                    "truncated_in_mailbox": { "type": "boolean" },
+                    "broadcast": { "type": "boolean" },
+                    "delivered_count": { "type": "integer", "minimum": 0 },
+                    "failed_count": { "type": "integer", "minimum": 0 },
+                    "deliveries": { "type": "array" },
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
                     "to_peer": { "type": "string" },
@@ -3812,7 +3828,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_result",
             "Report the outcome of a handoff, verified against its base commit",
-            "Answer a handoff with a typed result (done, blocked, failed or cancelled) posted as kind 'result' in reply to the handoff message, so hop and thread carry through. A 'done' result is refused unless head_oid is a full commit id that exists in this repository and descends from the base_oid stored on the handoff row; the response reports verified and the reasons. A result never closes a board task or grants anything",
+            "Answer a handoff with a typed result (done, blocked, failed or cancelled) posted as kind 'result' in reply to the handoff message, so hop and thread carry through. from_peer is self-asserted on this bus, so the authority check guards against mistakes, not impersonation: only the handoff's addressee may report any status, and only the delegator (the handoff's sender) may report cancelled; anyone else is refused. A 'done' result is refused unless head_oid is a full commit id that exists in this repository and descends from the base_oid stored on the handoff row, with commits_ahead > 0; when the handoff shared no snapshot (a review or a question), a head equal to the base is accepted only with evidence. The response reports verified, commits_ahead and the reasons. A verified done or a cancelled result deletes the handoff's snapshot ref; blocked and failed keep it so the handoff can be retried. A result never closes a board task or grants anything",
             AgentResultArgs::properties(),
             &AgentResultArgs::required(),
             json!({
@@ -3821,7 +3837,19 @@ fn build_tools() -> Vec<Value> {
                     "ok": { "type": "boolean" },
                     "handoff_id": { "type": "string" },
                     "verified": { "type": "boolean" },
+                    "commits_ahead": { "type": ["integer", "null"], "minimum": 0, "description": "How many commits head_oid is ahead of the handoff's stored base_oid; null when no head_oid was given or the base is unknown" },
                     "reasons": { "type": "array", "items": { "type": "string" } },
+                    "repo_path": { "type": "string" },
+                    "liveness": { "type": "string" },
+                    "auto_wake_suppressed": { "type": "boolean", "description": "True when the message is at or past its hop limit, so it never auto-wakes anyone" },
+                    "replayed": { "type": "boolean" },
+                    "hop": { "type": "integer", "minimum": 0 },
+                    "max_hops": { "type": "integer", "minimum": 1 },
+                    "truncated_in_mailbox": { "type": "boolean" },
+                    "broadcast": { "type": "boolean" },
+                    "delivered_count": { "type": "integer", "minimum": 0 },
+                    "failed_count": { "type": "integer", "minimum": 0 },
+                    "deliveries": { "type": "array" },
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
                     "to_peer": { "type": "string" },
@@ -4732,35 +4760,7 @@ fn with_sessions_run_lookup<T>(f: impl FnOnce(&dyn Fn(&str) -> Option<String>) -
 
 /// The values of `delivery_outcome` on `waylode_agent_send`, `waylode_agent_handoff` and
 /// `waylode_agent_result`: one wording, so the three schemas cannot drift apart.
-const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a live recipient was reached. queued_for_next_turn: a managed run will see it on its next turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read. wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is being woken to deliver it. requires_resume: the recipient is resumable, not live. paused_hop_limit: deposited at the hop limit with auto_wake_suppressed true. bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out";
-
-/// The desktop answers a kickoff spawn with a request, not a running process: the terminal tab
-/// that spawns it has not answered yet (`spawn_requested`), the main window is still being
-/// woken (`queued_for_main_wake`), or the managed launch runs on a worker thread
-/// (`launch_scheduled`). `started` is true only for an outcome that proves a process is running.
-const KICKOFF_PENDING_OUTCOMES: [&str; 3] = [
-    "spawn_requested",
-    "queued_for_main_wake",
-    "launch_scheduled",
-];
-
-fn kickoff_spawn_report(
-    spawn_requested: bool,
-    delivery_outcome: Option<&str>,
-) -> crate::engine::handoff::SpawnReport {
-    let mut report = crate::engine::handoff::spawn_report(spawn_requested, delivery_outcome);
-    if let Some(pending) = delivery_outcome
-        .filter(|outcome| spawn_requested && KICKOFF_PENDING_OUTCOMES.contains(outcome))
-    {
-        report.started = false;
-        report.warning = Some(format!(
-            "No agent is running yet ({pending}): the Waylode app accepted the spawn request and \
-             will launch it, or may still refuse it. Check waylode_terminal_list or \
-             waylode_agent_peers before relying on it."
-        ));
-    }
-    report
-}
+const DELIVERY_OUTCOME_DESCRIPTION: &str = "What happened to the wake. woken_immediately: a waiting listener or a managed run answered, so a live recipient was reached. queued_for_next_turn: a managed run took it for its next turn, or the recipient is a dormant IDE conversation that reads it on its next human turn. queued_for_hook_boundary: deposited; the recipient reads it at its next hook boundary or inbox read (also the default for a live recipient nothing is waiting on, and for an exited or unknown one). wake_scheduled: an agy tab has an auto-wake scheduled (it fires only if the tab is mounted, idle and agy is in the foreground). awaiting_banner_confirm: an agy tab was shown a banner and waits for a person's confirmation. queued_for_main_wake: the main window is hibernated and is being woken to deliver it. requires_resume: the recipient is resumable, not live. paused_hop_limit: at or past the hop limit, so it never auto-wakes anyone (auto_wake_suppressed true); a message exactly at the limit is deposited, one past it is on the bus only (mailbox reason hop_limit). bus_only: on the bus but not in a mailbox. already_delivered: an exact retry. broadcast_delivered, fanout_delivered, partial_delivery or delivery_failed: the summary of a broadcast or fan-out (to_peers or provider:<name>)";
 
 #[cfg(not(test))]
 fn task_profile_path() -> Result<std::path::PathBuf, String> {
@@ -6367,7 +6367,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
 
             // A queued-offline spawn started nothing: say so, instead of letting a success
             // flag stand for a running agent.
-            let spawn = kickoff_spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
+            let spawn = crate::engine::handoff::spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
             let mut result = json!({
                 "ok": true,
                 "task_id": a.task_id,
@@ -10473,7 +10473,7 @@ mod tests {
             }),
             &mut validated,
         );
-        call_writer(
+        let handed = call_writer(
             "waylode_agent_handoff",
             json!({
                 "repo_path": wt_repo,
@@ -10485,18 +10485,24 @@ mod tests {
                 "handoff_id": "schema-probe-handoff",
             }),
             &mut validated,
-        );
+        )
+        .expect("the probe handoff is delivered");
+        // Only the peer the handoff was stored for may answer it, so the result is sent as that
+        // peer, with the handoff's own base as the head: a result with a head reports
+        // commits_ahead and a non-empty reasons list, which is what the budget probe inflates.
         call_writer(
             "waylode_agent_result",
             json!({
                 "repo_path": wt_repo,
-                "from_peer": "schema-worker",
+                "from_peer": handed["to_peer"],
                 "handoff_id": "schema-probe-handoff",
                 "status": "blocked",
+                "head_oid": handed["base_oid"],
                 "summary": "Probe result",
             }),
             &mut validated,
-        );
+        )
+        .expect("the addressee's result is accepted");
         call_writer(
             "waylode_agent_peek",
             json!({
@@ -14093,13 +14099,44 @@ mod tests {
     }
 
     #[test]
+    fn the_a2a_tool_contracts_declare_what_the_handlers_return() {
+        let find = |name: &str| {
+            tools()
+                .into_iter()
+                .find(|tool| tool["name"] == name)
+                .unwrap_or_else(|| panic!("{name} is not advertised"))
+        };
+        let result = find("waylode_agent_result");
+        assert!(
+            result["outputSchema"]["properties"]["commits_ahead"].is_object(),
+            "commits_ahead is returned, so it is declared"
+        );
+        let result_text = result["description"].as_str().expect("description");
+        for phrase in ["self-asserted", "addressee", "delegator", "commits_ahead > 0", "evidence"] {
+            assert!(result_text.contains(phrase), "{phrase}: {result_text}");
+        }
+        let handoff = find("waylode_agent_handoff");
+        let force = &handoff["inputSchema"]["properties"]["force_ignored"];
+        assert_eq!(force["type"], "boolean");
+        assert!(force["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("never overrides secret-like")));
+        let send = find("waylode_agent_send");
+        let mailbox = send["outputSchema"]["properties"]["mailbox"]["description"]
+            .as_str()
+            .expect("mailbox description");
+        assert!(mailbox.contains("hop_limit"), "{mailbox}");
+    }
+
+    #[test]
     fn a_kickoff_spawn_that_has_only_been_requested_is_not_started() {
+        use crate::engine::handoff::spawn_report;
         for pending in [
             "spawn_requested",
             "queued_for_main_wake",
             "launch_scheduled",
         ] {
-            let report = kickoff_spawn_report(true, Some(pending));
+            let report = spawn_report(true, Some(pending));
             assert!(!report.started, "{pending} launched nothing yet");
             assert!(
                 report
@@ -14110,9 +14147,9 @@ mod tests {
                 report.warning
             );
         }
-        assert!(kickoff_spawn_report(true, Some("woken_immediately")).started);
-        assert!(!kickoff_spawn_report(false, None).started);
-        assert!(!kickoff_spawn_report(true, Some("owner_offline_queued")).started);
+        assert!(spawn_report(true, Some("woken_immediately")).started);
+        assert!(!spawn_report(false, None).started);
+        assert!(!spawn_report(true, Some("owner_offline_queued")).started);
     }
 
     #[test]

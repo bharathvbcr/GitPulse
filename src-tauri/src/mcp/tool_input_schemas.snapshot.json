@@ -693,6 +693,10 @@
         "maxItems": 64,
         "type": "array"
       },
+      "force_ignored": {
+        "description": "With include_uncommitted, also snapshot named files the repository's .gitignore ignores (default false: they are refused). It never overrides secret-like names (.env, keys, credentials): those are always refused",
+        "type": "boolean"
+      },
       "from_peer": {
         "description": "Sender peer or agent identifier handing the work off (at most 128 bytes, UTF-8)",
         "maxLength": 128,

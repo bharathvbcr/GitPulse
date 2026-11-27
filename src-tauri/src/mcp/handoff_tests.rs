@@ -410,6 +410,36 @@ fn a_secret_like_or_ignored_file_is_refused_and_leaves_no_ref() {
 }
 
 #[test]
+fn force_ignored_shares_an_ignored_file_but_never_a_secret_like_one() {
+    let fx = fixture();
+    std::fs::write(fx.dir.path().join(".gitignore"), "build/\n.env\n").unwrap();
+    git_in(fx.dir.path(), &["add", ".gitignore"]);
+    git_in(fx.dir.path(), &["commit", "-q", "-m", "ignore"]);
+    std::fs::create_dir(fx.dir.path().join("build")).unwrap();
+    std::fs::write(fx.dir.path().join("build/out.txt"), "x\n").unwrap();
+    std::fs::write(fx.dir.path().join(".env"), "TOKEN=1\n").unwrap();
+
+    let err = handoff(
+        &fx,
+        json!({"include_uncommitted": true, "files": [".env"], "force_ignored": true, "handoff_id": "ho-force-1"}),
+    )
+    .unwrap_err();
+    assert!(err.contains("secret"), "{err}");
+    assert!(!ref_exists(&fx, "ho-force-1"), "no ref is kept");
+
+    let out = handoff(
+        &fx,
+        json!({"include_uncommitted": true, "files": ["build/out.txt"], "force_ignored": true, "handoff_id": "ho-force-2"}),
+    )
+    .expect("an ignored file is shared when forced");
+    let work_oid = out["work_oid"].as_str().unwrap();
+    assert_eq!(
+        git(&fx, &["show", &format!("{work_oid}:build/out.txt")]),
+        "x"
+    );
+}
+
+#[test]
 fn deadbranch_inventory_and_proposal_sweeper_leave_handoff_refs_alone() {
     let fx = fixture();
     std::fs::write(fx.dir.path().join("tracked.txt"), "one\nwip\n").unwrap();

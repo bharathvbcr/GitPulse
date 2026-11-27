@@ -928,6 +928,17 @@ pub struct SpawnReport {
     pub warning: Option<String>,
 }
 
+/// The desktop answers a kickoff spawn with a request, not a running process: the terminal tab
+/// that spawns it has not answered yet (`spawn_requested`), the main window is still being
+/// woken (`queued_for_main_wake`), or the managed launch runs on a worker thread
+/// (`launch_scheduled`). Nothing is running for any of them.
+const PENDING_SPAWN_OUTCOMES: [&str; 3] = [
+    "spawn_requested",
+    "queued_for_main_wake",
+    "launch_scheduled",
+];
+
+/// `started` is true only for an outcome that proves a process is running.
 /// `owner_offline_queued` is what the dispatcher returns when no Waylode app answered. It
 /// records nothing for later, so no agent is running and no request waits: say that.
 #[must_use]
@@ -943,6 +954,12 @@ pub fn spawn_report(spawn_requested: bool, delivery_outcome: Option<&str>) -> Sp
                 "No agent was started: the Waylode app did not answer, and the spawn request is not recorded anywhere, so nothing will start it later. The handoff is on the bus; start the agent yourself, or repeat the kickoff once the app is running."
                     .into(),
             ),
+        },
+        (true, Some(pending)) if PENDING_SPAWN_OUTCOMES.contains(&pending) => SpawnReport {
+            started: false,
+            warning: Some(format!(
+                "No agent is running yet ({pending}): the Waylode app accepted the spawn request and will launch it, or may still refuse it. Check waylode_terminal_list or waylode_agent_peers before relying on it."
+            )),
         },
         (true, Some(_)) => SpawnReport {
             started: true,
