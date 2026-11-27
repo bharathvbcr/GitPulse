@@ -30,6 +30,10 @@ jobs:
   coverage:
     name: Generate Code Coverage Reports
     runs-on: ubuntu-latest
+    env:
+      # Repo-root rust-toolchain.toml pins 1.100.0 and outranks rustup default;
+      # RUSTUP_TOOLCHAIN selects the pinned nightly for llvm-cov --branch.
+      RUSTUP_TOOLCHAIN: nightly-2026-10-05
     permissions:
       contents: read
       actions: write
