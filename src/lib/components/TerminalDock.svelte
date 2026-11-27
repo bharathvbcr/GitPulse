@@ -1,3 +1,48 @@
+<script module lang="ts">
+  export const MAX_HOSTED_IDLE_PANELS = 4;
+
+  /**
+   * Bounds hidden session-less TerminalPanel mounts via LRU order so switching across
+   * many repository tabs does not retain idle panels forever. The active tab, awaited
+   * task tabs, and tabs hosting open terminal/agent sessions stay pinned.
+   */
+  export function pruneHostedTerminalsLru(
+    candidates: ReadonlySet<string>,
+    previousOrder: readonly string[],
+    activeTabId: string | null,
+    activeDockOpen: boolean,
+    pinnedIds: ReadonlySet<string>,
+    maxIdle = MAX_HOSTED_IDLE_PANELS,
+  ): { hosted: Set<string>; order: string[] } {
+    const nextOrder: string[] = [];
+    if (activeDockOpen && activeTabId && candidates.has(activeTabId)) {
+      nextOrder.push(activeTabId);
+    }
+    for (const id of previousOrder) {
+      if (candidates.has(id) && !nextOrder.includes(id)) nextOrder.push(id);
+    }
+    for (const id of candidates) {
+      if (!nextOrder.includes(id)) nextOrder.push(id);
+    }
+
+    const hosted = new Set<string>();
+    let idleKept = 0;
+    for (const id of nextOrder) {
+      if (id === activeTabId || pinnedIds.has(id)) {
+        hosted.add(id);
+      } else if (idleKept < maxIdle) {
+        hosted.add(id);
+        idleKept += 1;
+      }
+    }
+
+    return {
+      hosted,
+      order: nextOrder.filter((id) => hosted.has(id)),
+    };
+  }
+</script>
+
 <script lang="ts">
   import { onDestroy, untrack } from "svelte";
   import { get } from "svelte/store";
@@ -26,7 +71,7 @@
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
-  import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
+  import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { requestReveal } from "../files/revealRequests";
   import { observeResize } from "../dom/observeResize";
   import { motionMs } from "../motion/tokens";
@@ -97,13 +142,33 @@
    * panel alive after the user leaves it.
    */
   let hostedIds = $state(new Set<string>());
-  // The tab ids as a value: repoStore rebuilds openTabs on every publish.
-  const openTabIdsKey = $derived($repoStore.openTabs.map((tab) => tab.id).join("\n"));
+  let hostedOrder: string[] = [];
+  // The tab ids and paths as a value: repoStore rebuilds openTabs on every publish.
+  const openTabIdsKey = $derived($repoStore.openTabs.map((tab) => `${tab.id}\u0000${tab.path}`).join("\n"));
   const activeTabId = $derived($repoStore.activeTabId);
   $effect(() => {
-    const ids = openTabIdsKey === "" ? [] : openTabIdsKey.split("\n");
-    const next = nextHostedTerminals(hostedIds, ids, activeTabId, open, awaited);
-    if (next !== hostedIds) untrack(() => { hostedIds = next; });
+    const entries = openTabIdsKey === "" ? [] : openTabIdsKey.split("\n").map((line) => line.split("\u0000"));
+    const ids = entries.map(([id]) => id);
+    const candidates = nextHostedTerminals(hostedIds, ids, activeTabId, open, awaited);
+    const liveSessions = $terminalSessions;
+    const options = { caseInsensitive: isCaseInsensitiveFs() };
+    const pinned = new Set<string>(awaited);
+    for (const [id, path] of entries) {
+      if (
+        liveSessions.some(
+          (session) =>
+            sameRepo(session.repoPath, path, options) ||
+            (session.checkout ? sameRepo(session.checkout, path, options) : false),
+        )
+      ) {
+        pinned.add(id);
+      }
+    }
+    const pruned = pruneHostedTerminalsLru(candidates, hostedOrder, activeTabId, open, pinned);
+    hostedOrder = pruned.order;
+    const same =
+      pruned.hosted.size === hostedIds.size && [...pruned.hosted].every((id) => hostedIds.has(id));
+    if (!same) untrack(() => { hostedIds = pruned.hosted; });
   });
 
   const hostedTabs = $derived(

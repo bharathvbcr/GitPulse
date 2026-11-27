@@ -175,6 +175,8 @@ describe("FirebasePanel live deploy polling stays inside the click-only rule", (
     const fn = source.slice(source.indexOf("async function pollRolloutsOnce"));
     const body = fn.slice(0, fn.indexOf("\n  }"));
     expect(body.match(/pollableTarget !== target/g) ?? []).toHaveLength(2);
+    expect(body).toContain("rolloutsError = formatError(err)");
+    expect(body).toContain('reportPanelError("firebase", err)');
   });
 
   it("drops a poll whose listing could not run", () => {

@@ -20,16 +20,16 @@ import {
 } from "./agentConnect";
 import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
-const MCP = "/Applications/GitPulse.app/Contents/MacOS/gitpulse-mcp";
-const HOOK = "/Applications/GitPulse.app/Contents/MacOS/gitpulse-hook";
+const MCP = "/Applications/Waylode.app/Contents/MacOS/waylode-mcp";
+const HOOK = "/Applications/Waylode.app/Contents/MacOS/waylode-hook";
 
 function action(over: Partial<ConnectAction>): ConnectAction {
   return {
-    id: "link:gitpulse-mcp",
+    id: "link:waylode-mcp",
     kind: "link",
     agent: null,
-    title: "Link gitpulse-mcp into ~/.local/bin",
-    target: "/Users/me/.local/bin/gitpulse-mcp",
+    title: "Link waylode-mcp into ~/.local/bin",
+    target: "/Users/me/.local/bin/waylode-mcp",
     state: "todo",
     detail: "",
     commands: [],
@@ -48,13 +48,13 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
       {
         agent: "claude",
         label: "Claude Code",
-        add: `claude mcp add --scope user gitpulse -- ${MCP}`,
+        add: `claude mcp add --scope user waylode -- ${MCP}`,
         verify: "claude mcp list",
       },
       {
         agent: "codex",
         label: "Codex",
-        add: `codex mcp add gitpulse -- ${MCP}`,
+        add: `codex mcp add waylode -- ${MCP}`,
         verify: "codex mcp list",
       },
     ],
@@ -82,8 +82,8 @@ describe("setup prompt", () => {
     const text = buildSetupPrompt(plan());
     expect(text).toContain(MCP);
     expect(text).toContain(HOOK);
-    expect(text).toContain(`claude mcp add --scope user gitpulse -- ${MCP}`);
-    expect(text).toContain(`codex mcp add gitpulse -- ${MCP}`);
+    expect(text).toContain(`claude mcp add --scope user waylode -- ${MCP}`);
+    expect(text).toContain(`codex mcp add waylode -- ${MCP}`);
     expect(text).toContain("claude mcp list");
     expect(text).toContain("codex mcp list");
     expect(text).toContain("never overwrite");
@@ -103,7 +103,7 @@ describe("setup prompt", () => {
     );
     expect(text).not.toContain("mcp:install");
     expect(text).not.toContain("cargo build");
-    expect(text).toContain("reinstall GitPulse");
+    expect(text).toContain("reinstall Waylode");
   });
 
   it("always offers Manvi through the button that exists, even when no DevMap command is runnable", () => {
@@ -118,7 +118,7 @@ describe("setup prompt", () => {
     const text = buildSetupPrompt(plan());
     expect(text).toContain(CLAUDE_PLUGIN_MARKETPLACE_ADD);
     expect(text).toContain(CLAUDE_PLUGIN_INSTALL);
-    expect(CLAUDE_PLUGIN_INSTALL).toBe("claude plugin install gitpulse@gitpulse");
+    expect(CLAUDE_PLUGIN_INSTALL).toBe("claude plugin install waylode@waylode");
   });
 
   it("asks the agent to check ~/.local/bin is on PATH without editing the profile", () => {
@@ -131,21 +131,21 @@ describe("setup prompt", () => {
     const text = buildSetupPrompt(plan());
     expect(text).toContain("claude plugin list --json");
     expect(text).toContain("skip Claude Code");
-    expect(text).toContain("claude mcp remove gitpulse -s user");
+    expect(text).toContain("claude mcp remove waylode -s user");
     expect(text).toContain("one server, not two");
   });
 
   it("asks before replacing an existing registration and names the remove commands", () => {
     const text = buildSetupPrompt(plan());
     expect(text).toContain("stop and ask me before replacing it");
-    expect(text).toContain("codex mcp remove gitpulse");
-    expect(text).toContain("claude mcp remove gitpulse -s <the scope it shows>");
+    expect(text).toContain("codex mcp remove waylode");
+    expect(text).toContain("claude mcp remove waylode -s <the scope it shows>");
   });
 
   it("points out older cargo copies that can shadow the links, and asks before removing them", () => {
     const text = buildSetupPrompt(plan());
-    expect(text).toContain("~/.cargo/bin/gitpulse-hook");
-    expect(text).toContain("cargo uninstall gitpulse");
+    expect(text).toContain("~/.cargo/bin/waylode-hook");
+    expect(text).toContain("cargo uninstall waylode");
     expect(text).toContain("ask me first");
   });
 
@@ -154,8 +154,8 @@ describe("setup prompt", () => {
   });
 
   it("quotes a path with a quote or space in the link command", () => {
-    const text = buildSetupPrompt(plan({ mcp_path: "/My Apps/it's/gitpulse-mcp" }));
-    expect(text).toContain("ln -s '/My Apps/it'\\''s/gitpulse-mcp'");
+    const text = buildSetupPrompt(plan({ mcp_path: "/My Apps/it's/waylode-mcp" }));
+    expect(text).toContain("ln -s '/My Apps/it'\\''s/waylode-mcp'");
   });
 });
 
@@ -179,11 +179,11 @@ describe("plan wording", () => {
         actions: [
           action({}),
           action({ id: "register:claude", title: "Register with Claude Code", target: "claude mcp add x" }),
-          action({ id: "link:gitpulse-hook", title: "Link hook", target: "/h", state: "blocked" }),
+          action({ id: "link:waylode-hook", title: "Link hook", target: "/h", state: "blocked" }),
         ],
       }),
     );
-    expect(text).toContain("/Users/me/.local/bin/gitpulse-mcp");
+    expect(text).toContain("/Users/me/.local/bin/waylode-mcp");
     expect(text).toContain("claude mcp add x");
     expect(text).not.toContain("Link hook");
   });
