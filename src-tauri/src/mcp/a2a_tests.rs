@@ -1,6 +1,6 @@
 use super::a2a::{
-    clamp_wait_timeout_ms, handle_agent_wait_with_counter, WaitCallSlot, MAX_WAIT_CALLS,
-    MAX_WAIT_TIMEOUT_MS,
+    clamp_wait_timeout_ms, deposit_outcome_for_liveness, handle_agent_wait_with_counter,
+    WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
 use super::{handle_tool_call, AgentWaitArgs};
 use crate::agent_mailbox::{Delivery, Mailbox};
@@ -3091,4 +3091,19 @@ fn the_default_listing_hides_dormant_exited_and_day_old_resumable_peers_and_name
         default_hide_reason(&peer("resumable", day_ms + 60_000), now_ms),
         Some(HideReason::StaleResumable)
     );
+}
+
+#[test]
+fn a_deposit_to_a_peer_that_is_not_live_names_how_it_will_be_read() {
+    assert_eq!(deposit_outcome_for_liveness("resumable"), "requires_resume");
+    assert_eq!(
+        deposit_outcome_for_liveness("dormant"),
+        "queued_for_next_turn"
+    );
+    for other in ["exited", "unknown", ""] {
+        assert_eq!(
+            deposit_outcome_for_liveness(other),
+            "queued_for_hook_boundary"
+        );
+    }
 }

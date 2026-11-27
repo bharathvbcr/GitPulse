@@ -933,12 +933,7 @@ fn deliver_to_target(
     } else if !deposited {
         "bus_only".to_string()
     } else if target.liveness != "live" {
-        match target.liveness.as_str() {
-            "resumable" => "requires_resume".to_string(),
-            // An IDE conversation nobody is in right now reads the deposit on its next human turn.
-            "dormant" => "queued_for_next_turn".to_string(),
-            _ => "queued_for_hook_boundary".to_string(),
-        }
+        deposit_outcome_for_liveness(&target.liveness).to_string()
     } else {
         let listening = target
             .session_id
@@ -979,6 +974,18 @@ fn fanout_msg_id(base: Option<&str>, idx: usize) -> Option<String> {
     let max_prefix = 64usize.saturating_sub(suffix.len());
     let prefix: String = base.chars().take(max_prefix).collect();
     Some(format!("{prefix}{suffix}"))
+}
+
+/// What a deposit to a peer that is not live reports, whichever side (the MCP handler or the
+/// desktop dispatcher) answers: a resumable conversation needs resuming, an IDE conversation
+/// nobody is in right now reads the deposit on its next human turn, and anything else reads it
+/// at its next hook boundary.
+pub(crate) fn deposit_outcome_for_liveness(liveness: &str) -> &'static str {
+    match liveness {
+        "resumable" => "requires_resume",
+        "dormant" => "queued_for_next_turn",
+        _ => "queued_for_hook_boundary",
+    }
 }
 
 pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {

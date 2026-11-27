@@ -784,11 +784,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     }
 
     if peer.liveness != "live" {
-        let outcome = if peer.liveness == "resumable" {
-            "requires_resume"
-        } else {
-            "queued_for_hook_boundary"
-        };
+        let outcome = crate::mcp::a2a::deposit_outcome_for_liveness(&peer.liveness);
         return Ok(serde_json::json!({
             "ok": true,
             "delivery_outcome": outcome,
