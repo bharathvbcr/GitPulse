@@ -69,6 +69,11 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
     let handoff_id = a.handoff_id.clone().unwrap_or_else(handoff::new_handoff_id);
     handoff::validate_handoff_id(&handoff_id)?;
     let base_oid = handoff::head_oid(repo)?;
+    // Snapshots nobody answered for two weeks are abandoned; sweeping here needs no thread.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS);
     let include = a.include_uncommitted.unwrap_or(false);
     let work_ref = handoff::work_ref_name(&handoff_id);
 
@@ -94,7 +99,7 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
 
     let snapshot = if include {
         crate::harness::guard_command(&a.repo_path, &["git", "update-ref", &work_ref, &base_oid])?;
-        let snap = handoff::snapshot_work(repo, &handoff_id, &envelope.files)?;
+        let snap = handoff::snapshot_work(repo, &handoff_id, &envelope.files, false)?;
         envelope.base_oid = snap.base_oid.clone();
         envelope.work_ref = Some(snap.work_ref.clone());
         envelope.work_oid = Some(snap.work_oid.clone());
@@ -153,17 +158,35 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
             a.handoff_id
         )
     })?;
+    // Who may answer comes from the stored row (from_peer is self-asserted on this bus).
+    let recipient = handoff::authorize_result(&ask, &a.from_peer, status)?;
     let repo = Path::new(&a.repo_path);
     // The base is read from the stored handoff row, never from the result.
     let base = handoff::base_oid_from_body(&ask.body);
-    let (verified, reasons) = match (&envelope.head_oid, &base) {
+    let shared_work = handoff::had_work_ref(&ask.body);
+    let (verified, reasons, commits_ahead) = match (&envelope.head_oid, &base) {
         (Some(head), Some(base)) => {
             let check = handoff::verify_descends(repo, base, head)?;
-            (check.verified, check.reasons)
+            let mut reasons = check.reasons.clone();
+            let mut verified = check.verified;
+            if status == ResultStatus::Done {
+                if let Err(reason) = handoff::done_gate(
+                    &check,
+                    shared_work,
+                    envelope.evidence.iter().any(|e| !e.trim().is_empty()),
+                ) {
+                    return Err(format!("done is refused: {reason}"));
+                }
+            } else if check.commits_ahead == Some(0) {
+                reasons.push("head_oid is the handoff's base_oid: no work is claimed".into());
+                verified = false;
+            }
+            (verified, reasons, check.commits_ahead)
         }
         (Some(_), None) => (
             false,
             vec!["the stored handoff carries no base_oid, so head_oid cannot be checked".into()],
+            None,
         ),
         (None, _) => (
             false,
@@ -171,6 +194,7 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
                 "a {} result names no head_oid, so there is nothing to verify",
                 status.as_str()
             )],
+            None,
         ),
     };
     if status == ResultStatus::Done && !verified {
@@ -184,15 +208,21 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
     let sent = send(
         &a.repo_path,
         &a.from_peer,
-        &ask.from_agent,
+        &recipient,
         &envelope.to_body()?,
         RESULT_KIND,
         &opening.thread_key,
         None,
         Some(&opening.reply_id()),
     )?;
+    // The result is recorded: a verified done or a cancellation ends the handoff, and its
+    // snapshot ref has nothing left to keep. A blocked or failed one may be retried.
+    if (status == ResultStatus::Done && verified) || status == ResultStatus::Cancelled {
+        handoff::drop_work_ref(repo, &a.handoff_id);
+    }
     let mut out = sent;
     out["handoff_id"] = json!(a.handoff_id);
+    out["commits_ahead"] = json!(commits_ahead);
     out["verified"] = json!(verified);
     out["reasons"] = json!(reasons);
     out["envelope"] = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;

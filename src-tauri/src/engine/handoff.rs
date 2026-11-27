@@ -48,6 +48,12 @@ pub const MAX_NOTES_BYTES: usize = 4096;
 pub const MAX_EVIDENCE: usize = 16;
 pub const MAX_EVIDENCE_BYTES: usize = 512;
 pub const MAX_SUMMARY_BYTES: usize = 4000;
+/// Most files one snapshot may carry, tracked changes and named files together.
+pub const MAX_SNAPSHOT_FILES: usize = 256;
+/// Most bytes of file content one snapshot may carry.
+pub const MAX_SNAPSHOT_BYTES: u64 = 8 * 1024 * 1024;
+/// A handoff ref older than this is abandoned and swept by [`sweep_stale_work_refs`].
+pub const WORK_REF_MAX_AGE_SECS: i64 = 14 * 24 * 60 * 60;
 
 fn version_one() -> u32 {
     ENVELOPE_VERSION
@@ -410,6 +416,147 @@ pub struct WorkSnapshot {
     pub work_oid: String,
 }
 
+/// Why a path must never be copied into a shared snapshot, or `None`. A name test only: it
+/// catches the common credential files, not every secret, so it is a floor under the caller's
+/// own care. Template files (`.env.example`) are not secrets.
+#[must_use]
+pub fn secret_like_reason(path: &str) -> Option<&'static str> {
+    let lower = path.replace('\\', "/").to_ascii_lowercase();
+    if lower
+        .split('/')
+        .any(|part| matches!(part, ".ssh" | ".aws" | ".gnupg"))
+    {
+        return Some("it sits in a credentials directory");
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    let template = [".example", ".sample", ".template", ".dist"]
+        .iter()
+        .any(|s| name.ends_with(s));
+    let by_name = (name.starts_with(".env") && !template)
+        || matches!(
+            name,
+            ".npmrc"
+                | ".pypirc"
+                | ".netrc"
+                | ".pgpass"
+                | ".htpasswd"
+                | ".git-credentials"
+                | "kubeconfig"
+        );
+    let by_extension = [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".jks",
+        ".keystore",
+        ".ppk",
+        ".kdbx",
+        ".tfstate",
+        ".tfvars",
+    ]
+    .iter()
+    .any(|s| name.ends_with(s));
+    let ssh_key = ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519"]
+        .iter()
+        .any(|s| name.starts_with(s));
+    let json_secret = name.ends_with(".json")
+        && [
+            "credentials",
+            "service-account",
+            "service_account",
+            "serviceaccount",
+        ]
+        .iter()
+        .any(|s| name.starts_with(s));
+    let secrets_file = name
+        .split('.')
+        .next()
+        .is_some_and(|stem| matches!(stem, "secret" | "secrets") && name.contains('.'));
+    (by_name || by_extension || ssh_key || json_secret || secrets_file)
+        .then_some("its name looks like a credential or secret")
+}
+
+fn changed_tracked_paths(repo: &Path) -> Result<Vec<String>, String> {
+    let out = git_captured(repo, &["diff", "--name-only", "-z", "HEAD"])
+        .map_err(crate::ipc_error::CommandError::into_message)?;
+    if !out.success {
+        return Err(format!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
+/// Everything a snapshot would copy is vetted before any object is written: the named files
+/// must stay inside the worktree, be regular files, not look like secrets, and not be ignored
+/// unless `force_ignored`; and the tracked changes plus named files must fit the file and byte
+/// bounds. A tracked change to a secret-like file is refused too, since `add -u` would copy it.
+/// Forcing never applies to a secret-like name.
+fn vet_snapshot_files(repo: &Path, files: &[String], force_ignored: bool) -> Result<(), String> {
+    let tracked = changed_tracked_paths(repo)?;
+    for path in &tracked {
+        if let Some(reason) = secret_like_reason(path) {
+            return Err(format!(
+                "tracked change {path} is refused: {reason}; commit or revert it, or hand off without include_uncommitted"
+            ));
+        }
+    }
+    let mut all: std::collections::BTreeSet<String> = tracked.into_iter().collect();
+    for file in files {
+        git_cli::sandbox_join_canonical(repo, file)?;
+        if let Some(reason) = secret_like_reason(file) {
+            return Err(format!(
+                "{file} is refused: {reason}, and a secret is never shared in a snapshot"
+            ));
+        }
+        let meta = std::fs::symlink_metadata(repo.join(file))
+            .map_err(|e| format!("{file} cannot be read: {e}"))?;
+        if meta.is_dir() {
+            return Err(format!("{file} is a directory; name the files in it"));
+        }
+        if !force_ignored {
+            let ignored = git_captured(repo, &["check-ignore", "-q", "--", file])
+                .map_err(crate::ipc_error::CommandError::into_message)?;
+            match ignored.status_code {
+                0 => {
+                    return Err(format!(
+                        "{file} is ignored by the repository's .gitignore, so it is not shared"
+                    ))
+                }
+                1 => {}
+                code => return Err(format!("git check-ignore exited {code} for {file}")),
+            }
+        }
+        all.insert(file.clone());
+    }
+    if all.len() > MAX_SNAPSHOT_FILES {
+        return Err(format!(
+            "the snapshot would carry {} files, over the limit of {MAX_SNAPSHOT_FILES}",
+            all.len()
+        ));
+    }
+    let bytes: u64 = all
+        .iter()
+        .filter_map(|p| std::fs::symlink_metadata(repo.join(p)).ok())
+        .map(|m| m.len())
+        .sum();
+    if bytes > MAX_SNAPSHOT_BYTES {
+        return Err(format!(
+            "the snapshot would carry {bytes} bytes, over the limit of {MAX_SNAPSHOT_BYTES}"
+        ));
+    }
+    Ok(())
+}
+
 /// Commits the worktree's tracked changes plus `files` on top of HEAD without touching the
 /// worktree, its index or its branch: a private index is seeded from HEAD, `add -u` stages the
 /// tracked changes, the named files are added, and the tree is committed as a child of HEAD under
@@ -417,11 +564,12 @@ pub struct WorkSnapshot {
 /// instead of replacing an earlier snapshot.
 ///
 /// A file that is new and staged but never committed is not tracked at HEAD, so `add -u` misses
-/// it; name it in `files`.
+/// it; name it in `files`. The files are vetted first by [`vet_snapshot_files`].
 pub fn snapshot_work(
     repo: &Path,
     handoff_id: &str,
     files: &[String],
+    force_ignored: bool,
 ) -> Result<WorkSnapshot, String> {
     validate_handoff_id(handoff_id)?;
     let base = head_oid(repo)?;
@@ -434,16 +582,18 @@ pub fn snapshot_work(
             "{reference} already exists; a handoff id is used once"
         ));
     }
-    for file in files {
-        git_cli::sandbox_join(repo, file)?;
-    }
+    vet_snapshot_files(repo, files, force_ignored)?;
 
     let index = PrivateIndex::new(repo)?;
     index.git(repo, &["read-tree", "HEAD"])?;
     index.git(repo, &["add", "-u"])?;
     if !files.is_empty() {
         let specs: Vec<String> = files.iter().map(|f| format!(":(literal){f}")).collect();
-        let mut args: Vec<&str> = vec!["add", "--"];
+        let mut args: Vec<&str> = vec!["add"];
+        if force_ignored {
+            args.push("--force");
+        }
+        args.push("--");
         args.extend(specs.iter().map(String::as_str));
         index.git(repo, &args)?;
     }
@@ -502,11 +652,49 @@ pub fn drop_work_ref(repo: &Path, handoff_id: &str) {
     let _ = git_captured(repo, &["update-ref", "-d", &work_ref_name(handoff_id)]);
 }
 
-/// What the checks on a claimed head found.
+/// Drops every handoff ref whose snapshot commit is older than `max_age_secs` at `now_unix`:
+/// the work was never answered or never closed, and a ref nobody will read only pins objects.
+/// Returns the refs dropped. Runs from the handoff path, so no thread is needed.
+pub fn sweep_stale_work_refs(
+    repo: &Path,
+    now_unix: i64,
+    max_age_secs: i64,
+) -> Result<Vec<String>, String> {
+    let listed = git_captured(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(committerdate:unix)",
+            REF_PREFIX,
+        ],
+    )
+    .map_err(crate::ipc_error::CommandError::into_message)?;
+    let mut dropped = Vec::new();
+    for line in String::from_utf8_lossy(&listed.stdout).lines() {
+        let Some((reference, stamp)) = line.split_once('\0') else {
+            continue;
+        };
+        let Some(id) = reference.strip_prefix(REF_PREFIX) else {
+            continue;
+        };
+        let Ok(created) = stamp.trim().parse::<i64>() else {
+            continue;
+        };
+        if validate_handoff_id(id).is_ok() && now_unix.saturating_sub(created) > max_age_secs {
+            drop_work_ref(repo, id);
+            dropped.push(reference.to_string());
+        }
+    }
+    Ok(dropped)
+}
+
+/// What the checks on a claimed head found. `commits_ahead` is `rev-list --count base..head`,
+/// present whenever `head` descends from `base`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verification {
     pub verified: bool,
     pub reasons: Vec<String>,
+    pub commits_ahead: Option<u64>,
 }
 
 /// Checks that `head` is a commit in this repository and descends from `base`. A claim that
@@ -525,22 +713,33 @@ pub fn verify_descends(repo: &Path, base: &str, head: &str) -> Result<Verificati
             reasons: vec![format!(
                 "head_oid {head} names no commit in this repository"
             )],
+            commits_ahead: None,
         });
     }
     let ancestry = git_captured(repo, &["merge-base", "--is-ancestor", base, head]).map_err(ran)?;
     match ancestry.status_code {
-        0 => Ok(Verification {
-            verified: true,
-            reasons: vec![
-                "head_oid exists as a commit".into(),
-                "head_oid descends from base_oid".into(),
-            ],
-        }),
+        0 => {
+            let range = format!("{base}..{head}");
+            let counted = run_ok(repo, &["rev-list", "--count", &range])?;
+            let ahead: u64 = counted
+                .parse()
+                .map_err(|_| format!("the check could not run: rev-list printed {counted:?}"))?;
+            Ok(Verification {
+                verified: true,
+                reasons: vec![
+                    "head_oid exists as a commit".into(),
+                    "head_oid descends from base_oid".into(),
+                    format!("commits_ahead is {ahead}"),
+                ],
+                commits_ahead: Some(ahead),
+            })
+        }
         1 => Ok(Verification {
             verified: false,
             reasons: vec![format!(
                 "head_oid {head} does not descend from the handoff's base_oid {base}"
             )],
+            commits_ahead: None,
         }),
         code => Err(format!(
             "the check could not run: git merge-base exited {code}: {}",
@@ -550,6 +749,77 @@ pub fn verify_descends(repo: &Path, base: &str, head: &str) -> Result<Verificati
                 .collect::<String>()
         )),
     }
+}
+
+/// Whether a done result may close the handoff. Descent from the base is necessary and, with
+/// no commits ahead, not enough: a head equal to the base is the work not done. The one
+/// usable exception is a handoff that shared no snapshot (a review or a question, where no
+/// commit is the honest outcome) answered with evidence. A handoff that shared uncommitted work
+/// never closes at its own base.
+pub fn done_gate(
+    check: &Verification,
+    had_work_ref: bool,
+    has_evidence: bool,
+) -> Result<(), String> {
+    if !check.verified {
+        return Err(check.reasons.join("; "));
+    }
+    if check.commits_ahead != Some(0) {
+        return Ok(());
+    }
+    if had_work_ref {
+        return Err(
+            "commits_ahead is 0: head_oid is the handoff's base_oid, but the handoff shared uncommitted work, so done needs a commit that carries it"
+                .into(),
+        );
+    }
+    if !has_evidence {
+        return Err(
+            "commits_ahead is 0: head_oid is the handoff's base_oid, so done needs evidence (a test run, a review note) for work that left no commit"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Who may answer a stored handoff, and who hears the answer. The addressee may report any
+/// status; the delegator may only cancel; anyone else is refused. `from_peer` is self-asserted
+/// on this bus, so this stops a wrong or careless peer, not a determined impostor.
+pub fn authorize_result(
+    ask: &AgentBusMessage,
+    from_peer: &str,
+    status: ResultStatus,
+) -> Result<String, String> {
+    let from = from_peer.trim();
+    let to = ask.to_agent.as_deref();
+    if to == Some(from) {
+        return Ok(ask.from_agent.clone());
+    }
+    if status == ResultStatus::Cancelled && ask.from_agent == from {
+        if let Some(worker) = to {
+            return Ok(worker.to_string());
+        }
+        return Ok(from.to_string());
+    }
+    Err(match to {
+        Some(to) => format!(
+            "from_peer {from} is not the peer this handoff was addressed to ({to}); only that peer may answer it, and the delegator ({}) may only cancel it. from_peer is self-asserted on this bus, so this guards against mistakes, not impersonation",
+            ask.from_agent
+        ),
+        None => format!(
+            "this handoff names no addressee, so only its delegator ({}) may close it, and only as cancelled",
+            ask.from_agent
+        ),
+    })
+}
+
+/// Whether the stored handoff body shared a snapshot ref.
+#[must_use]
+pub fn had_work_ref(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("work_ref")?.as_str().map(|r| !r.is_empty()))
+        .unwrap_or(false)
 }
 
 // ── bus ──────────────────────────────────────────────────────────────────────────────
@@ -869,7 +1139,7 @@ mod tests {
         let (status_before, staged_before) = (status(), staged());
         let head_before = head_oid(root).unwrap();
 
-        let snap = snapshot_work(root, "ho-snap", &["new.txt".to_string()]).unwrap();
+        let snap = snapshot_work(root, "ho-snap", &["new.txt".to_string()], false).unwrap();
         assert_eq!(snap.base_oid, head_before);
         assert_eq!(snap.work_ref, "refs/waylode/handoffs/ho-snap");
         assert_eq!(
@@ -915,7 +1185,7 @@ mod tests {
         );
 
         // A handoff id is used once.
-        let again = snapshot_work(root, "ho-snap", &[]).unwrap_err();
+        let again = snapshot_work(root, "ho-snap", &[], false).unwrap_err();
         assert!(again.contains("already exists"), "{again}");
         drop_work_ref(root, "ho-snap");
         assert!(run_ok(root, &["rev-parse", "--verify", "--quiet", &snap.work_ref]).is_err());
@@ -927,7 +1197,7 @@ mod tests {
         let (dir, _repo) = repo_with_commit();
         for bad in ["../outside", "/abs/path", ".git/config"] {
             assert!(
-                snapshot_work(dir.path(), "ho-bad", &[bad.to_string()]).is_err(),
+                snapshot_work(dir.path(), "ho-bad", &[bad.to_string()], false).is_err(),
                 "{bad}"
             );
         }
@@ -938,9 +1208,121 @@ mod tests {
         .is_err());
         let empty = tempfile::tempdir().unwrap();
         git_in(empty.path(), &["init", "-q", "-b", "main"]);
-        let err = snapshot_work(empty.path(), "ho-none", &[]).unwrap_err();
+        let err = snapshot_work(empty.path(), "ho-none", &[], false).unwrap_err();
         assert!(err.contains("no commit yet"), "{err}");
         assert_eq!(try_head_oid(empty.path()), None);
+    }
+
+    #[test]
+    fn secret_like_names_are_caught_and_templates_are_not() {
+        for secret in [
+            ".env",
+            "app/.env.production",
+            "tls/server.pem",
+            "deploy.KEY",
+            "home/id_rsa",
+            "id_ed25519.pub",
+            "config/credentials.json",
+            "service-account-prod.json",
+            ".npmrc",
+            "x/.aws/config",
+            "secrets.yaml",
+            "terraform.tfstate",
+        ] {
+            assert!(secret_like_reason(secret).is_some(), "{secret}");
+        }
+        for fine in [
+            ".env.example",
+            "src/keyboard.rs",
+            "docs/credentials-howto.md",
+            "keys.txt",
+            "secret_santa.rs",
+            "src/lib.rs",
+        ] {
+            assert!(secret_like_reason(fine).is_none(), "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_refuses_secrets_ignored_files_and_oversized_sets_before_writing_anything() {
+        let (dir, _repo) = repo_with_commit();
+        let root = dir.path();
+        std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+        git_in(root, &["add", ".gitignore"]);
+        git_in(root, &["commit", "-q", "-m", "ignore"]);
+        std::fs::write(root.join("ignored.txt"), "x\n").unwrap();
+        std::fs::write(root.join("server.pem"), "key\n").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let try_snapshot = |files: &[&str], force: bool| {
+            let owned: Vec<String> = files.iter().map(|f| (*f).to_string()).collect();
+            snapshot_work(root, "ho-vet", &owned, force)
+        };
+        assert!(try_snapshot(&["server.pem"], true)
+            .unwrap_err()
+            .contains("secret"));
+        assert!(try_snapshot(&["ignored.txt"], false)
+            .unwrap_err()
+            .contains("ignored"));
+        assert!(try_snapshot(&["sub"], false)
+            .unwrap_err()
+            .contains("directory"));
+        assert!(try_snapshot(&["missing.txt"], false).is_err());
+
+        // A tracked secret that was modified is refused too, since add -u would copy it.
+        std::fs::write(root.join(".env"), "A=1\n").unwrap();
+        git_in(root, &["add", "-f", ".env"]);
+        git_in(root, &["commit", "-q", "-m", "tracked env"]);
+        std::fs::write(root.join(".env"), "A=2\n").unwrap();
+        assert!(try_snapshot(&[], false).unwrap_err().contains(".env"));
+        git_in(root, &["checkout", "--", ".env"]);
+
+        // Forcing takes an ignored file that is not a secret.
+        let forced = try_snapshot(&["ignored.txt"], true).expect("forced");
+        let shown = run_ok(root, &["show", &format!("{}:ignored.txt", forced.work_oid)]);
+        assert_eq!(shown.unwrap(), "x");
+        drop_work_ref(root, "ho-vet");
+
+        // Bounds on file count and total bytes.
+        let many: Vec<String> = (0..=MAX_SNAPSHOT_FILES)
+            .map(|i| {
+                let name = format!("f{i}.txt");
+                std::fs::write(root.join(&name), "x").unwrap();
+                name
+            })
+            .collect();
+        let err = snapshot_work(root, "ho-vet", &many, false).unwrap_err();
+        assert!(err.contains("files"), "{err}");
+        let big = usize::try_from(MAX_SNAPSHOT_BYTES).unwrap() + 1;
+        std::fs::write(root.join("big.bin"), vec![0u8; big]).unwrap();
+        let err = snapshot_work(root, "ho-vet", &["big.bin".to_string()], false).unwrap_err();
+        assert!(err.contains("bytes"), "{err}");
+        assert!(
+            run_ok(root, &["for-each-ref", "refs/waylode/handoffs/"])
+                .unwrap()
+                .is_empty(),
+            "a refused snapshot keeps no ref"
+        );
+    }
+
+    #[test]
+    fn stale_handoff_refs_are_swept_by_age_and_fresh_ones_kept() {
+        let (dir, _repo) = repo_with_commit();
+        let root = dir.path();
+        let snap = snapshot_work(root, "ho-old", &[], false).unwrap();
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let day = 24 * 60 * 60;
+        let kept = sweep_stale_work_refs(root, now + 13 * day, WORK_REF_MAX_AGE_SECS).unwrap();
+        assert!(kept.is_empty(), "{kept:?}");
+        assert!(run_ok(root, &["rev-parse", "--verify", &snap.work_ref]).is_ok());
+        let dropped = sweep_stale_work_refs(root, now + 15 * day, WORK_REF_MAX_AGE_SECS).unwrap();
+        assert_eq!(dropped, vec![snap.work_ref.clone()]);
+        assert!(run_ok(root, &["rev-parse", "--verify", "--quiet", &snap.work_ref]).is_err());
     }
 
     #[test]
