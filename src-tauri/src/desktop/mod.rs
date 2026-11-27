@@ -2442,6 +2442,9 @@ mod tests {
             proc_start_ns: None,
             transcript_path: None,
             updated_at_ms: 0,
+            model: None,
+            capabilities: Vec::new(),
+            status_note: None,
         }
     }
 
