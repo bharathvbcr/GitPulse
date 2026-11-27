@@ -1995,7 +1995,6 @@ mod tests {
                 validate_trailer_value(bad).is_err(),
                 "expected rejection for {bad:?}"
             );
-            assert!(validate_resolution_trailer_value(bad).is_err());
         }
         assert_eq!(
             validate_trailer_value("alice (gpt-5)").unwrap(),

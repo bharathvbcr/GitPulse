@@ -22,7 +22,6 @@
 //! [`plan_apply`] refuses a change that is not currently offered.
 
 use super::{config_true, IndexReadState, RepoTuningReport};
-use crate::engine::git_reader::ConfigScope;
 use serde::{Deserialize, Serialize};
 
 /// `core.fsmonitor` slowed `git status` 1.29-1.73x below ~10k tracked files and

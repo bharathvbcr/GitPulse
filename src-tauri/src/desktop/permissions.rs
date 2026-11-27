@@ -600,7 +600,9 @@ pub(crate) fn system_settings_uri(pane: &str) -> Result<&'static str, String> {
 }
 
 #[tauri::command(async)]
-pub fn cmd_system_permissions_status(app: tauri::AppHandle) -> SystemPermissionsSnapshot {
+pub fn cmd_system_permissions_status<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+) -> SystemPermissionsSnapshot {
     SystemPermissionsSnapshot {
         os: std::env::consts::OS.to_string(),
         bundle: probe_bundle(&app),
