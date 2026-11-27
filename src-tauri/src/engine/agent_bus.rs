@@ -140,7 +140,10 @@ struct PeersState {
 pub struct ReconciledPeer {
     #[serde(flatten)]
     pub record: PeerRecord,
-    /// `"live"` | `"resumable"` | `"exited"` | `"unknown"`
+    /// `"live"` | `"dormant"` | `"resumable"` | `"exited"` | `"unknown"`. `dormant` is an
+    /// Antigravity IDE conversation whose IDE process is up but which holds no presence lock of its
+    /// own and was last active longer ago than [`IDE_ACTIVE_WINDOW_MS`]: reachable on the next
+    /// human turn, never woken, and never a fan-out target.
     pub liveness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub liveness_reason: Option<String>,
@@ -426,7 +429,7 @@ fn scan_worktree_overlays_within(
     out
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1878,6 +1881,16 @@ fn load_messages_for_write(
     Ok(state)
 }
 
+/// Whether a row of this kind ends the ask it answers on its thread: a reply, an answer, a
+/// typed result (the work the ask requested is done) or a withdrawal. One list for what the
+/// eviction pins as open and what the thread listing calls open.
+fn closes_open_ask(kind: &str) -> bool {
+    matches!(
+        kind,
+        "reply" | "answer" | "result" | "withdraw" | "withdrawn"
+    )
+}
+
 /// Seqs of the rows an eviction must keep while it can: open asks (newest
 /// `MAX_PINNED_OPEN_ASKS`) and unread direct messages younger than the mailbox's pending
 /// TTL (newest `MAX_PINNED_UNREAD_PER_RECIPIENT` per recipient, newest
@@ -1891,10 +1904,7 @@ fn pinned_message_seqs(messages: &[AgentBusMessage], now_ms: u64) -> BTreeSet<u6
             .unwrap_or_else(|| format!("msg-{}", existing.seq));
         if existing.kind == "ask" {
             open_ask_seq_by_thread.insert(key, existing.seq);
-        } else if matches!(
-            existing.kind.as_str(),
-            "reply" | "answer" | "withdraw" | "withdrawn"
-        ) {
+        } else if closes_open_ask(&existing.kind) {
             open_ask_seq_by_thread.remove(&key);
         }
     }
@@ -2253,6 +2263,18 @@ pub(crate) fn is_antigravity_presence_locked(homes: &[PathBuf], session_id: &str
         let _ = (homes, session_id);
         false
     }
+}
+
+/// How recently an Antigravity IDE conversation must have been active to count as live when it
+/// holds no presence lock of its own: the mailbox's pending lifetime, since a message deposited
+/// for it expires after the same time.
+pub(crate) const IDE_ACTIVE_WINDOW_MS: u64 = crate::agent_mailbox::PENDING_TTL.as_secs() * 1000;
+
+/// Whether an IDE conversation last updated at `updated_at_ms` is inside [`IDE_ACTIVE_WINDOW_MS`].
+/// Every conversation of one IDE window records the IDE's one language-server pid, so that pid's
+/// liveness says nothing about an individual conversation.
+pub(crate) fn ide_recently_active(updated_at_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(updated_at_ms) < IDE_ACTIVE_WINDOW_MS
 }
 
 /// A record untouched this long, and provably dead, is dropped by the next peer write.
@@ -3203,7 +3225,25 @@ pub(crate) fn list_reconciled_peers_with_tree(
             }
         }
 
-        let (liveness, liveness_reason) = if is_alive {
+        // An IDE conversation shares the IDE's pid with all its siblings, so a live pid proves
+        // nothing about it: only its own presence lock, or recent activity, does.
+        let dormant_ide = is_alive
+            && providers_match(&peer.provider, "agy")
+            && peer.surface == "ide"
+            && !ide_recently_active(peer.updated_at_ms, now_epoch_ms())
+            && !sid_lower
+                .as_deref()
+                .is_some_and(|s| is_antigravity_presence_locked(agy_homes, s));
+        let (liveness, liveness_reason) = if dormant_ide {
+            let idle_ms = now_epoch_ms().saturating_sub(peer.updated_at_ms);
+            (
+                "dormant".to_string(),
+                Some(format!(
+                    "last active {} ago; reachable on the next human turn",
+                    age_label(idle_ms)
+                )),
+            )
+        } else if is_alive {
             ("live".to_string(), None)
         } else if let Some(why) = unknown_reason {
             peer.turn_state = "unknown".to_string();
@@ -3444,6 +3484,33 @@ pub(crate) fn resolve_target_from_list(
         });
     }
 
+    // A dormant IDE conversation is only a fallback: it never competes with a live peer above,
+    // and a selector that matches several of them stays ambiguous instead of picking one.
+    for exact in [true, false] {
+        let dormant: Vec<ReconciledPeer> = peers
+            .iter()
+            .filter(|p| {
+                p.liveness == "dormant"
+                    && if exact {
+                        exact_matches(p)
+                    } else {
+                        selector_matches(p)
+                    }
+            })
+            .cloned()
+            .collect();
+        match dormant.len() {
+            0 => {}
+            1 => return Ok(dormant.into_iter().next().unwrap()),
+            _ => {
+                return Err(PeerResolutionError::AmbiguousPeer {
+                    target: clean.to_string(),
+                    candidates: dormant,
+                })
+            }
+        }
+    }
+
     // Fall back to resumable conversations so `gitpulse_agent_send` can report
     // `delivery_outcome: "requires_resume"` instead of losing track of an exited peer.
     let resumable_exact: Vec<ReconciledPeer> = peers
@@ -3679,10 +3746,10 @@ pub fn list_inbox_threads(
                             ask_title = Some(q.to_string());
                         }
                     }
-                } else if msg.kind == "reply" || msg.kind == "answer" {
-                    status = "answered".to_string();
                 } else if msg.kind == "withdraw" || msg.kind == "withdrawn" {
                     status = "withdrawn".to_string();
+                } else if closes_open_ask(&msg.kind) {
+                    status = "answered".to_string();
                 }
             }
 
@@ -5068,6 +5135,181 @@ mod tests {
         assert_eq!(r_exited.liveness, "exited");
     }
 
+    /// Registers an Antigravity IDE conversation whose record carries the IDE's pid, the shape
+    /// every conversation of one IDE window has.
+    fn ide_conversation(anchor: &str, sid: &str) {
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "agy".into(),
+                surface: "ide".into(),
+                provider_session_id: Some(sid.into()),
+                worktree_path: anchor.into(),
+                pid: Some(40908),
+                proc_start_ns: Some(1),
+                turn_state: Some("idle".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    /// Rewrites the record of `sid` as last updated `age_ms` ago, after every registration: a
+    /// peer write prunes old records that are provably dead.
+    fn age_conversation(anchor: &str, sid: &str, age_ms: u64) {
+        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let path = lanes_dir.join(PEERS_FILE);
+        let mut state: PeersState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for peer in &mut state.peers {
+            if peer.provider_session_id.as_deref() == Some(sid) {
+                peer.updated_at_ms = now_epoch_ms() - age_ms;
+            }
+        }
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+
+    fn reconcile_with_live_pid(anchor: &str, homes: &[PathBuf]) -> Vec<ReconciledPeer> {
+        list_reconciled_peers_with(
+            anchor,
+            homes,
+            &|_pid, _birth| crate::workbench::process_birth::Liveness::Alive,
+            &|_prov, _sid| false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn an_ide_conversation_sharing_the_live_ide_pid_is_dormant_unless_locked_or_recent() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let agy_home = tempfile::tempdir().unwrap();
+        let presence_dir = agy_home.path().join("presence");
+        fs::create_dir_all(&presence_dir).unwrap();
+        let (stale, recent, locked) = (
+            "aaaaaaaa-1111-4222-8333-444444444441",
+            "aaaaaaaa-1111-4222-8333-444444444442",
+            "aaaaaaaa-1111-4222-8333-444444444443",
+        );
+        let fifty_hours = 50 * 60 * 60 * 1000;
+        for sid in [stale, recent, locked] {
+            ide_conversation(anchor, sid);
+        }
+        age_conversation(anchor, stale, fifty_hours);
+        age_conversation(anchor, recent, 10 * 60 * 1000);
+        age_conversation(anchor, locked, fifty_hours);
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(presence_dir.join(format!("{locked}.lock")))
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            assert_eq!(
+                unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+                0
+            );
+        }
+
+        let peers = reconcile_with_live_pid(anchor, &[agy_home.path().to_path_buf()]);
+        let liveness = |sid: &str| {
+            peers
+                .iter()
+                .find(|p| p.record.provider_session_id.as_deref() == Some(sid))
+                .map(|p| p.liveness.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(liveness(stale), "dormant", "{peers:?}");
+        assert_eq!(liveness(recent), "live", "{peers:?}");
+        assert_eq!(
+            liveness(locked),
+            if cfg!(unix) { "live" } else { "dormant" },
+            "its own presence lock keeps a conversation live: {peers:?}"
+        );
+        let dormant = peers
+            .iter()
+            .find(|p| p.record.provider_session_id.as_deref() == Some(stale))
+            .unwrap();
+        assert!(
+            dormant
+                .liveness_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("next human turn")),
+            "{dormant:?}"
+        );
+        drop(lock_file);
+    }
+
+    #[test]
+    fn a_terminal_agy_session_with_a_live_pid_is_not_made_dormant_by_age() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let sid = "aaaaaaaa-1111-4222-8333-444444444450";
+        upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "agy".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(sid.into()),
+                worktree_path: anchor.into(),
+                pid: Some(40909),
+                proc_start_ns: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (_repo, lanes_dir) = lanes_dir_for_repo(anchor).unwrap();
+        let path = lanes_dir.join(PEERS_FILE);
+        let mut state: PeersState = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        state.peers[0].updated_at_ms = now_epoch_ms() - 50 * 60 * 60 * 1000;
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        let peers = reconcile_with_live_pid(anchor, &[]);
+        assert_eq!(peers[0].liveness, "live", "{peers:?}");
+    }
+
+    #[test]
+    fn a_selector_prefers_a_live_peer_to_dormant_ones_and_never_fans_out_to_them() {
+        let list = vec![
+            reconciled("agy:live", "agy", "live", None),
+            reconciled("agy:dormant-1", "agy", "dormant", None),
+            reconciled("agy:dormant-2", "agy", "dormant", None),
+        ];
+        let single = resolve_target_from_list(&list, "agy").expect("the live peer wins");
+        assert_eq!(single.record.peer_id, "agy:live");
+        let fanned = resolve_provider_class(&list, "provider:agy", "claude:x").unwrap();
+        assert_eq!(
+            fanned
+                .iter()
+                .map(|p| p.record.peer_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["agy:live"]
+        );
+
+        let only_dormant = &list[1..];
+        assert!(
+            matches!(
+                resolve_target_from_list(only_dormant, "agy"),
+                Err(PeerResolutionError::AmbiguousPeer { .. })
+            ),
+            "several dormant matches stay ambiguous"
+        );
+        assert_eq!(
+            resolve_target_from_list(&only_dormant[..1], "agy")
+                .expect("a lone dormant peer is still reachable")
+                .record
+                .peer_id,
+            "agy:dormant-1"
+        );
+        assert!(matches!(
+            resolve_provider_class(only_dormant, "provider:agy", "claude:x"),
+            Err(PeerResolutionError::NoLiveProviderPeers { .. })
+        ));
+    }
+
     /// The lock that serializes two runs of one hook is held against a second
     /// taker until it is dropped, on every platform. Off unix it was a no-op
     /// that returned at once, so two registrations of the worktree hook raced
@@ -5831,6 +6073,29 @@ mod tests {
             "the next oldest ordinary row goes after it"
         );
         assert!(kept.contains(&4));
+    }
+
+    #[test]
+    fn a_result_on_the_thread_closes_the_ask_so_it_is_no_longer_pinned_as_open() {
+        let now = now_epoch_ms();
+        let threaded = |seq: u64, kind: &str, thread: &str| {
+            let mut row = bus_row(seq, None, now, format!("{kind} {seq}"));
+            row.kind = kind.to_string();
+            row.thread_key = Some(thread.to_string());
+            row
+        };
+        let rows = vec![
+            threaded(1, "ask", "t-done"),
+            threaded(2, "result", "t-done"),
+            threaded(3, "ask", "t-open"),
+            threaded(4, "note", "t-open"),
+        ];
+        let pinned = pinned_message_seqs(&rows, now);
+        assert!(!pinned.contains(&1), "a result closes the ask: {pinned:?}");
+        assert!(
+            pinned.contains(&3),
+            "an unanswered ask stays pinned: {pinned:?}"
+        );
     }
 
     #[test]
