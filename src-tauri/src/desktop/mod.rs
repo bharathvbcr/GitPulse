@@ -803,16 +803,7 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 .map(|s| s.inner().clone()),
             msg.as_ref(),
         ) {
-            let formatted = crate::hooks::deliver::format_peer_xml(
-                msg_id,
-                &m.from_agent,
-                "peer",
-                m.branch.as_deref().unwrap_or(""),
-                m.thread_key.as_deref().unwrap_or(""),
-                m.hop.unwrap_or(1),
-                m.max_hops.unwrap_or(6),
-                &m.body,
-            );
+            let formatted = managed_peer_xml(msg_id, m, &peer.record.peer_id);
             let req_id: String = msg_id
                 .chars()
                 .map(|c| {
@@ -1094,6 +1085,26 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
         }
         other => Err(format!("unsupported spawn surface '{other}'")),
     }
+}
+
+/// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
+/// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
+fn managed_peer_xml(
+    msg_id: &str,
+    m: &crate::engine::agent_bus::AgentBusMessage,
+    to_peer: &str,
+) -> String {
+    crate::hooks::deliver::format_peer_xml_to(
+        msg_id,
+        &m.from_agent,
+        "peer",
+        m.branch.as_deref().unwrap_or(""),
+        m.thread_key.as_deref().unwrap_or(""),
+        m.hop.unwrap_or(1),
+        m.max_hops.unwrap_or(6),
+        Some(to_peer),
+        &m.body,
+    )
 }
 
 /// What a launch that found this app already running is asking for.
@@ -1790,6 +1801,27 @@ pub fn cmd_exit_request_answer(app: AppHandle, answer: exit::ExitAnswer) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_managed_delivery_names_the_recipient_peer() {
+        let m = crate::engine::agent_bus::AgentBusMessage {
+            seq: 1,
+            from_agent: "claude:sender".into(),
+            to_agent: Some("managed:run_1".into()),
+            kind: "ask".into(),
+            body: "hello".into(),
+            branch: Some("main".into()),
+            created_at_ms: 1,
+            thread_key: None,
+            msg_id: Some("m-1".into()),
+            read_by: vec![],
+            hop: Some(1),
+            max_hops: Some(6),
+        };
+        let xml = managed_peer_xml("m-1", &m, "managed:run_1");
+        assert!(xml.contains(" to=\"managed:run_1\""), "{xml}");
+        assert!(xml.contains("from_peer=\"managed:run_1\" and in_reply_to=\"m-1\""), "{xml}");
+    }
 
     #[test]
     fn navigation_is_limited_to_the_app_origin() {
