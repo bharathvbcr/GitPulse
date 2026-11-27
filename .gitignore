@@ -20,6 +20,7 @@ htmlcov/
 .nyc_output/
 lcov.info
 *.profraw
+src-tauri/*.profraw
 *.profdata
 .env
 .env.*
@@ -285,6 +286,7 @@ dump/
 *_results.txt
 *_log.txt
 *_output.txt
+transcript-*.txt
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

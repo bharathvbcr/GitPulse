@@ -17,7 +17,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(336 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(379 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -676,10 +676,10 @@ nothing typed there reaches Waylode.
 
 Waylode Primary (`main`) includes an opt-in remote mobile control plane that is **off by default** and has zero Waylode-operated backend servers:
 
-- **Mandatory Noise `IK` E2EE + Ed25519 signing:** `apps/mobile/src/transport/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext and sign every relay HTTP/WebSocket request with per-device Ed25519 headers (`X-GitPulse-Device`, `X-GitPulse-Ts`, `X-GitPulse-Nonce`, `X-GitPulse-Sig`). There is no plaintext WebSocket transport fallback on remote relays.
+- **Mandatory Noise `IK` E2EE + Ed25519 signing:** `apps/mobile/src/client/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext and sign every relay HTTP/WebSocket request with per-device Ed25519 headers (`X-GitPulse-Device`, `X-GitPulse-Ts`, `X-GitPulse-Nonce`, `X-GitPulse-Sig`). There is no plaintext WebSocket transport fallback on remote relays.
 - **Desktop Stream Binding (`src-tauri/src/remote/tunnel.rs`):** The desktop remote tunnel checks `frame.stream_id == self.stream_id()` on incoming encrypted tunnel frames and fails closed on mismatched or replayed stream identifiers.
 - **Loopback-Only Cleartext URL Guard:** Both desktop remote clients and mobile/core relay clients enforce `https://` / `wss://` for any non-loopback host, admitting cleartext `http://` / `ws://` strictly for local loopback testing (`127.0.0.1`, `localhost`, `[::1]`).
-- **Two-Key Mobile Hardware Isolation:** Non-exportable P-256 hardware approval/steering keys reside in iOS Secure Enclave / Android StrongBox requiring biometric verification, while Ed25519/X25519 identity keys stay in native Keychain/Keystore behind `src-tauri/crates/waylode-protocol` UniFFI bindings so raw private key bytes never cross the JS bridge. See [apps/mobile/README.md](../apps/mobile/README.md).
+- **Two-Key Mobile Hardware Isolation (Planned / Unshipped Native Binding):** The design places non-exportable P-256 hardware approval/steering keys in iOS Secure Enclave / Android StrongBox requiring biometric verification, and Ed25519/X25519 identity keys in native Keychain/Keystore behind `src-tauri/crates/waylode-protocol`. Native UniFFI/JNI bindings and `wayloded --relay` runtime wiring remain unshipped and gated off in the current build (the mobile app tests run against JS transport/keystore mocks). See [apps/mobile/README.md](../apps/mobile/README.md).
 
 ---
 
