@@ -482,6 +482,32 @@ pub(crate) struct ClaimedEnvelope {
     pub(crate) human_verified: bool,
 }
 
+/// Most expired-delivery records held at once.
+const MAX_EXPIRED_NOTICES: usize = 64;
+/// How long an expired-delivery record waits for a caller that can tell the sender.
+const EXPIRED_NOTICE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A peer message that was deleted unread because it outlived [`PENDING_TTL`]: what the sender
+/// needs to be told. The provenance sidecar supplied it, so it is the sender's own claim and the
+/// fields are checked before use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ExpiredPeerNotice {
+    /// The recipient's session (the mailbox directory the message sat in).
+    pub session: String,
+    pub msg_id: String,
+    pub from_peer: String,
+    pub thread_key: String,
+    pub repo_root: String,
+    pub hop: u32,
+    pub max_hops: u32,
+}
+
+impl ExpiredPeerNotice {
+    fn file_name(&self) -> String {
+        format!("{}.{}.json", self.session, self.msg_id)
+    }
+}
+
 /// Where one deposited message stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Delivery {
@@ -1105,11 +1131,120 @@ impl Mailbox {
                 continue;
             };
             if age(now, modified) > ttl && std::fs::remove_file(dir.join(&name)).is_ok() {
-                if let Some((_, _, id)) = parse_message_name(&name) {
+                if let Some((kind, _, id)) = parse_message_name(&name) {
+                    if kind == 'p' {
+                        self.record_expired_peer(session_uuid, id, now);
+                    }
                     self.remove_provenance(session_uuid, id);
                 }
             }
         }
+    }
+
+    /// Directory of the expired-delivery records, beside the session directories (it is not a
+    /// session: its name is not a session key).
+    fn expired_dir(&self) -> PathBuf {
+        self.root.join(".expired")
+    }
+
+    /// Notes that a pending peer message was deleted unread, so the sender can be told. Only a
+    /// peer message has a sender to tell; one with no readable provenance is dropped as before.
+    /// The record name is the session and the request id, so recording one message twice leaves
+    /// one record, and the number of records is capped: past it the notice is skipped (and
+    /// logged), never the sweep.
+    fn record_expired_peer(&self, session_uuid: &str, request_id: &str, now: SystemTime) {
+        let Ok(EnvelopeProvenance::PeerAgent {
+            msg_id,
+            from_peer,
+            thread_key,
+            hop,
+            max_hops,
+            repo_root,
+            ..
+        }) = self.read_provenance(session_uuid, request_id)
+        else {
+            return;
+        };
+        let notice = ExpiredPeerNotice {
+            session: session_uuid.to_string(),
+            msg_id,
+            from_peer,
+            thread_key,
+            repo_root,
+            hop,
+            max_hops,
+        };
+        let dir = self.expired_dir();
+        if private_dir(&dir).is_err() {
+            return;
+        }
+        let target = dir.join(notice.file_name());
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return;
+        }
+        if regular_files(&dir).len() >= MAX_EXPIRED_NOTICES {
+            log::warn!(target: "mailbox", "expired-delivery records are full; the sender of an expired message is not told");
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(&notice) else {
+            return;
+        };
+        let temp = dir.join(format!(".tmp-{}-{:08x}", std::process::id(), nonce(now)));
+        if write_private(&temp, &bytes).is_err() {
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        if crate::fs_entry::rename_noreplace(&temp, &target).is_err() {
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+
+    /// Deletes what has outlived its time in every session, so a message nobody has touched since
+    /// it was deposited still expires (and is recorded by [`record_expired_peer`]). Best effort.
+    pub(crate) fn sweep_expired(&self, now: SystemTime) {
+        if let Ok(_root_lock) = self.lock_root() {
+            self.prune_sessions(now);
+        }
+    }
+
+    /// The peer messages that expired unread and whose sender has not been told yet, oldest
+    /// first, at most [`MAX_EXPIRED_NOTICES`]. A record nobody settled within
+    /// [`EXPIRED_NOTICE_TTL`], or one that no longer parses, is deleted rather than kept forever.
+    pub(crate) fn expired_peer_notices(&self, now: SystemTime) -> Vec<ExpiredPeerNotice> {
+        let dir = self.expired_dir();
+        let mut files = regular_files(&dir);
+        files.retain(|(name, _)| name.ends_with(".json"));
+        files.sort_by_key(|(_, modified)| *modified);
+        let mut out = Vec::new();
+        for (name, modified) in files.into_iter().take(MAX_EXPIRED_NOTICES) {
+            let path = dir.join(&name);
+            if age(now, modified) > EXPIRED_NOTICE_TTL {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            let parsed = std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.len() <= MAX_META_BYTES)
+                .and_then(|_| std::fs::read_to_string(&path).ok())
+                .and_then(|text| serde_json::from_str::<ExpiredPeerNotice>(&text).ok())
+                .filter(|n| {
+                    session_key(&n.session).is_ok()
+                        && valid_request_id(&n.msg_id)
+                        && n.file_name() == name
+                });
+            match parsed {
+                Some(notice) => out.push(notice),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        out
+    }
+
+    /// Forgets one expired-delivery record once its sender has been told.
+    pub(crate) fn settle_expired_peer_notice(&self, notice: &ExpiredPeerNotice) {
+        let _ = std::fs::remove_file(self.expired_dir().join(notice.file_name()));
     }
 
     /// The creation stamp for the next envelope of a session: the caller's clock, but strictly

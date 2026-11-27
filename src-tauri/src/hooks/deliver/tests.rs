@@ -594,9 +594,20 @@ fn a_peer_message_names_the_readers_own_peer_id_and_tells_it_to_reply_as_that_pe
 #[test]
 fn the_recipient_attribute_is_escaped_and_absent_without_a_recipient() {
     let hostile = format_peer_xml_to(
-        "m", "claude:a", "claude", "main", "", 1, 2, Some("x\" onload=\"<y>"), "b",
+        "m",
+        "claude:a",
+        "claude",
+        "main",
+        "",
+        1,
+        2,
+        Some("x\" onload=\"<y>"),
+        "b",
     );
-    assert!(hostile.contains(" to=\"x&quot; onload=&quot;&lt;y&gt;\""), "{hostile}");
+    assert!(
+        hostile.contains(" to=\"x&quot; onload=&quot;&lt;y&gt;\""),
+        "{hostile}"
+    );
     assert!(!hostile.contains("onload=\"<y>"), "{hostile}");
 
     let legacy = format_peer_xml("m", "claude:a", "claude", "main", "", 1, 2, "b");

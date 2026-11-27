@@ -1531,6 +1531,21 @@ tool_args! {
             64,
             256,
         ),
+        model: Option<String> = Spec::bytes(
+            "Model this peer runs on, shown to other peers (at most 64 bytes; an empty string clears it). Registering again updates it",
+            0,
+            64,
+        ),
+        capabilities: Option<Vec<String>> = Spec::bytes_array(
+            "Short capability tokens other peers can filter by (a-z, 0-9, '-', '_', '.', ':', '/', '+'; at most 16 tokens of 32 bytes; an empty list clears them). Registering again replaces them",
+            16,
+            32,
+        ),
+        status_note: Option<String> = Spec::bytes(
+            "One line on what this peer is doing, shown to other peers (cut to 280 characters; an empty string clears it). Register again to update it",
+            0,
+            1120,
+        ),
     }
 }
 
@@ -1543,6 +1558,89 @@ tool_args! {
         ),
         include_exited: Option<bool> = Spec::flag(
             "Include exited non-resumable peers in addition to live and resumable sessions (default false)",
+        ),
+        capability: Option<String> = Spec::bytes(
+            "Optional capability filter: only peers that advertised this capability token through waylode_agent_register",
+            1,
+            32,
+        ),
+    }
+}
+
+/// Output schema of `waylode_agent_status`, built in parts: one `json!` for the whole shape
+/// exceeds the macro's recursion limit.
+fn agent_status_output_schema() -> Value {
+    let recipient = json!({
+        "type": "object",
+        "properties": {
+            "peer_id": { "type": "string" },
+            "session_id": { "type": ["string", "null"] },
+            "read": { "type": "boolean" },
+            "mailbox": {
+                "type": "string",
+                "enum": ["pending", "claimed", "absent", "expired", "no_session", "unavailable"]
+            }
+        },
+        "required": ["peer_id", "session_id", "read", "mailbox"]
+    });
+    let message = json!({
+        "type": "object",
+        "properties": {
+            "seq": { "type": "integer", "minimum": 1 },
+            "msg_id": { "type": "string" },
+            "kind": { "type": "string" },
+            "from": { "type": "string" },
+            "to": { "type": ["string", "null"] },
+            "broadcast": { "type": "boolean" },
+            "thread_key": { "type": ["string", "null"] },
+            "hop": { "type": ["integer", "null"], "minimum": 0 },
+            "max_hops": { "type": ["integer", "null"], "minimum": 0 },
+            "auto_wake_suppressed": { "type": "boolean" },
+            "created_at_ms": { "type": "integer", "minimum": 0 },
+            "read_by": { "type": "array", "items": { "type": "string" } },
+            "recipients": { "type": "array", "items": recipient },
+            "delivery_expired": { "type": ["object", "null"] }
+        },
+        "required": [
+            "seq", "msg_id", "kind", "from", "to", "broadcast", "thread_key", "hop",
+            "max_hops", "auto_wake_suppressed", "created_at_ms", "read_by",
+            "recipients", "delivery_expired"
+        ]
+    });
+    json!({
+        "type": "object",
+        "properties": {
+            "ok": { "type": "boolean" },
+            "repo_path": { "type": "string" },
+            "msg_id": { "type": ["string", "null"] },
+            "thread_key": { "type": ["string", "null"] },
+            "for_peer": { "type": ["string", "null"] },
+            "total": { "type": "integer", "minimum": 0 },
+            "shown": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "messages": { "type": "array", "items": message }
+        },
+        "required": ["ok", "repo_path", "total", "shown", "truncated", "messages"]
+    })
+}
+
+tool_args! {
+    pub(crate) struct AgentStatusArgs {
+        repo_path: String = repo_spec(),
+        msg_id: Option<String> = Spec::bytes(
+            "The msg_id of a sent message to report on (pass this or thread_key)",
+            1,
+            64,
+        ),
+        thread_key: Option<String> = Spec::bytes(
+            "Report on every retained message of this thread (pass this or msg_id)",
+            1,
+            80,
+        ),
+        for_peer: Option<String> = Spec::bytes(
+            "Optional recipient filter: peer_id, role, or session id of one recipient",
+            1,
+            128,
         ),
     }
 }
@@ -3485,10 +3583,43 @@ fn build_tools() -> Vec<Value> {
                     "ok": { "type": "boolean" },
                     "repo_path": { "type": "string" },
                     "total": { "type": "integer", "minimum": 0 },
-                    "peers": { "type": "array" }
+                    "peers": { "type": "array" },
+                    "discovery": {
+                        "type": "object",
+                        "description": "Why the list is what it is: per-provider counts of hook-registered and scan-only peers, whether the Antigravity plugin is staged, and hints for an empty answer",
+                        "properties": {
+                            "known_peers": { "type": "integer", "minimum": 0 },
+                            "returned": { "type": "integer", "minimum": 0 },
+                            "exited_hidden": { "type": "integer", "minimum": 0 },
+                            "providers": { "type": "object" },
+                            "antigravity_plugin": {
+                                "type": "object",
+                                "properties": {
+                                    "staged": { "type": "boolean" },
+                                    "plugin_dir": { "type": "string" },
+                                    "marker_present": { "type": "boolean" },
+                                    "hooks_present": { "type": "boolean" }
+                                },
+                                "required": ["staged", "plugin_dir", "marker_present", "hooks_present"]
+                            },
+                            "hints": { "type": "array", "items": { "type": "string" } }
+                        },
+                        "required": [
+                            "known_peers", "returned", "exited_hidden", "providers",
+                            "antigravity_plugin", "hints"
+                        ]
+                    }
                 },
-                "required": ["ok", "repo_path", "total", "peers"]
+                "required": ["ok", "repo_path", "total", "peers", "discovery"]
             }),
+        ),
+        tool(
+            "waylode_agent_status",
+            "Delivery receipts for sent peer messages",
+            "Read-only (readOnlyHint: true) receipts for messages sent over A2A, by msg_id or thread_key: per bus message and recipient, the bus seq, kind, sender, recipient, hop and max_hops, who has read it, where the recipient session's mailbox holds it (pending, claimed, absent, or expired), and any delivery_expired notice",
+            AgentStatusArgs::properties(),
+            &AgentStatusArgs::required(),
+            agent_status_output_schema(),
         ),
         mutating_tool(
             "waylode_agent_deregister",
@@ -4287,7 +4418,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (77 canonical tools by default: 66 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (78 canonical tools by default: 67 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -6049,6 +6180,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_agent_send" => a2a::handle_agent_send(parse(name, arguments)?),
         "waylode_agent_inbox" => a2a::handle_agent_inbox(parse(name, arguments)?),
         "waylode_agent_peek" => a2a::handle_agent_peek(parse(name, arguments)?),
+        "waylode_agent_status" => a2a::handle_agent_status(parse(name, arguments)?),
         "waylode_agent_wait" => a2a::handle_agent_wait(parse(name, arguments)?),
         "waylode_worktree_radar" => {
             let a: RepoArgs = parse(name, arguments)?;
@@ -10128,6 +10260,14 @@ mod tests {
             &mut validated,
         );
         call_writer(
+            "waylode_agent_status",
+            json!({
+                "repo_path": wt_repo,
+                "thread_key": "schema-a2a-thread",
+            }),
+            &mut validated,
+        );
+        call_writer(
             "waylode_agent_inbox",
             json!({
                 "repo_path": wt_repo,
@@ -13938,6 +14078,7 @@ mod tests {
             ("waylode_kickoff_agent", KickoffAgentArgs),
             ("waylode_agent_register", AgentRegisterArgs),
             ("waylode_agent_peers", AgentPeersArgs),
+            ("waylode_agent_status", AgentStatusArgs),
             ("waylode_agent_deregister", AgentDeregisterArgs),
             ("waylode_agent_send", AgentSendArgs),
             ("waylode_agent_inbox", AgentInboxArgs),
@@ -14083,6 +14224,7 @@ mod tests {
                 ("waylode_kickoff_agent", KickoffAgentArgs),
                 ("waylode_agent_register", AgentRegisterArgs),
                 ("waylode_agent_peers", AgentPeersArgs),
+                ("waylode_agent_status", AgentStatusArgs),
                 ("waylode_agent_deregister", AgentDeregisterArgs),
                 ("waylode_agent_send", AgentSendArgs),
                 ("waylode_agent_inbox", AgentInboxArgs),

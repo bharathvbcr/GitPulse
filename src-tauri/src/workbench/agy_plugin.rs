@@ -738,6 +738,54 @@ pub(crate) fn sync_under_home(
     Ok(())
 }
 
+/// Whether Waylode's Antigravity plugin is staged, read without touching the disk's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedPluginStatus {
+    /// The producer marker, the hooks file and the plugin manifest are all present as regular files.
+    pub staged: bool,
+    pub plugin_dir: String,
+    pub marker_present: bool,
+    pub hooks_present: bool,
+}
+
+/// `~/.gemini/config/plugins/waylode` under `home_root`, checked with `symlink_metadata` only:
+/// a symlink does not count as a staged file, and nothing is created or changed.
+pub(crate) fn staged_plugin_status_under_home(home_root: &Path) -> StagedPluginStatus {
+    let plugin_dir = home_root
+        .join(".gemini")
+        .join("config")
+        .join("plugins")
+        .join("waylode");
+    let regular = |name: &str| {
+        std::fs::symlink_metadata(plugin_dir.join(name))
+            .is_ok_and(|meta| meta.file_type().is_file())
+    };
+    #[cfg(unix)]
+    let marker_present = regular(PRODUCER_MARKER);
+    #[cfg(not(unix))]
+    let marker_present = regular(".waylode-managed");
+    let hooks_present = regular("hooks.json");
+    StagedPluginStatus {
+        staged: marker_present && hooks_present && regular("plugin.json"),
+        plugin_dir: plugin_dir.to_string_lossy().into_owned(),
+        marker_present,
+        hooks_present,
+    }
+}
+
+/// [`staged_plugin_status_under_home`] for the current user's home; not staged when there is none.
+pub fn staged_plugin_status() -> StagedPluginStatus {
+    match std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        Some(home) => staged_plugin_status_under_home(Path::new(&home)),
+        None => StagedPluginStatus {
+            staged: false,
+            plugin_dir: String::new(),
+            marker_present: false,
+            hooks_present: false,
+        },
+    }
+}
+
 /// Applies the user's current `session_alerts` preference (`enabled && configure_agents`)
 /// to `~/.gemini/config/plugins/waylode` on Unix hosts.
 #[cfg(unix)]
@@ -810,6 +858,48 @@ mod tests {
         std::fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         p
+    }
+
+    #[test]
+    fn staged_status_reads_the_plugin_dir_without_writing_and_ignores_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Nothing staged: not staged, and asking created nothing.
+        let before = staged_plugin_status_under_home(&home);
+        assert!(
+            !before.staged && !before.marker_present && !before.hooks_present,
+            "{before:?}"
+        );
+        assert!(
+            std::fs::read_dir(&home).unwrap().next().is_none(),
+            "the check must not create the plugin directory"
+        );
+
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).unwrap();
+        let staged = staged_plugin_status_under_home(&home);
+        assert!(
+            staged.staged && staged.marker_present && staged.hooks_present,
+            "{staged:?}"
+        );
+        assert!(
+            staged
+                .plugin_dir
+                .ends_with(".gemini/config/plugins/waylode"),
+            "{staged:?}"
+        );
+
+        // A hooks file that is a symlink does not count as staged.
+        let hooks = Path::new(&staged.plugin_dir).join("hooks.json");
+        std::fs::remove_file(&hooks).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("elsewhere.json"), &hooks).unwrap();
+        let tampered = staged_plugin_status_under_home(&home);
+        assert!(!tampered.staged && !tampered.hooks_present, "{tampered:?}");
     }
 
     #[test]

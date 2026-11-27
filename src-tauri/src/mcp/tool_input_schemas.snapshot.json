@@ -729,6 +729,12 @@
   "waylode_agent_peers": {
     "additionalProperties": false,
     "properties": {
+      "capability": {
+        "description": "x",
+        "maxLength": 32,
+        "minLength": 1,
+        "type": "string"
+      },
       "include_exited": {
         "description": "Include exited non-resumable peers in addition to live and resumable sessions (default false)",
         "type": "boolean"
@@ -765,6 +771,15 @@
         "minLength": 1,
         "type": "string"
       },
+      "capabilities": {
+        "description": "x",
+        "items": {
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
       "claimed_files": {
         "description": "Optional pre-edit file paths claimed by this peer",
         "items": {
@@ -782,6 +797,11 @@
         },
         "maxItems": 64,
         "type": "array"
+      },
+      "model": {
+        "description": "x",
+        "maxLength": 64,
+        "type": "string"
       },
       "peer_id": {
         "description": "Explicit peer identifier (defaults to <provider>:<session_or_pid>) (at most 128 UTF-8 bytes)",
@@ -828,6 +848,11 @@
         "description": "Workbench run identifier when bound to a workbench run (at most 128 UTF-8 bytes)",
         "maxLength": 128,
         "minLength": 1,
+        "type": "string"
+      },
+      "status_note": {
+        "description": "x",
+        "maxLength": 1120,
         "type": "string"
       },
       "surface": {
@@ -939,6 +964,39 @@
       "repo_path",
       "from_peer",
       "body"
+    ],
+    "type": "object"
+  },
+  "waylode_agent_status": {
+    "additionalProperties": false,
+    "properties": {
+      "for_peer": {
+        "description": "x",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "msg_id": {
+        "description": "x",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "x",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "thread_key": {
+        "description": "x",
+        "maxLength": 80,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
     ],
     "type": "object"
   },
