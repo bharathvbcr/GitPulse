@@ -1,8 +1,11 @@
 # Waylode Security Model & Policy
 
+> **Related notices:** [Privacy Notice](../PRIVACY.md) · [Telemetry Notice](../TELEMETRY.md) · [Legal Checklist](LEGAL_CHECKLIST.md) · [Third-Party Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md)
+
 Waylode is a **local-first, zero-telemetry** developer desktop application.
 Repository and task state stay in local stores. Git remotes, GitHub operations,
-optional tool installation and configured agent providers can use the network.
+optional tool installation, configured agent providers, and opt-in remote mobile
+control can use the network.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them.
 Waylode uses Manvi for policy, workbench, and agent hosting, and selected
@@ -48,7 +51,7 @@ flowchart TD
 ## 1. Core Security Guarantees
 
 ### Zero Telemetry & No Remote Phoning Home
-- Waylode has no centralized backend or analytics tracking.
+- **Waylode Primary (`main`)** has no centralized backend and collects zero analytics or product telemetry. Opt-in remote mobile control connects only to a user-configured relay over end-to-end encrypted Noise `IK` tunnels (`GPTF` v1) and `https://`/`wss://` (loopback-only cleartext for local testing). See [PRIVACY.md](../PRIVACY.md) and [TELEMETRY.md](../TELEMETRY.md).
 - Network-capable features run through user actions or explicitly enabled settings,
   including scheduled release checks, automatic task suggestions, and the
   default-on GitHub alert scan (Dependabot and code scanning via the local `gh`
@@ -668,6 +671,15 @@ is built to have no way back in:
 
 Once the page has keyboard focus it receives keystrokes, as any browser does;
 nothing typed there reaches Waylode.
+
+### Remote Control & Mobile Transport Hardening (`main`)
+
+Waylode Primary (`main`) includes an opt-in remote mobile control plane that is **off by default** and has zero Waylode-operated backend servers:
+
+- **Mandatory Noise `IK` E2EE + Ed25519 signing:** `apps/mobile/src/transport/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext and sign every relay HTTP/WebSocket request with per-device Ed25519 headers (`X-GitPulse-Device`, `X-GitPulse-Ts`, `X-GitPulse-Nonce`, `X-GitPulse-Sig`). There is no plaintext WebSocket transport fallback on remote relays.
+- **Desktop Stream Binding (`src-tauri/src/remote/tunnel.rs`):** The desktop remote tunnel checks `frame.stream_id == self.stream_id()` on incoming encrypted tunnel frames and fails closed on mismatched or replayed stream identifiers.
+- **Loopback-Only Cleartext URL Guard:** Both desktop remote clients and mobile/core relay clients enforce `https://` / `wss://` for any non-loopback host, admitting cleartext `http://` / `ws://` strictly for local loopback testing (`127.0.0.1`, `localhost`, `[::1]`).
+- **Two-Key Mobile Hardware Isolation:** Non-exportable P-256 hardware approval/steering keys reside in iOS Secure Enclave / Android StrongBox requiring biometric verification, while Ed25519/X25519 identity keys stay in native Keychain/Keystore behind `src-tauri/crates/waylode-protocol` UniFFI bindings so raw private key bytes never cross the JS bridge. See [apps/mobile/README.md](../apps/mobile/README.md).
 
 ---
 

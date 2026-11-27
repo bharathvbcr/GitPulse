@@ -1,6 +1,6 @@
 # Security
 
-Waylode is a **local-first, zero-telemetry** desktop app. It has no Waylode backend and no analytics.
+Waylode is a **local-first, zero-telemetry** desktop app. **Waylode Primary (`main`)** has no centralized Waylode backend and collects zero analytics; opt-in remote mobile control connects only to a user-configured relay over Noise `IK` E2EE and TLS/WSS (loopback-only cleartext). See also [Privacy Notice](../PRIVACY.md) and [Telemetry Notice](../TELEMETRY.md).
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them. Policy and agent hosting go through Manvi; code intelligence uses selected DevCouncil modules.
 
