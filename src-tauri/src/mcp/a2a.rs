@@ -421,6 +421,31 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     }))
 }
 
+/// Why the default peer listing leaves a peer out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HideReason {
+    Exited,
+    /// An Antigravity IDE conversation nobody is in right now.
+    Dormant,
+    /// A resumable session untouched for longer than [`agent_bus::PEER_PRUNE_AFTER_MS`].
+    StaleResumable,
+}
+
+/// Why `peer` is hidden unless the caller asks for `include_exited`, or `None` when it is listed.
+pub(crate) fn default_hide_reason(peer: &ReconciledPeer, now_ms: u64) -> Option<HideReason> {
+    match peer.liveness.as_str() {
+        "exited" => Some(HideReason::Exited),
+        "dormant" => Some(HideReason::Dormant),
+        "resumable"
+            if now_ms.saturating_sub(peer.record.updated_at_ms)
+                > agent_bus::PEER_PRUNE_AFTER_MS =>
+        {
+            Some(HideReason::StaleResumable)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -435,17 +460,16 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     // What the default listing leaves out is counted, never dropped silently: exited peers, IDE
     // conversations that are only dormant, and resumable ones untouched for over a day.
     let now_ms = agent_bus::now_epoch_ms();
-    let stale_resumable = |p: &ReconciledPeer| {
-        p.liveness == "resumable"
-            && now_ms.saturating_sub(p.record.updated_at_ms) > agent_bus::PEER_PRUNE_AFTER_MS
-    };
     let (mut dormant_hidden, mut stale_resumable_hidden) = (0usize, 0usize);
     if !include_exited {
-        dormant_hidden = peers.iter().filter(|p| p.liveness == "dormant").count();
-        stale_resumable_hidden = peers.iter().filter(|p| stale_resumable(p)).count();
-        peers.retain(|p| {
-            !matches!(p.liveness.as_str(), "exited" | "dormant") && !stale_resumable(p)
-        });
+        for peer in &peers {
+            match default_hide_reason(peer, now_ms) {
+                Some(HideReason::Dormant) => dormant_hidden += 1,
+                Some(HideReason::StaleResumable) => stale_resumable_hidden += 1,
+                Some(HideReason::Exited) | None => {}
+            }
+        }
+        peers.retain(|p| default_hide_reason(p, now_ms).is_none());
     }
     let capability = a
         .capability
@@ -1748,12 +1772,16 @@ fn expiry_notice_msg_id(msg_id: &str) -> String {
 /// only ever talks through hooks learns too. The sweep is throttled through a stamp in the mailbox
 /// root, not in memory: a hook is a new process on every call.
 pub(crate) fn settle_expired_delivery_notices(repo_path: &str) {
-    let Ok(mb) = Mailbox::at_default() else {
-        return;
-    };
+    if let Ok(mb) = Mailbox::at_default() {
+        settle_expired_delivery_notices_in(&mb, repo_path);
+    }
+}
+
+/// [`settle_expired_delivery_notices`] on a given mailbox, which the hook already holds.
+pub(crate) fn settle_expired_delivery_notices_in(mb: &Mailbox, repo_path: &str) {
     let now = SystemTime::now();
     mb.sweep_expired_throttled(now, Duration::from_millis(EXPIRY_SWEEP_EVERY_MS));
-    post_expired_delivery_notices(&mb, repo_path, now);
+    post_expired_delivery_notices(mb, repo_path, now);
 }
 
 /// The session whose mailbox should hold the notice for `from_peer`: the uuid of a
@@ -1787,6 +1815,11 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
     for notice in notices {
         if posted >= MAX_EXPIRY_NOTICES_PER_CALL {
             break;
+        }
+        // A delivery notice that itself expired unread is not worth a notice about a notice.
+        if notice.from_peer == agent_bus::DELIVERY_NOTICE_SENDER {
+            mb.settle_expired_peer_notice(&notice);
+            continue;
         }
         let repo_root = notice.repo_root.trim();
         if repo_root.is_empty()

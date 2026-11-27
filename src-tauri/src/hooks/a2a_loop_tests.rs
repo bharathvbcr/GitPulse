@@ -366,3 +366,71 @@ fn a_hook_records_the_agent_above_a_shell_not_the_shell() {
         99
     );
 }
+
+#[test]
+fn an_expiry_notice_left_in_a_senders_mailbox_never_wakes_its_stop() {
+    let serial = crate::test_support::env::env_serial();
+    let home = tempfile::tempdir().unwrap();
+    let _env = bound_env(&serial, home.path());
+    let repo = git_repo();
+    let repo_path = repo.path().to_string_lossy().into_owned();
+    register(&repo_path, "claude", CLAUDE_SID);
+    register(&repo_path, "agy", AGY_SID);
+    let (claude_id, agy_id) = peer_ids();
+    send(
+        &repo_path,
+        json!({ "from_peer": claude_id, "to_peer": agy_id, "msg_id": "silent-expiry" }),
+    );
+    let mailbox = Mailbox::at_default().unwrap();
+    let dir = mailbox.session_path(AGY_SID).unwrap();
+    let pending = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_string_lossy().starts_with("p-"))
+        .expect("the pending message file");
+    std::fs::File::options()
+        .write(true)
+        .open(pending.path())
+        .unwrap()
+        .set_modified(
+            SystemTime::now() - crate::agent_mailbox::PENDING_TTL - Duration::from_secs(120),
+        )
+        .unwrap();
+
+    crate::mcp::a2a::settle_expired_delivery_notices_in(&mailbox, &repo_path);
+    assert_eq!(
+        mailbox.pending(CLAUDE_SID),
+        1,
+        "the notice was left for the sender"
+    );
+    let stop = hook_input(HostKind::Claude, "Stop", CLAUDE_SID, &repo_path);
+    assert!(
+        matches!(deliver::run_in(&mailbox, &stop, Duration::ZERO), Ok(ref out) if out.is_silent()),
+        "a notice must not wake the sender's Stop"
+    );
+    assert_eq!(
+        mailbox.pending(CLAUDE_SID),
+        1,
+        "and it stays pending for the boundary"
+    );
+}
+
+#[test]
+fn the_recorded_agent_pid_matches_the_session_scans_caller_or_the_parent() {
+    // Whatever agent (if any) runs this test process, the walk the hook uses and the session
+    // scan's own caller resolution must agree; an always-false classifier would fail wherever an
+    // agent is above the test, and pass vacuously only where there is none.
+    let me = std::process::id();
+    let (ppid, _) = crate::sysload::procscan::parent_of(me as i32).expect("own parent");
+    let Ok(scan) = crate::sysload::procscan::observe_sessions_with_caller() else {
+        return;
+    };
+    let expected = scan.caller.map_or(ppid as u32, |caller| caller.pid as u32);
+    let walked = agent_pid_above_hook(
+        me,
+        ppid as u32,
+        &crate::sysload::procscan::parent_of,
+        &crate::sysload::procscan::is_agent_process,
+    );
+    assert_eq!(walked, expected);
+}

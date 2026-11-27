@@ -372,11 +372,7 @@ fn recognized_pool(input: &HookInput) -> Option<(WaitPool, Option<std::path::Pat
 /// `SystemSteward` never wakes an idle stopped session (waking a quiet session
 /// under host pressure would add load).
 pub(crate) fn wake_filter(prov: &EnvelopeProvenance) -> bool {
-    match prov {
-        EnvelopeProvenance::HumanConfirmed => true,
-        EnvelopeProvenance::PeerAgent { hop, max_hops, .. } => hop < max_hops,
-        EnvelopeProvenance::SystemSteward { .. } => false,
-    }
+    prov.can_wake()
 }
 
 /// The answer to an Antigravity `Stop`, which `deliver` shares with

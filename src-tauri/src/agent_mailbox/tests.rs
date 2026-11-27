@@ -2014,3 +2014,37 @@ fn a_throttled_sweep_runs_at_most_once_per_interval_whatever_the_process() {
         "and due again once the interval has passed"
     );
 }
+
+#[test]
+fn a_pending_message_at_its_hop_limit_does_not_count_as_a_reason_to_wake() {
+    let (_dir, mailbox) = {
+        let dir = tempfile::tempdir().unwrap();
+        let mailbox = Mailbox::new(dir.path().join("agent-mailbox"));
+        (dir, mailbox)
+    };
+    let now = SystemTime::now();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "at-limit",
+            "last turn",
+            peer_provenance("at-limit", 3, 3),
+            now,
+        )
+        .unwrap();
+    assert_eq!(mailbox.pending(SESSION), 1);
+    assert!(
+        !mailbox.has_pending(SESSION, now).unwrap(),
+        "an at-limit message is pending but never a reason to type a wake prompt"
+    );
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "under-limit",
+            "more to do",
+            peer_provenance("under-limit", 1, 3),
+            now,
+        )
+        .unwrap();
+    assert!(mailbox.has_pending(SESSION, now).unwrap());
+}

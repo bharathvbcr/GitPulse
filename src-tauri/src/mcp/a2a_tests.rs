@@ -3057,3 +3057,38 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
     drop(owner);
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
 }
+
+#[test]
+fn the_default_listing_hides_dormant_exited_and_day_old_resumable_peers_and_names_why() {
+    use super::a2a::{default_hide_reason, HideReason};
+    let now_ms = crate::engine::agent_bus::now_epoch_ms();
+    let day_ms = crate::engine::agent_bus::PEER_PRUNE_AFTER_MS;
+    let peer = |liveness: &str, idle_ms: u64| -> crate::engine::agent_bus::ReconciledPeer {
+        serde_json::from_value(json!({
+            "peer_id": "agy:x", "provider": "agy", "surface": "ide", "worktree_path": "/w",
+            "turn_state": "idle", "updated_at_ms": now_ms - idle_ms, "liveness": liveness,
+        }))
+        .unwrap()
+    };
+    assert_eq!(default_hide_reason(&peer("live", 0), now_ms), None);
+    assert_eq!(
+        default_hide_reason(&peer("unknown", day_ms * 3), now_ms),
+        None
+    );
+    assert_eq!(
+        default_hide_reason(&peer("dormant", 0), now_ms),
+        Some(HideReason::Dormant)
+    );
+    assert_eq!(
+        default_hide_reason(&peer("exited", 0), now_ms),
+        Some(HideReason::Exited)
+    );
+    assert_eq!(
+        default_hide_reason(&peer("resumable", day_ms - 60_000), now_ms),
+        None
+    );
+    assert_eq!(
+        default_hide_reason(&peer("resumable", day_ms + 60_000), now_ms),
+        Some(HideReason::StaleResumable)
+    );
+}
