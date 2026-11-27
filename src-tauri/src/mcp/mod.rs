@@ -48,6 +48,9 @@ mod budget;
 pub mod complete;
 pub mod devmap_parity;
 #[cfg(test)]
+mod handoff_tests;
+mod handoff_tools;
+#[cfg(test)]
 mod merge_conflicts_adv_tests;
 #[cfg(test)]
 mod merge_conflicts_tool_tests;
@@ -1614,6 +1617,79 @@ tool_args! {
 }
 
 tool_args! {
+    pub(crate) struct AgentHandoffArgs {
+        repo_path: String = repo_spec(),
+        from_peer: String = Spec::bytes("Sender peer or agent identifier handing the work off", 1, 128),
+        to_peer: String = Spec::bytes(
+            "Receiving peer selector (peer_id, provider_session_id, role, branch, or a bare provider when unambiguous)",
+            1,
+            128,
+        ),
+        title: String = Spec::bytes("One-line statement of the work being handed off", 1, 200),
+        acceptance: Option<Vec<String>> = Spec::bytes_array(
+            "What the receiver must show for the work to count as done (required: at least one criterion)",
+            crate::engine::handoff::MAX_ACCEPTANCE,
+            crate::engine::handoff::MAX_ACCEPTANCE_BYTES,
+        ),
+        files: Option<Vec<String>> = Spec::bytes_array(
+            "Repository-relative files the work concerns; with include_uncommitted, each is added to the snapshot even if untracked",
+            crate::engine::handoff::MAX_FILES,
+            crate::engine::handoff::MAX_FILE_BYTES,
+        ),
+        include_uncommitted: Option<bool> = Spec::flag(
+            "Share the sender's tracked changes plus the named files as a commit under refs/waylode/handoffs/<handoff_id>, without touching the sender's index, worktree or branch (default false)",
+        ),
+        steps: Option<Vec<String>> = Spec::bytes_array(
+            "Suggested steps for the receiver",
+            crate::engine::handoff::MAX_STEPS,
+            crate::engine::handoff::MAX_STEP_BYTES,
+        ),
+        notes: Option<String> = Spec::bytes(
+            "Free-form context for the receiver",
+            1,
+            crate::engine::handoff::MAX_NOTES_BYTES,
+        ),
+        task_id: Option<String> = Spec::bytes("Board task this handoff is for", 1, 128),
+        branch: Option<String> = Spec::bytes("Branch the work belongs on", 1, 256),
+        handoff_id: Option<String> = Spec::bytes(
+            "Optional handoff id (1-64 ASCII letters, digits, '-' or '_'; generated when omitted). A handoff id is used once",
+            1,
+            64,
+        ),
+    }
+}
+
+const HANDOFF_RESULT_STATUSES: &[&str] = &crate::engine::handoff::ResultStatus::NAMES;
+
+tool_args! {
+    pub(crate) struct AgentResultArgs {
+        repo_path: String = repo_spec(),
+        from_peer: String = Spec::bytes("Sender peer or agent identifier reporting the result", 1, 128),
+        handoff_id: String = Spec::bytes("The handoff_id this answers, from the handoff message", 1, 64),
+        status: String = Spec::one_of(
+            "How the handoff ended ('done', 'blocked', 'failed' or 'cancelled'). 'done' is accepted only with a head_oid that exists here and descends from the handoff's base_oid",
+            HANDOFF_RESULT_STATUSES,
+        ),
+        head_oid: Option<String> = Spec::bytes(
+            "Full 40 or 64 digit commit id the work ends at (required for 'done')",
+            1,
+            64,
+        ),
+        branch: Option<String> = Spec::bytes("Branch holding the work", 1, 256),
+        summary: String = Spec::bytes(
+            "What was done or why it stopped",
+            1,
+            crate::engine::handoff::MAX_SUMMARY_BYTES,
+        ),
+        evidence: Option<Vec<String>> = Spec::bytes_array(
+            "Commands run or checks made, one line each",
+            crate::engine::handoff::MAX_EVIDENCE,
+            crate::engine::handoff::MAX_EVIDENCE_BYTES,
+        ),
+    }
+}
+
+tool_args! {
     pub(crate) struct AgentInboxArgs {
         repo_path: String = repo_spec(),
         for_peer: String = Spec::bytes(
@@ -2734,7 +2810,16 @@ fn build_tools() -> Vec<Value> {
                     "status": { "type": "string" },
                     "revision": { "type": "integer" },
                     "summary_recorded": { "type": "boolean" },
-                    "repository": { "type": "object" }
+                    "repository": { "type": "object" },
+                    "delegator": {
+                        "type": "object",
+                        "description": "Present when an open handoff names this task: whether the delegating agent was told, and the error when it could not be",
+                        "properties": {
+                            "notified": { "type": "boolean" },
+                            "thread_key": { "type": "string" },
+                            "error": { "type": "string" }
+                        }
+                    }
                 },
                 "required": ["ok", "outcome", "item_id", "previous_status", "status", "revision", "summary_recorded", "repository"]
             }),
@@ -3395,6 +3480,14 @@ fn build_tools() -> Vec<Value> {
                     "worktree_path": { "type": ["string", "null"] },
                     "run_id": { "type": ["string", "null"] },
                     "thread_key": { "type": "string" },
+                    "handoff_id": { "type": "string" },
+                    "base_oid": { "type": ["string", "null"] },
+                    "started": {
+                        "type": "boolean",
+                        "description": "True only when an agent was launched by this call. False when no spawn was requested, and when the Waylode app did not answer (see warning)"
+                    },
+                    "warning": { "type": "string" },
+                    "warnings": { "type": "array", "items": { "type": "string" } },
                     "claim": {
                         "type": "object",
                         "properties": {
@@ -3549,6 +3642,56 @@ fn build_tools() -> Vec<Value> {
                     "ok", "repo_path", "msg_id", "to_peer", "liveness",
                     "delivery_outcome", "replayed", "hop", "max_hops", "truncated_in_mailbox", "message"
                 ]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_agent_handoff",
+            "Hand work to another agent with a base commit and optional uncommitted snapshot",
+            "Hand a piece of work to another peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid",
+            AgentHandoffArgs::properties(),
+            &AgentHandoffArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "handoff_id": { "type": "string" },
+                    "thread_key": { "type": "string" },
+                    "base_oid": { "type": "string" },
+                    "work_ref": { "type": ["string", "null"] },
+                    "work_oid": { "type": ["string", "null"] },
+                    "envelope": { "type": "object" },
+                    "msg_id": { "type": "string" },
+                    "to_peer": { "type": "string" },
+                    "delivery_outcome": { "type": "string" },
+                    "mailbox": { "type": "object" },
+                    "message": { "type": "object" }
+                },
+                "required": ["ok", "handoff_id", "thread_key", "base_oid", "envelope", "message"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_agent_result",
+            "Report the outcome of a handoff, verified against its base commit",
+            "Answer a handoff with a typed result (done, blocked, failed or cancelled) posted as kind 'result' in reply to the handoff message, so hop and thread carry through. A 'done' result is refused unless head_oid is a full commit id that exists in this repository and descends from the base_oid stored on the handoff row; the response reports verified and the reasons. A result never closes a board task or grants anything",
+            AgentResultArgs::properties(),
+            &AgentResultArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "handoff_id": { "type": "string" },
+                    "verified": { "type": "boolean" },
+                    "reasons": { "type": "array", "items": { "type": "string" } },
+                    "envelope": { "type": "object" },
+                    "msg_id": { "type": "string" },
+                    "to_peer": { "type": "string" },
+                    "delivery_outcome": { "type": "string" },
+                    "mailbox": { "type": "object" },
+                    "message": { "type": "object" }
+                },
+                "required": ["ok", "handoff_id", "verified", "reasons", "envelope", "message"]
             }),
             false,
         ),
@@ -4287,7 +4430,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (77 canonical tools by default: 66 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (79 canonical tools by default: 68 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_handoff, waylode_agent_result, waylode_agent_inbox, waylode_agent_wait), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -4917,7 +5060,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             let a: CompleteTaskArgs = parse(name, arguments)?;
             // Reading, not creating: a task to complete has to exist already.
             let store = open_task_profile(false)?.ok_or(NO_BOARD)?;
-            intake::complete_task(
+            let mut moved = intake::complete_task(
                 &store,
                 &a.repo_path,
                 &a.task_id,
@@ -4926,7 +5069,18 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 a.summary.as_deref(),
                 a.request_id.as_deref(),
             )
-            .map_err(workbench_message)
+            .map_err(workbench_message)?;
+            // The agent that delegated this task hears the outcome on the handoff thread. A
+            // failed notice is reported beside the move, never a reason to undo it.
+            if let Some(notice) = handoff_tools::notify_delegator(
+                &a.repo_path,
+                &a.task_id,
+                &moved,
+                a.summary.as_deref(),
+            ) {
+                moved["delegator"] = notice;
+            }
+            Ok(moved)
         }
         "waylode_delete_task" => {
             let a: DeleteTaskArgs = parse(name, arguments)?;
@@ -5863,6 +6017,31 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 .branch
                 .clone()
                 .unwrap_or_else(|| format!("feat/{}", ft::slugify(&a.task_id)));
+            let mut slug = ft::slugify(&a.task_id);
+            if slug.len() > 64 {
+                slug.truncate(64);
+            }
+            let thread_key = format!("handoff-{slug}");
+            let instructions = a
+                .instructions
+                .as_deref()
+                .unwrap_or("Execute delegated task inside claimed files and report status.");
+            // The envelope and its size are checked before the lane claim, worktree creation and
+            // task update below, for the same reason as the sender: a refused kickoff leaves
+            // nothing behind.
+            handoff_tools::kickoff_body(&handoff_tools::KickoffParts {
+                repo_path: &a.repo_path,
+                from_agent: &a.from_agent,
+                to_agent: &a.to_agent,
+                task_id: &a.task_id,
+                provider,
+                branch: &branch,
+                worktree_path: None,
+                instructions,
+                claimed_files: a.claimed_files.as_deref().unwrap_or(&[]),
+                claimed_symbols: a.claimed_symbols.as_deref().unwrap_or(&[]),
+                handoff_id: &slug,
+            })?;
 
             // Provision or reuse an isolated worktree for `branch` when
             // `isolate_worktree` is enabled (default true) so delegated lanes
@@ -5963,26 +6142,19 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 )
                 .map_err(CommandError::into_message)?;
 
-            let mut slug = ft::slugify(&a.task_id);
-            if slug.len() > 64 {
-                slug.truncate(64);
-            }
-            let thread_key = format!("handoff-{slug}");
-            let handoff_body = json!({
-                "ask_type": "do",
-                "title": format!("Delegated Task {}: {} ({})", a.task_id, a.to_agent, provider),
-                "task_id": a.task_id,
-                "provider": provider,
-                "branch": branch,
-                "worktree_path": worktree_path,
-                "steps": [
-                    a.instructions
-                        .as_deref()
-                        .unwrap_or("Execute delegated task inside claimed files and report status.")
-                ],
-                "claimed_files": claim.claimed_files,
-                "claimed_symbols": claim.claimed_symbols,
-            });
+            let kickoff = handoff_tools::kickoff_body(&handoff_tools::KickoffParts {
+                repo_path: &a.repo_path,
+                from_agent: &a.from_agent,
+                to_agent: &a.to_agent,
+                task_id: &a.task_id,
+                provider,
+                branch: &branch,
+                worktree_path: worktree_path.as_deref(),
+                instructions,
+                claimed_files: &claim.claimed_files,
+                claimed_symbols: &claim.claimed_symbols,
+                handoff_id: &slug,
+            })?;
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -5990,7 +6162,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 Some(&a.to_agent),
                 Some(&thread_key),
                 "ask",
-                &handoff_body.to_string(),
+                &kickoff.body,
                 Some(&branch),
             )
             .map_err(CommandError::into_message)?;
@@ -5998,11 +6170,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             let (spawn_outcome, run_id) = if let Some(ref mode) = a.spawn {
                 let kickoff_prompt = format!(
                     "Delegated task {} on branch {}: {}",
-                    a.task_id,
-                    branch,
-                    a.instructions.as_deref().unwrap_or(
-                        "Execute delegated task inside claimed files and report status."
-                    )
+                    a.task_id, branch, instructions
                 );
                 let msg_id = message
                     .msg_id
@@ -6027,7 +6195,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 (None, None)
             };
 
-            Ok(json!({
+            // A queued-offline spawn started nothing: say so, instead of letting a success
+            // flag stand for a running agent.
+            let spawn =
+                crate::engine::handoff::spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
+            let mut result = json!({
                 "ok": true,
                 "task_id": a.task_id,
                 "task_updated": task_updated,
@@ -6037,16 +6209,28 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 "worktree_path": worktree_path,
                 "run_id": run_id,
                 "thread_key": thread_key,
+                "handoff_id": slug,
+                "base_oid": kickoff.base_oid,
                 "claim": claim,
                 "claim_conflicts": claim_conflicts,
                 "message": message,
                 "spawn_outcome": spawn_outcome,
-            }))
+                "started": spawn.started,
+            });
+            if let Some(warning) = spawn.warning {
+                result["warning"] = json!(warning);
+            }
+            if !kickoff.warnings.is_empty() {
+                result["warnings"] = json!(kickoff.warnings);
+            }
+            Ok(result)
         }
         "waylode_agent_register" => a2a::handle_agent_register(parse(name, arguments)?),
         "waylode_agent_peers" => a2a::handle_agent_peers(parse(name, arguments)?),
         "waylode_agent_deregister" => a2a::handle_agent_deregister(parse(name, arguments)?),
         "waylode_agent_send" => a2a::handle_agent_send(parse(name, arguments)?),
+        "waylode_agent_handoff" => handoff_tools::handle_agent_handoff(parse(name, arguments)?),
+        "waylode_agent_result" => handoff_tools::handle_agent_result(parse(name, arguments)?),
         "waylode_agent_inbox" => a2a::handle_agent_inbox(parse(name, arguments)?),
         "waylode_agent_peek" => a2a::handle_agent_peek(parse(name, arguments)?),
         "waylode_agent_wait" => a2a::handle_agent_wait(parse(name, arguments)?),
@@ -8453,6 +8637,8 @@ mod tests {
                             | "waylode_agent_register"
                             | "waylode_agent_deregister"
                             | "waylode_agent_send"
+                            | "waylode_agent_handoff"
+                            | "waylode_agent_result"
                             | "waylode_agent_inbox"
                             | "waylode_agent_wait"
                     ),
@@ -10116,6 +10302,30 @@ mod tests {
                 "to_peer": "all",
                 "body": "Broadcast schema verification notice.",
                 "thread_key": "schema-a2a-broadcast",
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_agent_handoff",
+            json!({
+                "repo_path": wt_repo,
+                "from_peer": "claude:schema-lead",
+                "to_peer": "schema-worker",
+                "title": "Schema probe handoff",
+                "acceptance": ["Schema probe verified"],
+                "files": ["src/lib.rs"],
+                "handoff_id": "schema-probe-handoff",
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_agent_result",
+            json!({
+                "repo_path": wt_repo,
+                "from_peer": "schema-worker",
+                "handoff_id": "schema-probe-handoff",
+                "status": "blocked",
+                "summary": "Probe result",
             }),
             &mut validated,
         );
@@ -12811,6 +13021,14 @@ mod tests {
                 json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b", "body": "probe" }),
             ),
             (
+                "waylode_agent_handoff",
+                json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b", "title": "probe", "acceptance": ["probe"] }),
+            ),
+            (
+                "waylode_agent_result",
+                json!({ "repo_path": repo, "from_peer": "agy:b", "handoff_id": "ho-probe", "status": "blocked", "summary": "probe" }),
+            ),
+            (
                 "waylode_agent_inbox",
                 json!({ "repo_path": repo, "for_peer": "agy:b" }),
             ),
@@ -13940,6 +14158,8 @@ mod tests {
             ("waylode_agent_peers", AgentPeersArgs),
             ("waylode_agent_deregister", AgentDeregisterArgs),
             ("waylode_agent_send", AgentSendArgs),
+            ("waylode_agent_handoff", AgentHandoffArgs),
+            ("waylode_agent_result", AgentResultArgs),
             ("waylode_agent_inbox", AgentInboxArgs),
             ("waylode_agent_peek", AgentPeekArgs),
             ("waylode_agent_wait", AgentWaitArgs),
@@ -14085,6 +14305,8 @@ mod tests {
                 ("waylode_agent_peers", AgentPeersArgs),
                 ("waylode_agent_deregister", AgentDeregisterArgs),
                 ("waylode_agent_send", AgentSendArgs),
+                ("waylode_agent_handoff", AgentHandoffArgs),
+                ("waylode_agent_result", AgentResultArgs),
                 ("waylode_agent_inbox", AgentInboxArgs),
                 ("waylode_agent_peek", AgentPeekArgs),
                 ("waylode_agent_wait", AgentWaitArgs),
@@ -15914,6 +16136,161 @@ mod tests {
                 "manvi/codingagent/executable.go"
             ]
         );
+    }
+
+    fn handoff_head(dir: &std::path::Path) -> String {
+        crate::engine::git_cli::git_text(dir, &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD")
+            .trim()
+            .to_string()
+    }
+
+    fn handoff_branch(dir: &std::path::Path) -> String {
+        crate::engine::git_cli::git_text(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .expect("current branch")
+            .trim()
+            .to_string()
+    }
+
+    fn thread_rows(repo: &str, thread_key: &str) -> Vec<crate::engine::agent_bus::AgentBusMessage> {
+        crate::engine::agent_bus::read_thread_messages(repo, Some(thread_key), None, 0)
+            .expect("read thread")
+            .messages
+    }
+
+    #[test]
+    fn kickoff_body_carries_a_base_oid_and_keeps_its_legacy_keys() {
+        let (dir, _profile, repo) = task_fixture();
+        crate::test_support::trust_repo(dir.path());
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = handoff_head(dir.path());
+        let (err, kickoff) = tool_json(
+            "waylode_kickoff_agent",
+            json!({
+                "repo_path": repo,
+                "from_agent": "claude-coordinator",
+                "to_agent": "worker-1",
+                "task_id": "handoff-envelope-1",
+                "branch": handoff_branch(dir.path()),
+                "isolate_worktree": false,
+                "instructions": "Do the thing.",
+                "claimed_files": ["src/lib.rs"],
+                "claimed_symbols": ["lib::run"],
+            }),
+        );
+        assert!(!err, "{kickoff}");
+        let rows = thread_rows(&repo, kickoff["thread_key"].as_str().unwrap());
+        let body: serde_json::Value = serde_json::from_str(&rows[0].body).expect("json body");
+        for key in [
+            "task_id",
+            "branch",
+            "worktree_path",
+            "steps",
+            "claimed_files",
+            "claimed_symbols",
+        ] {
+            assert!(body.get(key).is_some(), "legacy key {key} missing: {body}");
+        }
+        assert_eq!(body["base_oid"], head, "{body}");
+        assert_eq!(body["claimed_files"], json!(["src/lib.rs"]), "{body}");
+        assert!(
+            body.get("files").is_none(),
+            "claimed_files already carries the list: {body}"
+        );
+        assert_eq!(kickoff["base_oid"], head);
+    }
+
+    #[test]
+    fn kickoff_on_an_unborn_branch_has_no_envelope_and_says_so() {
+        let (dir, _profile, repo) = task_fixture();
+        crate::test_support::trust_repo(dir.path());
+        let (err, kickoff) = tool_json(
+            "waylode_kickoff_agent",
+            json!({
+                "repo_path": repo,
+                "from_agent": "claude-coordinator",
+                "to_agent": "worker-1",
+                "task_id": "handoff-unborn-1",
+                "isolate_worktree": false,
+            }),
+        );
+        assert!(!err, "{kickoff}");
+        assert!(kickoff["base_oid"].is_null(), "{kickoff}");
+        assert!(
+            kickoff["warnings"][0]
+                .as_str()
+                .unwrap()
+                .contains("no commit"),
+            "{kickoff}"
+        );
+        let rows = thread_rows(&repo, kickoff["thread_key"].as_str().unwrap());
+        let body: serde_json::Value = serde_json::from_str(&rows[0].body).expect("json body");
+        assert!(
+            body.get("task_id").is_some() && body.get("base_oid").is_none(),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn complete_task_tells_the_delegator_even_when_named_by_another_id_form() {
+        let (dir, _profile, repo) = task_fixture();
+        crate::test_support::trust_repo(dir.path());
+        crate::test_support::git_in(dir.path(), &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let head = handoff_head(dir.path());
+        let (err, added) = tool_json(
+            "waylode_add_task",
+            json!({"repo_path": repo, "task_id": "handoff-complete-1", "title": "Delegated work"}),
+        );
+        assert!(!err, "{added}");
+        // Delegated by the filed key ...
+        let (err, kickoff) = tool_json(
+            "waylode_kickoff_agent",
+            json!({
+                "repo_path": repo,
+                "from_agent": "claude-coordinator",
+                "to_agent": "worker-1",
+                "task_id": "handoff-complete-1",
+                "branch": handoff_branch(dir.path()),
+                "isolate_worktree": false,
+            }),
+        );
+        assert!(!err, "{kickoff}");
+        let thread = kickoff["thread_key"].as_str().unwrap().to_string();
+        // ... completed by the board item id a launched worker reads off its brief.
+        let (err, got) = tool_json(
+            "waylode_get_task",
+            json!({"repo_path": repo, "task_id": "handoff-complete-1"}),
+        );
+        assert!(!err, "{got}");
+        let item_id = got["item_id"].as_str().unwrap().to_string();
+        let (err, done) = tool_json(
+            "waylode_complete_task",
+            json!({"repo_path": repo, "task_id": item_id, "summary": "Implemented and tested."}),
+        );
+        assert!(!err, "{done}");
+        assert_eq!(done["delegator"]["notified"], true, "{done}");
+
+        let rows = thread_rows(&repo, &thread);
+        let result = rows.last().unwrap();
+        assert_eq!(result.kind, "result", "{rows:?}");
+        assert_eq!(result.to_agent.as_deref(), Some("claude-coordinator"));
+        assert_eq!(result.from_agent, "worker-1");
+        let body: serde_json::Value = serde_json::from_str(&result.body).unwrap();
+        assert_eq!(body["head_oid"], head, "{body}");
+        assert!(
+            ["done", "blocked"].contains(&body["status"].as_str().unwrap()),
+            "{body}"
+        );
+        assert_eq!(done["held_for_review"] == true, body["status"] == "blocked");
+
+        // A retried call that changes nothing does not tell the delegator twice.
+        let before = thread_rows(&repo, &thread).len();
+        let (err, again) = tool_json(
+            "waylode_complete_task",
+            json!({"repo_path": repo, "task_id": item_id, "summary": "Implemented and tested."}),
+        );
+        assert!(!err, "{again}");
+        assert_eq!(thread_rows(&repo, &thread).len(), before, "{again}");
     }
 }
 
