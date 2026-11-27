@@ -161,6 +161,26 @@ fn install_lease_links() {
     }
 }
 
+fn prompt_blocked_profile_migration(reason: &str) -> bool {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let message = format!(
+        "Waylode cannot carry over your existing GitPulse profile while a legacy GitPulse process is still running ({reason}).\n\nClose GitPulse (including any running GitPulse terminal host or background daemon), then choose Retry — or Quit so Waylode does not create an empty profile."
+    );
+    let result = MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title("Waylode — Finish Closing GitPulse")
+        .set_description(&message)
+        .set_buttons(MessageButtons::OkCancelCustom(
+            "Retry".to_string(),
+            "Quit".to_string(),
+        ))
+        .show();
+    matches!(
+        result,
+        MessageDialogResult::Ok | MessageDialogResult::Yes
+    ) || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // First: tauri builds its default async runtime on the first use of any
@@ -175,9 +195,6 @@ pub fn run() {
     }
     #[cfg(not(test))]
     logging::install_panic_hook();
-    // Carry over legacy GitPulse/ -> Waylode/ profile data before any lock or
-    // SQLite store opens in Waylode/.
-    tool_config::migrate_profile_dir();
     // Before anything else is built. LaunchServices starts a second copy of
     // Waylode whenever it prefers another bundle of the same identifier —
     // which is what a banner click does once the running copy's bundle was
@@ -185,6 +202,24 @@ pub fn run() {
     // leaves here, without a window, watchers or a code-intelligence build.
     #[cfg(target_os = "macos")]
     if let desktop::launch::Launch::Exit = desktop::launch::establish() {
+        return;
+    }
+    // Carry over legacy GitPulse/ -> Waylode/ profile data ONLY after
+    // single-instance ownership is established and gated to the shipped bundle
+    // identifier so `tauri dev` / unbundled binaries never touch real user data.
+    // If a live legacy process blocks migration, never boot into an empty
+    // `Waylode/` profile (which would cause permanent `TargetAlreadyExists`
+    // lockout on later launches).
+    #[cfg(target_os = "macos")]
+    if let Err(reason) = tool_config::migrate_profile_dir(
+        Some(desktop::identity_migration::SHIPPED_IDENTIFIER),
+        prompt_blocked_profile_migration,
+    ) {
+        log::error!(
+            target: "setup",
+            "aborting startup to prevent empty-profile migration lockout: {reason}"
+        );
+        desktop::launch::shutdown();
         return;
     }
     // Before anything opens a descriptor. A GUI launch inherits launchd's soft
@@ -224,22 +259,41 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .manage(crate::watcher::WatcherState::default())
-        // In the app, or in the terminal host when the user chose to keep
-        // terminals running across quits (Settings → Agents).
-        .manage(crate::terminal::TerminalSessions::from_settings())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .setup(|app| {
+            use tauri::Manager as _;
+            // On Windows/Linux, `tauri_plugin_single_instance` establishes
+            // single-instance ownership before `setup` runs. Migrate legacy
+            // profile data here (gated on the shipped bundle identifier) before
+            // WebView migration or any store writes into `Waylode/`.
+            #[cfg(not(target_os = "macos"))]
+            if let Err(reason) = tool_config::migrate_profile_dir(
+                Some(&app.config().identifier),
+                prompt_blocked_profile_migration,
+            ) {
+                log::error!(
+                    target: "setup",
+                    "aborting startup to prevent empty-profile migration lockout: {reason}"
+                );
+                return Err(std::io::Error::other(format!(
+                    "profile migration blocked by live GitPulse process: {reason}"
+                ))
+                .into());
+            }
             // Migrate WebView origin data before `"main"` is created on all 3 OSes.
             // On macOS `launch::establish` already ran this for bundled launches;
             // running here too covers Windows and Linux after single-instance
             // ownership has been established.
             desktop::identity_migration::run_pre_webview(&app.config().identifier);
+            // Registered after profile migration so `SessionLedger::for_app()`
+            // opens the migrated `terminal-sessions.v1.jsonl` rather than
+            // caching an empty ledger from before migration.
+            app.manage(crate::terminal::TerminalSessions::from_settings());
             // A signal exit stops what procguard does not own; the normal exit
             // reaches the same teardown from `RunEvent::Exit`.
             {
-                use tauri::Manager;
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }

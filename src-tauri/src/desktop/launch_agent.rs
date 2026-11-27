@@ -133,6 +133,9 @@ pub enum AutostartMigration {
     MigratedAndRemoved,
     /// Target already existed; removed leftover legacy entry.
     RemovedLeftover,
+    /// Legacy entry was disabled by the user in OS startup settings; removed
+    /// legacy entry without enabling Waylode autostart.
+    RemovedDisabled,
     /// Legacy entry belonged to something unrelated; left untouched.
     IgnoredForeign,
 }
@@ -205,25 +208,70 @@ pub fn migrate_linux_autostart_in(
     Ok(outcome)
 }
 
+/// Parses `reg.exe query HKCU\...\StartupApproved\Run /v <name>` stdout and
+/// returns `Some(true)` when Task Manager / Windows Startup Apps disabled the
+/// entry (first byte has the disabled bit set, e.g. `0x03`, `0x01`, `0x05`,
+/// `0x07`), `Some(false)` when enabled (`0x02`, `0x06`), or `None` when absent
+/// or unparseable.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn parse_reg_startup_approved_disabled(stdout: &str, value_name: &str) -> Option<bool> {
+    for line in stdout.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(value_name) {
+            continue;
+        }
+        let Some(kind) = tokens.next() else {
+            continue;
+        };
+        if !kind.eq_ignore_ascii_case("REG_BINARY") {
+            continue;
+        }
+        let Some(hex) = tokens.next() else {
+            continue;
+        };
+        let first_two = hex.get(..2)?;
+        let first_byte = u8::from_str_radix(first_two, 16).ok()?;
+        return Some((first_byte & 0x01) != 0);
+    }
+    None
+}
+
 /// Migrates Windows `HKCU\...\Run\GitPulse` -> `{new_name}` via `reg.exe` runner.
+///
+/// Inspects `HKCU\...\StartupApproved\Run\GitPulse` before enabling `{new_name}`
+/// so an autostart entry the user disabled in Task Manager stays disabled on
+/// upgrade instead of being silently re-enabled.
 #[cfg(any(target_os = "windows", test))]
 pub fn migrate_windows_autostart_with(
     new_name: &str,
     mut enable: impl FnMut() -> Result<(), String>,
-    mut reg: impl FnMut(&[&str]) -> Result<bool, String>,
+    mut reg: impl FnMut(&[&str]) -> Result<(bool, String), String>,
 ) -> Result<AutostartMigration, String> {
-    let legacy_present = reg(&["query", WIN_RUN_KEY, "/v", LEGACY_AUTOSTART_NAME])?;
+    let (legacy_present, _) = reg(&["query", WIN_RUN_KEY, "/v", LEGACY_AUTOSTART_NAME])?;
     if !legacy_present {
         return Ok(AutostartMigration::Absent);
     }
-    let target_present = reg(&["query", WIN_RUN_KEY, "/v", new_name])?;
-    let outcome = if !target_present {
-        enable()?;
-        AutostartMigration::MigratedAndRemoved
-    } else {
+    let (target_present, _) = reg(&["query", WIN_RUN_KEY, "/v", new_name])?;
+    let outcome = if target_present {
         AutostartMigration::RemovedLeftover
+    } else {
+        let (approved_present, approved_stdout) =
+            reg(&["query", WIN_STARTUP_APPROVED_KEY, "/v", LEGACY_AUTOSTART_NAME])?;
+        let disabled_by_user = approved_present
+            && parse_reg_startup_approved_disabled(&approved_stdout, LEGACY_AUTOSTART_NAME)
+                == Some(true);
+        if disabled_by_user {
+            AutostartMigration::RemovedDisabled
+        } else {
+            enable()?;
+            AutostartMigration::MigratedAndRemoved
+        }
     };
-    if !reg(&["delete", WIN_RUN_KEY, "/v", LEGACY_AUTOSTART_NAME, "/f"])? {
+    let (deleted, _) = reg(&["delete", WIN_RUN_KEY, "/v", LEGACY_AUTOSTART_NAME, "/f"])?;
+    if !deleted {
         return Err(format!(
             "could not delete legacy {WIN_RUN_KEY}\\{LEGACY_AUTOSTART_NAME}"
         ));
@@ -256,7 +304,7 @@ fn bootout_legacy_plist(plist: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn run_reg(args: &[&str]) -> Result<bool, String> {
+fn run_reg(args: &[&str]) -> Result<(bool, String), String> {
     let output = crate::engine::process::capture_command(
         "reg.exe",
         args,
@@ -265,7 +313,7 @@ fn run_reg(args: &[&str]) -> Result<bool, String> {
         &[],
     )
     .map_err(|e| e.message().to_string())?;
-    Ok(output.success)
+    Ok((output.success, output.stdout))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -320,6 +368,9 @@ pub fn migrate_and_refresh_autostart(name: &str, mut enable: impl FnMut() -> Res
             }
             Ok(AutostartMigration::RemovedLeftover) => {
                 log::info!(target: "setup", "removed leftover GitPulse Windows Run autostart entry");
+            }
+            Ok(AutostartMigration::RemovedDisabled) => {
+                log::info!(target: "setup", "removed Task-Manager-disabled GitPulse Windows Run autostart without re-enabling {name}");
             }
             Ok(_) => {}
             Err(error) => {
@@ -549,12 +600,17 @@ mod tests {
                 Ok(())
             },
             |args| match args {
-                ["query", key, "/v", val] if *key == WIN_RUN_KEY => Ok(run_values.contains(*val)),
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok((run_values.contains(*val), String::new()))
+                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok((approved.contains(*val), String::new()))
+                }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
-                    Ok(run_values.remove(*val))
+                    Ok((run_values.remove(*val), String::new()))
                 }
                 ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
-                    Ok(approved.remove(*val))
+                    Ok((approved.remove(*val), String::new()))
                 }
                 other => panic!("unexpected reg args: {other:?}"),
             },
@@ -565,5 +621,114 @@ mod tests {
         assert!(enabled);
         assert!(!run_values.contains("GitPulse"));
         assert!(!approved.contains("GitPulse"));
+    }
+
+    #[test]
+    fn windows_task_manager_disabled_autostart_is_preserved_not_re_enabled() {
+        use std::collections::BTreeSet;
+
+        let mut run_values = BTreeSet::from(["GitPulse".to_string()]);
+        let mut approved = BTreeSet::from(["GitPulse".to_string()]);
+        let mut enabled = false;
+        let disabled_stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\r\n    GitPulse    REG_BINARY    030000001122334455667788\r\n";
+
+        let outcome = migrate_windows_autostart_with(
+            "Waylode",
+            || {
+                enabled = true;
+                Ok(())
+            },
+            |args| match args {
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok((run_values.contains(*val), String::new()))
+                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok((approved.contains(*val), disabled_stdout.to_string()))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
+                    Ok((run_values.remove(*val), String::new()))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok((approved.remove(*val), String::new()))
+                }
+                other => panic!("unexpected reg args: {other:?}"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AutostartMigration::RemovedDisabled);
+        assert!(!enabled, "Task-Manager-disabled autostart must stay disabled");
+        assert!(!run_values.contains("GitPulse"));
+        assert!(!approved.contains("GitPulse"));
+    }
+
+    #[test]
+    fn windows_startup_approved_enabled_byte_still_migrates() {
+        use std::collections::BTreeSet;
+
+        let mut run_values = BTreeSet::from(["GitPulse".to_string()]);
+        let mut approved = BTreeSet::from(["GitPulse".to_string()]);
+        let mut enabled = false;
+        let enabled_stdout = "    GitPulse    REG_BINARY    020000000000000000000000\n";
+
+        let outcome = migrate_windows_autostart_with(
+            "Waylode",
+            || {
+                enabled = true;
+                Ok(())
+            },
+            |args| match args {
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok((run_values.contains(*val), String::new()))
+                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok((approved.contains(*val), enabled_stdout.to_string()))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
+                    Ok((run_values.remove(*val), String::new()))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok((approved.remove(*val), String::new()))
+                }
+                other => panic!("unexpected reg args: {other:?}"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AutostartMigration::MigratedAndRemoved);
+        assert!(enabled);
+    }
+
+    #[test]
+    fn parse_startup_approved_binary_flags() {
+        assert_eq!(
+            parse_reg_startup_approved_disabled(
+                "    GitPulse    REG_BINARY    03000000AABBCCDDEEFF0011\r\n",
+                "GitPulse"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_reg_startup_approved_disabled(
+                "    GitPulse    REG_BINARY    07000000AABBCCDDEEFF0011\r\n",
+                "GitPulse"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_reg_startup_approved_disabled(
+                "    GitPulse    REG_BINARY    020000000000000000000000\r\n",
+                "GitPulse"
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            parse_reg_startup_approved_disabled(
+                "    GitPulse    REG_BINARY    060000000000000000000000\r\n",
+                "GitPulse"
+            ),
+            Some(false)
+        );
+        assert_eq!(parse_reg_startup_approved_disabled("", "GitPulse"), None);
     }
 }

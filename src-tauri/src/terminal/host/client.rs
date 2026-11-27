@@ -615,15 +615,37 @@ impl HostClient {
         let after: Vec<_> = before
             .into_iter()
             .filter_map(|report| {
-                let status = report.status.after_rescan(super::legacy::inspect(
-                    &self.inner.config.dir,
-                    report.protocol,
-                ))?;
+                let dir = report
+                    .socket
+                    .parent()
+                    .unwrap_or(&self.inner.config.dir);
+                let status = report
+                    .status
+                    .after_rescan(super::legacy::inspect(dir, report.protocol))?;
                 Some(super::legacy::LegacyHostReport { status, ..report })
             })
             .collect();
         *lock(&self.inner.legacy) = after.clone();
         after
+    }
+
+    fn legacy_dirs_for(&self, protocol: u32) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for report in lock(&self.inner.legacy)
+            .iter()
+            .filter(|report| report.protocol == protocol)
+        {
+            if let Some(parent) = report.socket.parent() {
+                let path = parent.to_path_buf();
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(self.inner.config.dir.clone());
+        }
+        dirs
     }
 
     /// Stops `session` on the host of the earlier `protocol`, then drops the
@@ -634,7 +656,22 @@ impl HostClient {
         protocol: u32,
         session: &str,
     ) -> Result<(), super::legacy::LegacyError> {
-        super::legacy::LegacyHost::connect(&self.inner.config.dir, protocol)?.kill(session)
+        let dirs = self.legacy_dirs_for(protocol);
+        let mut last_err = None;
+        for dir in dirs {
+            match super::legacy::LegacyHost::connect(&dir, protocol)
+                .and_then(|mut host| host.kill(session))
+            {
+                Ok(()) => return Ok(()),
+                Err(err @ (super::legacy::LegacyError::Host(_) | super::legacy::LegacyError::Unreachable(_))) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            super::legacy::LegacyError::Unreachable("no matching legacy host directory".into())
+        }))
     }
 
     /// The newest `max_bytes` of `session`'s saved output on the host of the
@@ -646,8 +683,22 @@ impl HostClient {
         max_bytes: usize,
         redact: bool,
     ) -> Result<crate::terminal::TranscriptRead, super::legacy::LegacyError> {
-        super::legacy::LegacyHost::connect(&self.inner.config.dir, protocol)?
-            .transcript_tail(session, max_bytes, redact)
+        let dirs = self.legacy_dirs_for(protocol);
+        let mut last_err = None;
+        for dir in dirs {
+            match super::legacy::LegacyHost::connect(&dir, protocol)
+                .and_then(|mut host| host.transcript_tail(session, max_bytes, redact))
+            {
+                Ok(read) => return Ok(read),
+                Err(err @ (super::legacy::LegacyError::Host(_) | super::legacy::LegacyError::Unreachable(_))) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            super::legacy::LegacyError::Unreachable("no matching legacy host directory".into())
+        }))
     }
 
     /// Connects (starting the host if nothing answers), adopts what it holds
@@ -2108,58 +2159,75 @@ impl Inner {
     /// is a parameter so a test can be the app of a later protocol without
     /// this build bumping its own.
     fn probe_other_protocols_for(&self, current: u32) {
-        let Ok(entries) = std::fs::read_dir(&self.config.dir) else {
-            return;
+        let legacy_dir = if super::default_dir().as_ref() == Some(&self.config.dir) {
+            super::legacy_dir().filter(|dir| *dir != self.config.dir)
+        } else {
+            None
         };
+        self.probe_other_protocols_in(current, legacy_dir.as_deref());
+    }
+
+    fn probe_other_protocols_in(&self, current: u32, legacy_dir: Option<&std::path::Path>) {
         let mut legacy = Vec::new();
-        for entry in entries.flatten().take(64) {
-            let name = entry.file_name();
-            let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
+        let mut scan_dirs: Vec<(&std::path::Path, bool)> = vec![(&self.config.dir, true)];
+        if let Some(dir) = legacy_dir.filter(|dir| *dir != self.config.dir) {
+            scan_dirs.push((dir, false));
+        }
+        for (dir, skip_current) in scan_dirs {
+            let Ok(entries) = std::fs::read_dir(dir) else {
                 continue;
             };
-            if protocol == current {
-                continue;
-            }
-            let path = entry.path();
-            let mut holds = |hello_build: &str, pid: u32, sessions: usize| {
-                // Asked first: what the message promises depends on whether
-                // the sessions could be listed (and so are in Sessions).
-                let status = super::legacy::inspect(&self.config.dir, protocol);
-                let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
-                self.note_trouble(skew(current, protocol, hello_build, pid, sessions, listed));
-                legacy.push(super::legacy::LegacyHostReport {
-                    protocol,
-                    socket: path.clone(),
-                    status,
-                });
-            };
-            match probe(
-                &path,
-                Request::Hello {
-                    protocol: current,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
-                },
-            )
-            .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
-            {
-                Ok(hello) if hello.sessions == 0 => {
-                    match probe(&path, Request::Retire).and_then(|value| {
-                        serde_json::from_value::<Retired>(value).map_err(|e| e.to_string())
-                    }) {
-                        Ok(Retired { retired: true, .. }) => {
-                            log::info!(target: "terminal", "an idle terminal host of protocol {protocol} (build {}) was asked to exit", hello.build)
-                        }
-                        Ok(Retired { sessions, .. }) => holds(&hello.build, hello.pid, sessions),
-                        Err(error) => {
-                            log::warn!(target: "terminal", "an idle terminal host of protocol {protocol} did not retire: {error}")
+            for entry in entries.flatten().take(64) {
+                let name = entry.file_name();
+                let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
+                    continue;
+                };
+                if skip_current && protocol == current {
+                    continue;
+                }
+                let path = entry.path();
+                let mut holds = |hello_build: &str, pid: u32, sessions: usize| {
+                    // Asked first: what the message promises depends on whether
+                    // the sessions could be listed (and so are in Sessions).
+                    let status = super::legacy::inspect(dir, protocol);
+                    let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
+                    self.note_trouble(skew(current, protocol, hello_build, pid, sessions, listed));
+                    legacy.push(super::legacy::LegacyHostReport {
+                        protocol,
+                        socket: path.clone(),
+                        status,
+                    });
+                };
+                match probe(
+                    &path,
+                    Request::Hello {
+                        protocol: current,
+                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                    },
+                )
+                .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
+                {
+                    Ok(hello) if hello.sessions == 0 => {
+                        match probe(&path, Request::Retire).and_then(|value| {
+                            serde_json::from_value::<Retired>(value).map_err(|e| e.to_string())
+                        }) {
+                            Ok(Retired { retired: true, .. }) => {
+                                log::info!(target: "terminal", "an idle terminal host of protocol {protocol} (build {}) was asked to exit", hello.build)
+                            }
+                            Ok(Retired { sessions, .. }) => {
+                                holds(&hello.build, hello.pid, sessions)
+                            }
+                            Err(error) => {
+                                log::warn!(target: "terminal", "an idle terminal host of protocol {protocol} did not retire: {error}")
+                            }
                         }
                     }
-                }
-                Ok(hello) => holds(&hello.build, hello.pid, hello.sessions),
-                // Nothing listening: a socket a dead host left. Not ours to
-                // delete; its own next start replaces it.
-                Err(error) => {
-                    log::debug!(target: "terminal", "no terminal host answers at {}: {error}", path.display())
+                    Ok(hello) => holds(&hello.build, hello.pid, hello.sessions),
+                    // Nothing listening: a socket a dead host left. Not ours to
+                    // delete; its own next start replaces it.
+                    Err(error) => {
+                        log::debug!(target: "terminal", "no terminal host answers at {}: {error}", path.display())
+                    }
                 }
             }
         }
