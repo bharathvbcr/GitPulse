@@ -30,6 +30,10 @@ jobs:
   coverage:
     name: Generate Code Coverage Reports
     runs-on: ubuntu-latest
+    env:
+      # Repo-root rust-toolchain.toml pins 1.100.0 and outranks rustup default;
+      # RUSTUP_TOOLCHAIN selects the pinned nightly for llvm-cov --branch.
+      RUSTUP_TOOLCHAIN: nightly-2026-10-05
     permissions:
       contents: read
       actions: write
@@ -78,7 +82,9 @@ jobs:
       - name: Rust Cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          workspaces: src-tauri
+          workspaces: |
+            src-tauri
+            crates/waylode-worktree
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           # Saved after a red or cancelled run too: the cache is written only
           # by a green job otherwise, and an instrumented build is the
@@ -116,6 +122,28 @@ jobs:
           name: frontend-lcov
           path: coverage/lcov.info
           if-no-files-found: error
+
+      - name: Core Package Typecheck & Tests (waylode-core)
+        run: |
+          bun install --frozen-lockfile --cwd packages/waylode-core
+          bun --cwd packages/waylode-core typecheck
+          bun --cwd packages/waylode-core test
+
+      - name: Mobile App Typecheck & Tests (apps/mobile)
+        run: |
+          bun install --frozen-lockfile --cwd apps/mobile
+          bun --cwd apps/mobile typecheck
+          bun --cwd apps/mobile test
+
+      # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
+      # checkouts (DevCouncil), so hosted coverage runs the portable tier2..tier5 E2E suites.
+      - name: E2E Portable Suites (Vitest)
+        run: |
+          bun x vitest run --config vitest.e2e.config.ts \
+            tests/e2e/tier2-boundary-corner.test.ts \
+            tests/e2e/tier3-cross-feature.test.ts \
+            tests/e2e/tier4-application-scenarios.test.ts \
+            tests/e2e/tier5-adversarial-hardening.test.ts
 
       # The worktree-overlay, agent-bus radar and worktree-seed tests drive the
       # real `devmap` CLI, which no runner has: without it they fail with
@@ -226,14 +254,42 @@ jobs:
           path: lcov.info
           if-no-files-found: error
 
+      - name: Generate Worktree Crate Coverage (LCOV + summary)
+        run: |
+          cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --lcov --output-path worktree-lcov.info -- --test-threads=1
+          cargo llvm-cov --branch --manifest-path crates/waylode-worktree/Cargo.toml --workspace --locked --summary-only --no-run > worktree-coverage-summary.txt
+          cat worktree-coverage-summary.txt
+
+      - name: Verify Worktree LCOV Was Produced
+        run: |
+          test -f worktree-lcov.info || {
+            echo "worktree-lcov.info missing — cargo llvm-cov did not emit lcov";
+            exit 1;
+          }
+
+      - name: Validate Worktree LCOV
+        run: node scripts/check-coverage-floor.mjs --frontend coverage/lcov.info --rust worktree-lcov.info --rust-lines 0
+
+      - name: Upload Worktree Crate Coverage Artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: worktree-lcov
+          path: worktree-lcov.info
+          if-no-files-found: error
+
       - name: Report Coverage Summary
         run: |
           {
             echo "### Code coverage"
             echo
-            echo "#### Rust (\`cargo llvm-cov\`)"
+            echo "#### Rust (\`cargo llvm-cov\` — \`src-tauri\`)"
             echo '```'
             cat rust-coverage-summary.txt
+            echo '```'
+            echo
+            echo "#### Rust (\`cargo llvm-cov\` — \`crates/waylode-worktree\`)"
+            echo '```'
+            cat worktree-coverage-summary.txt
             echo '```'
             echo
             echo "#### Frontend"

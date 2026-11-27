@@ -12,8 +12,10 @@ import {
   ORPHAN_ALLOWLIST,
   allowPermissionFor,
   formatReport,
+  parseHostWorkbenchMethods,
   runContractCheck,
   scanAnnotatedCommands,
+  scanHostRequestCallSites,
 } from "./check-ipc-contract.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -370,8 +372,10 @@ describe("annotated but unregistered commands", () => {
     // cmd_host_relief_request_pause (a person's request to end a paused tree,
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
-    // terminal children). 371 with cmd_mavi_summarize.
-    expect(found.size).toBe(376);
+    // terminal children). 371 with cmd_mavi_summarize. 379 with the folder/path
+    // target commands (cmd_resolve_path_target, cmd_list_folder_files,
+    // cmd_get_folder_file_blob) added on top of 376.
+    expect(found.size).toBe(379);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }
@@ -512,5 +516,61 @@ describe("annotated but unregistered commands", () => {
     const granted = runContractCheck({ libPath, srcDirs: [frontend] });
     expect(granted.ungranted).toEqual([]);
     expect(granted.violations.filter((v) => v.startsWith("ungranted:"))).toEqual([]);
+  });
+
+  it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {
+    const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
+    expect(real.hostWorkbench).not.toBeNull();
+    expect(real.hostWorkbench?.declaredCount).toBe(21);
+    expect(real.hostWorkbench?.invokedCount).toBe(21);
+    expect(real.hostWorkbench?.missing).toEqual([]);
+    expect(real.hostWorkbench?.orphans).toEqual([]);
+    expect(real.hostWorkbench?.unimplemented).toEqual([]);
+    expect(real.hostWorkbench?.unwiredConsumerModules).toEqual([
+      "src/lib/workbench/githubSync.ts",
+      "src/lib/workbench/workQueue.ts",
+    ]);
+    expect(real.hostWorkbench?.unwiredConsumerMethods).toHaveLength(20);
+    expect(formatReport(real, "src-tauri/src/lib.rs")).toContain("workbench sub-commands");
+
+    const parsed = parseHostWorkbenchMethods('export type HostWorkbenchMethod = "a.one" | "b.two";');
+    expect([...parsed]).toEqual(["a.one", "b.two"]);
+
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-workbench-drift-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const workbenchDir = path.join(dir, "src", "lib", "workbench");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(workbenchDir, { recursive: true });
+    await writeFile(path.join(srcDir, "lib.rs"), "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request];\n}\n");
+    await writeFile(
+      path.join(srcDir, "workbench.rs"),
+      '#[tauri::command]\npub fn cmd_workbench_request() {}\nfn dispatch(m: &str) { if m == "a.one" {} }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "hostRequest.ts"),
+      'export type HostWorkbenchMethod = "a.one" | "b.orphan";\nexport async function hostRequest(m: HostWorkbenchMethod) { return m; }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "caller.ts"),
+      'import { hostRequest } from "./hostRequest";\nexport async function go(dyn: string) {\n  await hostRequest("a.one");\n  await hostRequest("c.missing");\n  await hostRequest(dyn);\n}\n',
+    );
+    const scanned = scanHostRequestCallSites([path.join(workbenchDir, "caller.ts")]);
+    expect([...scanned.invoked.keys()].sort()).toEqual(["a.one", "c.missing"]);
+    expect(scanned.manualReviews).toHaveLength(1);
+
+    const drift = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(drift.ok).toBe(false);
+    expect(drift.hostWorkbench?.missing).toEqual(["c.missing"]);
+    expect(drift.hostWorkbench?.orphans).toEqual(["b.orphan"]);
+    expect(drift.hostWorkbench?.unimplemented).toEqual(["b.orphan"]);
+    expect(drift.hostWorkbench?.manualReviews).toHaveLength(1);
+    const text = formatReport(drift, "lib.rs");
+    expect(text).toContain("missing workbench methods:");
+    expect(text).toContain("orphaned workbench methods:");
+    expect(text).toContain("unimplemented workbench methods:");
   });
 });
