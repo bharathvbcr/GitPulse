@@ -147,21 +147,33 @@ pub(crate) fn reach_desktop_agent_deliver(
     }
 }
 
+pub(crate) struct KickoffSpawnOutcome {
+    pub(crate) delivery_outcome: String,
+    pub(crate) run_id: Option<String>,
+    pub(crate) worktree_path: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch_kickoff_spawn(
-    repo_path: &str,
+    worktree_path: &str,
     mode: &str,
     provider: &str,
     branch: &str,
     prompt: &str,
     task_id: &str,
     msg_id: &str,
-) -> Result<String, String> {
-    let root_repo = crate::engine::git_cli::find_git_root(Path::new(repo_path))
+    permission_mode: Option<&str>,
+) -> Result<KickoffSpawnOutcome, String> {
+    let target_repo = crate::engine::git_cli::find_git_root(Path::new(worktree_path))
         .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| repo_path.to_string());
+        .unwrap_or_else(|| worktree_path.to_string());
+    let encoded_peer = match permission_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pm) => format!("kickoff:{pm}"),
+        None => "kickoff:edit".to_string(),
+    };
     match reach_desktop_agent_deliver(
-        &root_repo,
-        "kickoff",
+        &target_repo,
+        &encoded_peer,
         msg_id,
         Some(mode.to_string()),
         Some(provider.to_string()),
@@ -169,13 +181,48 @@ pub(crate) fn dispatch_kickoff_spawn(
         Some(prompt.to_string()),
         Some(task_id.to_string()),
     ) {
-        Some(Ok(reply)) => Ok(reply["delivery_outcome"]
-            .as_str()
-            .unwrap_or("woken_immediately")
-            .to_string()),
+        Some(Ok(reply)) => Ok(KickoffSpawnOutcome {
+            delivery_outcome: reply["delivery_outcome"]
+                .as_str()
+                .unwrap_or("woken_immediately")
+                .to_string(),
+            run_id: reply["run_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            worktree_path: reply["worktree_path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or(Some(target_repo)),
+        }),
         Some(Err(err)) => Err(format!("desktop kickoff spawn failed: {err}")),
-        None => Ok("owner_offline_queued".to_string()),
+        None => Ok(KickoffSpawnOutcome {
+            delivery_outcome: "owner_offline_queued".to_string(),
+            run_id: None,
+            worktree_path: Some(target_repo),
+        }),
     }
+}
+
+pub(crate) fn reach_desktop_teardown(
+    repo_root: &str,
+    op: &str,
+    target_id: Option<&str>,
+    caller_session_id: Option<&str>,
+) -> Option<Result<Value, String>> {
+    reach_desktop_agent_deliver(
+        repo_root,
+        op,
+        target_id.unwrap_or("teardown"),
+        None,
+        None,
+        caller_session_id.map(str::to_string),
+        None,
+        target_id.map(str::to_string),
+    )
 }
 
 pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value, String> {
@@ -379,6 +426,34 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     }))
 }
 
+pub(crate) fn handle_agent_deregister(a: super::AgentDeregisterArgs) -> Result<Value, String> {
+    crate::repository_trust::require(Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+    let removed_peer_ids = agent_bus::deregister_peer(&a.repo_path, &a.peer_id)
+        .map_err(CommandError::into_message)?;
+    let removed = !removed_peer_ids.is_empty();
+    let mut lane_released = false;
+    if a.release_lane.unwrap_or(true) {
+        if agent_bus::release_lane(&a.repo_path, &a.peer_id).unwrap_or(false) {
+            lane_released = true;
+        }
+        for id in &removed_peer_ids {
+            if id != &a.peer_id && agent_bus::release_lane(&a.repo_path, id).unwrap_or(false) {
+                lane_released = true;
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "peer_id": a.peer_id,
+        "removed": removed,
+        "removed_peer_ids": removed_peer_ids,
+        "lane_released": lane_released,
+    }))
+}
+
 /// Puts the envelope in the target session's mailbox and says what happened, so the send
 /// result never claims a delivery the mailbox did not take.
 fn deposit_into_mailbox(
@@ -406,7 +481,7 @@ fn deposit_into_mailbox(
             false,
             Some("no_session"),
             Some(
-                "The target has no Claude session id, so there is no mailbox to deposit into."
+                "The target peer has no canonical provider session id (Claude session_id / Antigravity conversationId), so there is no mailbox to deposit into."
                     .into(),
             ),
             false,
@@ -481,95 +556,62 @@ struct SendTarget {
     liveness: String,
 }
 
-pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {
-    crate::repository_trust::require(Path::new(&a.repo_path))
-        .map_err(CommandError::into_message)?;
-    crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
-
-    // The message being answered is read first: it supplies the thread and the hop, and a
-    // reply to a message that is not on the bus is refused instead of sent unthreaded.
-    let answered = match a
-        .in_reply_to
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(id) => {
-            if !crate::agent_mailbox::valid_request_id(id) {
-                return Err("in_reply_to must be 1 to 64 ASCII letters, digits, '-' or '_'".into());
-            }
-            let found = agent_bus::get_message_by_id(&a.repo_path, id)
-                .map_err(CommandError::into_message)?;
-            Some(found.ok_or_else(|| {
-                format!(
-                    "in_reply_to '{id}' names no message on the bus; it may have been evicted, so send without in_reply_to or name a retained msg_id"
-                )
-            })?)
-        }
-        None => None,
-    };
-    let thread_key: Option<String> = a
-        .thread_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| answered.as_ref().and_then(|m| m.thread_key.clone()));
-
-    let target = match agent_bus::resolve_target_peer(&a.repo_path, &a.to_peer) {
-        Ok(peer) => SendTarget {
+fn resolve_send_target(repo_path: &str, selector: &str) -> Result<SendTarget, String> {
+    match agent_bus::resolve_target_peer(repo_path, selector) {
+        Ok(peer) => Ok(SendTarget {
             peer_id: peer.record.peer_id,
             branch: peer.record.branch,
             session_id: peer.record.provider_session_id,
             liveness: peer.liveness,
-        },
+        }),
         // A sender that never registered cannot be found as a peer, but a reply to it must
         // still work: the message it sent is on the bus under that exact identity. Only an
         // exact match counts, and an ambiguous peer stays an error.
         Err(agent_bus::PeerResolutionError::NotFound { target }) => {
-            match agent_bus::find_bus_sender(&a.repo_path, &a.to_peer)
+            match agent_bus::find_bus_sender(repo_path, selector)
                 .map_err(CommandError::into_message)?
             {
-                Some(identity) => SendTarget {
+                Some(identity) => Ok(SendTarget {
                     peer_id: identity,
                     branch: None,
                     session_id: None,
                     liveness: "unregistered".to_string(),
-                },
-                None => {
-                    return Err(agent_bus::PeerResolutionError::NotFound { target }
-                        .into_command_error()
-                        .into_message())
-                }
+                }),
+                None => Err(agent_bus::PeerResolutionError::NotFound { target }
+                    .into_command_error()
+                    .into_message()),
             }
         }
-        Err(e) => return Err(e.into_command_error().into_message()),
-    };
+        Err(e) => Err(e.into_command_error().into_message()),
+    }
+}
 
-    // An MCP caller is always an agent: it is never the person using GitPulse, whatever
-    // `from_peer` says. `post_peer_message` refuses the names reserved for a person.
+#[allow(clippy::too_many_arguments)]
+fn deliver_to_target(
+    repo_path: &str,
+    root_repo: &str,
+    from_peer: &str,
+    target: SendTarget,
+    body: &str,
+    kind: &str,
+    thread_key: Option<&str>,
+    msg_id_arg: Option<&str>,
+    in_reply_to: Option<&str>,
+    hop: u32,
+    max_hops: u32,
+) -> Result<Value, String> {
     let origin = agent_bus::MessageOrigin::Agent;
-    // The request only: the bus derives the stored hop and ceiling under its own lock from the
-    // thread and the answered row, so an explicit hop can raise the count but never lower it,
-    // and a reply can lower a ceiling but never raise it.
-    let hop = origin.effective_hop(a.hop.unwrap_or(1).max(1));
-    let max_hops = a.max_hops.unwrap_or(agent_bus::DEFAULT_MAX_HOPS);
-
-    let root_repo = crate::engine::git_cli::find_git_root(Path::new(&a.repo_path))
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| a.repo_path.clone());
-
     let message = agent_bus::post_peer_message_in_reply_to(
-        &a.repo_path,
+        repo_path,
         origin,
-        &a.from_peer,
+        from_peer,
         Some(&target.peer_id),
-        thread_key.as_deref(),
-        a.kind.as_deref().unwrap_or("note"),
-        &a.body,
+        thread_key,
+        kind,
+        body,
         target.branch.as_deref(),
-        a.msg_id.as_deref(),
-        a.in_reply_to.as_deref(),
+        msg_id_arg,
+        in_reply_to,
         hop,
         max_hops,
     )
@@ -586,8 +628,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         .clone()
         .unwrap_or_else(|| format!("msg-{}", message.seq));
 
-    let sender_provider = a
-        .from_peer
+    let sender_provider = from_peer
         .split_once(':')
         .map(|(p, _)| p.to_string())
         .unwrap_or_else(|| "peer".to_string());
@@ -603,17 +644,11 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         hop,
         max_hops,
         truncated_in_bus: truncated_in_mailbox,
-        repo_root: root_repo.clone(),
+        repo_root: root_repo.to_string(),
     };
-    // An envelope already at its hop limit is paused: the bus row is the record, and nothing is
-    // put where a hook or banner would push it to the recipient.
     let at_limit = hop >= max_hops;
-    //
-    // A retry of a row that was already delivered is decided before anything is deposited: the
-    // recipient's claimed copy expires after ten minutes, so a deposit here would hand it the
-    // same message a second time.
     let delivery_key = (
-        root_repo.clone(),
+        root_repo.to_string(),
         target.peer_id.clone(),
         msg_id.clone(),
         message.seq,
@@ -647,59 +682,40 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
 
     notify_in_process_waiters();
 
-    // The mailbox is all the push paths read, so a message that never reached it can only
-    // be surfaced by an inbox or wait call. A desktop answer wins only when the desktop used
-    // a channel independent of the mailbox ("managed" run delivery or the "banner" event);
-    // its "mailbox" outcomes, and replies from an older desktop with no channel, describe
-    // the mailbox and say nothing when the deposit failed.
-    //
-    // An exact retry must not wake the recipient twice. The desktop is skipped only on recorded
-    // evidence that an earlier delivery of this very message succeeded: the bus row already
-    // lists the target as a reader (a managed delivery acknowledges it), or this process
-    // remembers the outcome of a successful delivery. A failed, timed-out or offline first
-    // attempt records nothing, so its retry still delivers.
-    //
-    // The cache key carries the row's seq, so a new row that reuses a caller-chosen msg_id after
-    // the old one was evicted or repaired away never replays the old row's outcome.
     let mut replayed = false;
     let mut already_delivered = false;
     let desktop_outcome = if let Some(prior) = cached_outcome {
         replayed = true;
         Some(prior)
     } else if already_read {
-        // Acknowledged by the target already (a managed delivery does that): delivered
-        // before, with no stored outcome to replay, so the result says only that.
         already_delivered = true;
         None
     } else if !at_limit && target.liveness == "live" {
-        {
-            let outcome = match reach_desktop_agent_deliver(
-                &root_repo,
-                &target.peer_id,
-                &msg_id,
-                None,
-                None,
-                None,
-                None,
-                None,
-            ) {
-                Some(Ok(reply)) => {
-                    let independent =
-                        matches!(reply["channel"].as_str(), Some("managed" | "banner"));
-                    (independent || deposited).then(|| {
-                        reply["delivery_outcome"]
-                            .as_str()
-                            .unwrap_or("queued_for_hook_boundary")
-                            .to_string()
-                    })
-                }
-                _ => None,
-            };
-            if let Some(ref done) = outcome {
-                remember_delivered(delivery_key.clone(), done.clone());
+        let outcome = match reach_desktop_agent_deliver(
+            root_repo,
+            &target.peer_id,
+            &msg_id,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ) {
+            Some(Ok(reply)) => {
+                let independent = matches!(reply["channel"].as_str(), Some("managed" | "banner"));
+                (independent || deposited).then(|| {
+                    reply["delivery_outcome"]
+                        .as_str()
+                        .unwrap_or("queued_for_hook_boundary")
+                        .to_string()
+                })
             }
-            outcome
+            _ => None,
+        };
+        if let Some(ref done) = outcome {
+            remember_delivered(delivery_key.clone(), done.clone());
         }
+        outcome
     } else {
         None
     };
@@ -736,7 +752,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
 
     Ok(json!({
         "ok": true,
-        "repo_path": a.repo_path,
+        "repo_path": repo_path,
         "msg_id": msg_id,
         "to_peer": target.peer_id,
         "liveness": target.liveness,
@@ -747,6 +763,327 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "truncated_in_mailbox": truncated_in_mailbox,
         "mailbox": mailbox,
         "message": message,
+    }))
+}
+
+fn fanout_msg_id(base: Option<&str>, idx: usize) -> Option<String> {
+    let base = base.map(str::trim).filter(|s| !s.is_empty())?;
+    let suffix = format!("-{idx}");
+    let max_prefix = 64usize.saturating_sub(suffix.len());
+    let prefix: String = base.chars().take(max_prefix).collect();
+    Some(format!("{prefix}{suffix}"))
+}
+
+pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {
+    crate::repository_trust::require(Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+
+    let to_peer_opt = a
+        .to_peer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let to_peers_opt = a.to_peers.as_ref();
+    if to_peer_opt.is_none() && to_peers_opt.is_none() {
+        return Err(
+            "missing_target: provide either to_peer (peer selector or 'all') or to_peers"
+                .to_string(),
+        );
+    }
+    if to_peer_opt.is_some() && to_peers_opt.is_some() {
+        return Err(
+            "ambiguous_target: pass either to_peer or to_peers, not both".to_string(),
+        );
+    }
+
+    // The message being answered is read first: it supplies the thread and the hop, and a
+    // reply to a message that is not on the bus is refused instead of sent unthreaded.
+    let answered = match a
+        .in_reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(id) => {
+            if !crate::agent_mailbox::valid_request_id(id) {
+                return Err("in_reply_to must be 1 to 64 ASCII letters, digits, '-' or '_'".into());
+            }
+            let found = agent_bus::get_message_by_id(&a.repo_path, id)
+                .map_err(CommandError::into_message)?;
+            Some(found.ok_or_else(|| {
+                format!(
+                    "in_reply_to '{id}' names no message on the bus; it may have been evicted, so send without in_reply_to or name a retained msg_id"
+                )
+            })?)
+        }
+        None => None,
+    };
+    let thread_key: Option<String> = a
+        .thread_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| answered.as_ref().and_then(|m| m.thread_key.clone()));
+
+    // An MCP caller is always an agent: it is never the person using GitPulse, whatever
+    // `from_peer` says. `post_peer_message` refuses the names reserved for a person.
+    let origin = agent_bus::MessageOrigin::Agent;
+    let hop = origin.effective_hop(a.hop.unwrap_or(1).max(1));
+    let max_hops = a.max_hops.unwrap_or(agent_bus::DEFAULT_MAX_HOPS);
+    let kind = a.kind.as_deref().unwrap_or("note");
+
+    let root_repo = crate::engine::git_cli::find_git_root(Path::new(&a.repo_path))
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| a.repo_path.clone());
+
+    // Single peer path (exact legacy behavior & response shape).
+    if let Some(selector) = to_peer_opt {
+        if !selector.eq_ignore_ascii_case("all") {
+            let target = resolve_send_target(&a.repo_path, selector)?;
+            return deliver_to_target(
+                &a.repo_path,
+                &root_repo,
+                &a.from_peer,
+                target,
+                &a.body,
+                kind,
+                thread_key.as_deref(),
+                a.msg_id.as_deref(),
+                a.in_reply_to.as_deref(),
+                hop,
+                max_hops,
+            );
+        }
+    }
+
+    // Multi-peer fan-out (`to_peers`) or broadcast (`to_peer: "all"`).
+    let is_broadcast = to_peer_opt.is_some_and(|s| s.eq_ignore_ascii_case("all"));
+    let mut deliveries: Vec<Value> = Vec::new();
+    let mut delivered_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut first_success: Option<Value> = None;
+
+    if is_broadcast {
+        let reconciled = agent_bus::list_reconciled_peers(&a.repo_path)
+            .map_err(CommandError::into_message)?;
+        let from_trimmed = a.from_peer.trim();
+        let targets: Vec<SendTarget> = reconciled
+            .into_iter()
+            .filter(|p| {
+                p.liveness == "live"
+                    && p.record.peer_id != from_trimmed
+                    && p.record.role.as_deref() != Some(from_trimmed)
+            })
+            .map(|p| SendTarget {
+                peer_id: p.record.peer_id,
+                branch: p.record.branch,
+                session_id: p.record.provider_session_id,
+                liveness: p.liveness,
+            })
+            .collect();
+
+        if targets.is_empty() {
+            // Still record a broadcast row on the bus so late joiners or inbox readers see it.
+            let message = agent_bus::post_peer_message_in_reply_to(
+                &a.repo_path,
+                origin,
+                &a.from_peer,
+                None,
+                thread_key.as_deref(),
+                kind,
+                &a.body,
+                None,
+                a.msg_id.as_deref(),
+                a.in_reply_to.as_deref(),
+                hop,
+                max_hops,
+            )
+            .map_err(CommandError::into_message)?;
+            notify_in_process_waiters();
+            let msg_id = message
+                .msg_id
+                .clone()
+                .unwrap_or_else(|| format!("msg-{}", message.seq));
+            return Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "msg_id": msg_id,
+                "to_peer": "all",
+                "liveness": "broadcast",
+                "delivery_outcome": "bus_only",
+                "replayed": false,
+                "hop": message.hop.unwrap_or(hop),
+                "max_hops": message.max_hops.unwrap_or(max_hops),
+                "truncated_in_mailbox": false,
+                "mailbox": {
+                    "deposited": false,
+                    "reason": "no_live_peers",
+                    "detail": "No other live peers were registered; broadcast recorded on the bus only.",
+                    "duplicate": false,
+                    "overflow_notice": false,
+                },
+                "message": message,
+                "broadcast": true,
+                "delivered_count": 0,
+                "failed_count": 0,
+                "deliveries": [],
+            }));
+        }
+
+        for (idx, target) in targets.into_iter().enumerate() {
+            let peer_name = target.peer_id.clone();
+            let sub_msg_id = fanout_msg_id(a.msg_id.as_deref(), idx);
+            match deliver_to_target(
+                &a.repo_path,
+                &root_repo,
+                &a.from_peer,
+                target,
+                &a.body,
+                kind,
+                thread_key.as_deref(),
+                sub_msg_id.as_deref(),
+                a.in_reply_to.as_deref(),
+                hop,
+                max_hops,
+            ) {
+                Ok(res) => {
+                    delivered_count += 1;
+                    if first_success.is_none() {
+                        first_success = Some(res.clone());
+                    }
+                    deliveries.push(res);
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    deliveries.push(json!({
+                        "ok": false,
+                        "to_peer": peer_name,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+    } else {
+        let raw_list = to_peers_opt.unwrap();
+        let mut unique_selectors: Vec<String> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for item in raw_list {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                unique_selectors.push(trimmed.to_string());
+            }
+        }
+        if unique_selectors.is_empty() {
+            return Err("to_peers must contain at least one non-empty peer selector".to_string());
+        }
+        for (idx, selector) in unique_selectors.into_iter().enumerate() {
+            let sub_msg_id = fanout_msg_id(a.msg_id.as_deref(), idx);
+            let res = resolve_send_target(&a.repo_path, &selector).and_then(|target| {
+                deliver_to_target(
+                    &a.repo_path,
+                    &root_repo,
+                    &a.from_peer,
+                    target,
+                    &a.body,
+                    kind,
+                    thread_key.as_deref(),
+                    sub_msg_id.as_deref(),
+                    a.in_reply_to.as_deref(),
+                    hop,
+                    max_hops,
+                )
+            });
+            match res {
+                Ok(val) => {
+                    delivered_count += 1;
+                    if first_success.is_none() {
+                        first_success = Some(val.clone());
+                    }
+                    deliveries.push(val);
+                }
+                Err(err) => {
+                    failed_count += 1;
+                    deliveries.push(json!({
+                        "ok": false,
+                        "to_peer": selector,
+                        "error": err,
+                    }));
+                }
+            }
+        }
+    }
+
+    let summary_target = if is_broadcast {
+        "all".to_string()
+    } else {
+        format!("peers:{delivered_count}")
+    };
+    let summary_msg_id = first_success
+        .as_ref()
+        .and_then(|v| v["msg_id"].as_str())
+        .map(str::to_string)
+        .or_else(|| a.msg_id.clone())
+        .unwrap_or_else(|| "fanout".to_string());
+    let summary_hop = first_success
+        .as_ref()
+        .and_then(|v| v["hop"].as_u64())
+        .map(|h| h as u32)
+        .unwrap_or(hop);
+    let summary_max_hops = first_success
+        .as_ref()
+        .and_then(|v| v["max_hops"].as_u64())
+        .map(|h| h as u32)
+        .unwrap_or(max_hops);
+    let summary_truncated = deliveries
+        .iter()
+        .any(|d| d["truncated_in_mailbox"].as_bool().unwrap_or(false));
+    let summary_message = first_success
+        .as_ref()
+        .map(|v| v["message"].clone())
+        .unwrap_or_else(|| json!({}));
+    let summary_mailbox = first_success
+        .as_ref()
+        .map(|v| v["mailbox"].clone())
+        .unwrap_or_else(|| {
+            json!({
+                "deposited": false,
+                "reason": "failed",
+                "detail": "No target peer accepted delivery.",
+                "duplicate": false,
+                "overflow_notice": false,
+            })
+        });
+    let summary_outcome = if delivered_count > 0 && failed_count == 0 {
+        if is_broadcast {
+            "broadcast_delivered"
+        } else {
+            "fanout_delivered"
+        }
+    } else if delivered_count > 0 {
+        "partial_delivery"
+    } else {
+        "delivery_failed"
+    };
+
+    Ok(json!({
+        "ok": failed_count == 0 && delivered_count > 0,
+        "repo_path": a.repo_path,
+        "msg_id": summary_msg_id,
+        "to_peer": summary_target,
+        "liveness": if is_broadcast { "broadcast" } else { "fanout" },
+        "delivery_outcome": summary_outcome,
+        "replayed": false,
+        "hop": summary_hop,
+        "max_hops": summary_max_hops,
+        "truncated_in_mailbox": summary_truncated,
+        "mailbox": summary_mailbox,
+        "message": summary_message,
+        "broadcast": is_broadcast,
+        "delivered_count": delivered_count,
+        "failed_count": failed_count,
+        "deliveries": deliveries,
     }))
 }
 
@@ -1206,6 +1543,38 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         "acked": ack,
         "acked_count": res.acked_count,
         "ack_error": res.ack_error,
+        "latest_seq": res.latest_seq,
+        "next_since_seq": res.next_since_seq,
+        "mailbox_cursor_ms": res.mailbox_cursor_ms,
+        "dropped_before_seq": res.dropped_before_seq,
+        "pinned_below_dropped_before_seq": res.pinned_below_dropped_before_seq,
+        "has_more": res.has_more,
+        "messages": res.messages,
+    }))
+}
+
+pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String> {
+    crate::repository_trust::require(Path::new(&a.repo_path))
+        .map_err(CommandError::into_message)?;
+    let limit = a.limit.map(|l| l as usize).unwrap_or(50);
+    let (res, _) = collect_deduped_peer_inbox(
+        &a.repo_path,
+        &a.for_peer,
+        a.provider_session_id.as_deref(),
+        a.since_seq.unwrap_or(0),
+        a.since_mailbox_ms,
+        a.thread_key.as_deref(),
+        a.include_broadcasts.unwrap_or(false),
+        false,
+        limit,
+    )?;
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "for_peer": a.for_peer,
+        "acked": false,
+        "acked_count": 0,
+        "ack_error": Value::Null,
         "latest_seq": res.latest_seq,
         "next_since_seq": res.next_since_seq,
         "mailbox_cursor_ms": res.mailbox_cursor_ms,

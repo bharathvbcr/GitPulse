@@ -1,8 +1,23 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { appVersion } from "./app-version.mjs";
+
+const EXPECTED_SKILLS = [
+  "a2a",
+  "collisions",
+  "commit-and-merge",
+  "insights",
+  "load",
+  "merge-prs",
+  "merge-train",
+  "parallel-tasks",
+  "tasks",
+  "terminal",
+  "worktrees",
+  "wrap-up",
+];
 
 /**
  * Cursor is the only client of the three that renders a plugin logo.
@@ -60,6 +75,21 @@ describe("native Cursor plugin package", () => {
     // PNG magic. An HTML error page or an LFS pointer saved under a .png name
     // parses as neither, and would otherwise ship as a broken image.
     expect([...bytes.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  });
+
+  it("exposes all 12 shared skills with valid Agent Plugins 1.0.0 frontmatter", () => {
+    const skillsDir = path.join(PLUGIN, "skills");
+    const actualSkills = readdirSync(skillsDir)
+      .filter((name) => statSync(path.join(skillsDir, name)).isDirectory())
+      .sort();
+    expect(actualSkills).toEqual(EXPECTED_SKILLS);
+    for (const skill of EXPECTED_SKILLS) {
+      const skillPath = path.join(skillsDir, skill, "SKILL.md");
+      expect(existsSync(skillPath), `${skill}/SKILL.md exists`).toBe(true);
+      const body = readFileSync(skillPath, "utf8");
+      expect(body, `${skill} frontmatter`).toMatch(new RegExp(`^---\\n[\\s\\S]*?^name:\\s+${skill}$`, "m"));
+      expect(body, `${skill} agent-plugins metadata`).toMatch(/agent-plugins:\s*"1\.0\.0"/);
+    }
   });
 });
 

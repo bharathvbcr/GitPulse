@@ -8429,6 +8429,54 @@ pub fn merge_worktree_pipeline(
     )
 }
 
+/// Checks whether `branch` is protected by `gitpulse.lockedBranch` or `archive/`.
+/// Returns `Ok(Some(reason))` if locked-in (never delete/remove), `Ok(None)` if
+/// unlocked, or `Err` when locked-in configuration could not be read (fail closed).
+pub fn check_branch_locked_in(repo: &Path, branch: &str) -> Result<Option<String>, CommandError> {
+    let locked = crate::engine::deadbranch::locked_in_refs(repo, &[])?;
+    let full_ref = format!("refs/heads/{branch}");
+    if locked.contains(&full_ref) {
+        return Ok(Some(format!(
+            "branch {branch} is locked-in ({} or archive/), so its worktree and branch were kept",
+            crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+        )));
+    }
+    Ok(None)
+}
+
+/// Creates a safety backup ref (`refs/gitpulse/backups/<branch>-<ts>`) pointing at
+/// `commit_oid` before a destructive branch deletion (`git branch -D`).
+pub fn create_branch_backup_ref(
+    repo: &Path,
+    branch: &str,
+    commit_oid: &str,
+) -> Result<String, CommandError> {
+    let safe_branch: String = branch
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = safe_branch.trim_matches(['-', '.']);
+    let label = if trimmed.is_empty() {
+        "branch"
+    } else {
+        trimmed
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_ref = format!("refs/gitpulse/backups/{label}-{ts}");
+    validate_ref_name(&backup_ref)?;
+    git_text(repo, &["update-ref", &backup_ref, commit_oid])?;
+    Ok(backup_ref)
+}
+
 fn map_pipeline_integrate_error(
     source_branch: &str,
     target: &str,
@@ -8568,63 +8616,96 @@ fn merge_worktree_pipeline_with_gate(
 
         if current_source_sha == source_sha {
             let mut safe_to_delete_branch = true;
-            if let Some(ref wt_path) = source_wt_path {
-                let still_clean = user_changed_paths(wt_path)
-                    .map(|(dirty, _)| dirty.is_empty())
-                    .unwrap_or(false);
-                if still_clean {
-                    let remove_argv = remove_worktree_argv(wt_path, true);
-                    let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
-                    match crate::harness::guard_command(anchor_str, &remove_refs) {
-                        Ok(_) => {
-                            // The merge is done and stays done. Whatever is
-                            // still working in the lane keeps its worktree
-                            // and its branch; nothing is signalled before an
-                            // agent attributed to the lane has been ruled out.
-                            let hold = agent_hold(anchor_str, wt_path, Some(source_branch), false)
-                                .or_else(|| match reap_then_hold(Path::new(wt_path), false) {
-                                    Ok(reaped) => reaped.hold,
-                                    Err(e) => Some(format!(
-                                        "could not check or reap its processes: {}",
-                                        e.message()
-                                    )),
-                                });
-                            match hold {
-                                Some(reason) => {
-                                    kept_reason = Some(reason);
-                                    safe_to_delete_branch = false;
-                                }
-                                None => match remove_worktree(anchor_str, wt_path, true) {
-                                    Ok(_) => wt_removed = true,
-                                    Err(e) => {
-                                        kept_reason = Some(format!(
-                                            "git could not remove it: {}",
+            // Match `waylode_worktree_prune`: a locked-in branch (`gitpulse.lockedBranch`
+            // or `archive/`) keeps its worktree and branch; fail closed if unreadable.
+            match check_branch_locked_in(&anchor, source_branch) {
+                Ok(Some(reason)) => {
+                    kept_reason = Some(reason);
+                    safe_to_delete_branch = false;
+                }
+                Err(err) => {
+                    kept_reason = Some(format!(
+                        "could not read locked-in branches, so worktree and branch were kept: {}",
+                        err.message()
+                    ));
+                    safe_to_delete_branch = false;
+                }
+                Ok(None) => {}
+            }
+            if safe_to_delete_branch {
+                if let Some(ref wt_path) = source_wt_path {
+                    let still_clean = user_changed_paths(wt_path)
+                        .map(|(dirty, _)| dirty.is_empty())
+                        .unwrap_or(false);
+                    if still_clean {
+                        let remove_argv = remove_worktree_argv(wt_path, true);
+                        let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
+                        match crate::harness::guard_command(anchor_str, &remove_refs) {
+                            Ok(_) => {
+                                // The merge is done and stays done. Whatever is
+                                // still working in the lane keeps its worktree
+                                // and its branch; nothing is signalled before an
+                                // agent attributed to the lane has been ruled out.
+                                let hold = agent_hold(anchor_str, wt_path, Some(source_branch), false)
+                                    .or_else(|| match reap_then_hold(Path::new(wt_path), false) {
+                                        Ok(reaped) => reaped.hold,
+                                        Err(e) => Some(format!(
+                                            "could not check or reap its processes: {}",
                                             e.message()
-                                        ));
+                                        )),
+                                    });
+                                match hold {
+                                    Some(reason) => {
+                                        kept_reason = Some(reason);
                                         safe_to_delete_branch = false;
                                     }
-                                },
+                                    None => match remove_worktree(anchor_str, wt_path, true) {
+                                        Ok(_) => wt_removed = true,
+                                        Err(e) => {
+                                            kept_reason = Some(format!(
+                                                "git could not remove it: {}",
+                                                e.message()
+                                            ));
+                                            safe_to_delete_branch = false;
+                                        }
+                                    },
+                                }
+                            }
+                            Err(e) => {
+                                kept_reason = Some(format!("refused by the command gate: {e}"));
+                                safe_to_delete_branch = false;
                             }
                         }
-                        Err(e) => {
-                            kept_reason = Some(format!("refused by the command gate: {e}"));
-                            safe_to_delete_branch = false;
-                        }
+                    } else {
+                        kept_reason = Some(
+                            "it has uncommitted changes, or its status could not be read".to_string(),
+                        );
+                        safe_to_delete_branch = false;
                     }
-                } else {
-                    kept_reason = Some(
-                        "it has uncommitted changes, or its status could not be read".to_string(),
-                    );
-                    safe_to_delete_branch = false;
                 }
             }
             if safe_to_delete_branch {
                 let del_flag = if squash { "-D" } else { "-d" };
-                if crate::harness::guard_command(
-                    anchor_str,
-                    &["git", "branch", del_flag, source_branch],
-                )
-                .is_ok()
+                let backup_ok = if squash {
+                    match create_branch_backup_ref(&anchor, source_branch, &current_source_sha) {
+                        Ok(_) => true,
+                        Err(err) => {
+                            kept_reason = Some(format!(
+                                "could not create safety backup ref before git branch -D, so branch was kept: {}",
+                                err.message()
+                            ));
+                            false
+                        }
+                    }
+                } else {
+                    true
+                };
+                if backup_ok
+                    && crate::harness::guard_command(
+                        anchor_str,
+                        &["git", "branch", del_flag, source_branch],
+                    )
+                    .is_ok()
                 {
                     let _ = git_text(&anchor, &["branch", del_flag, source_branch]);
                 }

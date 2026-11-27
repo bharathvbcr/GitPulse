@@ -275,7 +275,7 @@ pub fn build_native_menu<R: Runtime>(
     #[cfg(not(target_os = "macos"))]
     let file_settings_item = item(app, actions::SETTINGS, "Settings…", Some(SETTINGS_ACCEL))?;
 
-    #[allow(unused_mut)]
+    #[cfg_attr(target_os = "macos", allow(unused_mut))]
     let mut file_refs: Vec<&dyn tauri::menu::IsMenuItem<R>> = vec![
         &open_item,
         &clone_item,
@@ -477,6 +477,7 @@ pub fn build_native_menu<R: Runtime>(
             #[cfg(not(target_os = "macos"))]
             &PredefinedMenuItem::about(app, None, Some(about.clone()))?,
             &item(app, actions::DOCUMENTATION, "Waylode Help", None)?,
+            &item(app, actions::WALKTHROUGH, "Guided Walkthrough…", None)?,
             &item(
                 app,
                 actions::SHORTCUTS,
@@ -485,6 +486,7 @@ pub fn build_native_menu<R: Runtime>(
             )?,
             &PredefinedMenuItem::separator(app)?,
             &item(app, actions::DIAGNOSTICS, "Diagnostics…", None)?,
+            &item(app, actions::PERMISSIONS, "Privacy & Permissions…", None)?,
             &item(app, actions::SETUP_TOOLS, "Set Up Optional Tools…", None)?,
             &PredefinedMenuItem::separator(app)?,
             #[cfg(not(target_os = "macos"))]

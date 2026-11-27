@@ -223,7 +223,7 @@ impl std::fmt::Display for LandError {
 impl std::error::Error for LandError {}
 
 /// Context passed to an optional pre-CAS batch update hook/gate.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BatchUpdateContext<'a> {
     pub repo: &'a Path,
     pub target_branch: &'a str,
@@ -234,7 +234,7 @@ pub(crate) struct BatchUpdateContext<'a> {
 }
 
 /// Verdict returned by an optional pre-CAS batch update hook/gate.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchUpdateDecision {
     Allow,

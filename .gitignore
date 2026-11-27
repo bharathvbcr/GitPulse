@@ -420,3 +420,8 @@ blob-report/
 
 /src-tauri/crates/waylode-protocol/target/
 /crates/waylode-worktree/target/
+
+# DevCouncil local state
+.devcouncil/*
+!/.devcouncil/
+!.devcouncil/config.yaml

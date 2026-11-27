@@ -32,13 +32,12 @@ pub const PUBLIC_DEVMAP_GIT: &str = "https://github.com/bharathvbcr/DevCouncil.g
 pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
 /// Commits the remote installs build, as 40-hex SHAs rather than tags or
 /// `latest`: a tag can be moved and `@latest` follows whatever was pushed
-/// last, while a SHA names one tree. Both are the newest published release
-/// (DevCouncil v0.2.3, Manvi v0.0.5); bump them together with the version
-/// GitPulse is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "97741aec2a7150e7288733542200e4d26e939daa";
-pub const MANVI_GO_REV: &str = "2b804415503017a8f56910c285c85be61d37ff22";
+/// last, while a SHA names one tree. Bump them together with the version
+/// Waylode is qualified against, never to "whatever is newest".
+pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
+pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
 pub const MANVI_GO_INSTALL: &str =
-    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@2b804415503017a8f56910c285c85be61d37ff22";
+    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -65,16 +64,54 @@ impl ExternalTool {
 
     fn env_bin(self) -> &'static str {
         match self {
+            Self::Devmap => "WAYLODE_DEVMAP_BIN",
+            Self::Manvi => "WAYLODE_MANVI_BIN",
+        }
+    }
+
+    fn legacy_env_bin(self) -> &'static str {
+        match self {
             Self::Devmap => "GITPULSE_DEVMAP_BIN",
             Self::Manvi => "GITPULSE_MANVI_BIN",
         }
     }
 
+    fn env_bin_override(self) -> Option<(&'static str, String)> {
+        if let Ok(explicit) = std::env::var(self.env_bin()) {
+            if !explicit.is_empty() {
+                return Some((self.env_bin(), explicit));
+            }
+        }
+        if let Ok(explicit) = std::env::var(self.legacy_env_bin()) {
+            return Some((self.legacy_env_bin(), explicit));
+        }
+        None
+    }
+
     fn env_root(self) -> &'static str {
+        match self {
+            Self::Devmap => "WAYLODE_DEVCOUNCIL_ROOT",
+            Self::Manvi => "WAYLODE_MANVI_ROOT",
+        }
+    }
+
+    fn legacy_env_root(self) -> &'static str {
         match self {
             Self::Devmap => "GITPULSE_DEVCOUNCIL_ROOT",
             Self::Manvi => "GITPULSE_MANVI_ROOT",
         }
+    }
+
+    fn env_root_override(self) -> Option<(&'static str, String)> {
+        if let Ok(explicit) = std::env::var(self.env_root()) {
+            if !explicit.is_empty() {
+                return Some((self.env_root(), explicit));
+            }
+        }
+        if let Ok(explicit) = std::env::var(self.legacy_env_root()) {
+            return Some((self.legacy_env_root(), explicit));
+        }
+        None
     }
 
     fn sibling_names(self) -> &'static [&'static str] {
@@ -447,14 +484,13 @@ fn search_roots() -> Vec<PathBuf> {
 
 /// Source root: env → saved config → sibling walk.
 pub fn resolve_source_root(tool: ExternalTool) -> Result<PathBuf, String> {
-    if let Ok(explicit) = std::env::var(tool.env_root()) {
+    if let Some((var, explicit)) = tool.env_root_override() {
         let path = PathBuf::from(&explicit);
         if path.is_dir() {
             return Ok(path);
         }
         return Err(format!(
-            "{} is set to {explicit}, but that path is not a directory",
-            tool.env_root()
+            "{var} is set to {explicit}, but that path is not a directory",
         ));
     }
     if let Some(saved) = tool_config::saved_source_root(tool) {
@@ -744,9 +780,10 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
                     })
                     .unwrap_or_else(|| {
                         format!(
-                            "no local checkout (clone {}, or set {})",
+                            "no local checkout (clone {}, or set {} / {})",
                             tool.public_git(),
-                            tool.env_root()
+                            tool.env_root(),
+                            tool.legacy_env_root(),
                         )
                     }),
             ),
@@ -829,7 +866,7 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
     });
 
     // Explicit env first — refuse rather than search past.
-    if let Ok(explicit) = std::env::var(tool.env_bin()) {
+    if let Some((var, explicit)) = tool.env_bin_override() {
         let path = PathBuf::from(&explicit);
         if path.is_file() {
             let path_s = explicit;
@@ -858,8 +895,7 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             lookup: ToolLookup::ExplicitMissing,
             version: None,
             reason: Some(format!(
-                "{} is set to {explicit}, but that path is not a file",
-                tool.env_bin()
+                "{var} is set to {explicit}, but that path is not a file",
             )),
             source_checkout: source.map(|p| p.display().to_string()),
             install_ready,

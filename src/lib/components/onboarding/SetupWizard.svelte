@@ -228,13 +228,34 @@
       <div class="px-4 py-3 space-y-3 text-xs text-textSecondary min-h-[200px]">
         {#if $wizard.step === "explain"}
           <p>
-            The code map powers Code → Map and symbol search.
-            Manvi adds local policy checks for git mutations.
-            Both are optional — Waylode works without them.
+            Optional native tools that extend Waylode — Waylode works without installing any of them.
           </p>
+          <div class="grid gap-2">
+            <div class="rounded-lg border border-edge bg-surfaceHover/40 px-3 py-2">
+              <div class="font-medium text-textPrimary">Code Map (DevMap)</div>
+              <p class="text-meta text-textMuted mt-0.5">
+                The code map powers Code → Map, symbol search, callers, and blast-radius navigation.
+              </p>
+            </div>
+            <div class="rounded-lg border border-edge bg-surfaceHover/40 px-3 py-2">
+              <div class="font-medium text-textPrimary">Policy &amp; AI (Manvi)</div>
+              <p class="text-meta text-textMuted mt-0.5">
+                Manvi adds local policy checks for git mutations, build leases, and managed agent runs.
+              </p>
+            </div>
+            <div class="rounded-lg border border-edge bg-surfaceHover/40 px-3 py-2">
+              <div class="font-medium text-textPrimary">Connect your agent (MCP)</div>
+              <p class="text-meta text-textMuted mt-0.5">
+                Links bundled <span class="font-mono">waylode-mcp</span> and <span class="font-mono">waylode-hook</span> for Claude Code, Codex, and Cursor without a Rust toolchain.
+              </p>
+            </div>
+          </div>
           <p class="text-textMuted text-meta">
             Install order: PATH → prebuilt release → cargo/go install → local checkout.
             There is no uv / Python path — these are native binaries.
+          </p>
+          <p class="text-textMuted text-meta">
+            macOS tip: run Waylode from <span class="font-mono">/Applications</span> rather than a translocated DMG so permissions and CLI links persist.
           </p>
           <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
             Continue <ChevronRight size={12} />

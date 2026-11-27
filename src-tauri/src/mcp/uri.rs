@@ -26,9 +26,6 @@ pub const SCHEME: &str = "waylode://";
 /// Legacy scheme accepted by [`parse`] during the GitPulse -> Waylode transition.
 pub const LEGACY_SCHEME: &str = "gitpulse://";
 
-/// Compatibility alias for [`LEGACY_SCHEME`].
-pub const ALIAS_SCHEME: &str = LEGACY_SCHEME;
-
 /// What a well-formed `gitpulse://` URI addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {

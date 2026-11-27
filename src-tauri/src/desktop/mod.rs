@@ -11,6 +11,7 @@ pub mod instance;
 pub mod launch;
 pub mod launch_agent;
 mod menu;
+pub mod permissions;
 pub mod popover;
 pub mod pressure;
 pub mod shell;
@@ -677,6 +678,9 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     crate::repository_trust::require(Path::new(repo)).map_err(|e| e.message().to_string())?;
 
     if let Some(mode) = spawn.as_deref() {
+        let permission_mode = peer_id
+            .strip_prefix("kickoff:")
+            .filter(|m| matches!(*m, "edit" | "auto_review" | "preapproved" | "ask" | "inspect"));
         return serve_kickoff_spawn(
             app,
             repo,
@@ -686,6 +690,70 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
             branch.as_deref(),
             prompt.as_deref(),
             task_id.as_deref(),
+            permission_mode,
+        );
+    }
+
+    if peer_id == "teardown:managed" {
+        let run_id = task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("managed teardown requires run_id")?;
+        let wb = app
+            .try_state::<crate::workbench::WorkbenchState>()
+            .map(|s| s.inner().clone())
+            .ok_or("workbench state is unavailable")?;
+        wb.request(
+            "runs.stop_managed",
+            &serde_json::json!({ "id": run_id }).to_string(),
+        )
+        .map_err(|e| format!("{}: {}", e.code, e.message))?;
+        return Ok(serde_json::json!({
+            "ok": true,
+            "run_id": run_id,
+            "stopped": true,
+        }));
+    }
+
+    if matches!(
+        peer_id.as_str(),
+        "teardown:terminal" | "teardown:terminal:force"
+    ) {
+        let target_sid = task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("terminal teardown requires terminal_session_id")?;
+        let force_busy = peer_id.ends_with(":force");
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
+        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
+        return crate::terminal::orchestrate::close_repo_session(
+            terminals.inner(),
+            &ui,
+            repo,
+            target_sid,
+            branch.as_deref(),
+            force_busy,
+        );
+    }
+
+    if peer_id.starts_with("teardown:idle") {
+        let force_busy = peer_id.contains(":force");
+        let dry_run = peer_id.contains(":dry");
+        let terminals = app
+            .try_state::<crate::terminal::TerminalSessions>()
+            .ok_or("terminal sessions state is unavailable")?;
+        let ui = crate::terminal::orchestrate::AppOrchestrateUiSink::new(app.clone());
+        return crate::terminal::orchestrate::teardown_idle_repo_sessions(
+            terminals.inner(),
+            &ui,
+            repo,
+            branch.as_deref(),
+            force_busy,
+            dry_run,
         );
     }
 
@@ -770,7 +838,8 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                 },
             );
             if let Ok(Ok(ans)) = rx.recv_timeout(std::time::Duration::from_millis(2800)) {
-                if ans["state"] == "delivered" {
+                let state = ans["state"].as_str().unwrap_or_default();
+                if matches!(state, "delivered" | "queued") {
                     let _ = crate::engine::agent_bus::ack_messages(
                         repo,
                         &peer.record.peer_id,
@@ -782,9 +851,14 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                     ) {
                         let _ = mb.mark_claimed_by_id(sid, msg_id, std::time::SystemTime::now());
                     }
+                    let outcome = if state == "queued" {
+                        "queued_for_next_turn"
+                    } else {
+                        "woken_immediately"
+                    };
                     return Ok(serde_json::json!({
                         "ok": true,
-                        "delivery_outcome": "woken_immediately",
+                        "delivery_outcome": outcome,
                         "channel": "managed",
                     }));
                 }
@@ -866,6 +940,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
     branch: Option<&str>,
     prompt: Option<&str>,
     task_id: Option<&str>,
+    permission_mode: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let chosen_provider = provider.unwrap_or("claude");
     if !matches!(chosen_provider, "claude" | "agy" | "codex") {
@@ -879,6 +954,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .ok_or("terminal kickoff spawn requires a non-empty prompt")?;
             let payload = serde_json::json!({
                 "repo": repo,
+                "worktree_path": repo,
                 "provider": chosen_provider,
                 "branch": branch,
                 "prompt": prompt_text,
@@ -909,6 +985,8 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "ok": true,
                 "spawn": "terminal",
                 "provider": chosen_provider,
+                "worktree_path": repo,
+                "branch": branch,
                 "auto_wake": true,
                 "delivery_outcome": outcome,
             }))
@@ -922,26 +1000,21 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .try_state::<crate::workbench::WorkbenchState>()
                 .map(|s| s.inner().clone())
                 .ok_or("workbench state is unavailable")?;
-            let task = wb
-                .request("items.get", &serde_json::json!({ "id": tid }).to_string())
+            let (resolved_task_id, source_revision, repo_id, repo_revision) = wb
+                .resolve_task_for_kickoff(repo, tid)
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            let source_revision = task["item"]["revision"]
-                .as_u64()
-                .ok_or("task item has no revision")?;
-            let repo_id = task["item"]["primary_repository_id"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .ok_or("task item has no primary_repository_id")?
-                .to_string();
-            let repo_row = wb
-                .request(
-                    "repositories.get",
-                    &serde_json::json!({ "id": repo_id }).to_string(),
-                )
-                .map_err(|e| format!("{}: {}", e.code, e.message))?;
-            let repo_revision = repo_row["item"]["revision"]
-                .as_u64()
-                .ok_or("repository has no revision")?;
+            let chosen_permission = permission_mode.unwrap_or("edit");
+            // If `repo` is already an isolated linked worktree provisioned for `branch`,
+            // run directly inside it; otherwise ask `runs.prepare_managed` to provision a
+            // fresh isolated worktree (`worktree: true`) so managed workers never mutate main.
+            let repo_path_ref = Path::new(repo);
+            let already_linked_wt = match (
+                crate::engine::git_cli::resolve_git_dir(repo_path_ref),
+                crate::engine::git_cli::resolve_git_common_dir(repo_path_ref),
+            ) {
+                (Ok(gd), Ok(cd)) => gd != cd,
+                _ => false,
+            };
             let clean_req: String = request_id
                 .chars()
                 .map(|c| {
@@ -957,17 +1030,25 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
             let prepare_body = serde_json::json!({
                 "id": run_id,
                 "request_id": format!("prep_{clean_req}"),
-                "task_id": tid,
+                "task_id": resolved_task_id,
                 "source_revision": source_revision,
                 "repository_id": repo_id,
                 "repository_revision": repo_revision,
                 "provider": chosen_provider,
-                "permission_mode": "inspect",
+                "permission_mode": chosen_permission,
                 "repo_path": repo,
+                "worktree": !already_linked_wt,
             });
-            wb.request("runs.prepare_managed", &prepare_body.to_string())
+            let prepared = wb
+                .request("runs.prepare_managed", &prepare_body.to_string())
                 .map_err(|e| format!("{}: {}", e.code, e.message))?;
+            let effective_cwd = prepared["item"]["cwd"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(repo)
+                .to_string();
             let launch_id = run_id.clone();
+            let kickoff_prompt = prompt.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
             crate::supervisor::spawn_one_of_many(
                 "agent-kickoff-managed",
                 "agent-kickoff",
@@ -984,6 +1065,19 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                             err.code,
                             err.message
                         );
+                        return;
+                    }
+                    // If explicit kickoff instructions were supplied beyond the saved brief,
+                    // queue them as a follow-up turn via `queue_if_busy: true` so the worker
+                    // sees the exact branch/handoff guidance even if the card brief was terse.
+                    if let Some(note) = kickoff_prompt {
+                        let req_id = format!("kickoff_ctx_{launch_id}");
+                        let _ = crate::workbench::managed_run::deliver_peer_follow_up(
+                            &wb,
+                            &launch_id,
+                            &req_id,
+                            &note,
+                        );
                     }
                 },
             )
@@ -992,6 +1086,9 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "ok": true,
                 "spawn": "managed",
                 "provider": chosen_provider,
+                "permission_mode": chosen_permission,
+                "branch": branch,
+                "worktree_path": effective_cwd,
                 "run_id": run_id,
                 "delivery_outcome": "woken_immediately",
             }))
@@ -2281,6 +2378,7 @@ mod tests {
             Some("claude"),
             Some("main"),
             Some("inspect"),
+            None,
             None,
         )
         .expect("serve_kickoff_spawn");

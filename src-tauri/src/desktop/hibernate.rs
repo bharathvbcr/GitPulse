@@ -875,7 +875,8 @@ pub fn complete_hibernated_transition<R: Runtime>(app: &AppHandle<R>) {
 }
 
 /// Synchronous helper used by tests to run prepare + destroy in one step.
-pub fn hibernate_main<R: Runtime>(
+#[cfg(test)]
+fn hibernate_main<R: Runtime>(
     app: &AppHandle<R>,
     snapshot: HibernationSnapshot,
 ) -> Result<bool, String> {

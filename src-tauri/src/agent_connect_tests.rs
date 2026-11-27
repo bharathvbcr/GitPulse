@@ -793,6 +793,81 @@ fn build_plan_uses_shared_host_preflight_seam_once() {
                 IntegrationHost::Codex.as_str(),
                 IntegrationHost::Codex.label()
             ),
+            ("cursor", "Cursor"),
+            ("antigravity", "Antigravity"),
+            ("opencode", "OpenCode"),
         ]
     );
+}
+
+#[test]
+fn legacy_gitpulse_plugin_is_flagged_for_migration_instead_of_done() {
+    let fx = fixture();
+    let legacy_only = r#"[{"id":"gitpulse@gitpulse","version":"0.9.0","scope":"user","enabled":true,
+        "mcpServers":{"gitpulse":{"type":"stdio","command":"gitpulse-mcp","args":[]}}}]"#;
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)])
+        .with_plugins(true, legacy_only);
+    let out = apply(&env(&fx, &runner, &only_claude));
+    let reg = action(&out.plan, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Blocked, "{}", reg.detail);
+    assert!(reg.detail.contains("Migration needed"), "{}", reg.detail);
+    assert!(reg.detail.contains("gitpulse@gitpulse"), "{}", reg.detail);
+    assert!(
+        reg.commands
+            .iter()
+            .any(|c| c == "claude plugin uninstall gitpulse@gitpulse"),
+        "{:?}",
+        reg.commands
+    );
+    assert!(
+        reg.commands
+            .iter()
+            .any(|c| c == "claude plugin install waylode@waylode"),
+        "{:?}",
+        reg.commands
+    );
+    assert!(runner.adds().is_empty());
+
+    // Legacy plugin alongside modern waylode@waylode also stays Blocked until removed.
+    let both_plugins = r#"[
+        {"id":"waylode@waylode","version":"1.4.0","scope":"user","enabled":true,
+         "mcpServers":{"waylode":{"type":"stdio","command":"waylode-mcp","args":[]}}},
+        {"id":"gitpulse@gitpulse","version":"0.9.0","scope":"user","enabled":true,
+         "mcpServers":{"gitpulse":{"type":"stdio","command":"gitpulse-mcp","args":[]}}}
+    ]"#;
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)])
+        .with_plugins(true, both_plugins);
+    let plan = build_plan(&env(&fx, &runner, &only_claude));
+    let reg = action(&plan, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Blocked, "{}", reg.detail);
+    assert_eq!(reg.commands, ["claude plugin uninstall gitpulse@gitpulse"]);
+}
+
+#[test]
+fn multi_host_commands_align_with_devmap_integrate_servers_only_contract() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![]);
+    let plan = build_plan(&env(&fx, &runner, &none));
+    for host in ["cursor", "antigravity", "opencode"] {
+        let entry = plan
+            .agent_commands
+            .iter()
+            .find(|c| c.agent == host)
+            .unwrap_or_else(|| panic!("missing agent command for {host}"));
+        assert!(
+            entry.add.contains(&format!(
+                "devmap integrate {host} --servers-only --scope user --servers-stdin"
+            )) && !entry.add.contains("--dry-run") && !entry.add.contains("--apply"),
+            "{host}: {}",
+            entry.add
+        );
+        assert!(
+            entry.verify.contains(&format!(
+                "devmap integrate {host} --servers-only --scope user --servers-stdin --dry-run"
+            )),
+            "{host}: {}",
+            entry.verify
+        );
+        assert!(entry.add.contains(r#""name":"waylode""#), "{}", entry.add);
+    }
 }

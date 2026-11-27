@@ -2023,19 +2023,6 @@ pub enum ProfileMigrationOutcome {
     BlockedByLiveProcess(String),
 }
 
-fn dir_has_entries(dir: &Path) -> Result<bool, String> {
-    let mut entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
-    };
-    Ok(entries
-        .next()
-        .transpose()
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
-        .is_some())
-}
-
 fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
     if let Some(owner) = crate::daemon_lock::running_named(legacy_dir, "instance.lock")? {
         return Ok(Some(format!(
@@ -2115,9 +2102,85 @@ fn copy_profile_tree(
     Ok(())
 }
 
+/// Provenance record written by `bun run mcp:install` (`scripts/record-install.mjs`).
+/// Like `bin/`, its sole presence before first app launch must not block migrating
+/// real profile state (`workbench.sqlite`, `repository-trust-v1`, `tools.json`) from
+/// legacy `GitPulse/`.
+const INSTALL_RECORD_FILE: &str = "mcp-install-v1.json";
+
+/// Returns `true` when `dir` already contains real profile state (as opposed to
+/// being absent, empty, or containing only transient files / an installer-created
+/// `bin/` helper directory or `mcp-install-v1.json` provenance record).
+fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("cannot read {}: {err}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if is_transient_socket_or_lock(&name) || name_str == ".DS_Store" {
+            continue;
+        }
+        // Pre-existing installer artifacts (`bin/` and `mcp-install-v1.json`)
+        // must not block migrating `workbench.sqlite`, `tools.json`, and
+        // `repository-trust-v1`.
+        if name_str == "bin" && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        if name_str == INSTALL_RECORD_FILE && entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn copy_dir_preserving_existing(
+    from: &Path,
+    to: &Path,
+    depth: usize,
+    files: &mut usize,
+) -> std::io::Result<()> {
+    if depth > MAX_PROFILE_DEPTH {
+        return Err(std::io::Error::other(
+            "profile directory is nested too deeply",
+        ));
+    }
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if is_transient_socket_or_lock(&name) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        let target = to.join(name);
+        if kind.is_dir() {
+            copy_dir_preserving_existing(&entry.path(), &target, depth + 1, files)?;
+        } else if kind.is_file() {
+            *files += 1;
+            if *files > MAX_PROFILE_ENTRIES {
+                return Err(std::io::Error::other(
+                    "profile directory has too many files",
+                ));
+            }
+            // Prefer files already placed in target_dir/bin over older legacy copies.
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
 /// Atomically and non-destructively copies `legacy_dir` (`GitPulse/` or
 /// `gitpulse/`) into `target_dir` (`Waylode/` or `waylode/`) via
 /// `<target>.migrating`, leaving `legacy_dir` intact for rollback.
+///
+/// If `target_dir` already exists with only a helper `bin/` directory (no
+/// `workbench.sqlite`, `tools.json`, `repository-trust-v1`, etc.), existing
+/// `target_dir/bin/` entries are preserved on top of the migrated profile.
 pub fn migrate_profile_in(
     legacy_dir: &Path,
     target_dir: &Path,
@@ -2125,7 +2188,7 @@ pub fn migrate_profile_in(
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
         return Ok(ProfileMigrationOutcome::NothingToMigrate);
     }
-    if dir_has_entries(target_dir)? {
+    if target_has_profile_state(target_dir)? {
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
     }
     if let Some(holder) = check_legacy_locks(legacy_dir)? {
@@ -2156,22 +2219,64 @@ pub fn migrate_profile_in(
             staging.display()
         ));
     }
-    if target_dir.exists() {
-        if let Err(err) = fs::remove_dir(target_dir) {
+    let existing_bin = target_dir.join("bin");
+    if existing_bin.is_dir() {
+        let mut preserved = 0;
+        if let Err(err) =
+            copy_dir_preserving_existing(&existing_bin, &staging.join("bin"), 0, &mut preserved)
+        {
             let _ = fs::remove_dir_all(&staging);
             return Err(format!(
-                "cannot replace empty target {}: {err}",
-                target_dir.display()
+                "cannot preserve existing {} during migration: {err}",
+                existing_bin.display()
             ));
         }
     }
+    let existing_install_record = target_dir.join(INSTALL_RECORD_FILE);
+    if fs::symlink_metadata(&existing_install_record)
+        .is_ok_and(|meta| meta.file_type().is_file())
+    {
+        if let Err(err) = fs::copy(
+            &existing_install_record,
+            staging.join(INSTALL_RECORD_FILE),
+        ) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "cannot preserve existing {} during migration: {err}",
+                existing_install_record.display()
+            ));
+        }
+    }
+    let backup = if target_dir.exists() {
+        let backup_path = parent.join(format!(
+            "{}.pre-migrate-backup",
+            target_name.to_string_lossy()
+        ));
+        let _ = fs::remove_dir_all(&backup_path);
+        if let Err(err) = fs::rename(target_dir, &backup_path) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!(
+                "cannot move placeholder target {} aside: {err}",
+                target_dir.display()
+            ));
+        }
+        Some(backup_path)
+    } else {
+        None
+    };
     if let Err(err) = fs::rename(&staging, target_dir) {
         let _ = fs::remove_dir_all(&staging);
+        if let Some(backup_path) = backup {
+            let _ = fs::rename(&backup_path, target_dir);
+        }
         return Err(format!(
             "cannot rename {} to {}: {err}",
             staging.display(),
             target_dir.display()
         ));
+    }
+    if let Some(backup_path) = backup {
+        let _ = fs::remove_dir_all(&backup_path);
     }
     Ok(ProfileMigrationOutcome::Copied { files })
 }
@@ -2194,14 +2299,23 @@ pub fn migrate_profile_dir() {
                 target.display()
             );
         }
+        Ok(ProfileMigrationOutcome::TargetAlreadyExists) => {
+            log::warn!(
+                target: "setup",
+                "skipped profile migration from {} to {}: target directory already contains profile state",
+                legacy.display(),
+                target.display()
+            );
+        }
         Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
             log::warn!(
                 target: "setup",
-                "skipped profile migration from {} ({reason})",
-                legacy.display()
+                "blocked profile migration from {} to {} ({reason})",
+                legacy.display(),
+                target.display()
             );
         }
-        Ok(_) => {}
+        Ok(ProfileMigrationOutcome::NothingToMigrate) => {}
         Err(error) => {
             log::warn!(
                 target: "setup",
@@ -5173,6 +5287,92 @@ mod model_setting_tests {
         assert!(fs::read_to_string(target.join("tools.json"))
             .unwrap()
             .contains("live"));
+    }
+
+    #[test]
+    fn profile_migration_proceeds_when_target_only_contains_helper_bin_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("bin")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("workbench.sqlite"), "legacy-db").unwrap();
+        fs::write(legacy.join("bin/manvi"), "old-manvi").unwrap();
+
+        // Pre-existing Waylode/bin/ with a newly installed helper binary (no profile state).
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::write(target.join("bin/manvi"), "new-manvi").unwrap();
+        fs::write(target.join("bin/devmap"), "new-devmap").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::Copied { files } if files >= 2),
+            "expected migration over helper-only bin dir, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("workbench.sqlite")).unwrap(),
+            "legacy-db"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        // Existing target/bin helpers must be preserved over legacy/bin.
+        assert_eq!(
+            fs::read_to_string(target.join("bin/manvi")).unwrap(),
+            "new-manvi"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("bin/devmap")).unwrap(),
+            "new-devmap"
+        );
+    }
+
+    #[test]
+    fn profile_migration_proceeds_and_preserves_mcp_install_record() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("repository-trust-v1")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("workbench.sqlite"), "legacy-db").unwrap();
+        fs::write(
+            legacy.join("repository-trust-v1/abc.repository.json"),
+            "{\"version\":2}",
+        )
+        .unwrap();
+        fs::write(legacy.join("mcp-install-v1.json"), "{\"old\":true}").unwrap();
+
+        // Pre-existing Waylode/ created by `bun run mcp:install` + helper `bin/` before first launch.
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::write(target.join("bin/manvi"), "new-manvi").unwrap();
+        fs::write(
+            target.join("mcp-install-v1.json"),
+            "{\"version\":1,\"sourceDigest\":\"fresh\"}",
+        )
+        .unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::Copied { files } if files >= 3),
+            "expected migration over bin + mcp-install-v1.json, got {outcome:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("workbench.sqlite")).unwrap(),
+            "legacy-db"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("repository-trust-v1/abc.repository.json")).unwrap(),
+            "{\"version\":2}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("mcp-install-v1.json")).unwrap(),
+            "{\"version\":1,\"sourceDigest\":\"fresh\"}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("bin/manvi")).unwrap(),
+            "new-manvi"
+        );
     }
 
     #[test]

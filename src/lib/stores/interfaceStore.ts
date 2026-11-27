@@ -1032,7 +1032,6 @@ function createInterfaceStore() {
     showAllFleetColumns: () => patch({ fleetHiddenColumns: [] }),
     toggleFleetCompact: () => patch((prefs) => ({ fleetCompact: !prefs.fleetCompact })),
     setAgentsOpen: (open: boolean) => patch({ globalSurface: open ? "agents" : "repository" }),
-    toggleAgents: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "agents" ? "repository" : "agents" })),
     toggleAgentsColumn: (key: string) =>
       patch((prefs) => ({
         agentsHiddenColumns: prefs.agentsHiddenColumns.includes(key)

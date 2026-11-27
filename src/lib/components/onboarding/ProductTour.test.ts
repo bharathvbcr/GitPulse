@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { TOUR_STEPS } from "../../tools/productTour";
+import { TOUR_CHAPTERS } from "../../tools/productTourContent";
 
 const source = readFileSync(new URL("./ProductTour.svelte", import.meta.url), "utf8");
 
@@ -13,7 +15,7 @@ const source = readFileSync(new URL("./ProductTour.svelte", import.meta.url), "u
 describe("ProductTour scroll edge", () => {
   it("scrolls the body, not the card, and fades the body's clipped edge", () => {
     expect(source).toContain('import { scrollEdgeFade } from "../../ui/scrollEdgeFade";');
-    expect(source).toMatch(/<div class="[^"]*min-h-0 overflow-y-auto scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/);
+    expect(source).toMatch(/<div[\s\S]*?class="[^"]*min-h-0 overflow-y-auto scroll-py-8[^"]*"[\s\S]*?data-dialog-body[\s\S]*?use:scrollEdgeFade/);
     expect(source).toMatch(/\.tour-card \{[^}]*overflow: hidden;/);
     expect(source).not.toMatch(/\.tour-card \{[^}]*overflow: auto;/);
   });
@@ -23,5 +25,16 @@ describe("ProductTour scroll edge", () => {
     expect(source).not.toMatch(/\btext-xl\b/);
     expect(source).toContain(">Open Tasks</button>");
     expect(source).toContain(">Open Settings</button>");
+    expect(source).toContain(">Open Privacy &amp; Permissions</button>");
+  });
+
+  it("covers all 9 steps with interactive chapter pills", () => {
+    expect(TOUR_STEPS).toHaveLength(9);
+    for (const step of TOUR_STEPS) {
+      expect(TOUR_CHAPTERS[step].title.length).toBeGreaterThan(0);
+    }
+    expect(source).toContain("tour.goTo(index)");
+    expect(source).toContain('aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}');
+    expect(source).toContain('aria-current={index === $tour.step ? "step" : undefined}');
   });
 });

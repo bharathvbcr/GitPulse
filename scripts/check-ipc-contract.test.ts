@@ -370,8 +370,9 @@ describe("annotated but unregistered commands", () => {
     // cmd_host_relief_request_pause (a person's request to end a paused tree,
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
-    // terminal children). 371 with cmd_mavi_summarize.
-    expect(found.size).toBe(376);
+    // terminal children). 371 with cmd_mavi_summarize. 374 after removing
+    // the 5 dead uninvoked commands from lib.rs/commands.
+    expect(found.size).toBe(374);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

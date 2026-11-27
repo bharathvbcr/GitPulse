@@ -866,13 +866,13 @@
     "additionalProperties": false,
     "properties": {
       "body": {
-        "description": "Message payload in Markdown or structured text (at most 16384 UTF-8 bytes)",
+        "description": "Message payload in Markdown or structured text (at most 16384 bytes, UTF-8)",
         "maxLength": 16384,
         "minLength": 1,
         "type": "string"
       },
       "from_peer": {
-        "description": "Sender peer or agent identifier (at most 128 UTF-8 bytes)",
+        "description": "Sender peer or agent identifier (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -884,13 +884,13 @@
         "type": "integer"
       },
       "in_reply_to": {
-        "description": "msg_id of the bus message this answers (1-64 ASCII letters, digits, '-' or '_'). It must still be on the bus; it supplies thread_key when none is given and sets the hop to its hop + 1 (at most 64 UTF-8 bytes)",
+        "description": "msg_id of the bus message this answers (1-64 ASCII letters, digits, '-' or '_'). It must still be on the bus; it supplies thread_key when none is given and sets the hop to its hop + 1 (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "kind": {
-        "description": "Message kind ('note', 'ask', 'reply', or 'handoff'; default 'note') (at most 64 UTF-8 bytes)",
+        "description": "Message kind ('note', 'ask', 'reply', or 'handoff'; default 'note') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -902,7 +902,7 @@
         "type": "integer"
       },
       "msg_id": {
-        "description": "Optional idempotency message identifier (1-64 ASCII letters, digits, '-' or '_') (at most 64 UTF-8 bytes)",
+        "description": "Optional idempotency message identifier (1-64 ASCII letters, digits, '-' or '_') (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -914,22 +914,30 @@
         "type": "string"
       },
       "thread_key": {
-        "description": "Optional conversation thread key for grouping multi-turn replies (at most 80 UTF-8 bytes)",
+        "description": "Optional conversation thread key for grouping multi-turn replies (at most 80 bytes, UTF-8)",
         "maxLength": 80,
         "minLength": 1,
         "type": "string"
       },
       "to_peer": {
-        "description": "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, or bare provider when unambiguous) (at most 128 UTF-8 bytes)",
+        "description": "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). Provide either to_peer or to_peers (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
+      },
+      "to_peers": {
+        "description": "Optional list of target peer selectors for multi-peer fan-out (mutually exclusive with to_peer) (each item at most 128 bytes, UTF-8)",
+        "items": {
+          "maxLength": 128,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
       }
     },
     "required": [
       "repo_path",
       "from_peer",
-      "to_peer",
       "body"
     ],
     "type": "object"
@@ -1562,13 +1570,13 @@
     "additionalProperties": false,
     "properties": {
       "branch": {
-        "description": "Target branch for the worker lane (defaults to feat/<task_id>) (at most 256 UTF-8 bytes)",
+        "description": "Target branch for the worker lane (defaults to feat/<task_id>) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
       },
       "claimed_files": {
-        "description": "Pre-edit file paths reserved for this worker lane",
+        "description": "Pre-edit file paths reserved for this worker lane (each item at most 512 bytes, UTF-8)",
         "items": {
           "maxLength": 512,
           "type": "string"
@@ -1577,7 +1585,7 @@
         "type": "array"
       },
       "claimed_symbols": {
-        "description": "Symbols reserved for this worker lane",
+        "description": "Symbols reserved for this worker lane (each item at most 256 bytes, UTF-8)",
         "items": {
           "maxLength": 256,
           "type": "string"
@@ -1586,15 +1594,31 @@
         "type": "array"
       },
       "from_agent": {
-        "description": "Orchestrator or sender agent identifier (at most 128 UTF-8 bytes)",
+        "description": "Orchestrator or sender agent identifier (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "instructions": {
-        "description": "Detailed handoff instructions or context for the worker (at most 8192 UTF-8 bytes)",
+        "description": "Detailed handoff instructions or context for the worker (at most 8192 bytes, UTF-8)",
         "maxLength": 8192,
         "minLength": 1,
+        "type": "string"
+      },
+      "isolate_worktree": {
+        "description": "Provision or reuse an isolated worktree for the target branch before registering the lane and spawning (default true)",
+        "type": "boolean"
+      },
+      "permission_mode": {
+        "description": "Permission mode for managed kickoff ('edit', 'auto_review', 'preapproved', 'ask', or 'inspect'; default 'edit')",
+        "enum": [
+          "edit",
+          "auto_review",
+          "preapproved",
+          "ask",
+          "inspect"
+        ],
+        "maxLength": 32,
         "type": "string"
       },
       "provider": {
@@ -1629,7 +1653,7 @@
         "type": "string"
       },
       "to_agent": {
-        "description": "Target worker agent identifier to kick off (at most 128 UTF-8 bytes)",
+        "description": "Target worker agent identifier to kick off (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
@@ -1962,26 +1986,34 @@
   "waylode_terminal_close": {
     "additionalProperties": false,
     "properties": {
+      "allow_repo_session": {
+        "description": "Allow closing a repo-scoped terminal session in this trusted repository that was not spawned as a direct child (default false)",
+        "type": "boolean"
+      },
       "caller_session_id": {
-        "description": "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION from the environment",
+        "description": "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
       "caller_token": {
-        "description": "Optional parent session capability token override; defaults to GITPULSE_SESSION_TOKEN from the environment",
+        "description": "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment (at most 128 bytes, UTF-8)",
         "maxLength": 128,
         "minLength": 1,
         "type": "string"
       },
       "child_session_id": {
-        "description": "Child terminal session id previously spawned by this parent session",
+        "description": "Terminal session id to close (owned child session by default, or any idle repo-scoped session when allow_repo_session is true) (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
       },
+      "force_busy": {
+        "description": "When allow_repo_session is true, close even if a command is currently running (default false)",
+        "type": "boolean"
+      },
       "repo_path": {
-        "description": "Absolute path to a git repository",
+        "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -2829,6 +2861,510 @@
     "required": [
       "repo_path",
       "branch"
+    ],
+    "type": "object"
+  },
+  "waylode_inbox_answer": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Answer body (Markdown or structured JSON) (at most 16384 bytes, UTF-8)",
+        "maxLength": 16384,
+        "minLength": 1,
+        "type": "string"
+      },
+      "from_agent": {
+        "description": "Agent identifier answering the ask (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "thread_key": {
+        "description": "Thread key of the ask to answer (at most 80 bytes, UTF-8)",
+        "maxLength": 80,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "from_agent",
+      "thread_key",
+      "body"
+    ],
+    "type": "object"
+  },
+  "waylode_agent_deregister": {
+    "additionalProperties": false,
+    "properties": {
+      "peer_id": {
+        "description": "Peer selector to remove from peers.json (peer_id, provider_session_id, terminal_session_id, or run_id) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "release_lane": {
+        "description": "Also release matching lane claims in claims.json (default true)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "peer_id"
+    ],
+    "type": "object"
+  },
+  "waylode_agent_peek": {
+    "additionalProperties": false,
+    "properties": {
+      "for_peer": {
+        "description": "Recipient peer_id, role, or agent identifier whose inbox to peek without acknowledging (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "include_broadcasts": {
+        "description": "Include broadcast coordination messages where to_agent is null (default false)",
+        "type": "boolean"
+      },
+      "limit": {
+        "description": "Maximum messages to return (default 50)",
+        "maximum": 256,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "provider_session_id": {
+        "description": "Optional canonical UUID of the session's mailbox to deduplicate (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since_mailbox_ms": {
+        "description": "Skip mailbox-only envelopes created at or before this Unix time in milliseconds (default 0, skip none)",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "since_seq": {
+        "description": "Return bus messages strictly after this sequence number (default 0). To page, pass the previous result's next_since_seq",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
+      },
+      "thread_key": {
+        "description": "Optional conversation thread filter (at most 80 bytes, UTF-8)",
+        "maxLength": 80,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "for_peer"
+    ],
+    "type": "object"
+  },
+  "waylode_host_load": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Optional repository path for caller context (host pressure is machine-wide) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
+  "waylode_session_teardown": {
+    "additionalProperties": false,
+    "properties": {
+      "caller_session_id": {
+        "description": "Optional caller session id to protect from teardown (defaults to WAYLODE_TERMINAL_SESSION) (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "caller_token": {
+        "description": "Optional caller session token override (defaults to WAYLODE_SESSION_TOKEN) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "dry_run": {
+        "description": "Report which idle sessions would be closed without terminating them (default false)",
+        "type": "boolean"
+      },
+      "force_busy": {
+        "description": "Allow closing sessions that are currently running a command (default false: busy sessions are skipped or refused)",
+        "type": "boolean"
+      },
+      "mode": {
+        "description": "Teardown mode: 'single' (default) acts on named terminal_session_id/run_id/peer_id; 'idle_repo_sessions' closes all idle non-caller terminal sessions in this repository",
+        "enum": [
+          "single",
+          "idle_repo_sessions"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "peer_id": {
+        "description": "Optional peer id to deregister from peers.json (and release lane claims if release_lane is true) (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "release_lane": {
+        "description": "When peer_id is provided, also release its lane claim in claims.json (default true)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "run_id": {
+        "description": "Optional Manvi managed run id to stop (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      },
+      "terminal_session_id": {
+        "description": "Optional Waylode terminal session id to close in this trusted repository (at most 128 bytes, UTF-8)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_worktree_merge_batch": {
+    "additionalProperties": false,
+    "properties": {
+      "lanes": {
+        "description": "Ordered lanes to coalesce and land through the batched ODB landing queue (1 to 32 lanes)",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "branch": {
+              "description": "Source branch name to land in FIFO order (at most 256 bytes, UTF-8)",
+              "maxLength": 256,
+              "minLength": 1,
+              "type": "string"
+            },
+            "commit_message": {
+              "description": "Optional commit message when squash is true (at most 4096 characters)",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "hot_files": {
+              "description": "Optional repo-relative hot file paths requiring cross-process FIFO tickets (each item at most 512 bytes, UTF-8)",
+              "items": {
+                "maxLength": 512,
+                "type": "string"
+              },
+              "maxItems": 64,
+              "type": "array"
+            },
+            "source_oid": {
+              "description": "Optional expected 40-char commit OID of branch tip (refuses with 'moved' if tip changed) (at most 64 bytes, UTF-8)",
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "squash": {
+              "description": "Squash lane commits into a single commit on target_branch (default false)",
+              "type": "boolean"
+            },
+            "verify_in_scratch": {
+              "description": "Verify the candidate tree in a pooled scratch worktree before advancing target_branch (default false)",
+              "type": "boolean"
+            },
+            "worktree_path": {
+              "description": "Optional worktree path for this lane (at most 4096 characters)",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "branch"
+          ],
+          "type": "object"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array"
+      },
+      "remove_worktrees": {
+        "description": "Remove clean lane worktrees and delete their branches after landing (default false; respects lockedBranch/archive/ and creates backup refs)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Target branch to land into (defaults to repository default base branch) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "lanes"
+    ],
+    "type": "object"
+  },
+  "waylode_land_proposals": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+        "enum": [
+          "list",
+          "read",
+          "decide",
+          "drop"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "branch": {
+        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "candidate_tree_oid": {
+        "description": "Candidate merged tree OID (40-char lowercase hex) for action 'decide' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "held": {
+        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+        "type": "boolean"
+      },
+      "include_blobs": {
+        "description": "Include UTF-8 file contents (bounded) when action is 'read' (default false)",
+        "type": "boolean"
+      },
+      "origin": {
+        "description": "Resolution origin for action 'decide': 'human', 'model', or 'cache'",
+        "enum": [
+          "human",
+          "model",
+          "cache"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "policy_allows_auto_land": {
+        "description": "Whether repository policy permits auto-landing without explicit verification for action 'decide' (default false)",
+        "type": "boolean"
+      },
+      "ref_name": {
+        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "source_oid": {
+        "description": "40-character commit OID for read/drop when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "verified_tree_oid": {
+        "description": "Verified tree OID (40-char lowercase hex) for action 'decide' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "action"
+    ],
+    "type": "object"
+  },
+  "waylode_stack_info": {
+    "additionalProperties": false,
+    "properties": {
+      "branch": {
+        "description": "Optional branch name to filter the stack hierarchy around (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_stack_restack": {
+    "additionalProperties": false,
+    "properties": {
+      "branch": {
+        "description": "Local branch name to restack onto its parent (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "fork_point": {
+        "description": "Optional explicit upstream fork-point commit OID (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "onto": {
+        "description": "Target base branch or commit OID to restack onto (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "branch",
+      "onto"
+    ],
+    "type": "object"
+  },
+  "waylode_checkpoint_restore": {
+    "additionalProperties": false,
+    "properties": {
+      "checkpoint_ref": {
+        "description": "Turn checkpoint ref (refs/gitpulse/turns/...) or checkpoint id from waylode_turn_checkpoints to restore (at most 512 bytes, UTF-8)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "force": {
+        "description": "Overwrite uncommitted changes in the worktree (default false)",
+        "type": "boolean"
+      },
+      "list_op_snapshots": {
+        "description": "List recent refs/gitpulse/ops/* snapshots instead of restoring (default false)",
+        "type": "boolean"
+      },
+      "op_snapshot_ref": {
+        "description": "Op snapshot ref (refs/gitpulse/ops/<seq>) or numeric seq to atomically undo via CAS (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "worktree_path": {
+        "description": "Optional worktree path within the repository family (defaults to repo_path) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_worktree_commit": {
+    "additionalProperties": false,
+    "properties": {
+      "allow_secrets": {
+        "description": "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
+        "type": "boolean"
+      },
+      "amend": {
+        "description": "Amend HEAD commit instead of creating a new commit (default false)",
+        "type": "boolean"
+      },
+      "message": {
+        "description": "Commit message (at most 16384 characters)",
+        "maxLength": 16384,
+        "minLength": 1,
+        "type": "string"
+      },
+      "paths": {
+        "description": "Optional repo-relative file paths to stage before committing (mutually exclusive with stage_all: true) (each item at most 1024 bytes, UTF-8)",
+        "items": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "maxItems": 256,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "stage_all": {
+        "description": "Stage all tracked modifications and non-ignored untracked files via git add --all before committing (default false)",
+        "type": "boolean"
+      },
+      "worktree_path": {
+        "description": "Optional worktree path within the repository family to commit inside (defaults to repo_path) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "message"
     ],
     "type": "object"
   }

@@ -1,4 +1,4 @@
-import { displayName, identityKey, isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
+import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
 
 export interface DockAgentStatus {
@@ -279,14 +279,4 @@ export function groupDockAgentsByRepo(
       if (byName !== 0) return byName;
       return a.key.localeCompare(b.key);
     });
-}
-
-/** Check whether two repository paths refer to the same repository under platform rules. */
-export function isSameDockRepo(
-  a: string | null | undefined,
-  b: string | null | undefined,
-  options: PathIdentityOptions = defaultPathOptions(),
-): boolean {
-  if (!a || !b) return false;
-  return sameRepo(a, b, options);
 }

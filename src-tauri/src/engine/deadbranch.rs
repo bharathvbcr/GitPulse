@@ -442,11 +442,6 @@ fn is_backup_file_name(name: &str) -> bool {
     name.starts_with("backup-") && name.ends_with(".txt")
 }
 
-/// Resolves the backup directory for the repository at `repo`.
-pub fn get_backup_dir(repo: &Path) -> Result<PathBuf, CommandError> {
-    BackupLocation::of(repo).map(|location| location.dir)
-}
-
 /// Creates `backup-<now>.txt` in `dir`, or `backup-<now>-<n>.txt` when that
 /// second already has one. `create_new` makes the claim atomic, so two
 /// cleans never write the same file.

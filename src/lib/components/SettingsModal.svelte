@@ -24,6 +24,7 @@
     FlaskConical,
     RefreshCw,
     Plug,
+    Lock,
     Copy,
     Check,
     AlertTriangle,
@@ -46,6 +47,7 @@
   import { productTour } from "../tools/productTour";
   import {
     SETTINGS_SECTIONS,
+    isSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
   import { matchSettings, unsupportedSettingIds } from "../ui/settingsCatalog";
@@ -118,7 +120,7 @@
 
   // Identifiers that are data, not copy: the first agent tool to try, and the
   // two CLIs the install ladder manages.
-  const FIRST_AGENT_TOOL = "gitpulse_insights";
+  const FIRST_AGENT_TOOL = "waylode_insights";
   // Backend setting keys the two limit rows write; `AgentLimitSetting` owns the IPC.
   const LIMIT_FIELDS = { liveRuns: "max_live_runs", terminalSessions: "max_terminal_sessions" } as const;
   // The catalog ids of the host-load input rows, one per governor input.
@@ -439,6 +441,14 @@
       if (mcpCopyTimer) clearTimeout(mcpCopyTimer);
       mcpCopyTimer = setTimeout(() => (mcpCopied = ""), 1500);
     }
+  }
+
+  function buildHostMcpConfig(host: "cursor" | "antigravity" | "opencode", binaryPath: string): string {
+    if (!binaryPath) return "";
+    if (host === "opencode") {
+      return `${JSON.stringify({ mcp: { waylode: { type: "local", command: [binaryPath] } } }, null, 2)}\n`;
+    }
+    return `${JSON.stringify({ mcpServers: { waylode: { type: "stdio", command: binaryPath } } }, null, 2)}\n`;
   }
 
   async function runManualUpdateCheck() {
@@ -1268,11 +1278,12 @@
                   <h3 class="gp-label">MCP plugin</h3>
                   <div data-setting="mcp-plugin" hidden={!shown("mcp-plugin")}>
                     <p class="text-textMuted text-micro mb-2">
-                      Claude Code, Codex and Cursor connect through the Waylode plugin package, which
-                      ships a manifest for each. The one read and copied below is the Codex manifest
-                      (<code class="font-mono">.codex-plugin/plugin.json</code> +
-                      <code class="font-mono">.mcp.json</code>); all of them speak MCP 2026-07-28. The
-                      surface is read-only: it never checks out a branch or writes a file.
+                      Claude Code, Codex, Cursor, Antigravity, and OpenCode connect through the unified
+                      Waylode plugin package, which ships a manifest for each. The default copy below
+                      includes <code class="font-mono">.codex-plugin/plugin.json</code> +
+                      <code class="font-mono">.mcp.json</code> plus host configs; all of them speak
+                      MCP 2026-07-28. The Insights discovery surface is read-only by default (mutating
+                      tools require explicit invocation).
                     </p>
                     {#if mcpError}
                       <div
@@ -1299,7 +1310,7 @@
                               {/if}
                             </div>
                             <div class="text-textMuted text-micro font-mono break-all" data-testid="hook-binary-status">
-                              gitpulse-hook:
+                              waylode-hook:
                               {#if mcpInfo.hook_found}
                                 {mcpInfo.hook_path}
                               {:else}
@@ -1309,11 +1320,11 @@
                             {#if !mcpInfo.binary_on_path || !mcpInfo.hook_on_path}
                               <div class="text-warn text-micro mt-1" data-testid="path-status">
                                 {#if !mcpInfo.binary_on_path && !mcpInfo.hook_on_path}
-                                  <code class="font-mono">gitpulse-mcp</code> and <code class="font-mono">gitpulse-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
+                                  <code class="font-mono">waylode-mcp</code> and <code class="font-mono">waylode-hook</code> are not on PATH, so the plugin's own manifests cannot start them.
                                 {:else if !mcpInfo.binary_on_path}
-                                  <code class="font-mono">gitpulse-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
+                                  <code class="font-mono">waylode-mcp</code> is not on PATH, so the plugin's own manifest cannot start it.
                                 {:else}
-                                  <code class="font-mono">gitpulse-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
+                                  <code class="font-mono">waylode-hook</code> is not on PATH, so the plugin's own hooks cannot start it and the collision guard and command gate are off.
                                 {/if}
                                 Copy the manifests below instead: they name the binaries by absolute path.
                               </div>
@@ -1358,10 +1369,37 @@
                             {#if mcpCopied === "hooks"}<Check size={10} />{:else}<Copy size={10} />{/if}
                             hooks.json
                           </button>
+                          <button
+                            type="button"
+                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                            disabled={!mcpInfo.binary_found}
+                            onclick={() => void copyMcp("cursor", buildHostMcpConfig("cursor", mcpInfo?.binary_path ?? ""))}
+                          >
+                            {#if mcpCopied === "cursor"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                            Cursor mcp.json
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                            disabled={!mcpInfo.binary_found}
+                            onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
+                          >
+                            {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                            Antigravity mcp_config.json
+                          </button>
+                          <button
+                            type="button"
+                            class="gp-btn inline-flex items-center gap-1" data-size="sm"
+                            disabled={!mcpInfo.binary_found}
+                            onclick={() => void copyMcp("opencode", buildHostMcpConfig("opencode", mcpInfo?.binary_path ?? ""))}
+                          >
+                            {#if mcpCopied === "opencode"}<Check size={10} />{:else}<Copy size={10} />{/if}
+                            OpenCode opencode.json
+                          </button>
                         </div>
                         {#if mcpInfo.hooks_config_json}
                           <p class="text-micro text-textMuted" data-testid="hooks-version-floor">
-                            On Windows the copied safety hooks block a call when gitpulse-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
+                            On Windows the copied safety hooks block a call when waylode-hook cannot start only on Claude Code 2.1.295 or later; older versions let it through.
                           </p>
                         {/if}
                         {#if mcpInfo.tools.length > 0}

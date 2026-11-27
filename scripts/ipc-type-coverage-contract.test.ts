@@ -57,18 +57,6 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
     { reason: "the TS interface is the camelCase result of claudeCredentialStatus in src/lib/workbench/claudeKey.ts, not the wire shape: it reads each snake_case key (key_saved, account, account_error) and throws on a malformed answer, pinned by claudeKey.test.ts. A CONTRACTS row would report the renaming as drift." },
   ],
   [
-    "ConventionalCommit",
-    { reason: "returned only by an orphaned command", orphanCommand: "cmd_parse_conventional_commit" },
-  ],
-  [
-    "CubicBezierCurve",
-    { reason: "returned only by an orphaned command", orphanCommand: "cmd_get_bezier_connector" },
-  ],
-  [
-    "LineCounts",
-    { reason: "returned only by an orphaned command", orphanCommand: "cmd_count_loc" },
-  ],
-  [
     "GraphVizLoad",
     {
       reason:

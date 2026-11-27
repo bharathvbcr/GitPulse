@@ -327,15 +327,6 @@ pub fn read_verification_note(
     read_note(&repo, VERIFICATION_NOTES_REF, commit_sha)
 }
 
-/// Reads a session episode note for a commit.
-pub fn read_session_note(
-    repo_path: &str,
-    commit_sha: &str,
-) -> Result<Option<SessionEpisodeNote>, CommandError> {
-    let repo = validate_repo(repo_path)?;
-    read_note(&repo, SESSION_NOTES_REF, commit_sha)
-}
-
 fn is_full_lowercase_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64)
         && oid

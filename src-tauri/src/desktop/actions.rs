@@ -22,6 +22,8 @@ pub const FOCUS_AGENT_PREFIX: &str = "focus-agent:";
 pub const OPEN: &str = "open";
 pub const CLONE: &str = "clone";
 pub const SETTINGS: &str = "settings";
+pub const WALKTHROUGH: &str = "walkthrough";
+pub const PERMISSIONS: &str = "permissions";
 pub const SHORTCUTS: &str = "shortcuts";
 pub const DIAGNOSTICS: &str = "diagnostics";
 pub const DOCUMENTATION: &str = "documentation";
@@ -154,6 +156,8 @@ pub enum NativeAction {
     Open,
     Clone,
     Settings,
+    Walkthrough,
+    Permissions,
     Shortcuts,
     Diagnostics,
     Documentation,
@@ -236,6 +240,8 @@ impl NativeAction {
             OPEN => Self::Open,
             CLONE => Self::Clone,
             SETTINGS => Self::Settings,
+            WALKTHROUGH => Self::Walkthrough,
+            PERMISSIONS => Self::Permissions,
             SHORTCUTS => Self::Shortcuts,
             DIAGNOSTICS => Self::Diagnostics,
             DOCUMENTATION => Self::Documentation,
@@ -307,6 +313,8 @@ impl NativeAction {
             Self::Open => OPEN,
             Self::Clone => CLONE,
             Self::Settings => SETTINGS,
+            Self::Walkthrough => WALKTHROUGH,
+            Self::Permissions => PERMISSIONS,
             Self::Shortcuts => SHORTCUTS,
             Self::Diagnostics => DIAGNOSTICS,
             Self::Documentation => DOCUMENTATION,
@@ -414,6 +422,8 @@ mod tests {
     #[test]
     fn help_and_zoom_actions_round_trip() {
         for id in [
+            WALKTHROUGH,
+            PERMISSIONS,
             SHORTCUTS,
             DIAGNOSTICS,
             DOCUMENTATION,

@@ -211,6 +211,15 @@ pub struct TrustPreview {
     pub worktrees: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedRepositoryEntry {
+    pub path: String,
+    pub identity: String,
+    pub scope: String,
+    pub exists: Option<bool>,
+    pub protected_folder: Option<String>,
+}
+
 /// Session grants, keyed by canonical repository (common Git directory) path.
 fn sessions() -> &'static Mutex<HashMap<PathBuf, Grant>> {
     static GRANTS: OnceLock<Mutex<HashMap<PathBuf, Grant>>> = OnceLock::new();
@@ -506,6 +515,53 @@ pub(crate) fn persistent_root() -> Result<PathBuf, CommandError> {
     }
 }
 
+/// Legacy `GitPulse/repository-trust-v1` directory for read-only fallback while
+/// `Waylode/repository-trust-v1` has not yet been created or migrated.
+///
+/// Disabled in tests and whenever an explicit config-dir / tool-config env var
+/// is set so hermetic environments never bleed into the user's real profile.
+fn legacy_persistent_root() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if crate::env_compat::var_os_compat(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+        )
+        .is_some()
+            || std::env::var_os("WAYLODE_CONFIG_DIR").is_some()
+        {
+            return None;
+        }
+        let primary = crate::tool_config::default_config_dir()?;
+        let legacy = crate::tool_config::legacy_config_dir()?;
+        (legacy != primary).then(|| legacy.join("repository-trust-v1"))
+    }
+}
+
+/// Reads persisted trust from `primary`, falling back read-only to `legacy` ONLY
+/// while `primary` does not yet exist on disk.
+///
+/// Once `primary` (`Waylode/repository-trust-v1`) exists — via migration or a
+/// Waylode grant/revoke — it is strictly authoritative so revoking a repository
+/// in Waylode can never be bypassed by a stale record in `GitPulse/`.
+fn read_grant_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+    current: &Identity,
+) -> Result<TrustScope, CommandError> {
+    if primary.exists() {
+        return read_grant(primary, current);
+    }
+    if let Some(legacy_root) = legacy.filter(|p| *p != primary && p.is_dir()) {
+        return read_grant(legacy_root, current);
+    }
+    Ok(TrustScope::None)
+}
+
 /// Whether `grant` reaches `current`: the same repository, and either the
 /// exact checkout that was approved or one that repository vouches for.
 fn covers(grant: &Grant, current: &Identity) -> bool {
@@ -663,7 +719,11 @@ fn scope(current: &Identity) -> Result<TrustScope, CommandError> {
     if session.is_some_and(|grant| covers(&grant, current)) {
         return Ok(TrustScope::Repository);
     }
-    read_grant(&persistent_root()?, current)
+    read_grant_with_fallback(
+        &persistent_root()?,
+        legacy_persistent_root().as_deref(),
+        current,
+    )
 }
 
 fn trusted(current: &Identity) -> Result<bool, CommandError> {
@@ -686,7 +746,14 @@ pub(crate) fn approved_checkouts() -> Vec<PathBuf> {
     let Ok(root) = persistent_root() else {
         return Vec::new();
     };
-    approved_checkouts_in(&root, cfg!(not(test)))
+    let effective = if root.exists() {
+        root
+    } else if let Some(legacy) = legacy_persistent_root().filter(|p| p.is_dir()) {
+        legacy
+    } else {
+        root
+    };
+    approved_checkouts_in(&effective, cfg!(not(test)))
 }
 
 pub(crate) fn approved_checkouts_in(root: &Path, include_sessions: bool) -> Vec<PathBuf> {
@@ -761,6 +828,115 @@ pub(crate) fn approved_checkouts_in(root: &Path, include_sessions: bool) -> Vec<
         }
     }
     verified
+}
+
+/// Pure lexical classification of `path` against `$HOME/Desktop`,
+/// `$HOME/Documents`, and `$HOME/Downloads`. Never touches the filesystem so
+/// listing trusted repositories never triggers a macOS TCC prompt.
+pub(crate) fn classify_protected_folder(path: &Path, home: Option<&Path>) -> Option<String> {
+    let home = home?;
+    for folder in ["Desktop", "Documents", "Downloads"] {
+        if path.starts_with(home.join(folder)) {
+            return Some(folder.to_string());
+        }
+    }
+    None
+}
+
+pub(crate) fn list_trusted_repositories_in(
+    root: &Path,
+    include_sessions: bool,
+    home: Option<&Path>,
+) -> Result<Vec<TrustedRepositoryEntry>, CommandError> {
+    let mut by_path: std::collections::BTreeMap<String, (String, &'static str)> =
+        std::collections::BTreeMap::new();
+
+    let mut insert_entry = |path: &Path, identity: &Path, scope: &'static str| {
+        let path_str = path.to_string_lossy().into_owned();
+        let identity_str = identity.to_string_lossy().into_owned();
+        if path_str.is_empty() {
+            return;
+        }
+        match by_path.get(&path_str) {
+            Some((_, existing_scope)) if *existing_scope == "repository" && scope != "repository" => {}
+            _ => {
+                by_path.insert(path_str, (identity_str, scope));
+            }
+        }
+    };
+
+    if include_sessions {
+        if let Ok(guard) = sessions().lock() {
+            for grant in guard.values() {
+                if grant.version == GRANT_VERSION {
+                    insert_entry(&grant.approved.path, &grant.repository.path, "repository");
+                }
+            }
+        }
+    }
+
+    match fs::read_dir(root) {
+        Ok(entries) => {
+            for entry in entries.take(MAX_MIGRATION_ENTRIES).flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(".json") {
+                    continue;
+                }
+                if name.ends_with(".repository.json") {
+                    if let Ok(Some(grant)) = stored::<Grant>(&path) {
+                        if grant.version == GRANT_VERSION {
+                            insert_entry(&grant.approved.path, &grant.repository.path, "repository");
+                        }
+                    }
+                } else if let Ok(Some(saved)) = stored::<Identity>(&path) {
+                    if saved.version == 1 {
+                        insert_entry(&saved.checkout.path, &saved.common_dir.path, "checkout");
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!("Cannot list trusted repositories: {error}").into());
+        }
+    }
+
+    Ok(by_path
+        .into_iter()
+        .map(|(path, (identity, scope))| {
+            let protected_folder = classify_protected_folder(Path::new(&path), home);
+            let exists = if protected_folder.is_some() {
+                None
+            } else {
+                Some(Path::new(&path).exists())
+            };
+            TrustedRepositoryEntry {
+                path,
+                identity,
+                scope: scope.to_string(),
+                exists,
+                protected_folder,
+            }
+        })
+        .collect())
+}
+
+#[tauri::command(async)]
+pub fn cmd_list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
+    let root = persistent_root().map_err(|e| e.message().to_string())?;
+    let effective = if root.exists() {
+        root
+    } else if let Some(legacy) = legacy_persistent_root().filter(|p| p.is_dir()) {
+        legacy
+    } else {
+        root
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    list_trusted_repositories_in(&effective, cfg!(not(test)), home.as_deref())
+        .map_err(|e| e.message().to_string())
 }
 
 /// How many working trees this repository has, counted from its own registry.
@@ -3563,5 +3739,180 @@ mod tests {
             !found.contains(&id_bare.checkout.path),
             "bare repository has no working tree and must be skipped: {found:?}"
         );
+    }
+
+    #[test]
+    fn read_grant_with_fallback_reads_legacy_only_while_primary_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+
+        let primary = dir.path().join("Waylode/repository-trust-v1");
+        let legacy = dir.path().join("GitPulse/repository-trust-v1");
+        fs::create_dir_all(&legacy).unwrap();
+
+        let current = identity(repo.to_str().unwrap()).unwrap();
+        let grant = Grant {
+            version: GRANT_VERSION,
+            repository: current.common_dir.clone(),
+            approved: current.checkout.clone(),
+        };
+        fs::write(
+            repository_record(&legacy, &current.common_dir.path),
+            serde_json::to_vec(&grant).unwrap(),
+        )
+        .unwrap();
+
+        // 1. Primary absent, legacy has valid grant -> falls back read-only and admits.
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &current).unwrap(),
+            TrustScope::Repository
+        );
+
+        // 2. Explicit hermetic override (legacy = None) -> does NOT fall back.
+        assert_eq!(
+            read_grant_with_fallback(&primary, None, &current).unwrap(),
+            TrustScope::None
+        );
+
+        // 3. Once primary dir exists (migrated or Waylode revoked), legacy is never consulted.
+        fs::create_dir_all(&primary).unwrap();
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &current).unwrap(),
+            TrustScope::None
+        );
+    }
+
+    #[test]
+    fn list_trusted_repositories_classifies_protected_folders_lexically_and_dedupes() {
+        let base = tempfile::tempdir().unwrap();
+        let store = base.path().join("trust-store");
+        fs::create_dir_all(&store).unwrap();
+
+        let home = base.path().join("home");
+        let desktop_repo = home.join("Desktop").join("my-desktop-repo");
+        let docs_repo = home.join("Documents").join("my-docs-repo");
+        let downloads_repo = home.join("Downloads").join("my-dl-repo");
+        let code_repo = home.join("Code").join("my-code-repo");
+        let missing_code_repo = home.join("Code").join("removed-repo");
+
+        // Do not create Desktop/Documents/Downloads on disk: lexical classification
+        // must work without touching them and must report `exists: None`.
+        let fake_identity = |checkout: &Path| {
+            let dir_id = |p: PathBuf| DirectoryIdentity {
+                path: p,
+                created_ns: 42,
+                #[cfg(unix)]
+                device: 1,
+                #[cfg(unix)]
+                inode: 1,
+                #[cfg(windows)]
+                file_identity: (1, [0; 16]),
+            };
+            let git_dir = checkout.join(".git");
+            Identity {
+                version: 1,
+                checkout: dir_id(checkout.to_path_buf()),
+                git_dir: dir_id(git_dir.clone()),
+                common_dir: dir_id(git_dir),
+            }
+        };
+
+        // Desktop: repository grant
+        let id_desktop = fake_identity(&desktop_repo);
+        let grant_desktop = Grant {
+            version: GRANT_VERSION,
+            repository: id_desktop.common_dir.clone(),
+            approved: id_desktop.checkout.clone(),
+        };
+        fs::write(
+            repository_record(&store, &id_desktop.common_dir.path),
+            serde_json::to_vec(&grant_desktop).unwrap(),
+        )
+        .unwrap();
+
+        // Documents: legacy checkout grant
+        let id_docs = fake_identity(&docs_repo);
+        fs::write(
+            legacy_record(&store, &id_docs.checkout.path),
+            serde_json::to_vec(&id_docs).unwrap(),
+        )
+        .unwrap();
+
+        // Downloads: legacy + upgraded repository grant -> must dedupe to "repository"
+        let id_downloads = fake_identity(&downloads_repo);
+        fs::write(
+            legacy_record(&store, &id_downloads.checkout.path),
+            serde_json::to_vec(&id_downloads).unwrap(),
+        )
+        .unwrap();
+        let grant_downloads = Grant {
+            version: GRANT_VERSION,
+            repository: id_downloads.common_dir.clone(),
+            approved: id_downloads.checkout.clone(),
+        };
+        fs::write(
+            repository_record(&store, &id_downloads.common_dir.path),
+            serde_json::to_vec(&grant_downloads).unwrap(),
+        )
+        .unwrap();
+
+        // Non-protected existing repo under Code
+        fs::create_dir_all(&code_repo).unwrap();
+        crate::test_support::git_in(&code_repo, &["init", "-b", "main"]);
+        let id_code = identity(code_repo.to_str().unwrap()).unwrap();
+        let grant_code = Grant {
+            version: GRANT_VERSION,
+            repository: id_code.common_dir.clone(),
+            approved: id_code.checkout.clone(),
+        };
+        fs::write(
+            repository_record(&store, &id_code.common_dir.path),
+            serde_json::to_vec(&grant_code).unwrap(),
+        )
+        .unwrap();
+
+        // Non-protected missing repo under Code -> exists: Some(false)
+        let id_missing = fake_identity(&missing_code_repo);
+        let grant_missing = Grant {
+            version: GRANT_VERSION,
+            repository: id_missing.common_dir.clone(),
+            approved: id_missing.checkout.clone(),
+        };
+        fs::write(
+            repository_record(&store, &id_missing.common_dir.path),
+            serde_json::to_vec(&grant_missing).unwrap(),
+        )
+        .unwrap();
+
+        let entries = list_trusted_repositories_in(&store, false, Some(&home)).unwrap();
+        let by_path: HashMap<&str, &TrustedRepositoryEntry> =
+            entries.iter().map(|e| (e.path.as_str(), e)).collect();
+
+        let d_entry = by_path[desktop_repo.to_str().unwrap()];
+        assert_eq!(d_entry.scope, "repository");
+        assert_eq!(d_entry.protected_folder.as_deref(), Some("Desktop"));
+        assert_eq!(d_entry.exists, None);
+
+        let docs_entry = by_path[docs_repo.to_str().unwrap()];
+        assert_eq!(docs_entry.scope, "checkout");
+        assert_eq!(docs_entry.protected_folder.as_deref(), Some("Documents"));
+        assert_eq!(docs_entry.exists, None);
+
+        let dl_entry = by_path[downloads_repo.to_str().unwrap()];
+        assert_eq!(dl_entry.scope, "repository");
+        assert_eq!(dl_entry.protected_folder.as_deref(), Some("Downloads"));
+        assert_eq!(dl_entry.exists, None);
+
+        let code_entry = by_path[id_code.checkout.path.to_str().unwrap()];
+        assert_eq!(code_entry.scope, "repository");
+        assert_eq!(code_entry.protected_folder, None);
+        assert_eq!(code_entry.exists, Some(true));
+
+        let missing_entry = by_path[missing_code_repo.to_str().unwrap()];
+        assert_eq!(missing_entry.scope, "repository");
+        assert_eq!(missing_entry.protected_folder, None);
+        assert_eq!(missing_entry.exists, Some(false));
     }
 }

@@ -32,7 +32,7 @@ pub(crate) enum GixStatus {
     /// Complete `--porcelain=v1 -u -z` byte payload.
     Porcelain(String),
     /// Caller should fall back to `git_cli` (reason for diagnostics/tests).
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))]
     Fallback(&'static str),
 }
 

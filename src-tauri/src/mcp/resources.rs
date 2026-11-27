@@ -274,15 +274,26 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
             // while a tool writes. It said `true` after the task-board tools
             // began writing the GitPulse task profile.
             "readOnly": super::tools().iter().all(|tool| tool["annotations"]["readOnlyHint"] == true),
-            // True of `waylode_merge_conflicts` and `waylode_landed` read tools: a
-            // merge-tree writes its objects to a quarantined directory that is
-            // deleted afterwards. Derived dynamically so the manifest reports
-            // `true` whenever policy-gated `waylode_worktree_*` tools are advertised.
+            // True whenever any advertised mutating tool writes to Git refs,
+            // index, or worktrees (excluding lane-bus/overlay metadata tools
+            // such as claim, release, send_message, and overlay_sync).
             "gitWrites": super::tools().iter().any(|tool| {
                 tool["annotations"]["readOnlyHint"] != true
-                    && tool["name"]
-                        .as_str()
-                        .is_some_and(|n| n.starts_with("waylode_worktree_"))
+                    && tool["name"].as_str().is_some_and(|n| {
+                        matches!(
+                            n,
+                            "waylode_worktree_create"
+                                | "waylode_worktree_switch"
+                                | "waylode_worktree_isolate"
+                                | "waylode_worktree_prune"
+                                | "waylode_worktree_merge"
+                                | "waylode_worktree_merge_batch"
+                                | "waylode_worktree_commit"
+                                | "waylode_land_proposals"
+                                | "waylode_stack_restack"
+                                | "waylode_checkpoint_restore"
+                        )
+                    })
             }),
             "writes": super::tools().iter()
                 .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
@@ -872,12 +883,20 @@ mod tests {
                 "waylode_terminal_close",
                 "waylode_inbox_post",
                 "waylode_inbox_withdraw",
+                "waylode_inbox_answer",
                 "waylode_kickoff_agent",
                 "waylode_agent_register",
+                "waylode_agent_deregister",
                 "waylode_agent_send",
                 "waylode_agent_inbox",
                 "waylode_agent_wait",
-                "waylode_worktree_overlay_sync"
+                "waylode_worktree_overlay_sync",
+                "waylode_session_teardown",
+                "waylode_worktree_merge_batch",
+                "waylode_land_proposals",
+                "waylode_stack_restack",
+                "waylode_checkpoint_restore",
+                "waylode_worktree_commit"
             ])
         );
         assert_eq!(

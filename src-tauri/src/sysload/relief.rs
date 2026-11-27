@@ -3906,15 +3906,13 @@ impl Relief {
         if offer.info.why != Some(super::relief_status::OfferWhy::Observed) {
             return refuse(self, "that repository is not trusted, so there is no pause");
         }
-        if self.frozen.len() >= MAX_FROZEN_PER_HOST
-            || self.frozen.iter().any(|f| f.session == offer.session)
-        {
+        if self.frozen.len() >= MAX_FROZEN_PER_HOST || self.session_at_freeze_cap(offer.session) {
             return refuse(self, "the limit on paused trees was reached");
         }
         if STOPPING.load(Ordering::SeqCst) {
             return;
         }
-        let busy: BTreeSet<(i32, u64)> = self.frozen.iter().map(|f| f.session).collect();
+        let busy = self.busy_sessions();
         let spent = self.spent.clone();
         let want = Want {
             busy: &busy,
@@ -3961,10 +3959,29 @@ impl Relief {
         }
     }
 
+    fn session_at_freeze_cap(&self, session: (i32, u64)) -> bool {
+        self.frozen
+            .iter()
+            .filter(|f| f.session == session)
+            .count()
+            >= MAX_FROZEN_PER_SESSION
+    }
+
+    fn busy_sessions(&self) -> BTreeSet<(i32, u64)> {
+        let mut counts: HashMap<(i32, u64), usize> = HashMap::new();
+        for f in &self.frozen {
+            *counts.entry(f.session).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .filter_map(|(session, count)| (count >= MAX_FROZEN_PER_SESSION).then_some(session))
+            .collect()
+    }
+
     // -- rung B -----------------------------------------------------------
 
     fn begin_freeze(&mut self, now: Instant, table: &ReliefTable, act: bool) {
-        let busy: BTreeSet<(i32, u64)> = self.frozen.iter().map(|f| f.session).collect();
+        let busy = self.busy_sessions();
         let room = MAX_FROZEN_PER_HOST.saturating_sub(self.frozen.len());
         let mut notes = Vec::new();
         let mut spent = self.spent.clone();

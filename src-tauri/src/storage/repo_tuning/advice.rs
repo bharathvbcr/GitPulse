@@ -710,18 +710,6 @@ pub fn plan_apply(
     })
 }
 
-/// A scope label for the wire format of a key's origin (display only).
-pub fn origin_label(scope: Option<ConfigScope>) -> &'static str {
-    match scope {
-        Some(ConfigScope::System) => "system config",
-        Some(ConfigScope::Global) => "global config",
-        Some(ConfigScope::Local) => "repository config",
-        Some(ConfigScope::Worktree) => "worktree config",
-        Some(ConfigScope::Command) => "command line",
-        Some(ConfigScope::Unknown) | None => "unknown",
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Outcome
 // ---------------------------------------------------------------------------

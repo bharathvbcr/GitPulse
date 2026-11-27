@@ -1,3 +1,5 @@
+import { PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
+
 /**
  * The Settings modal's category rail.
  *
@@ -14,6 +16,7 @@ export const SETTINGS_SECTION_IDS = [
   "diff",
   "analysis",
   "agents",
+  "permissions",
   "hygiene",
   "updates",
 ] as const;
@@ -64,6 +67,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Agents",
     summary:
       "MCP for agents, the Manvi policy connection, local model servers, and installing the DevMap and Manvi CLIs.",
+  },
+  {
+    id: "permissions",
+    label: "Privacy & Permissions",
+    summary: PRIVACY_PERMISSIONS_SUMMARY,
   },
   {
     id: "hygiene",

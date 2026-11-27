@@ -279,7 +279,10 @@ pub fn is_antigravity_env() -> bool {
             == Some("agy")
         || std::env::var_os("PLUGIN_ROOT").is_some_and(|p| {
             let s = p.to_string_lossy();
-            s.contains("waylode-agy") || s.contains("gitpulse-agy")
+            s.contains("waylode-agy")
+                || s.contains("gitpulse-agy")
+                || s.contains("/.gemini/config/plugins/waylode")
+                || s.contains("\\.gemini\\config\\plugins\\waylode")
         })
 }
 
@@ -1038,25 +1041,42 @@ impl HookOutput {
     fn render_cursor(&self) -> Option<String> {
         if let Some(specific) = &self.hook_specific_output {
             if let Some(decision) = specific.permission_decision {
-                // Claude's nested `permissionDecision` is a schema mismatch that
-                // blocks a Cursor tool, so it is not sent. Printing nothing
-                // instead made a deny look like a clean pass, so the decision
-                // goes out as a visible warning that says what it was.
-                let verb = match decision {
-                    PermissionDecision::Deny => "GitPulse would block this call",
-                    PermissionDecision::Ask => "GitPulse asks you to confirm this call",
+                // Cursor preToolUse expects top-level `permission` ("deny" | "ask"),
+                // `user_message`, and `agent_message` (never Claude's nested
+                // `hookSpecificOutput.permissionDecision`). Also include `systemMessage`
+                // so older Cursor builds still surface the decision clearly.
+                let (permission, verb) = match decision {
+                    PermissionDecision::Deny => ("deny", "Waylode blocked this call"),
+                    PermissionDecision::Ask => ("ask", "Waylode asks you to confirm this call"),
                 };
                 let reason = specific
                     .permission_decision_reason
                     .as_deref()
                     .unwrap_or_default();
                 let message = match &self.system_message {
-                    Some(note) => format!("{verb}: {reason}\n{note}"),
-                    None => format!("{verb}: {reason}"),
+                    Some(note) if !note.is_empty() => format!("{verb}: {reason}\n{note}"),
+                    _ => format!("{verb}: {reason}"),
                 };
-                return Some(json!({ "systemMessage": message }).to_string());
+                return Some(
+                    json!({
+                        "permission": permission,
+                        "user_message": message,
+                        "agent_message": message,
+                        "systemMessage": message,
+                    })
+                    .to_string(),
+                );
             }
             if let Some(ctx) = &specific.additional_context {
+                if let Some(note) = self.system_message.as_deref().filter(|s| !s.is_empty()) {
+                    return Some(
+                        json!({
+                            "additional_context": ctx,
+                            "systemMessage": note,
+                        })
+                        .to_string(),
+                    );
+                }
                 return Some(json!({ "additional_context": ctx }).to_string());
             }
         }
@@ -11031,15 +11051,18 @@ done
         );
     }
 
-    /// Cursor preToolUse is a permission hook. Claude's nested
-    /// `permissionDecision` is a schema mismatch that blocks the tool, so it is
-    /// not sent; but printing nothing made a deny or ask look like a clean
-    /// pass, so it goes out as a visible `systemMessage` naming the decision.
+    /// Cursor preToolUse expects top-level `permission` ("deny" | "ask") with
+    /// `user_message`/`agent_message` (plus `systemMessage` for visibility) and
+    /// never Claude's nested `hookSpecificOutput.permissionDecision`.
     #[test]
     fn a_cursor_permission_decision_renders_as_a_visible_system_message() {
-        for (decision_kind, verb) in [
-            (PermissionDecision::Deny, "would block"),
-            (PermissionDecision::Ask, "asks you to confirm"),
+        for (decision_kind, expected_perm, verb) in [
+            (PermissionDecision::Deny, "deny", "Waylode blocked"),
+            (
+                PermissionDecision::Ask,
+                "ask",
+                "Waylode asks you to confirm",
+            ),
         ] {
             let output = HookOutput {
                 hook_specific_output: Some(decision(
@@ -11051,7 +11074,10 @@ done
             };
             let rendered = output.render_for_host(true).expect("Cursor must be told");
             let value: Value = serde_json::from_str(&rendered).expect("JSON");
+            assert_eq!(value["permission"], expected_perm);
             let message = value["systemMessage"].as_str().expect("a system message");
+            assert_eq!(value["user_message"].as_str(), Some(message));
+            assert_eq!(value["agent_message"].as_str(), Some(message));
             assert!(message.contains(verb), "{message}");
             assert!(
                 message.contains("other worktree holds this file"),
@@ -11069,6 +11095,23 @@ done
                 "Claude must still receive deny/ask"
             );
         }
+    }
+
+    #[test]
+    fn a_cursor_additional_context_preserves_system_message() {
+        let output = HookOutput {
+            hook_specific_output: Some(HookSpecificOutput {
+                hook_event_name: SESSION_START.to_string(),
+                permission_decision: None,
+                permission_decision_reason: None,
+                additional_context: Some("repo brief".to_string()),
+            }),
+            system_message: Some("warning note".to_string()),
+        };
+        let rendered = output.render_for_host(true).expect("Cursor brief");
+        let value: Value = serde_json::from_str(&rendered).expect("JSON");
+        assert_eq!(value["additional_context"], "repo brief");
+        assert_eq!(value["systemMessage"], "warning note");
     }
 
     /// Notices (`systemMessage`) already parse on Cursor sessionStart. Keep

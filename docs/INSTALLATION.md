@@ -1,6 +1,6 @@
 # Install and update Waylode
 
-[Documentation index](README.md) · [Getting started](GETTING_STARTED.md)
+[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md)
 
 Download the Waylode 0.2.0 beta, [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1).
 It is a GitHub pre-release with macOS installers only; Windows and Linux installers come with a later release.
@@ -63,6 +63,31 @@ Connecting is refused while macOS runs the app from a temporary App
 Translocation location (opened straight from the DMG or Downloads); move it to
 Applications first. `bun run mcp:install` is only for building these binaries
 from a source checkout.
+
+#### First launch, App Translocation & macOS permissions
+
+- **Move `Waylode.app` to `/Applications` before launching.** When an app downloaded
+  from the internet is opened straight from a mounted `.dmg` or `~/Downloads`, macOS
+  Gatekeeper mounts it under a randomized read-only `/private/var/folders/.../AppTranslocation/...`
+  path. Running translocated breaks macOS TCC permission persistence across launches
+  and prevents **Settings → Agents → Connect your agent** from writing durable
+  `~/.local/bin` CLI symlinks.
+- **No unsolicited OS permission prompts.** Waylode never fires macOS TCC dialogs on
+  startup. Folder access (Desktop, Documents, Downloads) is requested by macOS only
+  when you pick a repository inside one of those directories; Notifications, Full Disk
+  Access (optional), Automation, and Login Items remain opt-in or on-demand.
+- **Inspect and fix grants in one panel.** Open **Settings → Privacy & Permissions**
+  (or **Help → Privacy & Permissions…**) to check live bundle location/App Translocation
+  status, see your signing identity, inspect live macOS permission states with System
+  Settings deep-link actions, manage/revoke Trusted Repositories, and review the
+  Zero-Access Privacy Matrix (never requests Camera, Microphone, Screen Recording,
+  Accessibility/keylogging, Contacts/Calendar/Photos, or remote telemetry).
+- **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
+  stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
+  across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and
+  LaunchAgent pins to each build's code hash, so macOS treats a replaced ad-hoc build
+  as a new identity and may prompt again for protected folders or Automation. See
+  [Onboarding and permissions](ONBOARDING.md) for the full matrix.
 
 #### Signing local builds
 

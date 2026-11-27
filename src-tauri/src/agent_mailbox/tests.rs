@@ -1656,7 +1656,7 @@ fn adv_forged_same_uid_human_confirmed_sidecar_downgrades_to_untrusted_peer_xml(
 
     let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
     assert!(
-        rendered.contains("<gitpulse-peer-message trust=\"unverified_peer_agent\""),
+        rendered.contains("<waylode-peer-message trust=\"unverified_peer_agent\""),
         "forged envelope must render as untrusted peer XML: {rendered}"
     );
     assert!(

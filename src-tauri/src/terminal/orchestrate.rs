@@ -2000,6 +2000,84 @@ fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String>
     Ok(std::fs::canonicalize(&validated).unwrap_or(validated))
 }
 
+/// Returns `true` when two checkout paths are identical or belong to the same
+/// Git repository family (identical canonical `git-common-dir`).
+fn same_repo_family(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let common = |p: &str| {
+        crate::engine::git_cli::resolve_git_common_dir(Path::new(p))
+            .ok()
+            .map(|c| std::fs::canonicalize(&c).unwrap_or(c))
+    };
+    match (common(a), common(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Resolves a requested child `cwd` against `repo_buf` OR any registered git
+/// worktree belonging to the same repository family (including `layout: "sibling"`
+/// worktrees outside `repo_buf`). Returns `(worktree_root, optional_rel_subpath, resolved_cwd)`.
+fn resolve_repo_family_cwd(
+    repo_buf: &Path,
+    requested: &str,
+) -> Result<(std::path::PathBuf, Option<String>, std::path::PathBuf), String> {
+    if let Ok(resolved) = sandbox_join_canonical(repo_buf, requested) {
+        if resolved.is_dir() {
+            let rel = resolved
+                .strip_prefix(repo_buf)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned());
+            return Ok((repo_buf.to_path_buf(), rel, resolved));
+        }
+    }
+    let raw = Path::new(requested);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        repo_buf.join(raw)
+    };
+    let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+        "requested child cwd is not an existing directory inside repo_path or a registered worktree of this repository".to_string()
+    })?;
+    if !canonical.is_dir() {
+        return Err(
+            "requested child cwd is not an existing directory inside repo_path or a registered worktree of this repository"
+                .into(),
+        );
+    }
+    let repo_common = crate::engine::git_cli::resolve_git_common_dir(repo_buf)
+        .ok()
+        .map(|c| std::fs::canonicalize(&c).unwrap_or(c));
+    let repo_str = repo_buf.to_string_lossy();
+    if let Ok(worktrees) = crate::engine::worktree::list_worktrees_lite(&repo_str) {
+        for wt in worktrees {
+            let wt_canon = std::fs::canonicalize(Path::new(&wt.path))
+                .unwrap_or_else(|_| std::path::PathBuf::from(&wt.path));
+            if canonical == wt_canon || canonical.starts_with(&wt_canon) {
+                let wt_common = crate::engine::git_cli::resolve_git_common_dir(&wt_canon)
+                    .ok()
+                    .map(|c| std::fs::canonicalize(&c).unwrap_or(c));
+                if repo_common.is_some() && wt_common == repo_common {
+                    let rel = canonical
+                        .strip_prefix(&wt_canon)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    return Ok((wt_canon, rel, canonical));
+                }
+            }
+        }
+    }
+    Err(
+        "requested child cwd escapes repo_path and does not target a registered git worktree of this repository"
+            .into(),
+    )
+}
+
 #[derive(Debug, Clone)]
 enum CallerIdentity {
     Session(String),
@@ -2037,7 +2115,7 @@ fn authorize_caller(
         let Some(record) = inner.sessions.get(sid) else {
             return Err(CREDENTIAL_REFUSAL.to_string());
         };
-        if record.ended || record.repo_path != canonical_repo {
+        if record.ended || !same_repo_family(&record.repo_path, canonical_repo) {
             return Err(CREDENTIAL_REFUSAL.to_string());
         }
         let Some(stored) = &record.token_hash else {
@@ -2070,7 +2148,8 @@ fn authorize_child<'a>(
     let Some(record) = inner.sessions.get(child_session_id) else {
         return Err(LINEAGE_REFUSAL.to_string());
     };
-    if record.parent_session_id.as_deref() != Some(caller_key) || record.repo_path != canonical_repo
+    if record.parent_session_id.as_deref() != Some(caller_key)
+        || !same_repo_family(&record.repo_path, canonical_repo)
     {
         return Err(LINEAGE_REFUSAL.to_string());
     }
@@ -2090,7 +2169,7 @@ fn authorize_readable_session<'a>(
     let Some(record) = inner.sessions.get(target_session_id) else {
         return Err(LINEAGE_REFUSAL.to_string());
     };
-    if record.repo_path != canonical_repo {
+    if !same_repo_family(&record.repo_path, canonical_repo) {
         return Err(LINEAGE_REFUSAL.to_string());
     }
     if record.parent_session_id.as_deref() == Some(caller_key) {
@@ -2595,20 +2674,20 @@ fn spawn_child_internal(
         return Err(format!("unsupported child launcher '{launcher}'"));
     }
 
-    let start_dir = params
+    let requested_cwd = params
         .cwd
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let resolved_cwd = match &start_dir {
-        Some(sub) => sandbox_join_canonical(repo_buf, sub)?,
-        None => repo_buf.to_path_buf(),
+        .filter(|s| !s.is_empty());
+    let (target_wt_root, start_dir, resolved_cwd) = match requested_cwd {
+        Some(sub) => resolve_repo_family_cwd(repo_buf, sub)?,
+        None => (repo_buf.to_path_buf(), None, repo_buf.to_path_buf()),
     };
     if !resolved_cwd.is_dir() {
         return Err("requested child cwd is not an existing directory inside repo_path".into());
     }
     let resolved_cwd_str = resolved_cwd.to_string_lossy().into_owned();
+    let spawn_repo_str = target_wt_root.to_string_lossy().into_owned();
 
     let (program, args, initial_shell_cmd, gate_checked, gate_notice) = if launcher == "shell" {
         if params.prompt.is_some() {
@@ -2654,7 +2733,7 @@ fn spawn_child_internal(
     let spawned = spawn_at(
         state,
         Place::Repo {
-            repo_path: canonical_repo.to_owned(),
+            repo_path: spawn_repo_str,
             start_dir,
         },
         pty_rows,
@@ -2967,6 +3046,179 @@ fn close_child_internal(
     });
 
     Ok(already_ended)
+}
+
+/// Closes a terminal session in the same trusted Git repository family during
+/// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
+/// `waylode_session_teardown`). Never closes the caller itself, respects
+/// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
+/// non-child sessions unless `force_busy` is `true`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn close_repo_session(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    repo_path: &str,
+    target_session_id: &str,
+    caller_session_id: Option<&str>,
+    force_busy: bool,
+) -> Result<Value, String> {
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    if !is_session_id(target_session_id) {
+        return Err("target terminal session id is invalid".into());
+    }
+    if caller_session_id == Some(target_session_id) {
+        return Err("refusing to close the caller's own terminal session".into());
+    }
+    let (already_ended, is_busy, parent_key, session_repo) = {
+        let inner = state.orchestration.lock();
+        let Some(rec) = inner.sessions.get(target_session_id) else {
+            return Err("terminal session not found in this repository".into());
+        };
+        if !same_repo_family(&rec.repo_path, &canonical_repo) {
+            return Err("terminal session does not belong to this repository".into());
+        }
+        let tel = rec
+            .telemetry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ended = rec.ended || tel.ended;
+        let owned = caller_session_id.is_some()
+            && rec.parent_session_id.as_deref() == caller_session_id;
+        let busy = !ended && !owned && tel.command_running;
+        (
+            ended,
+            busy,
+            rec.parent_session_id
+                .clone()
+                .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned()),
+            rec.repo_path.clone(),
+        )
+    };
+    if is_busy && !force_busy {
+        return Err(format!(
+            "terminal session {target_session_id} has a command currently running; pass force_busy: true to terminate it anyway"
+        ));
+    }
+    if !already_ended {
+        let actor = caller_session_id.unwrap_or("teardown");
+        match crate::terminal::kill_session_as(
+            state,
+            target_session_id,
+            KillOrigin::AgentClose,
+            Some(actor),
+        )? {
+            KillOutcome::Killed => {}
+            KillOutcome::SkippedProtected => {
+                return Err(crate::terminal::lifecycle::skipped_protected_message(
+                    target_session_id,
+                    KillOrigin::AgentClose,
+                ));
+            }
+        }
+        state.orchestration.mark_ended(target_session_id, None);
+    }
+    ui.child_closed(TerminalChildClosedPayload {
+        id: target_session_id.to_owned(),
+        parent_session_id: parent_key,
+        repo_path: session_repo,
+    });
+    Ok(json!({
+        "ok": true,
+        "child_session_id": target_session_id,
+        "already_ended": already_ended,
+        "allow_repo_session": true,
+    }))
+}
+
+/// Closes idle or ended non-protected terminal sessions in the same trusted Git
+/// repository family (never closing `caller_session_id` itself). Used by
+/// `waylode_session_teardown(mode: "idle_repo_sessions")`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn teardown_idle_repo_sessions(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    repo_path: &str,
+    caller_session_id: Option<&str>,
+    force_busy: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    let candidates: Vec<(String, bool, bool, String, String)> = {
+        let inner = state.orchestration.lock();
+        inner
+            .sessions
+            .iter()
+            .filter_map(|(id, rec)| {
+                if !same_repo_family(&rec.repo_path, &canonical_repo) {
+                    return None;
+                }
+                let tel = rec
+                    .telemetry
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ended = rec.ended || tel.ended;
+                let busy = !ended && tel.command_running;
+                let parent = rec
+                    .parent_session_id
+                    .clone()
+                    .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned());
+                Some((id.clone(), ended, busy, parent, rec.repo_path.clone()))
+            })
+            .collect()
+    };
+    let mut closed = Vec::new();
+    let mut skipped = Vec::new();
+    let actor = caller_session_id.unwrap_or("teardown");
+    for (id, ended, busy, parent, session_repo) in candidates {
+        if caller_session_id == Some(id.as_str()) {
+            skipped.push(json!({ "session_id": id, "reason": "caller_self" }));
+            continue;
+        }
+        if busy && !force_busy {
+            skipped.push(json!({ "session_id": id, "reason": "command_running" }));
+            continue;
+        }
+        if dry_run {
+            closed.push(id);
+            continue;
+        }
+        if !ended {
+            match crate::terminal::kill_session_as(
+                state,
+                &id,
+                KillOrigin::AgentClose,
+                Some(actor),
+            ) {
+                Ok(KillOutcome::Killed) => {
+                    state.orchestration.mark_ended(&id, None);
+                }
+                Ok(KillOutcome::SkippedProtected) => {
+                    skipped.push(json!({ "session_id": id, "reason": "protected" }));
+                    continue;
+                }
+                Err(err) => {
+                    skipped.push(json!({ "session_id": id, "reason": err }));
+                    continue;
+                }
+            }
+        }
+        ui.child_closed(TerminalChildClosedPayload {
+            id: id.clone(),
+            parent_session_id: parent,
+            repo_path: session_repo,
+        });
+        closed.push(id);
+    }
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "closed_terminals": closed,
+        "skipped_terminals": skipped,
+    }))
 }
 
 /// Executes one [`OrchestrateCall`] against `state` under Option A lineage
@@ -3326,7 +3578,7 @@ pub(crate) fn execute_with_shell_reads(
                     .sessions
                     .iter()
                     .filter_map(|(cid, rec)| {
-                        if rec.repo_path != canonical_repo {
+                        if !same_repo_family(&rec.repo_path, &canonical_repo) {
                             return None;
                         }
                         let owned = rec.parent_session_id.as_deref() == Some(caller.parent_key());

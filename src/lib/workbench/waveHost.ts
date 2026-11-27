@@ -19,7 +19,7 @@ import type { WorktreeInfo } from "../branches/types";
 import {
   MAX_SUGGESTIONS, WorkbenchError, getRepository, getTask, getTaskRun, listTasks, newID, prepareTaskRun, putTask, request, suggestTasks, taskWrite, type SuggestParams, type TaskRun,
 } from "./client";
-import { mergeVerifiedAttempt } from "./attemptWorktree";
+import { mergeVerifiedAttempt, mergeVerifiedAttemptBatch } from "./attemptWorktree";
 import { WORKTREE_PREPARE_TIMEOUT_MS, bounded } from "./taskActions";
 import { checkoutCandidates, normalizeCheckout, preferredCheckout } from "./taskHandoff";
 import { startPreparedAttempt } from "./taskTerminal";
@@ -206,6 +206,42 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
       const taskId = (await getTaskRun(runId)).task_id;
       const merged = await mergeVerifiedAttempt({ id: runId, cwd, state: "exited", expires_at: 0 }, head, taskId || undefined);
       return { message: merged.message, beforeOid: merged.beforeOid, afterOid: merged.afterOid };
+    },
+    mergeBatch: async (targets) => {
+      const lookups = await Promise.allSettled(
+        targets.map(async (target) => ({
+          target,
+          taskId: (await getTaskRun(target.runId)).task_id,
+        })),
+      );
+      const out: ({ ok: true; result: { message: string; beforeOid: string; afterOid: string | null } } | { ok: false; cause: unknown })[] =
+        new Array(targets.length);
+      const validIndices: number[] = [];
+      const batchItems: { run: { id: string; cwd: string; state: "exited"; expires_at: number }; expectedHead: string; taskId?: string }[] = [];
+      for (let i = 0; i < lookups.length; i += 1) {
+        const lookup = lookups[i];
+        if (lookup.status === "rejected") {
+          out[i] = { ok: false, cause: lookup.reason };
+          continue;
+        }
+        const { target, taskId } = lookup.value;
+        validIndices.push(i);
+        batchItems.push({
+          run: { id: target.runId, cwd: target.cwd, state: "exited", expires_at: 0 },
+          expectedHead: target.head,
+          taskId: taskId || undefined,
+        });
+      }
+      if (batchItems.length === 0) return out;
+      const results = await mergeVerifiedAttemptBatch(batchItems);
+      for (let j = 0; j < validIndices.length; j += 1) {
+        const idx = validIndices[j];
+        const res = results[j];
+        out[idx] = res.ok
+          ? { ok: true, result: { message: res.merged.message, beforeOid: res.merged.beforeOid, afterOid: res.merged.afterOid } }
+          : { ok: false, cause: res.cause };
+      }
+      return out;
     },
     mainState: async (signal) => {
       // The count and the parked operation are the two things that make the main checkout not free to merge into.

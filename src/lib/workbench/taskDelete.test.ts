@@ -3,12 +3,8 @@ import { WorkbenchError } from "./client";
 import { bounded } from "./taskActions";
 import {
   classifyDeleteError,
-  deleteAlreadyGone,
   deleteAttempt,
   deleteConfirmCopy,
-  deleteRefusal,
-  deleteSummary,
-  deleteTasks,
   displayTitle,
   isRevision,
   isTaskId,
@@ -73,15 +69,7 @@ describe("uniqueDeletable", () => {
   });
 });
 
-describe("deleteRefusal and confirm copy", () => {
-  it("refuses overlapping board operations instead of queueing a delete", () => {
-    expect(deleteRefusal({ selected: 1 })).toBeNull();
-    expect(deleteRefusal({ selected: 0 })).toMatch(/Select/);
-    expect(deleteRefusal({ selected: 2, moving: true })).toMatch(/moving/);
-    expect(deleteRefusal({ selected: 2, deleting: true })).toMatch(/already running/);
-    expect(deleteRefusal({ selected: 2, enhancing: true })).toMatch(/enhancement/);
-  });
-
+describe("confirm copy", () => {
   it("lists a capped title sample and tells the truth about restore", () => {
     const one = deleteConfirmCopy([task()]);
     expect(one.title).toContain("Keep E42");
@@ -105,15 +93,15 @@ describe("deleteAttempt and error classification", () => {
     expect(deleteAttempt(task(), "ok")?.expected_revision).toBe(2);
   });
 
-  it("treats not_found as already-gone and transport as retryable", () => {
-    expect(deleteAlreadyGone(new WorkbenchError("not_found", "gone"))).toBe(true);
+  it("classifies not_found as non-retryable and transport as retryable", () => {
+    expect(classifyDeleteError(new WorkbenchError("not_found", "gone")).retryable).toBe(false);
     expect(classifyDeleteError(new WorkbenchError("revision_conflict", "stale")).retryable).toBe(false);
     expect(classifyDeleteError(new WorkbenchError("transport_error", "down")).retryable).toBe(true);
     expect(classifyDeleteError("nope").retryable).toBe(true);
   });
 });
 
-describe("runBoundedSerial and deleteTasks", () => {
+describe("runBoundedSerial and restoreTasks", () => {
   it("caps the pass and preserves skip counts instead of pretending completeness", async () => {
     const items = [1, 2, 3, 4, 5];
     const result = await runBoundedSerial(items, async (n) => { if (n === 2) throw new Error("boom"); }, { limit: 3 });
@@ -125,7 +113,7 @@ describe("runBoundedSerial and deleteTasks", () => {
   it("retries a retryable failure once with the same attempt identity", async () => {
     const seen: string[] = [];
     let calls = 0;
-    const result = await deleteTasks([task()], async (attempt) => {
+    const result = await restoreTasks([task()], async (attempt) => {
       seen.push(attempt.request_id);
       calls += 1;
       if (calls === 1) throw new WorkbenchError("transport_error", "lost");
@@ -135,13 +123,13 @@ describe("runBoundedSerial and deleteTasks", () => {
     expect(result.failed).toEqual([]);
   });
 
-  it("counts not_found as deleted and surfaces revision conflicts", async () => {
-    const gone = await deleteTasks([task()], async () => {
-      throw new WorkbenchError("not_found", "already gone");
+  it("counts invalid_state as already restored and surfaces revision conflicts", async () => {
+    const live = await restoreTasks([task()], async () => {
+      throw new WorkbenchError("invalid_state", "already live");
     }, { newID: () => "r" });
-    expect(gone.deleted).toEqual(["t1"]);
+    expect(live.deleted).toEqual(["t1"]);
 
-    const conflict = await deleteTasks([task()], async () => {
+    const conflict = await restoreTasks([task()], async () => {
       throw new WorkbenchError("revision_conflict", "expected revision 2; current revision is 4");
     }, { newID: () => "r" });
     expect(conflict.deleted).toEqual([]);
@@ -150,7 +138,7 @@ describe("runBoundedSerial and deleteTasks", () => {
 
   it("stops further work when cancelled mid-batch", async () => {
     let n = 0;
-    const result = await deleteTasks(
+    const result = await restoreTasks(
       [task({ id: "a" }), task({ id: "b" }), task({ id: "c" })],
       async () => { n += 1; },
       { newID: () => `id-${n}`, cancelled: () => n >= 1 },
@@ -158,8 +146,8 @@ describe("runBoundedSerial and deleteTasks", () => {
     expect(result.deleted.length + result.failed.length).toBeLessThan(3);
   });
 
-  it("times out a hung delete and classifies it retryable", async () => {
-    const result = await deleteTasks(
+  it("times out a hung restore and classifies it retryable", async () => {
+    const result = await restoreTasks(
       [task()],
       () => new Promise(() => {}),
       { newID: () => "r", timeout: 20 },
@@ -167,7 +155,7 @@ describe("runBoundedSerial and deleteTasks", () => {
     expect(result.deleted).toEqual([]);
     expect(result.failed[0]?.retryable).toBe(true);
     expect(result.failed[0]?.code).toBe("transport_error");
-    await expect(bounded(new Promise(() => {}), 10, "Delete timed out. Try again to confirm its result.")).rejects.toMatchObject({ code: "transport_error" });
+    await expect(bounded(new Promise(() => {}), 10, "Restore timed out. Try again to confirm its result.")).rejects.toMatchObject({ code: "transport_error" });
   });
 });
 
@@ -186,16 +174,16 @@ describe("removeFromColumns and summary", () => {
     expect(removeFromColumns(columns, new Set())).toBe(columns);
   });
 
-  it("reports both sides of a partial batch", () => {
-    expect(deleteSummary({ deleted: ["a"], failed: [], skipped: 0, attempted: 1, total: 1 })).toMatch(/Deleted 1/);
-    expect(deleteSummary({
+  it("reports both sides of a partial restore batch", () => {
+    expect(restoreSummary({ deleted: ["a"], failed: [], skipped: 0, attempted: 1, total: 1 })).toMatch(/Restored 1/);
+    expect(restoreSummary({
       deleted: ["a", "b"],
       failed: [{ id: "c", title: "C", code: "revision_conflict", message: "stale", retryable: false }],
       skipped: 4,
       attempted: 3,
       total: 7,
     })).toMatch(/Held 4 more/);
-    expect(deleteSummary({ deleted: [], failed: [], skipped: 0, attempted: 0, total: 0 })).toMatch(/Nothing/);
+    expect(restoreSummary({ deleted: [], failed: [], skipped: 0, attempted: 0, total: 0 })).toMatch(/Nothing/);
   });
 });
 

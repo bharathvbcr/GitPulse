@@ -1,6 +1,28 @@
 # Your first repository
 
-[Documentation index](README.md) · [Installation](INSTALLATION.md) · [Feature reference](FEATURES.md)
+[Documentation index](README.md) · [Onboarding & permissions](ONBOARDING.md) · [Installation](INSTALLATION.md) · [Feature reference](FEATURES.md)
+
+## First-time setup & macOS permissions
+
+Before opening your first repository:
+
+1. **Install in `/Applications` (macOS):** Drag `Waylode.app` out of the DMG into
+   `/Applications` before launching so macOS does not run it under temporary App
+   Translocation (which breaks permission persistence and blocks CLI agent linking).
+   For ad-hoc beta builds you choose to trust, clear quarantine with
+   `xattr -dr com.apple.quarantine /Applications/Waylode.app`.
+2. **Take the 9-step interactive walkthrough:** It opens automatically on first launch
+   and covers repository trust, all 5 views, **Fleet**, **Agents**, the **Terminal Dock**,
+   the shared task board, connecting agents, privacy & permissions, and `⌘K` power tips.
+   Replay or jump to any chapter anytime via **Help → Guided Walkthrough…** or
+   **Settings → Appearance → Guided walkthrough**.
+3. **Review Privacy & Permissions:** Open **Help → Privacy & Permissions…** (or
+   **Settings → Privacy & Permissions**) to check live macOS permission status, System
+   Settings deep links, trusted repositories, and Waylode's zero-access guarantees
+   (no unsolicited OS prompts; no camera, mic, screen recording, accessibility, or telemetry).
+
+See [Onboarding and permissions](ONBOARDING.md) for the full chapter guide and
+macOS TCC / signing details.
 
 ## 1. Open and trust a repository
 
@@ -21,16 +43,21 @@ deferred tour or replays a finished one.
 
 ## 2. Find the right view
 
-| Question | Go to |
-| --- | --- |
-| What is in flight or blocked? | **Work → Overview** |
-| What changed in this commit? | **History → Graph**, select a commit, then **Diff** |
-| Where is this code, and who changed it? | **Code → Explorer**, then **Blame** |
-| What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** |
+| Question | Go to | Shortcut |
+| --- | --- | --- |
+| What is in flight, blocked, or ready to push? | **Work → Overview / Remote / Tasks** | `F10` |
+| How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Alt+4` |
+| Where is this code, and who changed it? | **Code → Explorer** (Search & Blame toggles) · **Map** | `⌥⌘1` / `Ctrl+Shift+1` |
+| What changed in this commit, reflog, or suspect rank? | **History → Graph**, select a commit, then **Diff** | `⌥⌘2` / `Ctrl+Shift+2` |
+| What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** | `⌥⌘3` / `Ctrl+Shift+3` |
+| How do all my open repositories look together? | **Fleet** | `⌘⇧F` / `Ctrl+Shift+F` |
+| Which live agent sessions, worktrees, and messages are active? | **Agents** | `⌘⇧A` / `Ctrl+Shift+A` |
+| Where do I run interactive shells, agent launches, or localhost previews? | **Terminal Dock** | `⌃\`` / `Ctrl+\`` |
 
 Use `⌘K` / `Ctrl+K` to open the command palette. Search by name, or use its
 [prefix modes](COMMAND_PALETTE.md) for files, commits, branches, and symbols.
-Native **Go** menus also open sections directly.
+Use `⌥1`–`⌥4` (`Alt+1`–`4`) to switch sections inside the active view, or use the
+native **Go** menu to jump to any of the 11 sections directly.
 
 ## 3. Review a change
 

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { claimedFileOpen, createTerminalLaunchRequests, agentPromptArgs, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
+import { claimedFileOpen, createTerminalLaunchRequests, agentPromptArgs, parseAgentKickoffRequest, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
 import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { keepFileTabFor, openFileTab, setTabFile } from "./tabs";
 import { PROVIDER_LABELS } from "../workbench/taskHandoff";
@@ -296,4 +296,56 @@ it("carries a commit purpose to the panel and leaves an ordinary launch without 
   expect("purpose" in (plainClaimed ?? {})).toBe(false);
   plainClaimed?.complete();
   await plain;
+});
+
+describe("parseAgentKickoffRequest", () => {
+  it("preserves branch and worktree_path so terminal kickoffs open in the isolated worktree", () => {
+    const parsed = parseAgentKickoffRequest({
+      repo: "/repo",
+      provider: "claude",
+      branch: "feat/lane-1",
+      worktree_path: "/repo/.gitpulse/worktrees/feat-lane-1",
+      prompt: "Implement feature",
+      auto_wake: true,
+    });
+    expect(parsed).toEqual({
+      repo: "/repo",
+      provider: "claude",
+      branch: "feat/lane-1",
+      worktreePath: "/repo/.gitpulse/worktrees/feat-lane-1",
+      prompt: "Implement feature",
+      autoWake: true,
+    });
+  });
+
+  it("omits absent optional branch/worktree_path and rejects malformed values", () => {
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "agy",
+        prompt: "Run checks",
+      }),
+    ).toEqual({
+      repo: "/repo",
+      provider: "agy",
+      prompt: "Run checks",
+      autoWake: false,
+    });
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        branch: "bad\nbranch",
+        prompt: "Run checks",
+      }),
+    ).toBeNull();
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "claude",
+        worktree_path: "/repo/\0bad",
+        prompt: "Run checks",
+      }),
+    ).toBeNull();
+  });
 });

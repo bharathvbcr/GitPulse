@@ -482,10 +482,6 @@ export class GraphRenderer {
     return { ...this.config };
   }
 
-  public setConfig(config: Partial<GraphRenderConfig>): void {
-    this.config = { ...this.config, ...config };
-  }
-
   public setDensity(mode: DensityMode): void {
     this.config = { ...this.config, ...DENSITY_CONFIGS[mode] };
     this.avatarStyle = AVATAR_STYLES[mode];

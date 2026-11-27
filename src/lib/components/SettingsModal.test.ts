@@ -18,9 +18,14 @@ const source = readFileSync(
   "utf8",
 );
 
-// Appearance rows moved out of the modal into their own component; both files stamp `data-setting` ids.
+// Appearance and Permissions rows moved out of the modal into their own components;
+// all three files stamp `data-setting` ids.
 const appearanceSource = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "AppearanceSettings.svelte"),
+  "utf8",
+);
+const permissionsSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "PermissionsSettings.svelte"),
   "utf8",
 );
 
@@ -324,7 +329,7 @@ describe("SettingsModal MCP / Agent Plugins", () => {
     expect(source).toContain("getMcpInfo");
     expect(source).toContain("plugin.json");
     expect(source).toContain("mcp.json");
-    expect(source).toContain("gitpulse_insights");
+    expect(source).toContain("waylode_insights");
   });
 
   it("copies the resolved absolute-path manifests and reports an unreachable hook binary", () => {

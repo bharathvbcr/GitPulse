@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   startWave: vi.fn(),
   resumeWave: vi.fn(),
   mergeVerifiedAttempt: vi.fn(),
+  mergeVerifiedAttemptBatch: vi.fn(),
   normalizeCheckout: vi.fn(),
 }));
 
@@ -43,7 +44,10 @@ vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
 vi.mock("./waveStore", () => ({ findActiveWave: mocks.findActiveWave, createWavePersister: mocks.createWavePersister }));
 vi.mock("./waveLaunch", () => ({ startWave: mocks.startWave, resumeWave: mocks.resumeWave }));
-vi.mock("./attemptWorktree", () => ({ mergeVerifiedAttempt: mocks.mergeVerifiedAttempt }));
+vi.mock("./attemptWorktree", () => ({
+  mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
+  mergeVerifiedAttemptBatch: mocks.mergeVerifiedAttemptBatch,
+}));
 vi.mock("./taskHandoff", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./taskHandoff")>()),
   checkoutCandidates: () => [],

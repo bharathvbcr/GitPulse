@@ -435,8 +435,6 @@ export interface GpuSlots {
    * counting as GPU losses and re-attach when resumed.
    */
   setSuspended?(suspended: boolean): void;
-  /** Whether WebGL allocation is currently suspended. */
-  isSuspended?(): boolean;
   /** Registers an active renderer so `setSuspended(true)` can release it cleanly. */
   onSuspend?(release: () => void): () => void;
 }
@@ -586,7 +584,6 @@ export function createGpuSlots(
         notify();
       }
     },
-    isSuspended: () => suspended,
     onSuspend(listener) {
       suspendListeners.add(listener);
       return () => {

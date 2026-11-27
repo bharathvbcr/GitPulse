@@ -620,31 +620,31 @@ impl Registration {
     // ---- observation, for tests and logs ---------------------------------
 
     /// Re-registrations made since the first registration.
-    #[allow(dead_code, reason = "an accessor for tests and logs")]
+    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn reregistrations(&self) -> u64 {
         self.reregistrations.load(Ordering::Acquire)
     }
 
     /// The scope last asked for.
-    #[allow(dead_code, reason = "an accessor for tests and logs")]
+    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn scope(&self) -> WatchScope {
         lock_or_recover(&self.state).requested
     }
 
     /// True when the current registration leaves directories out.
-    #[allow(dead_code, reason = "an accessor for tests and logs")]
+    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn narrowed(&self) -> bool {
         matches!(lock_or_recover(&self.state).plan, Plan::Narrow(_))
     }
 
     /// The directories left out, worktree-relative.
-    #[allow(dead_code, reason = "an accessor for tests and logs")]
+    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn excluded(&self) -> Vec<String> {
         lock_or_recover(&self.state).plan.excluded().to_vec()
     }
 
     /// Every path the native stream was given.
-    #[allow(dead_code, reason = "an accessor for tests and logs")]
+    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
     pub(crate) fn registered_paths(&self) -> Vec<PathBuf> {
         lock_or_recover(&self.state)
             .registered

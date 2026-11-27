@@ -23,6 +23,7 @@ native Rust and Tauri 2 app with a Svelte 5 frontend, free and dual-licensed und
 
 [Download the 0.2.0 beta](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) ·
 [Getting started](docs/GETTING_STARTED.md) ·
+[Onboarding & permissions](docs/ONBOARDING.md) ·
 [Why Waylode](docs/WHY_WAYLODE.md) ·
 [Agents guide](docs/AGENTS_GUIDE.md) ·
 [Documentation](docs/README.md) ·
@@ -37,7 +38,7 @@ native Rust and Tauri 2 app with a Svelte 5 frontend, free and dual-licensed und
 Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll
 to find out what happened. Waylode is organised around the work itself: repositories, worktrees,
 tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents
-through the same facts over MCP (66 tools).
+through the same facts over MCP (77 tools).
 
 When you run several agents across several repositories, these are the problems Waylode is built for:
 
@@ -70,7 +71,7 @@ Releases come on two channels: betas are tagged `vX.Y.Z-beta.N`, stable releases
 [0.2.0 release notes](docs/RELEASE_NOTES_v0.2.0.md) and [versioning](docs/INSTALLATION.md#versions-and-channels).
 The [feature reference](docs/FEATURES.md) lists every area.
 
-- **Agents:** six launchers (Shell, Claude, Codex, Manvi, Grok, Antigravity) plus a Browser tab (macOS), live session detection, an agent tree, a worktree per agent with copy-on-write dependency caches, a peer inbox for agent-to-agent messages, collision radar, file claims, and turn checkpoints. The `waylode-mcp` server exposes 66 tools (55 `waylode_*` — with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them — plus 11 `devmap_*`) and 4 prompts.
+- **Agents:** six launchers (Shell, Claude, Codex, Manvi, Grok, Antigravity) plus a Browser tab (macOS), live session detection, an agent tree, a worktree per agent with copy-on-write dependency caches, a peer inbox for agent-to-agent messages, collision radar, file claims, and turn checkpoints. The `waylode-mcp` server exposes 77 tools (66 `waylode_*` — with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them — plus 11 `devmap_*`, or 66 with `WAYLODE_MCP_NO_DEVMAP=1`) and 4 prompts.
 - **A task board agents write to:** five columns (Backlog, Ready, In progress, Review, Done), cross-repository and saved-workspace boards, up to 2,000 cards shared across a board's columns per fill, launch an agent from a card, and `waylode_add_task` with duplicate gating. `waylode_complete_task` marks a task done only after a passed verification; otherwise the card moves to Review.
 - **Guards:** Manvi's command gate classifies each decision into one of eight statuses (see [Security](docs/SECURITY.md)), repository trust is per repository and only the desktop can grant it, and allowed agent Git mutations take pre-operation snapshots (`refs/gitpulse/ops/`) with a checked undo.
 - **Code intelligence:** DevMap map, blast radius, affected tests, regression suspects, dead symbols, clones and symbol search through the palette.
@@ -82,16 +83,30 @@ The [feature reference](docs/FEATURES.md) lists every area.
 
 ## Get started
 
-1. [Install Waylode](docs/INSTALLATION.md) and Git for your platform.
-2. Open a repository and review **Trust and Open**. Trust allows its hooks,
+1. [Install Waylode](docs/INSTALLATION.md) and Git for your platform. On macOS, drag
+   `Waylode.app` into `/Applications` before opening it so macOS does not run it
+   under temporary App Translocation; for ad-hoc signed beta builds you choose to
+   trust, clear the quarantine attribute with:
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Waylode.app
+   ```
+2. Complete the **9-step interactive walkthrough** on first launch (replay any time
+   from **Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**)
+   to explore repositories, the five views, **Fleet** (`⌘⇧F`), **Agents** (`⌘⇧A`), the
+   **Terminal Dock** (`⌃\``), Tasks, and `⌘K` power tips.
+3. Review **Privacy & Permissions** (**Help → Privacy & Permissions…** or
+   **Settings → Privacy & Permissions**) to verify bundle signing, macOS folder
+   access, and zero-access guarantees—with zero unsolicited OS permission prompts.
+4. Open a repository and review **Trust and Open**. Trust allows its hooks,
    helpers, and project tools to run with your account permissions.
-3. Use **Work** for changes in flight, **History** to review a commit, and
-   **Code** to explore files. Open the command palette with `⌘K` / `Ctrl+K`.
-4. Replay the guided tour any time from **Settings → Appearance → Guided walkthrough**.
+5. Connect your coding agents via **Settings → Agents → Connect your agent** to link
+   the bundled `waylode-mcp` (77 tools) and `waylode-hook` binaries into `~/.local/bin`
+   without needing a source checkout or Rust toolchain.
 
 GitHub CLI, DevMap, Manvi, and local model servers are optional; install the
-ones needed for the features you use. The [first repository guide](docs/GETTING_STARTED.md)
-walks through a review, task creation, and optional setup.
+ones needed for the features you use (**Help → Set Up Optional Tools**). The
+[first repository guide](docs/GETTING_STARTED.md) and [onboarding guide](docs/ONBOARDING.md)
+walk through first launch, permissions, reviews, and multi-agent setup.
 
 ## Quick install & agent setup
 
@@ -132,7 +147,7 @@ Install and wire up the complete Waylode, DevCouncil, Manvi, and MCP toolchain o
      ```
 
 5. Configure MCP servers and agent plugins cleanly (preview before writing; preserve existing user-owned configs):
-   - Register **either** the Waylode plugin (`plugins/waylode/` for Claude Code/Codex/Cursor or `plugins/waylode-agy/` for Antigravity) **or** a direct `waylode` MCP registration (`waylode-mcp`), **never both** — the plugin already registers the `waylode` server (repo insights, worktree coordination, collision radar, task board, and in-process `devmap_*`).
+   - Register **either** the unified Waylode plugin (`plugins/waylode/` for Claude Code, Codex, Cursor, and Antigravity) **or** a direct `waylode` MCP registration (`waylode-mcp`), **never both** — the plugin already registers the `waylode` server (repo insights, worktree coordination, A2A messaging, collision radar, task board, and in-process `devmap_*`).
    - Run `devmap integrate <host> --dry-run` (and `devcouncil integrate <host> --dry-run` if using the orchestrator MCP) for my active agent client(s) (`claude`, `codex`, `cursor`, `antigravity`), show me the planned file changes (noting any `not_ours` protected files), and apply only with my approval (`--apply`) so `devmap mcp` (code graph) and `devcouncil mcp` (orchestrator/leases) sit cleanly alongside `waylode-mcp`.
 
 6. Verify end-to-end and report exact tool outputs:
@@ -220,8 +235,22 @@ private repositories are blurred.
 
 ## Local state and explicit permissions
 
-Repository and task state are stored locally. The desktop app has no remote
-telemetry. Git remotes, GitHub operations, Firebase App Hosting checks you ask for,
+Repository and task state are stored locally. Waylode enforces a **3-layer permission architecture**
+that you can inspect and manage in **Settings → Privacy & Permissions** (or **Help → Privacy & Permissions…**):
+
+1. **macOS Privacy & Security (OS-enforced, zero surprise prompts):**
+   - **Files & Folders** (Desktop, Documents, Downloads): requested by macOS on demand only when you pick a repository in one of those folders.
+   - **Notifications**: opt-in for agent attention, blocked work, and build completions.
+   - **Full Disk Access** (optional): never required for normal repos; only needed if you inspect protected system/Time Machine paths.
+   - **Automation**: requested by macOS on demand only if external scripts or agents send Apple events to Waylode.
+   - **Login Items & Background Activity**: opt-in only for **Launch at login** and the optional background hygiene LaunchAgent.
+2. **Waylode Repository Trust (per-repository execution boundary):**
+   - Opening a repository requires an explicit **Trust and Open** decision. Untrusted tabs stay out of Git hooks, helpers, lifecycle hooks, watchers, and MCP mutations.
+   - Only the desktop UI can grant or revoke trust; MCP servers cannot grant repository trust. A worktree is not an OS sandbox, and policy verdicts preserve **unchecked** separately from **allowed**.
+3. **Zero-Access Privacy Guarantees (never requested):**
+   - **No** Camera, Microphone, Screen Recording, Accessibility / Input Monitoring (keylogging), Contacts / Calendar / Photos, or remote telemetry.
+
+Git remotes, GitHub operations, Firebase App Hosting checks you ask for,
 optional tool downloads, release checks, and configured agent providers can use the
 network.
 
@@ -237,9 +266,7 @@ is too old. Task enhancement and agent
 runs use their configured provider; supported Mac builds can also use Apple
 Intelligence for task titles and descriptions. These are distinct execution paths.
 
-Repository trust is an execution decision. A worktree is not an OS sandbox.
-Policy verdicts preserve **unchecked** separately from **allowed**, and the
-MCP server cannot grant repository trust. Read the
+Read the [onboarding and permissions guide](docs/ONBOARDING.md) and the
 [security and trust model](docs/SECURITY.md) before configuring agents.
 
 ## Architecture

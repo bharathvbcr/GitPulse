@@ -10,7 +10,7 @@
  *   - src-tauri/icons/{32x32,128x128,128x128@2x,icon}.png
  *   - src-tauri/icons/icon.ico (16, 24, 32, 48, 64, 256 @ 32bpp)
  *   - src-tauri/icons/icon.icns (Apple HIG squircle-padded 824/1024 with rx=185)
- *   - plugins/waylode/assets/logo.png & plugins/waylode-agy/assets/logo.svg (when present)
+ *   - plugins/waylode/assets/logo.png & plugins/waylode/assets/logo.svg (when present)
  *
  * Usage:
  *   node scripts/generate-brand-assets.mjs          generate/update all assets
@@ -865,7 +865,7 @@ function main() {
     ["src-tauri/icons/icon.icns", icnsBuf],
   ];
 
-  // Plugin assets are written whenever plugins/waylode* directories exist.
+  // Plugin assets are written whenever plugins/waylode exists.
   if (existsSync(path.join(REPO_ROOT, "plugins", "waylode"))) {
     const pluginPng = encodePngRgba(
       256,
@@ -873,9 +873,7 @@ function main() {
       rasterizeBadge(spec, 256, { rounded: true, border: true, supersample: 4 }),
     );
     targets.push(["plugins/waylode/assets/logo.png", pluginPng]);
-  }
-  if (existsSync(path.join(REPO_ROOT, "plugins", "waylode-agy"))) {
-    targets.push(["plugins/waylode-agy/assets/logo.svg", markSvg]);
+    targets.push(["plugins/waylode/assets/logo.svg", markSvg]);
   }
 
   const drifted = [];

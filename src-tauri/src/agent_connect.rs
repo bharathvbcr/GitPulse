@@ -395,17 +395,65 @@ fn claude_scope(output: &str) -> Option<&'static str> {
     }
 }
 
+/// Additional MCP hosts wired via DevCouncil's canonical `devmap integrate`
+/// CLI (`OV-INTEGRATE-01`) so host config-file rewriting is never duplicated.
+const DEVMAP_INTEGRATE_HOSTS: [(&str, &str); 3] = [
+    ("cursor", "Cursor"),
+    ("antigravity", "Antigravity"),
+    ("opencode", "OpenCode"),
+];
+
+/// Canonical JSON stdin payload for `devmap integrate --servers-only --servers-stdin`.
+pub fn devmap_integrate_server_spec(command: &str) -> String {
+    serde_json::json!({
+        "servers": [{
+            "name": SERVER_NAME,
+            "command": command
+        }]
+    })
+    .to_string()
+}
+
+/// Canonical `devmap integrate` argv for wiring `waylode` at user scope.
+pub fn devmap_integrate_args(host: &str, apply: bool) -> Vec<String> {
+    let mut args = vec![
+        "integrate".into(),
+        host.into(),
+        "--servers-only".into(),
+        "--scope".into(),
+        "user".into(),
+        "--servers-stdin".into(),
+    ];
+    if !apply {
+        args.push("--dry-run".into());
+    }
+    args
+}
+
+fn devmap_integrate_shell_line(host: &str, command: &str, apply: bool) -> String {
+    let payload = devmap_integrate_server_spec(command);
+    let integrate = shell_words("devmap", &devmap_integrate_args(host, apply));
+    format!("printf '%s\\n' {} | {integrate}", shell_quote(&payload))
+}
+
 /// Whether an enabled Claude Code plugin already provides the server.
 enum PluginServer {
     None,
-    /// The providing plugin's id, e.g. `gitpulse@gitpulse`.
+    /// The providing modern Waylode plugin's id, e.g. `waylode@waylode`.
     Provided(String),
+    /// A legacy GitPulse plugin (e.g. `gitpulse@gitpulse`) is still enabled
+    /// and must be migrated rather than treated as `Done`.
+    Legacy {
+        id: String,
+        has_waylode_plugin: bool,
+    },
     Unknown(String),
 }
 
 /// Reads `claude plugin list --json` (no server is started, unlike
-/// `claude mcp list`). A plugin counts when it is enabled and serves a server
-/// named `gitpulse` or one whose command is `gitpulse-mcp`.
+/// `claude mcp list`). Distinguishes modern Waylode (`waylode@waylode` /
+/// `waylode-mcp`) from legacy GitPulse (`gitpulse@gitpulse` / `gitpulse-mcp`)
+/// so a stale legacy plugin is flagged for migration instead of reported `Done`.
 fn claude_plugin_server(program: &str, runner: &dyn CliRunner) -> PluginServer {
     let args: Vec<String> = vec!["plugin".into(), "list".into(), "--json".into()];
     let run = match runner.run(program, &args) {
@@ -418,39 +466,64 @@ fn claude_plugin_server(program: &str, runner: &dyn CliRunner) -> PluginServer {
     let Some(serde_json::Value::Array(plugins)) = json_value(&run.output) else {
         return PluginServer::Unknown("its plugin list was not readable".into());
     };
-    let serves_waylode = |servers: &serde_json::Map<String, serde_json::Value>| {
-        servers.iter().any(|(name, server)| {
-            name == SERVER_NAME
-                || name == LEGACY_SERVER_NAME
-                || server
+    let is_legacy_entry = |id: &str, servers: &serde_json::Map<String, serde_json::Value>| {
+        id.starts_with("gitpulse@")
+            || servers.iter().any(|(name, server)| {
+                name == LEGACY_SERVER_NAME
+                    || server
+                        .get("command")
+                        .and_then(|c| c.as_str())
+                        .and_then(|c| Path::new(c).file_name())
+                        .is_some_and(|f| f == "gitpulse-mcp" || f == "gitpulse-mcp.exe")
+            })
+    };
+    let is_waylode_entry = |id: &str, servers: &serde_json::Map<String, serde_json::Value>| {
+        !id.starts_with("gitpulse@")
+            && servers.iter().any(|(name, server)| {
+                let cmd_name = server
                     .get("command")
                     .and_then(|c| c.as_str())
-                    .and_then(|c| Path::new(c).file_name())
-                    .is_some_and(|f| {
-                        f == "waylode-mcp"
-                            || f == "waylode-mcp.exe"
-                            || f == "gitpulse-mcp"
-                            || f == "gitpulse-mcp.exe"
-                    })
-        })
+                    .and_then(|c| Path::new(c).file_name());
+                let is_legacy_cmd =
+                    cmd_name.is_some_and(|f| f == "gitpulse-mcp" || f == "gitpulse-mcp.exe");
+                !is_legacy_cmd
+                    && (name == SERVER_NAME
+                        || cmd_name.is_some_and(|f| f == "waylode-mcp" || f == "waylode-mcp.exe"))
+            })
     };
-    plugins
-        .iter()
-        .find(|p| {
-            p.get("enabled").and_then(|e| e.as_bool()) == Some(true)
-                && p.get("mcpServers")
-                    .and_then(|m| m.as_object())
-                    .is_some_and(serves_waylode)
-        })
-        .map(|p| {
-            PluginServer::Provided(
-                p.get("id")
-                    .and_then(|i| i.as_str())
-                    .unwrap_or("a Waylode plugin")
-                    .to_string(),
-            )
-        })
-        .unwrap_or(PluginServer::None)
+
+    let mut waylode_id: Option<String> = None;
+    let mut legacy_id: Option<String> = None;
+    for p in &plugins {
+        if p.get("enabled").and_then(|e| e.as_bool()) != Some(true) {
+            continue;
+        }
+        let Some(servers) = p.get("mcpServers").and_then(|m| m.as_object()) else {
+            continue;
+        };
+        let id = p
+            .get("id")
+            .and_then(|i| i.as_str())
+            .unwrap_or("a Waylode plugin");
+        if is_legacy_entry(id, servers) && legacy_id.is_none() {
+            legacy_id = Some(id.to_string());
+        } else if is_waylode_entry(id, servers) && waylode_id.is_none() {
+            waylode_id = Some(id.to_string());
+        }
+    }
+
+    match (waylode_id, legacy_id) {
+        (Some(_), Some(legacy)) => PluginServer::Legacy {
+            id: legacy,
+            has_waylode_plugin: true,
+        },
+        (None, Some(legacy)) => PluginServer::Legacy {
+            id: legacy,
+            has_waylode_plugin: false,
+        },
+        (Some(id), None) => PluginServer::Provided(id),
+        (None, None) => PluginServer::None,
+    }
 }
 
 /// The registered command out of `claude mcp get`'s text (`Command: <path>`).
@@ -685,6 +758,53 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     Vec::new(),
                 ),
                 (
+                    Registration::Absent,
+                    PluginServer::Legacy {
+                        id,
+                        has_waylode_plugin: false,
+                    },
+                ) => (
+                    ConnectActionState::Blocked,
+                    format!(
+                        "Migration needed: legacy plugin `{id}` is still enabled and serves the \
+                         old `{LEGACY_SERVER_NAME}` server instead of `{SERVER_NAME}`. Uninstall \
+                         the legacy plugin, then install `waylode@waylode` (or register directly)."
+                    ),
+                    vec![
+                        format!("claude plugin uninstall {id}"),
+                        "claude plugin install waylode@waylode".into(),
+                        add_line.clone(),
+                    ],
+                ),
+                (
+                    _,
+                    PluginServer::Legacy {
+                        id,
+                        has_waylode_plugin: true,
+                    },
+                ) => (
+                    ConnectActionState::Blocked,
+                    format!(
+                        "Migration needed: legacy plugin `{id}` is still enabled alongside \
+                         `waylode@waylode`, leaving duplicate servers. Uninstall `{id}`."
+                    ),
+                    vec![format!("claude plugin uninstall {id}")],
+                ),
+                (
+                    Registration::Current { .. } | Registration::Different { .. },
+                    PluginServer::Legacy {
+                        id,
+                        has_waylode_plugin: false,
+                    },
+                ) => (
+                    ConnectActionState::Blocked,
+                    format!(
+                        "Migration needed: legacy plugin `{id}` is still enabled beside the \
+                         `{SERVER_NAME}` registration. Uninstall `{id}` to avoid duplicate servers."
+                    ),
+                    vec![format!("claude plugin uninstall {id}")],
+                ),
+                (
                     Registration::Current { scope } | Registration::Different { scope, .. },
                     PluginServer::Provided(id),
                 ) => (
@@ -800,6 +920,17 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 }
                 Registration::Absent | Registration::Unknown(_) => {}
             }
+        }
+        // Multi-host MCP registration lines delegated to DevCouncil's `devmap integrate`
+        // (`OV-INTEGRATE-01`), keeping a single config-writer owner across Cursor,
+        // Antigravity, and OpenCode.
+        for (host, label) in DEVMAP_INTEGRATE_HOSTS {
+            plan.agent_commands.push(AgentCommand {
+                agent: host.to_string(),
+                label: label.to_string(),
+                add: devmap_integrate_shell_line(host, &command, true),
+                verify: devmap_integrate_shell_line(host, &command, false),
+            });
         }
     }
     for note in notes {

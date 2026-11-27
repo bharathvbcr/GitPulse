@@ -144,6 +144,8 @@ impl Default for MenuState {
                 actions::OPEN,
                 actions::CLONE,
                 actions::SETTINGS,
+                actions::WALKTHROUGH,
+                actions::PERMISSIONS,
                 actions::SHORTCUTS,
                 actions::DIAGNOSTICS,
                 actions::DOCUMENTATION,
@@ -384,6 +386,8 @@ mod tests {
         let state = MenuState::default();
         state.validate().unwrap();
         assert!(state.enabled(actions::OPEN));
+        assert!(state.enabled(actions::WALKTHROUGH));
+        assert!(state.enabled(actions::PERMISSIONS));
         assert!(!state.enabled(actions::FETCH));
         assert!(!state.enabled(actions::STASH_POP));
         assert!(!state.enabled(actions::OPERATION_ABORT));

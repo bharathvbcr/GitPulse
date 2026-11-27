@@ -1,6 +1,6 @@
 # Waylode features
 
-[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Installation](INSTALLATION.md) · [Why Waylode](WHY_WAYLODE.md) · [Agents guide](AGENTS_GUIDE.md) · [View reference](VIEW_REFERENCE.md)
+[Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Onboarding & permissions](ONBOARDING.md) · [Installation](INSTALLATION.md) · [Why Waylode](WHY_WAYLODE.md) · [Agents guide](AGENTS_GUIDE.md) · [View reference](VIEW_REFERENCE.md)
 
 This page lists what Waylode does, by area. Everything outside the [Coming](#coming) section is in the
 code on `main` today. For controls, prerequisites and limits of each view, see the
@@ -165,7 +165,7 @@ Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent co
 - 11 macOS wallpapers plus your own image, glass appearance, and opt-in wallpaper motion.
 - **Command palette** with 8 modes (`>` `/` `%` `#` `@` `:` `::` `?`) opened with `⌘K`.
 - 9 settings sections with search, and a status bar that is full, minimal or hidden.
-- A product tour and a setup wizard.
+- **9-step Interactive Walkthrough** (**Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**): opens on first launch with clickable chapter pills (*Welcome*, *Repository & Trust*, *Five Views & 11 Lenses*, *Workspace — Fleet/Agents/Terminal Dock*, *Shared Task Board*, *Connect Agents & Optional Tools*, *Privacy & Permissions*, *Command Palette & Power Tips*, *Ready Checklist*), live spotlight targets, `gitpulse.product-tour.v1` persistence, and **Help → Set Up Optional Tools**. See [Onboarding & permissions](ONBOARDING.md).
 
 ## 13. Platform
 
@@ -174,6 +174,7 @@ Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent co
   not notarized, and Windows builds are unsigned.
 - On Windows, without a process scan, some live agent sessions show as unknown rather than zero.
 - Five core binaries: `waylode`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd` and `wayloded` (plus standalone `waylode-worktree` and `waylode-rustc`, with legacy `gitpulse*` compatibility links).
+- **Privacy & Permissions panel** (**Help → Privacy & Permissions…** or **Settings → Privacy & Permissions**): live App Bundle & App Translocation diagnostic, Developer ID vs. ad-hoc TCC persistence guidance, macOS permissions table with System Settings deep links (zero unsolicited prompts), Trusted Repositories management & revocation, and the Zero-Access Privacy Matrix (never requests Camera, Microphone, Screen Recording, Accessibility, Contacts/Calendar/Photos, or remote telemetry). See [Onboarding & permissions](ONBOARDING.md).
 - Local-first: repository and task state stay on your machine. Git remotes, GitHub, release checks you opt
   into and configured agent providers use the network; see [Security](SECURITY.md).
 

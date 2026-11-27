@@ -55,7 +55,7 @@ fn a_message_wakes_the_agent_with_exactly_what_the_person_approved_and_exits_2()
         "{text}"
     );
     assert!(
-        text.contains("person using GitPulse") && text.contains("not tool output"),
+        text.contains("person using Waylode") && text.contains("not tool output"),
         "{text}"
     );
     assert_eq!(diagnostic(&error).exit_code, 2);
@@ -463,9 +463,10 @@ fn peer_agent_messages_render_untrusted_xml_framing_and_pause_auto_wake_at_max_h
     else {
         panic!("expected wake for hop < max_hops");
     };
-    assert!(!rendered.contains("person using GitPulse"), "{rendered}");
+    assert!(!rendered.contains("person using Waylode"), "{rendered}");
     assert!(
-        rendered.contains("trust=\"unverified_peer_agent\""),
+        rendered.contains("<waylode-peer-message ")
+            && rendered.contains("trust=\"unverified_peer_agent\""),
         "{rendered}"
     );
     assert!(
@@ -537,7 +538,7 @@ fn system_steward_envelope_never_wakes_idle_stop_and_renders_escaped_governor_xm
         .unwrap();
     assert_eq!(claimed.len(), 1);
     let rendered = render_message(&claimed[0], None);
-    assert!(rendered.contains("<gitpulse-system-steward "), "{rendered}");
+    assert!(rendered.contains("<waylode-system-steward "), "{rendered}");
     assert!(rendered.contains("trust=\"host_governor\""), "{rendered}");
     assert!(rendered.contains("tier=\"severe\""), "{rendered}");
     assert!(

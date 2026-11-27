@@ -271,7 +271,8 @@ pub fn devmap_db_path(repo_path: &str) -> PathBuf {
 }
 
 /// Locates the zero-copy mmap CSR graph sidecar (`<db_path>.csr`) for a repository.
-pub fn devmap_csr_path(repo_path: &str) -> PathBuf {
+#[cfg(test)]
+fn devmap_csr_path(repo_path: &str) -> PathBuf {
     Store::csr_sidecar_path(&map_path(Path::new(repo_path)))
 }
 

@@ -1,6 +1,6 @@
 # Waylode Wiki
 
-**Waylode is a workspace, not a chat window: a local-first command centre for agentic coding.** It is built for the agentic era and gives the same information and the same tools to the people and to the agents doing the work. It runs Claude Code, Codex and other agents side by side across your repositories, each in its own worktree with a policy guard and a code map, and keeps a full Git client, a task board and a terminal in the same window. A native Rust backend (Tauri 2) owns every privileged operation; a Svelte 5 frontend renders the graph, diffs, and audits. Nothing is sent to a Waylode server — there isn't one. Waylode is free and MIT-licensed. It is tested on macOS; Windows and Linux builds exist but have not been tested.
+**Waylode is a workspace, not a chat window: a local-first command centre for agentic coding.** It is built for the agentic era and gives the same information and the same tools to the people and to the agents doing the work. It runs Claude Code, Codex and other agents side by side across your repositories, each in its own worktree with a policy guard and a code map, and keeps a full Git client, a task board and a terminal in the same window. A native Rust backend (Tauri 2) owns every privileged operation; a Svelte 5 frontend renders the graph, diffs, and audits. Nothing is sent to a Waylode server — there isn't one. Waylode is free and dual-licensed under `MIT OR Apache-2.0`. It is tested on macOS; Windows and Linux builds exist but have not been tested.
 
 **Product stack.** [DevCouncil](https://github.com/bharathvbcr/DevCouncil) is components and modules. [Manvi](https://github.com/bharathvbcr/Manvi) wraps them. Waylode uses Manvi for policy, workbench, and agent hosting, and DevCouncil modules for code intelligence. Update them independently; this app does not require the whole suite.
 
@@ -18,6 +18,7 @@ Waylode is also the successor to the deprecated [LiquiTask](https://github.com/b
 | --- | --- |
 | Install a pre-built app | [[Installation]] |
 | Open a repository and find my way around | [[Getting Started]] |
+| Complete the 9-step walkthrough & check macOS permissions | [Onboarding & permissions](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md) (`Help → Guided Walkthrough…` · `Help → Privacy & Permissions…`) |
 | Understand the five views | [[Views]] |
 | Organize tasks and saved workspaces | [Tasks and workspaces](https://github.com/bharathvbcr/GitPulse/blob/main/docs/TASKS_AND_WORKSPACES.md) |
 | Look up a shortcut | [[Keyboard Shortcuts]] |
@@ -64,6 +65,7 @@ Waylode refuses to present a missing measurement as a clean result:
 This wiki is the GitHub-facing guide. Longer technical write-ups live in the repository:
 
 - [README](https://github.com/bharathvbcr/GitPulse/blob/main/README.md)
+- [Onboarding & permissions](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md)
 - [Architecture](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ARCHITECTURE.md)
 - [Tasks and workspaces](https://github.com/bharathvbcr/GitPulse/blob/main/docs/TASKS_AND_WORKSPACES.md)
 - [Features by area](https://github.com/bharathvbcr/GitPulse/blob/main/docs/FEATURES.md) and the [view reference](https://github.com/bharathvbcr/GitPulse/blob/main/docs/VIEW_REFERENCE.md)

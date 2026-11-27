@@ -474,7 +474,7 @@ describe("the package's executables are installable", () => {
       }
     }
 
-    for (const manifest of [".mcp.json", "mcp.json"]) {
+    for (const manifest of [".mcp.json", "mcp.json", "mcp_config.json"]) {
       const servers = (loadJson(manifest).mcpServers ?? {}) as Record<string, { command?: string }>;
       for (const server of Object.values(servers)) {
         if (typeof server.command === "string" && server.command) found.add(server.command);
@@ -482,7 +482,7 @@ describe("the package's executables are installable", () => {
     }
 
     const agyHooks = JSON.parse(
-      readFileSync(path.join(ROOT, "plugins", "waylode-agy", "hooks.json"), "utf8"),
+      readFileSync(path.join(PLUGIN, "hooks.json"), "utf8"),
     ) as Record<string, Record<string, Array<{ command?: string; hooks?: Array<{ command?: string }> }>>>;
     for (const namedHook of Object.values(agyHooks)) {
       for (const entries of Object.values(namedHook)) {
@@ -494,12 +494,6 @@ describe("the package's executables are installable", () => {
           }
         }
       }
-    }
-    const agyMcp = JSON.parse(
-      readFileSync(path.join(ROOT, "plugins", "waylode-agy", "mcp_config.json"), "utf8"),
-    ) as { mcpServers?: Record<string, { command?: string }> };
-    for (const server of Object.values(agyMcp.mcpServers ?? {})) {
-      if (typeof server.command === "string" && server.command) found.add(server.command);
     }
     return found;
   }
@@ -791,7 +785,7 @@ describe("hook budgets sit inside the host's timeouts", () => {
       }
     }
     const agyHooks = JSON.parse(
-      readFileSync(path.join(ROOT, "plugins", "waylode-agy", "hooks.json"), "utf8"),
+      readFileSync(path.join(PLUGIN, "hooks.json"), "utf8"),
     ) as Record<
       string,
       Record<
@@ -825,7 +819,8 @@ describe("hook budgets sit inside the host's timeouts", () => {
 
   it("gives every hook longer than the work inside it is allowed to take", () => {
     for (const { manifest, event, command, timeout } of declaredTimeouts()) {
-      const [, subcommand = "", argument = ""] = command.split(/\s+/);
+      const tokens = command.split(/\s+/).filter((t) => !t.startsWith("--host="));
+      const [, subcommand = "", argument = ""] = tokens;
       const budget = budgetSecondsFor(subcommand, argument);
       expect(Number.isFinite(timeout), `${manifest}:${event} ${command} has no numeric timeout`).toBe(true);
       expect(
@@ -894,7 +889,8 @@ describe("hook budgets sit inside the host's timeouts", () => {
     expect(total).toBeGreaterThanOrEqual(hookBudgetSeconds());
     expect(margin).toBeGreaterThan(0);
     for (const { manifest, event, command, timeout } of declaredTimeouts()) {
-      const [, subcommand = "", argument = ""] = command.split(/\s+/);
+      const tokens = command.split(/\s+/).filter((t) => !t.startsWith("--host="));
+      const [, subcommand = "", argument = ""] = tokens;
       if (subcommand === "deliver" || subcommand === "permission-bridge") continue;
       // SessionEnd has its own tighter 1 s exit budget checked below.
       if (event === "SessionEnd") continue;
@@ -1020,12 +1016,12 @@ describe("notify routes", () => {
     expect(problems(shipped)).toEqual([]);
   });
 
-  it("injects exactly the table's flagged hooks (plus PreToolUse's guards)", () => {
+  it("injects exactly the table's flagged hooks (plus PreToolUse's guards and SessionStart peer-inbox)", () => {
     const claudeHook = readFileSync(path.join(ROOT, "src-tauri", "src", "workbench", "claude_hook.rs"), "utf8");
     const list = /const INJECTED_EVENTS: \[&str; \d+\] = \[([^\]]*)\]/.exec(claudeHook)?.[1] ?? "";
     const injected = [...list.matchAll(/"([A-Za-z]+)"/g)].map((match) => match[1]);
     const flagged = [...new Set(fixture.routes.filter((row) => row.injected).map((row) => row.hook))];
-    expect([...flagged, "PreToolUse"].sort()).toEqual([...injected].sort());
+    expect([...flagged, "PreToolUse", "SessionStart"].sort()).toEqual([...injected].sort());
   });
 
   it("fails when any notify entry is deleted", () => {
@@ -1117,21 +1113,18 @@ describe("waylode:terminal plugin skill contract", () => {
   });
 });
 
-describe("Antigravity plugin (plugins/waylode-agy)", () => {
-  const AGY_PLUGIN = path.join(ROOT, "plugins", "waylode-agy");
-
+describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_config.json)", () => {
   type AgyHandler = {
     type?: unknown;
     command?: unknown;
     timeout?: unknown;
-    env?: Record<string, unknown>;
   };
   type AgyEntry = AgyHandler & {
     matcher?: unknown;
     hooks?: AgyHandler[];
   };
 
-  const hooks = loadJsonAt(path.join(AGY_PLUGIN, "hooks.json")) as Record<
+  const hooks = loadJsonAt(path.join(PLUGIN, "hooks.json")) as Record<
     string,
     Record<string, AgyEntry[]>
   >;
@@ -1145,7 +1138,7 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
   );
   const notifyEvents = new Set([...bridgeTable.matchAll(/name: "([a-z_]+)"/g)].map((m) => m[1]));
 
-  const HANDLER_KEYS = ["command", "env", "timeout", "type"];
+  const HANDLER_KEYS = ["command", "timeout", "type"];
   const GROUP_KEYS = ["hooks", "matcher"];
 
   function validateAgyHooks(candidate: Record<string, Record<string, AgyEntry[]>>) {
@@ -1206,8 +1199,9 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
             `${event}: uninterpolated shell variable in ${rawCommand}`,
           ).toBe(false);
 
-          const [bin, ...rest] = rawCommand.split(/\s+/);
+          const [bin, hostFlag, ...rest] = rawCommand.split(/\s+/);
           expect(bin, `${event}`).toBe("waylode-hook");
+          expect(hostFlag, `${event}: ${rawCommand} must pass --host=agy`).toBe("--host=agy");
           expect(rest.length, `${event}: ${rawCommand}`).toBeGreaterThan(0);
           const sub = rest[0];
           expect(implemented, `${event}: ${sub}`).toContain(sub);
@@ -1232,12 +1226,6 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
             `${event} "${rawCommand}" times out at ${timeout}s before its ${minTimeout}s internal budget + margin`,
           ).toBeGreaterThanOrEqual(minTimeout);
 
-          // `agy` natively injects `PLUGIN_ROOT` into plugin hook subprocesses
-          // and does NOT interpolate `$PLUGIN_ROOT` in JSON `env` maps.
-          expect(handler.env, `${event}: ${rawCommand}`).toEqual({
-            WAYLODE_HOST: "antigravity",
-          });
-
           const matcherKey = groupedEvents.has(event) ? String(item.matcher) : "";
           routes.push(`${event}|${matcherKey}|${rawCommand}`);
         }
@@ -1245,53 +1233,35 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
     }
 
     expect(routes).toEqual([
-      "PostToolUse|*|waylode-hook notify tool_finished",
-      "SessionStart||waylode-hook session-brief",
-      "SessionStart||waylode-hook peer-inbox",
-      "PreInvocation||waylode-hook peer-inbox",
-      "PostInvocation||waylode-hook peer-inbox",
-      "Stop||waylode-hook stop-or-notify",
+      "SessionStart||waylode-hook --host=agy session-brief",
+      "SessionStart||waylode-hook --host=agy peer-inbox",
+      "PostToolUse|*|waylode-hook --host=agy notify tool_finished",
+      "PreInvocation||waylode-hook --host=agy peer-inbox",
+      "PostInvocation||waylode-hook --host=agy peer-inbox",
+      "Stop||waylode-hook --host=agy stop-or-notify",
     ]);
   }
 
-  it("carries a valid Antigravity manifest, logo asset, MCP config, and named-hook root hooks.json", () => {
-    const manifest = loadJsonAt(path.join(AGY_PLUGIN, "plugin.json"));
-    expect(manifest.name).toBe(path.basename(AGY_PLUGIN));
-    expect(manifest.logo).toBe("assets/logo.svg");
-    const logoPath = path.resolve(AGY_PLUGIN, String(manifest.logo));
-    expect(logoPath.startsWith(AGY_PLUGIN + path.sep)).toBe(true);
-    expect(existsSync(logoPath)).toBe(true);
-    expect(readFileSync(logoPath, "utf8").trimStart().startsWith("<svg")).toBe(true);
+  it("retires the duplicate plugins/waylode-agy directory and folds Antigravity assets into plugins/waylode", () => {
+    expect(existsSync(path.join(ROOT, "plugins", "waylode-agy"))).toBe(false);
 
-    const mcp = loadJsonAt(path.join(AGY_PLUGIN, "mcp_config.json")) as Record<string, unknown>;
+    const svgPath = path.join(PLUGIN, "assets", "logo.svg");
+    expect(existsSync(svgPath)).toBe(true);
+    expect(readFileSync(svgPath, "utf8").trimStart().startsWith("<svg")).toBe(true);
+
+    const mcp = loadJsonAt(path.join(PLUGIN, "mcp_config.json")) as Record<string, unknown>;
     expect(Object.keys(mcp)).toEqual(["mcpServers"]);
     const servers = mcp.mcpServers as Record<string, Record<string, unknown>>;
     expect(Object.keys(servers)).toEqual(["waylode"]);
     expect(servers.waylode).toEqual({
       command: "waylode-mcp",
       args: [],
-      env: { WAYLODE_HOST: "antigravity" },
     });
 
     validateAgyHooks(hooks);
   });
 
-  it.runIf(gitAvailable)("keeps every file in plugins/waylode-agy committable", () => {
-    const files: string[] = [];
-    const walk = (current: string) => {
-      for (const name of readdirSync(current)) {
-        const full = path.join(current, name);
-        if (statSync(full).isDirectory()) walk(full);
-        else files.push(full);
-      }
-    };
-    walk(AGY_PLUGIN);
-    expect(files.length).toBeGreaterThan(0);
-    const ignored = files.filter(isIgnored).map((file) => path.relative(ROOT, file));
-    expect(ignored, `these would not survive a clone: ${ignored.join(", ")}`).toEqual([]);
-  });
-
-  it("rejects millisecond, zero, negative, fractional, missing, or below-budget timeouts, invalid matchers, and uninterpolated env vars", () => {
+  it("rejects millisecond, zero, negative, fractional, missing, or below-budget timeouts, invalid matchers, and missing --host=agy", () => {
     // Boundary acceptance: 60s (the synchronous ceiling) is valid.
     const atCeiling = structuredClone(hooks);
     atCeiling.waylode.SessionStart[0].timeout = 60;
@@ -1323,8 +1293,12 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
     belowStopOrNotifyBudget.waylode.Stop[0].timeout = 4;
     expect(() => validateAgyHooks(belowStopOrNotifyBudget), "stop-or-notify timeout=4").toThrow();
 
-    // `notify` with missing argument or unknown bridge event.
-    for (const badNotifyCmd of ["waylode-hook notify", "waylode-hook notify unknown_event"]) {
+    // `notify` with missing argument or unknown bridge event, or missing --host=agy.
+    for (const badNotifyCmd of [
+      "waylode-hook notify tool_finished",
+      "waylode-hook --host=agy notify",
+      "waylode-hook --host=agy notify unknown_event",
+    ]) {
       const copy = structuredClone(hooks);
       copy.waylode.PostToolUse[0].hooks![0].command = badNotifyCmd;
       expect(() => validateAgyHooks(copy), badNotifyCmd).toThrow();
@@ -1332,8 +1306,8 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
 
     // Claude worktree launcher or uninterpolated `$` variable in `command`.
     for (const badCommand of [
-      `${WORKTREE_LAUNCHER_PREFIX}waylode-hook session-brief`,
-      '"$PLUGIN_ROOT/waylode-hook" session-brief',
+      `${WORKTREE_LAUNCHER_PREFIX}waylode-hook --host=agy session-brief`,
+      '"$PLUGIN_ROOT/waylode-hook" --host=agy session-brief',
     ]) {
       const copy = structuredClone(hooks);
       copy.waylode.SessionStart[0].command = badCommand;
@@ -1359,9 +1333,8 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
           hooks: [
             {
               type: "command",
-              command: `waylode-hook ${gate}`,
+              command: `waylode-hook --host=agy ${gate}`,
               timeout: 10,
-              env: { WAYLODE_HOST: "antigravity" },
             },
           ],
         },
@@ -1374,20 +1347,8 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
     expect(() => validateAgyHooks(deletedSessionBrief), "deleted session-brief").toThrow();
 
     const retargetedStop = structuredClone(hooks);
-    retargetedStop.waylode.Stop[0].command = "waylode-hook peer-inbox";
+    retargetedStop.waylode.Stop[0].command = "waylode-hook --host=agy peer-inbox";
     expect(() => validateAgyHooks(retargetedStop), "retargeted Stop to peer-inbox").toThrow();
-
-    // Uninterpolated `$PLUGIN_ROOT` or missing `WAYLODE_HOST` in `env`.
-    const uninterpolatedEnv = structuredClone(hooks);
-    uninterpolatedEnv.waylode.Stop[0].env = {
-      WAYLODE_HOST: "antigravity",
-      WAYLODE_AGY_PLUGIN_ROOT: "$PLUGIN_ROOT",
-    };
-    expect(() => validateAgyHooks(uninterpolatedEnv)).toThrow();
-
-    const emptyEnv = structuredClone(hooks);
-    emptyEnv.waylode.Stop[0].env = {};
-    expect(() => validateAgyHooks(emptyEnv)).toThrow();
 
     // Missing or invalid matchers on grouped vs flat events.
     for (const badPostMatcher of [undefined, ""]) {
@@ -1407,5 +1368,81 @@ describe("Antigravity plugin (plugins/waylode-agy)", () => {
     const emptyEvent = structuredClone(hooks);
     emptyEvent.waylode.Stop = [];
     expect(() => validateAgyHooks(emptyEvent)).toThrow();
+  });
+});
+
+describe("all Waylode skills stay in lockstep with Rust MCP tools and prompts", () => {
+  const mcpModRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "mod.rs"), "utf8");
+  const promptsRs = readFileSync(path.join(ROOT, "src-tauri", "src", "mcp", "prompts.rs"), "utf8");
+  const devmapParityRs = readFileSync(
+    path.join(ROOT, "src-tauri", "src", "mcp", "devmap_parity.rs"),
+    "utf8",
+  );
+
+  const toolDefSection = mcpModRs.slice(0, mcpModRs.indexOf("pub const TOOL_PREFIX"));
+  const canonicalWaylodeTools = new Set(
+    Array.from(toolDefSection.matchAll(/"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
+  );
+  const canonicalPrompts = new Set(
+    Array.from(promptsRs.matchAll(/name:\s*"(waylode_[a-z0-9_]+)"/g), (m) => m[1]),
+  );
+  const canonicalDevmapTools = new Set(
+    Array.from(
+      devmapParityRs
+        .slice(0, devmapParityRs.indexOf("];"))
+        .matchAll(/"(devmap_[a-z0-9_]+)"/g),
+      (m) => m[1],
+    ),
+  );
+
+  const skillsDir = path.join(PLUGIN, "skills");
+  const skillNames = readdirSync(skillsDir)
+    .filter((name) => statSync(path.join(skillsDir, name)).isDirectory())
+    .sort();
+
+  const citedWaylode = new Map<string, string[]>();
+  const citedDevmap = new Map<string, string[]>();
+  for (const skill of skillNames) {
+    const body = readFileSync(path.join(skillsDir, skill, "SKILL.md"), "utf8");
+    for (const m of body.matchAll(/`(waylode_[a-z0-9_]+)`/g)) {
+      const list = citedWaylode.get(m[1]) ?? [];
+      list.push(skill);
+      citedWaylode.set(m[1], list);
+    }
+    for (const m of body.matchAll(/`(devmap_[a-z0-9_]+)`/g)) {
+      const list = citedDevmap.get(m[1]) ?? [];
+      list.push(skill);
+      citedDevmap.set(m[1], list);
+    }
+  }
+
+  it("reads non-empty canonical tool and prompt sets from Rust", () => {
+    expect(canonicalWaylodeTools.size).toBeGreaterThanOrEqual(66);
+    expect(canonicalPrompts.size).toBeGreaterThanOrEqual(4);
+    expect(canonicalDevmapTools.size).toBeGreaterThanOrEqual(11);
+    expect(skillNames.length).toBeGreaterThanOrEqual(12);
+  });
+
+  it("never cites an unregistered waylode_* or devmap_* tool in any SKILL.md", () => {
+    const unknownWaylode = [...citedWaylode.entries()]
+      .filter(([name]) => !canonicalWaylodeTools.has(name) && !canonicalPrompts.has(name))
+      .map(([name, files]) => `${name} (${[...new Set(files)].join(", ")})`);
+    expect(unknownWaylode, "phantom waylode_* names cited in skills").toEqual([]);
+
+    const unknownDevmap = [...citedDevmap.entries()]
+      .filter(([name]) => !canonicalDevmapTools.has(name))
+      .map(([name, files]) => `${name} (${[...new Set(files)].join(", ")})`);
+    expect(unknownDevmap, "phantom devmap_* names cited in skills").toEqual([]);
+  });
+
+  it("surfaces every canonical waylode_* tool, devmap_* tool, and MCP prompt in at least one skill", () => {
+    const missingWaylode = [...canonicalWaylodeTools].filter((name) => !citedWaylode.has(name)).sort();
+    expect(missingWaylode, "canonical waylode_* tools missing from skills").toEqual([]);
+
+    const missingPrompts = [...canonicalPrompts].filter((name) => !citedWaylode.has(name)).sort();
+    expect(missingPrompts, "MCP prompts missing from skills").toEqual([]);
+
+    const missingDevmap = [...canonicalDevmapTools].filter((name) => !citedDevmap.has(name)).sort();
+    expect(missingDevmap, "canonical devmap_* tools missing from skills").toEqual([]);
   });
 });

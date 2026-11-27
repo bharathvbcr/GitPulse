@@ -1,6 +1,12 @@
 # Security
 
-Waylode is a **local-first, zero-telemetry** desktop app. It has no Waylode backend and no analytics.
+Waylode is a **local-first, zero-telemetry** desktop app. It has no Waylode backend and no analytics. Inspect live permissions and trust anytime in **Settings → Privacy & Permissions** (or **Help → Privacy & Permissions…**); see [docs/ONBOARDING.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md).
+
+## 3-layer permission & trust model
+
+1. **macOS Privacy & Security (on-demand, zero unsolicited prompts):** Files & Folders (Desktop, Documents, Downloads) are requested by macOS only when you open a repo there; Notifications, optional Full Disk Access, Automation, and Login Items / Background Activity are opt-in or on-demand with System Settings deep links in **Settings → Privacy & Permissions**. Moving `Waylode.app` to `/Applications` avoids App Translocation so TCC permissions and `~/.local/bin` CLI links persist.
+2. **Waylode Repository Trust (per-repository execution boundary):** Opening a repository requires an explicit **Trust and Open** decision covering Git hooks, helpers, `.gitpulse/hooks`, and MCP writes across that repository's common `.git` directory and linked worktrees. Only the desktop UI can grant or revoke trust (`Settings → Privacy & Permissions` or the tab context menu); `waylode-mcp` cannot.
+3. **Zero-Access Privacy Guarantees (never requested):** Waylode never requests Camera, Microphone, Screen Recording, Accessibility / Input Monitoring (keylogging), Contacts / Calendar / Photos, or remote telemetry.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them. Policy and agent hosting go through Manvi; code intelligence uses selected DevCouncil modules.
 

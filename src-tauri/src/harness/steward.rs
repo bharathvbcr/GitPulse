@@ -68,7 +68,13 @@ use crate::watcher::WatcherState;
 use crate::workbench::WorkbenchState;
 
 /// Optional environment override (`0`/`false`/`off` or `1`/`true`/`on`).
-pub const STEWARD_ENV: &str = "GITPULSE_MANVI_STEWARD";
+pub const STEWARD_ENV: &str = "WAYLODE_MANVI_STEWARD";
+/// Legacy environment variable alias for [`STEWARD_ENV`].
+pub const LEGACY_STEWARD_ENV: &str = "GITPULSE_MANVI_STEWARD";
+
+fn read_steward_env() -> Option<String> {
+    crate::env_compat::var_compat(STEWARD_ENV, LEGACY_STEWARD_ENV)
+}
 /// Subdirectory inside the per-user GitPulse config folder.
 pub const STEWARD_SUBDIR: &str = "steward";
 /// Active critical-slowdown lease read by `hooks::load_gate`.
@@ -108,8 +114,8 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE: OnceLock<Arc<StewardRuntime>> = OnceLock::new();
 
 const STEWARD_SYSTEM_PROMPT: &str = "\
-You are GitPulse's Manvi system steward monitoring a developer workstation running coding agents. \
-Given the measured host telemetry and actions GitPulse just took, write a concise, direct 2 to 4 \
+You are Waylode's Manvi system steward monitoring a developer workstation running coding agents. \
+Given the measured host telemetry and actions Waylode just took, write a concise, direct 2 to 4 \
 sentence operational directive for the active coding agents on this machine. \
 State the exact bottleneck (memory/swap/compressor, CPU/thermal, or low disk), instruct agents \
 to cap build/test concurrency (e.g. CARGO_BUILD_JOBS=2 --test-threads=2, GOMAXPROCS=4 -p 2) or \
@@ -118,9 +124,9 @@ target directories under .gitpulse/scratch. Plain text only; no markdown heading
 and never invent numbers not in the telemetry.";
 
 const STEWARD_CLEAN_SYSTEM_PROMPT: &str = "\
-You are GitPulse's Manvi cloud storage steward evaluating pre-verified idle build and cache \
+You are Waylode's Manvi cloud storage steward evaluating pre-verified idle build and cache \
 candidates on a developer workstation under critical storage or resource pressure. \
-Every candidate in `candidates` has already passed GitPulse's producer-marker, git-ignore, \
+Every candidate in `candidates` has already passed Waylode's producer-marker, git-ignore, \
 untracked, symlink, open-file, task-lease, and process-table checks. \
 Select which candidate `id`s to reclaim now: \
 1. When `disk_critical` is true, reclaim enough idle space to relieve the disk emergency: \
@@ -684,7 +690,7 @@ fn resolve_manvi_cached_or_probe(
     repo_path: Option<&str>,
     prefer_cached: bool,
 ) -> ManviStatus {
-    let (forced, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+    let (forced, _) = env_override_of(read_steward_env().as_deref());
     let master_on = is_master_enabled(settings, forced);
     let cached = crate::supervisor::lock_or_recover(&rt.inner)
         .cached_manvi
@@ -1074,7 +1080,7 @@ fn worker_loop(rt: &Arc<StewardRuntime>) {
     // Seed cached `manvi use` status once while startup is calm (only when
     // enabled) so a later severe-load wakeup never lacks Manvi's model selection.
     let initial_settings = crate::tool_config::manvi_steward_settings();
-    let (initial_forced, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+    let (initial_forced, _) = env_override_of(read_steward_env().as_deref());
     if is_master_enabled(&initial_settings, initial_forced) {
         if let ManviProbe::Answered(initial) = probe_live_manvi_on(rt, false) {
             crate::supervisor::lock_or_recover(&rt.inner).cached_manvi = Some(*initial);
@@ -1086,7 +1092,7 @@ fn worker_loop(rt: &Arc<StewardRuntime>) {
     }
     while !rt.closed.load(Ordering::Relaxed) {
         let settings = crate::tool_config::manvi_steward_settings();
-        let (forced, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+        let (forced, _) = env_override_of(read_steward_env().as_deref());
         let (decision, seen_epoch) =
             decide_worker_step_with_epoch(rt, &settings, forced, now_epoch_ms());
         let trigger = match decision {
@@ -1212,7 +1218,7 @@ fn bump_settings_and_reconcile_live_throttles(
     rt: &StewardRuntime,
     settings: &ManviStewardSettings,
 ) {
-    let (forced_enabled, _) = env_override_of(std::env::var(STEWARD_ENV).ok().as_deref());
+    let (forced_enabled, _) = env_override_of(read_steward_env().as_deref());
     let any_slow = any_slow_policy_enabled(settings, forced_enabled);
     if !any_slow {
         if let Some(dir) = crate::tool_config::default_config_dir() {
@@ -1321,7 +1327,7 @@ fn build_status(
         settings,
         manvi,
         repo_path,
-        std::env::var(STEWARD_ENV).ok().as_deref(),
+        read_steward_env().as_deref(),
     )
 }
 
@@ -1677,7 +1683,7 @@ pub(crate) fn active_throttle_for_cwd(cwd: &str) -> Option<ActiveThrottleRecord>
         &dir,
         cwd,
         now_epoch_ms(),
-        std::env::var(STEWARD_ENV).ok().as_deref(),
+        read_steward_env().as_deref(),
         crate::tool_config::manvi_steward_settings,
     )
 }
@@ -1908,7 +1914,7 @@ impl StewardDeps for LiveDeps<'_> {
     }
 
     fn env_var(&self) -> Option<String> {
-        std::env::var(STEWARD_ENV).ok()
+        read_steward_env()
     }
 
     fn manvi_probe(&self, disk_remedy: bool) -> ManviProbe {

@@ -41,7 +41,6 @@ import {
 } from "../color/derive";
 import {
   clampToGamut,
-  contrastRatio,
   formatHex,
   formatTriplet,
   normalizeHue,
@@ -67,7 +66,6 @@ import {
 import { readSavedThemes } from "./savedThemes";
 
 export type FieldLevel = "off" | "subtle" | "vivid";
-export const FIELD_LEVELS: readonly FieldLevel[] = ["off", "subtle", "vivid"];
 export function isFieldLevel(value: unknown): value is FieldLevel {
   return value === "off" || value === "subtle" || value === "vivid";
 }
@@ -125,7 +123,6 @@ export const FLOAT_BLUR_SHIPPED = 34;
 /** The wallpaper intensity slider's range. Never above 1: intensity only fades. */
 export const WALLPAPER_INTENSITY_RANGE = { min: 0.1, max: 1 } as const;
 export const FLOAT_BLUR_MAX = 40;
-export const FIELD_HUE_RANGE = { min: 0, max: 360 } as const;
 export const SHIPPED_RADIUS_SCALE = 1;
 
 export const APPEARANCE_DEFAULTS: AppearancePrefs = {
@@ -710,12 +707,5 @@ export function installAppearance(sources: AppearanceSources): () => void {
     setUserTransparencyReduced(plan.transparencyReduced);
     noteStore.set(plan.notes);
   });
-}
-
-/** Contrast of two hex colours, for the settings panel's readout. */
-export function hexContrast(a: string, b: string): number | null {
-  const first = parseHex(a);
-  const second = parseHex(b);
-  return first && second ? contrastRatio(first, second) : null;
 }
 

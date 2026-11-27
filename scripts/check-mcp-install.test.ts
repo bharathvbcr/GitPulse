@@ -6,7 +6,9 @@ import { afterAll, describe, expect, it } from "vitest";
 import {
   DEFAULT_TIMEOUT_MS,
   HOOK_BIN,
+  LEGACY_PLUGIN_ID,
   SERVER_BIN,
+  auditHostRegistrations,
   classify,
   classifyHook,
   classifyLease,
@@ -361,6 +363,7 @@ describe("declaredHookSubcommands", () => {
     expect(declared).toContain("session-brief");
     expect(declared).toContain("peer-inbox");
     expect(declared).toContain("stop-or-notify");
+    expect(declared).not.toContain("--host=agy");
   });
 
   it("throws rather than returning an empty list when the manifest is unreadable", async () => {
@@ -726,5 +729,69 @@ describe("the lease row's link target", () => {
     } as never);
     expect(report).toContain("FAIL (stale)");
     expect(report).not.toContain("a login shell runs Waylode's lease wrapper");
+  });
+});
+
+describe("auditHostRegistrations", () => {
+  it("detects legacy gitpulse registrations across Claude profiles, Antigravity, Cursor, Codex, and OpenCode", async () => {
+    const home = await scratchDir("multi-host");
+    // Claude default + secondary profile (~/.claude-chandra)
+    await mkdir(path.join(home, ".claude", "plugins"), { recursive: true });
+    await writeFile(
+      path.join(home, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { [LEGACY_PLUGIN_ID]: [{ installPath: "/old" }] } }),
+    );
+    await mkdir(path.join(home, ".claude-chandra"), { recursive: true });
+    await writeFile(
+      path.join(home, ".claude-chandra", "settings.json"),
+      JSON.stringify({ enabledPlugins: { [LEGACY_PLUGIN_ID]: true } }),
+    );
+    // Antigravity retired plugin dir + legacy mcp_config.json
+    await mkdir(path.join(home, ".gemini", "config", "plugins", "waylode-agy"), { recursive: true });
+    await writeFile(
+      path.join(home, ".gemini", "config", "mcp_config.json"),
+      JSON.stringify({ mcpServers: { gitpulse: { command: "gitpulse-mcp" } } }),
+    );
+    // Cursor legacy mcp.json
+    await mkdir(path.join(home, ".cursor"), { recursive: true });
+    await writeFile(
+      path.join(home, ".cursor", "mcp.json"),
+      JSON.stringify({ mcpServers: { gitpulse: { command: "gitpulse-mcp" } } }),
+    );
+    // Codex legacy config.toml
+    await mkdir(path.join(home, ".codex"), { recursive: true });
+    await writeFile(
+      path.join(home, ".codex", "config.toml"),
+      "[mcp_servers.gitpulse]\ncommand = \"gitpulse-mcp\"\n",
+    );
+    // OpenCode legacy opencode.json
+    await mkdir(path.join(home, ".config", "opencode"), { recursive: true });
+    await writeFile(
+      path.join(home, ".config", "opencode", "opencode.json"),
+      JSON.stringify({ mcp: { gitpulse: { type: "local", command: ["gitpulse-mcp"] } } }),
+    );
+
+    const audit = auditHostRegistrations({ home, env: { HOME: home } });
+    expect(audit.status).toBe("migration_needed");
+    const hosts = new Set(audit.findings.map((f) => f.host));
+    expect([...hosts].sort()).toEqual(["antigravity", "claude", "codex", "cursor", "opencode"]);
+    expect(audit.findings.some((f) => f.path.includes(".claude-chandra"))).toBe(true);
+    expect(audit.findings.some((f) => f.path.includes("waylode-agy"))).toBe(true);
+
+    // Clean modern home reports ok with zero findings.
+    const cleanHome = await scratchDir("multi-host-clean");
+    await mkdir(path.join(cleanHome, ".claude", "plugins"), { recursive: true });
+    await writeFile(
+      path.join(cleanHome, ".claude", "plugins", "installed_plugins.json"),
+      JSON.stringify({ version: 2, plugins: { [PLUGIN_ID]: [{ installPath: "/new" }] } }),
+    );
+    await mkdir(path.join(cleanHome, ".codex"), { recursive: true });
+    await writeFile(
+      path.join(cleanHome, ".codex", "config.toml"),
+      "[mcp_servers.waylode]\ncommand = \"waylode-mcp\"\n",
+    );
+    const clean = auditHostRegistrations({ home: cleanHome, env: { HOME: cleanHome } });
+    expect(clean.status).toBe("ok");
+    expect(clean.findings).toEqual([]);
   });
 });

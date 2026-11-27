@@ -4,6 +4,7 @@ const mocks = vi.hoisted(() => ({
   getTaskRun: vi.fn(),
   getRepository: vi.fn(),
   mergeVerifiedAttempt: vi.fn(),
+  mergeVerifiedAttemptBatch: vi.fn(),
 }));
 
 vi.mock("./client", async (importOriginal) => ({
@@ -11,7 +12,10 @@ vi.mock("./client", async (importOriginal) => ({
   getRepository: mocks.getRepository,
   getTaskRun: mocks.getTaskRun,
 }));
-vi.mock("./attemptWorktree", () => ({ mergeVerifiedAttempt: mocks.mergeVerifiedAttempt }));
+vi.mock("./attemptWorktree", () => ({
+  mergeVerifiedAttempt: mocks.mergeVerifiedAttempt,
+  mergeVerifiedAttemptBatch: mocks.mergeVerifiedAttemptBatch,
+}));
 vi.mock("./taskHandoff", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./taskHandoff")>()),
   checkoutCandidates: () => [],
@@ -52,5 +56,32 @@ describe("the wave's merge", () => {
     const wave = await deps();
     await expect(wave.merge({ taskId: "t", runId: "run-3", cwd: "/wt/c", head: "h3" })).rejects.toThrow("run not found");
     expect(mocks.mergeVerifiedAttempt).not.toHaveBeenCalled();
+  });
+
+  it("batches ready members through mergeVerifiedAttemptBatch and isolates per-target run lookup failures", async () => {
+    mocks.getTaskRun.mockReset();
+    mocks.mergeVerifiedAttemptBatch.mockReset();
+    mocks.getTaskRun
+      .mockResolvedValueOnce({ task_id: "task-a" })
+      .mockRejectedValueOnce(new Error("missing run-b"))
+      .mockResolvedValueOnce({ task_id: "" });
+    mocks.mergeVerifiedAttemptBatch.mockResolvedValueOnce([
+      { ok: true, merged: { head: "h1", message: "Merged a", beforeOid: "b0", afterOid: "b1" } },
+      { ok: false, cause: new Error("conflict in c") },
+    ]);
+    const wave = await deps();
+    const outcomes = await wave.mergeBatch!([
+      { taskId: "m1", runId: "run-a", cwd: "/wt/a", head: "h1" },
+      { taskId: "m2", runId: "run-b", cwd: "/wt/b", head: "h2" },
+      { taskId: "m3", runId: "run-c", cwd: "/wt/c", head: "h3" },
+    ]);
+    expect(mocks.mergeVerifiedAttemptBatch).toHaveBeenCalledWith([
+      { run: { id: "run-a", cwd: "/wt/a", state: "exited", expires_at: 0 }, expectedHead: "h1", taskId: "task-a" },
+      { run: { id: "run-c", cwd: "/wt/c", state: "exited", expires_at: 0 }, expectedHead: "h3", taskId: undefined },
+    ]);
+    expect(outcomes).toHaveLength(3);
+    expect(outcomes[0]).toEqual({ ok: true, result: { message: "Merged a", beforeOid: "b0", afterOid: "b1" } });
+    expect(outcomes[1].ok).toBe(false);
+    expect(outcomes[2].ok).toBe(false);
   });
 });

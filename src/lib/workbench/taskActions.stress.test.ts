@@ -2,15 +2,15 @@ import { describe, expect, it } from "vitest";
 import { WorkbenchError } from "./client";
 import {
   deleteConfirmCopy,
-  deleteTasks,
   displayTitle,
   MAX_DELETE_BATCH,
   removeFromColumns,
+  restoreTasks,
   uniqueDeletable,
 } from "./taskDelete";
 import { contextMenuAnchor, duplicateTitle, flattenVisibleIds, rangeSelect, taskMenuItems, toggleSelection } from "./taskMenu";
 import { MAX_TASK_LABELS, nextLabels, TaskBatch } from "./taskActions";
-import { cardMatchesFacet, collectFacetOptions, dueInputValue, dueState, emptyFacet, hiddenTaskDetails, parseDueInput } from "./taskOrganize";
+import { cardMatchesFacet, collectFacetOptions, dueState, emptyFacet, hiddenTaskDetails } from "./taskOrganize";
 import type { Task, TaskCard, TaskStatus } from "./client";
 import { wallClockBudget } from "../testing/wallClock";
 
@@ -36,11 +36,11 @@ describe("adversarial stress", () => {
     expect(new Set(unique.map((row) => row.id)).size).toBe(unique.length);
   });
 
-  it("deleteTasks never exceeds the batch cap even when every call succeeds", async () => {
+  it("restoreTasks never exceeds the batch cap even when every call succeeds", async () => {
     const tasks = Array.from({ length: MAX_DELETE_BATCH + 25 }, (_, i) => ({
       id: `t${i}`, revision: 1, title: `T${i}`,
     }));
-    const result = await deleteTasks(tasks, async () => undefined, { newID: () => crypto.randomUUID() });
+    const result = await restoreTasks(tasks, async () => undefined, { newID: () => crypto.randomUUID() });
     expect(result.deleted).toHaveLength(MAX_DELETE_BATCH);
     expect(result.skipped).toBe(25);
     expect(result.deleted.length + result.skipped).toBe(tasks.length);
@@ -48,7 +48,7 @@ describe("adversarial stress", () => {
 
   it("retries do not mint a second request identity under transport loss", async () => {
     const ids: string[] = [];
-    await deleteTasks([{ id: "t1", revision: 1, title: "A" }], async (attempt) => {
+    await restoreTasks([{ id: "t1", revision: 1, title: "A" }], async (attempt) => {
       ids.push(attempt.request_id);
       if (ids.length < 2) throw new WorkbenchError("transport_error", "lost");
     }, { newID: () => "same" });
@@ -149,10 +149,7 @@ describe("adversarial stress", () => {
     expect(dueState(Number.POSITIVE_INFINITY, 1)).toBe("none");
   });
 
-  it("due parsing and duplicate titles stay bounded on hostile input", () => {
-    expect(parseDueInput("x".repeat(10_000))).toBeNull();
-    expect(parseDueInput(Number.POSITIVE_INFINITY)).toBeNull();
-    expect(dueInputValue(Number.NaN)).toBe("");
+  it("duplicate titles stay bounded on hostile input", () => {
     expect(duplicateTitle("\u0000".repeat(400)).length).toBeLessThanOrEqual(300);
   });
 

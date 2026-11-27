@@ -2551,6 +2551,44 @@ pub(crate) fn peer_session_id_for_run(repo_path: &str, run_id: &str) -> Option<S
         .and_then(|p| p.provider_session_id)
 }
 
+/// Removes matching peer record(s) from `peers.json` so a peer cleanly signs off
+/// on wrap-up instead of lingering indefinitely (especially peers registered
+/// without a `pid`). Matches by `peer_id`, `provider_session_id` (case-insensitive),
+/// `terminal_session_id`, or `run_id`. Idempotent: returns the removed `peer_id`s
+/// (empty if none matched).
+pub fn deregister_peer(repo_path: &str, selector: &str) -> Result<Vec<String>, CommandError> {
+    let clean = sanitize_token("peer_id", selector, 128)?;
+    let clean_lower = clean.to_ascii_lowercase();
+    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    with_bus_lock(&lanes_dir, true, || {
+        let peers_path = lanes_dir.join(PEERS_FILE);
+        let mut state: PeersState = read_json_bounded(&peers_path, 4 * 1024 * 1024)?;
+        let mut removed = Vec::new();
+        state.peers.retain(|p| {
+            let matches = p.peer_id == clean
+                || p.provider_session_id
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&clean_lower))
+                || p.terminal_session_id.as_deref() == Some(clean.as_str())
+                || p.run_id.as_deref() == Some(clean.as_str());
+            if matches {
+                removed.push(p.peer_id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            let bytes = serde_json::to_vec_pretty(&state)
+                .map_err(|e| CommandError::from(format!("cannot serialize peers: {e}")))?;
+            write_ephemeral_atomic(&peers_path, &bytes).map_err(|e| {
+                CommandError::from(format!("cannot write {}: {e}", peers_path.display()))
+            })?;
+        }
+        Ok(removed)
+    })
+}
+
 /// Checks Verdict 1 Rule 3 for external Claude `Stop` `deliver`: returns true iff
 /// `peers.json` holds a live record for `session_id` with `auto_wake == true`
 /// and matching live `(pid, proc_start_ns)`.

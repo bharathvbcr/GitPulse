@@ -292,3 +292,78 @@ export function repositoryAccessGuidance(os: HostOS): string {
       return "This host’s permission controls are unknown. If opening a folder fails, review your operating system’s folder-access controls. This tour does not verify access.";
   }
 }
+
+/**
+ * Summary for the Privacy & Permissions section in Settings.
+ * Centralized here so platform vocabulary stays inside `platformCopy.ts`.
+ */
+export const PRIVACY_PERMISSIONS_SUMMARY =
+  "macOS privacy access, signing identity, trusted repositories, and what Waylode never requests.";
+
+/** Advises the reader when macOS App Translocation is active. */
+export function translocationWarningCopy(): string {
+  return "Waylode is running under macOS App Translocation (likely opened directly from Downloads or a disk image). Move Waylode.app to /Applications and reopen it so macOS privacy grants and CLI links persist across launches.";
+}
+
+/** Human-readable guidance for where the app bundle sits. */
+export function bundleLocationGuidance(inApplications: boolean, isBundled: boolean): string {
+  if (!isBundled) {
+    return "Running from a development or unbundled executable. macOS privacy permissions tie to the host terminal or development runner until packaged as Waylode.app.";
+  }
+  return inApplications
+    ? "Installed in /Applications. macOS privacy approvals stay attached to this bundle location."
+    : "Running outside /Applications. Move Waylode.app to /Applications so macOS privacy approvals and updates stay consistent.";
+}
+
+/** Signing-kind summary and macOS TCC persistence guidance. */
+export function signingGuidanceCopy(kind: "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown"): {
+  readonly label: string;
+  readonly summary: string;
+  readonly persistenceNote: string;
+} {
+  switch (kind) {
+    case "developer_id":
+      return {
+        label: "Developer ID",
+        summary: "Signed with a stable Apple Developer ID certificate.",
+        persistenceNote: "macOS remembers privacy approvals across updates and restarts.",
+      };
+    case "apple_development":
+      return {
+        label: "Apple Development",
+        summary: "Signed with an Apple Development certificate.",
+        persistenceNote: "macOS remembers privacy approvals for this development signing identity.",
+      };
+    case "adhoc":
+      return {
+        label: "Ad-hoc",
+        summary: "Signed locally without a Developer ID certificate.",
+        persistenceNote: "macOS may ask again for privacy approvals after rebuilding or replacing the app.",
+      };
+    case "unsigned":
+      return {
+        label: "Unsigned",
+        summary: "No code signature was detected on this executable.",
+        persistenceNote: "macOS privacy approvals may not persist across builds or launches.",
+      };
+    default:
+      return {
+        label: "Unknown",
+        summary: "The code-signing identity couldn't be determined.",
+        persistenceNote: "Privacy approval persistence on macOS couldn't be verified.",
+      };
+  }
+}
+
+/** Explains the difference between OS folder access and Waylode Repository Trust. */
+export function repoTrustBoundaryCopy(os: HostOS): string {
+  if (os === "macos") {
+    return "macOS Files and Folders controls whether the operating system lets Waylode read a directory such as Desktop, Documents, or Downloads. Waylode Repository Trust is separate: it controls whether Waylode will run Git hooks, tools, or local commands inside a repository.";
+  }
+  return "Operating system folder permissions control whether Waylode can read files on disk. Waylode Repository Trust is separate: it controls whether Waylode will run Git hooks, tools, or local commands inside a repository.";
+}
+
+/** Copy when the OS permissions section is viewed on non-macOS hosts. */
+export function nonMacPermissionsSummary(os: HostOS): string {
+  return `Live per-pane privacy probes apply to macOS. On ${osDisplayName(os)}, Waylode uses standard account file permissions and desktop notifications without separate macOS privacy toggles.`;
+}

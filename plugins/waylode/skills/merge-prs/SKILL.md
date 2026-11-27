@@ -1,6 +1,7 @@
 ---
 name: merge-prs
-description: Merge a repository's open pull requests on its forge (GitHub, through the gh CLI), safely and in order. Lists them, sorts out drafts, conflicts, failing or missing checks and requested changes, reviews what has not been reviewed, shows the plan, and after the owner's yes merges each one pinned to the head commit that was checked, so nothing pushed later slips in. Head branches that are locked-in (see waylode:commit-and-merge) are never deleted. Use when asked to "merge the PRs", "merge the open pull requests", or "land what is green on GitHub". It never uses admin overrides, never force-pushes, and never merges without the owner's yes on the list.
+description: Merge open GitHub pull requests safely and in order via gh. Classifies drafts, conflicts, failing/missing checks, and stacks, reviews unapproved diffs, confirms the plan with the owner, and merges pinned head SHAs while preserving locked-in branches. Never uses --admin or force-pushes.
+argument-hint: "[--pr <number> | --dry-run]"
 license: MIT
 compatibility: The gh CLI, authenticated for the repository (gh auth status), git, and waylode-mcp on PATH for the board steps.
 metadata:
@@ -11,6 +12,8 @@ metadata:
 # Merge pull requests
 
 Merging a pull request changes the remote, which other people and CI see. So this skill shows its plan and waits for the owner's yes every run. Invoking the skill does not count as that yes.
+
+For local unpushed branches, use `waylode:commit-and-merge` instead; if you need to restack local branches onto a newly merged base PR, see `waylode:worktrees`.
 
 **What this skill never does:**
 - `gh pr merge --admin`, or any other way past a branch protection;
@@ -25,12 +28,12 @@ Merging a pull request changes the remote, which other people and CI see. So thi
    - `gh auth status` must pass.
    - Read the repository with `gh repo view --json nameWithOwner,defaultBranchRef,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,deleteBranchOnMerge,viewerPermission`.
    - A `viewerPermission` below `WRITE` cannot merge. Say so and stop.
-2. **Orient locally.** Call `waylode_insights` with the absolute `repo_path`, then `git fetch origin`.
+2. **Orient locally.** Call `waylode_insights` and `waylode_stack_info` with the absolute `repo_path`, then `git fetch origin`.
    - Work out the locked-in list the way `waylode:commit-and-merge` does, including its remote expansion (`refs/remotes/origin/<value>`) and the protected names. A pull request's head is locked-in when it matches either.
 3. **Watch for automatic branch deletion.** If `deleteBranchOnMerge` is true, GitHub deletes a pull request's head branch when it merges, with or without `--delete-branch`.
    - A pull request whose head is locked-in then needs the owner's explicit yes, given with that warning.
    - The other way out is for the owner to turn the setting off first.
-4. **Take the integration lock** as `waylode:commit-and-merge` "Before you start" says, unless a calling skill (`waylode:wrap-up`) holds it. You need it for local verification (step 2) and for moving the local default branch (step 6).
+4. **Take `coordinator.lock`** as `waylode:commit-and-merge` "Before you start" specifies, unless a calling skill (`waylode:wrap-up`) already holds it. You need it for local verification (step 2) and for moving the local default branch (step 6).
 5. **Pick the merge method.** It must be one the repository allows.
    - Prefer the one its recent history uses: `gh pr list --state merged --limit 20 --json number,mergeCommit`, plus the default branch's `git log --first-parent` (merge commits or single squashed commits).
    - If two are allowed and history does not settle it, ask.
@@ -72,13 +75,13 @@ Then check each pull request in order, and put it in the first bucket that fits.
 **No checks.** A pull request nothing has verified is not ready. Offer to verify it locally:
 1. Fetch its head into a local ref: `git fetch origin +pull/<n>/head:refs/remotes/pr/<n>`. The `+` lets it follow a force-push.
 2. Check that the fetched sha equals the pull request's `headRefOid`. If it differs, the head moved: re-read the pull request.
-3. Verify it as `waylode:commit-and-merge` step 4 does, with this skill holding the lock. That uses the repository's full gate, or `waylode:merge-train` for several pull requests.
+3. Verify it as `waylode:commit-and-merge` step 4 does, with this skill holding `coordinator.lock`. That uses the repository's full gate, or `waylode:merge-train` for several pull requests.
 
 ## 3. Review
 
 **What gets reviewed:** every pull request in "needs review", and any ready one whose diff no person has approved.
-- Review `gh pr diff <n>` with the strongest model the host has. In Claude Code that is an `Agent` with `model: "opus"`.
-- Give the reviewer the pull request's description, `devmap_impact` on the symbols the diff changes, and the repository's instructions.
+- Review `gh pr diff <n>` with the strongest model the host has (in Claude Code, an `Agent` with `model: "opus"`; on Antigravity, Codex, Cursor, or OpenCode, the host's strongest review model or subagent).
+- Give the reviewer the pull request's description, `waylode_provenance` (when the head commits exist locally), `devmap_impact` on the symbols the diff changes, and the repository's instructions.
 - Ask for correctness bugs, regressions, missing tests, and anything that widens access or touches secrets.
 
 **What a review can do:**
@@ -115,7 +118,8 @@ For each pull request in the approved order:
 
 1. `git fetch origin`.
 2. Fast-forward the local default branch only if it has no local-only commits (`git rev-list --count origin/<default>..<default>` is 0). Do it the way `waylode:commit-and-merge` step 5 lands (compare-and-swap, or `--ff-only` in its checkout). Otherwise report the divergence and leave it.
-3. **Cards.** For each card on the board (`waylode_list_tasks`) whose branch or pull request merged:
+3. **Local stacked branches.** If any local unmerged, non-locked branch was stacked on a merged PR head, offer to restack it onto `<default>` with `waylode_stack_restack` (or leave it for `waylode:worktrees`).
+4. **Cards.** For each card on the board (`waylode_list_tasks`) whose branch or pull request merged:
    - check the work is on the remote default branch with `waylode_landed`, using `base: origin/<default>`;
    - move the card with `waylode_complete_task`, with the pull request number in the summary. Done is evidence-gated, so a card may land in review instead; say which.
 
@@ -130,4 +134,4 @@ Give the owner:
 
 A pull request that is "merged" only because auto-merge was turned on has not merged yet.
 
-Release the lock, unless a calling skill holds it.
+Release `coordinator.lock`, unless a calling skill holds it.

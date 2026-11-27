@@ -42,6 +42,8 @@ const PLUGIN_JSON: &str = include_str!("../../../plugins/waylode/plugin.json");
 #[cfg(unix)]
 const HOOKS_JSON: &str = include_str!("../../../plugins/waylode/hooks.json");
 #[cfg(unix)]
+const SKILL_A2A: &str = include_str!("../../../plugins/waylode/skills/a2a/SKILL.md");
+#[cfg(unix)]
 const SKILL_COLLISIONS: &str = include_str!("../../../plugins/waylode/skills/collisions/SKILL.md");
 #[cfg(unix)]
 const SKILL_COMMIT_AND_MERGE: &str =
@@ -65,9 +67,14 @@ const MERGE_TRAIN_FAILSET_MAIN: &str =
 const MERGE_TRAIN_FAILSET_TEST: &str =
     include_str!("../../../plugins/waylode/skills/merge-train/failset/main_test.go");
 #[cfg(unix)]
+const SKILL_PARALLEL_TASKS: &str =
+    include_str!("../../../plugins/waylode/skills/parallel-tasks/SKILL.md");
+#[cfg(unix)]
 const SKILL_TASKS: &str = include_str!("../../../plugins/waylode/skills/tasks/SKILL.md");
 #[cfg(unix)]
 const SKILL_TERMINAL: &str = include_str!("../../../plugins/waylode/skills/terminal/SKILL.md");
+#[cfg(unix)]
+const SKILL_WORKTREES: &str = include_str!("../../../plugins/waylode/skills/worktrees/SKILL.md");
 #[cfg(unix)]
 const SKILL_WRAP_UP: &str = include_str!("../../../plugins/waylode/skills/wrap-up/SKILL.md");
 
@@ -85,30 +92,28 @@ const LEGACY_PRODUCER_MARKER: &str = ".gitpulse-managed";
 /// show `waylode:insights`.
 pub(crate) const ANTIGRAVITY_SKILL_PREFIX: &str = "waylode-";
 
-/// Highest Antigravity version known to deny every `PreToolUse` response that
+/// Highest Antigravity IDE version known to deny every `PreToolUse` response that
 /// is not `"decision":"allow"` (`{}` included). The `PreToolUse` canary stays
-/// unconditionally disabled at or below this version (Opus A2).
-#[allow(dead_code)]
+/// unconditionally disabled at or below this version (Opus A2). Note: `agy` CLI
+/// uses 1.x semver (e.g. `1.5.17`), distinct from Antigravity IDE 2.x (`2.32.1`).
 pub const PRE_TOOL_USE_BROKEN_MAX_VERSION: (u32, u32, u32) = (2, 32, 1);
 
 /// Documented unlock gate required before `PreToolUse` can ever be enabled for
 /// Antigravity sessions.
-#[allow(dead_code)]
 pub const PRE_TOOL_USE_UNLOCK_GATE: &str =
-    "Disabled on Antigravity <= 2.32.1 (every non-allow PreToolUse response, including {}, denies the tool call). Unlocks ONLY when installed version > 2.32.1 AND a live passthrough canary confirms {} does not deny.";
+    "Disabled on Antigravity IDE <= 2.32.1 and agy CLI 1.x (every non-allow PreToolUse response, including {}, denies the tool call). Unlocks ONLY when installed Antigravity IDE version > 2.32.1 AND a live passthrough canary confirms {} does not deny.";
 
 /// Honest runtime labels surfaced to Desktop and Mobile for Antigravity
 /// sessions (Opus A2).
-#[allow(dead_code)]
 pub const AGY_GATING_LABEL_UNGATED: &str = "ungated";
-#[allow(dead_code)]
 pub const AGY_IDLE_WAKE_LABEL_QUEUED: &str = "Queued (next turn)";
 
 /// Result of evaluating the version-gated `PreToolUse` canary for Antigravity.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgyPreToolUseCanary {
     pub detected_version: Option<String>,
+    /// `"ide"` for Antigravity IDE 2.x+, `"cli"` for `agy` CLI 1.x, or `"unknown"`.
+    pub version_surface: &'static str,
     pub passthrough_probe_passed: bool,
     pub enabled: bool,
     pub unlock_gate: &'static str,
@@ -119,7 +124,6 @@ pub struct AgyPreToolUseCanary {
 /// Manvi does NOT gate Antigravity's own tool calls, and idle Antigravity
 /// sessions have no `asyncRewake` background waiter — both facts are surfaced
 /// explicitly rather than hidden behind a static capability matrix.
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AgyRuntimeCapabilities {
     pub harness: &'static str,
@@ -135,11 +139,15 @@ pub struct AgyRuntimeCapabilities {
     pub pre_tool_use_canary: AgyPreToolUseCanary,
 }
 
-/// Parses the first `MAJOR.MINOR.PATCH` semver triple from an `agy --version`
-/// string (e.g. `"2.32.1"`, `"agy 2.32.1"`, `"Antigravity 2.33.0-beta.1"`).
-#[allow(dead_code)]
+/// Parses the Antigravity semver triple from an `agy --version` or IDE version
+/// string (e.g. `"2.32.1"`, `"agy 2.32.1"`, `"agy 1.5.17"`, `"Antigravity 2.33.0-beta.1"`).
+/// When multiple semver triples appear (for instance CLI 1.x alongside IDE 2.x),
+/// prefers the IDE (`major >= 2`) triple so IDE gating checks read the IDE version.
 pub fn parse_agy_semver(raw: &str) -> Option<(u32, u32, u32)> {
-    for token in raw.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+    let mut first: Option<(u32, u32, u32)> = None;
+    for token in raw.split(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '[' | ']')
+    }) {
         let trimmed = token.trim().trim_start_matches('v');
         let core = trimmed.split(['-', '+']).next().unwrap_or("");
         let mut parts = core.split('.');
@@ -152,27 +160,40 @@ pub fn parse_agy_semver(raw: &str) -> Option<(u32, u32, u32)> {
         if let (Ok(maj), Ok(min), Ok(pat)) =
             (maj.parse::<u32>(), min.parse::<u32>(), pat.parse::<u32>())
         {
-            return Some((maj, min, pat));
+            let triple = (maj, min, pat);
+            if maj >= 2 {
+                return Some(triple);
+            }
+            if first.is_none() {
+                first = Some(triple);
+            }
         }
     }
-    None
+    first
 }
 
 /// Evaluates the version-gated `PreToolUse` canary.
 ///
-/// Stays unconditionally disabled for Antigravity `<= 2.32.1` or unknown
-/// versions, even if `passthrough_probe_passed` is `true`.
-#[allow(dead_code)]
+/// Stays unconditionally disabled for Antigravity IDE `<= 2.32.1`, `agy` CLI `1.x`
+/// (which tracks CLI version separately from IDE version), or unknown versions,
+/// even if `passthrough_probe_passed` is `true`.
 pub fn evaluate_pre_tool_use_canary(
     detected_version: Option<&str>,
     passthrough_probe_passed: bool,
 ) -> AgyPreToolUseCanary {
     let parsed = detected_version.and_then(parse_agy_semver);
-    let version_eligible = parsed.is_some_and(|v| v > PRE_TOOL_USE_BROKEN_MAX_VERSION);
+    let version_surface = match parsed {
+        Some((maj, _, _)) if maj >= 2 => "ide",
+        Some((1, _, _)) => "cli",
+        _ => "unknown",
+    };
+    let version_eligible =
+        version_surface == "ide" && parsed.is_some_and(|v| v > PRE_TOOL_USE_BROKEN_MAX_VERSION);
     AgyPreToolUseCanary {
         detected_version: detected_version
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty()),
+        version_surface,
         passthrough_probe_passed,
         enabled: version_eligible && passthrough_probe_passed,
         unlock_gate: PRE_TOOL_USE_UNLOCK_GATE,
@@ -180,7 +201,6 @@ pub fn evaluate_pre_tool_use_canary(
 }
 
 /// Builds the explicit runtime capability metadata for an Antigravity session.
-#[allow(dead_code)]
 pub fn runtime_capabilities(
     detected_version: Option<&str>,
     passthrough_probe_passed: bool,
@@ -212,15 +232,18 @@ pub fn runtime_capabilities(
 
 /// Installed directory name, then the bundled `SKILL.md` it is written from.
 #[cfg(unix)]
-const SKILLS: [(&str, &str); 9] = [
+const SKILLS: [(&str, &str); 12] = [
+    ("waylode-a2a", SKILL_A2A),
     ("waylode-collisions", SKILL_COLLISIONS),
     ("waylode-commit-and-merge", SKILL_COMMIT_AND_MERGE),
     ("waylode-insights", SKILL_INSIGHTS),
     ("waylode-load", SKILL_LOAD),
     ("waylode-merge-prs", SKILL_MERGE_PRS),
     ("waylode-merge-train", SKILL_MERGE_TRAIN),
+    ("waylode-parallel-tasks", SKILL_PARALLEL_TASKS),
     ("waylode-tasks", SKILL_TASKS),
     ("waylode-terminal", SKILL_TERMINAL),
+    ("waylode-worktrees", SKILL_WORKTREES),
     ("waylode-wrap-up", SKILL_WRAP_UP),
 ];
 
@@ -265,11 +288,13 @@ fn is_executable_file(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn resolve_helper_binary(
+fn resolve_helper_binary_with(
     primary_env: &str,
     legacy_env: &str,
     name: &str,
+    legacy_name: &str,
     exe: Option<&Path>,
+    path_env: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf, String> {
     if let Some(explicit) =
         crate::env_compat::var_os_compat(primary_env, legacy_env).filter(|v| !v.is_empty())
@@ -288,15 +313,53 @@ fn resolve_helper_binary(
     } else {
         name.to_owned()
     };
+    let legacy_bin_name = if cfg!(windows) {
+        format!("{legacy_name}.exe")
+    } else {
+        legacy_name.to_owned()
+    };
     let beside = exe.and_then(Path::parent).map(|dir| dir.join(&bin_name));
+    if let Some(path) = beside.as_ref().filter(|p| is_executable_file(p)) {
+        return Ok(path.clone());
+    }
+    if let Some(paths) = path_env {
+        for candidate_name in [&bin_name, &legacy_bin_name] {
+            for dir in std::env::split_paths(paths) {
+                let candidate = dir.join(candidate_name);
+                if is_executable_file(&candidate) {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
     match beside {
-        Some(path) if is_executable_file(&path) => Ok(path),
         Some(path) => Err(format!(
-            "{bin_name} is not found beside executable at {}",
+            "{bin_name} is not found beside executable at {} or on PATH",
             path.display()
         )),
-        None => Err("current executable path could not be determined".into()),
+        None => Err(format!(
+            "current executable path could not be determined and {bin_name} is not on PATH"
+        )),
     }
+}
+
+#[cfg(unix)]
+fn resolve_helper_binary(
+    primary_env: &str,
+    legacy_env: &str,
+    name: &str,
+    legacy_name: &str,
+    exe: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let path_env = std::env::var_os("PATH");
+    resolve_helper_binary_with(
+        primary_env,
+        legacy_env,
+        name,
+        legacy_name,
+        exe,
+        path_env.as_deref(),
+    )
 }
 
 #[cfg(unix)]
@@ -393,7 +456,7 @@ fn rewrite_agy_hooks(raw_hooks_json: &str, wrapper_hook_path: &Path) -> Result<S
 fn build_mcp_wrapper(mcp_bin: &Path) -> String {
     let quoted = shell_single_quote(&mcp_bin.to_string_lossy());
     format!(
-        "#!/bin/sh\nif [ -x {quoted} ]; then\n  exec {quoted} \"$@\"\nfi\nexec waylode-mcp \"$@\"\n"
+        "#!/bin/sh\nif [ -x {quoted} ]; then\n  exec {quoted} \"$@\"\nfi\nif command -v waylode-mcp >/dev/null 2>&1; then\n  exec waylode-mcp \"$@\"\nfi\nif command -v gitpulse-mcp >/dev/null 2>&1; then\n  exec gitpulse-mcp \"$@\"\nfi\nexec waylode-mcp \"$@\"\n"
     )
 }
 
@@ -478,76 +541,59 @@ fn for_antigravity(installed: &str, body: &str) -> String {
     out
 }
 
+/// Recursively removes a verified non-symlink directory tree without ever
+/// following symlinks inside it (symlinks are unlinked as entries).
 #[cfg(unix)]
-fn remove_managed_bundle(
-    plugin_dir: &Path,
-    skill_prefix: &str,
-    marker_name: &str,
-    mcp_wrapper: &str,
-    hook_wrapper: &str,
-) -> Result<(), String> {
+fn remove_dir_tree_no_follow(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("could not inspect {}: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to recursively delete symlink at {}",
+            dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return std::fs::remove_file(dir)
+            .map_err(|e| format!("could not remove {}: {e}", dir.display()));
+    }
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("could not read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("could not read entry in {}: {e}", dir.display()))?;
+        let path = entry.path();
+        let entry_meta = std::fs::symlink_metadata(&path)
+            .map_err(|e| format!("could not inspect {}: {e}", path.display()))?;
+        if entry_meta.file_type().is_symlink() || !entry_meta.is_dir() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("could not remove {}: {e}", path.display()))?;
+        } else {
+            remove_dir_tree_no_follow(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir)
+        .map_err(|e| format!("could not remove directory {}: {e}", dir.display()))
+}
+
+#[cfg(unix)]
+fn remove_managed_bundle(plugin_dir: &Path, marker_name: &str) -> Result<(), String> {
     let exists = verify_owned_or_absent_with(plugin_dir, marker_name)?;
     if !exists {
         return Ok(());
     }
-    for (skill_name, rel_path, _) in SKILL_SUBFILES {
-        if let Some(short) = skill_name.strip_prefix(ANTIGRAVITY_SKILL_PREFIX) {
-            let dir_name = format!("{skill_prefix}{short}");
-            let subfile = plugin_dir.join("skills").join(dir_name).join(rel_path);
-            let _ = std::fs::remove_file(&subfile);
-            if let Some(parent) = subfile.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        }
-    }
-    for (skill_name, _) in SKILLS {
-        if let Some(short) = skill_name.strip_prefix(ANTIGRAVITY_SKILL_PREFIX) {
-            let dir_name = format!("{skill_prefix}{short}");
-            let skill_dir = plugin_dir.join("skills").join(dir_name);
-            let skill_file = skill_dir.join("SKILL.md");
-            let _ = std::fs::remove_file(&skill_file);
-            let _ = std::fs::remove_dir(&skill_dir);
-        }
-    }
-    let _ = std::fs::remove_dir(plugin_dir.join("skills"));
-    for rel in [
-        &format!("bin/{mcp_wrapper}"),
-        &format!("bin/{hook_wrapper}"),
-        "plugin.json",
-        "hooks.json",
-        "mcp.json",
-        "mcp_config.json",
-        marker_name,
-    ] {
-        let _ = std::fs::remove_file(plugin_dir.join(rel));
-    }
-    let _ = std::fs::remove_dir(plugin_dir.join("bin"));
-    let _ = std::fs::remove_dir(plugin_dir);
-    Ok(())
+    remove_dir_tree_no_follow(plugin_dir)
 }
 
 #[cfg(unix)]
 fn remove_managed_plugin(plugin_dir: &Path) -> Result<(), String> {
-    remove_managed_bundle(
-        plugin_dir,
-        ANTIGRAVITY_SKILL_PREFIX,
-        PRODUCER_MARKER,
-        "waylode-mcp",
-        "waylode-hook",
-    )
+    remove_managed_bundle(plugin_dir, PRODUCER_MARKER)
 }
 
 #[cfg(unix)]
 fn cleanup_legacy_gitpulse_plugin(plugins_dir: &Path) {
     let legacy_dir = plugins_dir.join("gitpulse");
     if let Ok(true) = verify_owned_or_absent_with(&legacy_dir, LEGACY_PRODUCER_MARKER) {
-        let _ = remove_managed_bundle(
-            &legacy_dir,
-            "gitpulse-",
-            LEGACY_PRODUCER_MARKER,
-            "gitpulse-mcp",
-            "gitpulse-hook",
-        );
+        let _ = remove_managed_bundle(&legacy_dir, LEGACY_PRODUCER_MARKER);
     }
 }
 
@@ -629,7 +675,7 @@ pub(crate) fn sync_under_home(
     let mut mcp_config_json = serde_json::to_string_pretty(&json!({
         "mcpServers": {
             "waylode": {
-                "command": wrapper_mcp.to_string_lossy()
+                "command": "./bin/waylode-mcp"
             }
         }
     }))
@@ -650,6 +696,25 @@ pub(crate) fn sync_under_home(
 
     let skills_root = plugin_dir.join("skills");
     ensure_non_symlink_dir(&skills_root)?;
+    // Remove stale managed skill directories left behind by older/renamed versions.
+    if let Ok(existing) = std::fs::read_dir(&skills_root) {
+        for entry in existing.flatten() {
+            let name = entry.file_name();
+            let keep = name
+                .to_str()
+                .is_some_and(|n| SKILLS.iter().any(|(skill_name, _)| *skill_name == n));
+            if !keep {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                    if meta.is_dir() && !meta.file_type().is_symlink() {
+                        let _ = remove_dir_tree_no_follow(&path);
+                    } else {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
     for (skill_name, skill_body) in SKILLS {
         let skill_dir = skills_root.join(skill_name);
         ensure_non_symlink_dir(&skill_dir)?;
@@ -674,7 +739,7 @@ pub(crate) fn sync_under_home(
 }
 
 /// Applies the user's current `session_alerts` preference (`enabled && configure_agents`)
-/// to `~/.gemini/config/plugins/gitpulse` on Unix hosts.
+/// to `~/.gemini/config/plugins/waylode` on Unix hosts.
 #[cfg(unix)]
 pub(crate) fn apply_from_settings() {
     let Some(home) = std::env::var_os("HOME")
@@ -696,6 +761,7 @@ pub(crate) fn apply_from_settings() {
         "WAYLODE_MCP_PATH",
         "GITPULSE_MCP_PATH",
         "waylode-mcp",
+        "gitpulse-mcp",
         exe.as_deref(),
     ) {
         Ok(p) => p,
@@ -708,6 +774,7 @@ pub(crate) fn apply_from_settings() {
         "WAYLODE_HOOK_PATH",
         "GITPULSE_HOOK_PATH",
         "waylode-hook",
+        "gitpulse-hook",
         exe.as_deref(),
     ) {
         Ok(p) => p,
@@ -716,6 +783,14 @@ pub(crate) fn apply_from_settings() {
             return;
         }
     };
+    let caps = runtime_capabilities(None, false);
+    log::debug!(
+        target: "workbench",
+        "Antigravity plugin sync active (gating={}, idle_wake={}, pre_tool_use_canary={})",
+        caps.gating_label,
+        caps.idle_wake_label,
+        caps.pre_tool_use_canary.enabled
+    );
     if let Err(error) = sync_under_home(&home, true, Some(&mcp), Some(&hook)) {
         log::warn!(target: "workbench", "Antigravity plugin sync did not complete: {error}");
     }
@@ -940,41 +1015,159 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_plugin_hooks_match_waylode_agy_lifecycle_and_subcommands() {
-        let embedded: Value = serde_json::from_str(HOOKS_JSON).unwrap();
-        let agy_ref: Value =
-            serde_json::from_str(include_str!("../../../plugins/waylode-agy/hooks.json")).unwrap();
+    fn bundled_skills_constant_matches_every_skill_directory_on_disk() {
+        let skills_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../plugins/waylode/skills");
+        let mut on_disk: Vec<String> = std::fs::read_dir(&skills_dir)
+            .expect("read plugins/waylode/skills")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|ft| ft.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .map(|short| format!("{ANTIGRAVITY_SKILL_PREFIX}{short}"))
+            .collect();
+        on_disk.sort();
 
-        let extract = |root: &Value| -> Vec<(String, String, String)> {
-            let mut out = Vec::new();
-            for (event, entries) in root["waylode"].as_object().unwrap() {
-                for entry in entries.as_array().unwrap() {
-                    if let Some(nested) = entry.get("hooks").and_then(Value::as_array) {
-                        let matcher = entry["matcher"].as_str().unwrap_or_default().to_owned();
-                        for h in nested {
-                            let cmd = h["command"].as_str().unwrap();
-                            let norm = cmd.replace(" --host=agy ", " ");
-                            out.push((event.clone(), matcher.clone(), norm));
-                        }
-                    } else {
-                        let cmd = entry["command"].as_str().unwrap();
-                        let norm = cmd.replace(" --host=agy ", " ");
-                        out.push((event.clone(), String::new(), norm));
+        let mut bundled: Vec<String> = SKILLS.iter().map(|(name, _)| (*name).to_owned()).collect();
+        bundled.sort();
+
+        assert_eq!(
+            bundled, on_disk,
+            "agy_plugin::SKILLS drifted from plugins/waylode/skills/ on disk"
+        );
+    }
+
+    #[test]
+    fn remove_managed_bundle_cleans_renamed_or_stale_skill_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let bin_dir = tmp.path().join("bins");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mcp = make_dummy_bin(&bin_dir, "waylode-mcp");
+        let hook = make_dummy_bin(&bin_dir, "waylode-hook");
+
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).expect("stage");
+        let plugin_dir = home.join(".gemini/config/plugins/waylode");
+        let stale_skill = plugin_dir.join("skills/waylode-retired-skill/sub");
+        std::fs::create_dir_all(&stale_skill).unwrap();
+        std::fs::write(stale_skill.join("extra.txt"), "stale").unwrap();
+
+        // Re-sync prunes stale skill dirs automatically.
+        sync_under_home(&home, true, Some(&mcp), Some(&hook)).expect("re-sync");
+        assert!(
+            !plugin_dir.join("skills/waylode-retired-skill").exists(),
+            "stale skill directory must be removed on re-sync"
+        );
+
+        // Disabling removes the entire managed bundle even if extra nested files exist.
+        std::fs::create_dir_all(plugin_dir.join("extra/nested")).unwrap();
+        std::fs::write(plugin_dir.join("extra/nested/leftover.txt"), "x").unwrap();
+        sync_under_home(&home, false, None, None).expect("remove");
+        assert!(!plugin_dir.exists());
+    }
+
+    #[test]
+    fn helper_binary_falls_back_to_path_and_mcp_wrapper_matches_hook_fallback_symmetry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_exe_dir = tmp.path().join("app");
+        let path_bin_dir = tmp.path().join("path-bin");
+        std::fs::create_dir_all(&empty_exe_dir).unwrap();
+        std::fs::create_dir_all(&path_bin_dir).unwrap();
+        let fake_exe = empty_exe_dir.join("waylode");
+        let path_mcp = make_dummy_bin(&path_bin_dir, "waylode-mcp");
+
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .remove("WAYLODE_MCP_PATH")
+            .remove("GITPULSE_MCP_PATH");
+
+        let found = resolve_helper_binary_with(
+            "WAYLODE_MCP_PATH",
+            "GITPULSE_MCP_PATH",
+            "waylode-mcp",
+            "gitpulse-mcp",
+            Some(&fake_exe),
+            Some(path_bin_dir.as_os_str()),
+        )
+        .expect("PATH fallback must locate waylode-mcp");
+        assert_eq!(found, path_mcp);
+
+        let wrapper = build_mcp_wrapper(&path_mcp);
+        assert!(wrapper.contains("command -v waylode-mcp"), "{wrapper}");
+        assert!(wrapper.contains("command -v gitpulse-mcp"), "{wrapper}");
+    }
+
+    #[test]
+    fn antigravity_plugin_hooks_define_expected_lifecycle_without_pre_tool_use() {
+        let embedded: Value = serde_json::from_str(HOOKS_JSON).unwrap();
+        let root = embedded["waylode"].as_object().expect("waylode object");
+        assert!(
+            !root.contains_key("PreToolUse"),
+            "Antigravity hooks.json must not register PreToolUse"
+        );
+        let mut commands = Vec::new();
+        for (event, entries) in root {
+            for entry in entries.as_array().unwrap() {
+                if let Some(nested) = entry.get("hooks").and_then(Value::as_array) {
+                    for h in nested {
+                        let cmd = h["command"].as_str().unwrap().to_owned();
+                        assert!(cmd.contains(" --host=agy "), "{event}: {cmd}");
+                        commands.push((event.clone(), cmd));
                     }
+                } else {
+                    let cmd = entry["command"].as_str().unwrap().to_owned();
+                    assert!(cmd.contains(" --host=agy "), "{event}: {cmd}");
+                    commands.push((event.clone(), cmd));
                 }
             }
-            out.sort();
-            out
-        };
-
-        assert_eq!(extract(&embedded), extract(&agy_ref));
+        }
+        commands.sort();
+        assert_eq!(
+            commands,
+            vec![
+                (
+                    "PostInvocation".into(),
+                    "waylode-hook --host=agy peer-inbox".into()
+                ),
+                (
+                    "PostToolUse".into(),
+                    "waylode-hook --host=agy notify tool_finished".into()
+                ),
+                (
+                    "PreInvocation".into(),
+                    "waylode-hook --host=agy peer-inbox".into()
+                ),
+                (
+                    "SessionStart".into(),
+                    "waylode-hook --host=agy peer-inbox".into()
+                ),
+                (
+                    "SessionStart".into(),
+                    "waylode-hook --host=agy session-brief".into()
+                ),
+                (
+                    "Stop".into(),
+                    "waylode-hook --host=agy stop-or-notify".into()
+                ),
+            ]
+        );
     }
 
     #[test]
     fn pre_tool_use_canary_stays_disabled_on_2_32_1_and_surfaces_ungated_and_queued_metadata() {
         assert_eq!(parse_agy_semver("2.32.1"), Some((2, 32, 1)));
         assert_eq!(parse_agy_semver("agy v2.33.0-beta.1"), Some((2, 33, 0)));
+        assert_eq!(parse_agy_semver("agy 1.5.17"), Some((1, 5, 17)));
+        assert_eq!(
+            parse_agy_semver("agy 1.5.17 (Antigravity 2.33.0)"),
+            Some((2, 33, 0))
+        );
         assert_eq!(parse_agy_semver("unknown"), None);
+
+        // CLI 1.x must be identified as "cli" and remain disabled even with probe=true.
+        let cli_caps = runtime_capabilities(Some("agy 1.5.17"), true);
+        assert_eq!(cli_caps.pre_tool_use_canary.version_surface, "cli");
+        assert!(!cli_caps.pre_tool_use_canary.enabled);
+        assert!(cli_caps.ungated);
 
         // <= 2.32.1 MUST remain disabled even if passthrough_probe_passed is true.
         for ver in [None, Some("2.31.9"), Some("2.32.1"), Some("agy 2.32.1")] {
@@ -993,12 +1186,14 @@ mod tests {
 
         // > 2.32.1 still stays disabled until passthrough probe passes.
         let unprobed = runtime_capabilities(Some("2.33.0"), false);
+        assert_eq!(unprobed.pre_tool_use_canary.version_surface, "ide");
         assert!(!unprobed.pre_tool_use_canary.enabled);
         assert!(unprobed.ungated);
         assert_eq!(unprobed.gating_label, "ungated");
 
         // > 2.32.1 + verified passthrough probe unlocks the canary cleanly.
         let unlocked = runtime_capabilities(Some("2.33.0"), true);
+        assert_eq!(unlocked.pre_tool_use_canary.version_surface, "ide");
         assert!(unlocked.pre_tool_use_canary.enabled);
         assert!(!unlocked.ungated);
         assert_eq!(unlocked.approval_channel, "presence_gated_hook");

@@ -189,3 +189,47 @@ fn the_check_clock_survives_a_clock_that_reads_earlier_and_a_huge_jump() {
     assert!(!retention.due_to_check(later), "one look per window");
     assert_eq!(retention.next_check_in(later), CHECK_EVERY);
 }
+
+#[test]
+fn evidence_retention_prunes_oldest_rows_keeping_newest_and_bounds_per_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workbench.sqlite");
+    let _store = dc_store::Store::open(&path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for i in 0..25 {
+        conn.execute(
+            "INSERT INTO evidence (type, task_id, data_json) VALUES ('work.verify.task', ?1, '{\"ok\":true}')",
+            [format!("task-{i}")],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    // Keep newest 10, cap deletion to 8 per pass -> 15 eligible, 8 deleted, truncated=true.
+    let (deleted, eligible, truncated) = prune_evidence_rows(&path, 10, 8).unwrap();
+    assert_eq!((deleted, eligible, truncated), (8, 15, true));
+
+    // Second pass deletes the remaining 7 eligible rows -> truncated=false.
+    let (deleted2, eligible2, truncated2) = prune_evidence_rows(&path, 10, 8).unwrap();
+    assert_eq!((deleted2, eligible2, truncated2), (7, 7, false));
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let remaining: i64 = conn
+        .query_row("SELECT count(*) FROM evidence", [], |r| r.get(0))
+        .unwrap();
+    let oldest_kept: String = conn
+        .query_row("SELECT task_id FROM evidence ORDER BY id ASC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(remaining, 10);
+    assert_eq!(oldest_kept, "task-15");
+}
+
+#[test]
+fn compact_and_reclaim_reports_evidence_counts_and_runs_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("workbench.sqlite");
+    let _store = dc_store::Store::open(&path).unwrap();
+    let report = compact_and_reclaim(&path).unwrap();
+    let text = summary(&report).unwrap();
+    assert!(text.contains("evidence deleted=0 eligible=0 truncated=false"), "{text}");
+}

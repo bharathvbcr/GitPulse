@@ -1205,16 +1205,31 @@ fn create_scratch_under(root: &std::path::Path, unique: &str) -> Result<PathBuf,
     Ok(dir)
 }
 
+const MANVI_BIN_ENV: &str = "WAYLODE_MANVI_BIN";
+const LEGACY_MANVI_BIN_ENV: &str = "GITPULSE_MANVI_BIN";
+
+fn explicit_manvi_bin_env() -> Option<(&'static str, String)> {
+    if let Ok(explicit) = std::env::var(MANVI_BIN_ENV) {
+        if !explicit.is_empty() {
+            return Some((MANVI_BIN_ENV, explicit));
+        }
+    }
+    if let Ok(explicit) = std::env::var(LEGACY_MANVI_BIN_ENV) {
+        return Some((LEGACY_MANVI_BIN_ENV, explicit));
+    }
+    None
+}
+
 /// Resolves the `manvi` binary (cached, including negative answers).
 ///
-/// Order: test override → `GITPULSE_MANVI_BIN` (refuse if set but missing) →
+/// Order: test override → `WAYLODE_MANVI_BIN` / `GITPULSE_MANVI_BIN` (refuse if set but missing) →
 /// saved config → shared PATH + GUI-fallback search.
 pub fn resolve_binary() -> Option<String> {
     #[cfg(test)]
     if let Some(explicit) = test_binary_override() {
         return Some(explicit);
     }
-    if let Ok(explicit) = std::env::var("GITPULSE_MANVI_BIN") {
+    if let Some((_var, explicit)) = explicit_manvi_bin_env() {
         let path = PathBuf::from(&explicit);
         // A path somebody typed is a statement: do not search past a typo.
         return if path.is_file() { Some(explicit) } else { None };
@@ -1231,7 +1246,7 @@ pub fn resolve_binary_uncached() -> Option<String> {
     if let Some(explicit) = test_binary_override() {
         return Some(explicit);
     }
-    if let Ok(explicit) = std::env::var("GITPULSE_MANVI_BIN") {
+    if let Some((_var, explicit)) = explicit_manvi_bin_env() {
         let path = PathBuf::from(&explicit);
         return if path.is_file() { Some(explicit) } else { None };
     }
@@ -1254,10 +1269,10 @@ pub fn resolve_binary_uncached() -> Option<String> {
 
 /// Why [`resolve_binary`] returned `None` — broken override vs absent.
 pub fn resolve_binary_absence() -> String {
-    if let Ok(explicit) = std::env::var("GITPULSE_MANVI_BIN") {
+    if let Some((var, explicit)) = explicit_manvi_bin_env() {
         let path = PathBuf::from(&explicit);
         if !path.is_file() {
-            return format!("GITPULSE_MANVI_BIN is set to {explicit}, but that path is not a file");
+            return format!("{var} is set to {explicit}, but that path is not a file");
         }
     }
     if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Manvi) {
@@ -1537,7 +1552,7 @@ fn not_installed_message() -> String {
         .map(|dir| dir.display().to_string())
         .collect::<Vec<_>>()
         .join(", ");
-    format!("no `manvi` binary on PATH, in {searched}, or named by GITPULSE_MANVI_BIN")
+    format!("no `manvi` binary on PATH, in {searched}, or named by {MANVI_BIN_ENV} / {LEGACY_MANVI_BIN_ENV}")
 }
 
 /// The model the host selected for this Manvi session. Frozen into the
