@@ -1712,7 +1712,8 @@ where
     let thread_stop = stop.clone();
     let session_stop = stop.clone();
     let loop_sessions = state.sessions.clone();
-    if let Err(e) = crate::supervisor::spawn_once("gitpulse-fs-watch", "file watcher", move || {
+    if let Err(e) =
+        crate::supervisor::spawn_one_of_many("gitpulse-fs-watch", "file watcher", move || {
         // The loop runs under catch_unwind so a panic inside it can
         // neither kill its thread silently nor leak the session slot:
         // the supervisor logs the outcome and, on panic, performs the

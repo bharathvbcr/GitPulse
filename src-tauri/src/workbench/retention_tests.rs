@@ -189,3 +189,28 @@ fn the_check_clock_survives_a_clock_that_reads_earlier_and_a_huge_jump() {
     assert!(!retention.due_to_check(later), "one look per window");
     assert_eq!(retention.next_check_in(later), CHECK_EVERY);
 }
+
+#[test]
+fn tick_defers_under_background_load_without_stamping() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("workbench.sqlite");
+    let store = dc_store::Store::open(&profile).unwrap();
+    drop(store);
+
+    let host = WorkbenchState::for_profile(&profile);
+    let mut retention = Retention::new();
+    retention.tick_with_shed(&host, || crate::sysload::Shed {
+        background: true,
+        reactive: false,
+        cause: Some(crate::sysload::Binding::MemoryPressure),
+    });
+
+    assert!(
+        !stamp_path(&profile).exists(),
+        "deferring under host load must not stamp the 24h compaction window"
+    );
+    assert!(
+        !retention.running.load(Ordering::Acquire),
+        "deferring under host load must not start compaction"
+    );
+}

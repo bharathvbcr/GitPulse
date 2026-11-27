@@ -20,10 +20,10 @@
 //!   is recorded for Enterprise `audit_export`.
 
 use crate::remote::config::RemoteApprovalPolicy;
-use crate::remote::pty_gate::sha256_hex;
+use crate::remote::pty_gate::{sha256_hex, BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::RevocationCache;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use waylode_protocol::canonical::hex_encode;
 use waylode_protocol::crypto::verify_approval_decision;
@@ -159,6 +159,7 @@ pub enum ManviTicketError {
     GrantNotFound(String),
     GrantAlreadyConsumed(String),
     GrantExpired(String),
+    EntropyUnavailable(String),
 }
 
 impl std::fmt::Display for ManviTicketError {
@@ -196,11 +197,18 @@ impl std::fmt::Display for ManviTicketError {
                 write!(f, "Manvi single-use grant '{id}' was already consumed")
             }
             ManviTicketError::GrantExpired(id) => write!(f, "Manvi grant '{id}' expired"),
+            ManviTicketError::EntropyUnavailable(reason) => {
+                write!(f, "OS entropy unavailable for Manvi ticket/grant ID: {reason}")
+            }
         }
     }
 }
 
 impl std::error::Error for ManviTicketError {}
+
+const MAX_OPEN_MANVI_TICKETS: usize = 512;
+const MAX_MANVI_GRANTS: usize = 512;
+const MAX_MANVI_AUDIT_ENTRIES: usize = 1024;
 
 /// Stateful host bridge transporting Manvi soft-deny approval requests and
 /// redeeming single-use, hash-bound, TTL'd grants.
@@ -209,8 +217,8 @@ pub struct ManviTicketBridge {
     policy: RemoteApprovalPolicy,
     open_tickets: Mutex<HashMap<String, ManviPolicyTicket>>,
     grants: Mutex<HashMap<String, ManviSingleUseGrant>>,
-    used_nonces: Mutex<HashSet<String>>,
-    audit: Mutex<Vec<ManviAuditEntry>>,
+    used_nonces: Mutex<BoundedNonceSet>,
+    audit: Mutex<VecDeque<ManviAuditEntry>>,
 }
 
 impl ManviTicketBridge {
@@ -220,8 +228,8 @@ impl ManviTicketBridge {
             policy,
             open_tickets: Mutex::new(HashMap::new()),
             grants: Mutex::new(HashMap::new()),
-            used_nonces: Mutex::new(HashSet::new()),
-            audit: Mutex::new(Vec::new()),
+            used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
+            audit: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -304,7 +312,8 @@ impl ManviTicketBridge {
 
         let clamped_ttl = ttl_secs.clamp(1, MAX_MANVI_GRANT_TTL_SECS);
         let mut raw_id = [0u8; 12];
-        let _ = getrandom::fill(&mut raw_id);
+        getrandom::fill(&mut raw_id)
+            .map_err(|e| ManviTicketError::EntropyUnavailable(e.to_string()))?;
         let ticket_id = format!("mvtk_{}", hex_encode(&raw_id));
 
         let ticket = ManviPolicyTicket {
@@ -320,10 +329,24 @@ impl ManviTicketBridge {
             created_at: now_secs,
             expires_at: now_secs + clamped_ttl,
         };
-        self.open_tickets
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(ticket_id.clone(), ticket.clone());
+        {
+            let mut tickets = self
+                .open_tickets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tickets.retain(|_, existing| now_secs < existing.expires_at);
+            while tickets.len() >= MAX_OPEN_MANVI_TICKETS {
+                let Some(oldest_key) = tickets
+                    .iter()
+                    .min_by_key(|(k, v)| (v.created_at, v.expires_at, (*k).clone()))
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                tickets.remove(&oldest_key);
+            }
+            tickets.insert(ticket_id.clone(), ticket.clone());
+        }
         self.record_audit(
             now_secs,
             "ticket_opened",
@@ -438,7 +461,8 @@ impl ManviTicketBridge {
         match verified_kind {
             ApprovalDecisionKind::AllowOnce => {
                 let mut raw_id = [0u8; 12];
-                let _ = getrandom::fill(&mut raw_id);
+                getrandom::fill(&mut raw_id)
+                    .map_err(|e| ManviTicketError::EntropyUnavailable(e.to_string()))?;
                 let grant_id = format!("mvgr_{}", hex_encode(&raw_id));
                 let grant_expires = ticket.expires_at.min(now_secs + MAX_MANVI_GRANT_TTL_SECS);
                 let grant = ManviSingleUseGrant {
@@ -455,10 +479,24 @@ impl ManviTicketBridge {
                     expires_at: grant_expires,
                     consumed: false,
                 };
-                self.grants
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(grant_id.clone(), grant.clone());
+                {
+                    let mut grants = self
+                        .grants
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    grants.retain(|_, existing| !existing.consumed && now_secs < existing.expires_at);
+                    while grants.len() >= MAX_MANVI_GRANTS {
+                        let Some(oldest_key) = grants
+                            .iter()
+                            .min_by_key(|(k, v)| (v.issued_at, v.expires_at, (*k).clone()))
+                            .map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        grants.remove(&oldest_key);
+                    }
+                    grants.insert(grant_id.clone(), grant.clone());
+                }
                 self.record_audit(
                     now_secs,
                     "grant_issued",
@@ -565,7 +603,9 @@ impl ManviTicketBridge {
         self.audit
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -580,18 +620,22 @@ impl ManviTicketBridge {
         action_sha256: &str,
         outcome: &str,
     ) {
-        self.audit
+        let mut audit = self
+            .audit
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(ManviAuditEntry {
-                timestamp_secs,
-                event: event.to_string(),
-                ticket_id: ticket_id.to_string(),
-                grant_id: grant_id.map(str::to_string),
-                device_id: device_id.map(str::to_string),
-                rule: rule.to_string(),
-                action_sha256: action_sha256.to_string(),
-                outcome: outcome.to_string(),
-            });
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while audit.len() >= MAX_MANVI_AUDIT_ENTRIES {
+            audit.pop_front();
+        }
+        audit.push_back(ManviAuditEntry {
+            timestamp_secs,
+            event: event.to_string(),
+            ticket_id: ticket_id.to_string(),
+            grant_id: grant_id.map(str::to_string),
+            device_id: device_id.map(str::to_string),
+            rule: rule.to_string(),
+            action_sha256: action_sha256.to_string(),
+            outcome: outcome.to_string(),
+        });
     }
 }

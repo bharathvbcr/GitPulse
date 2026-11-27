@@ -174,6 +174,7 @@ trait AgentCliExt {
     fn key(self) -> &'static str;
     fn get_args_for(self, server_name: &str) -> Vec<String>;
     fn add_args(self, command: &str) -> Vec<String>;
+    fn add_args_with_env(self, command: &str, suppress_devmap: bool) -> Vec<String>;
     fn remove_args_for(self, server_name: &str, scope: Option<&str>) -> Vec<String>;
     fn remove_line_for(self, server_name: &str, scope: Option<&str>) -> String;
     fn remove_line(self, scope: Option<&str>) -> String;
@@ -194,11 +195,26 @@ impl AgentCliExt for IntegrationHost {
     /// Claude is registered at user scope so it applies in every project;
     /// Codex has no scope flag, its registry is the one `~/.codex/config.toml`.
     fn add_args(self, command: &str) -> Vec<String> {
+        self.add_args_with_env(command, false)
+    }
+    fn add_args_with_env(self, command: &str, suppress_devmap: bool) -> Vec<String> {
         let mut args: Vec<String> = vec!["mcp".into(), "add".into()];
         if matches!(self, IntegrationHost::Claude) {
             args.extend(["--scope".into(), "user".into()]);
         }
-        args.extend([SERVER_NAME.into(), "--".into(), command.into()]);
+        args.push(SERVER_NAME.into());
+        if suppress_devmap {
+            match self {
+                IntegrationHost::Claude => {
+                    args.extend(["-e".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
+                }
+                IntegrationHost::Codex => {
+                    args.extend(["--env".into(), "WAYLODE_MCP_NO_DEVMAP=1".into()]);
+                }
+                IntegrationHost::Cursor => {}
+            }
+        }
+        args.extend(["--".into(), command.into()]);
         args
     }
     fn remove_args_for(self, server_name: &str, scope: Option<&str>) -> Vec<String> {
@@ -229,13 +245,19 @@ const CLAUDE_PROFILE_NOTE: &str = "Connect runs `claude` with its default profil
      Claude Code with CLAUDE_CONFIG_DIR, use Copy setup prompt from that session instead.";
 
 fn shell_quote(arg: &str) -> String {
-    if arg
-        .chars()
-        .any(|c| c.is_whitespace() || c == '\'' || c == '"')
-    {
-        format!("'{}'", arg.replace('\'', "'\\''"))
-    } else {
+    if arg.is_empty() {
+        return "''".to_string();
+    }
+    if arg.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(
+                c,
+                '-' | '_' | '.' | '/' | '=' | ':' | '@' | '+' | ',' | '~'
+            )
+    }) {
         arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
     }
 }
 
@@ -406,18 +428,19 @@ enum PluginServer {
 /// Reads `claude plugin list --json` (no server is started, unlike
 /// `claude mcp list`). A plugin counts when it is enabled and serves a server
 /// named `gitpulse` or one whose command is `gitpulse-mcp`.
-fn claude_plugin_server(program: &str, runner: &dyn CliRunner) -> PluginServer {
+fn claude_plugin_list(program: &str, runner: &dyn CliRunner) -> Result<Vec<serde_json::Value>, String> {
     let args: Vec<String> = vec!["plugin".into(), "list".into(), "--json".into()];
-    let run = match runner.run(program, &args) {
-        Ok(run) => run,
-        Err(e) => return PluginServer::Unknown(cap(&e)),
-    };
+    let run = runner.run(program, &args).map_err(|e| cap(&e))?;
     if !run.success {
-        return PluginServer::Unknown(cap(&run.output));
+        return Err(cap(&run.output));
     }
     let Some(serde_json::Value::Array(plugins)) = json_value(&run.output) else {
-        return PluginServer::Unknown("its plugin list was not readable".into());
+        return Err("its plugin list was not readable".into());
     };
+    Ok(plugins)
+}
+
+fn claude_plugin_server_from_list(plugins: &[serde_json::Value]) -> PluginServer {
     let serves_waylode = |servers: &serde_json::Map<String, serde_json::Value>| {
         servers.iter().any(|(name, server)| {
             name == SERVER_NAME
@@ -451,6 +474,51 @@ fn claude_plugin_server(program: &str, runner: &dyn CliRunner) -> PluginServer {
             )
         })
         .unwrap_or(PluginServer::None)
+}
+
+fn plugin_list_has_devmap(plugins: &[serde_json::Value]) -> bool {
+    let serves_devmap = |servers: &serde_json::Map<String, serde_json::Value>| {
+        servers.iter().any(|(name, server)| {
+            name == "devmap"
+                || server
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .and_then(|c| Path::new(c).file_name())
+                    .is_some_and(|f| f == "devmap" || f == "devmap.exe")
+        })
+    };
+    plugins.iter().any(|p| {
+        p.get("enabled").and_then(|e| e.as_bool()) == Some(true)
+            && p.get("mcpServers")
+                .and_then(|m| m.as_object())
+                .is_some_and(serves_devmap)
+    })
+}
+
+fn has_coinstalled_devmap(
+    env: &ConnectEnv,
+    agent: Agent,
+    program: &str,
+    claude_plugins: Option<&[serde_json::Value]>,
+) -> bool {
+    let bin_name = if cfg!(windows) { "devmap.exe" } else { "devmap" };
+    if env.cargo_bin.join(bin_name).is_file() {
+        return true;
+    }
+    if matches!(agent, IntegrationHost::Claude) {
+        if let Some(plugins) = claude_plugins {
+            if plugin_list_has_devmap(plugins) {
+                return true;
+            }
+        } else if let Ok(plugins) = claude_plugin_list(program, env.runner) {
+            if plugin_list_has_devmap(&plugins) {
+                return true;
+            }
+        }
+    }
+    env.runner
+        .run(program, &agent.get_args_for("devmap"))
+        .is_ok_and(|run| run.success)
 }
 
 /// The registered command out of `claude mcp get`'s text (`Command: <path>`).
@@ -640,6 +708,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
     if let Ok(mcp) = &env.mcp {
         let command = mcp.to_string_lossy().into_owned();
         let cli_statuses = probe_host_clis_with(env.find_tool);
+        let mut devmap_checks: Vec<(Agent, String, Option<Vec<serde_json::Value>>)> = Vec::new();
         for agent in AGENTS {
             plan.agent_commands.push(AgentCommand {
                 agent: agent.key().to_string(),
@@ -653,10 +722,19 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
             plan.agents_found.push(agent.key().to_string());
             let add_line = shell_words(agent.key(), &agent.add_args(&command));
             let registered = registration_for(agent, SERVER_NAME, &program, env.runner, &command);
+            let mut claude_plugins = None;
             let plugin = match agent {
-                IntegrationHost::Claude => claude_plugin_server(&program, env.runner),
+                IntegrationHost::Claude => match claude_plugin_list(&program, env.runner) {
+                    Ok(plugins) => {
+                        let provided = claude_plugin_server_from_list(&plugins);
+                        claude_plugins = Some(plugins);
+                        provided
+                    }
+                    Err(why) => PluginServer::Unknown(why),
+                },
                 IntegrationHost::Codex | IntegrationHost::Cursor => PluginServer::None,
             };
+            devmap_checks.push((agent, program.clone(), claude_plugins));
             let label = agent.label();
             let (state, mut detail, commands) = match (registered, plugin) {
                 (Registration::Unknown(why), _) => (
@@ -799,6 +877,33 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                     }
                 }
                 Registration::Absent | Registration::Unknown(_) => {}
+            }
+        }
+        for (agent, program, claude_plugins) in devmap_checks {
+            if !has_coinstalled_devmap(env, agent, &program, claude_plugins.as_deref()) {
+                continue;
+            }
+            let plain_add = shell_words(agent.key(), &agent.add_args(&command));
+            let env_add =
+                shell_words(agent.key(), &agent.add_args_with_env(&command, true));
+            if let Some(cmd_entry) = plan
+                .agent_commands
+                .iter_mut()
+                .find(|entry| entry.agent == agent.key())
+            {
+                cmd_entry.add = env_add.clone();
+            }
+            let action_id = format!("register:{}", agent.key());
+            if let Some(action) = plan.actions.iter_mut().find(|a| a.id == action_id) {
+                action.target = env_add.clone();
+                for cmd in &mut action.commands {
+                    if *cmd == plain_add {
+                        *cmd = env_add.clone();
+                    }
+                }
+                action.detail.push_str(
+                    " Sets WAYLODE_MCP_NO_DEVMAP=1 because co-installed devmap mcp was detected.",
+                );
             }
         }
     }
@@ -949,9 +1054,11 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
         .program
         .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
     let mcp = env.mcp.as_ref().map_err(Clone::clone)?;
-    let run = env
-        .runner
-        .run(&program, &agent.add_args(&mcp.to_string_lossy()))?;
+    let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None);
+    let run = env.runner.run(
+        &program,
+        &agent.add_args_with_env(&mcp.to_string_lossy(), suppress_devmap),
+    )?;
     if run.success {
         Ok(())
     } else {

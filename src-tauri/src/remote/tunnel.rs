@@ -6,11 +6,12 @@
 //! `waylode-protocol` crate (Opus R1/R2/R6, #20, #23, #31).
 
 use crate::remote::config::{KeychainStatus, REMOTE_APPROVAL_STATE_FILE};
+use crate::remote::pty_gate::{BoundedNonceSet, MAX_USED_NONCES};
 use crate::remote::revocations::{RevocationCache, TrustAnchorError, TrustAnchorProvider};
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -82,14 +83,14 @@ pub enum SteeringIngressVerdict {
 /// and tracks single-use nonces in memory.
 pub struct SteeringIngressGate {
     host_id: String,
-    used_nonces: Mutex<HashSet<String>>,
+    used_nonces: Mutex<BoundedNonceSet>,
 }
 
 impl SteeringIngressGate {
     pub fn new(host_id: impl Into<String>) -> Self {
         Self {
             host_id: host_id.into(),
-            used_nonces: Mutex::new(HashSet::new()),
+            used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
         }
     }
 
@@ -470,8 +471,19 @@ impl ReconnectBackoff {
     /// Returns the next jittered delay strictly within `[250ms, 15s]`.
     pub fn next_delay(&mut self) -> Duration {
         let mut entropy = [0u8; 8];
-        let _ = getrandom::fill(&mut entropy);
-        let rand_u64 = u64::from_le_bytes(entropy);
+        let rand_u64 = match getrandom::fill(&mut entropy) {
+            Ok(()) => u64::from_le_bytes(entropy),
+            Err(err) => {
+                eprintln!(
+                    "waylode-remote: reconnect backoff entropy fallback after getrandom failure: {err}"
+                );
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0);
+                nanos ^ u64::from(self.attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            }
+        };
         self.next_delay_with_entropy(rand_u64)
     }
 
