@@ -91,6 +91,7 @@ pub enum AgentKind {
     Antigravity,
     DevCouncil,
     Manvi,
+    Cursor,
 }
 
 impl AgentKind {
@@ -98,7 +99,7 @@ impl AgentKind {
     /// own directory (often `/`) and not from the repository it works on. For
     /// the CLI agents the process's cwd is where the agent works.
     pub(crate) fn is_ide_hosted(self) -> bool {
-        matches!(self, Self::Antigravity)
+        matches!(self, Self::Antigravity | Self::Cursor)
     }
 
     pub fn name(self) -> &'static str {
@@ -108,6 +109,7 @@ impl AgentKind {
             Self::Antigravity => "antigravity",
             Self::DevCouncil => "devcouncil",
             Self::Manvi => "manvi",
+            Self::Cursor => "cursor",
         }
     }
 }
@@ -163,6 +165,12 @@ fn classify_as(exec: &str, arg1: Option<&str>, windows: bool) -> Option<AgentKin
     if base == "manvi" {
         return Some(AgentKind::Manvi);
     }
+    // Cursor's app bundle binary is exactly `Cursor` (not its `Cursor Helper`
+    // processes or the `CursorUIViewService` of macOS text input). The CLI
+    // normally runs as `node` and is told apart by argv[0] in [`classify_argv`].
+    if base == "Cursor" || base == "cursor-agent" {
+        return Some(AgentKind::Cursor);
+    }
     let runtime = base == "node" || base == "bun" || base.starts_with("node2");
     if runtime {
         // npm lays a Windows package out with backslashes.
@@ -201,6 +209,11 @@ pub(crate) fn classify_argv(exec: &str, argv: &[String]) -> Option<AgentKind> {
     if let Some(kind) = classify(exec, argv.get(1).map(String::as_str)) {
         return Some(kind);
     }
+    // The `cursor-agent` launcher runs `exec -a "$0" node [flags] index.js`: the
+    // executable is the bundled `node` and only argv[0] still names the CLI.
+    if is_cursor_agent_launch(exec, argv) {
+        return Some(AgentKind::Cursor);
+    }
     let is_language_server =
         exec_name(Path::new(exec), cfg!(windows)).is_some_and(|n| n == "language_server");
     if !is_language_server {
@@ -222,6 +235,19 @@ pub(crate) fn classify_argv(exec: &str, argv: &[String]) -> Option<AgentKind> {
     None
 }
 
+/// Whether `argv[0]` is `cursor-agent` and the executable is a JavaScript
+/// runtime (the launcher's `exec -a` shape).
+fn is_cursor_agent_launch(exec: &str, argv: &[String]) -> bool {
+    let windows = cfg!(windows);
+    let runtime = exec_name(Path::new(exec), windows)
+        .is_some_and(|b| b == "node" || b == "bun" || b.starts_with("node2"));
+    runtime
+        && argv
+            .first()
+            .and_then(|a0| exec_name(Path::new(a0), windows))
+            .is_some_and(|a0| a0 == "cursor-agent")
+}
+
 /// Whether the short process name is one whose arguments can name an agent.
 ///
 /// Exact for `claude` and `codex`, so `Claude` and `codex-code-mode-host` are
@@ -235,6 +261,8 @@ pub(crate) fn name_selects_procargs(name: &str) -> bool {
         || name == "language_server"
         || name == "devcouncil"
         || name == "manvi"
+        || name == "Cursor"
+        || name == "cursor-agent"
         || name == "bun"
         || name.starts_with("node")
 }
@@ -245,10 +273,13 @@ pub(crate) fn name_selects_procargs(name: &str) -> bool {
 /// and infer their workspace from descendants, whereas the `agy` CLI runs in
 /// the developer's working directory like `claude` and `codex`.
 pub(crate) fn is_exec_ide_hosted(exec: &str, kind: AgentKind) -> bool {
-    if !kind.is_ide_hosted() {
-        return false;
+    let name = exec_name(Path::new(exec), cfg!(windows));
+    match kind {
+        AgentKind::Antigravity => name != Some("agy"),
+        // The CLI's executable is `node`; only the app bundle runs from `/`.
+        AgentKind::Cursor => name == Some("Cursor"),
+        _ => false,
     }
-    exec_name(Path::new(exec), cfg!(windows)) != Some("agy")
 }
 
 /// A name the kernel reports for a versioned installer binary: empty, or a
@@ -1380,7 +1411,10 @@ impl Scanner {
             let count: &mut SessionCount = match kind {
                 AgentKind::Claude => &mut claude,
                 AgentKind::Codex => &mut codex,
-                AgentKind::Antigravity | AgentKind::DevCouncil | AgentKind::Manvi => &mut other,
+                AgentKind::Antigravity
+                | AgentKind::DevCouncil
+                | AgentKind::Manvi
+                | AgentKind::Cursor => &mut other,
             };
             if tree.is_some() {
                 count.launched += 1;
@@ -2199,6 +2233,11 @@ pub(crate) fn is_stopped(pid: i32, start_us: u64) -> Result<bool, String> {
         return Err("pid was recycled by a newer process".into());
     }
     Ok(stopped)
+}
+
+/// One process's `(ppid, start_us)`, or `None` when it is gone or unreadable.
+pub(crate) fn parent_of(pid: i32) -> Option<(i32, u64)> {
+    os::pid_ppid_start(pid)
 }
 
 /// Every process as `(pid, ppid, start_us)`, at most `limit` of them, for a
@@ -8784,6 +8823,95 @@ pub(crate) mod tests {
             vec![203],
             "only the agent server's build; not the server itself, the terminal host, the shell or what was typed in it"
         );
+    }
+
+    const CURSOR_APP: &str = "/Applications/Cursor.app/Contents/MacOS/Cursor";
+    const CURSOR_NODE: &str =
+        "/opt/homebrew/Caskroom/cursor-cli/2026.11.19-f005e9d/dist-package/node";
+    const CURSOR_INDEX: &str =
+        "/opt/homebrew/Caskroom/cursor-cli/2026.11.19-f005e9d/dist-package/index.js";
+
+    /// `cursor-agent` is a launcher that runs `exec -a "$0" node [flags] index.js`
+    /// (read from the installed launcher, 2026-11-27), so the executable is
+    /// `node` and only argv[0] names it. The app bundle's binary is exactly
+    /// `Cursor`; its helpers and macOS's `CursorUIViewService` are not agents.
+    #[test]
+    fn cursor_app_and_cli_are_recognised_without_false_positives() {
+        let cases: Vec<(&str, Vec<String>, Option<AgentKind>)> = vec![
+            (CURSOR_APP, args(&[CURSOR_APP]), Some(AgentKind::Cursor)),
+            (
+                CURSOR_NODE,
+                args(&["cursor-agent", "--use-system-ca", CURSOR_INDEX]),
+                Some(AgentKind::Cursor),
+            ),
+            (
+                CURSOR_NODE,
+                args(&["/opt/homebrew/bin/cursor-agent", CURSOR_INDEX]),
+                Some(AgentKind::Cursor),
+            ),
+            ("/opt/homebrew/bin/cursor-agent", args(&["cursor-agent"]), Some(AgentKind::Cursor)),
+            (
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper (Renderer).app/Contents/MacOS/Cursor Helper (Renderer)",
+                args(&["Cursor Helper (Renderer)"]),
+                None,
+            ),
+            (
+                "/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/Versions/A/XPCServices/CursorUIViewService.xpc/Contents/MacOS/CursorUIViewService",
+                args(&["CursorUIViewService"]),
+                None,
+            ),
+            // A node that is not the launcher, and a non-runtime that merely
+            // borrowed the name.
+            (CURSOR_NODE, args(&["node", CURSOR_INDEX]), None),
+            ("/bin/sleep", args(&["cursor-agent", "30"]), None),
+        ];
+        for (exec, argv, want) in cases {
+            assert_eq!(classify_argv(exec, &argv), want, "{exec} {argv:?}");
+        }
+        assert!(name_selects_procargs("Cursor"));
+        assert!(name_selects_procargs("cursor-agent"));
+        assert!(!name_selects_procargs("Cursor Helper (Renderer)"));
+        assert!(!name_selects_procargs("CursorUIViewService"));
+        assert_eq!(AgentKind::Cursor.name(), "cursor");
+        // Only the app runs from `/`; the CLI works in the person's directory.
+        assert!(is_exec_ide_hosted(CURSOR_APP, AgentKind::Cursor));
+        assert!(!is_exec_ide_hosted(CURSOR_NODE, AgentKind::Cursor));
+    }
+
+    /// The Cursor app hosts the person's editor and terminals, and nothing in
+    /// it marks an agent server to slow: the whole tree is spared, and the
+    /// session is still seen (a vacuous "nothing slowed" is not enough).
+    #[test]
+    fn a_cursor_app_tree_is_a_session_and_is_never_slowed() {
+        let facts = Arc::new(Mutex::new(facts_of(vec![
+            p(300, 1, CURSOR_APP),
+            p(
+                301,
+                300,
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper",
+            ),
+            p(302, 301, "/bin/zsh"),
+            p(303, 302, "/Users/dev/.cargo/bin/cargo"),
+        ])));
+        let mut scanner = Scanner::new(Box::new(Fixture {
+            facts,
+            cwds: HashMap::from([
+                (300, PathBuf::from("/")),
+                (302, PathBuf::from("/Users/dev/repo")),
+                (303, PathBuf::from("/Users/dev/repo")),
+            ]),
+            fds: HashMap::new(),
+            fail: None,
+        }));
+        let out = scanner.collect_throttle_candidates(999).expect("scan");
+        assert!(
+            out.is_empty(),
+            "nothing in a Cursor app tree is slowed: {out:?}"
+        );
+        let table = scanner.relief_table(999);
+        assert_eq!(table.sessions.len(), 1, "{table:?}");
+        assert_eq!(table.sessions[0].kind, AgentKind::Cursor);
+        assert!(table.sessions[0].members.iter().all(|m| m.exempt));
     }
 
     /// On Windows the start time is the process birth reader's. Every consumer

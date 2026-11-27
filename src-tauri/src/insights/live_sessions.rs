@@ -139,12 +139,13 @@ pub(crate) fn observe() -> Observation {
 }
 
 /// The kinds the process scan observes.
-const SCANNED_KINDS: [crate::sysload::AgentKind; 5] = [
+const SCANNED_KINDS: [crate::sysload::AgentKind; 6] = [
     crate::sysload::AgentKind::Claude,
     crate::sysload::AgentKind::Codex,
     crate::sysload::AgentKind::Antigravity,
     crate::sysload::AgentKind::DevCouncil,
     crate::sysload::AgentKind::Manvi,
+    crate::sysload::AgentKind::Cursor,
 ];
 
 /// Turns the process scan's sessions into per-kind observations, enriched
@@ -2042,6 +2043,23 @@ mod tests {
         let rows = &facet.worktrees[0].sessions;
         let busy = rows.iter().filter(|s| s.status == "busy").count();
         assert_eq!(busy, 5, "the five with registry entries are enriched");
+    }
+
+    /// Cursor is a scanned kind: its sessions are counted under `cursor`, the
+    /// provider the hook path records, and are not dropped as an unknown kind.
+    #[test]
+    fn a_scanned_cursor_session_is_observed_under_its_own_kind() {
+        use crate::sysload::AgentKind;
+        let repo = tempfile::TempDir::new().unwrap();
+        let sessions = vec![scanned(AgentKind::Cursor, 404, Some(repo.path()))];
+        let facet = attribute(
+            &from_scan(&sessions, &[]),
+            &[repo.path().to_string_lossy().into_owned()],
+        );
+        assert_eq!(facet.sessions, 1, "{facet:?}");
+        let cursor = facet.kinds.iter().find(|k| k.kind == "cursor").unwrap();
+        assert_eq!(cursor.sessions, 1);
+        assert_eq!(facet.worktrees[0].sessions[0].kind, "cursor");
     }
 
     /// Enrichment reads every config directory's registry, not only the
