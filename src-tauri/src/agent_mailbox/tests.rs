@@ -1654,7 +1654,7 @@ fn adv_forged_same_uid_human_confirmed_sidecar_downgrades_to_untrusted_peer_xml(
         claimed[0].provenance
     );
 
-    let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
         rendered.contains("<waylode-peer-message trust=\"unverified_peer_agent\""),
         "forged envelope must render as untrusted peer XML: {rendered}"
@@ -1692,7 +1692,7 @@ fn a_human_message_claimed_in_another_process_stays_human_while_no_broker_listen
     assert_eq!(claimed.len(), 1);
     assert_eq!(claimed[0].provenance, EnvelopeProvenance::HumanConfirmed);
     assert!(claimed[0].human_verified, "{:?}", claimed[0]);
-    let rendered = crate::hooks::deliver::render_message(&claimed[0], None);
+    let rendered = crate::hooks::deliver::render_message(&claimed[0], None, None);
     assert!(
         !rendered.contains("unverified_peer_agent"),
         "a person's message rendered as an untrusted peer's: {rendered}"
@@ -1854,7 +1854,7 @@ fn adv_tampered_body_cross_session_replay_and_owner_restart_all_downgrade_human_
         created_at_ms: 1,
         human_verified: false,
     };
-    let rendered = crate::hooks::deliver::render_message(&unverified, None);
+    let rendered = crate::hooks::deliver::render_message(&unverified, None, None);
     assert!(rendered.contains("unverified_peer_agent"));
     assert!(!rendered.contains("They previewed and approved"));
 }
