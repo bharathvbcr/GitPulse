@@ -35,6 +35,8 @@
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
+  import { hostPlatform } from "../../stores/platformStore";
+  import { bundleInstallTip } from "../../ui/platformCopy";
   import { t } from "../../i18n/translate";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
@@ -254,9 +256,9 @@
             Install order: PATH → prebuilt release → cargo/go install → local checkout.
             There is no uv / Python path — these are native binaries.
           </p>
-          <p class="text-textMuted text-meta">
-            macOS tip: run Waylode from <span class="font-mono">/Applications</span> rather than a translocated DMG so permissions and CLI links persist.
-          </p>
+          {#if bundleInstallTip($hostPlatform.os)}
+            <p class="text-textMuted text-meta">{bundleInstallTip($hostPlatform.os)}</p>
+          {/if}
           <button type="button" class="gp-btn text-meta inline-flex items-center gap-1" onclick={() => setWizardStep("source")}>
             Continue <ChevronRight size={12} />
           </button>
