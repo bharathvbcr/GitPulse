@@ -616,3 +616,65 @@ fn the_recipient_attribute_is_escaped_and_absent_without_a_recipient() {
     let blank = format_peer_xml_to("m", "claude:a", "claude", "main", "", 1, 2, Some("  "), "b");
     assert_eq!(blank, legacy);
 }
+
+#[test]
+fn an_antigravity_stop_claim_is_acknowledged_by_the_agy_peer_not_a_claude_one() {
+    let repo = crate::test_support::git_repo();
+    let repo_path = repo.path().to_string_lossy().into_owned();
+    let (_dir, mailbox) = mailbox();
+    let agy_peer = format!("agy:{SESSION}");
+    let posted = crate::engine::agent_bus::post_peer_message(
+        &repo_path,
+        crate::engine::agent_bus::MessageOrigin::Agent,
+        "claude:sender",
+        Some(&agy_peer),
+        Some("ack-thread"),
+        "note",
+        "please look at the diff",
+        None,
+        Some("m-agy-ack"),
+        1,
+        6,
+    )
+    .unwrap();
+    mailbox
+        .deposit_with_provenance(
+            SESSION,
+            "m-agy-ack",
+            "please look at the diff",
+            EnvelopeProvenance::PeerAgent {
+                msg_id: "m-agy-ack".into(),
+                from_peer: "claude:sender".into(),
+                provider: "claude".into(),
+                branch: String::new(),
+                thread_key: "ack-thread".into(),
+                hop: posted.hop.unwrap(),
+                max_hops: 6,
+                truncated_in_bus: false,
+                repo_root: repo_path.clone(),
+            },
+            SystemTime::now(),
+        )
+        .unwrap();
+    let agy_stop = HookInput {
+        hook_event_name: "Stop".into(),
+        session_id: SESSION.into(),
+        is_agy: true,
+        termination_reason: "NO_TOOL_CALL".into(),
+        ..HookInput::default()
+    };
+    let out = run_in_pool(
+        &mailbox,
+        &agy_stop,
+        Duration::ZERO,
+        WaitPool::External,
+        Some(repo.path()),
+    )
+    .unwrap();
+    assert!(!out.is_silent(), "the stop continues with the message");
+
+    let row = crate::engine::agent_bus::get_message_by_id(&repo_path, "m-agy-ack")
+        .unwrap()
+        .expect("bus row");
+    assert_eq!(row.read_by, vec![agy_peer], "{row:?}");
+}
