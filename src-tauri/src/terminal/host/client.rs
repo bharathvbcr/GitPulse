@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -629,12 +629,23 @@ impl HostClient {
         after
     }
 
-    fn legacy_dir_for(&self, protocol: u32) -> PathBuf {
-        lock(&self.inner.legacy)
+    fn legacy_dirs_for(&self, protocol: u32) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for report in lock(&self.inner.legacy)
             .iter()
-            .find(|report| report.protocol == protocol)
-            .and_then(|report| report.socket.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| self.inner.config.dir.clone())
+            .filter(|report| report.protocol == protocol)
+        {
+            if let Some(parent) = report.socket.parent() {
+                let path = parent.to_path_buf();
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(self.inner.config.dir.clone());
+        }
+        dirs
     }
 
     /// Stops `session` on the host of the earlier `protocol`, then drops the
@@ -645,8 +656,22 @@ impl HostClient {
         protocol: u32,
         session: &str,
     ) -> Result<(), super::legacy::LegacyError> {
-        let dir = self.legacy_dir_for(protocol);
-        super::legacy::LegacyHost::connect(&dir, protocol)?.kill(session)
+        let dirs = self.legacy_dirs_for(protocol);
+        let mut last_err = None;
+        for dir in dirs {
+            match super::legacy::LegacyHost::connect(&dir, protocol)
+                .and_then(|mut host| host.kill(session))
+            {
+                Ok(()) => return Ok(()),
+                Err(err @ (super::legacy::LegacyError::Host(_) | super::legacy::LegacyError::Unreachable(_))) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            super::legacy::LegacyError::Unreachable("no matching legacy host directory".into())
+        }))
     }
 
     /// The newest `max_bytes` of `session`'s saved output on the host of the
@@ -658,9 +683,22 @@ impl HostClient {
         max_bytes: usize,
         redact: bool,
     ) -> Result<crate::terminal::TranscriptRead, super::legacy::LegacyError> {
-        let dir = self.legacy_dir_for(protocol);
-        super::legacy::LegacyHost::connect(&dir, protocol)?
-            .transcript_tail(session, max_bytes, redact)
+        let dirs = self.legacy_dirs_for(protocol);
+        let mut last_err = None;
+        for dir in dirs {
+            match super::legacy::LegacyHost::connect(&dir, protocol)
+                .and_then(|mut host| host.transcript_tail(session, max_bytes, redact))
+            {
+                Ok(read) => return Ok(read),
+                Err(err @ (super::legacy::LegacyError::Host(_) | super::legacy::LegacyError::Unreachable(_))) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            super::legacy::LegacyError::Unreachable("no matching legacy host directory".into())
+        }))
     }
 
     /// Connects (starting the host if nothing answers), adopts what it holds

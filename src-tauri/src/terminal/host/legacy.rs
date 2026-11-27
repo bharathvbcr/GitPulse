@@ -29,9 +29,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The protocols this build can speak to as a previous host. Every entry has a
-/// dialect module (`compat_v4`); a protocol bump that keeps sessions alive
-/// adds its predecessor here.
-pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL];
+/// dialect module (`compat_v4`) or shares its wire subset (`Hello`, `List`,
+/// `Kill`, `Transcript`) with v4 (`proto::PROTOCOL` = 5, for pre-rename
+/// `gitpulse-ptyd` hosts discovered in `legacy_dir()`).
+pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, super::proto::PROTOCOL];
 
 /// How long `Hello` and a read (`List`, `Transcript`) may take; `Kill` gets
 /// half as long again, because the host waits for the process to go.

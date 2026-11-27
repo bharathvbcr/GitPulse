@@ -259,13 +259,11 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .manage(crate::watcher::WatcherState::default())
-        // In the app, or in the terminal host when the user chose to keep
-        // terminals running across quits (Settings → Agents).
-        .manage(crate::terminal::TerminalSessions::from_settings())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .setup(|app| {
+            use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
             // single-instance ownership before `setup` runs. Migrate legacy
             // profile data here (gated on the shipped bundle identifier) before
@@ -289,10 +287,13 @@ pub fn run() {
             // running here too covers Windows and Linux after single-instance
             // ownership has been established.
             desktop::identity_migration::run_pre_webview(&app.config().identifier);
+            // Registered after profile migration so `SessionLedger::for_app()`
+            // opens the migrated `terminal-sessions.v1.jsonl` rather than
+            // caching an empty ledger from before migration.
+            app.manage(crate::terminal::TerminalSessions::from_settings());
             // A signal exit stops what procguard does not own; the normal exit
             // reaches the same teardown from `RunEvent::Exit`.
             {
-                use tauri::Manager;
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }

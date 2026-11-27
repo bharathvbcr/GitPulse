@@ -2059,25 +2059,6 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
             owner.pid
         )));
     }
-    let pty_host_dir = legacy_dir.join("pty-host");
-    let entries = match fs::read_dir(&pty_host_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("cannot scan {}: {err}", pty_host_dir.display())),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot scan {}: {e}", pty_host_dir.display()))?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
-            if let Some(owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
-                return Ok(Some(format!(
-                    "legacy {name_str} held by pid {:?}",
-                    owner.pid
-                )));
-            }
-        }
-    }
     Ok(None)
 }
 
@@ -2101,7 +2082,10 @@ fn copy_profile_tree(
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if is_transient_socket_or_lock(&name) {
+        // `pty-host` stays in `GitPulse/pty-host` so a surviving `gitpulse-ptyd`
+        // keeps running there to be auto-retired or recovered via `LegacyHost`
+        // while Waylode starts `waylode-ptyd` in `Waylode/pty-host`.
+        if (depth == 0 && name == "pty-host") || is_transient_socket_or_lock(&name) {
             continue;
         }
         let kind = entry.file_type()?;
@@ -5283,7 +5267,6 @@ mod model_setting_tests {
         for (subdir, lock_file) in [
             (None, "instance.lock"),
             (Some("gitpulsed"), "gitpulsed.lock"),
-            (Some("pty-host"), "ptyd-v1.lock"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let legacy = root.path().join("GitPulse");
@@ -5307,6 +5290,27 @@ mod model_setting_tests {
             assert!(!target.exists());
             drop(held);
         }
+
+        // A live `gitpulse-ptyd` lock in `GitPulse/pty-host` does not block
+        // profile migration, and `pty-host` is left in `GitPulse/` for
+        // `LegacyHost` recovery rather than copied into `Waylode/`.
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("pty-host/receipts")).unwrap();
+        fs::write(legacy.join("tools.json"), "{}").unwrap();
+        fs::write(legacy.join("pty-host/receipts/r1.json"), "{}").unwrap();
+        let held_ptyd =
+            match crate::daemon_lock::acquire_named(&legacy.join("pty-host"), "ptyd-v5.lock", "0.1.0")
+            {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("failed to acquire ptyd-v5.lock: {other:?}"),
+            };
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 1 });
+        assert!(target.join("tools.json").exists());
+        assert!(!target.join("pty-host").exists());
+        drop(held_ptyd);
     }
 
     #[test]
@@ -5386,10 +5390,13 @@ mod model_setting_tests {
         fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
 
         let mut held = Some(
-            match crate::daemon_lock::acquire_named(&legacy.join("pty-host"), "ptyd-v4.lock", "0.1.0")
-            {
+            match crate::daemon_lock::acquire_named(
+                &legacy.join("gitpulsed"),
+                "gitpulsed.lock",
+                "0.1.0",
+            ) {
                 crate::daemon_lock::Acquire::Held(lock) => lock,
-                other => panic!("failed to acquire legacy ptyd lock: {other:?}"),
+                other => panic!("failed to acquire legacy gitpulsed lock: {other:?}"),
             },
         );
 
@@ -5407,10 +5414,10 @@ mod model_setting_tests {
         );
         assert!(aborted.is_err());
         assert_eq!(prompted.len(), 1);
-        assert!(prompted[0].contains("ptyd-v4.lock"), "{prompted:?}");
+        assert!(prompted[0].contains("gitpulsed.lock"), "{prompted:?}");
         assert!(!target.exists());
 
-        // User stops gitpulse-ptyd and clicks Retry -> migration succeeds cleanly.
+        // User stops gitpulsed and clicks Retry -> migration succeeds cleanly.
         let retried = resolve_profile_migration_with(
             &legacy,
             &target,
