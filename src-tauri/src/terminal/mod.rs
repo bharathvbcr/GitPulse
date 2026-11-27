@@ -4727,7 +4727,7 @@ pub fn write_to_session(
 /// clicks `[Deliver]` (or when the 5-invariant quiescent auto-wake fires).
 /// `agy`'s `PreInvocation` hook (`gitpulse-hook peer-inbox`) then atomically
 /// claims and injects the pending `<gitpulse-peer-message>` envelope.
-pub const PEER_WAKE_PROMPT: &str = "Process pending GitPulse peer inbox message.\r";
+pub const PEER_WAKE_PROMPT: &str = "Process pending Waylode peer inbox message.\r";
 
 /// Whether `process_name` names the Antigravity CLI (`agy`) in a terminal's
 /// foreground. Shells (`zsh`, `bash`, `sh`) and editors (`vim`) return `false`

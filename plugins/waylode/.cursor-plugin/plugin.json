@@ -20,5 +20,6 @@
     "multi-agent",
     "antigravity"
   ],
-  "logo": "assets/logo.png"
+  "logo": "assets/logo.png",
+  "hooks": "./hooks/cursor-hooks.json"
 }

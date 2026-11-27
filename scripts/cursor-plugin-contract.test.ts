@@ -93,6 +93,38 @@ describe("native Cursor plugin package", () => {
   });
 });
 
+describe("Cursor peer-inbox push delivery", () => {
+  // Source: https://cursor.com/docs/hooks and https://cursor.com/docs/reference/plugins.
+  // A plugin's `hooks` manifest field names the hooks file; its default is
+  // `hooks/hooks.json`, which here holds Claude's PascalCase, nested format.
+  // Of Cursor's events only `sessionStart` and `postToolUse` can inject context
+  // (`additional_context`). `beforeSubmitPrompt` can only allow or block, and
+  // `stop` can only auto-submit a `followup_message`, so neither carries a peer
+  // message and neither is wired: those moments stay pull-only.
+  const manifestPath = path.join(PLUGIN, ".cursor-plugin", "plugin.json");
+
+  it("points the manifest at a Cursor-format hooks file inside the package", () => {
+    const hooks = readJson(manifestPath).hooks;
+    expect(hooks).toBe("./hooks/cursor-hooks.json");
+    const resolved = path.resolve(PLUGIN, String(hooks));
+    expect(resolved.startsWith(PLUGIN + path.sep)).toBe(true);
+    expect(existsSync(resolved)).toBe(true);
+  });
+
+  it("runs peer-inbox at session start and after each tool call, and nowhere it cannot inject", () => {
+    const file = readJson(path.join(PLUGIN, "hooks", "cursor-hooks.json")) as {
+      hooks: Record<string, Array<{ command: string; timeout?: number }>>;
+    };
+    expect(Object.keys(file.hooks).sort()).toEqual(["postToolUse", "sessionStart"]);
+    for (const entries of Object.values(file.hooks)) {
+      expect(entries).toHaveLength(1);
+      // No `--host=`: waylode-hook knows Cursor from `cursor_version` in the payload.
+      expect(entries[0].command).toBe("waylode-hook peer-inbox");
+      expect(entries[0].timeout).toBeLessThanOrEqual(5);
+    }
+  });
+});
+
 describe("logo placement across the per-client manifests", () => {
   it("keeps `logo` out of the portable manifest, which forbids extra fields", () => {
     const portable = readJson(path.join(PLUGIN, "plugin.json"));

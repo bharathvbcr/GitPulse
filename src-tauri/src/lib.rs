@@ -719,6 +719,8 @@ pub fn run() {
             cmd_terminal_spawn,
             cmd_terminal_write,
             cmd_terminal_deliver_peer,
+            cmd_peer_inbox_pending,
+            cmd_peer_set_auto_wake,
             cmd_terminal_ack,
             cmd_terminal_save_clipboard_image,
             cmd_terminal_clipboard_files,

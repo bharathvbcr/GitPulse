@@ -371,8 +371,10 @@ describe("annotated but unregistered commands", () => {
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
     // terminal children). 371 with cmd_mavi_summarize. 374 after removing
-    // the 5 dead uninvoked commands from lib.rs/commands.
-    expect(found.size).toBe(374);
+    // the 5 dead uninvoked commands from lib.rs/commands. 376 with
+    // cmd_peer_inbox_pending and cmd_peer_set_auto_wake (an agy tab pulls the
+    // wakes kept for it, and stores its Auto-wake choice).
+    expect(found.size).toBe(376);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }
