@@ -2,9 +2,9 @@
   export const MAX_HOSTED_IDLE_PANELS = 4;
 
   /**
-   * Bounds hidden idle TerminalPanel mounts via LRU order so switching across
-   * many repository tabs does not retain every full TerminalPanel tree forever.
-   * The active tab, awaited task tabs, and tabs hosting live agents stay pinned.
+   * Bounds hidden session-less TerminalPanel mounts via LRU order so switching across
+   * many repository tabs does not retain idle panels forever. The active tab, awaited
+   * task tabs, and tabs hosting open terminal/agent sessions stay pinned.
    */
   export function pruneHostedTerminalsLru(
     candidates: ReadonlySet<string>,
@@ -71,7 +71,7 @@
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
-  import { runningAgents, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+  import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { requestReveal } from "../files/revealRequests";
   import { observeResize } from "../dom/observeResize";
   import { motionMs } from "../motion/tokens";
@@ -150,11 +150,17 @@
     const entries = openTabIdsKey === "" ? [] : openTabIdsKey.split("\n").map((line) => line.split("\u0000"));
     const ids = entries.map(([id]) => id);
     const candidates = nextHostedTerminals(hostedIds, ids, activeTabId, open, awaited);
-    const liveAgentRepos = runningAgents(get(terminalSessions)).map((session) => session.repoPath);
+    const liveSessions = $terminalSessions;
     const options = { caseInsensitive: isCaseInsensitiveFs() };
     const pinned = new Set<string>(awaited);
     for (const [id, path] of entries) {
-      if (liveAgentRepos.some((repoPath) => sameRepo(repoPath, path, options))) {
+      if (
+        liveSessions.some(
+          (session) =>
+            sameRepo(session.repoPath, path, options) ||
+            (session.checkout ? sameRepo(session.checkout, path, options) : false),
+        )
+      ) {
         pinned.add(id);
       }
     }

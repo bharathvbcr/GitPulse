@@ -141,9 +141,10 @@
         const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
         const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
 
+        const gapOld = firstOld > 0 ? firstOld - 1 : 0;
         const reqAbove = expandedAbove.get(key) ?? 0;
-        const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, Math.max(0, firstNew - 1)) : 0;
-        const remainingAbove = isDeletedFile || !activePath ? 0 : Math.max(0, gapAbove - actualAbove);
+        const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
+        const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
 
         const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
         const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;
@@ -157,7 +158,54 @@
           lastNew > 0 &&
           (canExpandBelowCount === null || canExpandBelowCount > 0);
 
-        hunkMetaByHeaderLine.set(line, {
+        const aboveRows: AnnotatedDiffLine[] = [];
+        if (hasExpansions && fileLines && actualAbove > 0) {
+          for (let offset = actualAbove; offset >= 1; offset -= 1) {
+            const newNo = firstNew - offset;
+            const oldNo = firstOld - offset;
+            if (newNo >= 1 && newNo - 1 < fileLines.length) {
+              aboveRows.push({
+                type: "ctx",
+                content: ` ${fileLines[newNo - 1]}`,
+                oldNo: oldNo >= 1 ? oldNo : undefined,
+                newNo,
+              });
+            }
+          }
+        }
+        const belowRows: AnnotatedDiffLine[] = [];
+        if (hasExpansions && fileLines && actualBelow > 0) {
+          for (let offset = 1; offset <= actualBelow; offset += 1) {
+            const newNo = lastNew + offset;
+            const oldNo = lastOld + offset;
+            if (newNo >= 1 && newNo - 1 < fileLines.length) {
+              belowRows.push({
+                type: "ctx",
+                content: ` ${fileLines[newNo - 1]}`,
+                oldNo: oldNo >= 1 ? oldNo : undefined,
+                newNo,
+              });
+            }
+          }
+        }
+
+        const addedAbove = aboveRows.length;
+        const addedBelow = belowRows.length;
+        let emittedHeader = line;
+        if (hasExpansions && (addedAbove > 0 || addedBelow > 0)) {
+          const suffixMatch = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(.*)$/.exec(line.content);
+          const suffix = suffixMatch ? suffixMatch[1] : "";
+          const nextOldStart = Math.max(1, nums.old_start - addedAbove);
+          const nextOldLines = nums.old_lines + addedAbove + addedBelow;
+          const nextNewStart = Math.max(1, nums.new_start - addedAbove);
+          const nextNewLines = nums.new_lines + addedAbove + addedBelow;
+          emittedHeader = {
+            ...line,
+            content: `@@ -${nextOldStart},${nextOldLines} +${nextNewStart},${nextNewLines} @@${suffix}`,
+          };
+        }
+
+        hunkMetaByHeaderLine.set(emittedHeader, {
           key,
           filePath: activePath,
           canExpandAbove: remainingAbove,
@@ -166,39 +214,13 @@
         });
 
         if (hasExpansions) {
-          out.push(line);
-          if (fileLines && actualAbove > 0) {
-            for (let offset = actualAbove; offset >= 1; offset -= 1) {
-              const newNo = firstNew - offset;
-              const oldNo = firstOld - offset;
-              if (newNo >= 1 && newNo - 1 < fileLines.length) {
-                out.push({
-                  type: "ctx",
-                  content: ` ${fileLines[newNo - 1]}`,
-                  oldNo: oldNo >= 1 ? oldNo : undefined,
-                  newNo,
-                });
-              }
-            }
-          }
+          out.push(emittedHeader);
+          for (const row of aboveRows) out.push(row);
           for (const b of body) out.push(b);
-          if (fileLines && actualBelow > 0) {
-            for (let offset = 1; offset <= actualBelow; offset += 1) {
-              const newNo = lastNew + offset;
-              const oldNo = lastOld + offset;
-              if (newNo >= 1 && newNo - 1 < fileLines.length) {
-                out.push({
-                  type: "ctx",
-                  content: ` ${fileLines[newNo - 1]}`,
-                  oldNo: oldNo >= 1 ? oldNo : undefined,
-                  newNo,
-                });
-              }
-            }
-          }
+          for (const row of belowRows) out.push(row);
         }
 
-        prevHunkEndNew = Math.max(prevHunkEndNew, lastNew + actualBelow);
+        prevHunkEndNew = Math.max(prevHunkEndNew, lastNew + addedBelow);
         hunkIdxInFile += 1;
         i = hunkEnd;
         continue;

@@ -644,7 +644,7 @@
           </div>
         {:else if !terminated}
           {#if discoveryError}
-            <div class="max-w-md rounded border border-danger/30 bg-danger/10 px-3 py-1.5 text-micro text-danger" role="alert" data-testid="browser-server-discovery-error" style="overflow-wrap:anywhere">
+            <div class="gp-notice max-w-md text-micro" data-tone="danger" role="alert" data-testid="browser-server-discovery-error" style="overflow-wrap:anywhere">
               {discoveryError}
             </div>
           {/if}

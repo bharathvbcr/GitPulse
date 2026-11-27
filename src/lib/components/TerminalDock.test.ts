@@ -261,7 +261,9 @@ describe("App hosts the terminal as a dock, not a view", () => {
     expect(app).not.toContain("interfaceStore.setTerminalDockOpen");
   });
 
-  it("bounds hidden idle TerminalPanel mounts via LRU cap while pinning active, awaited, and agent tabs", () => {
+  it("bounds hidden session-less TerminalPanel mounts via LRU cap while pinning active, awaited, and open session tabs", () => {
+    expect(source).toContain("$terminalSessions");
+    expect(source).toContain("session.checkout");
     const candidates = new Set(["tab-0", "tab-1", "tab-2", "tab-3", "tab-4", "tab-5", "tab-6"]);
     const pinned = new Set(["tab-6"]);
     const result = pruneHostedTerminalsLru(

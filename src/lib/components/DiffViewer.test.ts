@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { compile } from "svelte/compiler";
 import { parseUnifiedDiff } from "../diff/wordDiff";
+import { buildFilePatchForHunk } from "../diff/patchBuilder";
 import { expandDiffLinesWithContext } from "./DiffViewer.svelte";
 
 const source = readFileSync(
@@ -134,7 +135,7 @@ describe("DiffViewer source contracts", () => {
       "diff --git a/a.ts b/a.ts",
       "--- a/a.ts",
       "+++ b/a.ts",
-      "@@ -4,2 +4,2 @@",
+      "@@ -4,2 +4,2 @@ function demo()",
       " line4",
       "+line5",
       "@@ -9,1 +10,1 @@",
@@ -159,5 +160,24 @@ describe("DiffViewer source contracts", () => {
     );
     const newNos = expanded.lines.filter((l) => l.newNo !== undefined).map((l) => l.newNo);
     expect(newNos).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+    // Verify rewritten @@ header counts match expanded hunk rows for Stage Hunk.
+    const firstHdrIdx = expanded.lines.findIndex((l) => l.type === "hdr" && l.content.startsWith("@@"));
+    const firstHdr = expanded.lines[firstHdrIdx];
+    expect(firstHdr.content).toBe("@@ -2,4 +2,4 @@ function demo()");
+    expect(expanded.hunkMetaByHeaderLine.get(firstHdr)?.canExpandAbove).toBe(1);
+
+    const patch = buildFilePatchForHunk(expanded.lines, "a.ts", firstHdrIdx);
+    expect(patch).not.toBeNull();
+    expect(patch!.hunks).toHaveLength(2);
+    expect(patch!.hunks[0]).toMatchObject({
+      old_start: 2,
+      old_lines: 4,
+      new_start: 2,
+      new_lines: 4,
+      header: "@@ -2,4 +2,4 @@ function demo()",
+    });
+    expect(patch!.hunks[0].lines).toHaveLength(4);
+    expect(patch!.hunks[1].lines.every((l) => !l.is_selected)).toBe(true);
   });
 });
