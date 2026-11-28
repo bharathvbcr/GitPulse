@@ -28,6 +28,7 @@
 pub mod approval_broker;
 pub mod bridge;
 pub mod control_plane;
+pub mod fallback;
 mod intake;
 #[cfg(unix)]
 mod limits;

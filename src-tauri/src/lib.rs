@@ -79,6 +79,7 @@ pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
+pub mod workspace;
 pub mod workspace_registry;
 
 use commands::*;
