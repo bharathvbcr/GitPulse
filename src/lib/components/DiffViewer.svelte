@@ -12,7 +12,7 @@
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight } from "../ui/density";
+  import { rowHeight, scaledRowHeight } from "../ui/density";
 
   const parseCache = createParseCache();
 
@@ -278,13 +278,18 @@
     ChevronUp,
     Code,
     Copy,
+    ExternalLink,
     Eye,
     FileCode,
     GitBranch,
     History,
+    MessageSquare,
+    MessageSquarePlus,
     AlertTriangle,
     Palette,
     PanelLeftOpen,
+    Send,
+    Trash2,
     WrapText,
   } from "@lucide/svelte";
   import LazyMount from "./LazyMount.svelte";
@@ -378,15 +383,26 @@
   import RungFilterControl from "./RungFilterControl.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { copyText } from "../desktop/clipboard";
+  import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
+  import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { composeMaviThread } from "../mavi/navigate";
+  import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import {
+    dispatchReviewCommentsToAgent,
+    reviewCommentsStore,
+    type AddReviewCommentInput,
+    type ReviewCommentSide,
+  } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
-  // Row height follows the Compact/Spacious setting like the branch list
-  // and commit table already did; this pane used to ignore it entirely.
-  let ROW_HEIGHT = $derived(rowHeight("diff", $densityStore));
+  // Row height follows both Density and UI font scale so zoomed code never clips.
+  let ROW_HEIGHT = $derived(
+    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
+  );
   /**
    * How many diff lines may be wrapped at once.
    *
@@ -1049,22 +1065,178 @@
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
 
-  let viewedFiles = $state<Set<string>>(new Set());
   const viewedScopeKey = $derived(
     `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
   );
-  $effect(() => {
-    void viewedScopeKey;
-    untrack(() => {
-      if (viewedFiles.size > 0) viewedFiles = new Set();
-    });
-  });
+  const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
+  let collapseViewed = $state(false);
 
   function setFileViewed(path: string, viewed: boolean): void {
-    const next = new Set(viewedFiles);
-    if (viewed) next.add(path);
-    else next.delete(path);
-    viewedFiles = next;
+    viewedFilesStore.setViewed(viewedScopeKey, path, viewed);
+  }
+
+  const reviewScopeKey = $derived(
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+  );
+  const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const reviewCommentsByFile = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const c of reviewComments) {
+      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
+    }
+    return counts;
+  });
+  let commentComposer = $state<{
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    side: ReviewCommentSide;
+    snippet: string;
+  } | null>(null);
+  let commentDraftNote = $state("");
+  let commentsDrawerOpen = $state(false);
+  let sendingReviewComments = $state(false);
+
+  function lineAnchorInfo(index: number): {
+    filePath: string;
+    lineNumber: number;
+    side: ReviewCommentSide;
+    snippet: string;
+  } | null {
+    const line = lines[index];
+    if (!line || line.type === "hdr" || line.type === "meta" || line.type === "binary") return null;
+    const filePath = languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
+    if (!filePath) return null;
+    const side: ReviewCommentSide = line.type === "del" ? "old" : line.type === "add" ? "new" : "ctx";
+    const lineNumber = side === "old" ? (line.oldNo ?? line.newNo ?? 0) : (line.newNo ?? line.oldNo ?? 0);
+    if (lineNumber <= 0) return null;
+    return { filePath, lineNumber, side, snippet: line.content };
+  }
+
+  function openCommentForLine(index: number): void {
+    const info = lineAnchorInfo(index);
+    if (!info) return;
+    commentComposer = {
+      filePath: info.filePath,
+      startLine: info.lineNumber,
+      endLine: info.lineNumber,
+      side: info.side,
+      snippet: info.snippet,
+    };
+    commentDraftNote = "";
+  }
+
+  function openCommentForSelection(): void {
+    if (selectedLines.size === 0) return;
+    const indices = [...selectedLines].sort((a, b) => a - b);
+    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
+    if (infos.length === 0) return;
+    const first = infos[0];
+    const sameFile = infos.filter((i) => i.filePath === first.filePath);
+    const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
+    const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
+    commentComposer = {
+      filePath: first.filePath,
+      startLine,
+      endLine,
+      side: first.side,
+      snippet: sameFile.map((i) => i.snippet).join("\n"),
+    };
+    commentDraftNote = "";
+  }
+
+  function submitReviewComment(): void {
+    if (!commentComposer || !commentDraftNote.trim()) return;
+    const input: AddReviewCommentInput = {
+      scopeKey: reviewScopeKey,
+      filePath: commentComposer.filePath,
+      startLine: commentComposer.startLine,
+      endLine: commentComposer.endLine,
+      side: commentComposer.side,
+      snippet: commentComposer.snippet,
+      note: commentDraftNote.trim(),
+    };
+    reviewCommentsStore.add(input);
+    commentComposer = null;
+    commentDraftNote = "";
+  }
+
+  function lineCommentCount(index: number): number {
+    if (reviewComments.length === 0) return 0;
+    const info = lineAnchorInfo(index);
+    if (!info) return 0;
+    return reviewComments.filter(
+      (c) =>
+        c.filePath === info.filePath &&
+        c.side === info.side &&
+        info.lineNumber >= c.startLine &&
+        info.lineNumber <= c.endLine,
+    ).length;
+  }
+
+  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+    if (reviewComments.length === 0 || sendingReviewComments) return;
+    sendingReviewComments = true;
+    try {
+      const res = await dispatchReviewCommentsToAgent(
+        reviewComments,
+        {
+          target,
+          checkout: $currentRepoPath ?? undefined,
+          label: changeLabel,
+        },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        toastStore.success(
+          target === "mavi"
+            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
+            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
+        );
+      }
+    } finally {
+      sendingReviewComments = false;
+    }
+  }
+
+  async function openActiveInPreferredEditor(): Promise<void> {
+    const repo = $currentRepoPath;
+    const path = activeViewedPath ?? currentSection?.path ?? currentFilePath;
+    if (!repo || !path) return;
+    let line: number | undefined;
+    if (selectedLines.size > 0) {
+      const firstIdx = Math.min(...selectedLines);
+      const selected = lines[firstIdx];
+      line = selected?.newNo ?? selected?.oldNo;
+    } else if (currentHunk) {
+      line = parseHunkHeaderNumbers(currentHunk.header).new_start;
+    } else {
+      const top = lines[topLineIndex];
+      line = top?.newNo ?? top?.oldNo;
+    }
+    try {
+      await openInPreferredEditor(repo, path, { line: line && line > 0 ? line : undefined });
+    } catch (err) {
+      reportEditorFailure(err);
+    }
+  }
+
+  function stepUnviewed(delta: 1 | -1): void {
+    const entry = stepUnviewedFile(
+      rail,
+      $repoStore.selectedFilePath,
+      $repoStore.selectedIsStaged,
+      viewedFiles,
+      delta,
+    );
+    if (!entry) {
+      toastStore.info("All files in this diff are marked viewed.");
+      return;
+    }
+    openRailEntry(entry);
   }
 
   let canExpandContext = $derived(
@@ -1429,6 +1601,18 @@
    * diff already. Typing targets are excluded so the commit-message box and
    * the search field keep their own arrow behaviour.
    */
+  let bracketPrefix: "[" | "]" | null = null;
+  let bracketTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function setBracketPrefix(prefix: "[" | "]"): void {
+    bracketPrefix = prefix;
+    if (bracketTimer !== null) clearTimeout(bracketTimer);
+    bracketTimer = setTimeout(() => {
+      bracketPrefix = null;
+      bracketTimer = null;
+    }, 800);
+  }
+
   function onWindowKeydown(event: KeyboardEvent): void {
     // A handler nearer the key (the find box, a popover, a dialog) has already
     // answered it; this one is on the window and must not answer it twice.
@@ -1475,6 +1659,40 @@
       event.preventDefault();
       stepSearch(event.shiftKey ? -1 : 1);
       return;
+    }
+    if (!event.metaKey && !event.ctrlKey && !event.altKey && !typing && !onControl && (nothingFocused || inPane)) {
+      if (event.key === "[" || event.key === "]") {
+        setBracketPrefix(event.key);
+        return;
+      }
+      const lower = event.key.toLowerCase();
+      if (lower === "f" && bracketPrefix) {
+        const delta = bracketPrefix === "]" ? 1 : -1;
+        bracketPrefix = null;
+        event.preventDefault();
+        stepUnviewed(delta);
+        return;
+      }
+      bracketPrefix = null;
+      if (lower === "o") {
+        event.preventDefault();
+        void openActiveInPreferredEditor();
+        return;
+      }
+      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked) {
+        event.preventDefault();
+        if (selectedLines.size > 0) void stageSelected(true);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return;
+      }
+      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked) {
+        event.preventDefault();
+        if (selectedLines.size > 0) void stageSelected(false);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return;
+      }
+    } else if (!event.altKey) {
+      bracketPrefix = null;
     }
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
     // ⌥H: the rail's History tab, and back. By physical key: on macOS Option+H
@@ -1785,9 +2003,10 @@
    * Counted over whichever list is on screen, because split rows pair lines
    * and are therefore fewer than the unified lines they came from.
    */
+  let forceWrapOverride = $state(false);
   const wrapAvailable = $derived(renderedRowCount <= WRAP_MAX_LINES);
-  /** Wrapping actually in effect — asked for, and permitted. */
-  const wrapping = $derived(wordWrap && wrapAvailable);
+  /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
+  const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
 
   const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
   const isSingleImageCandidate = $derived(
@@ -1837,6 +2056,8 @@
       dragAnchor = null;
       unifiedScroll = 0;
       splitScroll = 0;
+      forceWrapOverride = false;
+      commentComposer = null;
     });
   });
 
@@ -2259,6 +2480,48 @@
       {#if !showingImage}
         <button
           type="button"
+          onclick={() => void openActiveInPreferredEditor()}
+          disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
+          title="Open in preferred editor (O)"
+          class="gp-btn text-textMuted"
+          data-size="sm"
+          data-testid="diff-open-in-editor"
+          aria-label="Open in preferred editor"
+        >
+          <ExternalLink size={13} />
+          <span class="hidden md:inline">Editor</span>
+        </button>
+
+        {#if reviewComments.length > 0}
+          <button
+            type="button"
+            onclick={() => (commentsDrawerOpen = !commentsDrawerOpen)}
+            aria-pressed={commentsDrawerOpen}
+            class="gp-btn {commentsDrawerOpen ? `${PRESSED} font-semibold` : 'border-accent/35 bg-accent/10 text-accent'}"
+            data-size="sm"
+            data-testid="diff-review-comments-count"
+            title="Show or hide anchored review comments"
+          >
+            <MessageSquare size={13} />
+            <span>{reviewComments.length} comment{reviewComments.length === 1 ? "" : "s"}</span>
+          </button>
+          <button
+            type="button"
+            onclick={() => void sendReviewComments("terminal")}
+            disabled={sendingReviewComments}
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="diff-send-review-comments"
+            title="Format anchored review comments and send to the active agent"
+          >
+            <Send size={13} />
+            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+          </button>
+        {/if}
+
+        <button
+          type="button"
           onclick={() => (syntaxOn = !syntaxOn)}
           aria-pressed={syntaxActive}
           disabled={!syntaxAvailable}
@@ -2275,12 +2538,20 @@
 
         <button
           type="button"
-          onclick={() => (wordWrap = !wordWrap)}
+          onclick={() => {
+            if (!wrapAvailable) {
+              forceWrapOverride = !forceWrapOverride;
+              if (forceWrapOverride) wordWrap = true;
+            } else {
+              wordWrap = !wordWrap;
+            }
+          }}
           aria-pressed={wrapping}
-          disabled={!wrapAvailable}
           title={wrapAvailable
             ? "Wrap long lines"
-            : `Wrapping is unavailable above ${WRAP_MAX_LINES.toLocaleString()} lines — this diff has ${renderedRowCount.toLocaleString()}. Wrapped rows vary in height and cannot be windowed, so the whole diff would render at once.`}
+            : forceWrapOverride
+              ? `Word wrap enabled above ${WRAP_MAX_LINES.toLocaleString()} lines (${renderedRowCount.toLocaleString()} rows) — click to pause`
+              : `Word wrap paused above ${WRAP_MAX_LINES.toLocaleString()} lines (${renderedRowCount.toLocaleString()} rows) — click to enable anyway`}
           class="gp-btn {wrapping ? `${PRESSED} font-semibold` : 'text-textMuted'}"
           data-size="sm"
           aria-label="Toggle word wrap"
@@ -2333,6 +2604,35 @@
       {/if}
     </div>
   </div>
+
+  {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
+    <div
+      class="gp-notice flex shrink-0 items-center justify-between gap-2 font-sans"
+      data-tone="unknown"
+      data-testid="diff-wrap-limit-notice"
+      role="status"
+    >
+      <span>
+        {#if wrapping}
+          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line windowing cap); scrolling renders all rows.
+        {:else}
+          Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()} rows) to keep virtual scrolling fast.
+        {/if}
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-testid="diff-wrap-override-btn"
+        onclick={() => {
+          forceWrapOverride = !forceWrapOverride;
+          if (forceWrapOverride) wordWrap = true;
+        }}
+      >
+        {wrapping ? "Pause wrap" : "Enable wrap anyway"}
+      </button>
+    </div>
+  {/if}
 
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
@@ -2394,6 +2694,9 @@
         comparing={comparingLabel}
         onExitCompare={exitCompare}
         previewMarkers={$previewMarkers}
+        viewedPaths={viewedFiles}
+        bind:collapseViewed
+        commentCounts={reviewCommentsByFile}
         onOpen={openRailEntry}
         onCollapse={() => (railOpen = false)}
         width={railWidth}
@@ -2603,8 +2906,130 @@
     </div>
   </div>
 
+  <!-- Anchored comment composer -->
+  {#if commentComposer}
+    <div
+      class="shrink-0 bg-surface px-3 py-2.5 font-sans text-xs space-y-2"
+      data-testid="diff-comment-composer"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-meta text-accent">
+          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine > commentComposer.startLine ? `-${commentComposer.endLine}` : ""}
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          onclick={() => (commentComposer = null)}
+        >
+          Cancel
+        </button>
+      </div>
+      {#if commentComposer.snippet}
+        <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
+      {/if}
+      <textarea
+        class="gp-field-multi w-full min-h-14 font-sans text-xs"
+        placeholder="Write review feedback for the agent…"
+        aria-label={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
+        bind:value={commentDraftNote}
+        onkeydown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            submitReviewComment();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            commentComposer = null;
+          }
+        }}
+      ></textarea>
+      <div class="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={!commentDraftNote.trim()}
+          data-testid="diff-comment-submit"
+          onclick={submitReviewComment}
+        >
+          Add comment
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Review comments drawer across files -->
+  {#if commentsDrawerOpen && reviewComments.length > 0}
+    <div
+      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
+      data-testid="diff-review-comments-drawer"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold text-textPrimary">
+          Anchored review comments ({reviewComments.length})
+        </span>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={sendingReviewComments}
+            onclick={() => void sendReviewComments("terminal")}
+          >
+            <Send size={12} />
+            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingReviewComments}
+            data-testid="diff-send-review-comments-mavi"
+            onclick={() => void sendReviewComments("mavi")}
+          >
+            Send to Mavi
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={() => {
+              reviewCommentsStore.clearScope(reviewScopeKey);
+              commentsDrawerOpen = false;
+            }}
+          >
+            Clear all
+          </button>
+        </div>
+      </div>
+      {#each reviewComments as comment (comment.id)}
+        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
+          <div class="min-w-0 flex-1">
+            <div class="font-mono text-micro text-accent">
+              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+            </div>
+            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+          </div>
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+            data-size="sm"
+            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
+            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+          >
+            <Trash2 size={11} />
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   <!-- Selection bar: only the action that applies to this side of the index. -->
-  {#if isWorkingTreeFile && selectedLines.size > 0}
+  {#if selectedLines.size > 0 && (isWorkingTreeFile || !showingImage)}
     <div
       class="flex shrink-0 items-center justify-between bg-surface p-2.5 font-sans text-xs shadow-pop"
     >
@@ -2615,20 +3040,33 @@
         <button onclick={() => (selectedLines = new Set())} class="gp-btn" data-size="sm">
           Clear
         </button>
+        <button
+          type="button"
+          onclick={openCommentForSelection}
+          class="gp-btn"
+          data-size="sm"
+          data-testid="diff-selection-comment-btn"
+          title="Add an anchored review comment for the selected lines"
+        >
+          <MessageSquarePlus size={12} />
+          <span>Comment</span>
+        </button>
         <button onclick={copySelectedLines} class="gp-btn" data-size="sm" title="Copy the selected lines without their diff markers">
           <Copy size={12} />
           <span>Copy</span>
         </button>
-        {#if isStaged}
-          <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
-            <Check size={12} />
-            <span>Unstage selected ({selectedLines.size})</span>
-          </button>
-        {:else}
-          <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
-            <Check size={12} />
-            <span>Stage selected ({selectedLines.size})</span>
-          </button>
+        {#if isWorkingTreeFile}
+          {#if isStaged}
+            <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+              <Check size={12} />
+              <span>Unstage selected ({selectedLines.size})</span>
+            </button>
+          {:else}
+            <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+              <Check size={12} />
+              <span>Stage selected ({selectedLines.size})</span>
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -2694,7 +3132,7 @@
             ? "bg-warn/10"
             : ""}
   <div
-    class="flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
+    class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
       : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
     style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
@@ -2715,6 +3153,29 @@
           {:else}
             <span class="w-3.5 shrink-0"></span>
           {/if}
+        {/if}
+        {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
+          {@const rowComments = lineCommentCount(index)}
+          <button
+            type="button"
+            onclick={(e) => {
+              e.stopPropagation();
+              openCommentForLine(index);
+            }}
+            onpointerdown={(e) => e.stopPropagation()}
+            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+              ? 'bg-accent/20 text-accent opacity-100'
+              : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
+            data-testid="diff-line-comment-btn"
+            aria-label="Add review comment on line"
+            title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
+          >
+            {#if rowComments > 0}
+              <span class="font-mono text-micro leading-none">{rowComments}</span>
+            {:else}
+              <MessageSquarePlus size={10} />
+            {/if}
+          </button>
         {/if}
         <span
           class="shrink-0 text-right text-micro tabular-nums text-faint"
@@ -2851,7 +3312,7 @@
           ? "bg-danger/15"
           : ""}
   <div
-    class="flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
+    class="group/diffrow flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
       : ''}"
     role="presentation"
@@ -2866,6 +3327,28 @@
         {:else}
           <span class="w-3.5 shrink-0"></span>
         {/if}
+      {/if}
+      {#if line && (line.type === "add" || line.type === "del" || line.type === "ctx") && index >= 0}
+        {@const rowComments = lineCommentCount(index)}
+        <button
+          type="button"
+          onclick={(e) => {
+            e.stopPropagation();
+            openCommentForLine(index);
+          }}
+          onpointerdown={(e) => e.stopPropagation()}
+          class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+            ? 'bg-accent/20 text-accent opacity-100'
+            : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
+          aria-label="Add review comment on line"
+          title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
+        >
+          {#if rowComments > 0}
+            <span class="font-mono text-micro leading-none">{rowComments}</span>
+          {:else}
+            <MessageSquarePlus size={10} />
+          {/if}
+        </button>
       {/if}
       <span
         class="shrink-0 text-right text-micro tabular-nums text-faint"

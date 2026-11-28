@@ -1,4 +1,6 @@
 <script module lang="ts">
+  export type BisectVerdict = "good" | "bad" | "skip";
+
   /**
    * Two-stage confirm for the actions that throw work away.
    *
@@ -14,10 +16,13 @@
 </script>
 
 <script lang="ts">
+  import { get } from "svelte/store";
   import { keyedList } from "../ui/eachKeys";
   import { describeFailure } from "../ui/copy/describeFailure";
+  import { invoke } from "../ipc/invoke";
   import { repoStore } from "../stores/repoStore";
   import { toastStore } from "../stores/toastStore";
+  import { runPassed, type TerminalRunResult } from "../terminal/runResult";
   import {
     actionConsequence,
     actionLabel,
@@ -30,6 +35,24 @@
   } from "../repos/operation";
   import { AlertTriangle, GitMerge, HelpCircle, Loader2 } from "@lucide/svelte";
 
+  async function defaultRunBisect(verdict: BisectVerdict): Promise<{ ok: boolean; output?: string; error?: string }> {
+    const repoPath = get(repoStore).currentPath;
+    if (!repoPath) return { ok: false, error: "No repository is open." };
+    try {
+      const res = await invoke<TerminalRunResult>("cmd_terminal_run", {
+        repoPath,
+        args: ["git", "bisect", verdict],
+      });
+      if (!runPassed(res)) {
+        return { ok: false, error: (res.stderr_tail || res.stdout_tail || `git bisect ${verdict} failed`).trim() };
+      }
+      await repoStore.refresh(repoPath);
+      return { ok: true, output: (res.stdout_tail || res.stderr_tail || "").trim() };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
   // Named `operationState`, not `state`: a prop called `state` shadows the
   // `$state` rune inside the same module and silently turns every reactive
   // declaration below into a store subscription.
@@ -37,12 +60,17 @@
     operationState,
     /** Injected in tests; defaults to the real store action. */
     run = (action: OperationAction) => repoStore.operationAction(action),
+    /** Injected in tests; defaults to running `git bisect <verdict>` via `cmd_terminal_run`. */
+    runBisect = defaultRunBisect,
   }: {
     operationState: OperationState;
     run?: (action: OperationAction) => Promise<{ ok: boolean; error?: string }>;
+    runBisect?: (verdict: BisectVerdict) => Promise<{ ok: boolean; output?: string; error?: string }>;
   } = $props();
 
   let busy = $state<OperationAction | null>(null);
+  let bisectBusy = $state<BisectVerdict | null>(null);
+  let bisectMessage = $state<string | null>(null);
   let armed = $state<OperationAction | null>(null);
   let failure = $state<string | null>(null);
 
@@ -65,7 +93,7 @@
   });
 
   async function activate(action: OperationAction) {
-    if (busy) return;
+    if (busy || bisectBusy) return;
     if (isDestructive(action) && armed !== action) {
       armed = action;
       return;
@@ -84,6 +112,27 @@
       // Always released: a stuck spinner would leave the only escape from a
       // parked repository permanently disabled.
       busy = null;
+    }
+  }
+
+  async function markBisect(verdict: BisectVerdict) {
+    if (busy || bisectBusy) return;
+    armed = null;
+    bisectBusy = verdict;
+    failure = null;
+    bisectMessage = null;
+    try {
+      const outcome = await runBisect(verdict);
+      if (!outcome.ok) {
+        const copy = describeFailure({ verb: "step", object: `bisect (${verdict})` }, outcome.error);
+        failure = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+        toastStore.error(failure);
+      } else if (outcome.output) {
+        bisectMessage = outcome.output;
+        toastStore.info(outcome.output.split(/\r?\n/)[0]);
+      }
+    } finally {
+      bisectBusy = null;
     }
   }
 </script>
@@ -148,18 +197,62 @@
           </ul>
         {/if}
 
+        {#if bisectMessage}
+          <pre class="mt-1.5 max-h-24 overflow-auto rounded border border-edge bg-background/70 px-2 py-1 font-mono text-micro text-textPrimary whitespace-pre-wrap" data-testid="bisect-output">{bisectMessage}</pre>
+        {/if}
+
         {#if failure}
           <p class="mt-1.5 text-meta leading-relaxed text-danger">{failure}</p>
         {/if}
 
         <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+          {#if operation.kind === "Bisect"}
+            <button
+              type="button"
+              onclick={() => void markBisect("good")}
+              disabled={busy !== null || bisectBusy !== null}
+              data-testid="bisect-good"
+              title="Mark current commit as good (git bisect good)"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="primary"
+            >
+              {#if bisectBusy === "good"}<Loader2 size={11} class="animate-spin" />{/if}
+              <span>Good</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => void markBisect("bad")}
+              disabled={busy !== null || bisectBusy !== null}
+              data-testid="bisect-bad"
+              title="Mark current commit as bad (git bisect bad)"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="danger"
+            >
+              {#if bisectBusy === "bad"}<Loader2 size={11} class="animate-spin" />{/if}
+              <span>Bad</span>
+            </button>
+            <button
+              type="button"
+              onclick={() => void markBisect("skip")}
+              disabled={busy !== null || bisectBusy !== null}
+              data-testid="bisect-skip"
+              title="Skip untestable commit (git bisect skip)"
+              class="gp-btn"
+              data-size="sm"
+            >
+              {#if bisectBusy === "skip"}<Loader2 size={11} class="animate-spin" />{/if}
+              <span>Skip</span>
+            </button>
+          {/if}
           {#each actions as action (action)}
             {@const label = actionLabel(operation.kind, action)}
             {@const isArmed = armed === action}
             <button
               type="button"
               onclick={() => activate(action)}
-              disabled={busy !== null}
+              disabled={busy !== null || bisectBusy !== null}
               title={actionConsequence(operation.kind, action)}
               aria-label={armedLabel(label, isArmed)}
               class="gp-btn"

@@ -19,7 +19,10 @@
     CheckCircle2,
     GitMerge,
     HelpCircle,
+    Bell,
+    BellOff,
   } from "@lucide/svelte";
+  import { notificationRoutingStore } from "../notifications/routing";
   import { tabMarker, tabTooltip } from "../repos/operation";
   import { describeWatch, watchMarker } from "../repos/watchState";
   import { RadioTower } from "@lucide/svelte";
@@ -320,6 +323,22 @@
        the minimal bar too: a failing policy gate is not an ambient readout.
        Its menu opens upward, since below is off the bottom of the window. -->
   <div class="flex items-center gap-3">
+    <button
+      type="button"
+      onclick={() => notificationRoutingStore.toggleFocusDnd()}
+      aria-pressed={$notificationRoutingStore.focusDnd}
+      data-testid="statusbar-dnd-toggle"
+      class="inline-flex items-center gap-1 transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
+      title={$notificationRoutingStore.focusDnd ? "Focus / DND active — click to resume notifications" : "Enable Focus / Do Not Disturb mode"}
+    >
+      {#if $notificationRoutingStore.focusDnd}
+        <BellOff size={11} class="shrink-0" />
+        <span class="hidden md:inline">DND</span>
+      {:else}
+        <Bell size={11} class="shrink-0" />
+      {/if}
+    </button>
+
     {#if detail === "full"}
     <button
       type="button"
