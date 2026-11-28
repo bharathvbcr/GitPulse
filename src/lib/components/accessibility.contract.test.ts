@@ -47,12 +47,14 @@ describe("segmented-control semantics", () => {
   });
 
   it("announces dock sections as a pressed-button group", () => {
-    // The Dock's section switcher (Shell / Agents / Files / Console) replaced
-    // the two-mode switcher. Still a pressed-button group, never a tablist:
-    // the session strip below it is already the tablist.
+    // The Dock's section switcher (Shell / Agents / Console, then the Explorer
+    // toggle) replaced the two-mode switcher. Still a pressed-button group,
+    // never a tablist: the session strip below it is already the tablist.
     const text = source("DockHeader.svelte");
-    expect(text).toContain('class="gp-segmented shrink-0" role="group" aria-label="Dock section"');
-    expect(text).toContain("aria-pressed={section === entry.id}");
+    expect(text).toContain('role="group" aria-label="Dock section"');
+    expect(text).toContain('<div class="gp-segmented shrink-0">');
+    expect(text).toContain("aria-pressed={pressed(entry.id)}");
+    expect(text).toContain('return id === "files" ? explorerOpen : section === id;');
     expect(text).not.toContain('role="tablist"');
     expect(source("TerminalPanel.svelte")).not.toContain('role="tablist" aria-label="Dock section"');
   });

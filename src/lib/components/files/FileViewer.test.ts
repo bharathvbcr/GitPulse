@@ -383,6 +383,11 @@ describe("FileViewer", () => {
     expect(source).toContain("explorerRequested: effectiveExplorerOpen");
   });
 
+  it("also yields to a dock rail showing this checkout, and only this checkout (sidebar > dock > page)", () => {
+    expect(source).toContain("$dockExplorerRepos.some((checkout) =>");
+    expect(source).toContain("const outerExplorerDocked = $derived($sidebarExplorerDocked || dockShowsThisTree);");
+  });
+
   it("exits Blame lens once per HTML preview or split open request nonce without locking Blame out", () => {
     expect(source).toContain("htmlViewModeRequest");
     expect(source).toContain("matchHtmlViewMode(req, repo, path)");

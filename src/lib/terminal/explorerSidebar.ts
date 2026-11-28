@@ -111,3 +111,26 @@ export function createTerminalExplorerSidebarStore(
 }
 
 export const terminalExplorerSidebar = createTerminalExplorerSidebarStore();
+
+/**
+ * Which checkout the dock's rail shows. A tree the sidebar moved here
+ * (`pin`) wins over the active tab's checkout, so "Move Explorer to the dock"
+ * shows the tree that was moved even when the dock's active tab is hosted in
+ * another worktree. `tabCheckout` is the same checkout spelled the way tabs
+ * store it: `undefined` for the panel's own repository.
+ */
+export function resolveDockRail(opts: {
+  pin: string | null;
+  activeCheckout: string | null | undefined;
+  repoPath: string | null;
+  same: (a: string, b: string) => boolean;
+}): { path: string | null; tabCheckout: string | undefined } {
+  const path = opts.pin ?? (opts.activeCheckout || null) ?? opts.repoPath;
+  const tabCheckout = path && opts.repoPath && !opts.same(path, opts.repoPath) ? path : undefined;
+  return { path, tabCheckout };
+}
+
+/** A moved tree stays pinned until the rail is closed or another tab is picked. */
+export function keepsRailPin(opts: { open: boolean; activeId: string | null; pinnedFor: string | null }): boolean {
+  return opts.open && opts.activeId === opts.pinnedFor;
+}

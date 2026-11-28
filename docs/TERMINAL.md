@@ -1,11 +1,14 @@
 # Terminal
 
-The **Dock** is the panel beneath the active view. It has four sections: **Shell**,
-**Agents**, **Files** and **Console**. Toggle it with **Ctrl+`** (⌃` on macOS) and
-switch sections with **⌥⇧⌘1–4** (**Ctrl+Alt+Shift+1–4** on Windows and Linux). Each
-session inside the Dock is a terminal, and the rest of this page is about those.
+The **Dock** is the panel beneath the active view. **Shell** is its workspace,
+**Agents** and **Console** are lenses that take Shell's place, and **Explorer** is a
+toggle for the file tree beside Shell's panes. Toggle the dock with **Ctrl+`** (⌃` on
+macOS) and use **⌥⇧⌘1–4** (**Ctrl+Alt+Shift+1–4** on Windows and Linux) for Shell,
+Agents, Explorer and Console. Each session inside the Dock is a terminal, and the rest
+of this page is about those.
 
-Open the dock with **Ctrl+`**. Its header is one row: the section switcher and
+Open the dock with **Ctrl+`**. Its header is one row: the Shell / Agents / Console
+track, the Explorer toggle beside it, and
 the checkout on the left (with a single status chip when the checkout has
 conflicts or cross-worktree collisions), and **Find**, **⋯ Dock options**,
 **Expand** and **Hide** on the right. Less frequent actions — clear scrollback,
@@ -15,9 +18,14 @@ all sessions, float or dock, tab options, find a session — live under **⋯**.
   every split.
 - **Agents** — agent sessions here and in other repositories, launchers for new
   agents and *Follow edits*. Picking one opens it in Shell.
-- **Files** — the Explorer beside your sessions; clicked files open as a tab, a
-  split, or in the Code view.
-- **Console** — single commands with capped output and per-run policy verdicts.
+- **Explorer** — not a place but a toggle: it shows or hides the file tree beside
+  Shell's panes (from Agents or Console it brings Shell forward first). Clicked files
+  open as a tab, a split, or in the Code view. There is one file tree per checkout:
+  while the sidebar's Explorer shows the same checkout, the dock's Explorer takes you
+  to that tree instead of opening a second one, and the sidebar's **Move Explorer to
+  the dock** button moves the tree here.
+- **Console** — single commands with capped output and per-run policy verdicts. It is
+  not a terminal: use Shell for an interactive session.
 
 The dock remembers the last section you used.
 

@@ -885,8 +885,9 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
       ...mod.LAUNCHERS.map((l) => l.kind),
       "file",
     ]);
+    // "Files" is a tab of opened files; "Explorer" names only the file tree.
     expect(mod.dockTabTypesFor(true).find((t: { kind: string }) => t.kind === "file")?.label).toBe(
-      "Explorer",
+      "Files",
     );
     expect(mod.offeredDockTabKind("file", false)).toBe("file");
     expect(mod.offeredDockTabKind("browser", false)).toBe("shell");

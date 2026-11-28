@@ -21,9 +21,12 @@ function tagWith(source: string, anchor: string): string {
 const BARS: ReadonlyArray<readonly [file: string, anchors: readonly string[]]> = [
   ["../components/files/FileTreePanel.svelte", [
     "flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none",
-    'shrink-0 h-9" data-tip-place',
+    'relative shrink-0" data-tip-place',
+    "data-explorer-title-row",
+    "data-explorer-toolbar-row",
     "overscroll-contain space-y-1.5",
   ]],
+  ["../components/files/ExplorerOpenTarget.svelte", ["data-explorer-open-target"]],
   ["../components/ContentSearch.svelte", ["data-content-search", "gp-section-edge flex flex-col gap-1.5 shrink-0"]],
   ["../components/FileViewer.svelte", ["data-file-path-strip"]],
   ["../components/files/CodeViewer.svelte", [
