@@ -63,6 +63,11 @@ case "$cmd" in
     exit 1
     ;;
   list-sessions)
+    # A test makes tmux fail to connect by writing the message it prints.
+    if [ -f "$HOME/.fake-tmux-error" ]; then
+      cat "$HOME/.fake-tmux-error" >&2
+      exit 1
+    fi
     found=0
     for f in "$state"/*.pid; do
       [ -e "$f" ] || continue

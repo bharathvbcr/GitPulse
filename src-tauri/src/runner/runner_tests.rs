@@ -2766,3 +2766,54 @@ fn registry_tolerates_unknown_launcher_per_session() {
     std::fs::write(&path, future.to_string()).unwrap();
     assert!(registry::load(Some(&path)).is_err());
 }
+
+/// Spec 004 US1: only "no server running" means the runner holds no sessions.
+/// A tmux that cannot connect for another reason (a socket it may not open) is a
+/// check that could not run: no miss is recorded, so the session is never ended
+/// by it; and a session an earlier build wrongly ended is revived when tmux
+/// lists it again.
+#[test]
+fn tmux_permission_denied_is_not_no_sessions() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "1111111111111111";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    w.make_live("mini", sid);
+    let error_file = w.home("mini").join(".fake-tmux-error");
+    std::fs::create_dir_all(w.home("mini")).unwrap();
+    std::fs::write(
+        &error_file,
+        "error connecting to /tmp/tmux-501/gitpulse (Permission denied)\n",
+    )
+    .unwrap();
+
+    w.advance(5 * 60_000);
+    for _ in 0..5 {
+        w.advance(60_000);
+        let listed = w.service.sessions(None).unwrap();
+        assert_eq!(listed[0].liveness, "unknown", "could not check is not a miss");
+    }
+    assert_eq!(w.session_state(sid), Some(SessionState::Active));
+    assert_eq!(w.registry().runners[0].sessions[0].missed, 0);
+
+    // The same words with "no server running" are a real answer: no sessions.
+    std::fs::write(
+        &error_file,
+        "no server running on /tmp/tmux-501/gitpulse\n",
+    )
+    .unwrap();
+    for _ in 0..4 {
+        w.advance(60_000);
+        w.service.sessions(None).unwrap();
+    }
+    assert_eq!(w.session_state(sid), Some(SessionState::Ended));
+    assert_eq!(w.registry().runners[0].sessions[0].missed, 3);
+
+    // tmux lists it again: it was running all along, so it is not ended.
+    std::fs::remove_file(&error_file).unwrap();
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(listed[0].liveness, "live");
+    assert_eq!(w.session_state(sid), Some(SessionState::Active));
+    assert_eq!(w.registry().runners[0].sessions[0].missed, 0);
+}

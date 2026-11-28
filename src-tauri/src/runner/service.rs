@@ -353,6 +353,12 @@ fn record_miss(session: &mut Session, now: i64, being_started: bool) {
     }
 }
 
+/// Whether `session` is ended because enough looks failed to find it, as
+/// opposed to a stop that succeeded (which leaves no misses behind).
+fn ended_by_misses(session: &Session) -> bool {
+    session.state == SessionState::Ended && session.missed >= MISSES_TO_END
+}
+
 /// The runner listed `session`: the misses start again from none.
 fn record_seen(session: &mut Session) {
     session.missed = 0;
@@ -1607,10 +1613,13 @@ impl RunnerService {
         let Some(tools) = runner.tools.clone() else {
             return Ok(None);
         };
+        // An ended session is asked about again only when it was ended by
+        // misses (its count says so): a check that wrongly said "gone" is undone
+        // when tmux lists it, and one that was stopped is never asked.
         let open = runner
             .sessions
             .iter()
-            .any(|s| s.state != SessionState::Ended);
+            .any(|s| s.state != SessionState::Ended || ended_by_misses(s));
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
@@ -1624,7 +1633,14 @@ impl RunnerService {
                 for session in &mut runner.sessions {
                     let being_started = holds(&self.shared.starting, &session.id);
                     if live.contains(&session.id) {
+                        let revived = ended_by_misses(session);
                         record_seen(session);
+                        if revived {
+                            // It was running all along: the misses that ended
+                            // it were wrong, so it is open again.
+                            session.state = SessionState::Active;
+                            session.active_since.get_or_insert(now);
+                        }
                         // Listed while no start here is running for it: a
                         // start that died after its tab made the session. The
                         // runner's word is the proof the first tab would give.
@@ -2977,11 +2993,16 @@ fn ended_session() -> RunnerError {
     .into()
 }
 
+/// Whether tmux's stderr says there is no tmux server, which is the answer
+/// "this runner holds no sessions". tmux also fails with `error connecting to
+/// <socket> (<reason>)`: only a socket that is not there (`No such file or
+/// directory`) is the same answer. Any other reason (`Permission denied`, a
+/// socket that is not a socket) means tmux could not be asked, which says
+/// nothing about the sessions and must never be counted as their absence.
 fn no_tmux_server(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
-    lower.contains("no server running")
-        || lower.contains("error connecting to")
-        || lower.contains("no sessions")
+    lower.contains("no server running on")
+        || (lower.contains("error connecting to") && lower.contains("(no such file or directory)"))
 }
 
 /// A failed git transfer over ssh, mapped to the code that names why.
