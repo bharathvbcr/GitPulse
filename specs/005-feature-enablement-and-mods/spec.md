@@ -1,6 +1,6 @@
 # Feature: 005 - Feature Enablement, Finer Visibility & Mods
 
-> **Status (2026-11-28)**: Specified from the customizability audit of the same date. A peer session (`claude:customizability-coord`) relayed an owner answer giving feature enablement to the mods lane (`feat/customizability-and-mods`). The answer is unconfirmed in this lane's session and awaits the owner. As of 20:53Z that lane's `src/lib/views/capabilities.ts` still uses ids outside this spec and keeps the disabled set in webview `localStorage` only. The Phase 1 implementation on `feat/feature-enablement` (a374f24bc frontend, a259502f0 Rust) is **parked** as a reference. It is not landed, and its full gate was not run. `bg:verification-sweep` was dropped from Phase 1, because cards awaiting verification cannot yet say the sweep is off. Canonical owner: **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).
+> **Status (2026-11-28)**: Specified from the customizability audit of the same date. A peer session (`claude:customizability-coord`) relayed an owner answer giving feature enablement to the mods lane (`feat/customizability-and-mods`). The answer is unconfirmed in this lane's session and awaits the owner. That lane committed 49e3aa73d (14:42 -0700). Its `src/lib/views/capabilities.ts` still uses ids outside this spec (for example `section:history:suspects`, `bg:verification-sweep`, `manvi`). It keeps the disabled set in the webview's `interfaceStore` `localStorage`, adds no `features` block to `tools.json`, and no Rust worker reads its `bg:*` ids. The Phase 1 implementation on `feat/feature-enablement` (a374f24bc frontend, a259502f0 Rust) is **parked** as a reference. It is not landed, and its full gate was not run. `bg:verification-sweep` was dropped from Phase 1, because cards awaiting verification cannot yet say the sweep is off. Canonical owner: **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).
 
 ## 1. Problem Statement & Motivation
 
@@ -23,7 +23,7 @@ Three failures follow if nothing changes:
 
 | Boundary | Surfaces & Responsibilities | Source of Truth |
 | --- | --- | --- |
-| **Owns** | The `features` block of `tools.json` and its lenient reader (`src-tauri/src/tool_config.rs`). `cmd_features` / `cmd_features_save`. Rust enforcement of `bg:*` ids in `workbench/ci_watch.rs`, `workbench/verification_driver.rs` and `devmap/live.rs`. The `features` field of `waylode_status`. The TypeScript feature catalog derived from `VIEW_REGISTRY` (`src/lib/features/`), the pure clamp that maps a disabled view or section to an enabled one, the Settings → Features section, and the door filters (palette, native menu state, header, section bar, shortcut rows, tray, product tour). | `/Users/bharath/Code/devtools/GitPulse` |
+| **Owns** | The `features` block of `tools.json` and its lenient reader (`src-tauri/src/tool_config.rs`). `cmd_features` / `cmd_features_save`. Rust enforcement of `bg:*` ids in `workbench/ci_watch.rs` and `devmap/live.rs` (`workbench/verification_driver.rs` is deferred with `bg:verification-sweep`). The `features` field of `waylode_status`. The TypeScript feature catalog derived from `VIEW_REGISTRY` (`src/lib/features/`), the pure clamp that maps a disabled view or section to an enabled one, the Settings → Features section, and the door filters (palette, native menu state, header, section bar, shortcut rows, tray, product tour). | `/Users/bharath/Code/devtools/GitPulse` |
 | **Delegates To** | Paid and hosted capabilities → the edition gate of spec 003 (`src-tauri/src/remote/config.rs`). Enablement can only narrow what that gate allows; it never grants. Repository authorization → the guarded Git commands and repository trust. Policy decisions → **Manvi**. | spec 003, `Manvi` |
 | **Non-Goals / Forbidden Overlaps** | Never let enablement widen a capability, open a socket, or touch the Keychain. Never make Work → Overview, the minimal status-bar alert strip, Settings or the command palette disableable. Never auto-convert `hiddenViews` into disabled features. Never expose a feature write path over MCP. Never run mod code in the `main` webview (Phase 3 and 4). | `data-model.md`, `research.md` |
 
@@ -130,7 +130,7 @@ So that Waylode can grow surfaces it does not ship. This runs only in a separate
 ## 4. Success Metrics & Testability Criteria
 
 - **SC-001**: For each disabled view and section, the palette item carries `disabledReason`, `MenuState.enabled` lacks its menu id, the header and shortcut rows omit it, and `clampView` maps it away. One table-driven vitest over every catalog id passes.
-- **SC-002**: With `bg:ci-watch` or `bg:verification-sweep` disabled, a Rust unit test shows the loop's sweep is not called. With `bg:devmap-live-refresh` disabled, `start_refresh` returns `skip_disabled` without starting a build.
+- **SC-002**: With `bg:ci-watch` disabled, a Rust unit test shows the loop's sweep is not called. With `bg:devmap-live-refresh` disabled, `start_refresh` returns `skip_disabled` without starting a build.
 - **SC-003**: Every surface that reports a disabled worker's health says "turned off", never "healthy".
 - **SC-004**: A malformed `features` block leaves every other `tools.json` field readable; a save while it is unreadable is refused and the raw block survives (Rust unit tests).
 - **SC-005**: The parity test fails when the Rust `KNOWN_BACKGROUND_FEATURES` and the TS background catalog differ in either direction.
@@ -145,6 +145,6 @@ So that Waylode can grow surfaces it does not ship. This runs only in a separate
 - **Excluded from Phase 1:**
   - Moving `autoScanGithubAlerts`, `autoRunCoverage` and `checkForUpdates` into `tools.json`. They already stop their requests when off, because the webview starts those jobs. Moving them is a follow-up for agent visibility. The GitHub alert scan additionally requires `section:insights:health` to be enabled.
   - Per-repository enablement.
-- **Verification sweep:** if the cards awaiting verification cannot show "turned off" with a small change, `bg:verification-sweep` ships in a later lane and Phase 1 says so.
+- **Verification sweep (deferred):** `bg:verification-sweep` is not in Phase 1. The driver settles held done claims without a visible trace, so switching it off would leave cards waiting for verification with no sign of why. It ships in a later lane, once those cards can say "turned off".
 - **Open question:** should Phase 3 mods carry a signature, or only an exact-content hash approved per install? Phase 3 starts with the hash, as `worktree_hooks.rs` does.
 - **Security impact (Phase 1):** two new webview commands read and write the user's own preference in `tools.json`, granted to the `main` window only. MCP gains one read-only field. Enablement only narrows behaviour, and no access widens.
