@@ -59,12 +59,36 @@ const REMEMBERED_EXITS: usize = 1024;
 /// read. The reply normally follows within milliseconds; a host that never
 /// answers is not vouched for past this, though the call waits `SPAWN_DEADLINE`.
 const STARTING_GRACE: Duration = Duration::from_secs(1);
-/// The waits before each reconnect attempt after a connection is lost.
-const RECONNECT_DELAYS: [Duration; 3] = [
+/// Base waits before each reconnect attempt after a connection is lost
+/// (exponential backoff totaling ~30s before jitter so a macOS sleep/wake
+/// cycle does not permanently drop terminal vouching).
+const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::ZERO,
+    Duration::from_millis(500),
     Duration::from_secs(1),
-    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
 ];
+
+/// Bounded +/-20% jitter applied to non-zero reconnect delays.
+fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    // Deterministic mix of subsec nanos and attempt index in [800, 1200] permille.
+    let mixed = nanos ^ ((attempt as u32).wrapping_mul(2_654_435_761));
+    let permille = 800 + u64::from(mixed % 401);
+    let ms = (base.as_millis() as u64)
+        .saturating_mul(permille)
+        .saturating_div(1000)
+        .max(1);
+    Duration::from_millis(ms)
+}
 /// The waits before each attempt to adopt again after a listing failed.
 const ADOPTION_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -615,10 +639,7 @@ impl HostClient {
         let after: Vec<_> = before
             .into_iter()
             .filter_map(|report| {
-                let dir = report
-                    .socket
-                    .parent()
-                    .unwrap_or(&self.inner.config.dir);
+                let dir = report.socket.parent().unwrap_or(&self.inner.config.dir);
                 let status = report
                     .status
                     .after_rescan(super::legacy::inspect(dir, report.protocol))?;
@@ -663,7 +684,10 @@ impl HostClient {
                 .and_then(|mut host| host.kill(session))
             {
                 Ok(()) => return Ok(()),
-                Err(err @ (super::legacy::LegacyError::Host(_) | super::legacy::LegacyError::Unreachable(_))) => {
+                Err(
+                    err @ (super::legacy::LegacyError::Host(_)
+                    | super::legacy::LegacyError::Unreachable(_)),
+                ) => {
                     last_err = Some(err);
                 }
                 Err(err) => return Err(err),
@@ -690,7 +714,10 @@ impl HostClient {
                 .and_then(|mut host| host.transcript_tail(session, max_bytes, redact))
             {
                 Ok(read) => return Ok(read),
-                Err(err @ (super::legacy::LegacyError::Host(_) | super::legacy::LegacyError::Unreachable(_))) => {
+                Err(
+                    err @ (super::legacy::LegacyError::Host(_)
+                    | super::legacy::LegacyError::Unreachable(_)),
+                ) => {
                     last_err = Some(err);
                 }
                 Err(err) => return Err(err),
@@ -1998,11 +2025,13 @@ impl Inner {
     /// One attempt after each of `delays`, until one connects and adopts.
     /// `retry`: an attempt whose listing fails starts the adoption retry.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
-        for delay in delays {
-            if !delay.is_zero() {
-                std::thread::sleep(*delay);
-            }
-            if self.leaving.load(Ordering::Acquire) {
+        for (attempt, delay) in delays.iter().enumerate() {
+            let wait = if retry {
+                jittered_reconnect_delay(*delay, attempt)
+            } else {
+                *delay
+            };
+            if !self.sleep_unless_leaving(wait) {
                 return;
             }
             match self.connect(retry) {
@@ -2011,6 +2040,29 @@ impl Inner {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+    }
+
+    /// Sleeps for `total` in short slices so app quit (`leaving`) exits
+    /// promptly instead of blocking on a long wake backoff. Returns `false` if
+    /// `leaving` was set.
+    fn sleep_unless_leaving(&self, total: Duration) -> bool {
+        if self.leaving.load(Ordering::Acquire) {
+            return false;
+        }
+        if total.is_zero() {
+            return true;
+        }
+        let until = Instant::now() + total;
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return false;
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
         }
     }
 
@@ -2384,3 +2436,143 @@ mod tests;
 #[cfg(test)]
 #[path = "client_adversarial_tests.rs"]
 mod adversarial;
+
+#[cfg(test)]
+mod reconnect_tests {
+    use super::*;
+    use crate::terminal::host::proto::{decode, read_frame, write_frame};
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn reconnect_delays_span_wake_window_with_bounded_jitter() {
+        let base_total: Duration = RECONNECT_DELAYS.iter().copied().sum();
+        assert!(
+            base_total >= Duration::from_secs(25) && base_total <= Duration::from_secs(35),
+            "expected ~30s total wake backoff, got {base_total:?}"
+        );
+        assert_eq!(jittered_reconnect_delay(Duration::ZERO, 0), Duration::ZERO);
+        for (attempt, base) in RECONNECT_DELAYS.iter().enumerate().skip(1) {
+            let jittered = jittered_reconnect_delay(*base, attempt);
+            let min = Duration::from_millis((base.as_millis() as u64 * 800) / 1000);
+            let max = Duration::from_millis((base.as_millis() as u64 * 1200) / 1000);
+            assert!(
+                jittered >= min && jittered <= max,
+                "attempt {attempt}: {jittered:?} not in [{min:?}, {max:?}]"
+            );
+        }
+    }
+
+    #[test]
+    fn temporary_outage_past_old_2s_window_reconnects_and_revouches() {
+        let dir = tempfile::Builder::new()
+            .prefix("wr")
+            .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+            .unwrap();
+        let socket = dir.path().join(super::super::socket_name(PROTOCOL));
+        let stop = Arc::new(AtomicBool::new(false));
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let writers: Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>> = Arc::default();
+
+        let bind_and_serve =
+            |socket_path: &std::path::Path,
+             stop: &Arc<AtomicBool>,
+             accepts: &Arc<AtomicUsize>,
+             writers: &Arc<Mutex<Vec<Arc<Mutex<UnixStream>>>>>| {
+                let listener = UnixListener::bind(socket_path).unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let stop = stop.clone();
+                let accepts = accepts.clone();
+                let writers = writers.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Acquire) {
+                        let Ok((mut stream, _)) = listener.accept() else {
+                            std::thread::sleep(Duration::from_millis(5));
+                            continue;
+                        };
+                        stream.set_nonblocking(false).unwrap();
+                        accepts.fetch_add(1, Ordering::AcqRel);
+                        let writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                        writers.lock().unwrap().push(writer.clone());
+                        std::thread::spawn(move || {
+                            while let Ok(Some((header, _))) = read_frame(&mut stream) {
+                                let Ok(env) = decode::<Envelope>(&header) else {
+                                    break;
+                                };
+                                let ok = match env.request {
+                                    Request::Hello { .. } => serde_json::json!({
+                                        "protocol": PROTOCOL,
+                                        "build": crate::updates::CURRENT_VERSION,
+                                        "pid": std::process::id(),
+                                        "sessions": 1
+                                    }),
+                                    Request::List => serde_json::json!([{
+                                        "id": "term-wake",
+                                        "shell": "sh",
+                                        "cwd": "/",
+                                        "repo": "/",
+                                        "launcher": null,
+                                        "run_id": null,
+                                        "detached": false,
+                                        "ending": false,
+                                        "parent_session_id": null,
+                                        "title": null,
+                                        "quiet_ms": null,
+                                        "protected": false
+                                    }]),
+                                    Request::Receipts => serde_json::json!([]),
+                                    _ => serde_json::Value::Null,
+                                };
+                                let reply = HostFrame::Reply {
+                                    id: env.id,
+                                    ok: Some(ok),
+                                    error: None,
+                                };
+                                if write_frame(&mut *writer.lock().unwrap(), &reply, &[]).is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                });
+            };
+
+        let gen1_stop = Arc::new(AtomicBool::new(false));
+        bind_and_serve(&socket, &gen1_stop, &accepts, &writers);
+
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let sessions = crate::terminal::TerminalSessions::with_host(HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: Some("/nonexistent/waylode-ptyd".into()),
+            idle_exit: None,
+            log_dir: None,
+        });
+        sessions.bind_app(app.handle());
+        sessions.connect_host().unwrap();
+        assert_eq!(sessions.host.holds_session("term-wake"), Some(true));
+
+        // Take the host offline for 2.6s (longer than the old 2s reconnect cap),
+        // simulating a transient sleep/wake disconnect before the socket returns.
+        gen1_stop.store(true, Ordering::Release);
+        let _ = std::fs::remove_file(&socket);
+        for w in writers.lock().unwrap().drain(..) {
+            let _ = w.lock().unwrap().shutdown(std::net::Shutdown::Both);
+        }
+        std::thread::sleep(Duration::from_millis(2600));
+
+        // Restore the host listener and verify the backoff reconnect revouches.
+        bind_and_serve(&socket, &stop, &accepts, &writers);
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline {
+            if sessions.host.holds_session("term-wake") == Some(true) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            sessions.host.holds_session("term-wake"),
+            Some(true),
+            "host returned after >2s outage and must re-adopt and vouch"
+        );
+        stop.store(true, Ordering::Release);
+    }
+}

@@ -186,11 +186,11 @@ impl AbandonedTracker {
         slots.retain(|(_, started)| now.saturating_duration_since(*started) < stale_after);
         let reclaimed = before.saturating_sub(slots.len());
         if reclaimed > 0 {
-            let _ = self.abandoned.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| Some(cur.saturating_sub(reclaimed)),
-            );
+            let _ = self
+                .abandoned
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(reclaimed))
+                });
         }
     }
 
@@ -211,11 +211,11 @@ impl AbandonedTracker {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(pos) = slots.iter().position(|(slot_id, _)| *slot_id == id) {
             slots.remove(pos);
-            let _ = self.abandoned.try_update(
-                Ordering::AcqRel,
-                Ordering::Acquire,
-                |cur| Some(cur.saturating_sub(1)),
-            );
+            let _ = self
+                .abandoned
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
         }
     }
 }
@@ -517,7 +517,11 @@ fn serve_with(
                     .map(|info| &info.status_read);
                 read.changes = match main_read {
                     Some(StatusRead::Read { .. }) => {
-                        match GitReader::get_status_since(repo, reread.begun) {
+                        match GitReader::get_status_summary_since(
+                            repo,
+                            Some(&reread.reading()),
+                            reread.begun,
+                        ) {
                             Ok(files) => changes_from_status(&files, false),
                             Err(error) => empty_changes(error.into_message()),
                         }
@@ -901,6 +905,189 @@ pub fn snapshot_from_app(
                 .join(", ")
         )),
     }
+}
+
+/// Merges every healthy facet from `facets` and locally scans ONLY the
+/// missing or partial facet(s) bounded by `deadline`, instead of discarding
+/// the entire app snapshot when one facet misses.
+///
+/// Returns `Err` only when the app scanned nothing at all (`worktrees`,
+/// `agents`, `changes`, and `collisions` are all `None`), so callers fall back
+/// to a cold local scan. Any facet that could not be scanned locally either
+/// remains marked `ok: false` / unknown rather than reading as clean.
+pub fn snapshot_from_app_partial(
+    repo_path: &str,
+    started: Instant,
+    deadline: Duration,
+    facets: AppFacets,
+) -> Result<InsightsSnapshot, String> {
+    let AppFacets {
+        worktrees,
+        agents,
+        changes,
+        collisions,
+        deadline_expired,
+        not_scanned,
+        ..
+    } = facets;
+
+    if worktrees.is_none() && agents.is_none() && changes.is_none() && collisions.is_none() {
+        return Err(format!(
+            "the app did not scan: {}",
+            not_scanned
+                .iter()
+                .map(|gap| format!("{} ({})", gap.facet, gap.reason))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    let mut stages = super::StageTimings {
+        app_ask: Some(super::elapsed_ms(started)),
+        ..Default::default()
+    };
+
+    let wt_healthy = worktrees
+        .as_ref()
+        .is_some_and(|w| w.ok && w.dirty_unknown == 0);
+    let agents_healthy = agents.as_ref().is_some_and(|a| a.ok);
+    let changes_healthy = changes.as_ref().is_some_and(|c| c.ok);
+    let collisions_healthy = collisions
+        .as_ref()
+        .is_some_and(|c| c.ok && c.unscanned_worktrees == 0 && c.failed_worktrees == 0);
+
+    // Fast path: everything in the app answer is healthy and complete.
+    if !deadline_expired && wt_healthy && agents_healthy && changes_healthy && collisions_healthy {
+        let worktrees = worktrees.expect("checked healthy");
+        let agents = agents.expect("checked healthy");
+        let changes = changes.expect("checked healthy");
+        let collisions = collisions.expect("checked healthy");
+        if !worktrees.truncated {
+            let member_paths: Vec<&str> = worktrees
+                .items
+                .iter()
+                .filter(|w| !w.is_bare)
+                .map(|w| w.path.as_str())
+                .collect();
+            crate::engine::worktree::remember_verified_member_paths(repo_path, &member_paths);
+        }
+        return Ok(complete_snapshot(
+            repo_path,
+            started,
+            GitFacets {
+                worktrees,
+                agents,
+                changes,
+                collisions,
+                deadline_expired: false,
+                stages,
+            },
+        ));
+    }
+
+    let clock = ScanDeadline::after(started, deadline);
+    let mut any_deadline_expired = deadline_expired;
+
+    // Only scan `changes` locally when the app's `changes` facet missed/failed.
+    let final_changes = if changes_healthy {
+        changes.expect("checked healthy")
+    } else {
+        let main_began = Instant::now();
+        let res = match GitReader::get_status_summary_since(repo_path, Some(&clock), started) {
+            Ok(files) => changes_from_status(&files, false),
+            Err(error) => {
+                if clock.expired() {
+                    any_deadline_expired = true;
+                }
+                empty_changes(error.into_message())
+            }
+        };
+        stages.main_status = Some(super::elapsed_ms(main_began));
+        res
+    };
+
+    // Only scan linked worktrees locally when one of the listing-derived facets
+    // (`worktrees`, `agents`, `collisions`) missed or was incomplete.
+    let (final_worktrees, final_agents, final_collisions) =
+        if wt_healthy && agents_healthy && collisions_healthy {
+            let wt = worktrees.expect("checked healthy");
+            if !wt.truncated {
+                let member_paths: Vec<&str> = wt
+                    .items
+                    .iter()
+                    .filter(|w| !w.is_bare)
+                    .map(|w| w.path.as_str())
+                    .collect();
+                crate::engine::worktree::remember_verified_member_paths(repo_path, &member_paths);
+            }
+            (
+                wt,
+                agents.expect("checked healthy"),
+                collisions.expect("checked healthy"),
+            )
+        } else {
+            let listing_began = Instant::now();
+            let mut listed = worktree::list_worktrees_lite(repo_path);
+            stages.listing = Some(super::elapsed_ms(listing_began));
+            if let Ok(list) = &mut listed {
+                let wt_began = Instant::now();
+                if worktree::read_dirty(list, &clock) > 0 {
+                    any_deadline_expired = true;
+                }
+                stages.worktree_status = Some(super::elapsed_ms(wt_began));
+            }
+            let deriving = Instant::now();
+            let observation = live_sessions::observe();
+            let derived = derive_facets(
+                repo_path,
+                &clock,
+                MAX_SNAPSHOT_WORKTREES,
+                &observation,
+                &listed,
+                any_deadline_expired,
+            );
+            stages.derive = Some(super::elapsed_ms(deriving));
+            any_deadline_expired |= derived.deadline_expired;
+
+            let wt = if wt_healthy {
+                worktrees.expect("checked healthy")
+            } else {
+                derived.worktrees
+            };
+            if !wt.truncated && wt.ok {
+                let member_paths: Vec<&str> = wt
+                    .items
+                    .iter()
+                    .filter(|w| !w.is_bare)
+                    .map(|w| w.path.as_str())
+                    .collect();
+                crate::engine::worktree::remember_verified_member_paths(repo_path, &member_paths);
+            }
+            let ag = if agents_healthy {
+                agents.expect("checked healthy")
+            } else {
+                derived.agents
+            };
+            let co = if collisions_healthy {
+                collisions.expect("checked healthy")
+            } else {
+                derived.collisions
+            };
+            (wt, ag, co)
+        };
+
+    Ok(complete_snapshot(
+        repo_path,
+        started,
+        GitFacets {
+            worktrees: final_worktrees,
+            agents: final_agents,
+            changes: final_changes,
+            collisions: final_collisions,
+            deadline_expired: any_deadline_expired,
+            stages,
+        },
+    ))
 }
 
 #[cfg(test)]
