@@ -101,6 +101,52 @@ export function createSelectToCopyController(
 }
 
 /**
+ * Foreground processes that are Waylode's own agent launchers on this Mac.
+ * An OSC 52 write from one of these is the product copying on the user's
+ * behalf; from anything else (a shell that has `ssh`ed somewhere, `cat` of a
+ * hostile file) it is untrusted PTY output.
+ */
+const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set(["claude", "codex", "grok", "agy", "manvi"]);
+
+export type Osc52Answer = "allow" | "deny";
+
+/** One tab's remembered answer to the OSC 52 question; `null` until answered. */
+export interface Osc52TabState {
+  readonly answer: Osc52Answer | null;
+}
+
+export type Osc52Decision = "allow" | "ask" | "deny";
+
+export function newOsc52TabState(): Osc52TabState {
+  return { answer: null };
+}
+
+/** A tab's state once the user has answered. */
+export function recordOsc52Answer(answer: Osc52Answer): Osc52TabState {
+  return { answer };
+}
+
+/**
+ * Decides whether an OSC 52 clipboard write from a tab may reach the system
+ * clipboard. Pure: the caller owns the per-tab state and stores the returned one.
+ *
+ * - A known local launcher is allowed and leaves the state untouched.
+ * - Otherwise the first write asks, and keeps asking until the user answers.
+ * - After an answer, that tab follows it. Nothing is shared between tabs.
+ *
+ * `foreground` is the foreground process name or path; an unknown or missing
+ * one is treated as not a launcher.
+ */
+export function osc52WriteDecision(
+  state: Osc52TabState,
+  foreground: string | null | undefined,
+): { decision: Osc52Decision; state: Osc52TabState } {
+  const name = (foreground ?? "").trim().split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  if (LOCAL_OSC52_LAUNCHERS.has(name)) return { decision: "allow", state };
+  return { decision: state.answer ?? "ask", state };
+}
+
+/**
  * Parses a write-only OSC 52 clipboard payload (`<targets>;<base64>`).
  *
  * Security invariants:
