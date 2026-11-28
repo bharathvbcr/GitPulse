@@ -50,16 +50,24 @@ describe("commandBlocks", () => {
   });
 
   it("ignores an OSC 7 cwd whose file:// host is not this machine", () => {
-    expect(parseOsc7Path("file://build-box.example.com/home/ci/repo")).toBeNull();
-    expect(parseOsc7Path("file://macbook.local/Users/dev/repo")).toBeNull();
+    expect(parseOsc7Path("file://build-box.example.com/home/ci/repo", [])).toBeNull();
+    expect(parseOsc7Path("file://macbook.local/Users/dev/repo", [])).toBeNull();
     expect(parseOsc7Path("file://macbook.local/Users/dev/repo", ["other.local"])).toBeNull();
-    expect(parseOsc7Path("file://localhost.evil.example/Users/dev/repo")).toBeNull();
-    expect(parseOsc7Path("file://user@localhost/Users/dev/repo")).toBeNull();
-    expect(parseOsc7Path("file:///Users/dev/repo")).toBe("/Users/dev/repo");
-    expect(parseOsc7Path("file://localhost/Users/dev/repo")).toBe("/Users/dev/repo");
-    expect(parseOsc7Path("file://LOCALHOST/Users/dev/repo")).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://localhost.evil.example/Users/dev/repo", ["macbook.local"])).toBeNull();
+    expect(parseOsc7Path("file://user@localhost/Users/dev/repo", [])).toBeNull();
+    expect(parseOsc7Path("file:///Users/dev/repo", [])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://localhost/Users/dev/repo", [])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://LOCALHOST/Users/dev/repo", [])).toBe("/Users/dev/repo");
     expect(parseOsc7Path("file://MacBook.local/Users/dev/repo", ["macbook.local"])).toBe("/Users/dev/repo");
     expect(parseOsc7Path("/Users/dev/repo")).toBe("/Users/dev/repo");
+  });
+
+  it("keeps a named local host when the caller does not know this machine's name", () => {
+    // Waylode's own shell integration emits file://$HOST/..., so an unknown hostname list
+    // must not stop local tabs following their folder (spec 004 T-01; T-04 wires the names).
+    expect(parseOsc7Path("file://Bharaths-MacBook-Pro.local/Users/dev/repo")).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Bharaths-MacBook-Pro.local/Users/dev/repo", null)).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Bharaths-MacBook-Pro.local/Users/dev/repo", ["bharaths-macbook-pro.local"])).toBe("/Users/dev/repo");
   });
 
   it("parses OSC 133 prompt/command boundaries and exit statuses", () => {

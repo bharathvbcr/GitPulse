@@ -66,13 +66,18 @@ function windowsDriveOf(path: string): string | null {
  * into a clean absolute path, or `null` when malformed, containing control
  * bytes, or naming a host that is not this machine.
  *
- * A `file://` host is local when it is empty, `localhost`, or one of
- * `localHostnames` (the Mac's own hostname, compared case-insensitively). A
- * remote shell reports its own hostname, so its cwd must never be read as a
- * local path. The frontend has no hostname source of its own: callers that
- * know it pass it in.
+ * `localHostnames` is this machine's own names when the caller knows them. A
+ * `file://` host is then local only when it is empty, `localhost`, or one of
+ * those names (compared case-insensitively): a remote shell reports its own
+ * hostname, so its cwd must never be read as a local path.
+ *
+ * `null` (the default) means the caller does not know this machine's name.
+ * Waylode's own shell integration reports `file://$HOST/...`, so refusing every
+ * named host there would stop local tabs following their folder; the host is
+ * not checked, and `resolveOsc7Subdir` still confines the result to the tab's
+ * repository. The terminal wires the names in with spec 004 [T-04].
  */
-export function parseOsc7Path(payload: string, localHostnames: readonly string[] = []): string | null {
+export function parseOsc7Path(payload: string, localHostnames: readonly string[] | null = null): string | null {
   if (!payload || payload.length > 4096) return null;
   const trimmed = payload.trim();
   if (!trimmed) return null;
@@ -83,7 +88,7 @@ export function parseOsc7Path(payload: string, localHostnames: readonly string[]
     const slash = rest.indexOf("/");
     if (slash < 0) return null;
     const host = rest.slice(0, slash).toLowerCase();
-    if (host && host !== "localhost" && !localHostnames.some((name) => name.toLowerCase() === host)) {
+    if (localHostnames && host && host !== "localhost" && !localHostnames.some((name) => name.toLowerCase() === host)) {
       return null;
     }
     encodedPath = rest.slice(slash);
