@@ -3,7 +3,7 @@
 //! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the
 //! standalone `devmap mcp` server. Waylode does not vendor that crate (it
 //! pulls `hyper` / HTTP transport crates Waylode does not otherwise need);
-//! instead this module serves a subset of it (11 of upstream's tools) with
+//! instead this module serves a subset of it (12 of upstream's tools) with
 //! in-process dispatch through [`crate::codeintel`]. That every name served
 //! here is one upstream publishes is checked by `scripts/check-schema-parity.mjs`
 //! against `TOOL_NAMES` at the DevCouncil commit vendored in VENDOR.json.
@@ -41,6 +41,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_preview",
     "devmap_explore",
     "devmap_affected_tests",
+    "devmap_ask_evidence",
 ];
 
 fn depth_spec() -> Spec {
@@ -218,6 +219,17 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct AskEvidenceArgs {
+        repo_path: String = repo_spec(),
+        query: String = path_spec("A plain-language question or description of behaviour."),
+        budget: Option<u32> = budget_spec(),
+        min_confidence: Option<f32> = confidence_spec(),
+        paths: Option<Vec<String>> = paths_spec(),
+        languages: Option<Vec<String>> = languages_spec(),
     }
 }
 
@@ -399,25 +411,103 @@ fn explore_output_schema() -> Value {
     )
 }
 
+fn affected_test_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "depth": { "type": "integer", "minimum": 0 },
+            "symbols": { "type": "array", "items": { "type": "string" } },
+            "reached_symbols": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["path", "depth", "symbols", "reached_symbols"]
+    })
+}
+
 fn affected_tests_output_schema() -> Value {
     composite_schema(
         json!({
             "targets": { "type": "array", "items": { "type": "string" } },
-            "tests": envelope_schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "depth": { "type": "integer", "minimum": 0 },
-                    "symbols": { "type": "array", "items": { "type": "string" } },
-                    "reached_symbols": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["path", "depth", "symbols", "reached_symbols"]
-            })),
+            "tests": envelope_schema(affected_test_item_schema()),
             "blast_radius": blast_radius_schema(),
             "fail_closed": { "type": "boolean" },
             "fail_closed_reason": { "type": ["string", "null"] }
         }),
         &["targets", "tests", "blast_radius", "fail_closed"],
+    )
+}
+
+fn ask_evidence_output_schema() -> Value {
+    composite_schema(
+        json!({
+            "source_freshness": { "type": "object" },
+            "files": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "role": { "type": "string", "enum": ["implementation", "test"] },
+                        "score": { "type": "number" },
+                        "units": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "symbol_name": { "type": "string" },
+                                    "file_path": { "type": "string" },
+                                    "kind": { "type": "string" },
+                                    "span_start_line": { "type": "integer" },
+                                    "span_end_line": { "type": "integer" },
+                                    "source_span": { "type": "string" },
+                                    "source_unavailable_reason": { "type": ["string", "null"] },
+                                    "source_span_omitted_bytes": { "type": ["integer", "null"] },
+                                    "score": { "type": "number" },
+                                    "qualified_name": { "type": "string" },
+                                    "role": { "type": "string", "enum": ["implementation", "test"] },
+                                    "calls": { "type": "array", "items": { "type": "string" } },
+                                    "called_by": { "type": "array", "items": { "type": "string" } },
+                                    "contained_in": { "type": ["string", "null"] }
+                                },
+                                "required": [
+                                    "symbol_name",
+                                    "file_path",
+                                    "kind",
+                                    "span_start_line",
+                                    "span_end_line",
+                                    "source_span",
+                                    "score",
+                                    "qualified_name",
+                                    "role"
+                                ]
+                            }
+                        }
+                    },
+                    "required": ["file_path", "role", "score", "units"]
+                }
+            },
+            "related_tests": envelope_schema(affected_test_item_schema()),
+            "coverage_gap": { "type": ["string", "null"] },
+            "shown": { "type": "integer", "minimum": 0 },
+            "hidden": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "tokens_used": { "type": "integer", "minimum": 0 },
+            "resolution": { "type": ["string", "object"] },
+            "walk_incomplete": { "type": ["string", "null"] },
+            "scope": { "type": ["object", "null"] }
+        }),
+        &[
+            "source_freshness",
+            "files",
+            "related_tests",
+            "shown",
+            "hidden",
+            "total",
+            "truncated",
+            "tokens_used",
+            "resolution",
+        ],
     )
 }
 
@@ -511,6 +601,14 @@ pub fn tool_definitions() -> Vec<Value> {
             AffectedTestsArgs::properties(),
             &AffectedTestsArgs::required(),
             affected_tests_output_schema(),
+        ),
+        tool(
+            "devmap_ask_evidence",
+            "DevMap ask evidence",
+            "Plain-language behaviour query returning ranked files with verbatim source, call relations between hits, and reachable test files.",
+            AskEvidenceArgs::properties(),
+            &AskEvidenceArgs::required(),
+            ask_evidence_output_schema(),
         ),
     ]
 }
@@ -646,60 +744,22 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 bounds(a.depth, a.min_confidence)
             )))
         }
+        "devmap_ask_evidence" => {
+            let a: AskEvidenceArgs = parse(name, arguments)?;
+            let paths = a.paths.unwrap_or_default();
+            let languages = a.languages.unwrap_or_default();
+            Ok(json!(crate::codeintel::ask_evidence_with(
+                &a.repo_path,
+                &a.query,
+                a.budget,
+                a.min_confidence,
+                &paths,
+                &languages,
+                true,
+            )))
+        }
         _ => Err(format!("Unknown tool: {name}").into()),
     }
-}
-
-/// Argument schema matching upstream `devmap_ask_evidence`.
-///
-/// NOTE: `TOOL_NAMES` stays at the 11 tools wired in `mcp::tests::args_registry`
-/// and `tool_input_schemas.snapshot.json` until `mcp/mod.rs` registers a
-/// matching row; this schema + CLI helper is ready for that parity expansion.
-#[allow(dead_code)]
-fn ask_evidence_input_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "repo_path": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 4096,
-                "description": "Absolute path to a git repository"
-            },
-            "query": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 4096,
-                "description": "A plain-language question or description of behaviour."
-            },
-            "budget": {
-                "type": "integer",
-                "minimum": 1,
-                "maximum": 200_000,
-                "description": "Maximum tokens of results"
-            },
-            "min_confidence": {
-                "type": "number",
-                "minimum": 0.0,
-                "maximum": 1.0,
-                "description": "Minimum edge confidence in [0,1]"
-            },
-            "paths": {
-                "type": "array",
-                "items": { "type": "string", "minLength": 1, "maxLength": 4096 },
-                "minItems": 1,
-                "maxItems": devmap_query::MAX_SCOPE_PATHS
-            },
-            "languages": {
-                "type": "array",
-                "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                "minItems": 1,
-                "maxItems": devmap_query::MAX_SCOPE_LANGUAGES
-            }
-        },
-        "required": ["repo_path", "query"],
-        "additionalProperties": false
-    })
 }
 
 fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
@@ -821,7 +881,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 11. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -831,7 +891,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 11);
+        assert_eq!(TOOL_NAMES.len(), 12);
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls
@@ -1537,10 +1597,29 @@ mod tests {
 
     #[test]
     fn ask_evidence_schema_matches_upstream_required_fields() {
-        let schema = ask_evidence_input_schema();
+        let schema = AskEvidenceArgs::object_schema();
         assert_eq!(schema["required"], json!(["repo_path", "query"]));
         assert_eq!(schema["additionalProperties"], json!(false));
         assert!(schema["properties"]["paths"].is_object());
         assert!(schema["properties"]["languages"].is_object());
+    }
+
+    #[test]
+    fn devmap_ask_evidence_returns_file_grouped_evidence_on_indexed_fixture() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            crate::codeintel::tests::stacked_regress_fixture();
+        let root = lane.to_string_lossy().into_owned();
+        let out = ask(
+            "devmap_ask_evidence",
+            json!({ "repo_path": root, "query": "delta_symptom", "min_confidence": 0.0 }),
+        );
+        assert_eq!(out["available"], true, "{out}");
+        assert!(
+            out["files"].as_array().is_some_and(|files| files
+                .iter()
+                .any(|f| f["file_path"] == "src/delta_caller.rs")),
+            "expected delta_caller.rs in ask_evidence files: {out}"
+        );
+        assert!(out["related_tests"]["available"].is_boolean(), "{out}");
     }
 }

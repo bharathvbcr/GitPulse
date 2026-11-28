@@ -25,7 +25,7 @@
 use dc_regress::{SuspectReport, Unavailable};
 use serde::{Deserialize, Serialize};
 
-use super::{open_repo_map, CodeintelResponse};
+use super::{open_repo_map_with_stacked, resolve_repo, CodeintelResponse};
 
 /// Deepest dependency cone this surface will walk.
 ///
@@ -222,15 +222,19 @@ pub fn suspects(
         }
     }
 
-    let store = match open_repo_map(repo_path) {
-        Ok(store) => store,
+    let repo = match resolve_repo(repo_path) {
+        Ok(repo) => repo,
         Err(reason) => return refused(reason.into_message()),
     };
-    let repo = std::path::Path::new(repo_path);
-    let graph = match dc_regress_store::StoreGraph::new(&store, repo) {
-        Ok(graph) => graph,
-        Err(error) => return refused(format!("Could not read the code graph: {error}")),
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
+        Err(reason) => return refused(reason.into_message()),
     };
+    let graph =
+        match dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo) {
+            Ok(graph) => graph,
+            Err(error) => return refused(format!("Could not read the code graph: {error}")),
+        };
     // The index's own commit, not `HEAD`. See the module note: this is what
     // makes the spans and the blamed lines describe the same bytes.
     let Some(until) = graph.indexed_head().map(str::to_string) else {
@@ -241,7 +245,7 @@ pub fn suspects(
     };
 
     let report = dc_regress::suspects(
-        repo,
+        &repo,
         &graph,
         symptom,
         since,
@@ -438,6 +442,31 @@ mod tests {
                 .expect("depth declares a maximum"),
             u64::from(MAX_CONE_DEPTH),
             "the schema promises a bound this module does not enforce"
+        );
+    }
+
+    #[test]
+    fn suspects_reflects_stacked_delta_overlay_edits() {
+        let (_sandbox, _anchor, lane, c1, c2, _devmap) =
+            super::super::tests::stacked_regress_fixture();
+        let lane_str = lane.to_str().unwrap();
+
+        let found = suspects(lane_str, "delta_symptom", &c1, None);
+        assert!(found.response.available, "{:?}", found.response.reason);
+        assert!(
+            found.response.items.iter().any(|s| s.commit == c2),
+            "suspects should find c2 via stacked delta edge: {:?}",
+            found.response.items
+        );
+
+        std::fs::remove_file(lane.join("src/base_caller.rs")).unwrap();
+        super::super::sync_worktree_overlay(lane_str).unwrap();
+
+        let gone = suspects(lane_str, "base_caller", &c1, None);
+        assert!(
+            !gone.response.available,
+            "tombstoned base_caller should not resolve: {:?}",
+            gone.response.items
         );
     }
 }

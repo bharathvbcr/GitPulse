@@ -4109,7 +4109,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_insights" => {
             let a: RepoArgs = parse(name, arguments)?;
             Ok(with_production_retry(|retry| {
-                read_insights(|| resources::insights_document(&a.repo_path), retry)
+                read_insights(|| resources::insights_document_partial(&a.repo_path), retry)
             }))
         }
         "waylode_sessions" => {
@@ -7507,6 +7507,10 @@ mod tests {
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "devmap_ask_evidence",
+            "the one-generation fixture stores '{}' extraction_json so files is empty",
+        ),
     ];
 
     fn is_object_only_exempt(name: &str) -> bool {
@@ -11844,6 +11848,7 @@ mod tests {
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
+            ("devmap_ask_evidence", dm::AskEvidenceArgs),
         ]
     }
 
@@ -11978,6 +11983,7 @@ mod tests {
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
+                ("devmap_ask_evidence", dm::AskEvidenceArgs),
             ]
         }
 
