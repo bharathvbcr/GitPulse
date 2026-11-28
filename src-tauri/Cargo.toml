@@ -182,6 +182,9 @@ dc-regress-store = { path = "vendored/dc-regress-store" }
 markdev-html = { path = "vendored/markdev-html", default-features = false }
 markdev-highlight = { path = "vendored/markdev-highlight" }
 markdev-vault = { path = "vendored/markdev-vault" }
+# Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
+# Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 # Parse Codex code-mode rollouts (`src/ingest/codex/js.rs`). Same versions
 # markdev-highlight already resolves (Cargo.lock: 0.26.13 / 0.25.0); tree-sitter
 # is a `links` crate, so these must move with it.
