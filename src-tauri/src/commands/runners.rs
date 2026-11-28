@@ -49,21 +49,18 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
 }
 
 /// Where remote runners stand on this machine; local state only, never an error.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_status() -> Result<RunnerStatus, IpcError> {
     off_thread(|| Ok(RunnerService::global().status())).await
 }
 
 /// The registered runners.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_list() -> Result<Vec<RunnerView>, IpcError> {
     off_thread(|| RunnerService::global().list().map_err(CommandError::from)).await
 }
 
 /// Registers an `~/.ssh/config` host alias as a runner with strict known_hosts pinning (no TOFU).
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_add(
     alias: String,
@@ -79,7 +76,6 @@ pub async fn cmd_runner_add(
 }
 
 /// Probes a runner again and stores what it found.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_probe(runner_id: String) -> Result<RunnerProbe, IpcError> {
     off_thread(move || {
@@ -91,7 +87,6 @@ pub async fn cmd_runner_probe(runner_id: String) -> Result<RunnerProbe, IpcError
 }
 
 /// Forgets a runner after a native confirmation. Refused while a session is running.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_remove(runner_id: String) -> Result<(), IpcError> {
     off_thread(move || {
@@ -103,7 +98,6 @@ pub async fn cmd_runner_remove(runner_id: String) -> Result<(), IpcError> {
 }
 
 /// Moves the repository's work to the runner and starts `launcher` in a terminal tab.
-#[tauri::command(async)]
 #[allow(clippy::too_many_arguments)]
 #[allow(dead_code)]
 pub async fn cmd_runner_start<R: tauri::Runtime>(
@@ -146,7 +140,6 @@ pub async fn cmd_runner_start<R: tauri::Runtime>(
 }
 
 /// Attaches a new terminal tab to a session that is still running on its runner.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
     app: AppHandle<R>,
@@ -172,7 +165,6 @@ pub async fn cmd_runner_reconnect<R: tauri::Runtime>(
 }
 
 /// The tracked sessions, filtered to `repo_path` when given.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_sessions(
     repo_path: Option<String>,
@@ -186,7 +178,6 @@ pub async fn cmd_runner_sessions(
 }
 
 /// Stops a session on its runner.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_stop(session_id: String) -> Result<StopOutcome, IpcError> {
     off_thread(move || {
@@ -198,7 +189,6 @@ pub async fn cmd_runner_stop(session_id: String) -> Result<StopOutcome, IpcError
 }
 
 /// Brings a session's work back into local quarantine for review.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_bring_back(session_id: String) -> Result<SnapshotReview, IpcError> {
     off_thread(move || {
@@ -210,7 +200,6 @@ pub async fn cmd_runner_bring_back(session_id: String) -> Result<SnapshotReview,
 }
 
 /// Removes a session's files from its runner.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_runner_cleanup(session_id: String) -> Result<(), IpcError> {
     off_thread(move || {
@@ -222,7 +211,6 @@ pub async fn cmd_runner_cleanup(session_id: String) -> Result<(), IpcError> {
 }
 
 /// Reads the Cloud VM monthly budget status and provisioned VM list (`cloud_vms`).
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_provision_status() -> Result<ProvisionBudgetView, IpcError> {
     off_thread(|| {
@@ -234,7 +222,6 @@ pub async fn cmd_provision_status() -> Result<ProvisionBudgetView, IpcError> {
 }
 
 /// Sets the explicit monthly Cloud VM budget cap in cents (`cloud_vms`).
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_provision_budget_set(
     monthly_cap_cents: u64,
@@ -248,7 +235,6 @@ pub async fn cmd_provision_budget_set(
 }
 
 /// Provisions a new Cloud VM after checking budget cap and out-of-band pinned host key.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_provision_create(req: ProvisionRequest) -> Result<RunnerView, IpcError> {
     off_thread(move || {
@@ -260,7 +246,6 @@ pub async fn cmd_provision_create(req: ProvisionRequest) -> Result<RunnerView, I
 }
 
 /// Tears down a provisioned Cloud VM.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_provision_teardown(
     runner_id: String,
@@ -275,7 +260,6 @@ pub async fn cmd_provision_teardown(
 }
 
 /// Reads the BYOK AWS `cloud-vms.json` configuration (`cloud_vms`).
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_get_cloud_vms_config(
 ) -> Result<crate::runner::provision::CloudVmsConfigView, IpcError> {
@@ -288,7 +272,6 @@ pub async fn cmd_get_cloud_vms_config(
 }
 
 /// Validates and saves the BYOK AWS `cloud-vms.json` configuration (`cloud_vms`).
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_save_cloud_vms_config(
     config: crate::runner::provision::CloudVmsConfigInput,

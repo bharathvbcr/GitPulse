@@ -749,7 +749,6 @@ pub async fn cmd_spend_breakers_save(
 }
 
 /// Discover configured Git forge remote (GitHub, GitLab, or Bitbucket).
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_forge_discover(
     repo_path: String,
@@ -758,7 +757,6 @@ pub async fn cmd_forge_discover(
 }
 
 /// Load pull/merge requests, issues, and CI pipelines from GitLab or Bitbucket.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_forge_load_context(
     repo: crate::github::forge::ForgeRepoRef,
@@ -767,7 +765,6 @@ pub async fn cmd_forge_load_context(
 }
 
 /// Post a note/comment on a GitLab MR or Bitbucket PR.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_forge_post_note(
     repo: crate::github::forge::ForgeRepoRef,
@@ -790,7 +787,6 @@ pub async fn cmd_forge_post_note(
 }
 
 /// Import issues from Linear GraphQL using local keychain or `LINEAR_API_KEY`.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_tracker_import_linear(
     team_key: Option<String>,
@@ -803,7 +799,6 @@ pub async fn cmd_tracker_import_linear(
 }
 
 /// Import issues from Jira REST v3 using local keychain or `JIRA_API_TOKEN`.
-#[tauri::command(async)]
 #[allow(dead_code)]
 pub async fn cmd_tracker_import_jira(
     site_base_url: String,

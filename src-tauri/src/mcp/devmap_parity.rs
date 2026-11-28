@@ -785,9 +785,14 @@ fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Opti
         content,
         budget,
         |bin, repo, args, stdin| {
-            let mut cmd = std::process::Command::new(bin);
-            cmd.current_dir(repo);
-            cmd.args(args);
+            let cmd = crate::engine::process::build_capture_command(
+                bin,
+                args,
+                Some(repo),
+                &[],
+                None,
+                None,
+            );
             crate::engine::process::run_bounded_capped(
                 cmd,
                 "devmap",

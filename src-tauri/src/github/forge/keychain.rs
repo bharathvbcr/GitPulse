@@ -3,9 +3,8 @@
 //! Never triggers interactive OS unlock dialogs (guarded by
 //! [`crate::harness::login_keychain::refusal`]) and never persists or transmits secrets.
 
-use crate::engine::process::run_bounded_capped;
+use crate::engine::process::{build_capture_command, run_bounded_capped};
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
@@ -33,12 +32,18 @@ pub(crate) fn load_non_interactive(
         if crate::harness::login_keychain::refusal().is_some() {
             return Ok(None);
         }
-        let sec = Path::new("/usr/bin/security");
-        if !sec.is_file() {
+        let sec = "/usr/bin/security";
+        if !Path::new(sec).is_file() {
             return Ok(None);
         }
-        let mut cmd = Command::new(sec);
-        cmd.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+        let cmd = build_capture_command(
+            sec,
+            &["find-generic-password", "-s", service, "-a", account, "-w"],
+            None,
+            &[],
+            None,
+            None,
+        );
         let out = run_bounded_capped(cmd, "security", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
             .map_err(|e| format!("Keychain read failed: {}", e.into_message()))?;
         if !out.success {
@@ -61,8 +66,14 @@ pub(crate) fn load_non_interactive(
             return Ok(None);
         };
         let _ = Path::new(&tool);
-        let mut cmd = Command::new(tool);
-        cmd.args(["lookup", "service", service, "account", account]);
+        let cmd = build_capture_command(
+            &tool,
+            &["lookup", "service", service, "account", account],
+            None,
+            &[],
+            None,
+            None,
+        );
         let out = run_bounded_capped(cmd, "secret-tool", KEYCHAIN_TIMEOUT, None, MAX_SECRET_BYTES)
             .map_err(|e| format!("Secret service read failed: {}", e.into_message()))?;
         if !out.success {
@@ -83,6 +94,7 @@ pub(crate) fn load_non_interactive(
         let _ = (
             KEYCHAIN_TIMEOUT,
             MAX_SECRET_BYTES,
+            build_capture_command,
             run_bounded_capped,
             Path::new(""),
         );

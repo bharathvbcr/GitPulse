@@ -395,6 +395,12 @@
     "allow-cmd-worktree-send-message",
     "allow-cmd-worktree-task",
     "allow-cmd-write-file-content",
-    "allow-cmd-create-file"
+    "allow-cmd-create-file",
+    "allow-cmd-spend-summary",
+    "allow-cmd-spend-breakers-save",
+    "allow-cmd-policy-dry-run",
+    "allow-cmd-create-capability-grant",
+    "allow-cmd-revoke-capability-grant",
+    "allow-cmd-list-capability-grants"
   ]
 }
