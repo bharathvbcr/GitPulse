@@ -2817,3 +2817,37 @@ fn tmux_permission_denied_is_not_no_sessions() {
     assert_eq!(w.session_state(sid), Some(SessionState::Active));
     assert_eq!(w.registry().runners[0].sessions[0].missed, 0);
 }
+
+/// Spec 004 US1: batch calls notice a dead link and do not leave a shared
+/// connection lingering; an interactive tab never becomes (or joins) a master.
+#[test]
+fn batch_argv_carries_keepalive_and_short_persist() {
+    let dir = TempDir::new().unwrap();
+    let env = SshEnv {
+        ssh: PathBuf::from("/usr/bin/ssh"),
+        config_file: None,
+        known_hosts_file: None,
+        control_dir: Some(dir.path().to_path_buf()),
+    };
+    let has = |argv: &[String], option: &str| {
+        argv.windows(2).any(|w| w[0] == "-o" && w[1] == option)
+    };
+    let batch = super::ssh::batch_argv(&env, "mini", "true").unwrap();
+    assert!(has(&batch, "ServerAliveInterval=15"), "{batch:?}");
+    assert!(has(&batch, "ServerAliveCountMax=4"), "{batch:?}");
+    assert!(has(&batch, "ControlMaster=auto"), "{batch:?}");
+    assert!(has(&batch, "ControlPersist=10"), "{batch:?}");
+    let git = super::ssh::git_ssh_command(&env).unwrap();
+    assert!(git.contains("ControlPersist=10"), "{git}");
+    assert!(git.contains("ServerAliveInterval=15"), "{git}");
+
+    let tab = super::ssh::tab_argv(&env, "mini", "true").unwrap();
+    assert!(has(&tab, "ServerAliveInterval=15"), "{tab:?}");
+    assert!(
+        !tab.iter()
+            .any(|a| a.contains("ControlMaster") || a.contains("ControlPath") || a.contains("ControlPersist")),
+        "an interactive tab must not carry connection sharing: {tab:?}"
+    );
+    // Destinations stay behind `--`.
+    assert_eq!(batch[batch.len() - 3], "--");
+}

@@ -31,7 +31,9 @@ pub const SSH_PATH: &str = transport::UNIX_SSH_PATH;
 /// connection-sharing sockets.
 pub const CONTROL_DIR_NAME: &str = ".gitpulse-ssh";
 
-/// How long the shared connection outlives its last user, in seconds.
+/// How long the shared connection outlives its last batch call, in seconds:
+/// long enough for the next call of a burst to join it, short enough that a
+/// master never lingers (holding its port and a half-dead link) between them.
 const CONTROL_PERSIST_SECS: u32 = transport::DEFAULT_CONTROL_PERSIST_SECS;
 
 /// `sun_path` is 104 bytes on macOS, NUL included.
@@ -195,27 +197,39 @@ pub fn control_dir_in(base: &Path) -> Result<PathBuf, String> {
 }
 
 /// The options every invocation carries. One list, so none can lose one.
-fn common_options(env: &SshEnv) -> Result<Vec<String>, RunnerRefusal> {
+/// `shared` adds connection sharing (batch calls); an interactive tab passes
+/// `false` so it never becomes, or holds open, a master.
+fn common_options(env: &SshEnv, shared: bool) -> Result<Vec<String>, RunnerRefusal> {
     transport::build_common_options(
         env.config_file.as_deref(),
         env.known_hosts_file.as_deref(),
-        env.control_dir.as_deref(),
+        env.control_dir.as_deref().filter(|_| shared),
         CONTROL_PERSIST_SECS,
     )
+}
+
+/// `-o` pairs for [`transport::KEEPALIVE_SSH_OPTIONS`]: a link that went silent
+/// is dropped within about a minute instead of hanging the call until its
+/// timeout.
+fn keepalive_args() -> impl Iterator<Item = String> {
+    transport::KEEPALIVE_SSH_OPTIONS
+        .iter()
+        .flat_map(|option| ["-o".to_string(), (*option).to_string()])
 }
 
 /// A non-interactive call: no prompt may be asked, no terminal is allocated.
 /// `remote` is one fixed command string made of [`sh_quote`]d words.
 pub fn batch_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String>, RunnerRefusal> {
-    let mut args = common_options(env)?;
+    let mut args = common_options(env, true)?;
     args.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
+    args.extend(keepalive_args());
     args.extend(["--".into(), alias.into(), remote.into()]);
     Ok(args)
 }
 
 /// `ssh -G`: what the alias resolves to, without connecting.
 pub fn config_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefusal> {
-    let mut args = common_options(env)?;
+    let mut args = common_options(env, true)?;
     args.push("-G".into());
     args.extend(["--".into(), alias.into()]);
     Ok(args)
@@ -224,11 +238,8 @@ pub fn config_argv(env: &SshEnv, alias: &str) -> Result<Vec<String>, RunnerRefus
 /// An interactive tab: ssh may ask the person (a passphrase, a password), a
 /// terminal is allocated, and a dead link is noticed within a minute.
 pub fn tab_argv(env: &SshEnv, alias: &str, remote: &str) -> Result<Vec<String>, RunnerRefusal> {
-    let mut args = common_options(env)?;
-    for option in ["ServerAliveInterval=15", "ServerAliveCountMax=4"] {
-        args.push("-o".into());
-        args.push(option.into());
-    }
+    let mut args = common_options(env, false)?;
+    args.extend(keepalive_args());
     args.push("-t".into());
     args.extend(["--".into(), alias.into(), remote.into()]);
     Ok(args)
@@ -289,8 +300,9 @@ pub fn git_ssh_command_scrubbing(
         words.push(name.clone());
     }
     words.push(env.ssh.to_string_lossy().into_owned());
-    words.extend(common_options(env)?);
+    words.extend(common_options(env, true)?);
     words.extend(["-o".into(), "BatchMode=yes".into(), "-T".into()]);
+    words.extend(keepalive_args());
     let quoted: Result<Vec<String>, RunnerRefusal> =
         words.iter().map(|w| quote_git_ssh_word(w)).collect();
     Ok(quoted?.join(" "))

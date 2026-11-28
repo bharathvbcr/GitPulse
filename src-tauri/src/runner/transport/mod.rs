@@ -58,8 +58,9 @@ pub const HARD_SSH_OPTIONS: [&str; 6] = [
 /// Keepalive options detecting silent network drops within ~60 seconds.
 pub const KEEPALIVE_SSH_OPTIONS: [&str; 2] = ["ServerAliveInterval=15", "ServerAliveCountMax=4"];
 
-/// Default connection-sharing persist duration (in seconds) for runner sessions.
-pub const DEFAULT_CONTROL_PERSIST_SECS: u32 = 120;
+/// Connection-sharing persist duration (in seconds) for batch calls: capped at
+/// ten so a master that lost its link is gone before the next burst reuses it.
+pub const DEFAULT_CONTROL_PERSIST_SECS: u32 = 10;
 
 /// Badge text displayed whenever verified remote Manvi hooks are absent.
 pub const REMOTE_UNGATED_BADGE: &str = "Remote · Ungated";
