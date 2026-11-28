@@ -47,6 +47,7 @@ mod adversarial_tests;
 mod budget;
 pub mod complete;
 pub mod devmap_parity;
+pub mod inspector;
 #[cfg(test)]
 mod merge_conflicts_adv_tests;
 #[cfg(test)]
@@ -4109,7 +4110,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_insights" => {
             let a: RepoArgs = parse(name, arguments)?;
             Ok(with_production_retry(|retry| {
-                read_insights(|| resources::insights_document(&a.repo_path), retry)
+                read_insights(|| resources::insights_document_partial(&a.repo_path), retry)
             }))
         }
         "waylode_sessions" => {
@@ -5884,20 +5885,38 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                     ),
                 );
             }
+            let started = std::time::Instant::now();
+            let repo_path_arg = arguments
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match handle_tool_call(name, &arguments) {
                 Ok(payload) => {
+                    let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    ok(id, complete_tool_result(modern, payload, room))
+                    let completed = complete_tool_result(modern, payload, room);
+                    inspector::record_completed_call(
+                        name,
+                        repo_path_arg,
+                        started.elapsed(),
+                        flags,
+                        &completed,
+                    );
+                    ok(id, completed)
                 }
                 // Unknown tool is a protocol error: no argument the model could
                 // change would make the call succeed.
                 Err(message) if message.starts_with("Unknown tool:") => {
+                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
                     err(id, -32602, message, None)
                 }
                 // Everything else — including argument validation — is a tool
                 // execution error, which the spec asks be returned in-band so
                 // the model can correct itself and retry.
-                Err(message) => ok(id, tool_exec_error(modern, message)),
+                Err(message) => {
+                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
+                    ok(id, tool_exec_error(modern, message))
+                }
             }
         }
         _ => err(id, -32601, format!("Method not found: {method}"), None),
@@ -7507,6 +7526,10 @@ mod tests {
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "devmap_ask_evidence",
+            "the one-generation fixture stores '{}' extraction_json so files is empty",
+        ),
     ];
 
     fn is_object_only_exempt(name: &str) -> bool {
@@ -11844,6 +11867,7 @@ mod tests {
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
+            ("devmap_ask_evidence", dm::AskEvidenceArgs),
         ]
     }
 
@@ -11978,6 +12002,7 @@ mod tests {
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
+                ("devmap_ask_evidence", dm::AskEvidenceArgs),
             ]
         }
 

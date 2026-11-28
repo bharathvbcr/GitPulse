@@ -39,6 +39,7 @@ pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
 pub mod redact;
+pub mod transcript_fts;
 
 #[cfg(test)]
 pub(crate) use anchor::forget as forget_identity_state;
@@ -1236,8 +1237,9 @@ pub(crate) fn registry() -> &'static Registry {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Best-effort, non-blocking idle trim across already-open repository ledger
-/// connections (`PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);`).
+/// Best-effort bounded idle trim across already-open repository ledger
+/// connections (`PRAGMA shrink_memory` + bounded `TRUNCATE` WAL checkpoint
+/// with `PASSIVE` fallback).
 pub(crate) fn trim_idle() -> usize {
     let slots: Vec<std::sync::Arc<Slot>> = {
         let Ok(reg) = registry().try_lock() else {
@@ -1253,11 +1255,7 @@ pub(crate) fn trim_idle() -> usize {
         let Some(live) = guard.as_ref() else {
             continue;
         };
-        if live
-            .conn
-            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")
-            .is_ok()
-        {
+        if crate::idle_trim::trim_sqlite_connection(&live.conn) {
             trimmed += 1;
         }
     }

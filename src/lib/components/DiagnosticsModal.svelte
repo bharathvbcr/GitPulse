@@ -95,6 +95,7 @@
   } from "../diagnostics/report";
   import { unreadablePersistedLog, type PersistedLog } from "../diagnostics/types";
   import Checkbox from "./Checkbox.svelte";
+  import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check } from "@lucide/svelte";
 
   let {
@@ -698,6 +699,7 @@
                 {@render copyButtonContent("report", "Copy report")}
               </button>
             {/if}
+            <DiagnosticsBundleCard compact />
           </div>
           <div class="flex gap-2">
             <button

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
 import planCases from "./planCases.json";
 import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
@@ -125,5 +125,31 @@ describe("shouldReseed", () => {
         seededSignature: "a",
       })
     ).toBe(false);
+  });
+});
+
+describe("moveRebaseItem", () => {
+  const sample = () => [
+    { id: "c1", action: "Pick" as PlannerAction },
+    { id: "c2", action: "Reword" as PlannerAction },
+    { id: "c3", action: "Pick" as PlannerAction },
+  ];
+
+  it("moves a commit up or down without mutating the original array", () => {
+    const items = sample();
+    const movedUp = moveRebaseItem(items, 1, -1);
+    expect(movedUp.map((i) => i.id)).toEqual(["c2", "c1", "c3"]);
+    expect(items.map((i) => i.id)).toEqual(["c1", "c2", "c3"]);
+
+    const movedDown = moveRebaseItem(movedUp, 1, 1);
+    expect(movedDown.map((i) => i.id)).toEqual(["c2", "c3", "c1"]);
+  });
+
+  it("returns the same array reference at bounds or invalid indices", () => {
+    const items = sample();
+    expect(moveRebaseItem(items, 0, -1)).toBe(items);
+    expect(moveRebaseItem(items, 2, 1)).toBe(items);
+    expect(moveRebaseItem(items, -1, 1)).toBe(items);
+    expect(moveRebaseItem(items, 99, -1)).toBe(items);
   });
 });

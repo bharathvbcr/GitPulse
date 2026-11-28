@@ -6,7 +6,7 @@
   import type { FileSidePane } from "../files/filePaneLayout";
   import { livePulsePref } from "../files/livePulsePref";
   import { consumePin, pinRequest } from "../files/pinRequests";
-  import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
+  import { requestTreeReveal, revealRequest, treeRevealRequest } from "../files/revealRequests";
   import { overwriteNote } from "../files/overwriteNote";
   import { draftPaths } from "../files/openDocuments";
   import { loadPersistedEditorTabs, savePersistedEditorTabs } from "../files/editorTabPersist";
@@ -47,6 +47,7 @@
     FileText,
     Copy,
     ExternalLink,
+    FileCode2,
     ChevronRight,
     X,
     Layers,
@@ -57,7 +58,9 @@
     XCircle,
   } from "@lucide/svelte";
   import { describeError } from "../ui/copy/describeFailure";
+  import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
+  import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { askConfirm } from "../stores/modalStore";
   import { openInDefaultApp } from "../desktop/openInShell";
   import {
@@ -446,6 +449,20 @@
     );
   }
 
+  async function openActiveInPreferredEditor() {
+    const repo = activeRoot;
+    if (!repo || !activeTabPath || isBrowseFolder) return;
+    const revealed = $revealRequest;
+    const line = revealed && revealed.path === activeTabPath && revealed.line && revealed.line > 0
+      ? revealed.line
+      : undefined;
+    try {
+      await openInPreferredEditor(repo, activeTabPath, { line });
+    } catch (err) {
+      reportEditorFailure(err);
+    }
+  }
+
   async function copyActivePath() {
     if (!activeTabPath) return;
     if (!(await copyText(activeTabPath))) {
@@ -568,13 +585,23 @@
     // mounted but `inert`, and a chord it does not consume (⌘⇧D outside shell
     // mode) would otherwise flip a column nobody can see — and Live pulse's
     // visibility is remembered, so the flip would outlive the session.
-    if (e.defaultPrevented || !fileViewRoot || fileViewRoot.closest("[inert]")) return;
+    if (
+      e.defaultPrevented ||
+      !fileViewRoot ||
+      fileViewRoot.closest("[inert]") ||
+      !isSurfaceShortcutVisible(fileViewRoot)
+    ) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
       e.preventDefault();
       toggleSidePane("explorer");
     } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "d") {
       e.preventDefault();
       toggleSidePane("dashboard");
+    } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "o" && activeTabPath && !isBrowseFolder) {
+      if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
+        e.preventDefault();
+        void openActiveInPreferredEditor();
+      }
     }
   }
 
@@ -1046,6 +1073,19 @@
         </button>
 
         {#if !isBrowseFolder}
+        <button
+          type="button"
+          onclick={() => void openActiveInPreferredEditor()}
+          class="gp-btn px-1.5! text-micro flex items-center gap-1 text-textMuted hover:text-textPrimary"
+          data-size="sm"
+          data-testid="file-open-in-editor"
+          aria-label="Open in preferred editor"
+          title="Open in preferred editor (O)"
+        >
+          <FileCode2 size={11} />
+          <span class="hidden md:inline">Editor</span>
+        </button>
+
         <button
           type="button"
           onclick={openActiveInDefaultApp}

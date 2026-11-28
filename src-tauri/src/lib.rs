@@ -9,16 +9,19 @@ mod adv_w3gb2_tests;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
+pub mod acp;
 mod agent_connect;
 mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
 pub mod browser;
+pub mod campaigns;
 pub mod ci_local;
 pub mod codeintel;
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
 pub mod desktop;
@@ -58,6 +61,7 @@ mod pools;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
+pub mod runner;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
@@ -65,6 +69,7 @@ pub mod storage;
 pub mod supervisor;
 pub mod syntax;
 pub mod sysload;
+pub mod task_source;
 pub mod tasks;
 pub mod teardown;
 pub mod terminal;
@@ -77,6 +82,7 @@ pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
+pub mod workspace;
 pub mod workspace_registry;
 
 use commands::*;
@@ -175,10 +181,8 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
             "Quit".to_string(),
         ))
         .show();
-    matches!(
-        result,
-        MessageDialogResult::Ok | MessageDialogResult::Yes
-    ) || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
+    matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
+        || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -764,6 +768,12 @@ pub fn run() {
             cmd_claude_key_save,
             cmd_claude_key_delete,
             cmd_policy_check_command,
+            cmd_policy_dry_run,
+            cmd_create_capability_grant,
+            cmd_revoke_capability_grant,
+            cmd_list_capability_grants,
+            cmd_spend_summary,
+            cmd_spend_breakers_save,
             cmd_ai_status,
             cmd_manvi_use,
             cmd_manvi_steward_status,
@@ -936,6 +946,42 @@ pub fn run() {
             cmd_check_app_update,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            // Wave-2 Primary endpoints activated in Wave-3 (22)
+            cmd_forge_discover,
+            cmd_forge_load_context,
+            cmd_forge_post_note,
+            cmd_tracker_import_linear,
+            cmd_tracker_import_jira,
+            cmd_runner_status,
+            cmd_runner_list,
+            cmd_runner_add,
+            cmd_runner_probe,
+            cmd_runner_remove,
+            cmd_runner_start,
+            cmd_runner_reconnect,
+            cmd_runner_sessions,
+            cmd_runner_stop,
+            cmd_runner_bring_back,
+            cmd_runner_cleanup,
+            cmd_provision_status,
+            cmd_provision_budget_set,
+            cmd_provision_create,
+            cmd_provision_teardown,
+            cmd_get_cloud_vms_config,
+            cmd_save_cloud_vms_config,
+            // Wave-3 endpoints (12)
+            tool_config::cmd_custom_launchers_list,
+            tool_config::cmd_custom_launchers_save,
+            engine::best_of_n::cmd_best_of_n_list,
+            engine::best_of_n::cmd_best_of_n_start,
+            engine::best_of_n::cmd_best_of_n_promote,
+            campaigns::commands::cmd_campaign_list,
+            campaigns::commands::cmd_campaign_create,
+            campaigns::commands::cmd_campaign_export_replay,
+            ledger::transcript_fts::cmd_transcript_fts_search,
+            mcp::inspector::cmd_mcp_inspector_recent,
+            workspace::importers::cmd_workspace_import_preview,
+            desktop::diagnostics::cmd_export_diagnostics_bundle,
         ])
         .build(context())
         .expect("error while building Waylode")

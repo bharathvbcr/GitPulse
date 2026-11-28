@@ -1250,6 +1250,55 @@ impl GitReader {
         )
     }
 
+    /// Lightweight summary status bounded by `deadline`, skipping `git diff
+    /// --numstat -z` and untracked file line-counting for insights snapshots
+    /// that only need file counts and status classifications.
+    pub(crate) fn get_status_summary_since(
+        repo_path: &str,
+        deadline: Option<&crate::engine::worktree::ScanDeadline>,
+        not_before: Instant,
+    ) -> Result<Vec<FileStatus>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let stdout = crate::engine::worktree::read_status_since(&repo, deadline, not_before)?.bytes;
+        Ok(Self::status_summary_from_porcelain(stdout.as_bytes()))
+    }
+
+    /// Parses `git status --porcelain=v1 -z` bytes into [`FileStatus`] rows
+    /// without running `numstat` or opening untracked files.
+    pub(crate) fn status_summary_from_porcelain(stdout: &[u8]) -> Vec<FileStatus> {
+        parse_status_records(stdout)
+            .into_iter()
+            .map(|record| {
+                let RawStatusRecord {
+                    index_status,
+                    work_status,
+                    path,
+                    old_path,
+                } = record;
+                let StatusKind {
+                    conflicted: is_conflicted,
+                    staged: is_staged,
+                    ..
+                } = status_kind(index_status, work_status);
+                let warnings = undecodable_path_warning(&path).into_iter().collect();
+                FileStatus {
+                    path,
+                    old_path,
+                    status_code: format!("{index_status}{work_status}"),
+                    is_staged,
+                    is_conflicted,
+                    additions: 0,
+                    deletions: 0,
+                    staged_additions: Some(0),
+                    staged_deletions: Some(0),
+                    unstaged_additions: Some(0),
+                    unstaged_deletions: Some(0),
+                    warnings,
+                }
+            })
+            .collect()
+    }
+
     /// [`Self::get_status`] with `untracked` as the most it may read to count
     /// untracked files' lines; a row past it carries a warning instead.
     #[cfg(test)]

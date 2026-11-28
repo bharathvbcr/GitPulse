@@ -1,0 +1,30 @@
+#!/bin/sh
+# Test double for the gitpulse-cloud helper (POSIX sh). Used only by the cloud
+# adapter tests, which copy it into a temp folder and put files beside it:
+#
+#   requests.log   every request, one line each (appended)
+#   <op>.out       what to print on stdout for that op (default: nothing)
+#   <op>.exit      the exit status for that op (default: 0)
+#   <op>.sleep     seconds to sleep before answering
+#   flood          if present, print ~400 KB of junk instead of an answer
+#   env.log        the GITPULSE_* variables the helper could see (appended)
+here=$(cd "$(dirname "$0")" && pwd)
+req=$(cat)
+printf '%s\n' "$req" >> "$here/requests.log"
+env | grep '^GITPULSE_' >> "$here/env.log" 2>/dev/null
+op=$(printf '%s' "$req" | sed -n 's/.*"op":"\([a-z]*\)".*/\1/p')
+if [ -f "$here/$op.sleep" ]; then
+  sleep "$(cat "$here/$op.sleep")"
+fi
+if [ -f "$here/flood" ]; then
+  yes 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' | head -c 400000
+  exit 0
+fi
+if [ -f "$here/$op.out" ]; then
+  cat "$here/$op.out"
+fi
+code=0
+if [ -f "$here/$op.exit" ]; then
+  code=$(cat "$here/$op.exit")
+fi
+exit "$code"

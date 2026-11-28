@@ -97,6 +97,8 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = "0.3"
 http = "1"
 url = "2"
+reqwest = { version = "0.13.4", default-features = false, features = ["native-tls"] }
+native-tls = "0.2.18"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 zeroize = "1"
 notify = "8.2"
@@ -182,6 +184,9 @@ dc-regress-store = { path = "vendored/dc-regress-store" }
 markdev-html = { path = "vendored/markdev-html", default-features = false }
 markdev-highlight = { path = "vendored/markdev-highlight" }
 markdev-vault = { path = "vendored/markdev-vault" }
+# Fallback syntax highlighting for 100+ languages beyond markdev-highlight's six
+# Tree-sitter grammars. Pure-Rust fancy-regex avoids C oniguruma build deps.
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 # Parse Codex code-mode rollouts (`src/ingest/codex/js.rs`). Same versions
 # markdev-highlight already resolves (Cargo.lock: 0.26.13 / 0.25.0); tree-sitter
 # is a `links` crate, so these must move with it.

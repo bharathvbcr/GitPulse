@@ -1,0 +1,11 @@
+# Tasks: 003 - Waylode Primary (Free) & Waylode Labs Editions
+
+## Phase 1: Edition Boundary & Public Documentation Alignment
+- [x] [T-01] [US1] Codify Primary vs Labs (`free`, `pro`, `team`, `enterprise`) feature matrix and zero-local-paywall / BYOK invariants in `specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json` tests: python3 -m json.tool specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json
+- [x] [T-02] [US2] Document Primary vs Labs edition boundaries across `README.md`, `docs/FEATURES.md`, `docs/WHY_WAYLODE.md`, `docs/ARCHITECTURE.md`, `docs/PHILOSOPHY.md`, `docs/README.md`, and `specs/README.md` with zero private-doc links tests: devmap doc-drift --json
+- [x] [T-03] [US3] Reference `specs/003-primary-and-labs-editions/` non-overlap constraints from `specs/001-local-first-ade-and-worktrees/spec.md` and `specs/002-host-integration-and-cross-repo-seams/spec.md` tests: devcouncil spec validate 003 --strict --project-root /Users/bharath/Code/devtools/GitPulse
+
+## Phase 2: Downstream Verification & Release Readiness (Tracked Off-Repo in Labs / Cross-Repo)
+- [ ] [T-04] [US3] Complete external E2EE cryptographic audit sign-off before enabling `device_sync`, `secrets_vault`, `team_killswitch`, and `markdev-sync` for customer payloads (`GitPulse-labs` / `gitpulse-relay`) depends_on: [T-01] tests: devcouncil spec validate 003 --strict --project-root /Users/bharath/Code/devtools/GitPulse
+- [ ] [T-05] [US2] Enforce `requires_sign_in: false` contract assertions for all Primary + BYOK feature registry entries upon private Labs integration merge (`GitPulse-labs`) depends_on: [T-01] tests: devcouncil spec validate 003 --strict --project-root /Users/bharath/Code/devtools/GitPulse
+- [ ] [T-06] [US1] Close `DRIFT-LABS-01` & `GAP-LABS-01` in `GitPulse-labs` `features/registry.rs`: flip Primary/local/BYOK entries (`external_task_sources`, `email_task_sync`, `cloud_vms`, local `policy_bundles`, local `audit_export`) to `is_labs: false`, remove dead `LockedSignInRequired` arm, and add separate `free` share-receiving inbox + Enterprise relay feature rows depends_on: [T-05] tests: devcouncil spec validate 003 --strict --project-root /Users/bharath/Code/devtools/GitPulse

@@ -6,6 +6,8 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod ci_watch_playbook;
+pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
 use outcome::RunOutcome;
@@ -934,7 +936,7 @@ fn parse_issue_list(stdout: &[u8], display_limit: usize) -> Result<(Vec<IssueInf
         .into_iter()
         .map(|issue| IssueInfo {
             number: issue.number,
-            title: issue.title,
+            title: sanitize_gh_title(&issue.title),
             state: issue.state,
             url: issue.url,
             labels: issue.labels.into_iter().map(|label| label.name).collect(),
@@ -1032,8 +1034,8 @@ fn issue_detail_from_gh(issue: GhIssueDetail) -> Result<IssueDetail, String> {
     };
     Ok(IssueDetail {
         number: issue.number,
-        title: issue.title,
-        body: issue.body,
+        title: sanitize_gh_title(&issue.title),
+        body: sanitize_gh_body(&issue.body),
         state,
         url: issue.url,
         labels: issue
@@ -1212,7 +1214,7 @@ fn parse_pr_list(
         .into_iter()
         .map(|pr| PullRequestInfo {
             number: pr.number,
-            title: pr.title,
+            title: sanitize_gh_title(&pr.title),
             state: pr.state,
             head_ref: pr.head_ref_name,
             base_ref: pr.base_ref_name,
@@ -2191,14 +2193,41 @@ pub fn checkout_pull_request(
     Ok(String::from_utf8_lossy(&stdout).trim().to_string())
 }
 
-/// Unicode bidirectional-override characters: in a title or label they can
-/// visually reorder rendered text around them, so `#12 fixed` can read as
-/// something it is not. Bodies keep them (quoting bidi text is legitimate
-/// when reporting i18n bugs) — titles and labels are identifiers.
+/// Unicode bidirectional-override characters: in titles, labels, and bodies
+/// they can visually reorder rendered text around them, so `#12 fixed` or
+/// reviewed code snippets can read as something they are not.
 const BIDI_OVERRIDE_CHARS: &[char] = &[
     '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}',
     '\u{2069}',
 ];
+
+fn is_unsafe_gh_control_or_bidi(c: char, preserve_body_whitespace: bool) -> bool {
+    if BIDI_OVERRIDE_CHARS.contains(&c) || crate::alerts::text::is_hidden(c) {
+        return true;
+    }
+    if preserve_body_whitespace {
+        c.is_control() && !matches!(c, '\n' | '\r' | '\t')
+    } else {
+        c.is_control()
+    }
+}
+
+/// Strips Unicode bidirectional-override/hidden format characters and control
+/// characters from inbound GitHub issue/PR titles.
+fn sanitize_gh_title(title: &str) -> String {
+    title
+        .chars()
+        .filter(|&c| !is_unsafe_gh_control_or_bidi(c, false))
+        .collect()
+}
+
+/// Strips Unicode bidirectional-override/hidden format characters and unsafe
+/// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
+fn sanitize_gh_body(body: &str) -> String {
+    body.chars()
+        .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
+        .collect()
+}
 
 /// The title rule every text payload sent to GitHub shares: non-empty, at
 /// most 256 characters, no control characters, no bidi overrides. `subject`
@@ -2226,7 +2255,8 @@ fn validate_gh_title(subject: &str, title: &str) -> Result<(), String> {
 }
 
 /// The body rule every text payload sent to GitHub shares: at most 64 KiB,
-/// and no control characters other than the newlines and tabs markdown uses.
+/// no bidi overrides, and no control characters other than the newlines and
+/// tabs markdown uses.
 fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
     if body.len() > 64 * 1024 {
         return Err(format!("{subject} body exceeds the 64 KiB limit"));
@@ -2240,6 +2270,12 @@ fn validate_gh_body(subject: &str, body: &str) -> Result<(), String> {
         return Err(format!(
             "{subject} body must not contain control characters (found U+{:04X})",
             ctrl as u32
+        ));
+    }
+    if let Some(bidi) = body.chars().find(|c| BIDI_OVERRIDE_CHARS.contains(c)) {
+        return Err(format!(
+            "{subject} body must not contain the bidirectional override U+{:04X}",
+            bidi as u32
         ));
     }
     Ok(())
@@ -2819,19 +2855,20 @@ fn pr_view_leading_args(number: &str) -> Vec<&str> {
 fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
     let pr: GhPullRequestDetail = serde_json::from_slice(stdout)
         .map_err(|e| format!("could not parse gh pull-request detail: {e}"))?;
-    let body_truncated = pr.body.len() > PR_BODY_DISPLAY_BYTES;
+    let clean_body = sanitize_gh_body(&pr.body);
+    let body_truncated = clean_body.len() > PR_BODY_DISPLAY_BYTES;
     let body = if body_truncated {
         let mut cut = PR_BODY_DISPLAY_BYTES;
-        while !pr.body.is_char_boundary(cut) {
+        while !clean_body.is_char_boundary(cut) {
             cut -= 1;
         }
-        pr.body[..cut].to_string()
+        clean_body[..cut].to_string()
     } else {
-        pr.body
+        clean_body
     };
     Ok(PullRequestDetail {
         number: pr.number,
-        title: pr.title,
+        title: sanitize_gh_title(&pr.title),
         state: pr.state,
         url: pr.url,
         is_draft: pr.is_draft,
@@ -4340,6 +4377,74 @@ mod tests {
         assert!(
             validate_issue_payload("Ünïcode – title ✓", "body ✓", &["label_1.x".into()]).is_ok()
         );
+        // Bidi overrides in bodies are also refused outbound.
+        assert!(validate_issue_payload("title", "hello \u{202E}dlrow", &[]).is_err());
+        assert!(validate_issue_payload("title", "hello \u{2066}world\u{2069}", &[]).is_err());
+    }
+
+    #[test]
+    fn inbound_pr_and_issue_parsers_strip_bidi_and_control_from_titles_and_bodies() {
+        let pr_json = serde_json::json!({
+            "number": 9,
+            "title": "Fix \u{202E}evil\u{0007} title",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/pull/9",
+            "isDraft": false,
+            "author": {"login": "ada"},
+            "headRefName": "feat",
+            "baseRefName": "main",
+            "headRefOid": "b".repeat(40),
+            "body": "Line 1\n\tIndented \u{202E}spoof\u{2066}!\u{001B}[31m\u{0000}",
+            "additions": 1,
+            "deletions": 0,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": null,
+            "statusCheckRollup": []
+        });
+        let pr = parse_pr_view(pr_json.to_string().as_bytes()).unwrap();
+        assert_eq!(pr.title, "Fix evil title");
+        assert_eq!(pr.body, "Line 1\n\tIndented spoof![31m");
+
+        let issue_json = serde_json::json!({
+            "number": 10,
+            "title": "Issue \u{202D}title\u{0008}",
+            "body": "Body \u{202B}text\u{202C}\r\nNext\u{0007}",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/issues/10",
+            "labels": [],
+            "updatedAt": "2026-08-25T00:00:00Z"
+        });
+        let issue = parse_issue_view(issue_json.to_string().as_bytes()).unwrap();
+        assert_eq!(issue.title, "Issue title");
+        assert_eq!(issue.body, "Body text\r\nNext");
+
+        let pr_list = serde_json::json!([{
+            "number": 9,
+            "title": "PR \u{202E}list\u{0007}",
+            "state": "OPEN",
+            "headRefName": "feat",
+            "baseRefName": "main",
+            "url": "https://github.com/acme/gitpulse/pull/9",
+            "isDraft": false,
+            "statusCheckRollup": [],
+            "reviews": [],
+            "isCrossRepository": false
+        }]);
+        let (prs, _) = parse_pr_list(pr_list.to_string().as_bytes(), 50).unwrap();
+        assert_eq!(prs[0].title, "PR list");
+
+        let issue_list = serde_json::json!([{
+            "number": 10,
+            "title": "Issue \u{2067}list\u{0000}",
+            "state": "OPEN",
+            "url": "https://github.com/acme/gitpulse/issues/10",
+            "labels": [],
+            "updatedAt": "2026-08-25T00:00:00Z"
+        }]);
+        let (issues, _) = parse_issue_list(issue_list.to_string().as_bytes(), 50).unwrap();
+        assert_eq!(issues[0].title, "Issue list");
     }
 
     /// Both gated executors render their line from one shared builder that

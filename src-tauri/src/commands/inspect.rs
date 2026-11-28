@@ -316,11 +316,12 @@ pub fn cmd_compute_word_diff(old_line: String, new_line: String) -> IntraLineDif
     compute_word_diff(&old_line, &new_line)
 }
 
-/// Tree-sitter syntax highlight spans for one document (UTF-16 offsets).
+/// Syntax highlight spans for one document (UTF-16 offsets).
 ///
-/// Languages MarkDev has no grammar for return an empty list — the frontend
-/// owner then keeps its regex tokenizer. Oversized or malformed input is an
-/// error so a truncated answer cannot look complete.
+/// Uses MarkDev Tree-sitter grammars on the fast path and falls back to
+/// `syntect` for 100+ additional languages/extensions. Unknown languages return
+/// an empty list so the frontend keeps its regex tokenizer; oversized or
+/// malformed input is an error so a truncated answer cannot look complete.
 #[tauri::command(async)]
 pub async fn cmd_syntax_highlight(
     language: String,

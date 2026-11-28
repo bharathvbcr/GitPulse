@@ -2,7 +2,7 @@
 name = "dc-evidence"
 version = "0.2.5"
 edition = "2024"
-license = "Apache-2.0"
+license = "MIT OR Apache-2.0"
 description = "Deterministic acceptance verification over independently bound execution evidence"
 
 [dependencies]

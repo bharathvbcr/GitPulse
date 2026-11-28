@@ -1,0 +1,171 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.fn();
+vi.mock("../ipc/invoke", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+import {
+  addRunner,
+  bringBackRunnerSession,
+  cleanupRunnerSession,
+  createProvisionedVm,
+  formatCentsUsd,
+  formatRunnerBytes,
+  getCloudVmsConfig,
+  getProvisionStatus,
+  getRunnerStatus,
+  isValidHostPublicKeyFormat,
+  listRunnerSessions,
+  listRunners,
+  probeRunner,
+  reconnectRunnerSession,
+  removeRunner,
+  saveCloudVmsConfig,
+  setProvisionBudget,
+  startRunnerSession,
+  stopRunnerSession,
+  teardownProvisionedVm,
+} from "./client";
+
+describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it("validates pinned host public key format and formatting helpers", () => {
+    expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    expect(isValidHostPublicKeyFormat("")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
+    expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+    expect(formatCentsUsd(0)).toBe("$0.00");
+    expect(formatCentsUsd(2550)).toBe("$25.50");
+    expect(formatRunnerBytes(null)).toBe("unknown");
+    expect(formatRunnerBytes(2 * 1024 ** 3)).toBe("2.0 GiB");
+  });
+
+  it("invokes status, list, add, probe, and remove with exact Rust param names", async () => {
+    invokeMock.mockResolvedValue({});
+    await getRunnerStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_status");
+
+    await listRunners();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_list");
+
+    await addRunner(" devbox ", " Dev Box ", " ssh-ed25519 AAAAC3Nza ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
+      alias: "devbox",
+      label: "Dev Box",
+      hostPublicKey: "ssh-ed25519 AAAAC3Nza",
+    });
+
+    await probeRunner("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_probe", { runnerId: "r-1" });
+
+    await removeRunner("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_remove", { runnerId: "r-1" });
+  });
+
+  it("binds OutputChannel on cmd_runner_start & cmd_runner_reconnect and releases on error", async () => {
+    const channel = { id: "chan" };
+    const bind = vi.fn();
+    const release = vi.fn();
+    const bus = { openOutput: () => ({ channel, bind, release }) };
+
+    invokeMock.mockResolvedValueOnce({
+      session: { id: "s-1" },
+      terminal: { id: "term-9", shell: "ssh", cwd: "/repo" },
+    });
+    const started = await startRunnerSession({
+      repoPath: "/repo",
+      runnerId: "r-1",
+      launcher: "claude",
+      permissionMode: "ask",
+      acknowledged: false,
+      prompt: " fix tests ",
+      rows: 40,
+      cols: 120,
+      bus,
+    });
+    expect(started.terminal.id).toBe("term-9");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_start", {
+      repoPath: "/repo",
+      runnerId: "r-1",
+      launcher: "claude",
+      permissionMode: "ask",
+      acknowledged: false,
+      prompt: "fix tests",
+      rows: 40,
+      cols: 120,
+      onOutput: channel,
+    });
+    expect(bind).toHaveBeenCalledWith("term-9");
+    expect(release).not.toHaveBeenCalled();
+
+    invokeMock.mockRejectedValueOnce(new Error("ssh failed"));
+    await expect(
+      reconnectRunnerSession({ sessionId: "s-1", rows: 30, cols: 100, bus }),
+    ).rejects.toThrow("ssh failed");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_reconnect", {
+      sessionId: "s-1",
+      rows: 30,
+      cols: 100,
+      onOutput: channel,
+    });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {
+    invokeMock.mockResolvedValue({});
+
+    await listRunnerSessions("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_sessions", { repoPath: "/repo" });
+
+    await stopRunnerSession("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_stop", { sessionId: "s-1" });
+
+    await bringBackRunnerSession("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_bring_back", { sessionId: "s-1" });
+
+    await cleanupRunnerSession("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_cleanup", { sessionId: "s-1" });
+
+    await getProvisionStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_status");
+
+    await setProvisionBudget(5000);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_budget_set", { monthlyCapCents: 5000 });
+
+    const req = {
+      alias: "vm-1",
+      label: "GPU Box",
+      kind: "aws-ec2",
+      size: "g5.xlarge",
+      region: "us-east-1",
+      idle_destroy_after_s: 3600,
+      estimated_hourly_cents: 100,
+    };
+    await createProvisionedVm(req);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_create", { req });
+
+    await teardownProvisionedVm("r-vm", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_teardown", {
+      runnerId: "r-vm",
+      confirmed: true,
+    });
+
+    await getCloudVmsConfig();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_cloud_vms_config");
+
+    const config = {
+      provider: "aws",
+      region: "us-east-1",
+      profile: "byok",
+      owner_tag: "solo",
+      monthly_budget_cap_cents: 5000,
+    };
+    await saveCloudVmsConfig(config);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_save_cloud_vms_config", { config });
+  });
+});

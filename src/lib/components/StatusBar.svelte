@@ -1,6 +1,6 @@
 <script lang="ts">
   import { openConflicts } from "../ui/workConflicts";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
@@ -19,7 +19,10 @@
     CheckCircle2,
     GitMerge,
     HelpCircle,
+    Bell,
+    BellOff,
   } from "@lucide/svelte";
+  import { notificationRoutingStore } from "../notifications/routing";
   import { tabMarker, tabTooltip } from "../repos/operation";
   import { describeWatch, watchMarker } from "../repos/watchState";
   import { RadioTower } from "@lucide/svelte";
@@ -30,6 +33,7 @@
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
   import { loadHostLoadSegment } from "./lazyLoaders";
+  import LiveSpendHud from "./LiveSpendHud.svelte";
 
   let {
     onOpenShortcuts,
@@ -320,6 +324,22 @@
        the minimal bar too: a failing policy gate is not an ambient readout.
        Its menu opens upward, since below is off the bottom of the window. -->
   <div class="flex items-center gap-3">
+    <button
+      type="button"
+      onclick={() => notificationRoutingStore.toggleFocusDnd()}
+      aria-pressed={$notificationRoutingStore.focusDnd}
+      data-testid="statusbar-dnd-toggle"
+      class="inline-flex items-center gap-1 transition-colors text-micro {$notificationRoutingStore.focusDnd ? 'text-warn font-semibold' : 'text-textMuted hover:text-textPrimary'}"
+      title={$notificationRoutingStore.focusDnd ? "Focus / DND active — click to resume notifications" : "Enable Focus / Do Not Disturb mode"}
+    >
+      {#if $notificationRoutingStore.focusDnd}
+        <BellOff size={11} class="shrink-0" />
+        <span class="hidden md:inline">DND</span>
+      {:else}
+        <Bell size={11} class="shrink-0" />
+      {/if}
+    </button>
+
     {#if detail === "full"}
     <button
       type="button"
@@ -346,6 +366,7 @@
          stays mounted at zero height, and a pill left in it would be a second,
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
+      <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
       <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
            as a static import they pushed the entry chunk past its 640 KB budget.
            Until the chunk lands the bar draws nothing here, as it does before

@@ -49,7 +49,6 @@
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
-  import InsightsView from "./lib/components/InsightsView.svelte";
   import {
     COMMIT_FILTER_SECTION,
     FOCUS_PAGE_SEARCH_EVENT,
@@ -132,6 +131,8 @@
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
+  const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
+  const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
   // none of them, yet all six were parsed at boot because App mounted them
@@ -191,6 +192,17 @@
   import { quitRisks } from "./lib/terminal/quitGuard";
   import { maviQuitRisks } from "./lib/mavi/quit";
   import { maviStore } from "./lib/mavi/store.svelte";
+  import { nextNeedsYouThread } from "./lib/mavi/triageJump";
+  import { showMaviThread } from "./lib/mavi/navigate";
+  import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
+  import type { WorktreeInfo } from "./lib/branches/types";
+  import {
+    dispatchKeymapSurfaceAction,
+    keymapStore,
+    stepMaviThreadKey,
+  } from "./lib/stores/keymapStore";
+  import { focusModeStore } from "./lib/stores/focusModeStore";
+  import LeaderHud from "./lib/components/LeaderHud.svelte";
   import { decideQuitManagedRuns, decideQuitTerminals, readTerminalBackend, type QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {
@@ -202,6 +214,9 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
+
+  const isPopoutMode =
+    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -753,12 +768,208 @@
     void refreshToolsStatus();
     void refreshToolConfig();
 
+    let appBracketPrefix: "[" | "]" | null = null;
+    let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
+    const setAppBracket = (prefix: "[" | "]") => {
+      appBracketPrefix = prefix;
+      if (appBracketTimer !== null) clearTimeout(appBracketTimer);
+      appBracketTimer = setTimeout(() => {
+        appBracketPrefix = null;
+        appBracketTimer = null;
+      }, 800);
+    };
+
+    const escapeBrowserFocus = () => {
+      const target =
+        document.querySelector<HTMLElement>('[data-view-tab], [role="tab"][aria-selected="true"]') ??
+        document.getElementById(VIEW_PANE_ID);
+      target?.focus();
+    };
+    window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
+    track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
+
+    const jumpMaviWaiting = (delta: 1 | -1) => {
+      const target = nextNeedsYouThread(
+        maviStore.records,
+        (record) => maviStore.status(record),
+        maviStore.openKey,
+        delta,
+      );
+      if (target) void showMaviThread(target.key);
+      else toastStore.info("No Mavi approvals or questions waiting.");
+    };
+
+    const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
+      const repo = $repoStore.currentPath;
+      if (!repo) return;
+      try {
+        const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo });
+        const queue = dirtyReviewQueue(list);
+        const next = stepReviewQueue(queue, repo, delta);
+        if (!next) {
+          toastStore.info("No dirty worktrees in review queue.");
+          return;
+        }
+        const opened = await repoStore.openRepo(next.path);
+        if (opened) void repoStore.previewUncommitted(next.path);
+      } catch {
+        toastStore.info("Could not inspect worktree review queue.");
+      }
+    };
+
+    const dispatchKeyAction = (action: string, fromLeader = false): boolean => {
+      switch (action) {
+        case "focus.toggle":
+          focusModeStore.toggle();
+          return true;
+        case "agent.next":
+        case "agent.prev": {
+          const nextKey = stepMaviThreadKey(
+            maviStore.records,
+            maviStore.openKey,
+            action === "agent.next" ? 1 : -1,
+          );
+          if (nextKey) void showMaviThread(nextKey);
+          else toastStore.info("No agent threads open yet.");
+          return true;
+        }
+        case "agent.next_urgent":
+        case "mavi.next_waiting":
+          jumpMaviWaiting(1);
+          return true;
+        case "mavi.prev_waiting":
+          jumpMaviWaiting(-1);
+          return true;
+        case "worktree.next_review":
+        case "worktree.prev_review":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if ($repoStore.currentPath) {
+            void stepWorktreeReviewFallback(action === "worktree.next_review" ? 1 : -1);
+            return true;
+          }
+          if (fromLeader) {
+            toastStore.info("Open a repository to step worktrees.");
+            return true;
+          }
+          return false;
+        case "mavi.approve":
+        case "mavi.deny":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if (fromLeader) {
+            toastStore.info("No active Mavi permission request.");
+            return true;
+          }
+          return false;
+        case "diff.next_file":
+        case "diff.prev_file":
+        case "diff.next_hunk":
+        case "diff.prev_hunk":
+        case "diff.stage_line":
+        case "diff.unstage_line":
+        case "code.goto_definition":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          return fromLeader;
+        case "agents.open":
+          interfaceStore.setAgentsOpen(true);
+          return true;
+        case "fleet.open":
+          interfaceStore.setFleetOpen(true);
+          return true;
+        case "palette.open":
+          openCommandPalette();
+          return true;
+        case "shortcuts.open":
+          isShortcutsOpen = true;
+          return true;
+        case "settings.open":
+          isSettingsModalOpen = true;
+          return true;
+        case "terminal.dock":
+          if ($repoStore.currentPath) repoStore.toggleTerminal();
+          return true;
+        case "zoom.in":
+          interfaceStore.zoomIn();
+          return true;
+        case "zoom.out":
+          interfaceStore.zoomOut();
+          return true;
+        case "zoom.reset":
+          interfaceStore.resetZoom();
+          return true;
+        default:
+          return false;
+      }
+    };
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
+
+      if (!isInput && keymapStore.getState().leaderActive) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const leaderAction = keymapStore.resolveLeaderStroke(e);
+        if (leaderAction) dispatchKeyAction(leaderAction, true);
+        return;
+      }
+
+      if (!isInput && keymapStore.isLeaderTrigger(e, macos)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        keymapStore.enterLeader();
+        return;
+      }
+
+      if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (appBracketPrefix) {
+          const seqHit = keymapStore.resolveSequence(appBracketPrefix, e, "global");
+          if (seqHit?.kind === "unbound") {
+            appBracketPrefix = null;
+            e.preventDefault();
+            return;
+          }
+          if (seqHit?.kind === "action" && dispatchKeyAction(seqHit.action)) {
+            appBracketPrefix = null;
+            e.preventDefault();
+            return;
+          }
+        }
+        if (e.key === "[" || e.key === "]") {
+          setAppBracket(e.key);
+        } else if (e.key.toLowerCase() === "w" && appBracketPrefix) {
+          const delta = appBracketPrefix === "]" ? 1 : -1;
+          appBracketPrefix = null;
+          e.preventDefault();
+          jumpMaviWaiting(delta);
+          return;
+        } else {
+          appBracketPrefix = null;
+        }
+      } else if (!e.altKey) {
+        appBracketPrefix = null;
+      }
+
+      if (!isInput) {
+        const keymapHit = keymapStore.resolve(e, "global", macos);
+        if (keymapHit?.kind === "unbound") {
+          e.preventDefault();
+          e.stopPropagation();
+          return;
+        }
+        if (keymapHit?.kind === "action") {
+          if (keymapHit.action === "palette.open" && paletteMounted) {
+            // Let mounted CommandPalette handle its own toggle.
+          } else if (dispatchKeyAction(keymapHit.action)) {
+            e.preventDefault();
+            return;
+          }
+        }
+      }
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
         e.preventDefault();
@@ -1317,6 +1528,7 @@
 <div
   class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
 >
+  {#if !isPopoutMode}
   <!-- Top App Navigation Bar -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("header", error)}>
     <!-- Row 1 of the header (HEADER_SPEC section 2): the title bar. The window
@@ -1482,11 +1694,15 @@
                   props={{ loadReflog: loadReflogViewer, loadSuspects: loadSuspectsList }}
                 />
               {:else if $repoStore.activeTab === "insights"}
-                <InsightsView
-                  loadPulse={loadPulseView}
-                  loadCoverage={loadCoverageViewer}
-                  loadHealth={loadHealthPanel}
-                  loadStorage={loadStoragePanel}
+                <LazyView
+                  load={loadInsightsView}
+                  name="Insights"
+                  props={{
+                    loadPulse: loadPulseView,
+                    loadCoverage: loadCoverageViewer,
+                    loadHealth: loadHealthPanel,
+                    loadStorage: loadStoragePanel,
+                  }}
                 />
               {/if}
             </div>
@@ -1638,6 +1854,7 @@
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
+    <LeaderHud />
     <Tooltip />
   </svelte:boundary>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
@@ -1649,4 +1866,7 @@
     {/if}
   </svelte:boundary>
   <Splash />
+  {:else}
+    <LazyView load={loadPopoutShell} name="Detached Window" />
+  {/if}
 </div>

@@ -69,10 +69,10 @@ describe("CodeStackViewer restack safety", () => {
   });
 
   it("keeps every rejection routed through the diagnostics reporting seam", () => {
-    // Both catches (load + restack) report through reportPanelError, which
+    // Catches (load + restack + submit stack) report through reportPanelError, which
     // formats like formatError and additionally feeds the diagnostics ring.
     expect(source).toContain('from "../diagnostics/report"');
-    expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(2);
+    expect((source.match(/reportPanelError\("stack", err\)/g) ?? []).length).toBe(3);
     expect(source).not.toContain('from "../ui/formatError"');
     expect(source).not.toMatch(/String\(\s*(err|reason|error|e)\s*\)/);
   });
@@ -130,7 +130,7 @@ describe("CodeStackViewer load correctness", () => {
 
 describe("CodeStackViewer accessibility", () => {
   it("announces error banners", () => {
-    expect((source.match(/role="alert"/g) ?? []).length).toBe(2);
+    expect((source.match(/role="alert"/g) ?? []).length).toBe(3);
   });
 
   it("keeps banner text readable in light theme", () => {

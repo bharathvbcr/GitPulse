@@ -1,0 +1,38 @@
+import { describe, expect, it } from "vitest";
+import { render } from "svelte/server";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import RunnersPanel from "./RunnersPanel.svelte";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const source = readFileSync(join(here, "RunnersPanel.svelte"), "utf8");
+
+describe("RunnersPanel", () => {
+  it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls", () => {
+    const { body } = render(RunnersPanel, { props: { active: false } });
+    expect(body).toContain('data-testid="runners-panel"');
+    expect(body).toContain("100% local BYOK Primary execution");
+    expect(body).toContain('data-testid="runner-alias-input"');
+    expect(body).toContain('data-testid="runner-hostkey-input"');
+    expect(body).toContain("no TOFU");
+    expect(body).toContain('data-testid="cloud-profile-input"');
+    expect(body).toContain('data-testid="provision-create-btn"');
+  });
+
+  it("wires only safe permission modes (inspect/ask/edit) and all runner lifecycle actions", () => {
+    expect(source).toContain("RUNNER_PERMISSION_MODES");
+    expect(source).not.toContain('"bypass"');
+    expect(source).toContain("addRunner");
+    expect(source).toContain("probeRunner");
+    expect(source).toContain("removeRunner");
+    expect(source).toContain("startRunnerSession");
+    expect(source).toContain("reconnectRunnerSession");
+    expect(source).toContain("stopRunnerSession");
+    expect(source).toContain("bringBackRunnerSession");
+    expect(source).toContain("cleanupRunnerSession");
+    expect(source).toContain("saveCloudVmsConfig");
+    expect(source).toContain("createProvisionedVm");
+    expect(source).toContain("teardownProvisionedVm");
+  });
+});
