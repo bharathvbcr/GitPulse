@@ -13,7 +13,7 @@
 
 use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
-use super::ssh::{is_recorded_path, MAX_OUTPUT};
+use super::ssh::{is_remote_text, MAX_OUTPUT};
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use std::collections::BTreeMap;
 
@@ -356,7 +356,7 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
                     "paths",
                     true,
                     CheckStatus::Fail,
-                    format!("A path on the runner has characters Waylode will not put on a command line ({which})."),
+                    format!("A path on the runner is not usable as a path on one command line ({which})."),
                 ));
             }
         }
@@ -385,7 +385,7 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
     // the person can see which path to fix.
     let path = |key: &str| -> Result<String, String> {
         let value = facts.get(key).unwrap_or("");
-        if value.starts_with('/') && is_recorded_path(value) {
+        if value.starts_with('/') && is_remote_text(value) {
             Ok(value.to_string())
         } else {
             Err(format!("{key} is '{}'", clip(value)))
@@ -400,7 +400,7 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
         }
     };
     let login_path = match facts.get("login_path") {
-        Some(value) if is_recorded_path(value) => value.to_string(),
+        Some(value) if is_remote_text(value) => value.to_string(),
         other => return Err(format!("login_path is '{}'", clip(other.unwrap_or("")))),
     };
     let tools = Tools {
@@ -594,20 +594,17 @@ mod tests {
     }
 
     #[test]
-    fn a_path_with_odd_characters_makes_the_runner_not_ready() {
-        let bad: Vec<_> = good()
-            .into_iter()
-            .map(|(k, v)| {
-                if k == "tmux_path" {
-                    (k, "/opt/tm ux;x")
-                } else {
-                    (k, v)
-                }
-            })
-            .collect();
-        let e = eval(&bad);
-        assert!(!e.probe.ready, "unquotable paths are never ready");
-        assert!(e.tools.is_none(), "unquotable paths are never recorded");
+    fn a_path_that_cannot_be_one_remote_word_makes_the_runner_not_ready() {
+        let with = |key: &'static str, value: &'static str| -> Vec<(&'static str, &'static str)> {
+            good()
+                .into_iter()
+                .map(|(k, v)| if k == key { (k, value) } else { (k, v) })
+                .collect()
+        };
+        // A tool path must be absolute, and a login PATH must be there.
+        let e = eval(&with("tmux_path", "opt/tmux"));
+        assert!(!e.probe.ready, "a relative tool path is never ready");
+        assert!(e.tools.is_none(), "an unusable path is never recorded");
         let paths = e
             .probe
             .checks
@@ -616,18 +613,29 @@ mod tests {
             .expect("the offending path is named");
         assert_eq!(paths.status, CheckStatus::Fail);
         assert!(paths.detail.contains("tmux_path"), "{}", paths.detail);
-        let bad_login: Vec<_> = good()
+        let e = eval(&with("login_path", ""));
+        assert!(!e.probe.ready && e.tools.is_none());
+    }
+
+    /// Real homes have spaces, quotes, `$` and non-ASCII in them; the quoting
+    /// owner carries them, so they are recorded, not refused.
+    #[test]
+    fn a_path_with_odd_characters_is_recorded() {
+        let odd_tmux = "/opt/tm ux;x/it's/zoë/tmux";
+        let odd_login = "/home/zoë/bin:/a:$(b):/usr/bin";
+        let facts: Vec<_> = good()
             .into_iter()
-            .map(|(k, v)| {
-                if k == "login_path" {
-                    (k, "/a:$(b)")
-                } else {
-                    (k, v)
-                }
+            .map(|(k, v)| match k {
+                "tmux_path" => (k, odd_tmux),
+                "login_path" => (k, odd_login),
+                _ => (k, v),
             })
             .collect();
-        let e = eval(&bad_login);
-        assert!(!e.probe.ready && e.tools.is_none());
+        let e = eval(&facts);
+        assert!(e.probe.ready, "{:?}", e.probe.checks);
+        let tools = e.tools.expect("recorded");
+        assert_eq!(tools.tmux, odd_tmux);
+        assert_eq!(tools.login_path, odd_login);
     }
 
     #[test]

@@ -18,7 +18,7 @@
 
 use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
-use super::ssh::{is_recorded_path, quote_for_script};
+use super::ssh::{is_remote_text, quote_for_script};
 use crate::tool_config::ModelChoice;
 use crate::workbench::terminal_command::{interactive_args, LaunchOptions};
 use std::path::Path;
@@ -136,7 +136,7 @@ pub fn start_script(
             format!("The runner has no {launcher} on its login PATH."),
         )
     })?;
-    if !is_recorded_path(&tools.login_path) || !is_recorded_path(agent) {
+    if !is_remote_text(&tools.login_path) || !is_remote_text(agent) {
         return Err(refusal(
             Code::RunnerNotReady,
             "A recorded runner path has characters Waylode will not put in a script.",

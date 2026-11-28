@@ -7,9 +7,9 @@
 //! (a test scans the module to keep it so).
 //!
 //! What goes on a remote command line is only what [`sh_quote`] accepts: ids,
-//! hex object names and recorded paths drawn from a small fixed alphabet,
-//! always single-quoted. The person's own text (a prompt, a branch name) never
-//! reaches one: it travels on stdin, in a file the fixed `start.sh` reads.
+//! hex object names and recorded paths (anything on one line), always
+//! POSIX single-quoted by the one owner in `transport`. The person's own text
+//! (a prompt, a branch name) never reaches one: it travels on stdin, in a file the fixed `start.sh` reads.
 //!
 //! This is also the only file in the feature that builds a `Command`. It hands
 //! it to `process::run_bounded_capped`, so the timeout, the stdout cap and the
@@ -60,10 +60,14 @@ pub fn is_recorded_path(text: &str) -> bool {
     transport::is_recorded_path(text)
 }
 
-/// `text` in single quotes, or a refusal when it holds anything outside the
-/// recorded-path alphabet (plus `%`, which ssh's own `%C` needs and the shell
-/// ignores inside quotes). The alphabet has no quote, so there is no escaping
-/// to get wrong: what is refused is refused, never repaired.
+/// Whether `text` can be one word on a remote command line (see
+/// [`transport::is_remote_text`]): anything but empty, over-long or multi-line.
+pub fn is_remote_text(text: &str) -> bool {
+    transport::is_remote_text(text)
+}
+
+/// `text` as one POSIX single-quoted word (an embedded quote becomes `'\''`),
+/// or a refusal when it is empty, over-long or holds NUL, LF or CR.
 pub fn sh_quote(text: &str) -> Result<String, RunnerRefusal> {
     transport::sh_quote_recorded(text)
 }
@@ -650,17 +654,17 @@ mod tests {
     }
 
     #[test]
-    fn sh_quote_accepts_only_the_recorded_alphabet() {
+    fn sh_quote_single_quotes_anything_on_one_line() {
         assert_eq!(
             sh_quote("/opt/homebrew/bin/git").unwrap(),
             "'/opt/homebrew/bin/git'"
         );
         assert_eq!(sh_quote("/Users/a b/c").unwrap(), "'/Users/a b/c'");
         assert_eq!(sh_quote("/tmp/gp-ssh/%C").unwrap(), "'/tmp/gp-ssh/%C'");
-        for bad in [
-            "", "a'b", "a\"b", "a$b", "a`b`", "a;b", "a\nb", "a|b", "a&b", "a>b", "a\\b", "~",
-            "a*", "%",
-        ] {
+        assert_eq!(sh_quote("a'b").unwrap(), "'a'\\''b'");
+        assert_eq!(sh_quote("a$(b)`c`").unwrap(), "'a$(b)`c`'");
+        assert_eq!(sh_quote("~").unwrap(), "'~'");
+        for bad in ["", "a\nb", "a\rb", "a\0b"] {
             assert!(sh_quote(bad).is_err(), "{bad:?}");
         }
     }

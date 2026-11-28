@@ -209,24 +209,61 @@ pub fn is_recorded_path(text: &str) -> bool {
         })
 }
 
-/// Single-quotes `text` if it belongs to [`is_recorded_path`] (allowing `%` for
-/// OpenSSH `%C` control paths), otherwise refuses cleanly.
+/// Whether `text` can be one word on one remote command line: not empty, at
+/// most 4096 bytes, and no NUL, LF or CR. Everything else (spaces, quotes,
+/// `$`, backticks, parentheses, non-ASCII) is data that [`sh_quote_posix`]
+/// carries intact, so a real folder or `PATH` is never refused for its
+/// spelling. [`is_recorded_path`] stays the rule for the paths this machine puts
+/// inside a local `ssh -o` option, where no quoting reaches.
+pub fn is_remote_text(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 4096
+        && !text.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+}
+
+fn refuse_remote_text(text: &str) -> RunnerRefusal {
+    let printable: String = text
+        .chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .take(80)
+        .collect();
+    RunnerRefusal::new(
+        Code::RunnerNotReady,
+        format!(
+            "'{printable}' is empty, too long, or holds a line break, so Waylode will not put it \
+             on a command line for a runner."
+        ),
+    )
+}
+
+/// The one quoting owner for words on a remote command line: `text` as a single
+/// POSIX single-quoted word, or a refusal when it is not [`is_remote_text`].
 pub fn sh_quote_recorded(text: &str) -> Result<String, RunnerRefusal> {
-    if is_recorded_path(text) || (text.contains('%') && is_recorded_path(&text.replace('%', ""))) {
-        Ok(format!("'{text}'"))
+    if is_remote_text(text) {
+        Ok(sh_quote_posix(text))
     } else {
-        let printable: String = text
-            .chars()
-            .map(|c| if c.is_control() { '?' } else { c })
-            .take(80)
-            .collect();
-        Err(RunnerRefusal::new(
-            Code::RunnerNotReady,
-            format!(
-                "'{printable}' has characters Waylode will not put on a command line for a runner."
-            ),
-        ))
+        Err(refuse_remote_text(text))
     }
+}
+
+/// A remote directory as one shell word: [`sh_quote_recorded`], except that a
+/// leading `~/` stays outside the quotes so the remote shell expands it (and a
+/// bare `~` is left alone). The same rule as Mavi's `quoted_dir`.
+pub fn quote_remote_dir(dir: &str) -> Result<String, RunnerRefusal> {
+    if !is_remote_text(dir) {
+        return Err(refuse_remote_text(dir));
+    }
+    Ok(if dir == "~" {
+        "~".to_string()
+    } else if let Some(rest) = dir.strip_prefix("~/") {
+        if rest.is_empty() {
+            "~/".to_string()
+        } else {
+            format!("~/{}", sh_quote_posix(rest))
+        }
+    } else {
+        sh_quote_posix(dir)
+    })
 }
 
 /// POSIX single-quoting for arbitrary non-NUL shell arguments.

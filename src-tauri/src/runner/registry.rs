@@ -18,7 +18,7 @@
 
 use super::bundle::is_hex_oid;
 use super::provision::BudgetCapConfig;
-use super::ssh::is_recorded_path;
+use super::ssh::{is_recorded_path, is_remote_text};
 use super::types::RunnerProbe;
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -395,15 +395,15 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
             .chain(tools.claude.iter())
             .chain(tools.codex.iter())
             {
-                if !path.starts_with('/') || !is_recorded_path(path) {
+                if !path.starts_with('/') || !is_remote_text(path) {
                     return Err(unusable(
-                        "a recorded tool path is not an absolute path of plain characters",
+                        "a recorded tool path is not an absolute path on one line",
                     ));
                 }
             }
-            if !is_recorded_path(&tools.login_path) {
+            if !is_remote_text(&tools.login_path) {
                 return Err(unusable(
-                    "the recorded login PATH has unexpected characters",
+                    "the recorded login PATH is empty, too long or on more than one line",
                 ));
             }
         }

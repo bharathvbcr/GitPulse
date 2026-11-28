@@ -2851,3 +2851,65 @@ fn batch_argv_carries_keepalive_and_short_persist() {
     // Destinations stay behind `--`.
     assert_eq!(batch[batch.len() - 3], "--");
 }
+
+/// Spec 004 US1: a real folder (spaces, quotes, parentheses, `$`, non-ASCII,
+/// a leading `~/`) is quoted once, by the transport, so the remote shell reads
+/// it back as the same text and nothing in it runs.
+#[test]
+fn remote_dir_quoting_accepts_real_folders() {
+    use super::transport::{is_remote_text, quote_remote_dir};
+    let home = TempDir::new().unwrap();
+    let marker = home.path().join("pwned");
+    let marker_text = marker.to_str().unwrap();
+    let folders = [
+        "/srv/my projects/app (v2)".to_string(),
+        "/home/zoë/日本語/it's here".to_string(),
+        "/work/$HOME/${PATH}/a;b&c|d>e<f".to_string(),
+        "/work/$(touch ".to_string() + marker_text + ")",
+        format!("/work/`touch {marker_text}`"),
+        "/work/'; touch ".to_string() + marker_text + "; '",
+        "/work/\\n\"quoted\" #hash !bang *glob? [x]".to_string(),
+        "/plain/path".to_string(),
+    ];
+    for folder in &folders {
+        assert!(is_remote_text(folder), "{folder}");
+        let quoted = quote_remote_dir(folder).unwrap();
+        let out = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("printf '%s' {quoted}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            *folder,
+            "read back through sh: {quoted}"
+        );
+        // The word the runner puts on a command line is the same quoting.
+        assert_eq!(super::ssh::sh_quote(folder).unwrap(), quote_remote_dir(folder).unwrap());
+    }
+    assert!(!marker.exists(), "something in a folder name ran");
+
+    // A leading `~/` keeps expanding; the rest is quoted.
+    let tilde = quote_remote_dir("~/my projects/it's").unwrap();
+    assert!(tilde.starts_with("~/'"), "{tilde}");
+    let out = Command::new("/bin/sh")
+        .env("HOME", home.path())
+        .arg("-c")
+        .arg(format!("printf '%s' {tilde}"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        format!("{}/my projects/it's", home.path().display())
+    );
+    assert_eq!(quote_remote_dir("~").unwrap(), "~");
+
+    // Only what cannot be one shell word on one line is refused.
+    for bad in ["", "a\0b", "a\nb", "a\rb"] {
+        assert!(!is_remote_text(bad), "{bad:?}");
+        assert!(quote_remote_dir(bad).is_err(), "{bad:?}");
+    }
+    assert!(!is_remote_text(&"a".repeat(4097)));
+    // A non-ASCII login PATH and tool path are plain data, not a refusal.
+    assert!(is_remote_text("/home/zoë/bin:/usr/bin"));
+}
