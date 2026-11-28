@@ -7,6 +7,7 @@ import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
 import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
+import { installLogForwarding } from "./lib/diagnostics/forward";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
 import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
 import { get } from "svelte/store";
@@ -47,6 +48,10 @@ if (isTauri()) {
 // reach devtools with the same prefixes as before. Retrieve via the
 // Diagnostics panel (header bug icon or the command palette).
 installGlobalDiagnostics(diagnostics);
+// Warnings and errors also go to the durable log on disk, which keeps seven
+// days; inert outside the Tauri runtime (browser harness pages, unit tests).
+const stopLogForwarding = installLogForwarding(diagnostics);
+import.meta.hot?.dispose(stopLogForwarding);
 // Late samples name the visible surface; a repository view also names its tab.
 const stopResponsivenessDiagnostics = installResponsivenessDiagnostics(diagnostics, {
   view: () => {

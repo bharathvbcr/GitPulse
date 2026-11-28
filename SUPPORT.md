@@ -14,6 +14,7 @@ Before you ask, these answer most questions:
 
 - [Getting started](docs/GETTING_STARTED.md) and [installation](docs/INSTALLATION.md)
 - The [documentation index](docs/README.md)
+- [Waylode logs](docs/LOGS.md): where the logs are, what they hold, and how to report with them
 - [Existing issues](https://github.com/bharathvbcr/GitPulse/issues?q=is%3Aissue) and
   [discussions](https://github.com/bharathvbcr/GitPulse/discussions)
 
