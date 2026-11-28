@@ -50,10 +50,11 @@ export interface DiffSpan {
 export const MAX_HIGHLIGHT_CHARS = 2_000;
 
 /**
- * Languages MarkDev's tree-sitter layer can highlight.
+ * Languages MarkDev's fast tree-sitter layer handles directly.
  *
  * Mirrors the keys in markdev's `configurations()` — keep in sync when a
- * grammar is added upstream. Everything else stays on the regex tokenizer.
+ * grammar is added upstream. All other non-plaintext languages fall through
+ * to `syntect` in `cmd_syntax_highlight`.
  */
 export const TREE_SITTER_LANGUAGES: ReadonlySet<SupportedLanguage> = new Set([
   "rust",
@@ -63,6 +64,12 @@ export const TREE_SITTER_LANGUAGES: ReadonlySet<SupportedLanguage> = new Set([
   "json",
   "shell",
 ]);
+
+/** Whether `language` should be highlighted in Rust via `cmd_syntax_highlight` (Tree-sitter + syntect). */
+export function usesBackendHighlight(language: SupportedLanguage): boolean {
+  const name = language as string;
+  return name !== "plaintext" && name !== "diff";
+}
 
 /**
  * The most UTF-8 bytes `cmd_syntax_highlight` accepts.
@@ -103,7 +110,7 @@ export function exceedsUtf8Bytes(text: string, limit: number): boolean {
 
 /** Whether `language` should be highlighted in Rust when a whole file is available. */
 export function usesTreeSitter(language: SupportedLanguage): boolean {
-  return TREE_SITTER_LANGUAGES.has(language);
+  return usesBackendHighlight(language);
 }
 
 /** Maps a MarkDev highlight kind name onto the shared TokenType palette. */
@@ -389,21 +396,23 @@ export function composeLineSpans(
 }
 
 /**
- * Highlights a whole document in Rust when a grammar exists.
+ * Highlights a whole document in Rust (MarkDev tree-sitter fast path plus
+ * 100+ language `syntect` fallback).
  *
- * Returns one token list per line, or `null` when the language has no
- * tree-sitter grammar, the document is over the backend's size limit, or
- * the IPC call fails — callers then keep the regex tokenizer. Never invents
+ * Returns one token list per line, or `null` when the language is plain text,
+ * the document is over the backend's size limit, the backend returns no spans,
+ * or the IPC call fails — callers then keep the regex tokenizer. Never invents
  * an empty success: failure is `null`.
  */
 export async function highlightDocument(
   language: SupportedLanguage,
   code: string,
 ): Promise<SyntaxToken[][] | null> {
-  if (!usesTreeSitter(language) || code.length === 0) return null;
+  if (!usesBackendHighlight(language) || code.length === 0) return null;
   if (exceedsUtf8Bytes(code, MAX_HIGHLIGHT_DOCUMENT_BYTES)) return null;
   try {
     const spans = await syntaxHighlight(language, code);
+    if (spans.length === 0) return null;
     return lineTokensFromSpans(code, spans);
   } catch {
     return null;

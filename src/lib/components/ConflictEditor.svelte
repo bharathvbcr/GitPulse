@@ -125,7 +125,24 @@
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import { formatError } from "../ui/formatError";
   import { reportPanelError } from "../diagnostics/report";
-  import { conflictSessions, hasResolution, materializeResolution, type ConflictDraft, type ConflictSnapshot, type ConflictSaveRequest, type ConflictSaveOutcome, type ResolutionState, type WholeFileChoice } from "../diff/conflictSession";
+  import {
+    conflictSessions,
+    hasResolution,
+    materializeResolution,
+    loadConflictProposal,
+    buildResolvedProposalTree,
+    type ConflictDraft,
+    type ConflictFileChoice,
+    type ConflictSnapshot,
+    type ConflictSaveRequest,
+    type ConflictSaveOutcome,
+    type ProposalResolutionChoiceInput,
+    type ProposalSessionSnapshot,
+    type ResolutionState,
+    type ResolvedProposalTree,
+    type WholeFileChoice,
+  } from "../diff/conflictSession";
+  import { nonStandardRefInventory } from "../ops/model";
   import { editorFileSaveQueue, fileSaveKey } from "../files/serialSave";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
@@ -455,11 +472,117 @@
   const reviewedRepository = $derived(
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
   );
+  let proposalRefs = $state<string[]>([]);
+  let selectedProposalRef = $state("");
+  let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
+  let proposalChoices = $state<Record<string, ProposalResolutionChoiceInput>>({});
+  let proposalLoading = $state(false);
+  let proposalBuilding = $state(false);
+  let proposalError = $state<string | null>(null);
+  let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
+
+  async function refreshProposalRefs(surfaceError = false) {
+    const repo = $currentRepoPath;
+    if (!repo) {
+      proposalRefs = [];
+      return;
+    }
+    try {
+      const inv = await nonStandardRefInventory(repo);
+      const refs: string[] = [];
+      for (const ns of inv.namespaces ?? []) {
+        for (const sample of ns.samples ?? []) {
+          if (sample.refname.startsWith("refs/gitpulse/proposals/")) {
+            refs.push(sample.refname);
+          }
+        }
+      }
+      proposalRefs = refs;
+      if (!selectedProposalRef && refs.length > 0) {
+        selectedProposalRef = refs[0];
+      }
+    } catch (e) {
+      if (surfaceError) {
+        proposalError = formatError(e);
+      }
+    }
+  }
+
+  async function inspectProposal(refOverride?: string) {
+    const repo = $currentRepoPath;
+    const targetRef = (refOverride ?? selectedProposalRef).trim();
+    if (!repo || !targetRef) return;
+    proposalLoading = true;
+    proposalError = null;
+    resolvedProposalTree = null;
+    try {
+      const snap = await loadConflictProposal(repo, targetRef);
+      proposalSnapshot = snap;
+      const nextChoices: Record<string, ProposalResolutionChoiceInput> = {};
+      for (const file of snap.files) {
+        nextChoices[file.file_path] = file.proposed_marker_free
+          ? "AcceptProposal"
+          : { SessionChoice: "Ours" };
+      }
+      proposalChoices = nextChoices;
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalLoading = false;
+    }
+  }
+
+  function setProposalFileChoice(filePath: string, choice: ProposalResolutionChoiceInput) {
+    proposalChoices = { ...proposalChoices, [filePath]: choice };
+    resolvedProposalTree = null;
+  }
+
+  function isAcceptProposal(choice: ProposalResolutionChoiceInput | undefined): boolean {
+    return choice === "AcceptProposal";
+  }
+
+  function sessionChoiceOf(choice: ProposalResolutionChoiceInput | undefined): ConflictFileChoice | null {
+    if (choice && typeof choice === "object" && "SessionChoice" in choice) {
+      return choice.SessionChoice;
+    }
+    return null;
+  }
+
+  async function buildProposalTree() {
+    const repo = $currentRepoPath;
+    const snap = proposalSnapshot;
+    if (!repo || !snap) return;
+    proposalBuilding = true;
+    proposalError = null;
+    try {
+      const resolutions = snap.files.map((file) => ({
+        file_path: file.file_path,
+        revision: file.snapshot.revision ?? null,
+        choice: proposalChoices[file.file_path] ?? ("AcceptProposal" as const),
+      }));
+      resolvedProposalTree = await buildResolvedProposalTree(repo, {
+        proposal_ref: snap.proposal_ref,
+        expected_proposal_commit_oid: snap.proposal_commit_oid,
+        target_tip_oid: snap.tip_oid,
+        resolutions,
+      });
+    } catch (e) {
+      proposalError = formatError(e);
+      reportPanelError("conflict", e);
+    } finally {
+      proposalBuilding = false;
+    }
+  }
+
   $effect(() => {
     void reviewedRepository;
     untrack(() => {
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
+      proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalChoices = {};
+      proposalError = null; resolvedProposalTree = null;
+      void refreshProposalRefs(false);
     });
   });
 </script>
@@ -474,6 +597,112 @@
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
+  <details class="recovery-panel" data-testid="odb-proposal-panel">
+    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+    <div class="mt-2 flex flex-col gap-2">
+      <div class="flex flex-wrap items-center gap-1.5">
+        {#if proposalRefs.length > 0}
+          <select
+            class="gp-select"
+            data-testid="proposal-ref-select"
+            bind:value={selectedProposalRef}
+          >
+            {#each proposalRefs as refName (refName)}
+              <option value={refName}>{refName}</option>
+            {/each}
+          </select>
+        {/if}
+        <input
+          type="text"
+          class="gp-field min-w-56 flex-1 font-mono text-meta"
+          data-testid="proposal-ref-input"
+          bind:value={selectedProposalRef}
+          placeholder="refs/gitpulse/proposals/…"
+        />
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-testid="proposal-refresh-btn"
+          onclick={() => void refreshProposalRefs(true)}
+        >Refresh refs</button>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="primary"
+          data-testid="proposal-load-btn"
+          disabled={!selectedProposalRef.trim() || proposalLoading}
+          onclick={() => void inspectProposal()}
+        >{proposalLoading ? "Loading…" : "Load proposal"}</button>
+      </div>
+      {#if proposalError}
+        <div class="source-notice" role="alert" data-testid="proposal-error">{proposalError}</div>
+      {/if}
+      {#if proposalSnapshot}
+        <div data-testid="proposal-snapshot" class="flex flex-col gap-2 rounded-md border border-edge-soft p-2">
+          <div class="flex flex-wrap justify-between gap-2 text-meta">
+            <span><strong>{proposalSnapshot.proposal_ref}</strong> · resolver: {proposalSnapshot.resolver} · by: {proposalSnapshot.requested_by}</span>
+            <span class="font-mono text-textMuted">tip {proposalSnapshot.tip_oid.slice(0, 8)}</span>
+          </div>
+          {#each proposalSnapshot.files as pfile (pfile.file_path)}
+            {@const choice = proposalChoices[pfile.file_path]}
+            <div class="flex flex-col gap-1.5 rounded-md border border-edge-soft p-1.5" data-testid="proposal-file-row">
+              <div class="flex flex-wrap items-center justify-between gap-1.5">
+                <span class="font-mono text-meta">{pfile.file_path}</span>
+                <div class="flex items-center gap-1 text-micro">
+                  <span>{pfile.proposed_marker_free ? "Marker-free" : "Contains markers"}</span>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="proposal-choice-accept"
+                    aria-pressed={isAcceptProposal(choice)}
+                    onclick={() => setProposalFileChoice(pfile.file_path, "AcceptProposal")}
+                  >Accept proposal</button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="proposal-choice-ours"
+                    aria-pressed={sessionChoiceOf(choice) === "Ours"}
+                    onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Ours" })}
+                  >Ours</button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    data-testid="proposal-choice-theirs"
+                    aria-pressed={sessionChoiceOf(choice) === "Theirs"}
+                    onclick={() => setProposalFileChoice(pfile.file_path, { SessionChoice: "Theirs" })}
+                  >Theirs</button>
+                </div>
+              </div>
+              {#if pfile.proposed_text != null}
+                <pre class="m-0 max-h-28 overflow-auto rounded bg-surfaceHover/60 p-1.5 font-mono text-micro">{pfile.proposed_text}</pre>
+              {/if}
+            </div>
+          {/each}
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="primary"
+              data-testid="proposal-build-tree-btn"
+              disabled={proposalBuilding || proposalSnapshot.files.length === 0}
+              onclick={() => void buildProposalTree()}
+            >{proposalBuilding ? "Building ODB tree…" : "Build resolved ODB tree"}</button>
+          </div>
+        </div>
+      {/if}
+      {#if resolvedProposalTree}
+        <div class="source-notice" role="status" data-testid="proposal-resolved-tree">
+          Resolved ODB tree <code>{resolvedProposalTree.tree_oid}</code> ({resolvedProposalTree.resolved_files.length} file{resolvedProposalTree.resolved_files.length === 1 ? "" : "s"}).
+        </div>
+      {/if}
+    </div>
+  </details>
   {#if retained.some(item => item.recoveryCount || !conflictedFiles.some(file => file.path === item.file))}
     <details class="recovery-panel" bind:open={recoveryOpen}><summary>Draft recovery · retained choices</summary>
       {#if recoveryOpen}<div class="recovery-list">

@@ -12,13 +12,14 @@
    * shell or editor change was the agent's.
    */
   import { untrack } from "svelte";
-  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, PanelRightClose } from "@lucide/svelte";
+  import { FileCode2, FilePlus2, FileMinus2, ShieldQuestion, Ban, TriangleAlert, LoaderCircle, ExternalLink, GitCompareArrows, Pencil, PanelRightClose } from "@lucide/svelte";
   import { changedTurns, collectChanges, describeCode, parsePatch, type ChangeScope, type FileChange } from "../../mavi/changes";
   import { maviClient } from "../../mavi/client";
   import type { MaviHunk, ThreadState } from "../../mavi/types";
   import MaviHunks from "./MaviHunks.svelte";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { requestReveal } from "../../files/revealRequests";
+  import { openInPreferredEditor, reportEditorFailure } from "../../desktop/openInEditor";
 
   let {
     thread,
@@ -100,13 +101,51 @@
     return at < 0 ? { dir: "", name: path } : { dir: path.slice(0, at + 1), name: path.slice(at + 1) };
   }
 
-  let canOpen = $derived(!!root && !!$currentRepoPath && root.replace(/\/+$/, "") === $currentRepoPath.replace(/\/+$/, ""));
+  let canOpen = $derived(Boolean(root));
 
-  function openInExplorer(change: FileChange) {
-    const first = change.edits.flatMap((e) => (e.fromInput ? [] : e.hunks))[0];
-    if (first && first.newStart > 0) requestReveal(change.path, first.newStart, null);
+  function firstChangedLine(change: FileChange): number | undefined {
+    const editHunk = change.edits.flatMap((e) => (e.fromInput ? [] : e.hunks))[0];
+    if (editHunk && editHunk.newStart > 0) return editHunk.newStart;
+    const anyEditHunk = change.edits.flatMap((e) => e.hunks)[0];
+    if (anyEditHunk && anyEditHunk.newStart > 0) return anyEditHunk.newStart;
+    const fetchedPatch = fetched[patchKey(change)];
+    if (fetchedPatch && typeof fetchedPatch === "object" && "hunks" in fetchedPatch) {
+      const h = fetchedPatch.hunks[0];
+      if (h && h.newStart > 0) return h.newStart;
+    }
+    return undefined;
+  }
+
+  async function ensureChangeRepoOpen(): Promise<boolean> {
+    if (!root) return false;
+    const normalizedRoot = root.replace(/\/+$/, "");
+    const normalizedCurrent = ($currentRepoPath ?? "").replace(/\/+$/, "");
+    if (normalizedRoot === normalizedCurrent) return true;
+    return await repoStore.openRepo(root);
+  }
+
+  async function openInExplorer(change: FileChange) {
+    if (!(await ensureChangeRepoOpen())) return;
+    const line = firstChangedLine(change);
+    if (line && line > 0) requestReveal(change.path, line, null);
     repoStore.selectFilePath(change.path);
     repoStore.setActiveTab("code", "explorer");
+  }
+
+  async function openInDiff(change: FileChange) {
+    if (!(await ensureChangeRepoOpen())) return;
+    await repoStore.selectFileDiff(change.path, false);
+    repoStore.setActiveTab("history", "diff");
+  }
+
+  async function openChangeInEditor(change: FileChange) {
+    if (!root) return;
+    const line = firstChangedLine(change);
+    try {
+      await openInPreferredEditor(root, change.path, { line });
+    } catch (err) {
+      reportEditorFailure(err);
+    }
   }
 
   const STATE_LABEL: Record<FileChange["latestState"], string> = {
@@ -232,9 +271,38 @@
                 {/if}
               {/if}
               {#if canOpen}
-                <button class="gp-btn mt-2.5" data-variant="ghost" onclick={() => openInExplorer(change)}>
-                  <ExternalLink size={11} aria-hidden="true" /> Open in Explorer
-                </button>
+                <div class="mt-2.5 flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-open-explorer"
+                    onclick={() => void openInExplorer(change)}
+                  >
+                    <ExternalLink size={11} aria-hidden="true" /> Open in Explorer
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-open-diff"
+                    onclick={() => void openInDiff(change)}
+                  >
+                    <GitCompareArrows size={11} aria-hidden="true" /> Open in Diff
+                  </button>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="ghost"
+                    data-size="sm"
+                    data-testid="mavi-change-open-editor"
+                    onclick={() => void openChangeInEditor(change)}
+                  >
+                    <Pencil size={11} aria-hidden="true" /> Open in editor
+                  </button>
+                </div>
               {/if}
             </div>
           {/if}

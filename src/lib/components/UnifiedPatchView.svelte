@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, FileDiff, Filter } from "@lucide/svelte";
+  import { ChevronDown, ChevronRight, FileDiff, Filter, MessageSquarePlus, Trash2 } from "@lucide/svelte";
   import { splitUnifiedPatch, type UnifiedFileStatus } from "../diff/unifiedPatch";
+  import type { AddReviewCommentInput, ReviewComment, ReviewCommentSide } from "../diff/reviewComments";
 
   interface Props {
     patch: string;
@@ -9,6 +10,9 @@
     totalBytes?: number;
     emptyMessage?: string;
     defaultExpandLimit?: number;
+    comments?: readonly ReviewComment[];
+    onAddComment?: (input: Omit<AddReviewCommentInput, "scopeKey">) => void;
+    onRemoveComment?: (id: string) => void;
   }
 
   let {
@@ -18,7 +22,43 @@
     totalBytes,
     emptyMessage = "No textual changes in this diff.",
     defaultExpandLimit = 6,
+    comments = [],
+    onAddComment,
+    onRemoveComment,
   }: Props = $props();
+
+  let draftAnchor = $state<{
+    filePath: string;
+    lineNumber: number;
+    side: ReviewCommentSide;
+    snippet: string;
+    rowKey: string;
+  } | null>(null);
+  let draftNote = $state("");
+
+  function submitDraftComment() {
+    if (!draftAnchor || !onAddComment || !draftNote.trim()) return;
+    onAddComment({
+      filePath: draftAnchor.filePath,
+      startLine: draftAnchor.lineNumber,
+      endLine: draftAnchor.lineNumber,
+      side: draftAnchor.side,
+      snippet: draftAnchor.snippet,
+      note: draftNote.trim(),
+    });
+    draftAnchor = null;
+    draftNote = "";
+  }
+
+  function commentsForLine(filePath: string, lineNumber: number, side: ReviewCommentSide): ReviewComment[] {
+    return comments.filter(
+      (c) => c.filePath === filePath && c.side === side && lineNumber >= c.startLine && lineNumber <= c.endLine,
+    );
+  }
+
+  function fileCommentCount(filePath: string): number {
+    return comments.filter((c) => c.filePath === filePath).length;
+  }
 
   const files = $derived(splitUnifiedPatch(patch));
   let fileFilter = $state("");
@@ -183,6 +223,11 @@
               </span>
             </span>
             <span class="flex items-center gap-2 shrink-0 font-mono text-micro">
+              {#if fileCommentCount(file.path) > 0}
+                <span class="gp-chip" data-tone="accent" data-testid="unified-file-comment-count">
+                  {fileCommentCount(file.path)} note{fileCommentCount(file.path) === 1 ? "" : "s"}
+                </span>
+              {/if}
               {#if file.status !== "modified"}
                 <span class="gp-chip" data-tone={statusTone(file.status)}>{file.status}</span>
               {/if}
@@ -218,8 +263,12 @@
                       {hunk.header}
                     </div>
                     {#each hunk.lines.slice(0, Math.max(0, limit - priorLines)) as line, lineIdx (lineIdx)}
+                      {@const side = line.kind === "del" ? "old" : line.kind === "add" ? "new" : "ctx"}
+                      {@const lineNum = side === "old" ? (line.oldLine ?? 0) : (line.newLine ?? line.oldLine ?? 0)}
+                      {@const rowKey = `${key}:${hunkIdx}:${lineIdx}`}
+                      {@const lineComments = lineNum > 0 ? commentsForLine(file.path, lineNum, side) : []}
                       <div
-                        class="flex items-stretch whitespace-pre {line.kind === 'add'
+                        class="group flex items-stretch whitespace-pre {line.kind === 'add'
                           ? 'bg-ok/10 text-text'
                           : line.kind === 'del'
                             ? 'bg-danger/10 text-text'
@@ -227,11 +276,77 @@
                               ? 'text-textMuted italic'
                               : 'text-textMuted'}"
                       >
+                        {#if onAddComment && lineNum > 0 && line.kind !== "meta"}
+                          <button
+                            type="button"
+                            class="w-5 shrink-0 flex items-center justify-center opacity-0 group-hover:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15"
+                            aria-label={`Comment on ${file.path}:${lineNum}`}
+                            title={`Add review comment at ${file.path}:${lineNum}`}
+                            data-testid="unified-line-comment-btn"
+                            onclick={() => {
+                              draftAnchor = {
+                                filePath: file.path,
+                                lineNumber: lineNum,
+                                side,
+                                snippet: `${line.kind === "add" ? "+" : line.kind === "del" ? "-" : " "} ${line.text}`,
+                                rowKey,
+                              };
+                              draftNote = "";
+                            }}
+                          >
+                            <MessageSquarePlus size={11} />
+                          </button>
+                        {/if}
                         <span class="w-10 shrink-0 px-1.5 text-right select-none opacity-60">{line.oldLine ?? ""}</span>
                         <span class="w-10 shrink-0 pr-2 pl-1.5 text-right select-none opacity-60">{line.newLine ?? ""}</span>
                         <span class="w-5 shrink-0 text-center select-none">{line.kind === "add" ? "+" : line.kind === "del" ? "-" : line.kind === "meta" ? "\\" : " "}</span>
                         <span class="px-1.5 flex-1">{line.text}</span>
                       </div>
+                      {#each lineComments as c (c.id)}
+                        <div class="mx-4 my-1 flex items-start justify-between gap-2 rounded border border-accent/35 bg-accent/10 px-2.5 py-1.5 font-sans text-micro text-textPrimary" data-testid="unified-inline-comment">
+                          <div class="min-w-0 flex-1">
+                            <span class="font-mono text-accent">{c.filePath}:{c.startLine}{c.endLine > c.startLine ? `-${c.endLine}` : ""}</span>
+                            <p class="mt-0.5 whitespace-pre-wrap break-words">{c.note}</p>
+                          </div>
+                          {#if onRemoveComment}
+                            <button
+                              type="button"
+                              class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                              data-size="sm"
+                              aria-label="Remove review comment"
+                              onclick={() => onRemoveComment?.(c.id)}
+                            >
+                              <Trash2 size={11} />
+                            </button>
+                          {/if}
+                        </div>
+                      {/each}
+                      {#if draftAnchor?.rowKey === rowKey}
+                        <div class="mx-4 my-1 rounded border border-accent/35 bg-surface p-2 font-sans space-y-1.5" data-testid="unified-comment-composer">
+                          <div class="text-micro font-mono text-textMuted">
+                            Comment on {draftAnchor.filePath}:{draftAnchor.lineNumber}
+                          </div>
+                          <textarea
+                            class="gp-field-multi w-full min-h-12 text-xs"
+                            placeholder="Write review note for the agent…"
+                            aria-label={`Review note for ${draftAnchor.filePath}:${draftAnchor.lineNumber}`}
+                            bind:value={draftNote}
+                            onkeydown={(e) => {
+                              if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                                e.preventDefault();
+                                submitDraftComment();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                draftAnchor = null;
+                              }
+                            }}
+                          ></textarea>
+                          <div class="flex items-center justify-end gap-1.5">
+                            <button type="button" class="gp-btn" data-size="sm" data-variant="ghost" onclick={() => (draftAnchor = null)}>Cancel</button>
+                            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={!draftNote.trim()} onclick={submitDraftComment}>Add comment</button>
+                          </div>
+                        </div>
+                      {/if}
                     {/each}
                   {/if}
                 {/each}

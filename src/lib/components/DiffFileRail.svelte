@@ -22,14 +22,17 @@
    */
   import type { Snippet } from "svelte";
   import {
+    Check,
     ChevronDown,
     ChevronRight,
+    EyeOff,
     FileCode,
     Filter,
     GitBranch,
     GitCommitHorizontal,
     GitCompareArrows,
     ListTree,
+    MessageSquare,
     PanelLeftClose,
     Rows3,
     X,
@@ -70,6 +73,9 @@
     turns,
     /** A1 markers from the shared preview store — not a second query path. */
     previewMarkers = null,
+    viewedPaths = null,
+    collapseViewed = $bindable(false),
+    commentCounts = null,
   }: {
     rail: FileRail;
     currentPath: string | null;
@@ -94,6 +100,12 @@
     /** The Turns tab's body; the tab is offered only when one is given. */
     turns?: Snippet;
     previewMarkers?: Map<string, PreviewMarker> | null;
+    /** Paths marked as viewed for the active diff scope. */
+    viewedPaths?: ReadonlySet<string> | null;
+    /** When true, hide entries already marked as viewed. */
+    collapseViewed?: boolean;
+    /** Optional count of inline review comments keyed by file path. */
+    commentCounts?: ReadonlyMap<string, number> | null;
   } = $props();
 
   /** Row height for the windowed file list; must match the row's own height. */
@@ -126,9 +138,17 @@
         : "Changed files",
   );
 
+  const viewedCount = $derived(
+    viewedPaths ? rail.entries.filter((entry) => viewedPaths.has(entry.path)).length : 0,
+  );
+  const visibleEntries = $derived(
+    collapseViewed && viewedPaths
+      ? rail.entries.filter((entry) => !viewedPaths.has(entry.path))
+      : rail.entries,
+  );
   const result = $derived(
     buildRailRows({
-      entries: rail.entries,
+      entries: visibleEntries,
       mode,
       query,
       isCollapsed: (dir) => collapsed.has(dir),
@@ -380,6 +400,20 @@
       {filesHeading}
     </span>
     <span class="ml-auto text-micro tabular-nums text-textMuted">{rail.entries.length}</span>
+    {#if viewedCount > 0 || collapseViewed}
+      <button
+        type="button"
+        class="gp-btn px-1.5! text-micro flex items-center gap-1 {collapseViewed ? 'border-accent bg-accent/10 text-accent' : 'text-textMuted'}"
+        data-size="sm"
+        aria-pressed={collapseViewed}
+        data-testid="rail-collapse-viewed"
+        title={collapseViewed ? "Show all viewed files" : "Collapse all viewed files"}
+        onclick={() => (collapseViewed = !collapseViewed)}
+      >
+        <EyeOff size={11} />
+        <span>{collapseViewed ? `Show viewed (${viewedCount})` : "Collapse all viewed"}</span>
+      </button>
+    {/if}
     <div class="gp-segmented p-0.5!" role="group" aria-label="File list layout">
       <button
         type="button"
@@ -467,11 +501,13 @@
       {@const active = isActiveRow(row, index)}
       {@const churn = churnLabel(row.entry)}
       {@const marker = previewMarkers?.get(row.entry.path) ?? null}
+      {@const isViewed = viewedPaths?.has(row.entry.path) ?? false}
+      {@const commentCount = commentCounts?.get(row.entry.path) ?? 0}
       <button
         type="button"
         class="flex w-full items-center gap-1.5 py-0.5 pr-2 text-left text-meta hover:bg-surfaceHover {active
           ? 'bg-accent/10 text-accent'
-          : 'text-textMuted'}"
+          : isViewed ? 'text-textMuted/65' : 'text-textMuted'}"
         style="height: {ROW_HEIGHT}px; padding-left: {8 + row.depth * 10}px"
         aria-current={active ? "true" : undefined}
         title={marker ? `${row.title} — ${marker.title}` : row.title}
@@ -486,6 +522,26 @@
           {/if}
           <span class="shrink-0 truncate">{row.name}</span>
         </span>
+        {#if isViewed}
+          <span
+            class="shrink-0 text-ok"
+            title="Viewed"
+            aria-label="Viewed"
+            data-testid="rail-file-viewed"
+          >
+            <Check size={11} />
+          </span>
+        {/if}
+        {#if commentCount > 0}
+          <span
+            class="shrink-0 inline-flex items-center gap-0.5 rounded px-1 font-mono text-micro tabular-nums bg-accent/15 text-accent"
+            title={`${commentCount} review comment${commentCount === 1 ? "" : "s"}`}
+            data-testid="rail-file-comments"
+          >
+            <MessageSquare size={9} />
+            {commentCount}
+          </span>
+        {/if}
         {#if marker && marker.kind !== "clean"}
           <span
             class="shrink-0 rounded px-0.5 font-mono text-micro tabular-nums {marker.kind === 'breaks'

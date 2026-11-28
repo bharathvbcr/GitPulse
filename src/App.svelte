@@ -191,6 +191,8 @@
   import { quitRisks } from "./lib/terminal/quitGuard";
   import { maviQuitRisks } from "./lib/mavi/quit";
   import { maviStore } from "./lib/mavi/store.svelte";
+  import { nextNeedsYouThread } from "./lib/mavi/triageJump";
+  import { showMaviThread } from "./lib/mavi/navigate";
   import { decideQuitManagedRuns, decideQuitTerminals, readTerminalBackend, type QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {
@@ -753,12 +755,55 @@
     void refreshToolsStatus();
     void refreshToolConfig();
 
+    let appBracketPrefix: "[" | "]" | null = null;
+    let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
+    const setAppBracket = (prefix: "[" | "]") => {
+      appBracketPrefix = prefix;
+      if (appBracketTimer !== null) clearTimeout(appBracketTimer);
+      appBracketTimer = setTimeout(() => {
+        appBracketPrefix = null;
+        appBracketTimer = null;
+      }, 800);
+    };
+
+    const escapeBrowserFocus = () => {
+      const target =
+        document.querySelector<HTMLElement>('[data-view-tab], [role="tab"][aria-selected="true"]') ??
+        document.getElementById(VIEW_PANE_ID);
+      target?.focus();
+    };
+    window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
+    track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
+
+      if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.key === "[" || e.key === "]") {
+          setAppBracket(e.key);
+        } else if (e.key.toLowerCase() === "w" && appBracketPrefix) {
+          const delta = appBracketPrefix === "]" ? 1 : -1;
+          appBracketPrefix = null;
+          e.preventDefault();
+          const target = nextNeedsYouThread(
+            maviStore.records,
+            (record) => maviStore.status(record),
+            maviStore.openKey,
+            delta,
+          );
+          if (target) void showMaviThread(target.key);
+          else toastStore.info("No Mavi approvals or questions waiting.");
+          return;
+        } else {
+          appBracketPrefix = null;
+        }
+      } else if (!e.altKey) {
+        appBracketPrefix = null;
+      }
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
         e.preventDefault();

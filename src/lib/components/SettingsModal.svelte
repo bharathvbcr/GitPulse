@@ -97,7 +97,12 @@
   import HostLoadInputSetting from "./HostLoadInputSetting.svelte";
   import HostLoadDiskGuardSetting from "./HostLoadDiskGuardSetting.svelte";
   import WatchScopeSetting from "./WatchScopeSetting.svelte";
-  import { EDITOR_CHOICES } from "../desktop/editorChoice";
+  import {
+    EDITOR_SEGMENT_OPTIONS,
+    isCustomEditorChoice,
+    isEditorPreset,
+    type EditorSegmentValue,
+  } from "../desktop/editorChoice";
   import AgentLimitSetting from "./AgentLimitSetting.svelte";
   import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
@@ -203,6 +208,51 @@
   // Live, not cached with the platform snapshot: a model can finish downloading
   // and Apple Intelligence can be switched off while GitPulse is running.
   let apple = $state<AppleIntelligenceStatus | null>(null);
+  let customEditorSelected = $state(isCustomEditorChoice($interfaceStore.preferredEditor));
+  let customEditorTemplate = $state(
+    isCustomEditorChoice($interfaceStore.preferredEditor)
+      ? $interfaceStore.preferredEditor.custom
+      : "",
+  );
+
+  $effect(() => {
+    const pref = $interfaceStore.preferredEditor;
+    if (isCustomEditorChoice(pref)) {
+      customEditorSelected = true;
+      customEditorTemplate = pref.custom;
+    } else if (!customEditorSelected) {
+      customEditorTemplate = "";
+    }
+  });
+
+  const selectedEditorSegment = $derived<EditorSegmentValue>(
+    isCustomEditorChoice($interfaceStore.preferredEditor) || customEditorSelected
+      ? "custom"
+      : $interfaceStore.preferredEditor,
+  );
+
+  function selectEditorSegment(next: EditorSegmentValue) {
+    if (next === "custom") {
+      customEditorSelected = true;
+      if (customEditorTemplate.trim().length > 0) {
+        interfaceStore.setPreferredEditor({ custom: customEditorTemplate.trim() });
+      }
+      return;
+    }
+    customEditorSelected = false;
+    if (isEditorPreset(next)) {
+      interfaceStore.setPreferredEditor(next);
+    }
+  }
+
+  function updateCustomEditorTemplate(value: string) {
+    customEditorTemplate = value;
+    customEditorSelected = true;
+    if (value.trim().length > 0) {
+      interfaceStore.setPreferredEditor({ custom: value.trim() });
+    }
+  }
+
   async function loadApple() {
     const status = await appleIntelligenceStatus();
     if (isOpen) apple = status;
@@ -1068,16 +1118,37 @@
                   </div>
                   <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
-                    <SettingSegment
-                      ariaLabel="External editor"
-                      options={EDITOR_CHOICES}
-                      value={$interfaceStore.preferredEditor}
-                      onselect={(editor) => interfaceStore.setPreferredEditor(editor)}
-                    />
+                    <select
+                      aria-label="External editor"
+                      data-testid="preferred-editor-select"
+                      class="gp-select"
+                      value={selectedEditorSegment}
+                      onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
+                    >
+                      {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
+                        <option value={option.value}>{option.label}</option>
+                      {/each}
+                    </select>
+                    {#if selectedEditorSegment === "custom"}
+                      <div class="mt-2 space-y-1">
+                        <input
+                          type="text"
+                          aria-label="Custom editor command template"
+                          data-testid="preferred-editor-custom-input"
+                          class="gp-field w-full font-mono text-meta"
+                          placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
+                          value={customEditorTemplate}
+                          oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <p class="text-textMuted text-micro">
+                          Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
+                        </p>
+                      </div>
+                    {/if}
                     <p class="text-textMuted text-micro mt-1.5">
                       Where Open in editor sends a file, at the selected line when there is
-                      one. Auto takes the first installed of VS Code, Antigravity IDE, Cursor and Zed; a
-                      named editor that is not installed is an error, never a substitute.
+                      one. Auto tries installed editors in order; a chosen editor that is not installed
+                      returns an error rather than substituting another.
                     </p>
                   </div>
                   </section>
