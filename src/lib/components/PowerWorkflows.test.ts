@@ -152,13 +152,16 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain('e.key.toLowerCase() === "o"');
   });
 
-  it("wires WorktreesPanel dirty queue stepper ([l/]l) and Land Queue batch merge (cmd_worktree_merge_batch)", () => {
+  it("wires WorktreesPanel dirty queue stepper ([l/]l) and Land Queue batch merge (cmd_worktree_merge_batch) with scratch verification", () => {
     const source = readFileSync(new URL("./WorktreesPanel.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepReviewQueue");
     expect(source).toContain('data-testid="worktree-queue-prev"');
     expect(source).toContain('data-testid="worktree-queue-next"');
     expect(source).toContain('data-testid="worktrees-land-queue-btn"');
     expect(source).toContain('"cmd_worktree_merge_batch"');
+    expect(source).toContain("let batchVerifyInScratch = $state(true);");
+    expect(source).toContain('label="Verify in scratch"');
+    expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
   });
 
   it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder using $currentRepoPath", async () => {
@@ -231,6 +234,14 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(diffSource).toContain("isSurfaceShortcutEligible(rootEl, target)");
     expect(wtSource).toContain("isSurfaceShortcutEligible(panelRoot, event.target)");
     expect(wtSource).toContain("<div bind:this={panelRoot}>");
+  });
+
+  it("wires expanded EditorChoice presets and Custom command template UI in SettingsModal", () => {
+    const source = readFileSync(new URL("./SettingsModal.svelte", import.meta.url), "utf8");
+    expect(source).toContain('data-testid="preferred-editor-select"');
+    expect(source).toContain('data-testid="preferred-editor-custom-input"');
+    expect(source).toContain("EDITOR_SEGMENT_OPTIONS");
+    expect(source).toContain("interfaceStore.setPreferredEditor");
   });
 
   it("wires RebaseModal Alt+ArrowUp/Down commit reordering & buttons", () => {

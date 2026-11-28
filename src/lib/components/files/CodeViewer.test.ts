@@ -158,6 +158,13 @@ describe("CodeViewer", () => {
     expect(source).toContain("if (!usesTreeSitter(lang) || isEditing || linesTruncated) return;");
   });
 
+  it("renders non-tree-sitter syntect languages cleanly without forcing plaintext", () => {
+    const { body } = render(CodeViewer, {
+      props: { filePath: "main.go", content: "package main\nfunc main() {}\n", readOnly: true },
+    });
+    expect(body).toContain("package");
+  });
+
   it("scrolls long lines and chrome instead of letting them overlap", () => {
     expect(source).toContain("contentWidth");
     expect(source).toContain("scaledRowHeight");

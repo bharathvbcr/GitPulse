@@ -169,6 +169,7 @@
   let loadingSummaries = $state<Record<string, boolean>>({});
   let batchSelected = $state<Set<string>>(new Set());
   let batchRemoveWorktrees = $state(true);
+  let batchVerifyInScratch = $state(true);
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
@@ -878,7 +879,7 @@
     error = null;
     batchResult = null;
     try {
-      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: false });
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
       if (lanes.length === 0) return;
       for (const lane of lanes) {
         if (!lane.worktree_path) continue;
@@ -1134,6 +1135,18 @@
                   : `Land Queue (${batchSelected.size})`}
             </span>
           </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
+          <Checkbox
+            label="Verify in scratch"
+            checked={batchVerifyInScratch}
+            onchange={(next) => (batchVerifyInScratch = next)}
+          />
+          <Checkbox
+            label="Remove worktrees after land"
+            checked={batchRemoveWorktrees}
+            onchange={(next) => (batchRemoveWorktrees = next)}
+          />
         </div>
         {#if batchConfirm}
           <p class="text-warn" role="status">
