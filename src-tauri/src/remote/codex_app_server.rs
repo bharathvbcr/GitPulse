@@ -487,18 +487,46 @@ impl CodexAppServerClient {
     /// Starts a new Codex thread using ONLY the host-configured, immutable
     /// `approval_policy` and `sandbox_mode`.
     pub async fn thread_start(&self) -> Result<String, CodexError> {
+        self.thread_start_with_options(None).await
+    }
+
+    /// Starts a new Codex thread with an optional host-selected model, keeping
+    /// `approval_policy` and `sandbox_mode` strictly host-owned.
+    pub async fn thread_start_with_options(
+        &self,
+        model: Option<&str>,
+    ) -> Result<String, CodexError> {
+        let mut params = json!({
+            "cwd": self.config.cwd.to_string_lossy(),
+            "approvalPolicy": self.config.approval_policy.as_wire_str(),
+            "sandbox": self.config.sandbox_mode.as_wire_str(),
+        });
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("model".into(), json!(m));
+            }
+        }
+        let result = self.call("thread/start", params).await?;
+        extract_id(&result, &["threadId", "thread_id", "id"])
+            .ok_or_else(|| CodexError::Io(format!("thread/start missing threadId: {result}")))
+    }
+
+    /// Resumes an existing Codex thread by `thread_id` under the host's
+    /// immutable `approval_policy` and `sandbox_mode`.
+    pub async fn thread_resume(&self, thread_id: &str) -> Result<String, CodexError> {
         let result = self
             .call(
-                "thread/start",
+                "thread/resume",
                 json!({
+                    "threadId": thread_id,
                     "cwd": self.config.cwd.to_string_lossy(),
                     "approvalPolicy": self.config.approval_policy.as_wire_str(),
                     "sandbox": self.config.sandbox_mode.as_wire_str(),
                 }),
             )
             .await?;
-        extract_id(&result, &["threadId", "thread_id", "id"])
-            .ok_or_else(|| CodexError::Io(format!("thread/start missing threadId: {result}")))
+        Ok(extract_id(&result, &["threadId", "thread_id", "id"])
+            .unwrap_or_else(|| thread_id.to_string()))
     }
 
     /// Starts a new turn on `thread_id` — wakes an idle thread cleanly (**true
