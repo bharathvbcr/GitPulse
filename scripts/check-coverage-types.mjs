@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 147 contracts over
- * 386 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 149 contracts over
+ * 390 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -355,6 +355,11 @@ export const CONTRACTS = Object.freeze([
   // The durable log's self-report. `degraded` is the field that must not
   // drift: drop it and an incomplete log renders as a complete one.
   { label: "diagnostics", rustPath: rust("logging.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["PersistedLog"] },
+  // The log directory's account of itself. `capped_short` and `degraded` are the
+  // fields that must not drift: drop either and a record cut short by the size
+  // cap, or a prune that could not run, reads as a full seven days.
+  { label: "log-files", rustPath: rust("logging", "retention.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["LogFileInfo", "LogPruneSummary", "LogFilesReport"] },
+  { label: "log-forward", rustPath: rust("logging", "forward.rs"), tsPath: ts("diagnostics", "logFiles.ts"), structs: ["ForwardOutcome"] },
   // A degraded subsystem and a mismatched daemon are only ever shown, so a
   // dropped field would silently stop saying so.
   { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded"] },

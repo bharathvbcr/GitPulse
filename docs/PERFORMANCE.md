@@ -64,8 +64,9 @@ native commands.
   all documents refreshed.
 
 - **Durable diagnostics log** (`~/Library/Logs/Waylode/waylode.log` on macOS,
-  with `waylode.log.1` as the previous generation; legacy pre-rename installs
-  wrote `~/Library/Logs/GitPulse/gitpulse.log`). Each is bounded to 1 MiB. The
+  with dated archives `waylode.<UTC time>.log` kept for seven days; legacy
+  pre-rename installs wrote `~/Library/Logs/GitPulse/gitpulse.log`). Each file
+  is bounded to 2 MiB and the directory to 128 MiB. The
   Diagnostics report includes the actual path and any read/write degradation.
   The new performance records contain no command arguments or result bodies.
 
