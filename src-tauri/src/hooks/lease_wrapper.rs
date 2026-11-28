@@ -61,7 +61,175 @@ pub const ANNOUNCE_ENV: &str = "WAYLODE_LEASE_ANNOUNCE_MS";
 pub const LEGACY_ANNOUNCE_ENV: &str = "GITPULSE_LEASE_ANNOUNCE_MS";
 
 /// Programs the wrapper is installed in front of.
-pub const PROGRAMS: [&str; 2] = ["cargo", "go"];
+pub const PROGRAMS: [&str; 10] = [
+    "cargo",
+    "go",
+    "bun",
+    "npm",
+    "pnpm",
+    "vitest",
+    "tsc",
+    "pytest",
+    "cmake",
+    "xcodebuild",
+];
+
+fn first_subcommand<'a>(words: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let mut skip_next = false;
+    for w in words {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if value_flags.iter().any(|f| w == f) {
+            skip_next = true;
+            continue;
+        }
+        if w.starts_with('-') || w.starts_with('+') {
+            continue;
+        }
+        return Some(w.as_str());
+    }
+    None
+}
+
+fn has_any_flag(words: &[String], flags: &[&str]) -> bool {
+    words.iter().any(|w| flags.iter().any(|f| w == f))
+}
+
+fn is_dev_or_watch_script(script: Option<&str>) -> bool {
+    matches!(
+        script,
+        Some("dev" | "start" | "serve" | "watch" | "preview" | "storybook")
+    )
+}
+
+/// Whether `program` invoked with `words` is a heavy build/test/check command
+/// that should take a build lease.
+pub fn is_leased_command(program: &str, words: &[String]) -> bool {
+    if matches!(program, "cargo" | "go") {
+        return leased(program, words);
+    }
+    if has_any_flag(words, &["--help", "-h"]) {
+        return false;
+    }
+    match program {
+        "bun" => {
+            if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
+                return false;
+            }
+            let sub = first_subcommand(words, &["--cwd", "-c", "--config", "--env-file"]);
+            match sub {
+                Some("test" | "build") => true,
+                Some("run") => {
+                    let after_run: Vec<String> = words
+                        .iter()
+                        .skip_while(|w| w.as_str() != "run")
+                        .skip(1)
+                        .cloned()
+                        .collect();
+                    let script = first_subcommand(&after_run, &[]);
+                    script.is_some() && !is_dev_or_watch_script(script)
+                }
+                _ => false,
+            }
+        }
+        "npm" | "pnpm" => {
+            if has_any_flag(words, &["--version", "-v", "--watch", "-w"]) {
+                return false;
+            }
+            let sub = first_subcommand(
+                words,
+                &[
+                    "--prefix",
+                    "-C",
+                    "--dir",
+                    "--filter",
+                    "-F",
+                    "--workspace",
+                    "-w",
+                ],
+            );
+            match sub {
+                Some("test" | "t" | "tst" | "exec" | "build" | "typecheck" | "check" | "lint") => {
+                    true
+                }
+                Some("run" | "run-script") => {
+                    let after_run: Vec<String> = words
+                        .iter()
+                        .skip_while(|w| !matches!(w.as_str(), "run" | "run-script"))
+                        .skip(1)
+                        .cloned()
+                        .collect();
+                    let script = first_subcommand(&after_run, &["--workspace", "-w"]);
+                    script.is_some() && !is_dev_or_watch_script(script)
+                }
+                _ => false,
+            }
+        }
+        "vitest" => {
+            if has_any_flag(words, &["--version", "-v", "--watch", "-w", "--ui"]) {
+                return false;
+            }
+            first_subcommand(words, &["--config", "-c", "--root", "-r", "--dir"]) != Some("watch")
+        }
+        "tsc" => !has_any_flag(
+            words,
+            &[
+                "--version",
+                "-v",
+                "--watch",
+                "-w",
+                "--init",
+                "--showConfig",
+                "--listFilesOnly",
+            ],
+        ),
+        "pytest" => !has_any_flag(
+            words,
+            &[
+                "--version",
+                "-V",
+                "--collect-only",
+                "--co",
+                "--fixtures",
+                "--markers",
+            ],
+        ),
+        "cmake" => {
+            if words.is_empty()
+                || has_any_flag(
+                    words,
+                    &["--version", "-E", "--find-package", "--system-information"],
+                )
+            {
+                return false;
+            }
+            has_any_flag(words, &["--build", "--workflow", "--preset", "-B", "-S"])
+        }
+        "xcodebuild" => {
+            if words.is_empty()
+                || has_any_flag(
+                    words,
+                    &[
+                        "-help",
+                        "-usage",
+                        "-version",
+                        "-showsdks",
+                        "-showdestinations",
+                        "-list",
+                        "-checkFirstLaunchStatus",
+                        "-license",
+                    ],
+                )
+            {
+                return false;
+            }
+            true
+        }
+        _ => false,
+    }
+}
 
 /// The exit status of a build that waited the whole of `wait_hard_s`.
 pub const EXIT_GAVE_UP: i32 = 75;
@@ -663,7 +831,7 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         || std::env::var_os(SHIM_HELD_ENV).is_some();
     let booked = std::env::var_os("MAC_HEAVY_LABEL").is_some_and(|v| !v.is_empty());
     let settings = crate::tool_config::host_load_leases();
-    let is_leased = leased(program, &words);
+    let is_leased = is_leased_command(program, &words);
     let steward_active = is_leased
         && !nested
         && !booked
@@ -715,6 +883,11 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         }
     } else if program == "go" && steward_active {
         defaults.push(("GOMAXPROCS", jobs_for(cpus, settings.slots).to_string()));
+    } else if program == "cmake" {
+        defaults.push((
+            "CMAKE_BUILD_PARALLEL_LEVEL",
+            jobs_for(cpus, settings.slots).to_string(),
+        ));
     }
     let grant = match acquired {
         Acquired::Granted {
@@ -1037,3 +1210,80 @@ fn append_line_once(path: &OsStr, line: &str) -> std::io::Result<bool> {
 #[cfg(test)]
 #[path = "lease_wrapper_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod universal_lease_tests {
+    use super::*;
+
+    fn words(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn programs_list_covers_universal_build_tools() {
+        for prog in [
+            "cargo",
+            "go",
+            "bun",
+            "npm",
+            "pnpm",
+            "vitest",
+            "tsc",
+            "pytest",
+            "cmake",
+            "xcodebuild",
+        ] {
+            assert!(PROGRAMS.contains(&prog), "missing {prog} from PROGRAMS");
+            let argv = vec![OsString::from(prog), OsString::from("--version")];
+            let (parsed, _) = invocation(&argv).expect("invocation should match symlink");
+            assert_eq!(parsed, prog);
+        }
+    }
+
+    #[test]
+    fn universal_tools_classify_heavy_builds_and_exempt_queries_or_watches() {
+        for (prog, args) in [
+            ("cargo", &["build", "--release"][..]),
+            ("go", &["test", "./..."][..]),
+            ("bun", &["test"][..]),
+            ("bun", &["run", "build"][..]),
+            ("npm", &["test"][..]),
+            ("npm", &["run", "build"][..]),
+            ("pnpm", &["--filter", "web", "test"][..]),
+            ("pnpm", &["run", "check"][..]),
+            ("vitest", &["run"][..]),
+            ("tsc", &["--noEmit"][..]),
+            ("pytest", &["tests/unit"][..]),
+            ("cmake", &["--build", "build"][..]),
+            ("xcodebuild", &["-scheme", "App", "test"][..]),
+        ] {
+            assert!(
+                is_leased_command(prog, &words(args)),
+                "{prog} {args:?} should be leased"
+            );
+        }
+
+        for (prog, args) in [
+            ("bun", &["install"][..]),
+            ("bun", &["run", "dev"][..]),
+            ("bun", &["--version"][..]),
+            ("npm", &["install"][..]),
+            ("npm", &["run", "dev"][..]),
+            ("pnpm", &["add", "lodash"][..]),
+            ("pnpm", &["--help"][..]),
+            ("vitest", &["--watch"][..]),
+            ("tsc", &["--watch"][..]),
+            ("tsc", &["--version"][..]),
+            ("pytest", &["--collect-only"][..]),
+            ("cmake", &["--version"][..]),
+            ("cmake", &[][..]),
+            ("xcodebuild", &["-showsdks"][..]),
+            ("xcodebuild", &[][..]),
+        ] {
+            assert!(
+                !is_leased_command(prog, &words(args)),
+                "{prog} {args:?} should NOT be leased"
+            );
+        }
+    }
+}
