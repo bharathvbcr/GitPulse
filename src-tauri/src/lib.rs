@@ -16,6 +16,7 @@ pub mod ai;
 pub mod alerts;
 pub mod analyzer;
 pub mod browser;
+pub mod campaigns;
 pub mod ci_local;
 pub mod codeintel;
 pub mod commands;
