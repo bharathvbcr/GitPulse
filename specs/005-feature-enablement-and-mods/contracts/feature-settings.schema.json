@@ -39,7 +39,6 @@
     "background": {
       "enum": [
         "bg:ci-watch",
-        "bg:verification-sweep",
         "bg:devmap-live-refresh"
       ]
     }

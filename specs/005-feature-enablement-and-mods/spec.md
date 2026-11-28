@@ -1,6 +1,6 @@
 # Feature: 005 - Feature Enablement, Finer Visibility & Mods
 
-> **Status (2026-11-28)**: Specified from the customizability audit of the same date. Phase 1 (feature enablement) is being built on `feat/feature-enablement`; Phases 2-4 are specified and not started. Canonical owner: **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).
+> **Status (2026-11-28)**: Specified from the customizability audit of the same date. A peer session (`claude:customizability-coord`) relayed an owner answer giving feature enablement to the mods lane (`feat/customizability-and-mods`). The answer is unconfirmed in this lane's session and awaits the owner. As of 20:53Z that lane's `src/lib/views/capabilities.ts` still uses ids outside this spec and keeps the disabled set in webview `localStorage` only. The Phase 1 implementation on `feat/feature-enablement` (a374f24bc frontend, a259502f0 Rust) is **parked** as a reference. It is not landed, and its full gate was not run. `bg:verification-sweep` was dropped from Phase 1, because cards awaiting verification cannot yet say the sweep is off. Canonical owner: **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).
 
 ## 1. Problem Statement & Motivation
 
