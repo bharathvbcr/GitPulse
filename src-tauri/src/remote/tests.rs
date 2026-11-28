@@ -1583,25 +1583,28 @@ fn relay_tls_stack_is_rustls() {
         "Cargo.lock does not resolve rustls"
     );
 
-    let built = super::tunnel::relay_tls_client_config();
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let config = built.expect("the OS root store always has roots on macOS and Windows");
-        let ring = rustls::crypto::ring::default_provider();
-        assert_eq!(
-            config.crypto_provider().cipher_suites,
-            ring.cipher_suites,
-            "relay client must use the ring crypto provider"
-        );
-        assert!(
-            config.crypto_provider().cipher_suites.iter().all(|s| ring.cipher_suites.contains(s)),
-            "relay client offers a cipher suite the ring provider does not"
-        );
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        // A host with no CA bundle must fail closed, never build an empty trust store.
-        if let Err(e) = built {
+    // Whenever a config is built, on any platform, it must be ring's. Only a host
+    // with no CA bundle may refuse, and it must say so rather than build an
+    // empty trust store; macOS and Windows always have roots.
+    match super::tunnel::relay_tls_client_config() {
+        Ok(config) => {
+            let ring = rustls::crypto::ring::default_provider();
+            assert_eq!(
+                config.crypto_provider().cipher_suites,
+                ring.cipher_suites,
+                "relay client must use the ring crypto provider"
+            );
+            assert_eq!(
+                config.crypto_provider().kx_groups.len(),
+                ring.kx_groups.len(),
+                "relay client must use ring's key exchange groups"
+            );
+        }
+        Err(e) => {
+            assert!(
+                !cfg!(any(target_os = "macos", windows)),
+                "the OS root store always has roots on macOS and Windows: {e}"
+            );
             assert!(e.contains("OS trust store"), "unexpected error: {e}");
         }
     }
