@@ -91,6 +91,7 @@
   import AgentConnectPanel from "./AgentConnectPanel.svelte";
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
+  import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
@@ -1112,6 +1113,14 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
                   <div data-setting="agent-defaults" hidden={!shown("agent-defaults")}>
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
+                  <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
+                    <IsolationSettingsSection
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>

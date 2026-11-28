@@ -412,6 +412,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Agent plugin surface",
     keywords: "mcp codex plugin tools read-only agents claude grok antigravity agy protocol",
   },
+  {
+    id: "agent-isolation",
+    section: "agents",
+    label: "Runtime isolation posture",
+    keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
+  },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.
   {

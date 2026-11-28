@@ -385,6 +385,12 @@ export const CONTRACTS = Object.freeze([
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
   { label: "conflict-file-key", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictFileKey"] },
   { label: "non-standard-ref-inventory", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["NonStandardRefSample", "NonStandardRefNamespaceSummary", "NonStandardRefInventory"] },
+  { label: "isolation-commands", rustPath: rust("commands", "isolation.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EnforcedIsolationPolicy"] },
+  { label: "isolation-policy", rustPath: rust("isolation", "policy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["CredentialBinding", "EgressPolicy", "ResourceLimits", "IsolationPolicy", "EnterprisePostureFloor", "FloorViolation"] },
+  { label: "isolation-backend", rustPath: rust("isolation", "backend.rs"), tsPath: ts("isolation", "types.ts"), structs: ["BackendProbe"] },
+  { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
+  { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
+  { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
 ]);
 
 /**

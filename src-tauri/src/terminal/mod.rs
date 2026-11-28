@@ -478,8 +478,11 @@ pub struct HostedSessionMeta {
     pub child_launcher: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub child_title: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_meta: Option<AgentSessionMeta>,
+    #[serde(default)]
+    pub isolation_posture: crate::isolation::policy::IsolationPosture,
     pub telemetry: SessionTelemetry,
 }
 
@@ -547,9 +550,141 @@ struct SessionEntry {
     child_title: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     token_hash_hex: Option<String>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    isolation_posture: crate::isolation::policy::IsolationPosture,
+    container_lane: Option<Arc<ContainerLaneGuard>>,
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+}
+
+struct ContainerLaneState {
+    runtime: crate::isolation::policy::ContainerRuntimeKind,
+    lane_id: String,
+    isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
+    lane_root: std::path::PathBuf,
+    proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
+    preserve_on_drop: bool,
+}
+
+impl Drop for ContainerLaneState {
+    fn drop(&mut self) {
+        if !self.preserve_on_drop {
+            let _ = std::fs::remove_dir_all(&self.lane_root);
+        }
+    }
+}
+
+struct ContainerLaneGuard {
+    state: Mutex<Option<ContainerLaneState>>,
+}
+
+impl ContainerLaneGuard {
+    fn new(state: ContainerLaneState) -> Self {
+        Self {
+            state: Mutex::new(Some(state)),
+        }
+    }
+
+    fn stop(&self) {
+        let Some(mut state) = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
+            return;
+        };
+        if let Ok(backend) = crate::isolation::backend::select_backend(state.runtime) {
+            if let Err(err) = backend.stop_lane(&state.lane_id) {
+                log::warn!(
+                    target: "terminal",
+                    "failed to stop container lane {}: {err}",
+                    state.lane_id
+                );
+            }
+        }
+        if let Some(ref tx) = state.proxy_shutdown {
+            let _ = tx.send(());
+        }
+        match crate::isolation::git_boundary::fetch_lane_back_to_host(&state.isolated_git) {
+            Ok(sha) => log::info!(
+                target: "terminal",
+                "fetched container lane branch '{}' back to host ({sha})",
+                state.isolated_git.lane_branch
+            ),
+            Err(err) => {
+                // #27: Preserve clone_dir on fetch failure so user/agent work is never deleted.
+                state.preserve_on_drop = true;
+                log::warn!(
+                    target: "terminal",
+                    "container lane '{}' fetch-back failed (preserving clone at '{}'): {err}",
+                    state.isolated_git.lane_branch,
+                    state.isolated_git.clone_dir.display()
+                );
+            }
+        }
+    }
+}
+
+struct EgressProxyThread {
+    addr: String,
+    shutdown: std::sync::mpsc::Sender<()>,
+}
+
+fn spawn_egress_proxy_thread(
+    policy: crate::isolation::policy::EgressPolicy,
+    secrets: crate::isolation::egress_proxy::ProxySecretStore,
+    auth_token: String,
+) -> Result<EgressProxyThread, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("isolation-egress-proxy".to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("failed to build proxy runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let audit = crate::commands::global_egress_audit_log().clone();
+                match crate::isolation::egress_proxy::start_egress_proxy_with_audit(
+                    policy,
+                    secrets,
+                    audit,
+                    Some(auth_token),
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        let addr = handle.addr.to_string();
+                        let _ = ready_tx.send(Ok(addr));
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = stop_rx.recv();
+                        })
+                        .await;
+                        handle.shutdown();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        })
+        .map_err(|e| format!("failed to spawn egress proxy thread: {e}"))?;
+    let addr = ready_rx
+        .recv()
+        .map_err(|_| "egress proxy thread exited before reporting listen address".to_owned())??;
+    Ok(EgressProxyThread {
+        addr,
+        shutdown: stop_tx,
+    })
 }
 
 /// Milliseconds on a clock that only this process reads, from its first use:
@@ -1374,6 +1509,7 @@ pub(in crate::terminal) fn engine_hosted_session_snapshot(
                     child_launcher: entry.child_launcher.clone(),
                     child_title: entry.child_title.clone(),
                     agent_meta: engine.agent_meta_for(&id),
+                    isolation_posture: entry.isolation_posture,
                     telemetry,
                 }
             })
@@ -2625,6 +2761,7 @@ pub fn spawn_session_in<R: tauri::Runtime>(
 /// Every session is recorded in the ledger by the spawn owner ([`spawn_at`]),
 /// whichever route started it; this only carries what the owner cannot see.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_session_recorded<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -2638,8 +2775,29 @@ pub fn spawn_session_recorded<R: tauri::Runtime>(
     output: OutputSink,
     hints: session_ledger::SpawnHints,
 ) -> Result<TerminalSpawned, CommandError> {
-    spawn_session_with_hints(
+    spawn_session_recorded_isolated(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, hints, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation(
         app, state, repo_path, start_dir, rows, cols, program, args, env, output, None, hints,
+        isolation,
     )
 }
 
@@ -3052,6 +3210,18 @@ pub(in crate::terminal) fn engine_list_sessions(
     Ok(listed)
 }
 
+/// Returns all currently active (non-ending) terminal session/lane IDs from the
+/// authoritative host session registry, failing closed if the host cannot be queried.
+pub fn active_container_lane_ids(state: &TerminalSessions) -> Result<Vec<String>, String> {
+    list_sessions(state).map(|listed| {
+        listed
+            .into_iter()
+            .filter(|s| !s.ending)
+            .map(|s| s.id)
+            .collect()
+    })
+}
+
 /// The ids of the sessions still running, for a lifecycle record. Empty when
 /// there is no host to ask (the same guard `mark_app_quit_sessions` uses) or it
 /// cannot answer: the record then names no sessions rather than failing.
@@ -3462,12 +3632,30 @@ pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
     output: OutputSink,
     observer: Arc<dyn SessionObserver>,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_tracked_session_isolated(
+        app, state, cwd, rows, cols, program, args, output, observer, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    cwd: &str,
+    rows: u16,
+    cols: u16,
+    program: String,
+    args: Vec<String>,
+    output: OutputSink,
+    observer: Arc<dyn SessionObserver>,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at(
+    spawn_at_with_isolation(
         state,
         Place::Task {
             cwd: cwd.to_owned(),
@@ -3481,6 +3669,8 @@ pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
         events,
         Some(observer),
         None,
+        session_ledger::SpawnHints::default(),
+        isolation,
     )
 }
 
@@ -3547,6 +3737,9 @@ pub struct SpawnRequest {
     /// persisting raw capability tokens to disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_hash_hex: Option<String>,
+    /// Optional runtime isolation specification (`Native` / `Contained` / `Container`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 }
 
 /// One session's lanes: its keystrokes and its resizes, each one thread in
@@ -3630,12 +3823,34 @@ fn spawn_session_with_hints<R: tauri::Runtime>(
     observer: Option<Arc<dyn SessionObserver>>,
     hints: session_ledger::SpawnHints,
 ) -> Result<TerminalSpawned, CommandError> {
+    spawn_session_with_isolation(
+        app, state, repo_path, start_dir, rows, cols, program, args, env, output, observer, hints,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_session_with_isolation<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    start_dir: Option<&str>,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    observer: Option<Arc<dyn SessionObserver>>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+) -> Result<TerminalSpawned, CommandError> {
     let events: Arc<dyn SessionEvents> = Arc::new(AppEvents::new(
         app,
         state.incidents.clone(),
         state.session_ledger.clone(),
     ));
-    spawn_at_with_hints(
+    spawn_at_with_isolation(
         state,
         Place::Repo {
             repo_path: repo_path.to_owned(),
@@ -3651,6 +3866,7 @@ fn spawn_session_with_hints<R: tauri::Runtime>(
         observer,
         None,
         hints,
+        isolation,
     )
 }
 
@@ -3672,7 +3888,7 @@ pub(crate) fn spawn_at(
     observer: Option<Arc<dyn SessionObserver>>,
     orchestrated: Option<orchestrate::ChildSpawnMeta>,
 ) -> Result<TerminalSpawned, CommandError> {
-    spawn_at_with_hints(
+    spawn_at_with_isolation(
         state,
         place,
         rows,
@@ -3685,6 +3901,7 @@ pub(crate) fn spawn_at(
         observer,
         orchestrated,
         session_ledger::SpawnHints::default(),
+        None,
     )
 }
 
@@ -3704,6 +3921,39 @@ pub(crate) fn spawn_at_with_hints(
     observer: Option<Arc<dyn SessionObserver>>,
     orchestrated: Option<orchestrate::ChildSpawnMeta>,
     hints: session_ledger::SpawnHints,
+) -> Result<TerminalSpawned, CommandError> {
+    spawn_at_with_isolation(
+        state,
+        place,
+        rows,
+        cols,
+        program,
+        args,
+        env,
+        output,
+        events,
+        observer,
+        orchestrated,
+        hints,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_at_with_isolation(
+    state: &TerminalSessions,
+    place: Place,
+    rows: u16,
+    cols: u16,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    env: Option<HashMap<String, String>>,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+    observer: Option<Arc<dyn SessionObserver>>,
+    orchestrated: Option<orchestrate::ChildSpawnMeta>,
+    hints: session_ledger::SpawnHints,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
 ) -> Result<TerminalSpawned, CommandError> {
     let token = orchestrate::mint_session_token()?;
     let token_hash_hex = orchestrate::token_hash_hex(&token)?;
@@ -3750,6 +4000,11 @@ pub(crate) fn spawn_at_with_hints(
         ),
         None => (None, None, None),
     };
+    let posture = isolation
+        .as_ref()
+        .map_or(crate::isolation::policy::IsolationPosture::Native, |spec| {
+            spec.posture
+        });
     state.orchestration.register_session(
         &session_id,
         &token,
@@ -3761,6 +4016,9 @@ pub(crate) fn spawn_at_with_hints(
         new_shared_telemetry(),
         orchestrated,
     )?;
+    state
+        .orchestration
+        .set_session_isolation_posture(&session_id, posture);
 
     let request = SpawnRequest {
         session_id: session_id.clone(),
@@ -3775,6 +4033,7 @@ pub(crate) fn spawn_at_with_hints(
         child_launcher,
         child_title,
         token_hash_hex: Some(token_hash_hex),
+        isolation,
     };
     let ledger = (
         request
@@ -3881,6 +4140,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         child_launcher,
         child_title,
         token_hash_hex,
+        isolation,
     } = request;
     if !is_session_id(&session_id) {
         return Err("Invalid terminal session id".into());
@@ -3925,7 +4185,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // shell.
     let is_default_shell = requested.is_none();
     let shell = requested.unwrap_or_else(default_shell);
-    let PtyCommand { mut cmd, resolved } = build_pty_command(
+    let inner_pty = build_pty_command(
         &shell,
         is_default_shell,
         args.as_deref(),
@@ -3933,12 +4193,226 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         &start,
         &PtyEnv::from_process(),
     );
-    shell_integration::apply_to_default_shell(
-        &mut cmd,
-        &resolved,
-        is_default_shell,
-        args.as_ref().is_some_and(|a| !a.is_empty()),
-    );
+    let resolved = inner_pty.resolved;
+    let isolation_posture = isolation
+        .as_ref()
+        .map_or(crate::isolation::policy::IsolationPosture::Native, |spec| {
+            spec.posture
+        });
+    let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
+    let mut cmd = if let Some(ref spec) = isolation {
+        if spec.owner.is_waylode_os_sandbox() {
+            // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
+            // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
+            let mut inner_args = Vec::new();
+            if is_default_shell {
+                if let Some(flag) = login_flag(&resolved) {
+                    inner_args.push(flag.to_owned());
+                }
+            }
+            inner_args.extend(args.as_deref().unwrap_or_default().iter().cloned());
+            let wrapped =
+                crate::isolation::os_sandbox::wrap_command(&resolved, &inner_args, spec)
+                    .map_err(CommandError::plain)?;
+            let mut sandbox_cmd = build_pty_command(
+                &wrapped.program,
+                false,
+                Some(&wrapped.args),
+                env.as_ref(),
+                &start,
+                &PtyEnv::from_process(),
+            )
+            .cmd;
+            if spec.egress.mode == crate::isolation::policy::EgressMode::DenyAll {
+                for var in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS {
+                    sandbox_cmd.env_remove(var);
+                }
+            }
+            sandbox_cmd
+        } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
+            let audit =
+                crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
+                    .map_err(CommandError::plain)?;
+            if audit.found && !audit.admitted {
+                return Err(CommandError::plain(
+                    "devcontainer configuration rejected by hardened isolation policy",
+                ));
+            }
+            let image = audit
+                .safe_image
+                .unwrap_or_else(|| "ubuntu:24.04".to_owned());
+            let backend = crate::isolation::backend::select_backend(spec.runtime)
+                .map_err(CommandError::plain)?;
+            let lane_id = spec
+                .lane_id
+                .clone()
+                .unwrap_or_else(|| session_id.clone());
+            let active_containers = engine
+                .lock_sessions()
+                .values()
+                .filter(|entry| entry.container_lane.is_some())
+                .count();
+            let limits =
+                crate::sysload::container_lane_memory_budget(&spec.limits, active_containers + 1);
+            let repo_hash =
+                crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
+
+            // Option A container git boundary (#27): validate lane branch BEFORE touching
+            // directories and place clones outside sandboxed `$TMPDIR`.
+            let lane_branch = format!("waylode-lane/{lane_id}");
+            if !crate::isolation::git_boundary::is_safe_lane_branch(&lane_branch) {
+                return Err(CommandError::plain(format!(
+                    "refusing unsafe container lane branch '{lane_branch}'"
+                )));
+            }
+            let lane_root = crate::isolation::git_boundary::default_container_lane_root(&lane_id);
+            let clone_dir = lane_root.join("workspace");
+            if clone_dir.exists() {
+                return Err(CommandError::plain(format!(
+                    "container lane workspace '{}' already exists; resolve or remove it before reusing lane '{lane_id}'",
+                    clone_dir.display()
+                )));
+            }
+            std::fs::create_dir_all(&lane_root).map_err(|e| {
+                CommandError::plain(format!("failed to create container lane dir: {e}"))
+            })?;
+            let isolated_git = match crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+                &repo,
+                &clone_dir,
+                &lane_branch,
+            ) {
+                Ok(lane) => lane,
+                Err(err) => {
+                    let _ = std::fs::remove_dir_all(&lane_root);
+                    return Err(CommandError::plain(err));
+                }
+            };
+
+            let git_common_dir = spec
+                .git_common_dir
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| {
+                    crate::isolation::provider_sandbox::detect_git_common_dir_best_effort(&repo)
+                });
+
+            let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
+            let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
+            let mut container_env: HashMap<String, String> = HashMap::new();
+            if egress_proxy_addr.is_none()
+                && (spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
+                    || !spec.egress.credential_bindings.is_empty())
+            {
+                let mut secrets = crate::isolation::egress_proxy::ProxySecretStore::default();
+                for binding in &spec.egress.credential_bindings {
+                    if let Some(val) = env
+                        .as_ref()
+                        .and_then(|m| m.get(&binding.env_var))
+                        .cloned()
+                        .or_else(|| std::env::var(&binding.env_var).ok())
+                    {
+                        if !val.is_empty() {
+                            secrets.secrets_by_env.insert(binding.env_var.clone(), val);
+                        }
+                    }
+                }
+                let proxy_auth_token =
+                    crate::terminal::orchestrate::mint_session_token().map_err(|e| {
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                        e
+                    })?;
+                let proxy = match spawn_egress_proxy_thread(
+                    spec.egress.clone(),
+                    secrets,
+                    proxy_auth_token.clone(),
+                ) {
+                    Ok(proxy) => proxy,
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                        return Err(CommandError::plain(err));
+                    }
+                };
+                let gateway_url = format!(
+                    "http://waylode:{}@{}",
+                    proxy_auth_token,
+                    proxy.addr.replace("127.0.0.1", "host.docker.internal")
+                );
+                container_env = crate::isolation::egress_proxy::sanitized_child_env(
+                    &[],
+                    &spec.egress,
+                    &gateway_url,
+                );
+                egress_proxy_addr = Some(proxy.addr);
+                proxy_shutdown = Some(proxy.shutdown);
+            }
+
+            if let Err(err) = backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
+                lane_id: lane_id.clone(),
+                boot_id: crate::isolation::reconcile::current_boot_id().to_owned(),
+                repo_hash,
+                image,
+                workspace_host_path: isolated_git.clone_dir.clone(),
+                git_common_dir,
+                limits,
+                egress: spec.egress.clone(),
+                egress_proxy_addr,
+                env: container_env,
+                command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                extra_ro_mounts: Vec::new(),
+                use_linux_named_caches: true,
+            }) {
+                if let Some(tx) = proxy_shutdown {
+                    let _ = tx.send(());
+                }
+                let _ = std::fs::remove_dir_all(&lane_root);
+                return Err(CommandError::plain(err));
+            }
+            container_lane = Some(Arc::new(ContainerLaneGuard::new(ContainerLaneState {
+                runtime: backend.kind(),
+                lane_id: lane_id.clone(),
+                isolated_git,
+                lane_root,
+                proxy_shutdown,
+                preserve_on_drop: false,
+            })));
+            let cli = backend.kind().cli_binary().unwrap_or("docker");
+            let cname = crate::isolation::backend::container_name_for_lane(&lane_id);
+            let inner_prog = if is_default_shell {
+                "/bin/sh".to_owned()
+            } else {
+                spec.provider.clone().unwrap_or_else(|| shell.clone())
+            };
+            let mut exec_args = vec![
+                "exec".to_owned(),
+                "-i".to_owned(),
+                "-t".to_owned(),
+                cname,
+                inner_prog,
+            ];
+            exec_args.extend(args.as_deref().unwrap_or_default().iter().cloned());
+            build_pty_command(
+                cli,
+                false,
+                Some(&exec_args),
+                env.as_ref(),
+                &start,
+                &PtyEnv::from_process(),
+            )
+            .cmd
+        } else {
+            inner_pty.cmd
+        }
+    } else {
+        inner_pty.cmd
+    };
+    if container_lane.is_none() {
+        shell_integration::apply_to_default_shell(
+            &mut cmd,
+            &resolved,
+            is_default_shell,
+            args.as_ref().is_some_and(|a| !a.is_empty()),
+        );
+    }
     if cfg!(windows) {
         if let Some(refusal) = batch_reparse_refusal(&resolved, args.as_deref().unwrap_or_default())
         {
@@ -4073,6 +4547,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let child = match spawn_result {
         Ok(child) => child,
         Err(reason) => {
+            if let Some(ref lane) = container_lane {
+                lane.stop();
+            }
             if let Some(observer) = &observer {
                 observer.spawn_failed(&session_id, reason.message());
             }
@@ -4146,6 +4623,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         child_launcher,
         child_title,
         token_hash_hex,
+        isolation_posture,
+        container_lane: container_lane.clone(),
         last_output_ms: last_output_ms.clone(),
     };
 
@@ -4158,6 +4637,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             dead.store(true, Ordering::SeqCst);
             if let Err(error) = terminate_pty_child(&child, &master, &closing) {
                 log::error!(target: "terminal", "could not stop a duplicate session: {error}");
+            }
+            if let Some(ref lane) = container_lane {
+                lane.stop();
             }
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
@@ -4582,10 +5064,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         }
                     }
                     drop(reservation.take());
-                    sessions_map
+                    let removed_entry = sessions_map
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&sid_for_exit);
+                    if let Some(lane) = removed_entry.and_then(|entry| entry.container_lane) {
+                        lane.stop();
+                    }
                     thread_orchestration.mark_ended(&sid_for_exit, payload.exit_code);
                     // After the last byte, before the exit: the page delivers
                     // channel messages in order, but an exit is an event and
@@ -4605,9 +5090,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         },
     );
     if let Err(e) = reader_thread {
-        let mut guard = engine.lock_sessions();
-        guard.remove(&session_id);
-        drop(guard);
+        let removed = {
+            let mut guard = engine.lock_sessions();
+            guard.remove(&session_id)
+        };
+        if let Some(lane) = removed.and_then(|entry| entry.container_lane) {
+            lane.stop();
+        }
         dead.store(true, Ordering::SeqCst);
         terminate_pty_child(&child, &master, &closing)?;
         let exit = child
@@ -7484,6 +7973,7 @@ mod tests {
                 child_launcher: None,
                 child_title: None,
                 token_hash_hex: None,
+                isolation: None,
             },
             sink,
             events,

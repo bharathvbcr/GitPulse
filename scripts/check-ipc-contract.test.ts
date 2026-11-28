@@ -370,8 +370,20 @@ describe("annotated but unregistered commands", () => {
     // cmd_host_relief_request_pause (a person's request to end a paused tree,
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
-    // terminal children). 371 with cmd_mavi_summarize.
-    expect(found.size).toBe(376);
+    // (see `cmd_mavi_close_thread_children` above). 371 with cmd_mavi_summarize.
+    // 383 with the seven cmd_isolation_* runtime isolation commands.
+    expect(found.size).toBe(383);
+    for (const isoCmd of [
+      "cmd_isolation_probe_backends",
+      "cmd_isolation_audit_devcontainer",
+      "cmd_isolation_get_policy",
+      "cmd_isolation_set_policy",
+      "cmd_isolation_enforce_floor",
+      "cmd_isolation_reconcile_lanes",
+      "cmd_isolation_egress_log",
+    ]) {
+      expect(found.has(isoCmd)).toBe(true);
+    }
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

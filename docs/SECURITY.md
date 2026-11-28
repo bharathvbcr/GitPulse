@@ -69,7 +69,11 @@ flowchart TD
   skipped for being untrusted.
 - Trust permits the repository's Git hooks, helpers, and project tools to run
   with the user's account permissions, including code in submodules. It is an
-  execution decision, not an OS sandbox or a claim that the project is safe.
+  execution decision, not an OS sandbox or a claim that the project is safe:
+  opening a checkout in `Native` posture (or creating a linked worktree) does
+  not sandbox subprocesses. OS and container isolation are opted into separately
+  under **Settings → Agents → Runtime isolation posture** (`Contained` or
+  `Container`; see [Waylode Isolation Tiers](design/ISOLATION_TIERS.md)).
 - Waylode stores remembered grants in its application configuration directory,
   outside repository policy and task files. A grant binds the repository — the
   common Git directory, by canonical path and filesystem identity — together
@@ -284,9 +288,17 @@ flowchart TD
   sessions. Explicit Claude, Manvi, Codex and task launches create dedicated PTY
   sessions; the launched process receives that session's input.
 - Terminal handoffs remain user-controlled. Managed runs (Codex and Claude Code) use the separate
-  Manvi configuration/decision protocol. A worktree is not an OS sandbox, and
-  native launch validation alone does not prove the provider's effective policy.
+  Manvi configuration/decision protocol. Under `Native` posture, repository trust and Git worktrees
+  are not an OS sandbox, and native launch validation alone does not prove the provider's effective policy.
   See [Tasks and workspaces](TASKS_AND_WORKSPACES.md) for the verification limits.
+- **Opt-In Runtime Isolation Postures (`src-tauri/src/isolation/`):** Waylode supports three monotonic postures under **Settings → Agents → Runtime isolation posture** (see [Waylode Isolation Tiers](design/ISOLATION_TIERS.md)):
+  - `Native`: existing Waylode trust, command, and hook gates only (not an OS sandbox).
+  - `Contained`: provider-first containment — delegates to each provider's native controls without outer OS double-sandboxing where supported, and wraps sandbox-less launchers (`grok` and raw shells) in `/usr/bin/sandbox-exec` (macOS SBPL) or `/usr/bin/bwrap` (Linux), failing closed if unavailable:
+    - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read`/`Edit`/`Write`/`WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens.
+    - **Codex & Antigravity (`agy`):** pass native `--sandbox` flags. Codex enforces its CLI sandbox (`workspace-write`/`read-only`); Antigravity's `--sandbox` enforces terminal command restrictions only (not filesystem/network isolation), and Waylode reports only what each CLI actually enforces rather than claiming full `deny_read` or egress allowlisting for Codex or Agy.
+    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config) and writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths.
+  - `Container`: runs lanes inside ephemeral OCI containers or Apple microVMs against an Option A 1-commit isolated shallow clone (never RW-mounting host `<git-common-dir>`), with hardened `.devcontainer.json` auditing, cgroup/microVM resource limits, orphan lane reconciliation (`waylode.managed=true` + `boot_id`), and a host loopback HTTP/`CONNECT` egress proxy (`Allowlist` / origin-bound credential injection with SSRF, DNS-rebinding private-IP, and raw-IP blocking).
+  - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active, and Mavi conversations (`src-tauri/src/mavi/`) use a separate stream-json adapter not confined by terminal isolation posture. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
 - Model-assisted remediation actions (`cmd_manvi_run_action`) are restricted to a strict command allowlist and require explicit user confirmation.
 - On Unix (`#[cfg(unix)]`), the PTYs live in a separate process, `waylode-ptyd` (legacy alias `gitpulse-ptyd`), reached over a
   unix socket that only the same user can connect to (`0700` directory, `0600` socket, peer uid
