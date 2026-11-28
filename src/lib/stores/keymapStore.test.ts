@@ -1,12 +1,15 @@
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_KEYS,
+  KEYMAP_ACTION_EVENT,
   chordToKeyTokens,
   detectKeybindingConflicts,
+  dispatchKeymapSurfaceAction,
   eventToConfigChord,
   isEscapeHatchEvent,
   keymapStore,
   normalizeChord,
+  stepMaviThreadKey,
   type KeyEventLike,
 } from "./keymapStore";
 
@@ -132,5 +135,63 @@ describe("keymapStore (Primary, decoupled)", () => {
     expect(eventToConfigChord(ev({ key: "k", metaKey: true, shiftKey: true }), true)).toBe(
       "CmdOrCtrl+Shift+K",
     );
+  });
+
+  it("resolves two-key sequences, Vim Triage j/k diff hunks, and unbound chords", () => {
+    // 2-key sequences in global, diff, and view:code scopes
+    expect(keymapStore.hasSequencePrefix("]", "global")).toBe(true);
+    expect(keymapStore.resolveSequence("]", ev({ key: "l" }), "global")).toEqual({
+      kind: "action",
+      action: "worktree.next_review",
+    });
+    expect(keymapStore.resolveSequence("[", ev({ key: "f" }), "diff")).toEqual({
+      kind: "action",
+      action: "diff.prev_file",
+    });
+    expect(keymapStore.resolveSequence("g", ev({ key: "d" }), "view:code")).toEqual({
+      kind: "action",
+      action: "code.goto_definition",
+    });
+
+    // Vim Triage preset enables j/k hunk stepping in diff scope
+    keymapStore.applyPreset("vim-triage");
+    expect(keymapStore.resolve(ev({ key: "j" }), "diff", true)).toEqual({
+      kind: "action",
+      action: "diff.next_hunk",
+    });
+    expect(keymapStore.resolve(ev({ key: "k" }), "diff", true)).toEqual({
+      kind: "action",
+      action: "diff.prev_hunk",
+    });
+
+    // Unbinding returns explicit { kind: "unbound" } so callers skip fallbacks
+    keymapStore.unbindAction("global", "palette.open");
+    expect(keymapStore.resolve(ev({ key: "k", metaKey: true }), "global", true)).toEqual({
+      kind: "unbound",
+    });
+    keymapStore.unbindAction("diff", "diff.stage_line");
+    expect(keymapStore.resolve(ev({ key: "s" }), "diff", true)).toEqual({
+      kind: "unbound",
+    });
+  });
+
+  it("cycles agent threads via stepMaviThreadKey and dispatches cancelable surface actions", () => {
+    const records = [{ key: "t1" }, { key: "t2" }, { key: "t3" }];
+    expect(stepMaviThreadKey([], null, 1)).toBeNull();
+    expect(stepMaviThreadKey(records, null, 1)).toBe("t1");
+    expect(stepMaviThreadKey(records, null, -1)).toBe("t3");
+    expect(stepMaviThreadKey(records, "t2", 1)).toBe("t3");
+    expect(stepMaviThreadKey(records, "t3", 1)).toBe("t1");
+    expect(stepMaviThreadKey(records, "t1", -1)).toBe("t3");
+
+    const consumed = dispatchKeymapSurfaceAction("diff.next_hunk", {
+      dispatchEvent: (event: Event) => {
+        expect(event.type).toBe(KEYMAP_ACTION_EVENT);
+        expect((event as CustomEvent<{ action: string }>).detail.action).toBe("diff.next_hunk");
+        event.preventDefault();
+        return false;
+      },
+    });
+    expect(consumed).toBe(true);
   });
 });

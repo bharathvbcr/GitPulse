@@ -69,8 +69,10 @@ describe("configPortability", () => {
     expect(splitRecipesStore.getAll()).toHaveLength(1);
   });
 
-  it("rejects malformed JSON cleanly", () => {
-    expect(() => parseWaylodeConfig("{not-json")).toThrow("not valid JSON");
-    expect(() => parseWaylodeConfig("[]")).toThrow("JSON object");
+  it("rejects malformed JSON cleanly in both parseWaylodeConfig and importWaylodeConfig", () => {
+    expect(() => parseWaylodeConfig("{not-json")).toThrow("Config JSON is not valid JSON.");
+    expect(() => parseWaylodeConfig("[]")).toThrow("Config root must be a JSON object.");
+    expect(() => importWaylodeConfig("{not-json")).toThrow("Config JSON is not valid JSON.");
+    expect(() => importWaylodeConfig("[]")).toThrow("Config root must be a JSON object.");
   });
 });

@@ -138,7 +138,11 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     "]f": "diff.next_file",
     "[f": "diff.prev_file",
   },
-  views: {},
+  views: {
+    code: {
+      gd: "code.goto_definition",
+    },
+  },
   leader: {
     n: "agent.next",
     p: "agent.prev",
@@ -176,7 +180,9 @@ export const VIM_TRIAGE_KEYS: UserKeysConfig = {
     k: "diff.prev_hunk",
   },
   views: {
+    ...DEFAULT_KEYS.views,
     code: {
+      ...DEFAULT_KEYS.views.code,
       gd: "code.goto_definition",
     },
   },
@@ -429,6 +435,37 @@ function lookupMap(
     return { kind: "action", action };
   }
   return null;
+}
+
+function lookupSequence(
+  map: Record<string, string> | undefined,
+  sequence: string,
+): KeyMatchResult {
+  if (!map || sequence.length < 2) return null;
+  const lowerSeq = sequence.toLowerCase();
+  for (const [raw, rawAction] of Object.entries(map)) {
+    if (raw.includes("+") || raw.length !== sequence.length) continue;
+    if (raw.toLowerCase() !== lowerSeq) continue;
+    const action = canonicalAction(rawAction);
+    if (action === TERMINAL_PASSTHROUGH) return { kind: "terminal" };
+    if (action === UNBIND_VALUE) return { kind: "unbound" };
+    return { kind: "action", action };
+  }
+  return null;
+}
+
+function mapHasSequencePrefix(
+  map: Record<string, string> | undefined,
+  prefix: string,
+): boolean {
+  if (!map || prefix.length !== 1) return false;
+  const lowerPrefix = prefix.toLowerCase();
+  for (const [raw, rawAction] of Object.entries(map)) {
+    if (raw.includes("+") || raw.length < 2) continue;
+    if (!raw.toLowerCase().startsWith(lowerPrefix)) continue;
+    if (canonicalAction(rawAction) !== UNBIND_VALUE) return true;
+  }
+  return false;
 }
 
 function sanitizeRecord(value: unknown): Record<string, string> {
@@ -698,6 +735,38 @@ function createKeymapStore() {
     exitLeader,
     isLeaderTrigger,
     resolve,
+    resolveSequence: (
+      prefix: string,
+      e: KeyEventLike,
+      scope: KeyScope,
+    ): KeyMatchResult => {
+      if (isEscapeHatchEvent(e)) return null;
+      if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1) return null;
+      const sequence = `${prefix}${e.key}`;
+      if (scope === "terminal") {
+        const hit = lookupSequence(state.keys.terminal, sequence);
+        if (hit) return hit;
+      } else if (scope === "tasks") {
+        const hit = lookupSequence(state.keys.tasks, sequence);
+        if (hit) return hit;
+      } else if (scope === "diff") {
+        const hit = lookupSequence(state.keys.diff, sequence);
+        if (hit) return hit;
+      } else if (scope.startsWith("view:")) {
+        const hit = lookupSequence(state.keys.views[scope.slice(5)], sequence);
+        if (hit) return hit;
+      }
+      return lookupSequence(state.keys.global, sequence);
+    },
+    hasSequencePrefix: (prefix: string, scope: KeyScope): boolean => {
+      if (scope === "terminal" && mapHasSequencePrefix(state.keys.terminal, prefix)) return true;
+      if (scope === "tasks" && mapHasSequencePrefix(state.keys.tasks, prefix)) return true;
+      if (scope === "diff" && mapHasSequencePrefix(state.keys.diff, prefix)) return true;
+      if (scope.startsWith("view:") && mapHasSequencePrefix(state.keys.views[scope.slice(5)], prefix)) {
+        return true;
+      }
+      return mapHasSequencePrefix(state.keys.global, prefix);
+    },
     resolveLeaderStroke,
     isTerminalPassthrough: (e: KeyEventLike, mac = isMacOS()): boolean => {
       if (isEscapeHatchEvent(e)) return false;
@@ -710,6 +779,37 @@ function createKeymapStore() {
 }
 
 export const keymapStore = createKeymapStore();
+
+export const KEYMAP_ACTION_EVENT = "waylode:keymap-action";
+
+/** Dispatches a cancelable surface keymap action event; returns true if consumed. */
+export function dispatchKeymapSurfaceAction(
+  action: string,
+  target: Pick<EventTarget, "dispatchEvent"> | null | undefined =
+    typeof window !== "undefined" ? window : null,
+): boolean {
+  if (!target || typeof CustomEvent === "undefined") return false;
+  const event = new CustomEvent<{ action: string }>(KEYMAP_ACTION_EVENT, {
+    detail: { action },
+    cancelable: true,
+  });
+  return !target.dispatchEvent(event);
+}
+
+/** Steps cyclically across open agent threads (`agent.next` / `agent.prev`). */
+export function stepMaviThreadKey(
+  records: readonly { key: string }[],
+  openKey: string | null,
+  delta: 1 | -1,
+): string | null {
+  if (records.length === 0) return null;
+  const idx = openKey ? records.findIndex((r) => r.key === openKey) : -1;
+  if (idx === -1) {
+    return delta === 1 ? records[0].key : records[records.length - 1].key;
+  }
+  const nextIdx = (idx + delta + records.length) % records.length;
+  return records[nextIdx]?.key ?? null;
+}
 
 export function getActiveKeymapSnapshot(): UserKeysConfig {
   return get(keymapStore).keys;

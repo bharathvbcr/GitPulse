@@ -41,4 +41,40 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(appSource).toContain("focusModeStore.toggle()");
     focusModeStore.exit();
   });
+
+  it("wires all cataloged actions, unbind guard, and surface keymap dispatch in App, DiffViewer, CodeViewer, WorktreesPanel, and MaviApproval", () => {
+    // 1. App.svelte handles agent.next/prev, worktree review, mavi.approve/deny, diff/code actions & unbind
+    expect(appSource).toContain('case "agent.next":');
+    expect(appSource).toContain('case "agent.prev":');
+    expect(appSource).toContain("stepMaviThreadKey(");
+    expect(appSource).toContain('case "worktree.next_review":');
+    expect(appSource).toContain('case "mavi.approve":');
+    expect(appSource).toContain('case "diff.next_hunk":');
+    expect(appSource).toContain('case "code.goto_definition":');
+    expect(appSource).toContain("dispatchKeymapSurfaceAction(action)");
+    expect(appSource).toContain('if (keymapHit?.kind === "unbound")');
+    expect(appSource).toContain("e.stopImmediatePropagation()");
+
+    // 2. DiffViewer consults keymapStore (Vim Triage j/k hunk stepping, rebinds, unbinds, leader guard)
+    const diffSource = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
+    expect(diffSource).toContain("keymapStore.resolve(event, \"diff\"");
+    expect(diffSource).toContain("keymapStore.resolveSequence(bracketPrefix, event, \"diff\")");
+    expect(diffSource).toContain('case "diff.next_hunk":');
+    expect(diffSource).toContain('case "diff.prev_hunk":');
+    expect(diffSource).toContain("keymapStore.getState().leaderActive");
+    expect(diffSource).toContain("KEYMAP_ACTION_EVENT");
+
+    // 3. CodeViewer guards leaderActive, resolves view:code keymap & sequences, and handles KEYMAP_ACTION_EVENT
+    const codeSource = readFileSync(join(here, "files", "CodeViewer.svelte"), "utf8");
+    expect(codeSource).toContain("if (keymapStore.getState().leaderActive)");
+    expect(codeSource).toContain('keymapStore.resolve(e, "view:code"');
+    expect(codeSource).toContain('keymapStore.resolveSequence("g", e, "view:code")');
+    expect(codeSource).toContain("KEYMAP_ACTION_EVENT");
+
+    // 4. WorktreesPanel and MaviApproval consume dispatched surface keymap actions
+    const worktreesSource = readFileSync(join(here, "WorktreesPanel.svelte"), "utf8");
+    const maviApprovalSource = readFileSync(join(here, "mavi", "MaviApproval.svelte"), "utf8");
+    expect(worktreesSource).toContain("KEYMAP_ACTION_EVENT");
+    expect(maviApprovalSource).toContain("KEYMAP_ACTION_EVENT");
+  });
 });

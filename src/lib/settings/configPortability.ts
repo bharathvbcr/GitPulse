@@ -77,8 +77,7 @@ export function serializeWaylodeConfig(config: PortableWaylodeConfig = exportWay
   return JSON.stringify(config, null, 2);
 }
 
-/** Parses and validates a JSON string or object into a sanitized `PortableWaylodeConfig`. */
-export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConfig {
+function parseRawConfigObject(input: string | unknown): Record<string, unknown> {
   let raw: unknown = input;
   if (typeof input === "string") {
     try {
@@ -90,7 +89,12 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new Error("Config root must be a JSON object.");
   }
-  const obj = raw as Record<string, unknown>;
+  return raw as Record<string, unknown>;
+}
+
+/** Parses and validates a JSON string or object into a sanitized `PortableWaylodeConfig`. */
+export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConfig {
+  const obj = parseRawConfigObject(input);
   if (obj.version !== undefined && (typeof obj.version !== "number" || obj.version < 1)) {
     throw new Error("Unsupported config version.");
   }
@@ -149,10 +153,7 @@ export function parseWaylodeConfig(input: string | unknown): PortableWaylodeConf
 
 /** Validates and applies an exported Waylode config JSON to local stores. */
 export function importWaylodeConfig(input: string | unknown): ConfigImportSummary {
-  const rawObj =
-    typeof input === "string"
-      ? (JSON.parse(input) as Record<string, unknown>)
-      : (input as Record<string, unknown>);
+  const rawObj = parseRawConfigObject(input);
   const parsed = parseWaylodeConfig(rawObj);
 
   const hasKeybindings = Boolean(rawObj && typeof rawObj === "object" && "keybindings" in rawObj);

@@ -51,6 +51,7 @@
   import { LAYERS } from "../../ui/layers";
   import { displayName } from "../../repos/paths";
   import { toastStore } from "../../stores/toastStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../../stores/keymapStore";
   import { chooseRecipient, recipientChoice, recipientDirectory, recipientLabel, recipientOptionLabel, recipientView } from "../../terminal/recipient";
   import { addToTray, MAX_TRAY_ENTRIES } from "../../terminal/contextTray";
   import { composeSelectionContent, formatSelectionRef } from "../../terminal/selectionContent";
@@ -648,7 +649,37 @@
     return () => clearActiveSelection(selectionOwner);
   });
 
+  function jumpActiveSymbolDefinition(): void {
+    const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+    const ident = pickIdentifierOnLine(lineText, selectedColumn);
+    if (ident) void jumpToSymbolDefinition(ident);
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || isEditing) return;
+      if (!codeViewerRoot || codeViewerRoot.getClientRects().length === 0) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "code.goto_definition") {
+        rawEvent.preventDefault();
+        jumpActiveSymbolDefinition();
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
+
   function handleKeydown(e: KeyboardEvent) {
+    const macos = $hostPlatform.os === "macos";
+    const targetTag = (e.target as HTMLElement | null)?.tagName;
+    const inTextInput = targetTag === "INPUT" || targetTag === "TEXTAREA";
+    if (keymapStore.getState().leaderActive) {
+      return;
+    }
+    if (!inTextInput && keymapStore.isLeaderTrigger(e, macos)) {
+      return;
+    }
     const sendChord = (e.metaKey || e.ctrlKey) && onSendSelectionToAgent;
     // ⌥ changes `key` on macOS, so the chord with it is matched by the physical key.
     // Ctrl+Alt is AltGr on some Windows layouts, where it types a character instead.
@@ -696,6 +727,23 @@
       }
       return;
     }
+    if (!isEditing && !inTextInput) {
+      const codeKeyHit = keymapStore.resolve(e, "view:code", macos);
+      if (codeKeyHit?.kind === "unbound") {
+        e.preventDefault();
+        return;
+      }
+      if (codeKeyHit?.kind === "action" && codeKeyHit.action === "code.goto_definition") {
+        const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+        const ident = pickIdentifierOnLine(lineText, selectedColumn);
+        if (ident) {
+          e.preventDefault();
+          e.stopPropagation();
+          void jumpToSymbolDefinition(ident);
+        }
+        return;
+      }
+    }
     if (e.key === "F12" && !isEditing && !e.metaKey && !e.ctrlKey && !e.altKey) {
       const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
       const ident = pickIdentifierOnLine(lineText, selectedColumn);
@@ -706,10 +754,30 @@
       }
       return;
     }
-    const targetTag = (e.target as HTMLElement | null)?.tagName;
-    const inTextInput = targetTag === "INPUT" || targetTag === "TEXTAREA";
     if (!isEditing && !isSearchOpen && !inTextInput && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
       const lower = e.key.toLowerCase();
+      if (pendingGdPrefix) {
+        pendingGdPrefix = false;
+        if (pendingGdTimer !== null) {
+          clearTimeout(pendingGdTimer);
+          pendingGdTimer = null;
+        }
+        const seqHit = keymapStore.resolveSequence("g", e, "view:code");
+        if (seqHit?.kind === "unbound") {
+          e.preventDefault();
+          return;
+        }
+        if (seqHit?.kind === "action" && seqHit.action === "code.goto_definition") {
+          const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+          const ident = pickIdentifierOnLine(lineText, selectedColumn);
+          if (ident) {
+            e.preventDefault();
+            e.stopPropagation();
+            void jumpToSymbolDefinition(ident);
+          }
+          return;
+        }
+      }
       if (lower === "g" && !pendingGdPrefix) {
         pendingGdPrefix = true;
         if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);

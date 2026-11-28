@@ -402,6 +402,8 @@
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
 
@@ -1704,10 +1706,72 @@
     if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
   });
 
+  const DIFF_OWNED_ACTIONS = new Set([
+    "diff.next_file",
+    "diff.prev_file",
+    "diff.next_hunk",
+    "diff.prev_hunk",
+    "diff.stage_line",
+    "diff.unstage_line",
+    "code.goto_definition",
+  ]);
+
+  function runDiffKeyAction(action: string): boolean {
+    switch (action) {
+      case "diff.next_file":
+        stepUnviewed(1);
+        return true;
+      case "diff.prev_file":
+        stepUnviewed(-1);
+        return true;
+      case "diff.next_hunk":
+        stepChange(1);
+        return true;
+      case "diff.prev_hunk":
+        stepChange(-1);
+        return true;
+      case "diff.stage_line":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
+        if (selectedLines.size > 0) void stageSelected(true);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "diff.unstage_line":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
+        if (selectedLines.size > 0) void stageSelected(false);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "code.goto_definition": {
+        const ident = activeDiffIdentifier();
+        if (ident) {
+          void jumpToDiffSymbol(ident);
+          return true;
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(rootEl)) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action && runDiffKeyAction(action)) {
+        rawEvent.preventDefault();
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
+
   function onWindowKeydown(event: KeyboardEvent): void {
     // A handler nearer the key (the find box, a popover, a dialog) has already
     // answered it; this one is on the window and must not answer it twice.
     if (event.defaultPrevented) return;
+    const macos = isMacOS();
+    if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
     if (!isSurfaceShortcutVisible(rootEl)) return;
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName;
@@ -1751,6 +1815,66 @@
       event.preventDefault();
       stepSearch(event.shiftKey ? -1 : 1);
       return;
+    }
+    if (
+      !typing &&
+      !onControl &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      (nothingFocused || inPane)
+    ) {
+      if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (pendingDiffGdPrefix) {
+          const gdSeqHit =
+            keymapStore.resolveSequence("g", event, "diff") ??
+            keymapStore.resolveSequence("g", event, "view:code");
+          if (gdSeqHit?.kind === "unbound") {
+            pendingDiffGdPrefix = false;
+            if (pendingDiffGdTimer !== null) {
+              clearTimeout(pendingDiffGdTimer);
+              pendingDiffGdTimer = null;
+            }
+            event.preventDefault();
+            return;
+          }
+          if (gdSeqHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(gdSeqHit.action)) {
+            pendingDiffGdPrefix = false;
+            if (pendingDiffGdTimer !== null) {
+              clearTimeout(pendingDiffGdTimer);
+              pendingDiffGdTimer = null;
+            }
+            if (runDiffKeyAction(gdSeqHit.action)) {
+              event.preventDefault();
+            }
+            return;
+          }
+        }
+        if (bracketPrefix) {
+          const seqHit = keymapStore.resolveSequence(bracketPrefix, event, "diff");
+          if (seqHit?.kind === "unbound") {
+            bracketPrefix = null;
+            event.preventDefault();
+            return;
+          }
+          if (seqHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(seqHit.action)) {
+            if (runDiffKeyAction(seqHit.action)) {
+              bracketPrefix = null;
+              event.preventDefault();
+              return;
+            }
+          }
+        }
+      }
+      const keyHit = keymapStore.resolve(event, "diff", macos);
+      if (keyHit?.kind === "unbound") {
+        event.preventDefault();
+        return;
+      }
+      if (keyHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(keyHit.action)) {
+        if (runDiffKeyAction(keyHit.action)) {
+          event.preventDefault();
+          return;
+        }
+      }
     }
     if (event.key === "F12" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && isSurfaceShortcutEligible(rootEl, target) && (nothingFocused || inPane)) {
       const ident = activeDiffIdentifier();
