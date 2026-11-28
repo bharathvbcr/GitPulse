@@ -86,7 +86,10 @@ use desktop::{
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
     cmd_take_pending_open, cmd_webview_idle_hint,
 };
-use logging::{cmd_diagnostic_log_tail, cmd_diagnostic_persisted_log};
+use logging::{
+    cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
+    cmd_diagnostic_persisted_log, cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed,
+};
 
 /// The application's Tauri context, generated once.
 ///
@@ -170,6 +173,9 @@ pub fn run() {
     // processes, which never reach `run()`, keep it in memory.
     engine::churn_store::persist_in_this_process();
     logging::init();
+    // The app is one of the two processes that prune the log directory.
+    #[cfg(not(test))]
+    logging::start_log_pruner();
     for note in pool_notes.into_iter().flatten() {
         log::warn!(target: "setup", "{note}");
     }
@@ -771,6 +777,10 @@ pub fn run() {
             cmd_idle_memory_settings_save,
             cmd_diagnostic_log_tail,
             cmd_diagnostic_persisted_log,
+            cmd_diagnostic_log_files,
+            cmd_diagnostic_log_forward,
+            cmd_diagnostic_set_detailed,
+            cmd_diagnostic_reveal_logs,
             cmd_ledger_tail,
             cmd_ledger_status,
             cmd_task_view,

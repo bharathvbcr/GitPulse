@@ -203,6 +203,27 @@ pub fn cmd_reveal_repository(app: AppHandle, repo: String) -> Result<(), String>
         .map_err(|error| format!("Could not reveal repository: {error}"))
 }
 
+/// A directory this app owns, as something safe to hand to the file manager:
+/// a real directory, not a link to somewhere else.
+pub(crate) fn owned_directory(dir: &Path) -> Result<&Path, String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(dir),
+        Ok(_) => Err(format!("{} is not a plain directory", dir.display())),
+        Err(error) => Err(format!("{}: {error}", dir.display())),
+    }
+}
+
+/// Opens a directory the app itself owns (its log folder) in the OS file
+/// manager. The path comes from the backend, never the webview, so the
+/// repository containment rules above do not apply; what is checked is that it
+/// is a real directory, because `open_path` on a file would run it.
+pub(crate) fn open_owned_directory(app: &AppHandle, dir: &Path) -> Result<(), String> {
+    let dir = owned_directory(dir)?;
+    app.opener()
+        .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|error| format!("Could not open {}: {error}", dir.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -220,6 +241,22 @@ mod tests {
             fs::write(&path, b"x").expect("write");
         }
         dir
+    }
+
+    #[test]
+    fn only_a_plain_directory_is_handed_to_the_file_manager() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let file = dir.path().join("a.log");
+        fs::write(&file, b"x").expect("write");
+        assert!(owned_directory(dir.path()).is_ok());
+        assert!(owned_directory(&file).is_err(), "a file would be executed");
+        assert!(owned_directory(&dir.path().join("absent")).is_err());
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(dir.path(), &link).expect("link");
+            assert!(owned_directory(&link).is_err(), "a link is not followed");
+        }
     }
 
     #[test]
