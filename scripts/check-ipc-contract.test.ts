@@ -280,6 +280,7 @@ describe("report alignment (A3)", () => {
       unregistered: [] as string[],
       annotatedCount: 95,
       ungranted: [] as string[] | null,
+      hostWorkbench: null,
       ok: true,
     };
     const long = formatReport(result, "a/very/deeply/nested/path/to/src-tauri/src/lib.rs".repeat(3));

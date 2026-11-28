@@ -71,6 +71,10 @@ export interface SessionLedgerView {
    * needs recovering. Absent from older backends: read it as false.
    */
   reconcile_pending?: boolean;
+}
+
+/** Reactive store state extending the backend wire view with client-side load/subscription error state. */
+export interface SessionLedgerStoreState extends SessionLedgerView {
   /** Non-empty when initial ledger load or event subscription failed. */
   error?: string | null;
 }
@@ -88,9 +92,9 @@ const EMPTY_VIEW: SessionLedgerView = {
   unreadable_count: 0,
 };
 
-const ledgerStore = writable<SessionLedgerView>(EMPTY_VIEW);
+const ledgerStore = writable<SessionLedgerStoreState>(EMPTY_VIEW);
 
-export const sessionLedgerStore: Readable<SessionLedgerView> = {
+export const sessionLedgerStore: Readable<SessionLedgerStoreState> = {
   subscribe: ledgerStore.subscribe,
 };
 

@@ -1560,7 +1560,7 @@
           title="Return to active repository"
         >
           <ArrowLeft size={11} />
-          <span>Back to repo</span>
+          <span>Back to repository</span>
         </button>
       {/if}
     </div>
@@ -1634,7 +1634,7 @@
           <div
             role="status"
             data-testid="explorer-path-missing"
-            class="px-2 py-1.5 rounded-lg border border-warn/40 bg-warn/10 text-meta text-warn space-y-1"
+            class="px-2 py-1.5 rounded-lg border border-warn/35 bg-warn/10 text-meta text-warn space-y-1"
           >
             <div class="flex items-center gap-1.5">
               <AlertCircle size={12} class="shrink-0" />
@@ -1658,7 +1658,7 @@
             {/if}
           </div>
         {:else if probe?.status === "error"}
-          <div role="alert" data-testid="explorer-path-error" class="px-2 py-1.5 rounded-lg border border-danger/40 bg-danger/10 text-meta text-danger flex items-start gap-1.5">
+          <div role="alert" data-testid="explorer-path-error" class="px-2 py-1.5 rounded-lg border border-danger/35 bg-danger/10 text-meta text-danger flex items-start gap-1.5">
             <AlertCircle size={12} class="shrink-0 mt-0.5" />
             <span class="wrap-break-word">{probe.error}</span>
           </div>
@@ -1668,7 +1668,7 @@
             data-testid="explorer-path-action"
             disabled={pathOpening}
             onclick={() => void submitExternalPath()}
-            class="w-full text-left px-2 py-1.5 rounded-lg border border-accent/40 bg-accent/10 hover:bg-accent/15 transition-colors flex items-center gap-2 min-w-0 disabled:opacity-60"
+            class="w-full text-left px-2 py-1.5 rounded-lg border border-accent/35 bg-accent/10 hover:bg-accent/15 transition-colors flex items-center gap-2 min-w-0 disabled:opacity-60"
             title={target?.canonicalPath ?? externalPathIntent.rawPath}
           >
             {#if target?.gitRoot}
@@ -1681,7 +1681,7 @@
                 {#if pathOpening}
                   Opening…
                 {:else if target?.gitRoot}
-                  Open repo {displayName(target.gitRoot)}
+                  Open repository {displayName(target.gitRoot)}
                 {:else if target?.folderPath}
                   Open folder {displayName(target.folderPath)}
                 {:else}
