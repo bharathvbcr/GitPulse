@@ -222,4 +222,14 @@ describe("CodeViewer", () => {
       expect(effect).toContain("untrack(() => {");
     });
   });
+
+  it("wires DevMap inline Go-to-Definition (Cmd-click, F12, gd), caller/callee pills, and outline rail", () => {
+    expect(source).toContain("loadFileSymbolIntelligence");
+    expect(source).toContain("resolveSymbolDefinition");
+    expect(source).toContain('data-testid="code-outline-toggle"');
+    expect(source).toContain('data-testid="code-symbol-outline"');
+    expect(source).toContain('data-testid="code-symbol-pills"');
+    expect(source).toContain('e.key === "F12"');
+    expect(source).toContain("pendingGdPrefix");
+  });
 });

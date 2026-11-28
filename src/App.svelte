@@ -193,6 +193,9 @@
   import { maviStore } from "./lib/mavi/store.svelte";
   import { nextNeedsYouThread } from "./lib/mavi/triageJump";
   import { showMaviThread } from "./lib/mavi/navigate";
+  import { keymapStore } from "./lib/stores/keymapStore";
+  import { focusModeStore } from "./lib/stores/focusModeStore";
+  import LeaderHud from "./lib/components/LeaderHud.svelte";
   import { decideQuitManagedRuns, decideQuitTerminals, readTerminalBackend, type QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {
@@ -775,12 +778,82 @@
     window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
     track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
 
+    const jumpMaviWaiting = (delta: 1 | -1) => {
+      const target = nextNeedsYouThread(
+        maviStore.records,
+        (record) => maviStore.status(record),
+        maviStore.openKey,
+        delta,
+      );
+      if (target) void showMaviThread(target.key);
+      else toastStore.info("No Mavi approvals or questions waiting.");
+    };
+
+    const dispatchKeyAction = (action: string): boolean => {
+      switch (action) {
+        case "focus.toggle":
+          focusModeStore.toggle();
+          return true;
+        case "agent.next_urgent":
+        case "mavi.next_waiting":
+          jumpMaviWaiting(1);
+          return true;
+        case "mavi.prev_waiting":
+          jumpMaviWaiting(-1);
+          return true;
+        case "agents.open":
+          interfaceStore.setAgentsOpen(true);
+          return true;
+        case "fleet.open":
+          interfaceStore.setFleetOpen(true);
+          return true;
+        case "palette.open":
+          openCommandPalette();
+          return true;
+        case "shortcuts.open":
+          isShortcutsOpen = true;
+          return true;
+        case "settings.open":
+          isSettingsModalOpen = true;
+          return true;
+        case "terminal.dock":
+          if ($repoStore.currentPath) repoStore.toggleTerminal();
+          return true;
+        case "zoom.in":
+          interfaceStore.zoomIn();
+          return true;
+        case "zoom.out":
+          interfaceStore.zoomOut();
+          return true;
+        case "zoom.reset":
+          interfaceStore.resetZoom();
+          return true;
+        default:
+          return false;
+      }
+    };
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
+
+      if (!isInput && keymapStore.getState().leaderActive) {
+        e.preventDefault();
+        e.stopPropagation();
+        const leaderAction = keymapStore.resolveLeaderStroke(e);
+        if (leaderAction) dispatchKeyAction(leaderAction);
+        return;
+      }
+
+      if (!isInput && keymapStore.isLeaderTrigger(e, macos)) {
+        e.preventDefault();
+        e.stopPropagation();
+        keymapStore.enterLeader();
+        return;
+      }
 
       if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
         if (e.key === "[" || e.key === "]") {
@@ -789,20 +862,25 @@
           const delta = appBracketPrefix === "]" ? 1 : -1;
           appBracketPrefix = null;
           e.preventDefault();
-          const target = nextNeedsYouThread(
-            maviStore.records,
-            (record) => maviStore.status(record),
-            maviStore.openKey,
-            delta,
-          );
-          if (target) void showMaviThread(target.key);
-          else toastStore.info("No Mavi approvals or questions waiting.");
+          jumpMaviWaiting(delta);
           return;
         } else {
           appBracketPrefix = null;
         }
       } else if (!e.altKey) {
         appBracketPrefix = null;
+      }
+
+      if (!isInput) {
+        const keymapHit = keymapStore.resolve(e, "global", macos);
+        if (keymapHit?.kind === "action") {
+          if (keymapHit.action === "palette.open" && paletteMounted) {
+            // Let mounted CommandPalette handle its own toggle.
+          } else if (dispatchKeyAction(keymapHit.action)) {
+            e.preventDefault();
+            return;
+          }
+        }
       }
 
       if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
@@ -1683,6 +1761,7 @@
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
+    <LeaderHud />
     <Tooltip />
   </svelte:boundary>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>

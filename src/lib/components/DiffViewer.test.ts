@@ -180,4 +180,12 @@ describe("DiffViewer source contracts", () => {
     expect(patch!.hunks[0].lines).toHaveLength(4);
     expect(patch!.hunks[1].lines.every((l) => !l.is_selected)).toBe(true);
   });
+
+  it("wires DevMap inline Go-to-Definition (Cmd-click, F12, gd) and caller/callee pills", () => {
+    expect(source).toContain("resolveSymbolDefinition");
+    expect(source).toContain("handleDiffTokenClick");
+    expect(source).toContain('data-testid="diff-symbol-pills"');
+    expect(source).toContain('event.key === "F12"');
+    expect(source).toContain("pendingDiffGdPrefix");
+  });
 });
