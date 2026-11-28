@@ -3088,7 +3088,10 @@ fn build_tools() -> Vec<Value> {
                             "branch", "created_at_ms"
                         ]
                     },
-                    "spawn_outcome": { "type": ["string", "null"] }
+                    "spawn_outcome": {
+                        "type": ["string", "null"],
+                        "description": "Null unless spawn was asked for. Else how the desktop took the spawn request: its delivery_outcome (woken_immediately, queued_for_hook_boundary, ...); owner_offline_queued when no desktop answered and one may still come (a desktop build); or no_desktop_on_host on a headless build, where no desktop exists to spawn it and nothing was queued"
+                    }
                 },
                 "required": [
                     "ok", "task_id", "task_updated", "provider", "to_agent",
