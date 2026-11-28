@@ -16,15 +16,15 @@ Contents: [Connect an agent](#connect-an-agent) · [Launch from the task board](
 
 Open **Settings → Agents → Connect your agent**. It shows a plan first and changes nothing until you apply
 it. On apply it links the app's bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin` and registers
-the `waylode` MCP server with Claude Code and Codex through their own `mcp add` commands (plus legacy `gitpulse-mcp`/`gitpulse-hook` compat links where needed). Antigravity is not in that list: it gets the plugin synced automatically, on Unix, when session alerts' configure-agents option is on. Cursor is not registered by this card (the Cursor plugin is a manifest only). If the Waylode
+the `waylode` MCP server with Claude Code and Codex through their own `mcp add` commands (plus legacy `gitpulse-mcp`/`gitpulse-hook` compat links where needed). Antigravity is not in that list: it gets the plugin synced automatically, on Unix, when session alerts and their configure-agents option are both on. Cursor is not registered by this card (the Cursor plugin is a manifest only). If the Waylode
 Claude Code plugin is installed, it already provides the server and the hooks, so use the plugin or the
 direct registration, not both. The beta (`v0.2.0-beta.1`) still installs as `GitPulse.app` with `gitpulse-*` binaries and `gitpulse_*` tools.
 
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
 `waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 66 tools, 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 12 resources. The plugin also ships 9 skills (collisions, commit-and-merge, insights, load, merge-prs, merge-train, tasks, terminal, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks without `PreToolUse`. The hooks are what enforce the guards, so a
-missing `waylode-hook` leaves them off while sessions look normal. Only Claude Code sessions run the `PreToolUse` guards at all. `bun run mcp:doctor` (source checkouts)
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 66 tools, 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`) and 12 resources (10 facets, a manifest and a health document). The read tools work in any MCP client, for repositories you have trusted once in the desktop app; the MCP binary ships inside the app, with no separate download. The plugin also ships 9 skills (collisions, commit-and-merge, insights, load, merge-prs, merge-train, tasks, terminal, wrap-up) for Claude Code and Codex; Antigravity's plugin carries MCP, skills and hooks, but registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes). The hooks are what enforce the guards, so a
+missing `waylode-hook` leaves them off while sessions look normal. Only Claude Code sessions run the `PreToolUse` guards at all. For Claude Code, the plugin also registers `WorktreeCreate` and `WorktreeRemove` hooks (beta.1 and `main`; Claude Code only), which give `claude --worktree` worktrees copy-on-write caches, `.worktreeinclude` and a seeded DevMap store, and a load-gate hook that refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
 ## Launch from the task board
@@ -42,11 +42,11 @@ The board is where you start agents. In **Work → Tasks**, or the global **Task
   advisor; Antigravity takes model and effort; Codex and Grok take model. A blank field keeps the default from **Settings → Agents**. The
   values are recorded on the attempt and are not remembered for the next launch. A Manvi managed attempt
   takes none of these, because Manvi sets its model.
-- **Run in a new worktree**: Waylode creates `.gitpulse/worktrees/<task>-<id>` on a new
+- **Run in a new worktree** (opt-in): Waylode creates `.gitpulse/worktrees/<task>-<id>` on a new
   `gitpulse/<task>-<id>` branch, hidden from `git status` through `.git/info/exclude`. When the selected
   checkout already holds an agent, the form says which task holds it and selects a new worktree for you.
 
-Each launch is one tracked attempt, in its own worktree. A terminal attempt opens a task-bound session in the terminal dock;
+Each launch is one tracked attempt, in the selected checkout, or in a new worktree when you choose one or that checkout is busy. A terminal attempt opens a task-bound session in the terminal dock;
 finishing the process does not accept the task. When the agent stops, the attempt's row offers review, merge (pinned to the commit that was verified) or discard. If a repository turns on the review gate, an attempt's commits cannot be merged or cherry-picked until a person records a review there. The agent's brief names the task on its `Task:` line, so
 the agent can read it back with `waylode_get_task`.
 
@@ -61,7 +61,7 @@ When a launch is refused or a worktree is not needed after all, Waylode removes 
 created for the attempt. An attempt holds its checkout until its process is known to have ended.
 
 You can also start sessions directly from the dock, without a task: the launchers are Shell, Claude,
-Manvi, Codex, Grok and Antigravity, plus a Browser tab for local dev servers.
+Manvi, Codex, Grok and Antigravity, plus a Browser tab for local dev servers (macOS). A plain dock launch runs in the current checkout; the dock's "Isolated Worktree Agent Split…" gives the agent its own worktree.
 
 ![The Agents view: every agent session with its checkout, presence and what needs your attention](assets/agents-tree.webp)
 
@@ -69,14 +69,14 @@ Manvi, Codex, Grok and Antigravity, plus a Browser tab for local dev servers.
 
 **Per-repository trust.** Opening a checkout asks for **Trust and Open**. Trust is per repository (bound to
 its common Git directory), is stored outside the repository, and can be revoked from the tab. Only the
-desktop can grant it: the MCP server refuses writes in an untrusted repository (`untrusted_repository`)
+desktop can grant it: the MCP server refuses an untrusted repository (`untrusted_repository` for the task tools, `REPOSITORY_TRUST_REQUIRED` for the others, and some reads such as provenance too)
 and cannot grant trust itself. Trust permits the repository's hooks and project tools to run under your
 account. It is an execution decision, not an OS sandbox.
 
 ![The Trust this repository? prompt, shown when a new checkout is opened](assets/trust-prompt.webp)
 
 **The Manvi command gate (Claude Code only).** For a Claude Code session with the plugin's hooks registered, each shell command passes
-`waylode-hook command-gate` before it runs, and each file write passes `collision-guard`. No other vendor gets this: Antigravity has no `PreToolUse` (by design), the Codex plugin ships no hooks, and Grok and Cursor get none. The gate is
+`waylode-hook command-gate` before it runs, and each file write passes `collision-guard`. No other vendor gets this: Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), the Codex plugin ships no hooks, and Grok and Cursor get none. In `bypassPermissions` mode the gate and the collision ask report what they would have refused instead of enforcing it (the host-load refusal and `enforce`-mode claims still deny). The gate is
 Manvi's policy engine. It returns one of three actions (`allow`, `warn`, `deny`), and Waylode renders every
 decision as one of eight statuses, defined in [`contracts/verdict.schema.json`](../contracts/verdict.schema.json):
 
@@ -98,10 +98,10 @@ another checkout of the same repository are refused too. Hooks never answer `all
 cannot override your own permission rules, and a hook failure never blocks a tool call.
 
 **Other guards.** The secret gate (`dc-redact`) scans commits and pushes that Waylode makes; it does not
-catch an agent's own raw `git commit`. Allowed agent Git mutations record pre-operation snapshots under
-`refs/gitpulse/ops/`, which you can restore with a checked undo from HEAD moves. Opt-in turn checkpoints
-under `refs/gitpulse/turns/` capture the working tree (macOS only): Claude Code at a turn's start and end,
-Antigravity at a turn's end only. The app lists and diffs them; there is no restore button yet (undo goes through the `refs/gitpulse/ops/` snapshots). Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
+catch an agent's own raw `git commit`. Claude Code's gated git commands record pre-operation snapshots under
+`refs/gitpulse/ops/` (macOS only, best effort: a command is logged as unsnapshotted if the snapshot deadline is missed; Waylode's own UI git operations snapshot too), which you can restore with a checked undo from HEAD moves. Opt-in turn checkpoints
+under `refs/gitpulse/turns/` capture the working tree (macOS only; enabled only by hand-editing `turn_checkpoints.enabled` in `tools.json`, with no setting in the app): Claude Code at a turn's start and end,
+Antigravity at a turn's end only. Capture and the `waylode_turn_checkpoints` MCP tool are in beta.1 and `main`; the in-app list and diff are on `main`, not in beta.1; there is no restore button (undo goes through the `refs/gitpulse/ops/` snapshots). Signal Guard (Claude Code only) refuses an agent's `pkill` or `killall` pattern kill that would reach Waylode or an agent session.
 
 ![A commit from Waylode's composer blocked by the secret scan: nothing was committed, and the finding names the file and line](assets/guard-secret-blocked.webp)
 
@@ -115,11 +115,11 @@ A2A peer bus (*Whale Song*) for Claude Code, Antigravity, Codex and Manvi-manage
 | --- | --- |
 | `waylode_agent_register` | Register a live session (Claude Code, Antigravity or Codex; a Manvi-managed run registers with surface `managed`) with a role and a wake mode (`boundary` or `auto`) |
 | `waylode_agent_peers` | List live and resumable peers across the repository's worktrees |
-| `waylode_agent_send` | Send a message to one peer, up to 16 KiB; `in_reply_to` answers an earlier message. An ambiguous target is refused rather than guessed |
+| `waylode_agent_send` | Send a message to one peer, up to 16 KiB on the bus (a session mailbox keeps up to 6 KiB inline, then a preview and a pointer to the bus copy); `in_reply_to` answers an earlier message. An ambiguous target is refused rather than guessed |
 | `waylode_agent_inbox` | Read unread messages, deduplicated. A read only peeks; pass `ack: true` to acknowledge what it returns. A `for_peer` that matches several peers is refused with their `peer_id`s; a failed acknowledgement is reported in `ack_error` and `acked_count` counts only what succeeded |
 | `waylode_agent_wait` | Block for up to 45 seconds for a reply, with at most 4 waiters at a time per server process. It acknowledges what it returns (`ack` defaults to true); pass `ack: false` with `since_seq` and `since_mailbox_ms` to wait without consuming (see below). Like the inbox, it returns `has_more` and `dropped_before_seq` |
 
-Live delivery, where messages reach the session without polling (at session start and after tool calls,
+Live delivery, where messages reach the session without polling (at session start, after tool calls, on prompt submit and on Stop,
 through the `peer-inbox` hook), covers Claude Code and Antigravity sessions Waylode launched; at this
 release the delivery hook leaves sessions it did not launch alone. Manvi managed runs get messages
 through Manvi. Codex reads them with `waylode_agent_inbox` or `waylode_agent_wait`. Separately, the `waylode_worktree_*` family carries lane-level handoff messages
@@ -129,7 +129,7 @@ Waylode shows a preview and waits for your confirmation before delivering it.
 
 The `waylode_agent_send` result has a `mailbox` object saying whether the recipient's mailbox took the message (`deposited`, with a `reason` of `full`, `refused`, `no_session`, `unavailable` or `hop_limit` when it did not). A peer may hold at most 7 pending messages per session; the last slot carries one notice per repository pointing the recipient at `waylode_agent_inbox`. A `delivery_outcome` of `bus_only` means the message is on the bus but not in the mailbox, so only an inbox or wait call will show it. A message that has reached its hop limit has `delivery_outcome` `paused_hop_limit` and is not deposited in the mailbox at all (`mailbox.reason` `hop_limit`): the bus row is the record, and the recipient or a person can read it with `waylode_agent_inbox`. Envelopes paused at the limit by an earlier version may still sit in a mailbox; a session waiting there (a `Stop` wait, for example) looks past such a refused message to the first deliverable one and keeps waiting while only refused ones are pending.
 
-To page or to wait without consuming, pass `ack: false` and resume from the previous result: `next_since_seq` goes in `since_seq` (it is the last bus seq returned when the page was cut, else `latest_seq`, so a cut page loses no row) and `mailbox_cursor_ms` goes in `since_mailbox_ms`. Envelopes the bus does not hold (a person's message, or a peer or steward message whose bus row was evicted) have no bus seq to page by, so they page by `since_mailbox_ms`, the creation time in milliseconds; each mailbox stamps its envelopes strictly increasing in publish order (on Unix, where the stamp is assigned under the session's file lock), so "newer than the cursor" is exact. Passing `since_mailbox_ms` also makes an evicted steward envelope page by it instead of `since_seq`.
+On `main` (not in beta.1), to page or to wait without consuming, pass `ack: false` and resume from the previous result: `next_since_seq` goes in `since_seq` (it is the last bus seq returned when the page was cut, else `latest_seq`, so a cut page loses no row) and `mailbox_cursor_ms` goes in `since_mailbox_ms`. Envelopes the bus does not hold (a person's message, or a peer or steward message whose bus row was evicted) have no bus seq to page by, so they page by `since_mailbox_ms`, the creation time in milliseconds; each mailbox stamps its envelopes strictly increasing in publish order (on Unix, where the stamp is assigned under the session's file lock), so "newer than the cursor" is exact. Passing `since_mailbox_ms` also makes an evicted steward envelope page by it instead of `since_seq`.
 
 To answer a message, pass its `msg_id` as `in_reply_to`. The message must still be on the bus, or the send is refused. A delivered message's header tells the reader to reply with `in_reply_to` set to its `msg_id`, so the reply carries the hop count even without a thread. An exact retry (same `msg_id`, same payload) reports the stored message's hop and mailbox outcome rather than recomputing them, and does not wake or deposit for the recipient again once an earlier delivery of that row succeeded (`mailbox.reason` `already_delivered`; the guarantee holds within one MCP server process, which remembers the delivery, or once the recipient has read the row, which the bus records): `replayed: true` means `delivery_outcome` is the stored outcome of that earlier delivery, and a `delivery_outcome` of `already_delivered` means the recipient had already read the row. A retry after a failed or timed-out delivery still delivers. An `in_reply_to` naming a row the bus no longer holds is refused, also when the row is evicted while the send is in flight. The reply joins the answered message's thread when you name none. The server, not the caller, derives the hop of a `waylode_agent_send` message, under the bus lock so a concurrent send cannot read a stale thread: it is the highest of an explicit `hop`, the `in_reply_to` message's hop plus one, the thread's last hop plus one, and 1. A chain of replies therefore reaches the hop limit even without a shared `thread_key`, and the hop never goes down. `max_hops` (1 to 32, default 6) can only be lowered within a thread: the stored value is the request cut down to the smallest ceiling any agent message in the thread carries, so a reply cannot raise it. A person's or the steward's message does not count towards that minimum. `waylode_worktree_send_message` and the other lane-message posts keep hop 1 and are not derived. A sender that never registered as a peer can still be answered: when `to_peer` exactly matches the `from_peer` of a message on the bus and no peer matches, the reply goes to the bus only (`liveness` `unregistered`, `delivery_outcome` `bus_only`, mailbox `reason` `no_session`). A prefix or a different case does not match.
 
@@ -137,12 +137,12 @@ The bus keeps the newest 256 messages. When it is full, the oldest message goes 
 asks and each recipient's unread direct messages from the last 2 hours (up to 8 per recipient, 64 in
 all) are kept for as long as anything else can go instead. A body may hold line breaks and tabs but no
 other control characters, and the 16 KiB limit counts the body as stored, where a quote or backslash
-takes two bytes. If the bus file ever outgrows its 8 MiB limit (an older build counted body bytes, not stored bytes), the next post or acknowledgement drops
+takes two bytes. On `main` (not in beta.1), if the bus file ever outgrows its 8 MiB limit (an older build counted body bytes, not stored bytes), the next post or acknowledgement drops
 the oldest rows to bring it back under, logs a warning, and never reuses a sequence number. The bus refuses to issue a sequence number above 2^53 - 1, the largest integer JSON readers keep exactly, and says to move `messages.json` aside by hand. Because the kept rows can be older than rows that were dropped, an inbox or
 wait response lists them in `pinned_below_dropped_before_seq`: `dropped_before_seq` still means no dropped
 row has a sequence at or above it, and those listed rows are the exceptions below it.
 
-A `messages.json` that is over 32 MiB, or that is damaged so it does not parse, is not loaded. The next write (a post, or an acknowledgement that names a message) moves it aside as `messages.json.oversized-<unix>` or `messages.json.corrupt-<unix>`, keeps the two newest such files, and starts a fresh bus whose sequence continues above the old one, so a number a reader has seen is never issued again. The unread messages in the old file are not carried over; they stay only in the aside file. A read never repairs: it refuses the file and says so. A file that parses but has a different shape was written by another Waylode version; it is refused and left in place rather than repaired, and the remedy is to upgrade or reinstall so every Waylode binary on the machine is the same version, or to move the file aside by hand.
+On `main` (not in beta.1), a `messages.json` that is over 32 MiB, or that is damaged so it does not parse, is not loaded. The next write (a post, or an acknowledgement that names a message) moves it aside as `messages.json.oversized-<unix>` or `messages.json.corrupt-<unix>`, keeps the two newest such files, and starts a fresh bus whose sequence continues above the old one, so a number a reader has seen is never issued again. The unread messages in the old file are not carried over; they stay only in the aside file. A read never repairs: it refuses the file and says so. A file that parses but has a different shape was written by another Waylode version; it is refused and left in place rather than repaired, and the remedy is to upgrade or reinstall so every Waylode binary on the machine is the same version, or to move the file aside by hand.
 
 ![The Agents inbox with an overlap notice from one agent session to another](assets/agent-inbox.webp)
 
@@ -159,19 +159,19 @@ Two agents editing one file in different worktrees is the case Waylode warns abo
 3. **Claim.** Before editing in a parallel lane, an agent calls `waylode_worktree_claim` with the files
    and symbols it intends to change, checks `waylode_worktree_inbox` for notices, and calls
    `waylode_worktree_release` when done. A card's planned files are claimed when its run starts. In a shared
-   checkout another live session's claim asks by default; `enforce` denies and `off` is advisory.
-   `waylode_kickoff_agent` registers a subtask's file claims before any edit when it hands the subtask to a `claude`, `agy` or `codex` lane.
+   checkout another live session's claim from the last 5 minutes asks by default; `enforce` denies even in `bypassPermissions` and `off` is advisory (Claude Code collision hook only; on `main`, not in beta.1).
+   `waylode_kickoff_agent` registers a subtask's file claims before any edit and posts a handoff thread for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal (macOS only), and without `spawn` it starts no agent.
 4. **Guard (Claude Code only).** The `collision-guard` hook asks the user when another worktree holds uncommitted changes to the
-   file an agent is about to write, unless DevMap shows the edits touch different symbols (then it only informs), and refuses writes outside the bound task scope.
+   file an agent is about to write, unless DevMap shows the edits touch different symbols or the index is stale (then it only informs), and refuses writes outside the bound task scope.
 5. **Message.** The agent that finds the overlap messages the other through the peer inbox instead of
    proceeding.
-6. **Predict the merge.** `waylode_merge_conflicts` runs `git merge-tree` for every pair of worktrees and reports
+6. **Predict the merge.** `waylode_merge_conflicts` runs `git merge-tree` for each pair of worktrees on different commits (up to 64; needs git 2.38+) and reports
    whether their committed work would merge, in an object quarantine that is deleted afterwards. After the
-   fact, `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash or rebase).
+   fact, `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash, rebase or tree, meaning the content is already present).
 
 An empty overlap list is not proof of no collision when `unscanned_worktrees` is non-zero or `sessions_ok`
-is false: check each facet's `ok` field. Two sessions in the same checkout never show as an overlap,
-because there is only one worktree to compare.
+is false: check each facet's `ok` field. Two sessions in the same checkout never show in `overlapping_files`,
+because there is only one worktree to compare; `waylode_collision_risk` lists them under `shared_worktrees`.
 
 ## Agents file follow-up tasks
 
@@ -186,25 +186,25 @@ window is next shown otherwise).
   replaced. Fields you locked stay as you set them.
 - `waylode_import_tasks` loads a repository's Markdown task briefs (`tasks/*.md`) onto the board. It is not duplicate-checked.
 - `waylode_merge_tasks` and `waylode_delete_task` keep the board small. Both require a reason, which is
-  kept in the card's history, and an agent cannot delete or merge away a card another agent is running.
+  kept in the card's history, and deleting or merging away a card another agent is running is refused (`task_in_use`) unless the caller passes `even_if_running: true`; a task linked to other repositories is refused (`shared_task`).
   MCP has no undelete; a deleted card is recoverable from the archive's Deleted view.
 - Writes require a trusted repository and never start an agent run.
 
 ## Limits to know
 
-- Waylode is tested on macOS. Windows and Linux builds exist but are not yet tested.
+- Waylode is tested on macOS. beta.1 is macOS only; CI is configured for Windows and Linux, but nothing for them is published or tested.
 - Only Claude Code gets Waylode's `PreToolUse` hooks (the command gate, the collision guard and Signal Guard),
   and only where the plugin's hooks are registered. A Claude Code session under another profile, or one
   started outside Waylode, has no gate until that profile registers them.
-- Antigravity has no `PreToolUse` (by design), the Codex plugin ships no hooks, and Grok and Cursor get none,
+- Waylode's Antigravity plugin registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes, and answering "allow" would override your own approvals), the Codex plugin ships no hooks, and Grok and Cursor get none,
   so their shell commands and file writes are not gated by the command gate or the collision guard. Antigravity
   keeps the session brief, the peer inbox and notifications.
 - After a crash or reboot (on `main`, not in beta.1), an app-wide notice lists the agent sessions that were cut
   off, and "Reopen all" relaunches the Claude Code and Antigravity ones with resume, parents before children.
 - Under sustained memory pressure, pressure relief (on `main`, not in beta.1; default on) lowers the priority of
   running agent process trees and can pause the heaviest build subtree of a session Waylode launched; Health →
-  Host relief shows it. A launch is refused, not queued, on memory pressure, swap, compressor or low disk by
-  default, and a human-only **Admit anyway** overrides that.
+  Host load → Memory protection shows it. A launch is refused, not queued, on memory pressure, swap, compressor or low disk by
+  default, and a human-only **Admit anyway** (two minutes, after a system dialog) overrides that.
 - A worktree is not an OS sandbox. A process that leaves the agent's process group writes with no tool call
   for a hook to judge.
 - Commands whose write targets are not in the command text (`git apply`, `xargs`, `find -exec`) cannot be
