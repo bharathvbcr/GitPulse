@@ -9,6 +9,7 @@ mod adv_w3gb2_tests;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
+pub mod acp;
 mod agent_connect;
 mod agent_mailbox;
 pub mod ai;
