@@ -1,5 +1,6 @@
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`).
 
+pub mod daemon;
 pub mod doctor;
 pub mod open;
 pub mod status;
@@ -10,10 +11,24 @@ use std::io::Write;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
-    Status { repo: Option<String>, json: bool },
-    Doctor { fix: bool, json: bool },
-    Open { path: String },
-    Worktree { args: Vec<OsString> },
+    Status {
+        repo: Option<String>,
+        json: bool,
+    },
+    Doctor {
+        fix: bool,
+        json: bool,
+    },
+    Open {
+        path: String,
+    },
+    Worktree {
+        args: Vec<OsString>,
+    },
+    Daemon {
+        serve_stdio: bool,
+        repo: Option<String>,
+    },
     Help(&'static str),
 }
 
@@ -52,6 +67,18 @@ OPTIONS:
     -h, --help       Print this help message
 ";
 
+const DAEMON_USAGE: &str = "\
+waylode daemon — Run Waylode as a headless workspace daemon over stdio NDJSON
+
+USAGE:
+    waylode daemon --serve-stdio [--repo <path>]
+
+OPTIONS:
+    --serve-stdio    Serve waylode-daemon/v1 NDJSON JSON-RPC over stdin/stdout
+    --repo <path>    Default repository path (must be trusted)
+    -h, --help       Print this help message
+";
+
 /// Parses unified CLI subcommands from `args` (excluding `argv[0]`).
 ///
 /// Returns `None` when `args` does not name a CLI subcommand so GUI launches,
@@ -71,6 +98,7 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
                 rest.to_vec()
             },
         })),
+        "daemon" => Some(parse_daemon(rest)),
         _ => None,
     }
 }
@@ -148,6 +176,48 @@ fn parse_open(args: &[OsString]) -> Result<CliCommand, String> {
     Ok(CliCommand::Open { path })
 }
 
+fn parse_daemon(args: &[OsString]) -> Result<CliCommand, String> {
+    let mut serve_stdio = false;
+    let mut repo: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i]
+            .to_str()
+            .ok_or_else(|| "non-UTF-8 argument to `waylode daemon`".to_string())?;
+        match arg {
+            "-h" | "--help" => return Ok(CliCommand::Help(DAEMON_USAGE)),
+            "--serve-stdio" => serve_stdio = true,
+            "--repo" => {
+                let val = args
+                    .get(i + 1)
+                    .and_then(|v| v.to_str())
+                    .ok_or_else(|| "`--repo` requires a path argument".to_string())?;
+                if val.is_empty() {
+                    return Err("`--repo` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+                i += 1;
+            }
+            _ if arg.starts_with("--repo=") => {
+                let val = &arg["--repo=".len()..];
+                if val.is_empty() {
+                    return Err("`--repo=` requires a non-empty path".to_string());
+                }
+                repo = Some(val.to_string());
+            }
+            other => return Err(format!("unknown option `{other}` for `waylode daemon`")),
+        }
+        i += 1;
+    }
+    if !serve_stdio {
+        return Err(
+            "`waylode daemon` requires `--serve-stdio` (run `waylode daemon --help` for usage)"
+                .to_string(),
+        );
+    }
+    Ok(CliCommand::Daemon { serve_stdio, repo })
+}
+
 /// Executes a parsed CLI command and returns the process exit code.
 pub fn execute(cmd: CliCommand) -> i32 {
     match cmd {
@@ -160,6 +230,7 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Doctor { fix, json } => doctor::run(fix, json),
         CliCommand::Open { path } => open::run(&path),
         CliCommand::Worktree { args } => worktree::run(&args),
+        CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
     }
 }
 
@@ -244,5 +315,47 @@ mod tests {
                 args: os(&["--help"]),
             }))
         );
+    }
+
+    #[test]
+    fn parses_daemon_options() {
+        assert_eq!(
+            parse_args(&os(&["daemon", "--serve-stdio"])),
+            Some(Ok(CliCommand::Daemon {
+                serve_stdio: true,
+                repo: None,
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--repo", "/srv/app"])),
+            Some(Ok(CliCommand::Daemon {
+                serve_stdio: true,
+                repo: Some("/srv/app".into()),
+            }))
+        );
+        assert_eq!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--repo=/srv/app2"])),
+            Some(Ok(CliCommand::Daemon {
+                serve_stdio: true,
+                repo: Some("/srv/app2".into()),
+            }))
+        );
+        assert!(matches!(
+            parse_args(&os(&["daemon", "--help"])),
+            Some(Ok(CliCommand::Help(_)))
+        ));
+        assert!(matches!(parse_args(&os(&["daemon"])), Some(Err(_))));
+        assert!(matches!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--repo"])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--repo="])),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["daemon", "--serve-stdio", "--bogus"])),
+            Some(Err(_))
+        ));
     }
 }

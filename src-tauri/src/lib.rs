@@ -19,6 +19,7 @@ pub mod ci_local;
 pub mod codeintel;
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
 pub mod desktop;
@@ -177,10 +178,8 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
             "Quit".to_string(),
         ))
         .show();
-    matches!(
-        result,
-        MessageDialogResult::Ok | MessageDialogResult::Yes
-    ) || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
+    matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
+        || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
