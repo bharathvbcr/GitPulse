@@ -672,11 +672,14 @@ fn tracked_abandoned_slots_recover_when_stale_and_clean_cache_serves_during_satu
 
     // Once stale_after elapses (Duration::ZERO in test), stale slots are reclaimed and the
     // tracker recovers without underflowing when the old threads later exit.
-    let recovered =
-        serve_bounded_with_tracker(&TRACKER, Duration::ZERO, "/r".into(), Duration::from_secs(2), || {
-            unscanned("/r".into(), "recovered")
-        })
-        .expect("stale abandoned slots must reclaim and recover");
+    let recovered = serve_bounded_with_tracker(
+        &TRACKER,
+        Duration::ZERO,
+        "/r".into(),
+        Duration::from_secs(2),
+        || unscanned("/r".into(), "recovered"),
+    )
+    .expect("stale abandoned slots must reclaim and recover");
     assert!(recovered.not_scanned[0].reason.contains("recovered"));
 
     RELEASED.store(true, Ordering::Release);
@@ -938,4 +941,82 @@ fn an_asker_that_leaves_while_the_verdict_is_classified_leaves_another_ask_whole
     });
     assert!(done.load(Ordering::Acquire), "A never reached its verdict");
     assert_b_is_unaffected(&farm, &memo, &baseline, &b);
+}
+
+#[test]
+fn partial_app_facets_reuse_healthy_facets_and_scan_only_missing() {
+    let farm = farm(2, false);
+    let whole = ask(&farm, &CollisionMemo::new(MEMO_TTL));
+
+    // Case 1: `changes` missed in app while `worktrees`, `agents`, and `collisions`
+    // are healthy -> reuse linked worktrees/collisions (0 linked status reads)
+    // and scan only `main` for `changes`.
+    let mut missing_changes = whole.clone();
+    missing_changes.changes = None;
+    missing_changes.not_scanned.push(NotScanned {
+        facet: "changes".into(),
+        reason: "status failed".into(),
+    });
+    let mark = marks(&farm);
+    let merged = snapshot_from_app_partial(
+        &farm.repo,
+        Instant::now(),
+        Duration::from_secs(5),
+        missing_changes,
+    )
+    .expect("partial facets with missing changes should merge");
+    assert!(merged.worktrees.ok && merged.collisions.ok && merged.changes.ok);
+    assert!(merged.stages_ms.main_status.is_some());
+    assert!(merged.stages_ms.worktree_status.is_none());
+    let linked_reads: usize = farm.dirs[1..]
+        .iter()
+        .zip(&mark[1..])
+        .map(|(dir, (sp, sr))| {
+            spawns_in(dir).len() - sp + crate::engine::worktree::status_reads::in_dir(dir).len()
+                - sr
+        })
+        .sum();
+    assert_eq!(
+        linked_reads, 0,
+        "healthy worktree/collision facets should not re-scan linked worktrees"
+    );
+
+    // Case 2: `changes` is healthy while `collisions` missed -> keep `changes`
+    // (no main_status re-read) and scan worktrees/collisions locally.
+    let mut missing_collisions = whole.clone();
+    missing_collisions.collisions = None;
+    missing_collisions.not_scanned.push(NotScanned {
+        facet: "collisions".into(),
+        reason: "app budget".into(),
+    });
+    let merged_co = snapshot_from_app_partial(
+        &farm.repo,
+        Instant::now(),
+        Duration::from_secs(5),
+        missing_collisions,
+    )
+    .expect("partial facets with missing collisions should merge");
+    assert!(merged_co.changes.ok && merged_co.collisions.ok);
+    assert!(merged_co.stages_ms.main_status.is_none());
+    assert!(merged_co.stages_ms.worktree_status.is_some());
+
+    // Case 3: all four facets missing -> returns Err so caller falls back whole.
+    let none_scanned = super::unscanned(farm.repo.clone(), "timed out");
+    assert!(snapshot_from_app_partial(
+        &farm.repo,
+        Instant::now(),
+        Duration::from_secs(5),
+        none_scanned,
+    )
+    .is_err());
+
+    // Case 4: missing `changes` with expired local deadline stays `ok: false`
+    // (never reads as clean).
+    let mut expired_changes = whole;
+    expired_changes.changes = None;
+    let expired =
+        snapshot_from_app_partial(&farm.repo, Instant::now(), Duration::ZERO, expired_changes)
+            .expect("healthy worktrees still surface alongside expired changes");
+    assert!(!expired.changes.ok, "{:?}", expired.changes);
+    assert!(expired.deadline_expired);
 }

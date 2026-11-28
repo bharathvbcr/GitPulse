@@ -127,7 +127,7 @@ pub fn stop_all(state: &MaviState) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StartRequest {
     /// Local: the repository or worktree to run in.
@@ -397,7 +397,33 @@ fn start(
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     let mut history = earlier_turns(&request, &target)?;
     history.resumed = resume_id;
-    let session = Session::spawn(
+    let reconnect = match &target {
+        MaviTarget::Local { .. } => None,
+        MaviTarget::Ssh { host, dir } => {
+            let host = host.clone();
+            let dir = dir.clone();
+            let base_request = request.clone();
+            let factory: session::ReconnectFactory = Arc::new(move |observed_conv_id| {
+                let mut req = base_request.clone();
+                if let Some(id) = observed_conv_id {
+                    req.resume = Some(id.to_owned());
+                }
+                let args = claude_args(&req)?;
+                let (program, path) = resolve("ssh")?;
+                let mut command = command_for(&program, path);
+                command.args(ssh::ssh_args(
+                    &host,
+                    &ssh::remote_command(&dir, "claude", &args),
+                ));
+                Ok(command)
+            });
+            Some(session::ReconnectPolicy {
+                delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                factory,
+            })
+        }
+    };
+    let session = Session::spawn_with_reconnect(
         id.clone(),
         target,
         request.mode.clone(),
@@ -405,6 +431,7 @@ fn start(
         command,
         emit,
         history,
+        reconnect,
     )?;
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());

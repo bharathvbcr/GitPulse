@@ -55,6 +55,10 @@ pub struct StaleWorktree {
     /// its index file's modification; `None` when either is unread.
     pub idle_days: Option<u64>,
     pub locked: bool,
+    /// Worktree directory is missing on disk and unlocked, so `git worktree prune`
+    /// can cleanly remove its stale admin record. Internal to the cleaner.
+    #[serde(skip)]
+    pub(crate) prunable: bool,
     /// Every check above was answered and all of them hold.
     pub stale: bool,
     /// Why it is not stale, one clause per failed or unanswered check; empty
@@ -146,6 +150,7 @@ pub(crate) fn stale_worktrees_with(
             integrated: None,
             idle_days: None,
             locked: info.is_locked,
+            prunable: false,
             stale: false,
             reasons: vec![],
             size: None,
@@ -154,8 +159,16 @@ pub(crate) fn stale_worktrees_with(
             row.reasons.push("locked".into());
         }
         if info.is_prunable || !path.is_dir() {
-            row.reasons
-                .push("its directory is missing; git worktree prune clears the record".into());
+            if !info.is_locked {
+                row.prunable = true;
+                row.reasons.push(
+                    "prunable: its directory is missing; git worktree prune clears the record"
+                        .into(),
+                );
+            } else {
+                row.reasons
+                    .push("its directory is missing, and it is locked".into());
+            }
             report.worktrees.push(row);
             continue;
         }
@@ -568,6 +581,31 @@ mod tests {
             done.reasons
                 .iter()
                 .any(|r| r.contains("may name its branch")),
+            "{done:?}"
+        );
+    }
+
+    #[test]
+    fn a_missing_unlocked_worktree_is_surfaced_as_prunable() {
+        let (_temp, root) = fixture();
+        let gone = root.join("done");
+        std::fs::remove_dir_all(&gone).unwrap();
+        let none: ProcessesIn<'_> = &|_| Ok(vec![]);
+        let report = stale_worktrees_with(
+            root.join("repo").to_str().unwrap(),
+            7,
+            none,
+            false,
+            later(2),
+        )
+        .unwrap();
+        let done = row(&report, "done");
+        assert!(done.prunable, "{done:?}");
+        assert!(!done.stale, "missing worktree uses prune, not remove");
+        assert!(
+            done.reasons
+                .iter()
+                .any(|r| r.contains("git worktree prune")),
             "{done:?}"
         );
     }
