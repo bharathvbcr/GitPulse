@@ -3486,10 +3486,30 @@ pub(crate) fn all_pids() -> Result<Vec<i32>, String> {
     Ok(pids)
 }
 
-/// A process's executable path, when the OS will say. macOS only.
+/// A process's executable path, when the OS will say: `proc_pidpath` on macOS,
+/// the `/proc/<pid>/exe` link on Linux, and `None` elsewhere.
+/// [`is_agent_process`] calls this on every platform, so it must exist on each.
 #[cfg(target_os = "macos")]
 pub(crate) fn exec_path_of(pid: i32) -> Option<String> {
     os::pidpath(pid)
+}
+
+/// See the macOS [`exec_path_of`]. A link to a deleted executable reads as
+/// `<path> (deleted)`, which is still the path the process was started from.
+#[cfg(target_os = "linux")]
+pub(crate) fn exec_path_of(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+}
+
+/// See the macOS [`exec_path_of`]. No executable path source on this platform.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn exec_path_of(_pid: i32) -> Option<String> {
+    None
 }
 
 /// A process's phys footprint (bytes) and CPU time (ns). macOS only.
