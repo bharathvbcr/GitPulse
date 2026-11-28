@@ -553,9 +553,35 @@ struct SessionEntry {
     #[cfg_attr(not(unix), allow(dead_code))]
     isolation_posture: crate::isolation::policy::IsolationPosture,
     container_lane: Option<Arc<ContainerLaneGuard>>,
+    os_sandbox_proxy: Option<Arc<ProxyThreadGuard>>,
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
+}
+
+struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+impl ProxyThreadGuard {
+    fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
+        Self(Mutex::new(Some(tx)))
+    }
+
+    fn stop(&self) {
+        if let Some(tx) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for ProxyThreadGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct ContainerLaneState {
@@ -571,6 +597,55 @@ impl Drop for ContainerLaneState {
     fn drop(&mut self) {
         if !self.preserve_on_drop {
             let _ = std::fs::remove_dir_all(&self.lane_root);
+        }
+    }
+}
+
+fn finalize_container_lane_git(state: &mut ContainerLaneState) {
+    match crate::isolation::git_boundary::fetch_lane_back_to_host(&state.isolated_git) {
+        Ok(sha) => {
+            log::info!(
+                target: "terminal",
+                "fetched container lane branch '{}' back to host ({sha})",
+                state.isolated_git.lane_branch
+            );
+            match crate::isolation::git_boundary::verify_lane_clone_clean(
+                &state.isolated_git.clone_dir,
+                &state.isolated_git.lane_branch,
+            ) {
+                Ok(report) if report.clean => {}
+                Ok(report) => {
+                    state.preserve_on_drop = true;
+                    log::warn!(
+                        target: "terminal",
+                        "container lane '{}' has unsaved workspace state (dirty={}, stashes={}, extra_branches={}); preserving clone at '{}' so no work is lost",
+                        state.isolated_git.lane_branch,
+                        report.dirty_entries.len(),
+                        report.stash_entries.len(),
+                        report.extra_branches.len(),
+                        state.isolated_git.clone_dir.display()
+                    );
+                }
+                Err(err) => {
+                    state.preserve_on_drop = true;
+                    log::warn!(
+                        target: "terminal",
+                        "container lane '{}' cleanliness check failed (preserving clone at '{}'): {err}",
+                        state.isolated_git.lane_branch,
+                        state.isolated_git.clone_dir.display()
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            // #27: Preserve clone_dir on fetch failure so user/agent work is never deleted.
+            state.preserve_on_drop = true;
+            log::warn!(
+                target: "terminal",
+                "container lane '{}' fetch-back failed (preserving clone at '{}'): {err}",
+                state.isolated_git.lane_branch,
+                state.isolated_git.clone_dir.display()
+            );
         }
     }
 }
@@ -607,23 +682,13 @@ impl ContainerLaneGuard {
         if let Some(ref tx) = state.proxy_shutdown {
             let _ = tx.send(());
         }
-        match crate::isolation::git_boundary::fetch_lane_back_to_host(&state.isolated_git) {
-            Ok(sha) => log::info!(
-                target: "terminal",
-                "fetched container lane branch '{}' back to host ({sha})",
-                state.isolated_git.lane_branch
-            ),
-            Err(err) => {
-                // #27: Preserve clone_dir on fetch failure so user/agent work is never deleted.
-                state.preserve_on_drop = true;
-                log::warn!(
-                    target: "terminal",
-                    "container lane '{}' fetch-back failed (preserving clone at '{}'): {err}",
-                    state.isolated_git.lane_branch,
-                    state.isolated_git.clone_dir.display()
-                );
-            }
-        }
+        finalize_container_lane_git(&mut state);
+    }
+}
+
+impl Drop for ContainerLaneGuard {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -685,6 +750,107 @@ fn spawn_egress_proxy_thread(
         addr,
         shutdown: stop_tx,
     })
+}
+
+fn resolve_container_image(
+    audit: &crate::isolation::devcontainer::DevcontainerAudit,
+    is_default_shell: bool,
+    provider: Option<&str>,
+    resolved_shell: &str,
+) -> Result<String, String> {
+    if let Some(ref image) = audit.safe_image {
+        return Ok(image.clone());
+    }
+    let detected_provider = provider
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .or_else(|| (!is_default_shell).then(|| launcher_kind(resolved_shell)).flatten());
+    if let Some(cli) = detected_provider {
+        return Err(format!(
+            "Cannot launch provider CLI '{cli}' in Container posture without a `.devcontainer/devcontainer.json` image containing '{cli}'. Provide an admitted `.devcontainer/devcontainer.json` with a pre-built image instead of falling back to bare ubuntu:24.04."
+        ));
+    }
+    Ok("ubuntu:24.04".to_owned())
+}
+
+fn collect_proxy_secrets(
+    egress: &crate::isolation::policy::EgressPolicy,
+    env: Option<&HashMap<String, String>>,
+) -> crate::isolation::egress_proxy::ProxySecretStore {
+    let mut secrets = crate::isolation::egress_proxy::ProxySecretStore::default();
+    for binding in &egress.credential_bindings {
+        if let Some(val) = env
+            .and_then(|m| m.get(&binding.env_var))
+            .cloned()
+            .or_else(|| std::env::var(&binding.env_var).ok())
+        {
+            if !val.is_empty() {
+                secrets.secrets_by_env.insert(binding.env_var.clone(), val);
+            }
+        }
+    }
+    secrets
+}
+
+fn prepare_os_sandbox_pty_command(
+    resolved_program: &str,
+    is_default_shell: bool,
+    args: Option<&[String]>,
+    env: Option<&HashMap<String, String>>,
+    cwd: &std::path::Path,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    proxy_url_override: Option<&str>,
+) -> Result<CommandBuilder, String> {
+    let mut inner_args = Vec::new();
+    if is_default_shell {
+        if let Some(flag) = login_flag(resolved_program) {
+            inner_args.push(flag.to_owned());
+        }
+    }
+    inner_args.extend(args.unwrap_or_default().iter().cloned());
+
+    let wrapped = crate::isolation::os_sandbox::wrap_command(resolved_program, &inner_args, spec)?;
+    let mut cmd = build_pty_command(
+        &wrapped.program,
+        false,
+        Some(&wrapped.args),
+        env,
+        cwd,
+        &PtyEnv::from_process(),
+    )
+    .cmd;
+
+    for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
+        .iter()
+        .copied()
+        .chain(wrapped.env_remove.iter().copied())
+    {
+        cmd.env_remove(key);
+    }
+    for (key, value) in &wrapped.env {
+        cmd.env(key, value);
+    }
+    let effective_proxy_url = proxy_url_override.map(str::to_owned).or_else(|| {
+        if spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist {
+            spec.egress_proxy_addr.as_deref().map(|addr| {
+                if addr.starts_with("http://") || addr.starts_with("https://") {
+                    addr.to_owned()
+                } else {
+                    format!("http://{addr}")
+                }
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(proxy_url) = effective_proxy_url {
+        for (key, value) in
+            crate::isolation::egress_proxy::sanitized_child_env(&[], &spec.egress, &proxy_url)
+        {
+            cmd.env(key, value);
+        }
+    }
+    Ok(cmd)
 }
 
 /// Milliseconds on a clock that only this process reads, from its first use:
@@ -3621,23 +3787,6 @@ fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
 /// the directory inside it — a subdirectory when the attempt was prepared
 /// for one.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    state: &TerminalSessions,
-    cwd: &str,
-    rows: u16,
-    cols: u16,
-    program: String,
-    args: Vec<String>,
-    output: OutputSink,
-    observer: Arc<dyn SessionObserver>,
-) -> Result<TerminalSpawned, CommandError> {
-    spawn_tracked_session_isolated(
-        app, state, cwd, rows, cols, program, args, output, observer, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -3905,40 +4054,6 @@ pub(crate) fn spawn_at(
     )
 }
 
-/// [`spawn_at`] with what the caller knows of the session's conversation, mode
-/// and reopened offer. The one place a session is recorded in the ledger.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_at_with_hints(
-    state: &TerminalSessions,
-    place: Place,
-    rows: u16,
-    cols: u16,
-    program: Option<String>,
-    args: Option<Vec<String>>,
-    env: Option<HashMap<String, String>>,
-    output: OutputSink,
-    events: Arc<dyn SessionEvents>,
-    observer: Option<Arc<dyn SessionObserver>>,
-    orchestrated: Option<orchestrate::ChildSpawnMeta>,
-    hints: session_ledger::SpawnHints,
-) -> Result<TerminalSpawned, CommandError> {
-    spawn_at_with_isolation(
-        state,
-        place,
-        rows,
-        cols,
-        program,
-        args,
-        env,
-        output,
-        events,
-        observer,
-        orchestrated,
-        hints,
-        None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_at_with_isolation(
     state: &TerminalSessions,
@@ -4200,35 +4315,43 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             spec.posture
         });
     let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
+    let mut os_sandbox_proxy: Option<Arc<ProxyThreadGuard>> = None;
     let mut cmd = if let Some(ref spec) = isolation {
         if spec.owner.is_waylode_os_sandbox() {
             // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
             // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
-            let mut inner_args = Vec::new();
-            if is_default_shell {
-                if let Some(flag) = login_flag(&resolved) {
-                    inner_args.push(flag.to_owned());
-                }
+            let mut effective_spec = spec.clone();
+            let mut proxy_url_override: Option<String> = None;
+            if effective_spec.egress_proxy_addr.is_none()
+                && (effective_spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
+                    || !effective_spec.egress.credential_bindings.is_empty())
+            {
+                let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
+                let proxy_auth_token =
+                    crate::terminal::orchestrate::mint_session_token()?;
+                let proxy = spawn_egress_proxy_thread(
+                    effective_spec.egress.clone(),
+                    secrets,
+                    proxy_auth_token.clone(),
+                )
+                .map_err(CommandError::plain)?;
+                proxy_url_override = Some(format!(
+                    "http://waylode:{proxy_auth_token}@{}",
+                    proxy.addr
+                ));
+                effective_spec.egress_proxy_addr = Some(proxy.addr);
+                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
-            inner_args.extend(args.as_deref().unwrap_or_default().iter().cloned());
-            let wrapped =
-                crate::isolation::os_sandbox::wrap_command(&resolved, &inner_args, spec)
-                    .map_err(CommandError::plain)?;
-            let mut sandbox_cmd = build_pty_command(
-                &wrapped.program,
-                false,
-                Some(&wrapped.args),
+            prepare_os_sandbox_pty_command(
+                &resolved,
+                is_default_shell,
+                args.as_deref(),
                 env.as_ref(),
                 &start,
-                &PtyEnv::from_process(),
+                &effective_spec,
+                proxy_url_override.as_deref(),
             )
-            .cmd;
-            if spec.egress.mode == crate::isolation::policy::EgressMode::DenyAll {
-                for var in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS {
-                    sandbox_cmd.env_remove(var);
-                }
-            }
-            sandbox_cmd
+            .map_err(CommandError::plain)?
         } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
             let audit =
                 crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
@@ -4238,9 +4361,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     "devcontainer configuration rejected by hardened isolation policy",
                 ));
             }
-            let image = audit
-                .safe_image
-                .unwrap_or_else(|| "ubuntu:24.04".to_owned());
+            let image = resolve_container_image(
+                &audit,
+                is_default_shell,
+                spec.provider.as_deref(),
+                &resolved,
+            )
+            .map_err(CommandError::plain)?;
             let backend = crate::isolation::backend::select_backend(spec.runtime)
                 .map_err(CommandError::plain)?;
             let lane_id = spec
@@ -4303,19 +4430,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 && (spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
                     || !spec.egress.credential_bindings.is_empty())
             {
-                let mut secrets = crate::isolation::egress_proxy::ProxySecretStore::default();
-                for binding in &spec.egress.credential_bindings {
-                    if let Some(val) = env
-                        .as_ref()
-                        .and_then(|m| m.get(&binding.env_var))
-                        .cloned()
-                        .or_else(|| std::env::var(&binding.env_var).ok())
-                    {
-                        if !val.is_empty() {
-                            secrets.secrets_by_env.insert(binding.env_var.clone(), val);
-                        }
-                    }
-                }
+                let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
                 let proxy_auth_token =
                     crate::terminal::orchestrate::mint_session_token().map_err(|e| {
                         let _ = std::fs::remove_dir_all(&lane_root);
@@ -4550,6 +4665,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             if let Some(ref lane) = container_lane {
                 lane.stop();
             }
+            if let Some(ref proxy) = os_sandbox_proxy {
+                proxy.stop();
+            }
             if let Some(observer) = &observer {
                 observer.spawn_failed(&session_id, reason.message());
             }
@@ -4625,6 +4743,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         token_hash_hex,
         isolation_posture,
         container_lane: container_lane.clone(),
+        os_sandbox_proxy: os_sandbox_proxy.clone(),
         last_output_ms: last_output_ms.clone(),
     };
 
@@ -4640,6 +4759,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
             if let Some(ref lane) = container_lane {
                 lane.stop();
+            }
+            if let Some(ref proxy) = os_sandbox_proxy {
+                proxy.stop();
             }
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
@@ -5068,8 +5190,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .remove(&sid_for_exit);
-                    if let Some(lane) = removed_entry.and_then(|entry| entry.container_lane) {
-                        lane.stop();
+                    if let Some(entry) = removed_entry {
+                        if let Some(lane) = entry.container_lane {
+                            lane.stop();
+                        }
+                        if let Some(proxy) = entry.os_sandbox_proxy {
+                            proxy.stop();
+                        }
                     }
                     thread_orchestration.mark_ended(&sid_for_exit, payload.exit_code);
                     // After the last byte, before the exit: the page delivers
@@ -5094,8 +5221,13 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let mut guard = engine.lock_sessions();
             guard.remove(&session_id)
         };
-        if let Some(lane) = removed.and_then(|entry| entry.container_lane) {
-            lane.stop();
+        if let Some(entry) = removed {
+            if let Some(lane) = entry.container_lane {
+                lane.stop();
+            }
+            if let Some(proxy) = entry.os_sandbox_proxy {
+                proxy.stop();
+            }
         }
         dead.store(true, Ordering::SeqCst);
         terminate_pty_child(&child, &master, &closing)?;
@@ -12531,5 +12663,240 @@ mod tests {
             .iter()
             .any(|l| l.contains("webview_terminated") && l.contains(&id)));
         kill_session(&state, &id, KillOrigin::TabClose).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_sandbox_pty_command_strips_ambient_sockets_across_all_egress_modes_and_sets_proxy_env() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, CredentialBinding, EgressMode, EgressPolicy, IsolationPosture,
+            IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("SSH_AUTH_SOCK".to_owned(), "/tmp/fake-ssh.sock".to_owned());
+        caller_env.insert("DOCKER_HOST".to_owned(), "unix:///var/run/docker.sock".to_owned());
+        caller_env.insert("ANTHROPIC_API_KEY".to_owned(), "sk-real-secret".to_owned());
+
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            let spec = IsolationSpawnSpec {
+                posture: IsolationPosture::Contained,
+                owner: SandboxOwner::WaylodeSeatbelt,
+                runtime: ContainerRuntimeKind::Auto,
+                egress: EgressPolicy {
+                    mode,
+                    allowed_domains: vec!["api.anthropic.com".into()],
+                    deny_raw_ips: true,
+                    inject_credential_origins: vec![],
+                    credential_bindings: vec![CredentialBinding {
+                        env_var: "ANTHROPIC_API_KEY".into(),
+                        allowed_origins: vec!["http://api.anthropic.com".into()],
+                        header_name: "x-api-key".into(),
+                        header_prefix: None,
+                    }],
+                },
+                limits: ResourceLimits::default(),
+                repo_root: Some(dir.path().to_string_lossy().into_owned()),
+                git_common_dir: None,
+                deny_read: vec![],
+                deny_write: vec![],
+                allow_write: vec![dir.path().to_string_lossy().into_owned()],
+                claude_settings_json: None,
+                devcontainer_path: None,
+                lane_id: None,
+                provider: Some("grok".into()),
+                egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
+                degraded_reason: None,
+            };
+
+            let proxy_override = (mode == EgressMode::Allowlist)
+                .then_some("http://waylode:tok@127.0.0.1:4555");
+            let cmd = super::prepare_os_sandbox_pty_command(
+                "/bin/sh",
+                false,
+                None,
+                Some(&caller_env),
+                dir.path(),
+                &spec,
+                proxy_override,
+            )
+            .unwrap();
+
+            assert!(
+                cmd.get_env("SSH_AUTH_SOCK").is_none(),
+                "SSH_AUTH_SOCK must be stripped in {mode:?}"
+            );
+            assert!(
+                cmd.get_env("DOCKER_HOST").is_none(),
+                "DOCKER_HOST must be stripped in {mode:?}"
+            );
+            if mode == EgressMode::Allowlist {
+                assert_eq!(
+                    cmd.get_env("HTTP_PROXY").and_then(|v| v.to_str()),
+                    Some("http://waylode:tok@127.0.0.1:4555")
+                );
+                assert_eq!(
+                    cmd.get_env("HTTPS_PROXY").and_then(|v| v.to_str()),
+                    Some("http://waylode:tok@127.0.0.1:4555")
+                );
+                assert_eq!(
+                    cmd.get_env("ALL_PROXY").and_then(|v| v.to_str()),
+                    Some("http://waylode:tok@127.0.0.1:4555")
+                );
+                assert_eq!(
+                    cmd.get_env("ANTHROPIC_API_KEY").and_then(|v| v.to_str()),
+                    Some("waylode-proxy-placeholder:ANTHROPIC_API_KEY")
+                );
+
+                // Also verify wrapped.env propagation when proxy_url_override is omitted.
+                let unauthenticated = super::prepare_os_sandbox_pty_command(
+                    "/bin/sh",
+                    false,
+                    None,
+                    Some(&caller_env),
+                    dir.path(),
+                    &spec,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(
+                    unauthenticated.get_env("HTTP_PROXY").and_then(|v| v.to_str()),
+                    Some("http://127.0.0.1:4555")
+                );
+                assert_eq!(
+                    unauthenticated.get_env("ALL_PROXY").and_then(|v| v.to_str()),
+                    Some("http://127.0.0.1:4555")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_container_image_refuses_provider_cli_without_devcontainer_image() {
+        use crate::isolation::devcontainer::DevcontainerAudit;
+
+        let empty_audit = DevcontainerAudit {
+            found: false,
+            path: None,
+            admitted: true,
+            findings: Vec::new(),
+            safe_image: None,
+            safe_workspace_folder: None,
+            safe_remote_user: None,
+            safe_features: Vec::new(),
+        };
+
+        // Provider CLIs without a configured devcontainer image must refuse with an actionable error.
+        for cli in ["claude", "codex", "agy", "grok"] {
+            let err = super::resolve_container_image(&empty_audit, false, Some(cli), cli)
+                .expect_err(&format!("{cli} without devcontainer image must fail closed"));
+            assert!(
+                err.contains(cli) && err.contains("devcontainer"),
+                "unexpected error for {cli}: {err}"
+            );
+        }
+        // Even if spec.provider is omitted, a non-default shell matching a provider binary refuses.
+        let inferred_err =
+            super::resolve_container_image(&empty_audit, false, None, "/usr/local/bin/claude")
+                .expect_err("provider CLI binary path must refuse without devcontainer image");
+        assert!(inferred_err.contains("claude") && inferred_err.contains("devcontainer"));
+
+        // Plain shells still fall back to ubuntu:24.04 when no devcontainer image is configured.
+        assert_eq!(
+            super::resolve_container_image(&empty_audit, true, None, "/bin/zsh").unwrap(),
+            "ubuntu:24.04"
+        );
+
+        // With an admitted devcontainer image, provider CLIs resolve to that configured image.
+        let admitted_audit = DevcontainerAudit {
+            found: true,
+            path: Some(".devcontainer/devcontainer.json".into()),
+            safe_image: Some("ghcr.io/org/agent-box:1.0".into()),
+            ..empty_audit
+        };
+        assert_eq!(
+            super::resolve_container_image(&admitted_audit, false, Some("claude"), "claude")
+                .unwrap(),
+            "ghcr.io/org/agent-box:1.0"
+        );
+    }
+
+    #[test]
+    fn finalize_container_lane_git_preserves_dirty_clone_and_cleans_clean_clone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host");
+        std::fs::create_dir_all(&host_repo).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        git(&host_repo, &["add", "README.md"]);
+        git(&host_repo, &["commit", "-m", "initial"]);
+
+        // 1. Dirty workspace must set preserve_on_drop = true even after fetch succeeds.
+        let dirty_lane_root = tmp.path().join("lane-dirty");
+        let dirty_clone = dirty_lane_root.join("workspace");
+        std::fs::create_dir_all(&dirty_lane_root).unwrap();
+        let dirty_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            &host_repo,
+            &dirty_clone,
+            "waylode-lane/test-dirty",
+        )
+        .unwrap();
+        std::fs::write(dirty_clone.join("untracked.txt"), "unsaved\n").unwrap();
+        let mut dirty_state = super::ContainerLaneState {
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            lane_id: "test-dirty".into(),
+            isolated_git: dirty_git,
+            lane_root: dirty_lane_root.clone(),
+            proxy_shutdown: None,
+            preserve_on_drop: false,
+        };
+        super::finalize_container_lane_git(&mut dirty_state);
+        assert!(dirty_state.preserve_on_drop);
+        drop(dirty_state);
+        assert!(dirty_lane_root.exists());
+
+        // 2. Clean workspace fetches back and deletes lane_root on drop.
+        let clean_lane_root = tmp.path().join("lane-clean");
+        let clean_clone = clean_lane_root.join("workspace");
+        std::fs::create_dir_all(&clean_lane_root).unwrap();
+        let clean_git = crate::isolation::git_boundary::prepare_isolated_shallow_clone(
+            &host_repo,
+            &clean_clone,
+            "waylode-lane/test-clean",
+        )
+        .unwrap();
+        let mut clean_state = super::ContainerLaneState {
+            runtime: crate::isolation::policy::ContainerRuntimeKind::Docker,
+            lane_id: "test-clean".into(),
+            isolated_git: clean_git,
+            lane_root: clean_lane_root.clone(),
+            proxy_shutdown: None,
+            preserve_on_drop: false,
+        };
+        super::finalize_container_lane_git(&mut clean_state);
+        assert!(!clean_state.preserve_on_drop);
+        drop(clean_state);
+        assert!(!clean_lane_root.exists());
     }
 }

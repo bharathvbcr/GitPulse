@@ -16,22 +16,44 @@ use std::path::{Path, PathBuf};
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
 
-/// Environment variables carrying host socket paths that MUST be stripped under `DenyAll`.
+/// Environment variables carrying host socket paths that MUST be stripped in OS sandboxes.
 pub const SANDBOX_STRIPPED_ENV_VARS: &[&str] = &["SSH_AUTH_SOCK", "DOCKER_HOST"];
 
-/// Strips ambient socket environment variables (`SSH_AUTH_SOCK`, `DOCKER_HOST`) when
-/// network isolation (`DenyAll`) is active.
+/// Strips ambient socket environment variables (`SSH_AUTH_SOCK`, `DOCKER_HOST`)
+/// for OS-sandboxed launches regardless of egress mode (`Open`, `Allowlist`, `DenyAll`).
 pub fn sanitized_os_sandbox_env(
     env: &[(String, String)],
-    egress_mode: EgressMode,
+    _egress_mode: EgressMode,
 ) -> Vec<(String, String)> {
-    if egress_mode != EgressMode::DenyAll {
-        return env.to_vec();
-    }
     env.iter()
         .filter(|(k, _)| !SANDBOX_STRIPPED_ENV_VARS.contains(&k.as_str()))
         .cloned()
         .collect()
+}
+
+fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if spec.egress.mode == EgressMode::Allowlist {
+        if let Some(proxy_addr) = &spec.egress_proxy_addr {
+            let proxy_url = if proxy_addr.starts_with("http://") || proxy_addr.starts_with("https://")
+            {
+                proxy_addr.clone()
+            } else {
+                format!("http://{proxy_addr}")
+            };
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                env.push((key.to_owned(), proxy_url.clone()));
+            }
+        }
+    }
+    env
 }
 
 /// Wrapped command ready to hand to `portable_pty::CommandBuilder` or `std::process::Command`.
@@ -42,6 +64,10 @@ pub struct OsSandboxCommand {
     pub owner: SandboxOwner,
     /// Generated profile or diagnostic summary (never secrets).
     pub profile_summary: String,
+    /// Environment variables to inject into the sandboxed child (e.g., `HTTP_PROXY`/`ALL_PROXY`).
+    pub env: Vec<(String, String)>,
+    /// Host socket environment variables to strip from the sandboxed child (`SSH_AUTH_SOCK`, `DOCKER_HOST`).
+    pub env_remove: Vec<&'static str>,
 }
 
 /// Canonicalizes a path for OS sandbox rules even if the leaf does not exist yet
@@ -200,7 +226,9 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
         EgressMode::Allowlist => {
             if let Some(proxy_addr) = &spec.egress_proxy_addr {
                 if let Some(port) = extract_proxy_port(proxy_addr) {
-                    sbpl.push_str("(deny network-outbound (remote ip))\n");
+                    // Deny both remote IP and AF_UNIX sockets (`docker.sock`, `SSH_AUTH_SOCK`)
+                    // under Allowlist, permitting only the localhost proxy port.
+                    sbpl.push_str("(deny network*)\n");
                     sbpl.push_str(&format!(
                         "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
                     ));
@@ -342,6 +370,8 @@ where
             args: wrapped_args,
             owner: SandboxOwner::WaylodeSeatbelt,
             profile_summary: profile,
+            env: build_os_sandbox_env(spec),
+            env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
         })
     }
 
@@ -364,6 +394,8 @@ where
             args: wrapped_args,
             owner: SandboxOwner::WaylodeBwrap,
             profile_summary: "bwrap".to_owned(),
+            env: build_os_sandbox_env(spec),
+            env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
         })
     }
 
@@ -448,14 +480,26 @@ mod tests {
     }
 
     #[test]
-    fn deny_all_strips_socket_env_vars() {
+    fn os_sandbox_strips_socket_env_vars_across_all_egress_modes_and_propagates_proxy_env() {
         let env = vec![
             ("PATH".to_owned(), "/usr/bin".to_owned()),
             ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
             ("DOCKER_HOST".to_owned(), "unix:///var/run/docker.sock".to_owned()),
         ];
-        let stripped = sanitized_os_sandbox_env(&env, EgressMode::DenyAll);
-        assert_eq!(stripped, vec![("PATH".to_owned(), "/usr/bin".to_owned())]);
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            let stripped = sanitized_os_sandbox_env(&env, mode);
+            assert_eq!(stripped, vec![("PATH".to_owned(), "/usr/bin".to_owned())]);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(tmp.path(), &tmp.path().join(".git"), &tmp.path().join(".ssh"));
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
+        assert_eq!(wrapped.env_remove, vec!["SSH_AUTH_SOCK", "DOCKER_HOST"]);
+        assert!(wrapped
+            .env
+            .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
     }
 
     #[cfg(target_os = "macos")]
@@ -594,7 +638,8 @@ mod tests {
             "read of protected ssh key must be denied by Seatbelt"
         );
 
-        // Allowlist proxy rule `(remote ip "localhost:<PORT>")` must parse cleanly.
+        // Allowlist proxy rule `(deny network*)` + `(allow network-outbound (remote ip "localhost:<PORT>"))`
+        // must parse cleanly AND block Unix domain sockets under Allowlist too.
         let mut proxy_spec = spec.clone();
         proxy_spec.egress.mode = EgressMode::Allowlist;
         proxy_spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
@@ -607,6 +652,23 @@ mod tests {
             out_proxy.status.success(),
             "SBPL with localhost:<port> must parse cleanly: {}",
             String::from_utf8_lossy(&out_proxy.stderr)
+        );
+        let cmd_allowlist_unix = wrap_command(
+            "/usr/bin/python3",
+            &[
+                "-c".into(),
+                "import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind('/tmp/allowlist_unix_fail.sock')".into(),
+            ],
+            &proxy_spec,
+        )
+        .unwrap();
+        let out_allowlist_unix = std::process::Command::new(&cmd_allowlist_unix.program)
+            .args(&cmd_allowlist_unix.args)
+            .output()
+            .unwrap();
+        assert!(
+            !out_allowlist_unix.status.success(),
+            "Allowlist `(deny network*)` must block Unix domain sockets too"
         );
 
         // DenyAll `(deny network*)` blocks creating/connecting Unix sockets too.

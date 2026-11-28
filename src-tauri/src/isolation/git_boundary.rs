@@ -287,6 +287,92 @@ pub fn fetch_lane_back_to_host(lane: &IsolatedGitLane) -> Result<String, String>
     Ok(String::from_utf8_lossy(&rev_out.stdout).trim().to_owned())
 }
 
+/// Report produced by [`verify_lane_clone_clean`] before deleting a container lane checkout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneCleanReport {
+    pub clean: bool,
+    pub dirty_entries: Vec<String>,
+    pub stash_entries: Vec<String>,
+    pub extra_branches: Vec<String>,
+}
+
+/// Verifies that an isolated container clone has NO uncommitted/untracked files,
+/// NO stashes, and NO unmerged commits on local branches other than `lane_branch`
+/// before `lane_root` may be deleted.
+pub fn verify_lane_clone_clean(
+    clone_dir: &Path,
+    lane_branch: &str,
+) -> Result<CloneCleanReport, String> {
+    if !is_safe_lane_branch(lane_branch) {
+        return Err(format!("invalid lane branch name: '{lane_branch}'"));
+    }
+
+    let git_ro = |args: &[&str]| -> Result<String, String> {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .arg("-c")
+            .arg("core.hooksPath=/dev/null")
+            .arg("-C")
+            .arg(clone_dir)
+            .args(args)
+            .output()
+            .map_err(|e| format!("git {:?} failed: {e}", args))?;
+        if !out.status.success() {
+            return Err(format!(
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+
+    let status_out = git_ro(&["status", "--porcelain"])?;
+    let dirty_entries: Vec<String> = status_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let stash_out = git_ro(&["stash", "list"])?;
+    let stash_entries: Vec<String> = stash_out
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let branches_out = git_ro(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
+    let mut extra_branches = Vec::new();
+    let target_ref = format!("refs/heads/{lane_branch}");
+    for branch in branches_out.lines().map(str::trim).filter(|b| !b.is_empty()) {
+        if branch == lane_branch {
+            continue;
+        }
+        let other_ref = format!("refs/heads/{branch}");
+        let range = format!("{target_ref}..{other_ref}");
+        match git_ro(&["rev-list", "--count", &range]) {
+            Ok(count_str) => {
+                let count = count_str.trim().parse::<u64>().unwrap_or(1);
+                if count > 0 {
+                    extra_branches.push(format!("{branch} ({count} unmerged commits)"));
+                }
+            }
+            Err(_) => {
+                extra_branches.push(branch.to_owned());
+            }
+        }
+    }
+
+    let clean = dirty_entries.is_empty() && stash_entries.is_empty() && extra_branches.is_empty();
+    Ok(CloneCleanReport {
+        clean,
+        dirty_entries,
+        stash_entries,
+        extra_branches,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +469,67 @@ mod tests {
         missing_branch.lane_branch = "lane/does-not-exist".into();
         assert!(fetch_lane_back_to_host(&missing_branch).is_err());
         assert!(clone_dir.exists());
+    }
+
+    #[test]
+    fn verify_lane_clone_clean_detects_dirty_files_stashes_and_unmerged_extra_branches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_repo = tmp.path().join("host-repo");
+        std::fs::create_dir_all(&host_repo).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_git(&host_repo, &["init"]);
+        std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
+        run_git(&host_repo, &["add", "README.md"]);
+        run_git(&host_repo, &["commit", "-m", "initial"]);
+
+        let clone_dir = tmp.path().join("lane-clone");
+        let lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/clean-1").unwrap();
+        assert!(verify_lane_clone_clean(&clone_dir, &lane.lane_branch)
+            .unwrap()
+            .clean);
+
+        // 1. Untracked file -> unclean.
+        std::fs::write(clone_dir.join("untracked.txt"), "wip\n").unwrap();
+        let rep_dirty = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert!(!rep_dirty.clean);
+        assert!(!rep_dirty.dirty_entries.is_empty());
+        std::fs::remove_file(clone_dir.join("untracked.txt")).unwrap();
+
+        // 2. Stashed change -> unclean.
+        std::fs::write(clone_dir.join("README.md"), "stashed\n").unwrap();
+        run_git(&clone_dir, &["stash", "push", "-m", "wip-stash"]);
+        let rep_stash = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert!(!rep_stash.clean);
+        assert!(!rep_stash.stash_entries.is_empty());
+        run_git(&clone_dir, &["stash", "drop"]);
+
+        // 3. Extra local branch with unmerged commit -> unclean.
+        run_git(&clone_dir, &["checkout", "-b", "lane/extra-side"]);
+        std::fs::write(clone_dir.join("side.txt"), "side\n").unwrap();
+        run_git(&clone_dir, &["add", "side.txt"]);
+        run_git(&clone_dir, &["commit", "-m", "side commit"]);
+        run_git(&clone_dir, &["checkout", &lane.lane_branch]);
+        let rep_branch = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
+        assert!(!rep_branch.clean);
+        assert!(!rep_branch.extra_branches.is_empty());
     }
 }

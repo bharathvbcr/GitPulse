@@ -44,6 +44,12 @@ export const POSTURE_RANK: Readonly<Record<IsolationPosture, number>> = {
   container: 2,
 };
 
+export const EGRESS_MODE_RANK: Readonly<Record<EgressMode, number>> = {
+  open: 0,
+  allowlist: 1,
+  deny_all: 2,
+};
+
 export interface IsolationStoreState {
   savedPolicy: IsolationPolicy;
   policy: IsolationPolicy;
@@ -92,6 +98,40 @@ export function resetIsolationStore(): void {
 
 export function isPostureDowngrade(from: IsolationPosture, to: IsolationPosture): boolean {
   return POSTURE_RANK[to] < POSTURE_RANK[from];
+}
+
+export function describePolicyWeakenings(
+  current: IsolationPolicy,
+  next: IsolationPolicy,
+): string[] {
+  const reasons: string[] = [];
+  if (POSTURE_RANK[next.posture] < POSTURE_RANK[current.posture]) {
+    reasons.push(`posture ${current.posture} -> ${next.posture}`);
+  }
+  if (EGRESS_MODE_RANK[next.egress.mode] < EGRESS_MODE_RANK[current.egress.mode]) {
+    reasons.push(`egress ${current.egress.mode} -> ${next.egress.mode}`);
+  }
+  const nextDenyRead = new Set(next.deny_read);
+  const removedRead = current.deny_read.filter((p) => !nextDenyRead.has(p));
+  if (removedRead.length > 0) {
+    reasons.push(`remove deny_read (${removedRead.join(", ")})`);
+  }
+  const nextDenyWrite = new Set(next.deny_write);
+  const removedWrite = current.deny_write.filter((p) => !nextDenyWrite.has(p));
+  if (removedWrite.length > 0) {
+    reasons.push(`remove deny_write (${removedWrite.join(", ")})`);
+  }
+  if (!current.break_glass_devcontainer && next.break_glass_devcontainer) {
+    reasons.push("enable break_glass_devcontainer");
+  }
+  return reasons;
+}
+
+export function isPolicyWeakening(
+  current: IsolationPolicy,
+  next: IsolationPolicy,
+): boolean {
+  return describePolicyWeakenings(current, next).length > 0;
 }
 
 export async function loadIsolationState(repoPath?: string | null): Promise<void> {
@@ -193,12 +233,18 @@ export async function setContainerRuntime(runtime: ContainerRuntimeKind): Promis
   await saveIsolationPolicy({ ...saved, runtime });
 }
 
-export async function setEgressMode(mode: EgressMode): Promise<void> {
+export async function setEgressMode(
+  mode: EgressMode,
+  confirmDowngrade = false,
+): Promise<EnforcedIsolationPolicy | null> {
   const saved = get(store).savedPolicy;
-  await saveIsolationPolicy({
-    ...saved,
-    egress: { ...saved.egress, mode },
-  });
+  return saveIsolationPolicy(
+    {
+      ...saved,
+      egress: { ...saved.egress, mode },
+    },
+    confirmDowngrade,
+  );
 }
 
 export async function auditDevcontainer(

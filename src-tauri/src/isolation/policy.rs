@@ -395,18 +395,29 @@ pub struct IsolationSpawnSpec {
 impl IsolationSpawnSpec {
     /// Returns the effective isolation summary for telemetry and UI display.
     ///
-    /// Never reports an enforced `Allowlist` when no proxy is active (`egress_proxy_addr: None`),
-    /// except for `ProviderClaude` which enforces `sandbox.network.allowedDomains` internally.
+    /// - Never reports an enforced `Allowlist` when no proxy is active (`egress_proxy_addr: None`),
+    ///   except for `ProviderClaude` which enforces `sandbox.network.allowedDomains` internally.
+    /// - For `OciContainer` on default Docker/Podman/Kiri bridge networking, `Allowlist` relies on
+    ///   `HTTP_PROXY` env vars and does not block `curl --noproxy '*'`, so effective egress
+    ///   degrades honestly to `EgressMode::Open` with an explicit `degraded_reason`.
     pub fn effective(&self) -> EffectiveIsolation {
         let mut egress_mode = self.egress.mode;
         let mut degraded_reason = self.degraded_reason.clone();
-        if egress_mode == EgressMode::Allowlist
-            && self.egress_proxy_addr.is_none()
-            && self.owner != SandboxOwner::ProviderClaude
-        {
-            egress_mode = EgressMode::Open;
-            if degraded_reason.is_none() {
-                degraded_reason = Some("egress_open: no enforcing proxy active".to_owned());
+        if egress_mode == EgressMode::Allowlist {
+            if self.owner == SandboxOwner::OciContainer {
+                egress_mode = EgressMode::Open;
+                if degraded_reason.is_none() {
+                    degraded_reason = Some(
+                        "egress_open: oci default bridge does not block direct egress bypassing HTTP_PROXY"
+                            .to_owned(),
+                    );
+                }
+            } else if self.egress_proxy_addr.is_none() && self.owner != SandboxOwner::ProviderClaude
+            {
+                egress_mode = EgressMode::Open;
+                if degraded_reason.is_none() {
+                    degraded_reason = Some("egress_open: no enforcing proxy active".to_owned());
+                }
             }
         }
         EffectiveIsolation {
@@ -1048,73 +1059,117 @@ mod tests {
     }
 
     #[test]
-    fn v1_schema_wire_parity_holds_for_all_structs_and_enums() {
+    fn v1_schema_wire_parity_holds_against_pinned_json_schema() {
+        // Owner-controlled pinned copy of DevCouncil's `protocols/isolation/v1.schema.json`.
+        let schema: Value = serde_json::from_str(include_str!("v1.schema.json")).unwrap();
+        let defs = schema["$defs"].as_object().unwrap();
+
+        let schema_props = |def_name: &str| -> BTreeSet<String> {
+            defs[def_name]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let schema_required = |def_name: &str| -> BTreeSet<String> {
+            defs[def_name]["required"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_str().unwrap().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let schema_enum = |def_name: &str| -> Vec<String> {
+            defs[def_name]["enum"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+
+        // Enum parity
+        let postures: Vec<String> = [
+            IsolationPosture::Native,
+            IsolationPosture::Contained,
+            IsolationPosture::Container,
+        ]
+        .iter()
+        .map(|p| serde_json::to_value(p).unwrap().as_str().unwrap().to_owned())
+        .collect();
+        assert_eq!(postures, schema_enum("isolationPosture"));
+
+        let owners: Vec<String> = [
+            SandboxOwner::None,
+            SandboxOwner::ProviderCodex,
+            SandboxOwner::ProviderClaude,
+            SandboxOwner::ProviderAgy,
+            SandboxOwner::WaylodeSeatbelt,
+            SandboxOwner::WaylodeBwrap,
+            SandboxOwner::OciContainer,
+            SandboxOwner::AppleMicrovm,
+            SandboxOwner::RemoteContainer,
+        ]
+        .iter()
+        .map(|o| serde_json::to_value(o).unwrap().as_str().unwrap().to_owned())
+        .collect();
+        assert_eq!(owners, schema_enum("sandboxOwner"));
+
+        let runtimes: Vec<String> = [
+            ContainerRuntimeKind::Auto,
+            ContainerRuntimeKind::Docker,
+            ContainerRuntimeKind::Podman,
+            ContainerRuntimeKind::Kiri,
+            ContainerRuntimeKind::Orbstack,
+            ContainerRuntimeKind::Colima,
+            ContainerRuntimeKind::Rancher,
+            ContainerRuntimeKind::AppleContainer,
+            ContainerRuntimeKind::RemoteSsh,
+        ]
+        .iter()
+        .map(|r| serde_json::to_value(r).unwrap().as_str().unwrap().to_owned())
+        .collect();
+        assert_eq!(runtimes, schema_enum("containerRuntimeKind"));
+
+        let egress_modes: Vec<String> = [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll]
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap().as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(egress_modes, schema_enum("egressMode"));
+
+        // Struct property + required parity against $defs
         let policy = IsolationPolicy::default();
         let policy_val = serde_json::to_value(&policy).unwrap();
-        let policy_keys: BTreeSet<&str> = policy_val
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            policy_keys,
-            BTreeSet::from([
-                "allow_devcontainer",
-                "break_glass_devcontainer",
-                "deny_read",
-                "deny_write",
-                "egress",
-                "limits",
-                "posture",
-                "runtime",
-                "writable_roots",
-            ])
-        );
+        let policy_keys: BTreeSet<String> =
+            policy_val.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(policy_keys, schema_props("isolationPolicy"));
+        assert!(schema_required("isolationPolicy").is_subset(&policy_keys));
 
-        let egress_keys: BTreeSet<&str> = policy_val["egress"]
+        let egress_keys: BTreeSet<String> = policy_val["egress"]
             .as_object()
             .unwrap()
             .keys()
-            .map(String::as_str)
+            .cloned()
             .collect();
-        assert_eq!(
-            egress_keys,
-            BTreeSet::from([
-                "allowed_domains",
-                "deny_raw_ips",
-                "inject_credential_origins",
-                "mode",
-            ])
-        );
+        assert_eq!(egress_keys, schema_props("egressPolicy"));
+        assert!(schema_required("egressPolicy").is_subset(&egress_keys));
 
-        let limits_keys: BTreeSet<&str> = policy_val["limits"]
+        let limits_keys: BTreeSet<String> = policy_val["limits"]
             .as_object()
             .unwrap()
             .keys()
-            .map(String::as_str)
+            .cloned()
             .collect();
-        assert_eq!(
-            limits_keys,
-            BTreeSet::from(["cpus", "memory_mib", "pids_limit"])
-        );
+        assert_eq!(limits_keys, schema_props("resourceLimits"));
 
         let floor_val = serde_json::to_value(EnterprisePostureFloor::default()).unwrap();
-        let floor_keys: BTreeSet<&str> = floor_val
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            floor_keys,
-            BTreeSet::from([
-                "allow_break_glass_devcontainer",
-                "allowed_domains_cap",
-                "mandatory_deny_read",
-                "min_posture",
-            ])
-        );
+        let floor_keys: BTreeSet<String> =
+            floor_val.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(floor_keys, schema_props("enterprisePostureFloor"));
+        assert!(schema_required("enterprisePostureFloor").is_subset(&floor_keys));
 
         let violation_val = serde_json::to_value(FloorViolation {
             field: "posture".into(),
@@ -1122,13 +1177,14 @@ mod tests {
             message: "too low".into(),
         })
         .unwrap();
-        let violation_keys: BTreeSet<&str> = violation_val
+        let violation_keys: BTreeSet<String> = violation_val
             .as_object()
             .unwrap()
             .keys()
-            .map(String::as_str)
+            .cloned()
             .collect();
-        assert_eq!(violation_keys, BTreeSet::from(["field", "message", "rule"]));
+        assert_eq!(violation_keys, schema_props("floorViolation"));
+        assert_eq!(violation_keys, schema_required("floorViolation"));
 
         let eff_val = serde_json::to_value(EffectiveIsolation {
             owner: SandboxOwner::ProviderClaude,
@@ -1139,23 +1195,9 @@ mod tests {
             degraded_reason: Some("note".into()),
         })
         .unwrap();
-        let eff_keys: BTreeSet<&str> = eff_val
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
-            .collect();
-        assert_eq!(
-            eff_keys,
-            BTreeSet::from([
-                "degraded_reason",
-                "egress_mode",
-                "limits",
-                "owner",
-                "posture",
-                "runtime",
-            ])
-        );
+        let eff_keys: BTreeSet<String> = eff_val.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(eff_keys, schema_props("effectiveIsolation"));
+        assert!(schema_required("effectiveIsolation").is_subset(&eff_keys));
 
         // Verify legacy field aliases still deserialize cleanly.
         let legacy: Value = serde_json::json!({
@@ -1170,6 +1212,35 @@ mod tests {
         assert_eq!(parsed.deny_write, vec!["/tmp/ro"]);
         assert_eq!(parsed.writable_roots, vec!["/tmp/rw"]);
         assert!(parsed.break_glass_devcontainer);
+    }
+
+    #[test]
+    fn oci_container_allowlist_degrades_effective_egress_to_open_honestly() {
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Container,
+            owner: SandboxOwner::OciContainer,
+            runtime: ContainerRuntimeKind::Docker,
+            egress: EgressPolicy::default_agent_allowlist(),
+            limits: ResourceLimits::default(),
+            repo_root: Some("/tmp/repo".into()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: Some("lane-1".into()),
+            provider: Some("shell".into()),
+            egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            degraded_reason: None,
+        };
+        let eff = spec.effective();
+        assert_eq!(eff.egress_mode, EgressMode::Open);
+        assert!(eff
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("oci default bridge"));
     }
 
     #[test]

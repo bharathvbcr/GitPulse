@@ -5,15 +5,18 @@
 //! - Rejects leading-`-` image flag injection
 //! - Passes `--network none` for `DenyAll` and fails closed on `Allowlist` (since
 //!   `apple/container` does not yet enforce domain-allowlist egress natively)
+//! - Uses `0600` RAII `--env-file` so env values/tokens never appear on CLI argv
 //! - Honestly returns `Err` for `pause_lane`/`unpause_lane` (unsupported by `apple/container`)
 
 use crate::isolation::backend::{
-    container_name_for_lane, run_command_with_timeout, validate_container_args,
-    validate_container_image, BackendProbe, ContainerBackend, ContainerLaneStats,
-    ContainerLaunchConfig, ManagedContainerInfo, CONTAINER_OP_TIMEOUT, PROBE_COMMAND_TIMEOUT,
+    collect_container_env, container_name_for_lane, run_command_with_timeout,
+    validate_container_args, validate_container_image, BackendProbe, ContainerBackend,
+    ContainerLaneStats, ContainerLaunchConfig, EphemeralEnvFile, ManagedContainerInfo,
+    CONTAINER_OP_TIMEOUT, PROBE_COMMAND_TIMEOUT,
 };
 use crate::isolation::git_boundary::validate_container_mounts;
 use crate::isolation::policy::{ContainerRuntimeKind, EgressMode};
+use std::path::Path;
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -32,6 +35,93 @@ impl AppleContainerBackend {
         Self {
             binary: "container".to_owned(),
         }
+    }
+
+    pub fn build_run_args_with_env_file(
+        &self,
+        cfg: &ContainerLaunchConfig,
+        env_file: Option<&Path>,
+    ) -> Result<Vec<String>, String> {
+        validate_container_image(&cfg.image)?;
+
+        let workspace_mount = format!("{}:/workspace", cfg.workspace_host_path.display());
+        let mut all_mounts = vec![format!("{}:/workspace:rw", cfg.workspace_host_path.display())];
+        all_mounts.extend(cfg.extra_ro_mounts.iter().cloned());
+        validate_container_mounts(&all_mounts, cfg.git_common_dir.as_deref())?;
+
+        let limits = cfg.limits.sanitized();
+        let name = container_name_for_lane(&cfg.lane_id);
+
+        let mut args = vec![
+            "run".to_owned(),
+            "--detach".to_owned(),
+            "--name".to_owned(),
+            name,
+            "--workdir".to_owned(),
+            "/workspace".to_owned(),
+            "--label".to_owned(),
+            "waylode.managed=true".to_owned(),
+            "--label".to_owned(),
+            format!("waylode.boot_id={}", cfg.boot_id),
+            "--label".to_owned(),
+            format!("waylode.lane_id={}", cfg.lane_id),
+            "--label".to_owned(),
+            format!("waylode.repo_hash={}", cfg.repo_hash),
+            "--memory".to_owned(),
+            format!("{}M", limits.memory_mib),
+            "--cpus".to_owned(),
+            limits.cpus.to_string(),
+            "--volume".to_owned(),
+            workspace_mount,
+        ];
+
+        match cfg.egress.mode {
+            EgressMode::DenyAll => {
+                args.extend(["--network".to_owned(), "none".to_owned()]);
+            }
+            EgressMode::Allowlist => {
+                return Err(
+                    "apple/container does not enforce domain-allowlist egress; choose DenyAll or an OCI runtime with egress proxy."
+                        .into(),
+                );
+            }
+            EgressMode::Open => {}
+        }
+
+        for ro in &cfg.extra_ro_mounts {
+            args.push("--volume".to_owned());
+            args.push(ro.clone());
+        }
+
+        if let Some(env_path) = env_file {
+            args.push("--env-file".to_owned());
+            args.push(env_path.to_string_lossy().into_owned());
+        } else {
+            for (k, v) in collect_container_env(cfg, false) {
+                args.push("--env".to_owned());
+                args.push(format!("{k}={v}"));
+            }
+        }
+
+        args.push(cfg.image.clone());
+        if cfg.command.is_empty() {
+            args.extend(["sleep".to_owned(), "infinity".to_owned()]);
+        } else {
+            args.extend(cfg.command.iter().cloned());
+        }
+
+        validate_container_args(&args)?;
+        Ok(args)
+    }
+
+    pub fn prepare_run_invocation(
+        &self,
+        cfg: &ContainerLaunchConfig,
+    ) -> Result<(Vec<String>, EphemeralEnvFile), String> {
+        let env_entries = collect_container_env(cfg, false);
+        let env_file = EphemeralEnvFile::create(&cfg.lane_id, &env_entries)?;
+        let args = self.build_run_args_with_env_file(cfg, Some(&env_file.path))?;
+        Ok((args, env_file))
     }
 
     fn run_cli(&self, args: &[String], timeout: Duration) -> Result<String, String> {
@@ -91,75 +181,11 @@ impl ContainerBackend for AppleContainerBackend {
     }
 
     fn build_run_args(&self, cfg: &ContainerLaunchConfig) -> Result<Vec<String>, String> {
-        validate_container_image(&cfg.image)?;
-
-        let workspace_mount = format!("{}:/workspace", cfg.workspace_host_path.display());
-        let mut all_mounts = vec![format!("{}:/workspace:rw", cfg.workspace_host_path.display())];
-        all_mounts.extend(cfg.extra_ro_mounts.iter().cloned());
-        validate_container_mounts(&all_mounts, cfg.git_common_dir.as_deref())?;
-
-        let limits = cfg.limits.sanitized();
-        let name = container_name_for_lane(&cfg.lane_id);
-
-        let mut args = vec![
-            "run".to_owned(),
-            "--detach".to_owned(),
-            "--name".to_owned(),
-            name,
-            "--workdir".to_owned(),
-            "/workspace".to_owned(),
-            "--label".to_owned(),
-            "waylode.managed=true".to_owned(),
-            "--label".to_owned(),
-            format!("waylode.boot_id={}", cfg.boot_id),
-            "--label".to_owned(),
-            format!("waylode.lane_id={}", cfg.lane_id),
-            "--label".to_owned(),
-            format!("waylode.repo_hash={}", cfg.repo_hash),
-            "--memory".to_owned(),
-            format!("{}M", limits.memory_mib),
-            "--cpus".to_owned(),
-            limits.cpus.to_string(),
-            "--volume".to_owned(),
-            workspace_mount,
-        ];
-
-        match cfg.egress.mode {
-            EgressMode::DenyAll => {
-                args.extend(["--network".to_owned(), "none".to_owned()]);
-            }
-            EgressMode::Allowlist => {
-                return Err(
-                    "apple/container does not enforce domain-allowlist egress; choose DenyAll or an OCI runtime with egress proxy."
-                        .into(),
-                );
-            }
-            EgressMode::Open => {}
-        }
-
-        for ro in &cfg.extra_ro_mounts {
-            args.push("--volume".to_owned());
-            args.push(ro.clone());
-        }
-
-        for (k, v) in &cfg.env {
-            args.push("--env".to_owned());
-            args.push(format!("{k}={v}"));
-        }
-
-        args.push(cfg.image.clone());
-        if cfg.command.is_empty() {
-            args.extend(["sleep".to_owned(), "infinity".to_owned()]);
-        } else {
-            args.extend(cfg.command.iter().cloned());
-        }
-
-        validate_container_args(&args)?;
-        Ok(args)
+        self.build_run_args_with_env_file(cfg, None)
     }
 
     fn start_lane(&self, cfg: &ContainerLaunchConfig) -> Result<String, String> {
-        let args = self.build_run_args(cfg)?;
+        let (args, _env_file) = self.prepare_run_invocation(cfg)?;
         self.run_cli(&args, CONTAINER_OP_TIMEOUT)
     }
 
@@ -249,8 +275,10 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn apple_container_enforces_network_none_for_deny_all_fails_closed_on_allowlist_and_pause() {
+    fn apple_container_enforces_network_none_env_file_fails_closed_on_allowlist_and_pause() {
         let backend = AppleContainerBackend::new();
+        let mut env = HashMap::new();
+        env.insert("API_TOKEN".to_owned(), "secret_xyz".to_owned());
         let mut cfg = ContainerLaunchConfig {
             lane_id: "apple-1".into(),
             boot_id: "boot-1".into(),
@@ -264,14 +292,20 @@ mod tests {
                 ..Default::default()
             },
             egress_proxy_addr: None,
-            env: HashMap::new(),
+            env,
             command: vec![],
             extra_ro_mounts: vec![],
             use_linux_named_caches: false,
         };
 
-        let args = backend.build_run_args(&cfg).unwrap();
-        assert!(args.windows(2).any(|w| w == ["--network", "none"]));
+        let env_path = {
+            let (args, env_file) = backend.prepare_run_invocation(&cfg).unwrap();
+            assert!(args.windows(2).any(|w| w == ["--network", "none"]));
+            assert!(!args.iter().any(|a| a.contains("secret_xyz")));
+            assert!(args.windows(2).any(|w| w[0] == "--env-file"));
+            env_file.path.clone()
+        };
+        assert!(!env_path.exists());
 
         cfg.egress.mode = EgressMode::Allowlist;
         assert!(backend.build_run_args(&cfg).is_err());

@@ -3,6 +3,8 @@ import { get } from "svelte/store";
 import {
   DEFAULT_ISOLATION_POLICY,
   auditDevcontainer,
+  describePolicyWeakenings,
+  isPolicyWeakening,
   isPostureDowngrade,
   isolationStore,
   loadEgressAuditLog,
@@ -12,6 +14,7 @@ import {
   resetIsolationStore,
   saveIsolationPolicy,
   setContainerRuntime,
+  setEgressMode,
   setIsolationPosture,
 } from "./isolationStore";
 import type {
@@ -147,6 +150,48 @@ describe("isolationStore", () => {
     expect(isPostureDowngrade("container", "contained")).toBe(true);
     expect(isPostureDowngrade("contained", "native")).toBe(true);
     expect(isPostureDowngrade("native", "contained")).toBe(false);
+
+    const strictBase = {
+      ...DEFAULT_ISOLATION_POLICY,
+      posture: "container" as const,
+      egress: { ...DEFAULT_ISOLATION_POLICY.egress, mode: "deny_all" as const },
+      deny_read: ["~/.ssh", "~/.aws"],
+      deny_write: [".git/hooks"],
+      break_glass_devcontainer: false,
+    };
+    expect(isPolicyWeakening(strictBase, { ...strictBase, posture: "contained" })).toBe(true);
+    expect(
+      isPolicyWeakening(strictBase, {
+        ...strictBase,
+        egress: { ...strictBase.egress, mode: "allowlist" },
+      }),
+    ).toBe(true);
+    expect(isPolicyWeakening(strictBase, { ...strictBase, deny_read: ["~/.ssh"] })).toBe(true);
+    expect(isPolicyWeakening(strictBase, { ...strictBase, deny_write: [] })).toBe(true);
+    expect(
+      isPolicyWeakening(strictBase, { ...strictBase, break_glass_devcontainer: true }),
+    ).toBe(true);
+    expect(
+      describePolicyWeakenings(strictBase, {
+        ...strictBase,
+        deny_read: ["~/.ssh", "~/.aws", "~/.npmrc"],
+      }),
+    ).toEqual([]);
+
+    invokeMock.mockResolvedValueOnce({
+      saved_policy: { ...strictBase, egress: { ...strictBase.egress, mode: "open" } },
+      policy: { ...strictBase, egress: { ...strictBase.egress, mode: "open" } },
+      violations: [],
+      trust_level: "none",
+    } satisfies EnforcedIsolationPolicy);
+    await setEgressMode("open", true);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_isolation_set_policy", {
+      policy: {
+        ...DEFAULT_ISOLATION_POLICY,
+        egress: { ...DEFAULT_ISOLATION_POLICY.egress, mode: "open" },
+      },
+      confirmDowngrade: true,
+    });
 
     invokeMock.mockResolvedValueOnce({
       saved_policy: { ...DEFAULT_ISOLATION_POLICY, posture: "container" },

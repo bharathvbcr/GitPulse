@@ -12,11 +12,121 @@ use crate::isolation::docker_api::OciCliBackend;
 use crate::isolation::policy::{ContainerRuntimeKind, EgressPolicy, ResourceLimits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
-use std::io::Read as _;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static ENV_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Lane-scoped `0600` temporary `--env-file` deleted automatically on [`Drop`].
+///
+/// Prevents authenticated proxy URLs (`proxy_auth_token`) and child secrets from
+/// ever appearing on `docker run` / `container run` CLI argv (`ps`).
+#[derive(Debug)]
+pub struct EphemeralEnvFile {
+    pub path: PathBuf,
+}
+
+impl EphemeralEnvFile {
+    pub fn create(lane_id: &str, entries: &[(String, String)]) -> Result<Self, String> {
+        let clean_lane: String = lane_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .take(32)
+            .collect();
+        let seq = ENV_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "waylode-env-{}-{}-{seq}.env",
+            if clean_lane.is_empty() { "lane" } else { clean_lane.as_str() },
+            std::process::id()
+        ));
+
+        let mut body = String::new();
+        for (k, v) in entries {
+            if k.is_empty()
+                || k.contains('=')
+                || k.contains('\n')
+                || k.contains('\r')
+                || k.contains('\0')
+                || v.contains('\n')
+                || v.contains('\r')
+                || v.contains('\0')
+            {
+                return Err(format!("invalid container environment entry for key '{k}'"));
+            }
+            body.push_str(k);
+            body.push('=');
+            body.push_str(v);
+            body.push('\n');
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&path)
+            .map_err(|e| format!("failed to create ephemeral env file: {e}"))?;
+        if let Err(e) = file.write_all(body.as_bytes()).and_then(|()| file.flush()) {
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("failed to write ephemeral env file: {e}"));
+        }
+
+        Ok(Self { path })
+    }
+}
+
+impl Drop for EphemeralEnvFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// Builds deduplicated container environment entries, ensuring fallback unauthenticated
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are NEVER emitted when `cfg.env` already
+/// provides them (case-insensitive check).
+pub(crate) fn collect_container_env(
+    cfg: &ContainerLaunchConfig,
+    include_default_home: bool,
+) -> Vec<(String, String)> {
+    let mut ordered: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in &cfg.env {
+        ordered.insert(k.clone(), v.clone());
+    }
+
+    let has_ci = |target: &str, map: &BTreeMap<String, String>| {
+        map.keys().any(|k| k.eq_ignore_ascii_case(target))
+    };
+
+    if include_default_home && !has_ci("HOME", &ordered) {
+        ordered.insert("HOME".to_owned(), "/home/waylode".to_owned());
+    }
+
+    if let Some(proxy_addr) = &cfg.egress_proxy_addr {
+        let gateway_addr = proxy_addr.replace("127.0.0.1", "host.docker.internal");
+        let proxy_url = format!("http://{gateway_addr}");
+        for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+            if !has_ci(var, &ordered) {
+                ordered.insert(var.to_owned(), proxy_url.clone());
+            }
+        }
+    }
+
+    ordered.into_iter().collect()
+}
 
 pub const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CONTAINER_OP_TIMEOUT: Duration = Duration::from_secs(60);

@@ -13,9 +13,10 @@
 //!     loopback, RFC1918, link-local, CGNAT, ULA, NAT64 (`64:ff9b::/96`), IPv4-compatible
 //!     (`::a.b.c.d`), 6to4 (`2002::/16`), benchmark (`198.18.0.0/15`), IPv4-mapped
 //!     (`::ffff:...`), and cloud metadata SSRF targets, dialing the validated IP directly.
-//! - Credential injection is strictly bound to exact HTTP origins (`http://host[:port]`):
-//!   a secret bound to one origin is NEVER injected into another origin or into
-//!   unterminated `CONNECT` tunnels.
+//! - Credential injection in v1 is strictly bound to exact `http://` (plain HTTP /
+//!   local reverse-proxy) origins: HTTPS `CONNECT` tunnels pass end-to-end encrypted
+//!   without MITM header injection (so HTTPS provider auth inside containers requires
+//!   a TLS reverse-proxy route or container-side login).
 //! - Every decision is recorded in a bounded ring buffer (`EgressAuditLog`) with
 //!   secrets redacted.
 
@@ -1058,7 +1059,7 @@ mod tests {
             "ANTHROPIC_API_KEY".to_string(),
             "sk-ant-real-secret-123".to_string(),
         )];
-        let clean = sanitized_child_env(&env, &policy, "http://127.0.0.1:45678");
+        let clean = sanitized_child_env(&env, &policy, "http://waylode:tok@127.0.0.1:45678");
         assert_ne!(
             clean.get("ANTHROPIC_API_KEY").unwrap(),
             "sk-ant-real-secret-123"
@@ -1067,7 +1068,20 @@ mod tests {
             .get("ANTHROPIC_API_KEY")
             .unwrap()
             .starts_with("waylode-proxy-placeholder:"));
-        assert_eq!(clean.get("HTTPS_PROXY").unwrap(), "http://127.0.0.1:45678");
+        for var in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            assert_eq!(
+                clean.get(var).unwrap(),
+                "http://waylode:tok@127.0.0.1:45678",
+                "{var} must carry authenticated proxy URL"
+            );
+        }
     }
 
     #[tokio::test]

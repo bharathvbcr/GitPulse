@@ -160,9 +160,38 @@ pub fn build_claude_sandbox_value(
     })
 }
 
+fn claude_permission_path_pattern(path: &str) -> String {
+    let norm = path.trim().trim_end_matches('/');
+    if norm.starts_with('/') {
+        // Per Claude Code permissions docs, a single leading `/` is relative to the
+        // settings file; absolute filesystem paths require double leading `//`.
+        format!("/{norm}")
+    } else {
+        norm.to_owned()
+    }
+}
+
+fn looks_like_file_path(norm: &str) -> bool {
+    norm.ends_with("/config")
+        || norm.ends_with("/.git")
+        || norm.ends_with("/commondir")
+        || norm.ends_with("/config.worktree")
+        || norm.ends_with("/.netrc")
+        || norm.ends_with("/.git-credentials")
+        || norm.ends_with("/.npmrc")
+        || norm.ends_with("/.pypirc")
+        || norm.ends_with("/config.json")
+        || norm.ends_with("/credentials.toml")
+        || norm.ends_with("/auth.json")
+        || Path::new(norm).is_file()
+}
+
 /// Builds the `"permissions"` sub-object for Claude Code's `--settings` so built-in
 /// tools (`Read`, `Edit`, `Write`, `WebFetch`) outside the Bash sandbox are also
 /// restricted and bypass mode cannot be activated inside a `Contained` lane.
+///
+/// Absolute filesystem paths use `//` prefix per Claude Code's permissions rule syntax
+/// (whereas `sandbox.filesystem` uses single-slash absolute paths).
 pub fn build_claude_permissions_value(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
@@ -174,25 +203,32 @@ pub fn build_claude_permissions_value(
     let mut deny_rules = Vec::new();
 
     for path in &deny_read {
-        let norm = path.trim_end_matches('/');
+        let norm = path.trim().trim_end_matches('/');
         if norm.is_empty() {
             continue;
         }
-        deny_rules.push(format!("Read({norm}/**)"));
-        deny_rules.push(format!("Edit({norm}/**)"));
-        deny_rules.push(format!("Write({norm}/**)"));
+        let pat = claude_permission_path_pattern(norm);
+        deny_rules.push(format!("Read({pat}/**)"));
+        deny_rules.push(format!("Edit({pat}/**)"));
+        deny_rules.push(format!("Write({pat}/**)"));
+        if looks_like_file_path(norm) {
+            deny_rules.push(format!("Read({pat})"));
+            deny_rules.push(format!("Edit({pat})"));
+            deny_rules.push(format!("Write({pat})"));
+        }
     }
 
     for path in &deny_write {
-        let norm = path.trim_end_matches('/');
+        let norm = path.trim().trim_end_matches('/');
         if norm.is_empty() {
             continue;
         }
-        deny_rules.push(format!("Edit({norm}/**)"));
-        deny_rules.push(format!("Write({norm}/**)"));
-        if norm.ends_with("/config") || Path::new(norm).is_file() {
-            deny_rules.push(format!("Edit({norm})"));
-            deny_rules.push(format!("Write({norm})"));
+        let pat = claude_permission_path_pattern(norm);
+        deny_rules.push(format!("Edit({pat}/**)"));
+        deny_rules.push(format!("Write({pat}/**)"));
+        if looks_like_file_path(norm) {
+            deny_rules.push(format!("Edit({pat})"));
+            deny_rules.push(format!("Write({pat})"));
         }
     }
 
@@ -642,7 +678,7 @@ mod tests {
         assert_eq!(parsed["sandbox"]["failIfUnavailable"], true);
         assert_eq!(parsed["sandbox"]["allowUnsandboxedCommands"], false);
 
-        // Built-in tool permissions.deny + disableBypassPermissionsMode
+        // Built-in tool permissions.deny (double leading `//` for absolute paths!) + disableBypassPermissionsMode
         assert_eq!(parsed["permissions"]["disableBypassPermissionsMode"], "disable");
         let perm_deny: Vec<&str> = parsed["permissions"]["deny"]
             .as_array()
@@ -650,14 +686,19 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(perm_deny.contains(&"Read(/Users/alice/.ssh/**)"));
-        assert!(perm_deny.contains(&"Edit(/Users/alice/.ssh/**)"));
-        assert!(perm_deny.contains(&"Write(/Users/alice/.ssh/**)"));
-        assert!(perm_deny.contains(&"Edit(/tmp/wt-lane/.git/hooks/**)"));
-        assert!(perm_deny.contains(&"Write(/tmp/wt-lane/.git/hooks/**)"));
-        assert!(perm_deny.contains(&"Edit(/tmp/main-repo/.git/config)"));
-        assert!(perm_deny.contains(&"Write(/tmp/main-repo/.git/config)"));
+        assert!(perm_deny.contains(&"Read(//Users/alice/.ssh/**)"));
+        assert!(perm_deny.contains(&"Edit(//Users/alice/.ssh/**)"));
+        assert!(perm_deny.contains(&"Write(//Users/alice/.ssh/**)"));
+        assert!(perm_deny.contains(&"Edit(//tmp/wt-lane/.git/hooks/**)"));
+        assert!(perm_deny.contains(&"Write(//tmp/wt-lane/.git/hooks/**)"));
+        assert!(perm_deny.contains(&"Edit(//tmp/main-repo/.git/config)"));
+        assert!(perm_deny.contains(&"Write(//tmp/main-repo/.git/config)"));
         assert!(perm_deny.contains(&"WebFetch"));
+        assert!(!perm_deny.iter().any(|r| {
+            r.starts_with("Read(/Users/")
+                || r.starts_with("Edit(/tmp/")
+                || r.starts_with("Write(/tmp/")
+        }), "single-slash absolute paths must never be emitted in permissions.deny: {perm_deny:?}");
 
         let deny_write: Vec<&str> = parsed["sandbox"]["filesystem"]["denyWrite"]
             .as_array()

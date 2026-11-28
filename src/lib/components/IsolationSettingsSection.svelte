@@ -4,7 +4,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import {
     auditDevcontainer,
-    isPostureDowngrade,
+    describePolicyWeakenings,
     isolationStore,
     loadEgressAuditLog,
     loadIsolationState,
@@ -12,12 +12,11 @@
     reconcileContainerLanes,
     saveIsolationPolicy,
     setContainerRuntime,
-    setEgressMode,
-    setIsolationPosture,
   } from "../stores/isolationStore";
   import type {
     ContainerRuntimeKind,
     EgressMode,
+    IsolationPolicy,
     IsolationPosture,
   } from "../isolation/types";
 
@@ -32,7 +31,7 @@
   let loaded = false;
   let lastAuditedRepo: string | null = null;
   let showAuditLog = $state(false);
-  let pendingDowngrade: IsolationPosture | null = $state(null);
+  let pendingWeakening: { nextPolicy: IsolationPolicy; reasons: string[] } | null = $state(null);
 
   const view = $derived($isolationStore);
 
@@ -109,20 +108,32 @@
     return probe.available ? `Ready${probe.version ? ` (${probe.version})` : ""}` : probe.detail;
   }
 
-  async function selectPosture(next: IsolationPosture) {
-    if (isPostureDowngrade(view.savedPolicy.posture, next)) {
-      pendingDowngrade = next;
+  async function applyPolicyChange(nextPolicy: IsolationPolicy) {
+    const reasons = describePolicyWeakenings(view.savedPolicy, nextPolicy);
+    if (reasons.length > 0) {
+      pendingWeakening = { nextPolicy, reasons };
       return;
     }
-    pendingDowngrade = null;
-    await setIsolationPosture(next, false);
+    pendingWeakening = null;
+    await saveIsolationPolicy(nextPolicy, false);
   }
 
-  async function confirmPostureDowngrade() {
-    if (!pendingDowngrade) return;
-    const target = pendingDowngrade;
-    pendingDowngrade = null;
-    await setIsolationPosture(target, true);
+  async function selectPosture(next: IsolationPosture) {
+    await applyPolicyChange({ ...view.savedPolicy, posture: next });
+  }
+
+  async function selectEgressMode(next: EgressMode) {
+    await applyPolicyChange({
+      ...view.savedPolicy,
+      egress: { ...view.savedPolicy.egress, mode: next },
+    });
+  }
+
+  async function confirmPolicyWeakening() {
+    if (!pendingWeakening) return;
+    const target = pendingWeakening.nextPolicy;
+    pendingWeakening = null;
+    await saveIsolationPolicy(target, true);
   }
 
   async function updateDomains(raw: string) {
@@ -201,18 +212,18 @@
     />
   </div>
 
-  {#if pendingDowngrade}
+  {#if pendingWeakening}
     <div class="rounded border border-warn/40 bg-warn/10 px-2.5 py-2 text-micro flex items-center justify-between gap-2">
       <span class="text-textMain">
-        Weaken posture from <span class="font-mono">{view.savedPolicy.posture}</span> to
-        <span class="font-mono">{pendingDowngrade}</span>?
+        Confirm weakening isolation policy:
+        <span class="font-mono">{pendingWeakening.reasons.join("; ")}</span>?
       </span>
       <div class="flex items-center gap-1.5 shrink-0">
         <button
           type="button"
           class="gp-btn"
           data-size="sm"
-          onclick={() => void confirmPostureDowngrade()}
+          onclick={() => void confirmPolicyWeakening()}
         >
           Confirm downgrade
         </button>
@@ -221,7 +232,7 @@
           class="gp-btn"
           data-size="sm"
           onclick={() => {
-            pendingDowngrade = null;
+            pendingWeakening = null;
           }}
         >
           Cancel
@@ -258,7 +269,7 @@
           options={EGRESS_OPTIONS}
           value={view.policy.egress.mode}
           disabled={view.saving}
-          onselect={(next) => void setEgressMode(next)}
+          onselect={(next) => void selectEgressMode(next)}
         />
       </div>
 
@@ -339,7 +350,7 @@
           {:else if !view.devcontainerAudit}
             not checked
           {:else if !view.devcontainerAudit.found}
-            none in repository (uses default hardened image)
+            none in repository (plain shells use ubuntu:24.04; provider CLIs require a devcontainer image)
           {:else if view.devcontainerAudit.admitted}
             <span class="text-success">admitted</span> ({view.devcontainerAudit.safe_image ?? "custom build"})
           {:else}
