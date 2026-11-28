@@ -86,6 +86,7 @@
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { copyText } from "../desktop/clipboard";
+  import { openPopoutWindow } from "../windowing/popout";
   import { describeError } from "../ui/copy/describeFailure";
   import TerminalSession from "./TerminalSession.svelte";
   import BrowserSession from "./BrowserSession.svelte";
@@ -4836,6 +4837,7 @@
     onFindSession={() => (sessionSearchOpen ? closeChrome() : openSessionSearch())}
     {expanded}
     {onToggleExpanded}
+    onPopout={() => void openPopoutWindow("terminal", repoPath)}
     {onClose}
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}

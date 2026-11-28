@@ -1,0 +1,341 @@
+import { invoke } from "../ipc/invoke";
+import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
+import { ptyBus } from "../terminal/ptyBus.tauri";
+
+export type RunnerOrigin = "user" | "provisioned";
+export type RunnerSessionState = "starting" | "active" | "stop_pending" | "ended";
+export type CheckStatus = "pass" | "fail" | "not_run";
+
+export const RUNNER_LAUNCHERS = ["claude", "codex"] as const;
+export type RunnerLauncher = (typeof RUNNER_LAUNCHERS)[number];
+
+/** Only modes that prompt or stay read-only are allowed on remote runners (no bypass/preapproved/auto_review). */
+export const RUNNER_PERMISSION_MODES = ["inspect", "ask", "edit"] as const;
+export type RunnerPermissionMode = (typeof RUNNER_PERMISSION_MODES)[number];
+
+export interface ProbeCheck {
+  id: string;
+  status: CheckStatus;
+  detail: string;
+  required: boolean;
+}
+
+export interface RunnerProbe {
+  at: string;
+  ready: boolean;
+  checks: ProbeCheck[];
+  os: string | null;
+  arch: string | null;
+  free_bytes: number | null;
+}
+
+export interface RunnerStatus {
+  build: string;
+  primary: boolean;
+  problem: string | null;
+  platform_supported: boolean;
+  multiplexing: boolean;
+  multiplexing_note: string | null;
+  kill_switch_problem: string | null;
+}
+
+export interface RunnerView {
+  id: string;
+  alias: string;
+  label: string;
+  origin: RunnerOrigin;
+  added_at: string;
+  target: string;
+  last_probe: RunnerProbe | null;
+  last_used_at: string | null;
+  sessions: number;
+}
+
+export interface RunnerSession {
+  id: string;
+  runner_id: string;
+  runner_label: string;
+  repo_path: string;
+  launcher: string;
+  mode: string | null;
+  created_at: string;
+  head: string;
+  state: RunnerSessionState;
+  liveness: string;
+  brought_back: boolean;
+  ungated: boolean;
+  run_id: string | null;
+}
+
+export interface TerminalSpawned {
+  id: string;
+  shell: string;
+  cwd: string;
+}
+
+export interface RunnerStarted {
+  session: RunnerSession;
+  terminal: TerminalSpawned;
+}
+
+export interface StopOutcome {
+  result: string;
+  detail: string;
+}
+
+export interface SnapshotManifest {
+  format_version: number;
+  source_repo_fingerprint: string;
+  lane: string;
+  base_oid: string;
+  tip_oid: string;
+  created_at: string;
+  files_changed: number;
+}
+
+export interface ReviewedFile {
+  path: string;
+  status: string;
+  old_mode: string;
+  new_mode: string;
+}
+
+export interface SnapshotReview {
+  id: string;
+  lane: string;
+  quarantine_ref: string;
+  manifest: SnapshotManifest;
+  merge_base: string;
+  files: ReviewedFile[];
+  files_total: number;
+  files_truncated: boolean;
+}
+
+export interface CloudVmView {
+  id: string;
+  alias: string;
+  label: string;
+  kind: string;
+  resource_id: string;
+  region: string | null;
+  size: string | null;
+  hourly_cost_cents: number;
+  hourly_cost_usd: string;
+  idle_destroy_after_s: number;
+  live_sessions: number;
+  not_brought_back: number;
+  ungated: boolean;
+}
+
+export interface ProvisionBudgetView {
+  cap_set: boolean;
+  monthly_cap_cents: number;
+  current_spend_cents: number;
+  remaining_cents: number;
+  vms: CloudVmView[];
+}
+
+export interface TeardownOutcome {
+  runner_id: string;
+  resource_id: string;
+  result: string;
+  detail: string;
+}
+
+export interface ProvisionRequest {
+  alias: string;
+  label: string;
+  kind: string;
+  size: string;
+  region: string;
+  idle_destroy_after_s: number;
+  estimated_hourly_cents: number;
+}
+
+export interface CloudVmsConfigInput {
+  provider: string;
+  region: string;
+  profile: string;
+  owner_tag: string;
+  monthly_budget_cap_cents: number;
+  identity_file?: string | null;
+  user?: string | null;
+  arch?: string | null;
+  subnet_id?: string | null;
+  security_group_ids?: string[];
+  instance_type?: string | null;
+  idle_destroy_after_s?: number | null;
+  max_lifetime_s?: number | null;
+}
+
+export interface CloudVmsConfigView {
+  configured: boolean;
+  provider: string;
+  region: string;
+  profile: string;
+  owner_tag: string;
+  monthly_budget_cap_cents: number;
+  identity_file?: string | null;
+  user?: string | null;
+  arch?: string | null;
+  subnet_id?: string | null;
+  security_group_ids?: string[];
+  instance_type?: string | null;
+  idle_destroy_after_s?: number | null;
+  max_lifetime_s?: number | null;
+}
+
+/** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
+export function isValidHostPublicKeyFormat(raw: string): boolean {
+  const key = raw.trim();
+  if (!key || key.length > 4096 || /[\u0000-\u001f\u007f]/.test(key)) return false;
+  const parts = key.split(/\s+/);
+  if (parts.length < 2) return false;
+  const [kind, b64] = parts;
+  if (!kind || (!kind.startsWith("ssh-") && !kind.startsWith("ecdsa-"))) return false;
+  return Boolean(b64 && /^[A-Za-z0-9+/=]+$/.test(b64));
+}
+
+export function formatCentsUsd(cents: number): string {
+  if (!Number.isFinite(cents) || cents <= 0) return "$0.00";
+  return `$${(cents / 100).toFixed(2)}`;
+}
+
+export function formatRunnerBytes(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return "unknown";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${Math.round(bytes)} B`;
+}
+
+export function getRunnerStatus(): Promise<RunnerStatus> {
+  return invoke<RunnerStatus>("cmd_runner_status");
+}
+
+export function listRunners(): Promise<RunnerView[]> {
+  return invoke<RunnerView[]>("cmd_runner_list");
+}
+
+export function addRunner(
+  alias: string,
+  label?: string | null,
+  hostPublicKey?: string | null,
+): Promise<RunnerView> {
+  return invoke<RunnerView>("cmd_runner_add", {
+    alias: alias.trim(),
+    label: label?.trim() ? label.trim() : null,
+    hostPublicKey: hostPublicKey?.trim() ? hostPublicKey.trim() : null,
+  });
+}
+
+export function probeRunner(runnerId: string): Promise<RunnerProbe> {
+  return invoke<RunnerProbe>("cmd_runner_probe", { runnerId });
+}
+
+export function removeRunner(runnerId: string): Promise<void> {
+  return invoke<void>("cmd_runner_remove", { runnerId });
+}
+
+export async function startRunnerSession(params: {
+  repoPath: string;
+  runnerId: string;
+  launcher: RunnerLauncher;
+  permissionMode?: RunnerPermissionMode | null;
+  acknowledged?: boolean | null;
+  prompt?: string | null;
+  rows?: number;
+  cols?: number;
+  bus?: Pick<PtyBus, "openOutput">;
+  makeChannel?: ChannelFactory;
+}): Promise<RunnerStarted> {
+  const output = (params.bus ?? ptyBus).openOutput();
+  try {
+    const started = await invoke<RunnerStarted>("cmd_runner_start", {
+      repoPath: params.repoPath,
+      runnerId: params.runnerId,
+      launcher: params.launcher,
+      permissionMode: params.permissionMode ?? null,
+      acknowledged: params.acknowledged ?? null,
+      prompt: params.prompt?.trim() ? params.prompt.trim() : null,
+      rows: params.rows ?? 32,
+      cols: params.cols ?? 120,
+      onOutput: output.channel,
+    });
+    output.bind(started.terminal.id);
+    return started;
+  } catch (err) {
+    output.release();
+    throw err;
+  }
+}
+
+export async function reconnectRunnerSession(params: {
+  sessionId: string;
+  rows?: number;
+  cols?: number;
+  bus?: Pick<PtyBus, "openOutput">;
+}): Promise<TerminalSpawned> {
+  const output = (params.bus ?? ptyBus).openOutput();
+  try {
+    const spawned = await invoke<TerminalSpawned>("cmd_runner_reconnect", {
+      sessionId: params.sessionId,
+      rows: params.rows ?? 32,
+      cols: params.cols ?? 120,
+      onOutput: output.channel,
+    });
+    output.bind(spawned.id);
+    return spawned;
+  } catch (err) {
+    output.release();
+    throw err;
+  }
+}
+
+export function listRunnerSessions(repoPath?: string | null): Promise<RunnerSession[]> {
+  return invoke<RunnerSession[]>("cmd_runner_sessions", {
+    repoPath: repoPath?.trim() ? repoPath.trim() : null,
+  });
+}
+
+export function stopRunnerSession(sessionId: string): Promise<StopOutcome> {
+  return invoke<StopOutcome>("cmd_runner_stop", { sessionId });
+}
+
+export function bringBackRunnerSession(sessionId: string): Promise<SnapshotReview> {
+  return invoke<SnapshotReview>("cmd_runner_bring_back", { sessionId });
+}
+
+export function cleanupRunnerSession(sessionId: string): Promise<void> {
+  return invoke<void>("cmd_runner_cleanup", { sessionId });
+}
+
+export function getProvisionStatus(): Promise<ProvisionBudgetView> {
+  return invoke<ProvisionBudgetView>("cmd_provision_status");
+}
+
+export function setProvisionBudget(monthlyCapCents: number): Promise<ProvisionBudgetView> {
+  return invoke<ProvisionBudgetView>("cmd_provision_budget_set", { monthlyCapCents });
+}
+
+export function createProvisionedVm(req: ProvisionRequest): Promise<RunnerView> {
+  return invoke<RunnerView>("cmd_provision_create", { req });
+}
+
+export function teardownProvisionedVm(
+  runnerId: string,
+  confirmed?: boolean | null,
+): Promise<TeardownOutcome> {
+  return invoke<TeardownOutcome>("cmd_provision_teardown", {
+    runnerId,
+    confirmed: confirmed ?? null,
+  });
+}
+
+export function getCloudVmsConfig(): Promise<CloudVmsConfigView> {
+  return invoke<CloudVmsConfigView>("cmd_get_cloud_vms_config");
+}
+
+export function saveCloudVmsConfig(config: CloudVmsConfigInput): Promise<CloudVmsConfigView> {
+  return invoke<CloudVmsConfigView>("cmd_save_cloud_vms_config", { config });
+}

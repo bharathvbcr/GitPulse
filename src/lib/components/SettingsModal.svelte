@@ -114,6 +114,16 @@
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
   import KeybindingsSettings from "./KeybindingsSettings.svelte";
+  import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
+  import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+  import LazyMount from "./LazyMount.svelte";
+
+  const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
+  let workspaceImporterOpen = $state(false);
+  let workspaceImporterMounted = $state(false);
+  $effect(() => {
+    if (workspaceImporterOpen) workspaceImporterMounted = true;
+  });
 
   let {
     isOpen = false,
@@ -1263,6 +1273,33 @@
                     <AgentModelSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
+                  <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
+                    <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle"])}>
+                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                      <p class="text-micro text-textMuted">
+                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => (workspaceImporterOpen = true)}
+                      data-testid="open-workspace-importer-btn"
+                    >
+                      Import from Cursor / VS Code / GitKraken…
+                    </button>
+                  </div>
+                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                    <DiagnosticsBundleCard />
+                  </div>
+                </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
                   <ManviConnection onNavigate={() => onClose?.()} />
                 </div>
@@ -1606,4 +1643,11 @@
       </div>
     </div>
   </div>
+  {#if workspaceImporterMounted}
+    <LazyMount
+      load={loadWorkspaceImporter}
+      name="Workspace Importer"
+      props={{ isOpen: workspaceImporterOpen, onClose: () => (workspaceImporterOpen = false) }}
+    />
+  {/if}
 {/if}
