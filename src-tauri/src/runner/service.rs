@@ -354,6 +354,9 @@ fn record_miss(session: &mut Session, now: i64, being_started: bool) {
     }
 }
 
+/// A listing only ever ends an `Active` or `Starting` session this way (it skips
+/// `StopPending`, and the stop path clears the count when it ends one), so
+/// reviving one as `Active` never undoes a stop request.
 /// Whether `session` is ended because enough looks failed to find it, as
 /// opposed to a stop that succeeded (which leaves no misses behind).
 fn ended_by_misses(session: &Session) -> bool {
@@ -1653,7 +1656,10 @@ impl RunnerService {
                             session.state = SessionState::Active;
                             session.active_since = Some(now);
                         }
-                    } else {
+                    } else if session.state != SessionState::StopPending {
+                        // A stop-pending session is ended only by the stop path,
+                        // once tmux itself says "not running" (`apply_stop`);
+                        // a listing that merely lacks it never ends it.
                         record_miss(session, now, being_started);
                     }
                 }
@@ -2590,7 +2596,10 @@ impl RunnerService {
                         .and_then(|r| r.sessions.iter_mut().find(|s| s.id == sid));
                     Ok(stored.is_some_and(|s| {
                         record_miss(s, now, being_started);
-                        if s.state != SessionState::Ended {
+                        if s.state == SessionState::Ended {
+                            // Ended by a stop, not by a listing that lacked it.
+                            s.missed = 0;
+                        } else {
                             s.state = SessionState::StopPending;
                         }
                         s.state == SessionState::Ended

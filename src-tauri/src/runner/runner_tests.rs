@@ -2913,3 +2913,37 @@ fn remote_dir_quoting_accepts_real_folders() {
     // A non-ASCII login PATH and tool path are plain data, not a refusal.
     assert!(is_remote_text("/home/zoë/bin:/usr/bin"));
 }
+
+/// Spec 004 US1: a stop request is ended only by the stop path, once tmux
+/// confirms the session gone. Misses never end a stop-pending session, so a
+/// later listing cannot turn it back into an active one and lose the request.
+#[test]
+fn stop_pending_is_never_ended_by_misses_or_revived_active() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "1111111111111111";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::StopPending);
+
+    // No tmux server: three spaced looks, well past the startup grace.
+    w.advance(5 * 60_000);
+    for _ in 0..4 {
+        w.advance(60_000);
+        w.service.sessions(None).unwrap();
+    }
+    assert_eq!(
+        w.session_state(sid),
+        Some(SessionState::StopPending),
+        "misses must not end a stop-pending session"
+    );
+
+    // tmux lists it: it is still stop-pending, never active again.
+    w.make_live("mini", sid);
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(listed[0].liveness, "live");
+    assert_eq!(w.session_state(sid), Some(SessionState::StopPending));
+
+    // And the kill-switch tick still kills it.
+    w.service.tick_once();
+    assert!(!w.is_live("mini", sid), "the tick kills the listed session");
+}
