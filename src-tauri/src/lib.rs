@@ -17,6 +17,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod agent_env;
 pub mod browser;
 pub mod ci_local;
 pub mod codeintel;

@@ -5436,7 +5436,8 @@ fn peer_provider_and_surface(input: &HookInput) -> (&'static str, &'static str) 
     let surface = if session_env().is_some() {
         "terminal"
     } else if input.is_antigravity()
-        && (std::env::var_os("ANTIGRAVITY_EDITOR_APP_ROOT").is_some() || is_agy_ide_transcript)
+        && (std::env::var_os(crate::agent_env::ANTIGRAVITY_EDITOR_APP_ROOT).is_some()
+            || is_agy_ide_transcript)
     {
         "ide"
     } else {
