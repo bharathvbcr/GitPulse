@@ -65,9 +65,9 @@ describe("commandBlocks", () => {
   it("keeps a named local host when the caller does not know this machine's name", () => {
     // Waylode's own shell integration emits file://$HOST/..., so an unknown hostname list
     // must not stop local tabs following their folder (spec 004 T-01; T-04 wires the names).
-    expect(parseOsc7Path("file://Bharaths-MacBook-Pro.local/Users/dev/repo")).toBe("/Users/dev/repo");
-    expect(parseOsc7Path("file://Bharaths-MacBook-Pro.local/Users/dev/repo", null)).toBe("/Users/dev/repo");
-    expect(parseOsc7Path("file://Bharaths-MacBook-Pro.local/Users/dev/repo", ["bharaths-macbook-pro.local"])).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Dev-Mac.local/Users/dev/repo")).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Dev-Mac.local/Users/dev/repo", null)).toBe("/Users/dev/repo");
+    expect(parseOsc7Path("file://Dev-Mac.local/Users/dev/repo", ["dev-mac.local"])).toBe("/Users/dev/repo");
   });
 
   it("parses OSC 133 prompt/command boundaries and exit statuses", () => {
