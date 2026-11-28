@@ -43,7 +43,7 @@ export interface DiagnosticsBundleReceipt {
 }
 
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-const UNSAFE_BINARY_RE = /[;&|`$><\n\r\0]/;
+const UNSAFE_BINARY_RE = /[;&|\x60$><\n\r\0]/;
 
 export function validateCustomLauncherProfile(profile: CustomLauncherProfile): string | null {
   if (!SLUG_RE.test(profile.id.trim())) {
