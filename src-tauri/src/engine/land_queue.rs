@@ -1676,7 +1676,8 @@ fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str)
     if !crate::engine::land_proposals::is_full_lowercase_oid(source_oid) {
         return;
     }
-    if let Err(err) = crate::engine::land_proposals::drop_proposal(repo, target_branch, source_oid) {
+    if let Err(err) = crate::engine::land_proposals::drop_proposal(repo, target_branch, source_oid)
+    {
         log::warn!(
             target: "land_queue",
             "failed to drop proposal ref for {target_branch}/{source_oid}: {}",
@@ -2510,9 +2511,15 @@ impl LandTicketStore {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<LandTicketGuard, LandError> {
-        self.acquire_at_key_with(repo_key, target_branch, paths, branch_wide, ttl, timeout, || {
-            cancel.is_some_and(|c| c.load(Ordering::Acquire))
-        })
+        self.acquire_at_key_with(
+            repo_key,
+            target_branch,
+            paths,
+            branch_wide,
+            ttl,
+            timeout,
+            || cancel.is_some_and(|c| c.load(Ordering::Acquire)),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3891,12 +3898,7 @@ mod tests {
             .expect("first lane lands cleanly");
 
         let conflict_res = registry
-            .submit(LandRequest::new(
-                repo,
-                "theirs-lane",
-                "main",
-                &oid_theirs,
-            ))
+            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
             .expect_err("conflicting lane must return Conflict");
         assert!(matches!(conflict_res, LandError::Conflict { .. }));
 
@@ -4010,20 +4012,21 @@ mod tests {
         let oid_fail = make_branch_commit(repo, "solo-fail", "bad_marker.txt", "bad\n", &base);
         let oid_pass = make_branch_commit(repo, "solo-pass", "good_marker.txt", "good\n", &base);
 
-        // Reject combined multi-member batch to force execute_solo_fallback.
-        let gate: BatchUpdateGate = Arc::new(|ctx| {
+        // Reject combined multi-member batch to force execute_solo_fallback, and
+        // flip `in_solo_fallback` so the verifier rejects `bad_marker.txt` during
+        // solo verification regardless of thread arrival order into `submit_batch`.
+        let in_solo_fallback = Arc::new(AtomicBool::new(false));
+        let gate_flag = Arc::clone(&in_solo_fallback);
+        let gate: BatchUpdateGate = Arc::new(move |ctx| {
             if ctx.member_count > 1 {
+                gate_flag.store(true, Ordering::Release);
                 BatchUpdateDecision::RejectHook("force solo fallback".into())
             } else {
                 BatchUpdateDecision::Allow
             }
         });
-        // Combined batch contains both `bad_marker.txt` and `good_marker.txt`, so
-        // batch verification passes and reaches `batch_gate` (which triggers
-        // solo fallback); solo fallback then verifies each lane individually.
-        let verifier: ScratchVerifier = Arc::new(|scratch, candidate| {
-            if scratch.join("bad_marker.txt").exists() && !scratch.join("good_marker.txt").exists()
-            {
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            if in_solo_fallback.load(Ordering::Acquire) && scratch.join("bad_marker.txt").exists() {
                 Err(format!("solo check rejected {candidate}"))
             } else {
                 Ok(())

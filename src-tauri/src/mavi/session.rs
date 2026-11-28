@@ -209,6 +209,7 @@ pub(crate) fn now_ms() -> u64 {
 
 impl Session {
     /// Starts `command` and the threads that serve it.
+    #[cfg(test)]
     pub(crate) fn spawn(
         id: String,
         target: MaviTarget,

@@ -208,7 +208,7 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
             has_any_flag(words, &["--build", "--workflow", "--preset", "-B", "-S"])
         }
         "xcodebuild" => {
-            if words.is_empty()
+            !(words.is_empty()
                 || has_any_flag(
                     words,
                     &[
@@ -221,11 +221,7 @@ pub fn is_leased_command(program: &str, words: &[String]) -> bool {
                         "-checkFirstLaunchStatus",
                         "-license",
                     ],
-                )
-            {
-                return false;
-            }
-            true
+                ))
         }
         _ => false,
     }

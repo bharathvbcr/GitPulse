@@ -649,14 +649,14 @@ fn parse_git_invocation(clause: &str) -> Option<GitInvocation<'_>> {
     })
 }
 
+/// `(flag index, value index when separate, value, value expands)` for one `-C` flag.
+type GitCArgTuple = (usize, Option<usize>, String, bool);
+
 /// The `-C` global options of the git word at `at`: (flag index, value index
 /// when separate, value, value expands), plus whether `--git-dir`,
 /// `--work-tree`, `GIT_DIR=`, `GIT_WORK_TREE=`, or `-c core.worktree=`
 /// overrides are present.
-fn git_c_args_and_overrides(
-    tokens: &[ShellToken<'_>],
-    at: usize,
-) -> (Vec<(usize, Option<usize>, String, bool)>, bool) {
+fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCArgTuple>, bool) {
     let mut c_args = Vec::new();
     let mut dir_overrides = tokens[..at].iter().any(|tok| {
         !tok.is_redirect
