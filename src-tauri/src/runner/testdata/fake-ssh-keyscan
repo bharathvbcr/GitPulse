@@ -1,0 +1,14 @@
+#!/bin/sh
+# Test double for /usr/bin/ssh-keyscan. Used only by the runner tests.
+# Prints the machine's `hostkey` file as keyscan does (`<host> <type> <b64>`).
+# The machine is the last argument with the fake's `.test` suffix removed.
+# $FAKE_RUNNERS/<alias>/keyscan-fail makes it print nothing, as for a timeout.
+here=$(cd "$(dirname "$0")" && pwd)
+FAKE_RUNNERS=${FAKE_RUNNERS:-$here/runners}
+for last; do :; done
+alias_=${last%.test}
+printf '%s\n' "$*" >> "$FAKE_RUNNERS/keyscan.log"
+[ -f "$FAKE_RUNNERS/$alias_/keyscan-fail" ] && exit 0
+[ -f "$FAKE_RUNNERS/$alias_/hostkey" ] || exit 0
+printf '# %s:22 SSH-2.0-fake\n' "$last" >&2
+printf '%s %s\n' "$last" "$(cat "$FAKE_RUNNERS/$alias_/hostkey")"

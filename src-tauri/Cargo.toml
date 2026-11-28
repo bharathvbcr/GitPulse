@@ -97,6 +97,8 @@ tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 futures-util = "0.3"
 http = "1"
 url = "2"
+reqwest = { version = "0.13.4", default-features = false, features = ["native-tls"] }
+native-tls = "0.2.18"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 zeroize = "1"
 notify = "8.2"

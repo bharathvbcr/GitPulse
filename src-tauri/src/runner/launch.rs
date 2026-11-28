@@ -1,0 +1,401 @@
+//! What runs on the runner: the agent's argument vector and the `start.sh`
+//! that execs it.
+//!
+//! The flags come from the one table every local launch uses
+//! (`workbench::terminal_command::interactive_args`, which expands the
+//! permission mode through `policy()`), with two differences that are both
+//! about what exists on the runner. The launch options that inject the laptop's
+//! own paths (the notification flags and the gate hook binary) are off, because
+//! neither a hook binary nor GitPulse's socket exists there. And the two modes
+//! that only make sense behind a gate, `bypass` and `preapproved`, are refused:
+//! nothing on a runner can stop what they allow, so until a remote gate exists
+//! they are not offered at all (`mode_not_allowed_remotely`).
+//!
+//! `start.sh` is written by GitPulse and holds only quoted constants: the
+//! recorded login `PATH`, the recorded agent path, the policy flags and, as a
+//! `$(cat …)` of a file written over stdin, the prompt. The prompt is the
+//! person's own text and is never on any command line.
+
+use super::error::{Code, RunnerRefusal};
+use super::registry::Tools;
+use super::ssh::{is_recorded_path, quote_for_script};
+use crate::tool_config::ModelChoice;
+use crate::workbench::terminal_command::{interactive_args, LaunchOptions};
+use std::path::Path;
+
+/// The agents a runner can run.
+pub const LAUNCHERS: [&str; 2] = ["claude", "codex"];
+
+/// The permission modes a runner refuses: every one that approves tool use
+/// without asking the person. `auto_review` is one of them (claude's
+/// `--permission-mode auto`, codex's `--approve-for-me`). Only `inspect`, `ask`
+/// and `edit` run remotely, until a gate exists on the runner.
+pub const REFUSED_MODES: [&str; 3] = ["bypass", "preapproved", "auto_review"];
+
+/// Environment names the terminal sets on a session's child, and the tab's
+/// hooks read. Every one is removed from the ssh child's environment and named
+/// again with `env -u` in the tab's command and in git's `core.sshCommand`
+/// (see [`crate::runner::ssh::scrubbed_names`], which adds every other
+/// `GITPULSE_*` name the laptop's own environment holds).
+pub const STRIPPED_ENV: [&str; 12] = [
+    crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+    crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+    crate::terminal::TERMINAL_SESSION_ENV,
+    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+    crate::sysload::RUN_ID_ENV,
+    crate::sysload::LEGACY_RUN_ID_ENV,
+    crate::alerts::bridge::SESSION_ENV,
+    crate::alerts::bridge::LEGACY_SESSION_ENV,
+    crate::alerts::bridge::SOCKET_ENV,
+    crate::alerts::bridge::LEGACY_SOCKET_ENV,
+    crate::hooks::AGENT_KIND_ENV,
+    crate::hooks::LEGACY_AGENT_KIND_ENV,
+];
+
+fn refusal(code: Code, message: impl Into<String>) -> RunnerRefusal {
+    RunnerRefusal::new(code, message)
+}
+
+/// Whether `launcher` is one a runner can run.
+pub fn validate_launcher(launcher: &str) -> Result<(), RunnerRefusal> {
+    if LAUNCHERS.contains(&launcher) {
+        Ok(())
+    } else {
+        Err(refusal(
+            Code::RunnerNotReady,
+            "A runner runs claude or codex.",
+        ))
+    }
+}
+
+/// Refuses a permission mode that approves without asking. The one place the
+/// rule lives: a session start, an attempt's preparation and the tests all ask
+/// it, so a mode the page sends is judged here whatever the page believes.
+pub fn refuse_mode(permission_mode: Option<&str>) -> Result<(), RunnerRefusal> {
+    match permission_mode.map(str::trim) {
+        Some(mode) if REFUSED_MODES.contains(&mode) => Err(refusal(
+            Code::ModeNotAllowedRemotely,
+            format!(
+                "'{mode}' is not available on a runner: it lets the agent act without asking, \
+                 and Waylode's command gate does not run there, so nothing would stand \
+                 between the agent and the machine. Use inspect, ask or edit."
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The agent's flags for a remote session: policy flags first, then the
+/// person's model default, all before the prompt.
+pub fn agent_flags(
+    launcher: &str,
+    permission_mode: Option<&str>,
+    acknowledged: bool,
+    repo: &Path,
+    model: Option<&ModelChoice>,
+) -> Result<Vec<String>, RunnerRefusal> {
+    validate_launcher(launcher)?;
+    refuse_mode(permission_mode)?;
+    let options = LaunchOptions {
+        notify: false,
+        setting_sources: None,
+        model,
+        hook: None,
+    };
+    let flags = interactive_args(
+        Some(launcher),
+        permission_mode,
+        acknowledged,
+        &options,
+        repo,
+        None,
+        None,
+        false,
+        None,
+    )
+    .map_err(|message| refusal(Code::InvalidConfig, message))?;
+    Ok(flags.unwrap_or_default())
+}
+
+/// The text of `sessions/<sid>/start.sh`.
+///
+/// It exports the recorded login `PATH`, changes into the session's checkout
+/// and execs the agent. With a prompt, the agent gets it as the one positional
+/// argument after `--`, read from `prompt.txt` at run time.
+pub fn start_script(
+    tools: &Tools,
+    sid: &str,
+    launcher: &str,
+    flags: &[String],
+    has_prompt: bool,
+) -> Result<String, RunnerRefusal> {
+    validate_launcher(launcher)?;
+    let agent = tools.agent(launcher).ok_or_else(|| {
+        refusal(
+            Code::RunnerNotReady,
+            format!("The runner has no {launcher} on its login PATH."),
+        )
+    })?;
+    if !is_recorded_path(&tools.login_path) || !is_recorded_path(agent) {
+        return Err(refusal(
+            Code::RunnerNotReady,
+            "A recorded runner path has characters Waylode will not put in a script.",
+        ));
+    }
+    if sid.len() != 16 || !sid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(refusal(Code::UnknownSession, "That is not a session id."));
+    }
+    let mut script = String::new();
+    script.push_str("#!/bin/sh\n");
+    script.push_str("# Written by Waylode. Constants only; the prompt is read from prompt.txt.\n");
+    script.push_str(&format!("PATH={}\n", quote_for_script(&tools.login_path)?));
+    script.push_str("export PATH\n");
+    script.push_str(&format!(
+        "cd \"$HOME/.gitpulse-runner/worktrees/{sid}\" || exit 1\n"
+    ));
+    let mut words = vec![format!("exec {}", quote_for_script(agent)?)];
+    for flag in flags {
+        words.push(quote_for_script(flag)?);
+    }
+    if has_prompt {
+        words.push("--".to_string());
+        words.push(format!(
+            "\"$(cat \"$HOME/.gitpulse-runner/sessions/{sid}/prompt.txt\")\""
+        ));
+    }
+    script.push_str(&words.join(" "));
+    script.push('\n');
+    Ok(script)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procguard::LockedSpawn as _;
+
+    fn tools() -> Tools {
+        Tools {
+            git: "/usr/bin/git".into(),
+            git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
+            git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
+            tmux: "/usr/bin/tmux".into(),
+            claude: Some("/home/a/.local/bin/claude".into()),
+            codex: Some("/usr/local/bin/codex".into()),
+            login_path: "/usr/local/bin:/usr/bin".into(),
+        }
+    }
+
+    const SID: &str = "0123456789abcdef";
+
+    #[test]
+    fn remote_flags_are_policy_flags_before_the_separator() {
+        let repo = Path::new("/Users/a/repo");
+        let flags = agent_flags("claude", Some("edit"), false, repo, None).unwrap();
+        assert_eq!(flags, ["--permission-mode", "acceptEdits"]);
+        let model = ModelChoice {
+            model: Some("opus".into()),
+            ..ModelChoice::default()
+        };
+        let flags = agent_flags("claude", Some("inspect"), false, repo, Some(&model)).unwrap();
+        assert_eq!(
+            &flags[..2],
+            ["--permission-mode", "plan"],
+            "policy flags come first"
+        );
+        assert!(
+            flags.windows(2).any(|w| w == ["--model", "opus"]),
+            "{flags:?}"
+        );
+        let script = start_script(&tools(), SID, "claude", &flags, true).unwrap();
+        let exec = script.lines().find(|l| l.starts_with("exec ")).unwrap();
+        let separator = exec.find(" -- ").expect("a prompt follows a separator");
+        for flag in &flags {
+            let at = exec
+                .find(&format!("'{flag}'"))
+                .unwrap_or_else(|| panic!("{flag} missing: {exec}"));
+            assert!(
+                at < separator,
+                "{flag} must come before the separator: {exec}"
+            );
+        }
+        assert!(
+            exec.ends_with(
+                "\"$(cat \"$HOME/.gitpulse-runner/sessions/0123456789abcdef/prompt.txt\")\""
+            ),
+            "{exec}"
+        );
+        // No prompt, no separator.
+        let bare = start_script(&tools(), SID, "claude", &flags, false).unwrap();
+        assert!(!bare.contains(" -- "), "{bare}");
+        // codex goes through the same table.
+        let codex = agent_flags("codex", Some("ask"), false, repo, None).unwrap();
+        assert_eq!(
+            codex,
+            ["--sandbox", "read-only", "--ask-for-approval", "on-request"]
+        );
+    }
+
+    #[test]
+    fn bypass_and_preapproved_are_refused_on_a_runner() {
+        let repo = Path::new("/Users/a/repo");
+        for launcher in LAUNCHERS {
+            for mode in ["bypass", "preapproved"] {
+                // However the acknowledgement is spelled: refusing is not a
+                // matter of whether the person agreed.
+                for ack in [false, true] {
+                    let error = agent_flags(launcher, Some(mode), ack, repo, None).unwrap_err();
+                    assert_eq!(
+                        error.code,
+                        Code::ModeNotAllowedRemotely,
+                        "{launcher} {mode} {ack}"
+                    );
+                }
+            }
+            for mode in ["inspect", "ask", "edit"] {
+                assert!(
+                    agent_flags(launcher, Some(mode), false, repo, None).is_ok(),
+                    "{launcher} {mode}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_laptop_hook_path_reaches_the_runner() {
+        let repo = Path::new("/Users/a/repo");
+        let mut flags = agent_flags("claude", Some("edit"), false, repo, None).unwrap();
+        flags.extend(agent_flags("codex", Some("edit"), false, repo, None).unwrap());
+        let script = start_script(&tools(), SID, "claude", &flags, true).unwrap();
+        for forbidden in [
+            "gitpulse-hook",
+            "hook",
+            "--settings",
+            "notify",
+            "/Users/",
+            "GITPULSE",
+            "socket",
+        ] {
+            assert!(!script.contains(forbidden), "{forbidden} in\n{script}");
+        }
+        assert!(
+            !script.contains(repo.to_str().unwrap()),
+            "the laptop's repository path stays on the laptop"
+        );
+    }
+
+    #[test]
+    fn the_prompt_is_never_on_a_command_line() {
+        // `start_script` takes no prompt text at all: it can only name the file.
+        let script = start_script(&tools(), SID, "claude", &[], true).unwrap();
+        assert!(script.contains("prompt.txt"));
+        // And what a person types is not interpreted if it reaches a script as a
+        // flag value: it is one quoted word.
+        let nasty = [
+            "--append-system-prompt".to_string(),
+            "'; touch /tmp/pwned; echo '".to_string(),
+        ];
+        let script = start_script(&tools(), SID, "claude", &nasty, false).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(format!(
+                "set -- {}; printf '%s|' \"$@\"",
+                script
+                    .lines()
+                    .find(|l| l.starts_with("exec "))
+                    .unwrap()
+                    .trim_start_matches("exec ")
+            ))
+            .output_locked()
+            .unwrap();
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            printed.starts_with(
+                "/home/a/.local/bin/claude|--append-system-prompt|'; touch /tmp/pwned; echo '|"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn the_script_refuses_what_it_cannot_quote_or_run() {
+        let mut odd = tools();
+        odd.login_path = "/a:$(b)".into();
+        assert!(start_script(&odd, SID, "claude", &[], false).is_err());
+        let mut none = tools();
+        none.claude = None;
+        assert_eq!(
+            start_script(&none, SID, "claude", &[], false)
+                .unwrap_err()
+                .code,
+            Code::RunnerNotReady
+        );
+        assert_eq!(
+            start_script(&tools(), "x'y", "claude", &[], false)
+                .unwrap_err()
+                .code,
+            Code::UnknownSession
+        );
+        assert!(validate_launcher("grok").is_err());
+        assert!(start_script(&tools(), SID, "claude", &["a\0b".to_string()], false).is_err());
+    }
+
+    #[test]
+    fn the_stripped_env_names_the_session_token() {
+        assert!(STRIPPED_ENV.contains(&"GITPULSE_SESSION_TOKEN"));
+        assert!(STRIPPED_ENV.contains(&"GITPULSE_TERMINAL_SESSION"));
+    }
+
+    /// Every name the terminal itself puts in a session's environment is
+    /// stripped, not just the three the first version knew. The terminal spawn
+    /// sets these six (`terminal/mod.rs`, `workbench::terminal_command::launch_env`).
+    #[test]
+    fn the_stripped_env_names_every_variable_the_terminal_sets_on_a_session() {
+        for name in [
+            "WAYLODE_SESSION_TOKEN",
+            "WAYLODE_TERMINAL_SESSION",
+            "WAYLODE_RUN_ID",
+            "WAYLODE_SESSION_ID",
+            "WAYLODE_NOTIFY_SOCKET",
+            "WAYLODE_AGENT_KIND",
+            "GITPULSE_SESSION_TOKEN",
+            "GITPULSE_TERMINAL_SESSION",
+            "GITPULSE_RUN_ID",
+            "GITPULSE_SESSION_ID",
+            "GITPULSE_NOTIFY_SOCKET",
+            "GITPULSE_AGENT_KIND",
+        ] {
+            assert!(STRIPPED_ENV.contains(&name), "{name} is not stripped");
+        }
+        assert!(STRIPPED_ENV
+            .iter()
+            .all(|n| n.starts_with("WAYLODE_") || n.starts_with("GITPULSE_")));
+    }
+
+    /// `auto_review` approves without asking (claude `--permission-mode auto`,
+    /// codex `--approve-for-me`), so a runner refuses it like bypass and
+    /// preapproved, acknowledged or not, for both agents.
+    #[test]
+    fn every_mode_that_approves_without_asking_is_refused_on_a_runner() {
+        let repo = Path::new("/Users/a/repo");
+        for launcher in LAUNCHERS {
+            for mode in ["bypass", "preapproved", "auto_review"] {
+                for acknowledged in [false, true] {
+                    let error = agent_flags(launcher, Some(mode), acknowledged, repo, None)
+                        .expect_err("a mode that approves without asking must be refused");
+                    assert_eq!(
+                        error.code,
+                        Code::ModeNotAllowedRemotely,
+                        "{launcher} {mode} {acknowledged}"
+                    );
+                }
+            }
+            for mode in ["inspect", "ask", "edit"] {
+                assert!(
+                    agent_flags(launcher, Some(mode), false, repo, None).is_ok(),
+                    "{launcher} {mode}"
+                );
+            }
+        }
+        assert_eq!(REFUSED_MODES, ["bypass", "preapproved", "auto_review"]);
+    }
+}

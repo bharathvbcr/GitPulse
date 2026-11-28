@@ -1,0 +1,2676 @@
+//! The runner service against a fake runner: a `fake-ssh` that runs the remote
+//! command as a folder-per-alias "machine", a fake tmux and a fake agent, with
+//! real git on both sides. No network, no real ssh and no real tmux (one test
+//! with the real one is `#[ignore]`).
+//!
+//! The fakes are in `testdata/`; each test builds its own world in a temporary
+//! folder and hands the service the fake ssh through [`Deps`], never through the
+//! environment (git's scrubbed environment would drop it anyway).
+
+use super::error::Code;
+use super::registry::{self, Origin, Runner, RunnersFile, Session, SessionState, SshRef};
+use super::service::{Deps, RunnerService, StartRequest, TabSpawner, TabSpec};
+use super::ssh::SshEnv;
+use super::types::{CheckStatus, RunnerView};
+use crate::engine::git_cli::validate_repo;
+use crate::ipc_error::CommandError;
+use crate::procguard::LockedSpawn as _;
+use crate::terminal::TerminalSpawned;
+use crate::test_support::{git_in, git_repo, write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use tempfile::TempDir;
+
+/// Split so no source line is a token the ledger would redact.
+const TOKEN: &str = concat!("ghp_", "0123456789abcdefghijklmnopqrstuvwxyzA");
+const NOW_MS: i64 = 1_800_000_000_000;
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+struct GateConfig {
+    signed_in: bool,
+    remote_runners: bool,
+    snapshot_import: bool,
+}
+
+const ALL_ON: GateConfig = GateConfig {
+    signed_in: true,
+    remote_runners: true,
+    snapshot_import: true,
+};
+
+const FAKE_SSH: &str = include_str!("testdata/fake-ssh");
+const FAKE_KEYSCAN: &str = include_str!("testdata/fake-ssh-keyscan");
+const FAKE_TMUX: &str = include_str!("testdata/fake-tmux");
+const FAKE_CLAUDE: &str = include_str!("testdata/fake-claude");
+const FAKE_DF: &str = include_str!("testdata/fake-df");
+const FAKE_LOGIN_SHELL: &str = include_str!("testdata/fake-login-shell");
+/// A runner whose disk is nearly full: 1 GiB free.
+const FAKE_DF_LOW: &str = "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\n'\nprintf 'fake 100000000 1000 1048576 99%% /\\n'\n";
+
+fn write_exec(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Git in a folder that is not one of the laptop's trusted repositories (the
+/// runner's mirror and checkout), pinned the way the suite's fixtures are.
+fn rgit(dir: &Path, args: &[&str]) -> String {
+    let mut command = Command::new("git");
+    command.args(args).current_dir(dir);
+    crate::test_support::pin_git(&mut command);
+    let out = command.output_locked().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn lgit(repo: &Path, args: &[&str]) -> String {
+    rgit(repo, args)
+}
+
+struct Recorder {
+    tabs: Mutex<Vec<TabSpec>>,
+    fail: AtomicBool,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self {
+            tabs: Mutex::new(Vec::new()),
+            fail: AtomicBool::new(false),
+        }
+    }
+
+    fn last(&self) -> TabSpec {
+        self.tabs
+            .lock()
+            .unwrap()
+            .last()
+            .cloned()
+            .expect("a tab was opened")
+    }
+
+    fn count(&self) -> usize {
+        self.tabs.lock().unwrap().len()
+    }
+}
+
+impl TabSpawner for Recorder {
+    fn spawn(&self, tab: &TabSpec) -> Result<TerminalSpawned, CommandError> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err(CommandError::plain("no terminal slot"));
+        }
+        self.tabs.lock().unwrap().push(tab.clone());
+        Ok(TerminalSpawned {
+            id: "term-1-0".into(),
+            shell: tab.program.clone(),
+            cwd: tab.repo_path.clone(),
+        })
+    }
+}
+
+/// Something a test runs the next time the service reads its clock, which a
+/// `start` does first, before it builds or sends anything. It runs with the
+/// hook's lock released, so it may itself call into the service.
+type ClockHook = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
+
+struct World {
+    tmp: TempDir,
+    _env: crate::test_support::env::EnvBinding<'static>,
+    service: RunnerService,
+    asked: Arc<Mutex<Vec<(String, String)>>>,
+    yes: Arc<AtomicBool>,
+    sleepers: Vec<Child>,
+    #[allow(dead_code)]
+    on_clock: ClockHook,
+    /// The service's clock, Unix milliseconds; [`World::advance`] moves it.
+    now: Arc<AtomicI64>,
+}
+
+impl World {
+    fn new() -> Self {
+        Self::build(ALL_ON, true)
+    }
+
+    fn build(gate: GateConfig, ssh_exists: bool) -> Self {
+        Self::build_limited(gate, ssh_exists, super::service::MAX_BUNDLE_BYTES)
+    }
+
+    /// A world whose service refuses a bundle over `max_bundle_bytes`.
+    fn build_limited(gate: GateConfig, ssh_exists: bool, max_bundle_bytes: u64) -> Self {
+        Self::build_with(gate, ssh_exists, max_bundle_bytes, None)
+    }
+
+    /// A world whose service runs the real ssh, handed in whole.
+    fn with_ssh(ssh: SshEnv) -> Self {
+        Self::build_with(ALL_ON, false, super::service::MAX_BUNDLE_BYTES, Some(ssh))
+    }
+
+    fn build_with(
+        _gate: GateConfig,
+        ssh_exists: bool,
+        max_bundle_bytes: u64,
+        real_ssh: Option<SshEnv>,
+    ) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let ssh = root.join("ssh");
+        if ssh_exists {
+            write_exec(&ssh, FAKE_SSH);
+            write_exec(&root.join("ssh-keyscan"), FAKE_KEYSCAN);
+        }
+        std::fs::create_dir_all(root.join("runners")).unwrap();
+        let tools_path = root.join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        let env = crate::test_support::env::bind_env_owned(serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let asked: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let yes = Arc::new(AtomicBool::new(true));
+        let (asked_in, yes_in) = (Arc::clone(&asked), Arc::clone(&yes));
+        let on_clock: ClockHook = Arc::new(Mutex::new(None));
+        let clock_hook = Arc::clone(&on_clock);
+        let now = Arc::new(AtomicI64::new(NOW_MS));
+        let clock_now = Arc::clone(&now);
+        let service = RunnerService::new(Deps {
+            state_path: Some(root.join(registry::FILE_NAME)),
+            ssh: real_ssh.unwrap_or(SshEnv {
+                ssh,
+                config_file: None,
+                known_hosts_file: None,
+                control_dir: None,
+            }),
+            multiplexing_note: Some("not used by the tests".into()),
+            confirm: Arc::new(move |title, message| {
+                asked_in
+                    .lock()
+                    .unwrap()
+                    .push((title.to_string(), message.to_string()));
+                yes_in.load(Ordering::SeqCst)
+            }),
+            clock: Arc::new(move || {
+                let hook = clock_hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                clock_now.load(Ordering::SeqCst)
+            }),
+            max_bundle_bytes,
+            provisioner: None,
+        });
+        let world = Self {
+            tmp,
+            _env: env,
+            service,
+            asked,
+            yes,
+            sleepers: Vec::new(),
+            on_clock,
+            now,
+        };
+        world.machine("mini", FAKE_DF);
+        world
+    }
+
+    fn root(&self) -> PathBuf {
+        self.tmp.path().canonicalize().unwrap()
+    }
+
+    /// A machine named `alias`: its login-shell PATH folder holds the fakes.
+    fn machine(&self, alias: &str, df: &str) {
+        let base = self.root().join("runners").join(alias);
+        write_exec(&base.join("bin/tmux"), FAKE_TMUX);
+        write_exec(&base.join("bin/claude"), FAKE_CLAUDE);
+        write_exec(&base.join("bin/df"), df);
+        write_exec(&base.join("bin/login-shell"), FAKE_LOGIN_SHELL);
+        std::fs::create_dir_all(base.join("home")).unwrap();
+    }
+
+    /// Makes `alias` a strict host: its key is `<type> <base64>`, ssh refuses it
+    /// until that key is in the known_hosts it is given, and a key scan offers it.
+    fn host_key(&self, alias: &str, line: &str) {
+        std::fs::write(
+            self.root().join("runners").join(alias).join("hostkey"),
+            line,
+        )
+        .unwrap();
+    }
+
+    fn keyscans(&self) -> Vec<String> {
+        std::fs::read_to_string(self.root().join("runners/keyscan.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn home(&self, alias: &str) -> PathBuf {
+        self.root().join("runners").join(alias).join("home")
+    }
+
+    fn runner_dir(&self, alias: &str) -> PathBuf {
+        self.home(alias).join(".gitpulse-runner")
+    }
+
+    fn fail(&self, alias: &str, stderr: &str) {
+        std::fs::write(self.root().join("runners").join(alias).join("fail"), stderr).unwrap();
+    }
+
+    fn heal(&self, alias: &str) {
+        let _ = std::fs::remove_file(self.root().join("runners").join(alias).join("fail"));
+    }
+
+    /// Moves the service's clock on by `ms`.
+    fn advance(&self, ms: i64) {
+        self.now.fetch_add(ms, Ordering::SeqCst);
+    }
+
+    /// Makes every later ssh call to `alias` wait, after saying it arrived,
+    /// until [`World::release`].
+    fn hold(&self, alias: &str) {
+        std::fs::write(self.root().join("runners").join(alias).join("hold"), "").unwrap();
+    }
+
+    /// Returns once an ssh call to `alias` is waiting on [`World::hold`].
+    fn wait_held(&self, alias: &str) {
+        let held = self.root().join("runners").join(alias).join("held");
+        assert!(
+            crate::test_support::wait_until(std::time::Duration::from_secs(60), || held.exists()),
+            "no ssh call reached {alias} within a minute"
+        );
+    }
+
+    fn release(&self, alias: &str) {
+        let _ = std::fs::remove_file(self.root().join("runners").join(alias).join("hold"));
+    }
+
+    /// `(alias, remote command)` of every ssh call so far.
+    fn log(&self) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.root().join("runners/ssh.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(a, c)| (a.to_string(), c.to_string()))
+            .collect()
+    }
+
+    fn registry(&self) -> RunnersFile {
+        registry::load(Some(&self.root().join(registry::FILE_NAME))).unwrap()
+    }
+
+    fn add(&self) -> RunnerView {
+        self.yes.store(true, Ordering::SeqCst);
+        self.service
+            .add("mini", Some("Mac mini"), None)
+            .expect("the runner is added")
+    }
+
+    fn start(
+        &self,
+        repo: &Path,
+        runner: &RunnerView,
+        spawner: &Recorder,
+    ) -> Result<String, super::RunnerError> {
+        self.service
+            .start(
+                StartRequest {
+                    repo_path: repo.to_str().unwrap(),
+                    runner_id: &runner.id,
+                    launcher: "claude",
+                    permission_mode: Some("edit"),
+                    acknowledged: false,
+                    prompt: Some("Please add tests"),
+                    attempt: None,
+                },
+                spawner,
+            )
+            .map(|started| started.session.id)
+    }
+
+    /// Records a session the way `start` would, for tests of what comes after.
+    fn inject_session(&self, runner_id: &str, sid: &str, repo: &Path, state: SessionState) {
+        let path = self.root().join(registry::FILE_NAME);
+        let mut file = registry::load(Some(&path)).unwrap();
+        let runner = file.runners.iter_mut().find(|r| r.id == runner_id).unwrap();
+        // Through serde, as `runners.json` is read: fields a record leaves out
+        // take their defaults.
+        let session: Session = serde_json::from_value(serde_json::json!({
+            "id": sid,
+            "repo_path": validate_repo(repo.to_str().unwrap())
+                .unwrap()
+                .to_string_lossy(),
+            "repo_key": "a".repeat(40),
+            "head": "b".repeat(40),
+            "launcher": "claude",
+            "mode": "edit",
+            "created_at": NOW_MS,
+            "state": state,
+        }))
+        .unwrap();
+        runner.sessions.push(session);
+        registry::save(Some(&path), &file).unwrap();
+    }
+
+    /// Makes `gp-<sid>` live on the runner by writing the pid of a process this
+    /// test started and will stop.
+    fn make_live(&mut self, alias: &str, sid: &str) {
+        let child = Command::new("sleep")
+            .arg("120")
+            .stdout(Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let state = self.home(alias).join(".fake-tmux");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(format!("gp-{sid}.pid")), child.id().to_string()).unwrap();
+        self.sleepers.push(child);
+    }
+
+    fn is_live(&self, alias: &str, sid: &str) -> bool {
+        self.home(alias)
+            .join(".fake-tmux")
+            .join(format!("gp-{sid}.pid"))
+            .exists()
+    }
+
+    fn session_state(&self, sid: &str) -> Option<SessionState> {
+        self.registry()
+            .runners
+            .iter()
+            .flat_map(|r| r.sessions.iter())
+            .find(|s| s.id == sid)
+            .map(|s| s.state)
+    }
+
+    fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Only the processes this world started.
+        for child in &mut self.sleepers {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A laptop repository: a published base, one unpublished commit, an
+/// uncommitted change and an untracked file.
+fn laptop() -> TempDir {
+    let repo = git_repo();
+    let r = repo.path();
+    write(r, "seed.txt", "seed\n");
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "base"]);
+    git_in(r, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    write(r, "local.txt", "committed locally, never pushed\n");
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "unpushed"]);
+    write(r, "seed.txt", "seed changed\n");
+    write(r, "untracked/new.txt", "brand new\n");
+    repo
+}
+
+fn repo_text(repo: &TempDir) -> &str {
+    repo.path().to_str().unwrap()
+}
+
+fn code_of(result: Result<impl std::fmt::Debug, super::RunnerError>) -> Code {
+    result
+        .expect_err("expected a refusal")
+        .code()
+        .expect("a coded refusal")
+}
+
+/// The porcelain status without the activity ledger an import writes.
+fn status_without_ledger(repo: &Path) -> String {
+    lgit(repo, &["status", "--porcelain", "-uall"])
+        .lines()
+        .filter(|l| !l.contains(".devcouncil/"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---------------------------------------------------------------- the whole path
+
+#[test]
+fn move_work_start_bring_back_lands_in_quarantine() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let branch_refs = |r: &Path| {
+        lgit(
+            r,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+    };
+    let before = (status_without_ledger(r), branch_refs(r));
+    let spawner = Recorder::new();
+    let sid = w.start(r, &runner, &spawner).unwrap();
+
+    // The tab is `env -u <laptop session vars> <ssh> … -t -- <alias> <tmux …>`.
+    let tab = spawner.last();
+    assert_eq!(tab.program, "/usr/bin/env");
+    assert_eq!(tab.runner, "mini");
+    assert_eq!(tab.launcher, "claude");
+    // Every name the terminal sets on a session is named (the first version
+    // named three of the six), each as a `-u <name>` pair ahead of the ssh.
+    let removed: Vec<&str> = tab
+        .args
+        .chunks(2)
+        .take_while(|pair| pair[0] == "-u")
+        .map(|pair| pair[1].as_str())
+        .collect();
+    for name in [
+        "GITPULSE_SESSION_TOKEN",
+        "GITPULSE_TERMINAL_SESSION",
+        "GITPULSE_RUN_ID",
+        "GITPULSE_SESSION_ID",
+        "GITPULSE_NOTIFY_SOCKET",
+        "GITPULSE_AGENT_KIND",
+    ] {
+        assert!(removed.contains(&name), "{name} not removed: {removed:?}");
+    }
+    assert!(
+        tab.args[removed.len() * 2].ends_with("/ssh"),
+        "the ssh program follows the -u pairs: {:?}",
+        tab.args
+    );
+    assert!(tab.args.contains(&"-t".to_string()) && !tab.args.iter().any(|a| a == "BatchMode=yes"));
+    assert!(tab.args.iter().any(|a| a == "StrictHostKeyChecking=yes"));
+
+    // Run exactly what the terminal would run, with a session token in its env.
+    let out = Command::new(&tab.program)
+        .args(&tab.args)
+        .env("GITPULSE_SESSION_TOKEN", "laptop-capability-token")
+        .output_locked()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let tokens = std::fs::read_to_string(w.root().join("runners/ssh.env")).unwrap();
+    assert!(
+        tokens.lines().all(|l| l.ends_with("\tunset")),
+        "the capability token reached ssh: {tokens}"
+    );
+
+    // The agent ran in the session's checkout with the policy flags before the
+    // separator and the prompt after it, from a file, not a command line.
+    let argv = std::fs::read_to_string(w.home("mini").join("claude.argv")).unwrap();
+    let words: Vec<&str> = argv.lines().collect();
+    assert_eq!(
+        words,
+        ["--permission-mode", "acceptEdits", "--", "Please add tests"]
+    );
+    let cwd = std::fs::read_to_string(w.home("mini").join("claude.cwd")).unwrap();
+    assert!(cwd.trim().ends_with(&format!("worktrees/{sid}")), "{cwd}");
+    for (_, command) in w.log() {
+        assert!(
+            !command.contains("Please add tests"),
+            "the prompt is on a command line: {command}"
+        );
+    }
+
+    // Bring the work back: it lands in quarantine and nowhere else.
+    let review = w.service.bring_back(&sid).expect("the work comes back");
+    let mut paths: Vec<&str> = review.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "agent-committed.txt",
+            "agent-uncommitted.txt",
+            "seed.txt",
+            "untracked/new.txt"
+        ],
+        "the laptop's own uncommitted work and the agent's, against the commit it started from"
+    );
+    assert_eq!(review.lane, format!("runners/mini/{sid}"));
+    assert_eq!(review.manifest.base_oid, lgit(r, &["rev-parse", "HEAD"]));
+    let refs = lgit(
+        r,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/quarantine",
+        ],
+    );
+    assert!(refs.contains(&format!("runners/mini/{sid}")), "{refs}");
+    assert_eq!(
+        branch_refs(r),
+        before.1,
+        "no branch or remote ref moved, none was added"
+    );
+    assert_eq!(
+        status_without_ledger(r),
+        before.0,
+        "the laptop's tree is unchanged"
+    );
+    assert!(w.registry().runners[0].sessions[0]
+        .brought_back_tree
+        .is_some());
+}
+
+#[test]
+fn unpushed_commits_and_untracked_files_arrive_uncommitted_on_the_runner() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(r, &runner, &spawner).unwrap();
+
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    // HEAD is the laptop's HEAD, including the commit it never pushed.
+    assert_eq!(
+        rgit(&checkout, &["rev-parse", "HEAD"]),
+        lgit(r, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(
+        rgit(&checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        format!("gitpulse/{sid}")
+    );
+    let subjects = rgit(&checkout, &["log", "--format=%s"]);
+    assert_eq!(subjects.lines().collect::<Vec<_>>(), ["unpushed", "base"]);
+    // The uncommitted change and the untracked file are present and uncommitted.
+    let status = rgit(&checkout, &["status", "--porcelain", "-uall"]);
+    // `rgit` trims the output, which drops the leading space of the first line:
+    // " M" (modified, unstaged) reads "M" here. A staged change would read "M "
+    // in the second column, so the unstaged modification is still pinned by the
+    // absence of an index column through the `diff --cached` check below.
+    assert_eq!(
+        status.lines().collect::<Vec<_>>(),
+        ["M seed.txt", "?? untracked/new.txt"]
+    );
+    assert_eq!(
+        rgit(&checkout, &["diff", "--cached", "--name-only"]),
+        "",
+        "nothing is staged"
+    );
+    assert_eq!(
+        std::fs::read_to_string(checkout.join("seed.txt")).unwrap(),
+        "seed changed\n"
+    );
+    // The published history is in the mirror as remote refs; no branch was made
+    // there for it.
+    let mirror = w
+        .runner_dir("mini")
+        .join("mirrors")
+        .join(lgit(r, &["rev-list", "--max-parents=0", "HEAD"]) + ".git");
+    let refs = rgit(&mirror, &["for-each-ref", "--format=%(refname)"]);
+    assert!(
+        refs.lines().any(|l| l == "refs/remotes/origin/main"),
+        "{refs}"
+    );
+    assert!(!refs.lines().any(|l| l == "refs/heads/main"), "{refs}");
+    assert_eq!(rgit(&mirror, &["config", "core.hooksPath"]), "/dev/null");
+    assert_eq!(rgit(&mirror, &["config", "receive.fsckObjects"]), "true");
+    // The files for the session: private, the script holds no prompt.
+    let session = w.runner_dir("mini").join("sessions").join(&sid);
+    let script = std::fs::read_to_string(session.join("start.sh")).unwrap();
+    assert!(!script.contains("Please add tests"), "{script}");
+    assert_eq!(
+        std::fs::read_to_string(session.join("prompt.txt")).unwrap(),
+        "Please add tests"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["start.sh", "prompt.txt", "lane.bundle"] {
+            let mode = std::fs::metadata(session.join(name))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "{name}");
+        }
+    }
+    // The snapshot's hidden ref does not outlive the start.
+    assert_eq!(lgit(r, &["for-each-ref", "refs/gitpulse/runner"]), "");
+}
+
+#[test]
+fn a_secret_in_the_working_tree_refuses_and_sends_nothing() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let connections_before = w.log().len();
+    write(r, "config/keys.txt", &format!("token = {TOKEN}\n"));
+    let spawner = Recorder::new();
+    let error = w
+        .start(r, &runner, &spawner)
+        .expect_err("a credential must refuse the send");
+    assert_eq!(error.code(), Some(Code::SecretsFound));
+    assert!(
+        !error.message().contains(TOKEN),
+        "the value is never echoed"
+    );
+    assert_eq!(
+        w.log().len(),
+        connections_before,
+        "the secret check runs before any connection: no push, no upload, no probe"
+    );
+    assert!(!w.runner_dir("mini").join("mirrors").exists());
+    assert_eq!(spawner.count(), 0);
+    assert_eq!(
+        lgit(r, &["for-each-ref", "refs/gitpulse/runner"]),
+        "",
+        "no ref left behind"
+    );
+    assert!(w.registry().runners[0].sessions.is_empty());
+}
+
+#[test]
+fn a_detached_unreferenced_head_refuses_start() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    git_in(r, &["checkout", "-q", "--detach"]);
+    write(r, "orphan.txt", "on no branch\n");
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "orphan"]);
+    let before = w.log().len();
+    let error = w.start(r, &runner, &Recorder::new()).unwrap_err();
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(
+        error.message().contains("git branch"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(w.log().len(), before, "refused before any connection");
+}
+
+#[test]
+fn no_runner_ref_lands_in_refs_remotes_and_no_remote_entry_is_written() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let remotes_before = lgit(
+        r,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/remotes",
+        ],
+    );
+    let config_before = std::fs::read_to_string(r.join(".git/config")).unwrap();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+    w.service.bring_back(&sid).ok();
+    assert_eq!(
+        lgit(
+            r,
+            &[
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                "refs/remotes"
+            ]
+        ),
+        remotes_before
+    );
+    let config_after = std::fs::read_to_string(r.join(".git/config")).unwrap();
+    assert_eq!(
+        config_after, config_before,
+        "no [remote] entry, no setting written"
+    );
+    assert!(!config_after.contains("[remote"), "{config_after}");
+    assert!(!config_after.contains("mini"), "{config_after}");
+    assert_eq!(lgit(r, &["remote"]), "");
+    let all = lgit(r, &["for-each-ref", "--format=%(refname)"]);
+    for line in all.lines() {
+        let allowed = matches!(line, "refs/heads/main" | "refs/remotes/origin/main")
+            || line.starts_with("refs/gitpulse/quarantine");
+        assert!(allowed, "unexpected ref {line} in\n{all}");
+    }
+    assert!(
+        all.contains("refs/gitpulse/quarantine"),
+        "the brought-back work is in quarantine: {all}"
+    );
+}
+
+// ---------------------------------------------------------------- gates
+
+#[test]
+fn bypass_preapproved_and_auto_review_are_refused_on_a_runner() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let before = w.log().len();
+    for mode in ["bypass", "preapproved", "auto_review"] {
+        for acknowledged in [false, true] {
+            let result = w.service.start(
+                StartRequest {
+                    repo_path: repo_text(&repo),
+                    runner_id: &runner.id,
+                    launcher: "claude",
+                    permission_mode: Some(mode),
+                    acknowledged,
+                    prompt: None,
+                    attempt: None,
+                },
+                &Recorder::new(),
+            );
+            assert_eq!(
+                code_of(result),
+                Code::ModeNotAllowedRemotely,
+                "{mode} {acknowledged}"
+            );
+        }
+    }
+    assert_eq!(w.log().len(), before, "refused before any connection");
+    // Plan and ordinary modes work.
+    for mode in ["inspect", "ask", "edit"] {
+        let result = w.service.start(
+            StartRequest {
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some(mode),
+                acknowledged: false,
+                prompt: None,
+                attempt: None,
+            },
+            &Recorder::new(),
+        );
+        assert!(
+            result.is_ok(),
+            "{mode}: {:?}",
+            result.err().map(|e| e.message().to_string())
+        );
+    }
+}
+
+#[test]
+fn primary_runner_works_signed_out_and_an_unusable_registry_is_not_an_empty_one() {
+    // 1. Primary remote_runners works offline without sign-in.
+    let signed_out = World::new();
+    assert!(signed_out.service.status().primary);
+    assert_eq!(signed_out.service.list().unwrap(), vec![]);
+    assert!(signed_out.service.sessions(None).unwrap().is_empty());
+    assert!(
+        signed_out.log().is_empty(),
+        "empty local reads open no ssh connection"
+    );
+    drop(signed_out);
+
+    // 2. A registry that exists but cannot be read is an error, never "no runners".
+    let w = World::new();
+    std::fs::write(w.root().join(registry::FILE_NAME), "{ not json").unwrap();
+    assert_eq!(code_of(w.service.list()), Code::StateUnusable);
+    assert_eq!(
+        code_of(w.service.add("mini", None, None)),
+        Code::StateUnusable
+    );
+    let status = w.service.status();
+    assert!(status.primary);
+    assert!(status.problem.unwrap().contains("runners.json"));
+}
+
+#[test]
+fn ssh_missing_is_ssh_unavailable_and_status_never_errors() {
+    let w = World::build(ALL_ON, false);
+    assert_eq!(
+        code_of(w.service.add("mini", None, None)),
+        Code::SshUnavailable
+    );
+    let status = w.service.status();
+    assert_eq!(status.build, "present");
+    assert!(status.primary);
+    assert!(!status.multiplexing);
+    assert_eq!(
+        status.multiplexing_note.as_deref(),
+        Some("not used by the tests")
+    );
+}
+
+// ---------------------------------------------------------------- adding, probing
+
+#[test]
+fn adding_a_runner_asks_natively_with_the_target_and_the_ungated_warning() {
+    let w = World::new();
+    let view = w.add();
+    assert_eq!(view.alias, "mini");
+    assert_eq!(view.label, "Mac mini");
+    assert_eq!(view.target, "fake@mini.test:22");
+    assert_eq!(view.origin, Origin::User);
+    assert_eq!(serde_json::to_value(&view).unwrap()["origin"], "user");
+    let probe = view.last_probe.as_ref().unwrap();
+    assert!(probe.ready, "{:?}", probe.checks);
+    let signin = probe.checks.iter().find(|c| c.id == "signin").unwrap();
+    assert_eq!(signin.status, CheckStatus::NotRun);
+    assert!(probe.free_bytes.unwrap() >= 10 << 30);
+    let asked = w.asked();
+    assert_eq!(asked.len(), 1);
+    let message = &asked[0].1;
+    for needle in [
+        "Mac mini",
+        "mini",
+        "fake@mini.test:22",
+        "UNGATED",
+        "command gate",
+        "passed every required check",
+    ] {
+        assert!(message.contains(needle), "{needle} missing in {message}");
+    }
+    // The tools were recorded from the probe.
+    let stored = &w.registry().runners[0];
+    let tools = stored.tools.as_ref().unwrap();
+    assert!(tools
+        .claude
+        .as_deref()
+        .unwrap()
+        .ends_with("runners/mini/bin/claude"));
+    assert!(tools.tmux.ends_with("runners/mini/bin/tmux"));
+    assert_eq!(stored.origin, Origin::User);
+    assert_eq!(stored.ssh, SshRef::user());
+    // Adding the same alias again is refused.
+    assert_eq!(
+        code_of(w.service.add("mini", None, None)),
+        Code::AlreadyAdded
+    );
+}
+
+#[test]
+fn declining_the_add_dialog_stores_nothing() {
+    let w = World::new();
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(code_of(w.service.add("mini", None, None)), Code::Declined);
+    assert!(w.registry().runners.is_empty());
+    assert_eq!(w.asked().len(), 1);
+}
+
+#[test]
+fn a_bad_alias_never_reaches_ssh() {
+    let w = World::new();
+    for alias in ["-oProxyCommand=evil", "a b", "x;y", ""] {
+        assert!(w.service.add(alias, None, None).is_err(), "{alias:?}");
+    }
+    assert!(w.log().is_empty());
+    assert!(w.asked().is_empty());
+}
+
+#[test]
+fn a_runner_that_is_not_ready_can_be_added_but_nothing_starts_on_it() {
+    let w = World::new();
+    w.machine("mini", FAKE_DF_LOW);
+    let view = w.add();
+    let probe = view.last_probe.as_ref().unwrap();
+    assert!(!probe.ready);
+    assert_eq!(
+        probe.checks.iter().find(|c| c.id == "disk").unwrap().status,
+        CheckStatus::Fail
+    );
+    assert!(w.asked()[0].1.contains("NOT ready"), "{}", w.asked()[0].1);
+    assert!(
+        w.registry().runners[0].tools.is_none(),
+        "a runner that is not ready records no tools"
+    );
+    let repo = laptop();
+    let before = w.log().len();
+    assert_eq!(
+        code_of(w.start(repo.path(), &view, &Recorder::new())),
+        Code::RunnerNotReady
+    );
+    assert_eq!(w.log().len(), before);
+    // Fixing the machine and probing again makes it ready.
+    w.machine("mini", FAKE_DF);
+    let probe = w.service.probe(&view.id).unwrap();
+    assert!(probe.ready);
+    assert!(w.registry().runners[0].tools.is_some());
+}
+
+#[test]
+fn host_key_unknown_changed_auth_and_unreachable_map_to_codes() {
+    let w = World::new();
+    let runner = w.add();
+    let cases = [
+        (
+            "No ED25519 host key is known for mini.test and you have requested strict checking.\nHost key verification failed.\n",
+            Code::HostKeyUnknown,
+        ),
+        (
+            "@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n@@@@@@@@@@\nOffending ED25519 key in /home/a/.ssh/known_hosts:7\nHost key verification failed.\n",
+            Code::HostKeyChanged,
+        ),
+        ("fake@mini.test: Permission denied (publickey).\n", Code::SshAuthFailed),
+        ("ssh: connect to host mini.test port 22: Operation timed out\n", Code::RunnerUnreachable),
+        ("ssh: connect to host mini.test port 22: Connection refused\n", Code::RunnerUnreachable),
+    ];
+    for (stderr, expected) in cases {
+        w.fail("mini", stderr);
+        assert_eq!(code_of(w.service.probe(&runner.id)), expected, "{stderr}");
+    }
+    // The changed-key refusal carries OpenSSH's own warning; the unknown-key one
+    // points at pinning/terminal.
+    w.fail("mini", cases[1].0);
+    let changed_err = w.service.probe(&runner.id).unwrap_err();
+    let changed = changed_err.message();
+    assert!(
+        changed.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"),
+        "{changed}"
+    );
+    w.fail("mini", cases[0].0);
+    let unknown_err = w.service.probe(&runner.id).unwrap_err();
+    let unknown = unknown_err.message();
+    assert!(
+        unknown.contains("never accepts an unknown key"),
+        "{unknown}"
+    );
+    // A failed probe leaves the last good result alone.
+    assert!(w.registry().runners[0].last_probe.as_ref().unwrap().ready);
+    drop(w);
+
+    // The same mapping for a first add, which asks nothing.
+    let fresh = World::new();
+    fresh.fail("mini", cases[0].0);
+    assert_eq!(
+        code_of(fresh.service.add("mini", None, None)),
+        Code::HostKeyUnknown
+    );
+    assert!(fresh.asked().is_empty());
+    assert!(fresh.registry().runners.is_empty());
+}
+
+// ---------------------------------------------------------------- stop, liveness
+
+#[test]
+fn stop_is_three_valued() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let (live, gone, lost) = ("1111111111111111", "2222222222222222", "3333333333333333");
+    for sid in [live, gone, lost] {
+        w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    }
+    w.make_live("mini", live);
+
+    let stopped = w.service.stop(live).unwrap();
+    assert_eq!(stopped.result, "stopped");
+    assert!(!w.is_live("mini", live));
+    assert_eq!(w.session_state(live), Some(SessionState::Ended));
+
+    // Nothing to kill is not yet proof that nothing will run (a first tab may
+    // still create it): the stop stays pending, and the tick keeps at it until
+    // misses spaced past the startup grace show the session is over.
+    let not_running = w.service.stop(gone).unwrap();
+    assert_eq!(not_running.result, "not_running");
+    assert_eq!(w.session_state(gone), Some(SessionState::StopPending));
+    w.advance(5 * 60_000);
+    for _ in 0..2 {
+        w.advance(60_000);
+        w.service.tick_once();
+    }
+    assert_eq!(w.session_state(gone), Some(SessionState::Ended));
+
+    w.fail(
+        "mini",
+        "ssh: connect to host mini.test port 22: Connection timed out\n",
+    );
+    let unreachable = w.service.stop(lost).unwrap();
+    assert_eq!(unreachable.result, "unreachable");
+    assert!(
+        unreachable.detail.contains("may still be running"),
+        "{}",
+        unreachable.detail
+    );
+    assert_eq!(
+        w.session_state(lost),
+        Some(SessionState::StopPending),
+        "never recorded as stopped"
+    );
+    assert_eq!(
+        code_of(w.service.stop("9999999999999999")),
+        Code::UnknownSession
+    );
+}
+
+#[test]
+fn unreachable_stop_stays_pending() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "4444444444444444";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    w.make_live("mini", sid);
+    w.fail(
+        "mini",
+        "ssh: connect to host mini.test port 22: Connection timed out\n",
+    );
+
+    assert_eq!(w.service.stop(sid).unwrap().result, "unreachable");
+    assert_eq!(w.session_state(sid), Some(SessionState::StopPending));
+    // Each tick retries, and a runner that is still unreachable keeps it pending.
+    for _ in 0..2 {
+        let report = w.service.tick_once();
+        assert_eq!((report.stopped, report.pending), (0, 1));
+        assert_eq!(w.session_state(sid), Some(SessionState::StopPending));
+        assert!(
+            w.is_live("mini", sid),
+            "nothing was stopped while unreachable"
+        );
+    }
+    // Once it is reachable the pending stop goes through.
+    w.heal("mini");
+    let report = w.service.tick_once();
+    assert_eq!((report.stopped, report.pending), (1, 0));
+    assert_eq!(w.session_state(sid), Some(SessionState::Ended));
+    assert!(!w.is_live("mini", sid));
+    // And an ended session is left alone.
+    let before = w.log().len();
+    w.service.tick_once();
+    assert_eq!(w.log().len(), before);
+}
+
+#[test]
+fn stop_pending_session_is_stopped_on_tick() {
+    let mut w = World::new();
+    let repo = laptop();
+    let other = laptop();
+    let runner = w.add();
+    let (pending_sid, free_sid) = ("5555555555555555", "6666666666666666");
+    w.inject_session(
+        &runner.id,
+        pending_sid,
+        repo.path(),
+        SessionState::StopPending,
+    );
+    w.inject_session(&runner.id, free_sid, other.path(), SessionState::Active);
+    w.make_live("mini", pending_sid);
+    w.make_live("mini", free_sid);
+
+    let report = w.service.tick_once();
+    assert_eq!((report.stopped, report.pending), (1, 0));
+    assert!(
+        !w.is_live("mini", pending_sid),
+        "the stop_pending session was stopped"
+    );
+    assert!(
+        w.is_live("mini", free_sid),
+        "an active session was not stopped"
+    );
+    assert_eq!(w.session_state(pending_sid), Some(SessionState::Ended));
+    assert_eq!(w.session_state(free_sid), Some(SessionState::Active));
+    let kills: Vec<_> = w
+        .log()
+        .into_iter()
+        .filter(|(_, c)| c.contains("kill-session"))
+        .collect();
+    assert_eq!(kills.len(), 1, "{kills:?}");
+    assert!(
+        kills[0].1.contains(&format!("'gp-{pending_sid}'")),
+        "{kills:?}"
+    );
+}
+
+#[test]
+fn sessions_report_liveness_and_an_unreachable_runner_is_unknown_never_ended() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let (up, down) = ("7777777777777777", "8888888888888888");
+    w.inject_session(&runner.id, up, repo.path(), SessionState::Active);
+    w.inject_session(&runner.id, down, repo.path(), SessionState::Active);
+    w.make_live("mini", up);
+
+    let listed = w.service.sessions(None).unwrap();
+    let liveness = |sid: &str| {
+        listed
+            .iter()
+            .find(|s| s.id == sid)
+            .unwrap()
+            .liveness
+            .clone()
+    };
+    assert_eq!(liveness(up), "live");
+    // Not listed once is not over: it is unknown until misses spaced past the
+    // startup grace record it ended.
+    assert_eq!(liveness(down), "unknown");
+    assert_eq!(w.session_state(down), Some(SessionState::Active));
+    assert!(
+        listed.iter().all(|s| s.ungated),
+        "every runner session is labelled ungated"
+    );
+    w.advance(5 * 60_000);
+    for _ in 0..2 {
+        w.advance(60_000);
+        w.service.sessions(None).unwrap();
+    }
+    assert_eq!(w.session_state(down), Some(SessionState::Ended));
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(
+        listed.iter().find(|s| s.id == down).unwrap().liveness,
+        "ended"
+    );
+
+    w.fail(
+        "mini",
+        "ssh: connect to host mini.test port 22: Connection timed out\n",
+    );
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(
+        listed.iter().find(|s| s.id == up).unwrap().liveness,
+        "unknown"
+    );
+    assert_eq!(
+        w.session_state(up),
+        Some(SessionState::Active),
+        "not asked is not ended"
+    );
+    // A repository filter keeps only its sessions.
+    let other = laptop();
+    assert!(w
+        .service
+        .sessions(Some(repo_text(&other)))
+        .unwrap()
+        .is_empty());
+    assert_eq!(w.service.sessions(Some(repo_text(&repo))).unwrap().len(), 2);
+}
+
+#[test]
+fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    let first = spawner.last();
+    w.make_live("mini", &sid);
+    w.service.reconnect(&sid, &spawner).unwrap();
+    // The first tab creates the tmux session and runs start.sh; a reconnect
+    // only attaches, so it cannot run the agent (or send its prompt) again.
+    let later = spawner.last();
+    let words = |tab: &TabSpec| tab.args.last().cloned().unwrap_or_default();
+    assert!(words(&first).contains("new-session -A"), "{first:?}");
+    assert!(words(&first).contains("start.sh"), "{first:?}");
+    assert!(
+        words(&later).contains(&format!("attach-session -t 'gp-{sid}'")),
+        "{later:?}"
+    );
+    assert!(
+        !words(&later).contains("new-session") && !words(&later).contains("start.sh"),
+        "a reconnect must not be able to create the session: {later:?}"
+    );
+    assert_eq!(
+        (&later.program, &later.runner, &later.repo_path),
+        (&first.program, &first.runner, &first.repo_path)
+    );
+    assert!(first
+        .args
+        .iter()
+        .any(|a| a.contains(&format!("'gp-{sid}'"))));
+
+    // Once its tmux session is gone, attaching would start the agent again.
+    w.service.stop(&sid).unwrap();
+    assert_eq!(
+        code_of(w.service.reconnect(&sid, &spawner)),
+        Code::UnknownSession
+    );
+    assert_eq!(spawner.count(), 2);
+}
+
+#[test]
+fn a_start_whose_tab_cannot_open_keeps_the_prepared_session() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    spawner.fail.store(true, Ordering::SeqCst);
+    let error = w.start(repo.path(), &runner, &spawner).unwrap_err();
+    assert!(
+        error.message().contains("terminal tab did not open"),
+        "{}",
+        error.message()
+    );
+    let stored = w.registry();
+    assert_eq!(
+        stored.runners[0].sessions.len(),
+        1,
+        "the person can reconnect or clean up"
+    );
+    assert!(w
+        .runner_dir("mini")
+        .join("worktrees")
+        .join(&stored.runners[0].sessions[0].id)
+        .exists());
+}
+
+// ---------------------------------------------------------------- remove, clean up
+
+#[test]
+fn removing_a_runner_asks_and_is_refused_while_a_session_runs() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "aaaaaaaaaaaaaaaa";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    w.make_live("mini", sid);
+    let before = w.asked().len();
+    assert_eq!(code_of(w.service.remove(&runner.id)), Code::SessionRunning);
+    assert_eq!(w.asked().len(), before, "refused before asking");
+    assert_eq!(w.registry().runners.len(), 1);
+
+    // Its session ends; now the person is asked, and a No keeps it.
+    w.service.stop(sid).unwrap();
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(code_of(w.service.remove(&runner.id)), Code::Declined);
+    assert_eq!(w.registry().runners.len(), 1);
+    w.yes.store(true, Ordering::SeqCst);
+    w.service.remove(&runner.id).unwrap();
+    assert!(w.registry().runners.is_empty());
+    assert_eq!(code_of(w.service.remove(&runner.id)), Code::UnknownRunner);
+}
+
+#[test]
+fn removing_an_unreachable_runner_with_open_sessions_says_it_could_not_check() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    w.inject_session(
+        &runner.id,
+        "bbbbbbbbbbbbbbbb",
+        repo.path(),
+        SessionState::Active,
+    );
+    w.fail(
+        "mini",
+        "ssh: connect to host mini.test port 22: Connection timed out\n",
+    );
+    w.service.remove(&runner.id).unwrap();
+    let (_, message) = w.asked().last().cloned().unwrap();
+    assert!(message.contains("could not reach the runner"), "{message}");
+    assert!(w.registry().runners.is_empty());
+}
+
+#[test]
+fn cleanup_refuses_while_live_asks_for_unreturned_work_and_removes_the_files() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    let checkout = w.runner_dir("mini").join("worktrees").join(&sid);
+    let session_dir = w.runner_dir("mini").join("sessions").join(&sid);
+    assert!(checkout.exists() && session_dir.exists());
+
+    w.make_live("mini", &sid);
+    assert_eq!(code_of(w.service.cleanup(&sid)), Code::SessionRunning);
+    assert!(checkout.exists());
+    w.service.stop(&sid).unwrap();
+
+    // The checkout holds the laptop's uncommitted work, never brought back:
+    // removing it asks, and a No keeps everything.
+    let asked_before = w.asked().len();
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(code_of(w.service.cleanup(&sid)), Code::Declined);
+    assert_eq!(w.asked().len(), asked_before + 1);
+    assert!(checkout.exists() && session_dir.exists());
+    assert_eq!(w.registry().runners[0].sessions.len(), 1);
+
+    // After a bring-back there is nothing unreturned, so it does not ask.
+    w.yes.store(true, Ordering::SeqCst);
+    w.service.bring_back(&sid).unwrap();
+    let asked_before = w.asked().len();
+    w.service.cleanup(&sid).unwrap();
+    assert_eq!(
+        w.asked().len(),
+        asked_before,
+        "no work was left behind, so no question"
+    );
+    assert!(!checkout.exists() && !session_dir.exists());
+    assert!(w.registry().runners[0].sessions.is_empty());
+    let mirror = w.runner_dir("mini").join("mirrors");
+    let key = lgit(repo.path(), &["rev-list", "--max-parents=0", "HEAD"]);
+    let left = rgit(
+        &mirror.join(format!("{key}.git")),
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse",
+            "refs/heads",
+        ],
+    );
+    assert_eq!(left, "", "the session's refs and branch are gone");
+}
+
+#[test]
+fn bring_back_refuses_when_the_runner_changed_nothing_or_the_base_is_gone() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    // Commit everything so the runner's checkout starts clean.
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "all in"]);
+    let runner = w.add();
+    let sid = w.start(r, &runner, &Recorder::new()).unwrap();
+    let error = w.service.bring_back(&sid).unwrap_err();
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(
+        error.message().contains("no changes"),
+        "{}",
+        error.message()
+    );
+
+    // The commit the session started from is no longer on any ref here.
+    let head = lgit(r, &["rev-parse", "HEAD"]);
+    git_in(r, &["checkout", "-q", "--detach"]);
+    git_in(r, &["branch", "-D", "main"]);
+    let _ = lgit(r, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    let error = w.service.bring_back(&sid).unwrap_err();
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(
+        error
+            .message()
+            .contains(&format!("git branch <name> {head}")),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn an_unknown_runner_or_session_is_named() {
+    let w = World::new();
+    let repo = laptop();
+    assert_eq!(
+        code_of(w.service.probe("r-000000000000")),
+        Code::UnknownRunner
+    );
+    assert_eq!(
+        code_of(w.service.start(
+            StartRequest {
+                repo_path: repo_text(&repo),
+                runner_id: "r-000000000000",
+                launcher: "claude",
+                permission_mode: None,
+                acknowledged: false,
+                prompt: None,
+                attempt: None,
+            },
+            &Recorder::new()
+        )),
+        Code::UnknownRunner
+    );
+    assert_eq!(
+        code_of(w.service.bring_back("0123456789abcdef")),
+        Code::UnknownSession
+    );
+    assert_eq!(
+        code_of(w.service.cleanup("0123456789abcdef")),
+        Code::UnknownSession
+    );
+    assert_eq!(
+        code_of(w.service.reconnect("0123456789abcdef", &Recorder::new())),
+        Code::UnknownSession
+    );
+}
+
+#[test]
+fn activity_reports_what_the_provisioning_seam_needs() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    assert_eq!(w.service.activity(&runner.id).unwrap().live_sessions, 0);
+    w.start(repo.path(), &runner, &Recorder::new()).unwrap();
+    let activity = w.service.activity(&runner.id).unwrap();
+    assert_eq!(activity.live_sessions, 1);
+    assert_eq!(activity.not_brought_back, 1);
+    assert_eq!(activity.last_used_at, Some(NOW_MS));
+}
+
+#[test]
+fn a_registry_entry_is_what_the_view_shows() {
+    let runner = Runner {
+        id: "r-0123456789ab".into(),
+        alias: "mini".into(),
+        label: "Mini".into(),
+        added_at: NOW_MS,
+        origin: Origin::Provisioned,
+        ssh: SshRef {
+            config: None,
+            config_file: Some("/a/ssh_config".into()),
+            known_hosts_file: Some("/a/known_hosts".into()),
+        },
+        target: "me@10.0.0.2:22".into(),
+        provisioner: None,
+        last_probe: None,
+        tools: None,
+        last_used_at: None,
+        sessions: Vec::new(),
+    };
+    let file = RunnersFile {
+        version: registry::VERSION,
+        runners: vec![runner],
+        provision_budget: None,
+    };
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join(registry::FILE_NAME);
+    registry::save(Some(&path), &file).unwrap();
+    assert_eq!(
+        registry::load(Some(&path)).unwrap(),
+        file,
+        "a provisioned runner's own ssh config round-trips"
+    );
+}
+
+// ---------------------------------------------------------------- review fixes
+
+#[test]
+fn a_runner_that_fails_a_re_probe_keeps_its_sessions_under_the_kill_switch() {
+    let mut w = World::new();
+    let paused_repo = laptop();
+    let other = laptop();
+    let runner = w.add();
+    let (paused_sid, pending_sid) = ("a1a1a1a1a1a1a1a1", "a2a2a2a2a2a2a2a2");
+    w.inject_session(
+        &runner.id,
+        paused_sid,
+        paused_repo.path(),
+        SessionState::Active,
+    );
+    w.inject_session(
+        &runner.id,
+        pending_sid,
+        other.path(),
+        SessionState::StopPending,
+    );
+    w.make_live("mini", paused_sid);
+    w.make_live("mini", pending_sid);
+
+    // The disk fills up: the next probe finds the runner not ready.
+    w.machine("mini", FAKE_DF_LOW);
+    let probe = w.service.probe(&runner.id).unwrap();
+    assert!(!probe.ready);
+    let stored = w.registry();
+    assert_eq!(
+        stored.runners[0].last_probe.as_ref().map(|p| p.ready),
+        Some(false),
+        "readiness is stored on its own"
+    );
+    assert!(
+        stored.runners[0].tools.is_some(),
+        "the last tool paths that resolved are kept for stopping and cleaning up"
+    );
+    // Only a start is gated on readiness.
+    assert_eq!(
+        code_of(w.start(other.path(), &runner, &Recorder::new())),
+        Code::RunnerNotReady
+    );
+
+    // A retried stop still reaches a StopPending session even when re-probe fails.
+    let report = w.service.tick_once();
+    assert_eq!((report.stopped, report.pending), (1, 0), "{report:?}");
+    assert!(!w.is_live("mini", pending_sid));
+    assert!(w.is_live("mini", paused_sid));
+    assert_eq!(w.session_state(pending_sid), Some(SessionState::Ended));
+}
+
+#[test]
+fn stop_cleanup_and_reconnect_work_on_a_runner_that_is_not_ready() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "a3a3a3a3a3a3a3a3";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    w.make_live("mini", sid);
+    w.machine("mini", FAKE_DF_LOW);
+    assert!(!w.service.probe(&runner.id).unwrap().ready);
+
+    let spawner = Recorder::new();
+    w.service
+        .reconnect(sid, &spawner)
+        .expect("a live session can be reattached while the runner is not ready");
+    assert_eq!(w.service.stop(sid).unwrap().result, "stopped");
+    // Nothing was ever checked out for this recorded session, so there is
+    // nothing to ask about; the point is that cleanup is not refused as "not
+    // ready".
+    w.service
+        .cleanup(sid)
+        .expect("cleanup works on a runner that is not ready");
+    assert!(w.registry().runners[0].sessions.is_empty());
+}
+
+#[test]
+fn an_unreadable_registry_is_a_tick_that_did_not_run_not_one_with_nothing_to_do() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "b1b1b1b1b1b1b1b1";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::StopPending);
+    w.make_live("mini", sid);
+    let path = w.root().join(registry::FILE_NAME);
+    let good = std::fs::read(&path).unwrap();
+    assert!(w.service.status().kill_switch_problem.is_none());
+
+    std::fs::write(&path, "{ not json").unwrap();
+    let before = w.log().len();
+    let report = w.service.tick_once();
+    assert!(
+        report
+            .unusable
+            .as_deref()
+            .is_some_and(|why| why.contains("runners.json")),
+        "{report:?}"
+    );
+    assert_eq!((report.stopped, report.pending), (0, 0));
+    assert_eq!(w.log().len(), before, "no connection was made");
+    assert!(
+        w.is_live("mini", sid),
+        "the session still runs: the tick could not reach it"
+    );
+    let status = w.service.status();
+    assert!(
+        status
+            .kill_switch_problem
+            .as_deref()
+            .is_some_and(|why| why.contains("runners.json")),
+        "{status:?}"
+    );
+    assert!(
+        w.service.tick_once().unusable.is_some(),
+        "said again on every tick it happens"
+    );
+
+    // Fixed, the tick works again, stops the session and says it is well.
+    std::fs::write(&path, good).unwrap();
+    let report = w.service.tick_once();
+    assert_eq!(report.stopped, 1, "{report:?}");
+    assert!(report.unusable.is_none());
+    assert!(w.service.status().kill_switch_problem.is_none());
+    drop(w);
+
+    // Reload works identically on Primary without Labs state files.
+    let reloaded = World::new();
+    std::fs::write(reloaded.root().join(registry::FILE_NAME), "{ not json").unwrap();
+    assert!(reloaded.service.tick_once().unusable.is_some());
+    let status = reloaded.service.status();
+    assert!(status.primary);
+    assert!(status.kill_switch_problem.is_some());
+}
+
+#[test]
+fn reconnect_refuses_a_session_recorded_as_ended_without_asking_the_runner() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "c1c1c1c1c1c1c1c1";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Ended);
+    // Even with something running under that name, the record is what counts.
+    w.make_live("mini", sid);
+    let spawner = Recorder::new();
+    let before = w.log().len();
+    assert_eq!(
+        code_of(w.service.reconnect(sid, &spawner)),
+        Code::UnknownSession
+    );
+    assert_eq!(w.log().len(), before, "no connection was made");
+    assert_eq!(spawner.count(), 0);
+}
+
+#[test]
+fn reconnect_refuses_when_the_runner_cannot_say_whether_the_session_lives() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "c2c2c2c2c2c2c2c2";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    w.make_live("mini", sid);
+    w.fail(
+        "mini",
+        "ssh: connect to host mini.test port 22: Connection timed out\n",
+    );
+    let spawner = Recorder::new();
+    assert_eq!(
+        code_of(w.service.reconnect(sid, &spawner)),
+        Code::RunnerUnreachable
+    );
+    assert_eq!(spawner.count(), 0, "no tab was opened on a guess");
+    assert_eq!(
+        w.session_state(sid),
+        Some(SessionState::Active),
+        "not asked is not ended"
+    );
+}
+
+#[test]
+fn reconnect_refuses_a_session_whose_stop_is_pending() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "c3c3c3c3c3c3c3c3";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::StopPending);
+    w.make_live("mini", sid);
+    let spawner = Recorder::new();
+    let before = w.log().len();
+    assert_eq!(
+        code_of(w.service.reconnect(sid, &spawner)),
+        Code::UnknownSession
+    );
+    assert_eq!(w.log().len(), before);
+    assert_eq!(spawner.count(), 0);
+}
+
+#[test]
+fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    let tools = w.registry().runners[0].tools.clone().unwrap();
+    let ran = w.home("mini").join("claude.argv");
+    assert!(
+        !ran.exists(),
+        "starting prepares the checkout; the agent runs in the first tab"
+    );
+
+    let on_runner = |remote: String| {
+        let env = SshEnv {
+            ssh: w.root().join("ssh"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let argv = super::ssh::batch_argv(&env, "mini", &remote).unwrap();
+        Command::new(&env.ssh).args(argv).output_locked().unwrap()
+    };
+    // The session is not running (it never was, here): a later tab finds nothing
+    // to attach to, and starts nothing.
+    let later = on_runner(super::ssh::reattach_command(&tools.tmux, &sid).unwrap());
+    assert!(!later.status.success());
+    assert!(
+        String::from_utf8_lossy(&later.stderr).contains("can't find session"),
+        "{}",
+        String::from_utf8_lossy(&later.stderr)
+    );
+    assert!(!ran.exists(), "attaching must not run start.sh");
+    // The first tab's command, for contrast, creates the session and runs it.
+    let first = on_runner(super::ssh::attach_command(&tools.tmux, &sid).unwrap());
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(ran.exists(), "the first tab's command runs the agent");
+}
+
+#[test]
+fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
+    // A limit no bundle fits under, in place of building one over 64 MiB.
+    let w = World::build_limited(ALL_ON, true, 16);
+    let repo = laptop();
+    let runner = w.add();
+    let before = w.log().len();
+    let error = w.start(repo.path(), &runner, &Recorder::new()).unwrap_err();
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(error.message().contains("MiB"), "{}", error.message());
+    assert_eq!(w.log().len(), before, "refused before any connection");
+    assert!(
+        w.runner_dir("mini").join("mirrors").read_dir().is_err(),
+        "nothing was prepared on the runner"
+    );
+}
+
+#[test]
+fn the_bundle_limit_is_one_the_transfer_can_honour() {
+    // The bounded process runner feeds a child at most this much stdin. A larger
+    // limit would pass the early check and fail late, after the mirror push,
+    // under the wrong code.
+    assert!(
+        super::service::MAX_BUNDLE_BYTES <= crate::engine::process::MAX_OUTPUT_BYTES as u64,
+        "{} > {}",
+        super::service::MAX_BUNDLE_BYTES,
+        crate::engine::process::MAX_OUTPUT_BYTES
+    );
+}
+
+#[test]
+fn a_pack_program_path_with_a_space_reaches_the_runner_as_one_word() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    // Commit everything so the runner's checkout starts clean and a bring-back
+    // gets as far as the fetch.
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "all in"]);
+    let runner = w.add();
+    let dir = w.root().join("runners/mini/bin sp");
+    write_exec(
+        &dir.join("git-receive-pack"),
+        "#!/bin/sh\nexec git receive-pack \"$@\"\n",
+    );
+    write_exec(
+        &dir.join("git-upload-pack"),
+        "#!/bin/sh\nexec git upload-pack \"$@\"\n",
+    );
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = registry::load(Some(&path)).unwrap();
+    {
+        let tools = file.runners[0].tools.as_mut().unwrap();
+        tools.git_receive_pack = dir.join("git-receive-pack").to_string_lossy().into_owned();
+        tools.git_upload_pack = dir.join("git-upload-pack").to_string_lossy().into_owned();
+    }
+    registry::save(Some(&path), &file).unwrap();
+
+    let sid = w
+        .start(r, &runner, &Recorder::new())
+        .expect("the push finds a receive-pack whose path has a space");
+    let quoted = |name: &str| format!("'{}'", dir.join(name).display());
+    assert!(
+        w.log()
+            .iter()
+            .any(|(_, command)| command.contains(&quoted("git-receive-pack"))),
+        "{:?}",
+        w.log()
+    );
+    // And the fetch of a bring-back: it gets as far as finding nothing changed.
+    let error = w.service.bring_back(&sid).unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(Code::SnapshotRefused),
+        "{}",
+        error.message()
+    );
+    assert!(
+        error.message().contains("no changes"),
+        "{}",
+        error.message()
+    );
+    assert!(
+        w.log()
+            .iter()
+            .any(|(_, command)| command.contains(&quoted("git-upload-pack"))),
+        "{:?}",
+        w.log()
+    );
+}
+
+#[test]
+fn a_failed_final_save_removes_the_checkout_it_would_have_orphaned() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    // The runner is removed from the registry while the work is on its way to
+    // it: the work arrives on a machine that no record names, and the final
+    // save finds no runner to put the session on.
+    let path = w.root().join(registry::FILE_NAME);
+    w.hold("mini");
+    let svc = w.service.clone();
+    let repo_path = repo.path().to_str().unwrap().to_owned();
+    let runner_id = runner.id.clone();
+    let error = std::thread::scope(|scope| {
+        let started = scope.spawn(move || {
+            svc.start(
+                StartRequest {
+                    repo_path: &repo_path,
+                    runner_id: &runner_id,
+                    launcher: "claude",
+                    permission_mode: Some("edit"),
+                    acknowledged: false,
+                    prompt: Some("Please add tests"),
+                    attempt: None,
+                },
+                &Recorder::new(),
+            )
+            .map(|started| started.session.id)
+        });
+        w.wait_held("mini");
+        registry::save(Some(&path), &RunnersFile::default()).unwrap();
+        w.release("mini");
+        started.join().unwrap()
+    })
+    .unwrap_err();
+    assert_eq!(
+        error.code(),
+        Some(Code::UnknownRunner),
+        "{}",
+        error.message()
+    );
+    let entries = |name: &str| {
+        w.runner_dir("mini")
+            .join(name)
+            .read_dir()
+            .map(|dir| dir.count())
+            .unwrap_or(0)
+    };
+    assert_eq!(entries("sessions"), 0, "the session folder was removed");
+    assert_eq!(entries("worktrees"), 0, "the checkout was removed");
+}
+
+#[test]
+fn a_start_sweeps_hidden_snapshot_refs_that_no_running_session_holds() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let head = lgit(r, &["rev-parse", "HEAD"]);
+    let stale = "refs/gitpulse/runner/r-0123456789ab/0123456789abcdef";
+    let kept_sid = "fedcba9876543210";
+    let kept = format!("refs/gitpulse/runner/{}/{kept_sid}", runner.id);
+    lgit(r, &["update-ref", stale, &head]);
+    lgit(r, &["update-ref", &kept, &head]);
+    w.inject_session(&runner.id, kept_sid, r, SessionState::Active);
+
+    w.start(r, &runner, &Recorder::new()).unwrap();
+    let refs = lgit(
+        r,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/gitpulse/runner",
+        ],
+    );
+    assert!(
+        !refs.lines().any(|l| l == stale),
+        "a ref no session holds was left behind: {refs}"
+    );
+    assert!(
+        refs.lines().any(|l| l == kept),
+        "a running session's ref was swept: {refs}"
+    );
+    assert_eq!(
+        refs.lines().count(),
+        1,
+        "the start's own ref is gone too: {refs}"
+    );
+}
+
+#[test]
+fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    // The push goes through git's own ssh transport.
+    w.start(repo.path(), &runner, &spawner).unwrap();
+    // The tab, run with every name the terminal sets on a session.
+    let tab = spawner.last();
+    let mut command = Command::new(&tab.program);
+    command.args(&tab.args);
+    for name in [
+        "GITPULSE_SESSION_TOKEN",
+        "GITPULSE_TERMINAL_SESSION",
+        "GITPULSE_RUN_ID",
+        "GITPULSE_SESSION_ID",
+        "GITPULSE_NOTIFY_SOCKET",
+        "GITPULSE_AGENT_KIND",
+    ] {
+        command.env(name, "laptop-value");
+    }
+    let out = command.output_locked().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let names = std::fs::read_to_string(w.root().join("runners/ssh.names")).unwrap_or_default();
+    assert!(
+        names.trim().is_empty(),
+        "GITPULSE_ names reached the fake ssh: {names}"
+    );
+    // The fake was reached both ways: through git and through the tab.
+    assert!(w.log().iter().any(|(_, c)| c.contains("receive-pack")));
+    assert!(w.log().iter().any(|(_, c)| c.contains("new-session")));
+}
+
+// ---------------------------------------------------------------- the real tmux
+
+/// The one test that needs a real tmux and a real shell: it starts the session
+/// under the real tmux through the fake ssh, lists it, and stops it. Run with
+/// `cargo test --features cloud-labs --lib real_tmux_round_trip -- --ignored`.
+/// With no tmux installed it fails loudly; it never passes by returning early.
+#[test]
+#[ignore = "needs a real tmux on PATH"]
+fn real_tmux_round_trip() {
+    let which = Command::new("sh")
+        .args(["-c", "command -v tmux"])
+        .output_locked()
+        .unwrap();
+    let tmux = String::from_utf8_lossy(&which.stdout).trim().to_string();
+    assert!(
+        !tmux.is_empty(),
+        "this test needs tmux installed; it was asked to run and cannot"
+    );
+    let w = World::new();
+    // The runner's tmux is the real one, on a socket directory of its own (the
+    // fake ssh exports it as TMUX_TMPDIR), so it never touches the person's own
+    // tmux server. Short, because a unix socket path is about 100 bytes.
+    let socket_dir = tempfile::Builder::new()
+        .prefix("gprt")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::write(
+        w.root().join("runners/mini/tmux-tmpdir"),
+        socket_dir.path().to_str().unwrap(),
+    )
+    .unwrap();
+    let bin = w.root().join("runners/mini/bin/tmux");
+    std::fs::remove_file(&bin).unwrap();
+    std::os::unix::fs::symlink(&tmux, &bin).unwrap();
+    // An agent that answers the probe and then stays up, so the session has
+    // something running to attach to.
+    write_exec(
+        &w.root().join("runners/mini/bin/claude"),
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo '2.1.0 (Claude Code)'; exit 0; fi\nexec sleep 120\n",
+    );
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    let tools = w.registry().runners[0].tools.clone().unwrap();
+
+    // Whatever happens next, the tmux server this test started is killed, on
+    // the socket directory this test made and no other.
+    struct KillServer {
+        ssh: PathBuf,
+        tmux: String,
+    }
+    impl Drop for KillServer {
+        fn drop(&mut self) {
+            let _ = Command::new(&self.ssh)
+                .args(["--", "mini"])
+                .arg(format!("'{}' -L gitpulse kill-server", self.tmux))
+                .output_locked();
+        }
+    }
+    let _server = KillServer {
+        ssh: w.root().join("ssh"),
+        tmux: tools.tmux.clone(),
+    };
+    let on_runner = |remote: &str| {
+        Command::new(w.root().join("ssh"))
+            .args(["--", "mini"])
+            .arg(remote)
+            .output_locked()
+            .unwrap()
+    };
+
+    // The first tab's own remote command, exactly as the app builds it: attach
+    // or create the tmux session, running start.sh in it. The one change is
+    // `-d`, because a test has no terminal to attach.
+    let first = spawner.last().args.last().cloned().unwrap();
+    assert!(first.contains("new-session -A"), "{first}");
+    let detached = first.replace("new-session -A", "new-session -A -d");
+    let started = on_runner(&detached);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(
+        listed.iter().find(|s| s.id == sid).unwrap().liveness,
+        "live",
+        "start.sh started the agent inside the real tmux session"
+    );
+
+    // A reconnect to the live session builds the attach-only command.
+    w.service.reconnect(&sid, &spawner).unwrap();
+    let later = spawner.last().args.last().cloned().unwrap();
+    assert!(
+        later.contains(&format!("attach-session -t 'gp-{sid}'")),
+        "{later}"
+    );
+
+    assert_eq!(w.service.stop(&sid).unwrap().result, "stopped");
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(
+        listed.iter().find(|s| s.id == sid).unwrap().liveness,
+        "ended"
+    );
+    assert_eq!(w.service.stop(&sid).unwrap().result, "not_running");
+    // Attaching to the ended session is an error in the tab, not a new session.
+    let reattach = on_runner(&later);
+    assert!(
+        !reattach.status.success(),
+        "attach-session must not create a session"
+    );
+}
+
+// ------------------------------------------------------------ the real sshd
+
+/// The runner feature against a real `sshd`, `git` and `tmux` in a podman
+/// container, through the real `/usr/bin/ssh` and an `ssh_config` alias: the
+/// host-key onboarding, the probe, a session in real tmux, the work brought back
+/// over real git, a stop, and a host key that then changes. Run with
+/// `scripts/real-ssh-test.sh`. Without podman it fails loudly.
+#[test]
+#[ignore = "needs podman (a started machine) and network for the first image build"]
+fn real_ssh_round_trip() {
+    use super::real_ssh_tests::{RealHost, ALIAS};
+    let host = RealHost::start();
+    let w = World::with_ssh(host.ssh_env());
+    let env = host.ssh_env();
+
+    // 1. Strict checking refuses a host nobody pinned.
+    let unknown = super::ssh::run(
+        &env,
+        &super::ssh::batch_argv(&env, ALIAS, "true").unwrap(),
+        None,
+        std::time::Duration::from_secs(30),
+        4096,
+    )
+    .unwrap()
+    .check("the first connection")
+    .unwrap_err();
+    assert_eq!(unknown.code, Code::HostKeyUnknown, "{}", unknown.message);
+
+    // 2. Declining the offered key writes nothing and registers nothing.
+    w.yes.store(false, Ordering::SeqCst);
+    let declined = w.service.add(ALIAS, Some("Container"), None);
+    assert_eq!(code_of(declined), Code::Declined);
+    assert!(pinned_files(&w).is_empty());
+    assert!(w.registry().runners.is_empty());
+    let asked = w.asked.lock().unwrap().clone();
+    let oracle = host.host_fingerprint();
+    assert!(
+        asked[0].1.contains(&oracle),
+        "the dialog must show the server's own fingerprint {oracle}: {}",
+        asked[0].1
+    );
+    w.asked.lock().unwrap().clear();
+
+    // 3. Confirming pins the key, and the probe then connects.
+    w.yes.store(true, Ordering::SeqCst);
+    let view = w
+        .service
+        .add(ALIAS, Some("Container"), None)
+        .expect("a confirmed key is pinned and the probe connects");
+    assert!(
+        view.last_probe.as_ref().is_some_and(|p| p.ready),
+        "the probe passed over real ssh: {view:?}"
+    );
+    let pinned = pinned_files(&w);
+    assert_eq!(pinned.len(), 1);
+    let line = std::fs::read_to_string(&pinned[0]).unwrap();
+    assert!(
+        line.starts_with(&format!("[127.0.0.1]:{} ssh-ed25519 ", host.port)),
+        "{line}"
+    );
+
+    // 4. A session in real tmux, started the way the tab's own command does
+    // (detached only because a test has no terminal).
+    let repo = laptop();
+    let spawner = Recorder::new();
+    let sid = w
+        .start(repo.path(), &view, &spawner)
+        .expect("the session starts");
+    let tab = spawner.last();
+    let mut args = tab.args.clone();
+    let remote = args.pop().unwrap();
+    assert!(remote.contains("new-session -A"), "{remote}");
+    args.push(remote.replace("new-session -A", "new-session -A -d"));
+    let started = Command::new(&tab.program)
+        .args(&args)
+        .output_locked()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let ready = crate::test_support::wait_until(std::time::Duration::from_secs(60), || {
+        host.exec("test -f $HOME/claude.cwd && test -f $HOME/.gitpulse-runner/sessions/*/start.sh")
+            .status
+            .success()
+    });
+    assert!(
+        ready,
+        "the agent stub never started in the real tmux session"
+    );
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(
+        listed.iter().find(|s| s.id == sid).unwrap().liveness,
+        "live"
+    );
+
+    // 5. The work comes back over real git, into quarantine.
+    let review = w.service.bring_back(&sid).expect("the work comes back");
+    let mut paths: Vec<&str> = review.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [
+            "agent-committed.txt",
+            "agent-uncommitted.txt",
+            "seed.txt",
+            "untracked/new.txt"
+        ]
+    );
+
+    // 6. Stop kills the real tmux session.
+    assert_eq!(w.service.stop(&sid).unwrap().result, "stopped");
+    let gone = host.exec("tmux -L gitpulse ls 2>&1 | grep -c gp- || true");
+    assert_eq!(String::from_utf8_lossy(&gone.stdout).trim(), "0");
+
+    // 7. A host whose key changed stays refused: no re-pinning, no connection.
+    host.rotate_host_keys();
+    let changed = w.service.probe(&view.id);
+    assert_eq!(code_of(changed), Code::HostKeyChanged);
+    assert_eq!(pinned_files(&w).len(), 1, "the old pin was left as it was");
+}
+
+// ---------------------------------------------------------------- task attempts
+
+struct MockAttempt {
+    run_id: String,
+    claimed: Mutex<Option<String>>,
+    abandoned: Mutex<Option<String>>,
+    fail_claim: AtomicBool,
+}
+
+impl super::service::AttemptLink for MockAttempt {
+    fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    fn claim(&self, session_id: &str) -> Result<(), super::error::RunnerRefusal> {
+        if self.fail_claim.load(Ordering::SeqCst) {
+            return Err(super::error::RunnerRefusal::new(
+                Code::SnapshotRefused,
+                "stale attempt revision",
+            ));
+        }
+        *self.claimed.lock().unwrap() = Some(session_id.to_string());
+        Ok(())
+    }
+
+    fn abandon(&self, reason: &str) {
+        *self.abandoned.lock().unwrap() = Some(reason.to_string());
+    }
+}
+
+#[test]
+fn attempt_link_claims_before_send_and_abandons_on_failure() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+
+    let attempt_ok = MockAttempt {
+        run_id: "run-ok".into(),
+        claimed: Mutex::new(None),
+        abandoned: Mutex::new(None),
+        fail_claim: AtomicBool::new(false),
+    };
+    let started = w
+        .service
+        .start(
+            StartRequest {
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: Some("Run task"),
+                attempt: Some(&attempt_ok),
+            },
+            &Recorder::new(),
+        )
+        .unwrap();
+    assert_eq!(
+        attempt_ok.claimed.lock().unwrap().as_deref(),
+        Some(started.session.id.as_str())
+    );
+    assert!(attempt_ok.abandoned.lock().unwrap().is_none());
+
+    let attempt_refused = MockAttempt {
+        run_id: "run-refused".into(),
+        claimed: Mutex::new(None),
+        abandoned: Mutex::new(None),
+        fail_claim: AtomicBool::new(true),
+    };
+    let before = w.log().len();
+    let err = w
+        .service
+        .start(
+            StartRequest {
+                repo_path: repo_text(&repo),
+                runner_id: &runner.id,
+                launcher: "claude",
+                permission_mode: Some("edit"),
+                acknowledged: false,
+                prompt: Some("Run task"),
+                attempt: Some(&attempt_refused),
+            },
+            &Recorder::new(),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), Some(Code::SnapshotRefused));
+    assert_eq!(w.log().len(), before, "claim failure opens no connection");
+    assert!(attempt_refused.abandoned.lock().unwrap().is_some());
+}
+
+// ---------------------------------------------------------------- liveness and races
+
+/// The first tab creates the tmux session, so a session is on file before the
+/// runner lists it; and a runner can answer "no server running" for a server
+/// that still runs (its socket directory was cleaned). Neither is proof that
+/// the session is over: one look never ends it, only misses repeated after the
+/// start's grace period do.
+#[test]
+fn a_session_the_runner_does_not_list_yet_is_not_ended_by_one_look() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "abababababababab";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+    let liveness = |w: &World| {
+        w.service
+            .sessions(None)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == sid)
+            .expect("listed")
+            .liveness
+    };
+    for _ in 0..3 {
+        assert_eq!(liveness(&w), "unknown", "not listed is not over");
+    }
+    assert_ne!(w.session_state(sid), Some(SessionState::Ended));
+    // Past the grace period, misses a minute apart do end it.
+    w.advance(5 * 60_000);
+    for _ in 0..3 {
+        w.advance(60_000);
+        let _ = liveness(&w);
+    }
+    assert_eq!(w.session_state(sid), Some(SessionState::Ended));
+    assert_eq!(liveness(&w), "ended");
+}
+
+/// A stop that arrives before the first tab has created the tmux session
+/// leaves `StopPending`, and the tick keeps retrying until it stops it.
+#[test]
+fn stop_pending_retries_stopping_a_session_the_runner_has_not_started_yet() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "cdcdcdcdcdcdcdcd";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::StopPending);
+    w.service.tick_once();
+    assert_ne!(
+        w.session_state(sid),
+        Some(SessionState::Ended),
+        "a kill that found nothing yet is not an end"
+    );
+    w.make_live("mini", sid);
+    w.service.tick_once();
+    assert!(
+        !w.is_live("mini", sid),
+        "the stop_pending session was stopped once it appeared"
+    );
+}
+
+/// The same, but its tab did make the session before the start died: the
+/// runner lists it, which is the proof the first tab would have given.
+#[test]
+fn a_start_that_died_after_its_tab_opened_is_found_running() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = "fefefefefefefefe";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Starting);
+    w.make_live("mini", sid);
+    w.advance(5 * 60_000);
+    w.service.tick_once();
+    assert_eq!(w.session_state(sid), Some(SessionState::Active));
+    assert!(
+        w.is_live("mini", sid),
+        "nothing was paused, so nothing was stopped"
+    );
+}
+
+#[test]
+fn explicit_host_public_key_pins_to_gitpulse_known_hosts_and_refuses_bad_keys() {
+    let w = World::new();
+    // Invalid or explicitly empty/whitespace host keys are refused before any ssh call.
+    for invalid in ["", "   ", "not-a-valid-key"] {
+        let bad = w.service.add("mini", Some("Bad"), Some(invalid));
+        assert_eq!(code_of(bad), Code::HostKeyUnknown, "{invalid:?}");
+    }
+    assert!(w.log().is_empty());
+
+    // Valid pinned host key writes a private 0600 GitPulse-owned known_hosts file
+    // and passes UserKnownHostsFile="<path>" to ssh.
+    let view = w
+        .service
+        .add(
+            "mini",
+            Some("Pinned mini"),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexamplekey12345"),
+        )
+        .expect("pinned host key succeeds");
+    let stored = &w.registry().runners[0];
+    let kh_path = stored
+        .ssh
+        .known_hosts_file
+        .as_deref()
+        .expect("pinned known_hosts recorded");
+    let kh_text = std::fs::read_to_string(kh_path).unwrap();
+    assert!(
+        kh_text.contains("mini.test ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexamplekey12345"),
+        "{kh_text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(kh_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Removing the runner deletes its GitPulse-owned known_hosts file too.
+    w.service.remove(&view.id).unwrap();
+    assert!(!Path::new(kh_path).exists());
+}
+
+const HOST_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHbDeR2z+y4DUQtPIqFQw7KpScT6ldoCgPKLYqRmpXJt";
+const HOST_KEY_FINGERPRINT: &str = "SHA256:1du51XbS2iM93jG0GybHe/gSsXwq0auILyUfZ0dzeSg";
+const OTHER_HOST_KEY: &str =
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINO433JTa7WVDnZXmYOdA2EWsfSTN2Wh5VXySDKppUMC";
+
+fn pinned_files(w: &World) -> Vec<PathBuf> {
+    std::fs::read_dir(w.root().join("runner-known-hosts"))
+        .map(|d| d.map(|e| e.unwrap().path()).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_fresh_host_is_refused_until_its_scanned_key_is_confirmed() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    w.yes.store(true, Ordering::SeqCst);
+    let view = w
+        .service
+        .add("mini", Some("Mac mini"), None)
+        .expect("the key is confirmed, pinned, and the probe then connects");
+    let asked = w.asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 2, "the key, then the runner: {asked:?}");
+    assert_eq!(asked[0].0, "Trust this host key?");
+    assert!(asked[0].1.contains(HOST_KEY_FINGERPRINT), "{}", asked[0].1);
+    assert_eq!(asked[1].0, "Add a remote runner?");
+    let stored = &w.registry().runners[0];
+    let kh = stored.ssh.known_hosts_file.as_deref().expect("pinned");
+    assert_eq!(
+        std::fs::read_to_string(kh).unwrap(),
+        format!("mini.test {HOST_KEY}\n")
+    );
+    assert!(
+        view.last_probe.as_ref().is_some_and(|p| p.ready),
+        "the probe ran over the pinned key"
+    );
+    assert_eq!(w.keyscans().len(), 1);
+}
+
+#[test]
+fn a_declined_host_key_writes_nothing() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    w.yes.store(false, Ordering::SeqCst);
+    let err = w.service.add("mini", Some("Mac mini"), None);
+    assert_eq!(code_of(err), Code::Declined);
+    assert!(pinned_files(&w).is_empty(), "{:?}", pinned_files(&w));
+    assert!(w.registry().runners.is_empty());
+    assert_eq!(w.asked.lock().unwrap().len(), 1, "only the key was asked");
+}
+
+#[test]
+fn a_scan_that_finds_no_key_pins_nothing_and_asks_nothing() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    std::fs::write(w.root().join("runners/mini/keyscan-fail"), "").unwrap();
+    let err = w.service.add("mini", Some("Mac mini"), None);
+    assert_eq!(code_of(err), Code::HostKeyUnknown);
+    assert!(pinned_files(&w).is_empty());
+    assert!(w.asked.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_key_that_differs_from_one_on_record_is_refused_without_asking() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    // A runner already pinned to this host under another alias, with the old key.
+    w.service
+        .add("mini", Some("Old"), Some(OTHER_HOST_KEY))
+        .expect_err("the fake host refuses a key that is not its own");
+    let kh_dir = w.root().join("runner-known-hosts");
+    std::fs::create_dir_all(&kh_dir).unwrap();
+    std::fs::write(
+        kh_dir.join("r-0123456789ab.known_hosts"),
+        format!("mini.test {OTHER_HOST_KEY}\n"),
+    )
+    .unwrap();
+    let mut file = w.registry();
+    let runner = Runner {
+        id: "r-0123456789ab".into(),
+        alias: "other".into(),
+        label: "other".into(),
+        added_at: 1,
+        origin: Origin::User,
+        ssh: SshRef {
+            config: Some("user".into()),
+            config_file: None,
+            known_hosts_file: kh_dir
+                .join("r-0123456789ab.known_hosts")
+                .to_str()
+                .map(str::to_string),
+        },
+        target: "fake@mini.test:22".into(),
+        provisioner: None,
+        last_probe: None,
+        tools: None,
+        last_used_at: None,
+        sessions: Vec::new(),
+    };
+    file.runners.push(runner);
+    registry::save(Some(&w.root().join(registry::FILE_NAME)), &file).unwrap();
+    w.asked.lock().unwrap().clear();
+    let before = pinned_files(&w).len();
+    let err = w.service.add("mini", Some("Mac mini"), None);
+    assert_eq!(code_of(err), Code::HostKeyChanged);
+    assert_eq!(pinned_files(&w).len(), before, "nothing new was written");
+    assert!(
+        w.asked.lock().unwrap().is_empty(),
+        "a changed key is never offered"
+    );
+}
+
+#[test]
+fn a_host_whose_key_changed_after_pinning_stays_refused() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    let view = w.add();
+    w.host_key("mini", OTHER_HOST_KEY);
+    let err = w.service.probe(&view.id);
+    assert_eq!(code_of(err), Code::HostKeyChanged);
+}
+
+#[test]
+fn explicit_host_public_key_pins_under_application_support_space_path() {
+    let tmp = TempDir::new().unwrap();
+    let app_support = tmp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("Application Support/GitPulse");
+    std::fs::create_dir_all(&app_support).unwrap();
+    let runners_dir = tmp.path().canonicalize().unwrap().join("runners");
+    let fake_ssh = tmp.path().canonicalize().unwrap().join("ssh");
+    write_exec(&fake_ssh, FAKE_SSH);
+    let mini_dir = runners_dir.join("mini");
+    write_exec(&mini_dir.join("bin/tmux"), FAKE_TMUX);
+    write_exec(&mini_dir.join("bin/claude"), FAKE_CLAUDE);
+    write_exec(&mini_dir.join("bin/df"), FAKE_DF);
+    write_exec(&mini_dir.join("bin/login-shell"), FAKE_LOGIN_SHELL);
+    std::fs::create_dir_all(mini_dir.join("home")).unwrap();
+
+    let service = RunnerService::new(Deps {
+        state_path: Some(app_support.join(registry::FILE_NAME)),
+        ssh: SshEnv {
+            ssh: fake_ssh,
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| NOW_MS),
+        max_bundle_bytes: super::service::MAX_BUNDLE_BYTES,
+        provisioner: None,
+    });
+    let tools_path = app_support.join("tools.json");
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env_owned(serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_path)
+        .invalidating(crate::tool_config::invalidate_cache);
+
+    let view = service
+        .add(
+            "mini",
+            Some("Mac mini"),
+            Some("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexamplekey12345"),
+        )
+        .expect("pinning under Application Support path succeeds");
+    let file = registry::load(Some(&app_support.join(registry::FILE_NAME))).unwrap();
+    let kh_path = file
+        .runners
+        .iter()
+        .find(|r| r.id == view.id)
+        .unwrap()
+        .ssh
+        .known_hosts_file
+        .as_deref()
+        .unwrap();
+    assert!(
+        kh_path.contains("Application Support/GitPulse/runner-known-hosts/"),
+        "{kh_path}"
+    );
+
+    let env = SshEnv {
+        ssh: PathBuf::from(super::ssh::SSH_PATH),
+        config_file: Some(PathBuf::from("/dev/null")),
+        known_hosts_file: Some(PathBuf::from(kh_path)),
+        control_dir: None,
+    };
+    let argv = super::ssh::config_argv(&env, "mini").unwrap();
+    assert!(
+        argv.contains(&format!("UserKnownHostsFile=\"{kh_path}\"")),
+        "{argv:?}"
+    );
+    let git_cmd = super::ssh::git_ssh_command_scrubbing(&env, &[]).unwrap();
+    assert!(
+        git_cmd.contains(&format!("'UserKnownHostsFile=\"{kh_path}\"'")),
+        "{git_cmd}"
+    );
+
+    #[cfg(unix)]
+    if Path::new(super::ssh::SSH_PATH).is_file() {
+        let out = Command::new(super::ssh::SSH_PATH)
+            .args(&argv)
+            .output_locked()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim() == format!("userknownhostsfile {kh_path}")),
+            "expected unsplit Application Support known_hosts path:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn remove_refuses_provisioned_cloud_vm_without_teardown() {
+    let w = World::new();
+    let state_path = w.root().join(registry::FILE_NAME);
+    let vm_id = "r-deadbeef0001";
+    let file = RunnersFile {
+        version: registry::VERSION,
+        runners: vec![Runner {
+            id: vm_id.into(),
+            alias: "cloud-vm-1".into(),
+            label: "Cloud VM 1".into(),
+            added_at: NOW_MS,
+            origin: Origin::Provisioned,
+            ssh: SshRef {
+                config: None,
+                config_file: Some(
+                    w.root()
+                        .join("runner-ssh-configs/cloud-vm-1")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                known_hosts_file: Some(
+                    w.root()
+                        .join("runner-known-hosts/cloud-vm-1")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            },
+            target: "runner@10.0.0.9:22".into(),
+            provisioner: Some(registry::ProvisionerRecord {
+                kind: "ephemeral_cloud".into(),
+                resource_id: "vm-res-1".into(),
+                created_at: NOW_MS,
+                idle_destroy_after_s: 3600,
+                hourly_cost_cents: Some(12),
+                region: Some("us-east".into()),
+                size: Some("small".into()),
+            }),
+            last_probe: None,
+            tools: None,
+            last_used_at: None,
+            sessions: Vec::new(),
+        }],
+        provision_budget: None,
+    };
+    registry::save(Some(&state_path), &file).unwrap();
+
+    let err = w
+        .service
+        .remove(vm_id)
+        .expect_err("remove must reject Origin::Provisioned");
+    assert_eq!(err.code(), Some(Code::InvalidConfig));
+    assert!(
+        err.message().contains("teardown_vm"),
+        "expected teardown_vm guidance, got: {}",
+        err.message()
+    );
+    assert!(
+        w.asked.lock().unwrap().is_empty(),
+        "must fail before confirm dialog"
+    );
+    let after = registry::load(Some(&state_path)).unwrap();
+    assert_eq!(
+        after.runners.len(),
+        1,
+        "provisioned runner must remain tracked"
+    );
+    assert_eq!(after.runners[0].id, vm_id);
+}

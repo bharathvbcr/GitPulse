@@ -1,0 +1,21 @@
+#!/bin/sh
+# Test double for the `claude` agent CLI. Used only by the runner tests.
+#
+# `--version` answers the probe. Otherwise it records what it was started with
+# ($HOME/claude.argv, one argument per line, and $HOME/claude.cwd), then does
+# what an agent does in a checkout: commits one change and leaves one
+# uncommitted.
+
+if [ "$1" = "--version" ]; then
+  echo "2.1.0 (Claude Code)"
+  exit 0
+fi
+
+printf '%s\n' "$@" > "$HOME/claude.argv"
+pwd > "$HOME/claude.cwd"
+
+echo "agent work" > agent-committed.txt
+git add agent-committed.txt
+git -c user.name=Agent -c user.email=agent@example.com -c commit.gpgsign=false commit -q -m "agent commit"
+echo "work in progress" > agent-uncommitted.txt
+exit 0

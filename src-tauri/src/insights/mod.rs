@@ -9,6 +9,7 @@
 mod app_facets;
 pub mod claims;
 mod collision_memo;
+pub mod spend;
 mod entity_collision;
 #[cfg(test)]
 mod head_divergence_tests;
