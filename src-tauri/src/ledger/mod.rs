@@ -39,6 +39,7 @@ pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
 pub mod redact;
+pub mod transcript_fts;
 
 #[cfg(test)]
 pub(crate) use anchor::forget as forget_identity_state;
