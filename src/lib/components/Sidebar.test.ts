@@ -374,12 +374,12 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte")');
     expect(source).not.toContain('from "./files/ExplorerRail.svelte"');
     expect(source).toContain("load={loadSidebarExplorer}");
-    // Explicit user control over where clicked files open (Code | Tab | Split) + 1-click Dock in Terminal
-    expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-target-code"');
-    expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-target-tab"');
-    expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-target-split"');
+    // Explicit user control over where clicked files open (Auto | Code | Tab |
+    // Split), through the shared control (ExplorerOpenTarget.test.ts renders it
+    // and holds its markup), plus 1-click "Move Explorer to the dock".
+    expect(explorerPaneSource).toContain('testidPrefix: "sidebar-explorer"');
+    expect(explorerPaneSource).toContain('const OPEN_TARGETS = ["auto", "code", "tab", "split"] as const;');
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-dock-terminal"');
-    expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-target-auto"');
     // Routing goes through the one shared resolver, `resolveFileOpen` (which
     // lets a double-click follow its own clicks), unit-tested in
     // layoutStore.test. "Auto" needs the last-used surface and the dock's state.
@@ -388,8 +388,16 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).not.toMatch(/altKey \? "split"|metaOrCtrlKey \? /);
     // A double-click (onPinFile) asks to keep the file's tab.
     expect(explorerPaneSource).toContain("onPinFile={(path) => void handleOpenFile(path, null, null, true)}");
+    // Moving the tree to the dock moves it: one file tree per checkout, so
+    // the sidebar goes back to Git rather than keep a second copy.
     expect(explorerPaneSource).toContain("terminalExplorerSidebar.setOpen(true)");
-    expect(explorerPaneSource).toContain("terminalExplorerSidebar.setOpen(false)");
+    expect(explorerPaneSource).toContain('sidebarNavStore.setView("git")');
+    // ...and hands the dock the checkout it moved, so the dock shows that tree.
+    expect(explorerPaneSource).toContain("requestDockExplorer(effectiveRepoPath);");
+    // A focus request made while this lazy pane was loading is still answered.
+    expect(explorerPaneSource).toContain("isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1");
+    // The dock hands focus to this tree rather than open a second one.
+    expect(explorerPaneSource).toContain("$sidebarExplorerFocusRequest");
     expect(explorerPaneSource).toContain("new AbortController()");
     expect(explorerPaneSource).toContain("TERMINAL_SESSION_CANCELED");
     // Staged & unstaged file rows can also be dragged directly into terminal panes

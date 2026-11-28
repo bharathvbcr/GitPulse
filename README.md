@@ -193,7 +193,7 @@ file; Overview embeds branch stack hierarchy. **Fleet** compares repositories ac
   redacted secrets scanning (in-process by default, Kingfisher as the deep scan) that locates each finding against Git, storage
   cleanup previews, and Pulse activity summaries distinguish results from scans that did not run.
   Capped results identify their limits.
-- **Work from the desktop.** Native menus, a command palette (`⌘K`), the Dock (shell, agents, files and console)
+- **Work from the desktop.** Native menus, a command palette (`⌘K`), the Dock (Shell, Agents and Console, with the Explorer beside Shell)
   with expanded view isolation, WebGL context caching, DEC 2026 frame synchronization, and configurable bell prompts that reports what each session is running, reflog recovery (`reset --keep`), GitHub pull
   request actions (review, comment, approve, merge pinned to viewed commit), colour-coded repository
   tabs and collapsible inactive groups that survive a restart, and an optional macOS menu-bar status popover keep

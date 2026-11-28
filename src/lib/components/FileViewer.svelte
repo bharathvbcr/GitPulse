@@ -80,7 +80,8 @@
   import { explorerLens, setEditorLens, toggleBlameLens } from "../files/explorerLens";
   import { htmlViewModeRequest, matchHtmlViewMode } from "../files/htmlPreview";
   import { matchSvgViewMode, svgViewModeRequest } from "../files/svgPreview";
-  import { sidebarExplorerDocked } from "../sidebar/layoutStore";
+  import { dockExplorerRepos, sidebarExplorerDocked } from "../sidebar/layoutStore";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import MediaViewer from "./files/MediaViewer.svelte";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
   import LivePulseDashboard from "./files/LivePulseDashboard.svelte";
@@ -164,7 +165,18 @@
    * different base than the draft. `actual` is the version Overwrite saves over.
    */
   let activeConflict = $derived(documentConflict(activeDoc));
-  const outerExplorerDocked = $derived($sidebarExplorerDocked);
+  // One file tree per checkout, sidebar > dock > page. This page's rail always
+  // shows the current repository (its ExplorerRail takes no repoPath). The
+  // sidebar's Explorer shows that same checkout, so "the sidebar shows its
+  // Explorer" is exactly "the sidebar shows this tree"; a dock rail counts only
+  // when it shows this checkout (a dock tab in another worktree does not).
+  const dockShowsThisTree = $derived(
+    Boolean($currentRepoPath) &&
+      $dockExplorerRepos.some((checkout) =>
+        sameRepo(checkout, $currentRepoPath as string, { caseInsensitive: isCaseInsensitiveFs() }),
+      ),
+  );
+  const outerExplorerDocked = $derived($sidebarExplorerDocked || dockShowsThisTree);
   let explorerForcedWithOuterSidebar = $state(false);
   $effect(() => {
     if (!outerExplorerDocked) {

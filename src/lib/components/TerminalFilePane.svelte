@@ -445,6 +445,15 @@
     }
   }
 
+  /**
+   * A file tree outside this pane just came on screen for this checkout (the
+   * dock's Explorer opened): fold this pane's own rail, so one tree shows.
+   */
+  export function yieldExplorer(): void {
+    explorerTouchedByUser = false;
+    if (explorerOpen) explorerOpen = false;
+  }
+
   export function setViewMode(mode: "code" | "diff") {
     viewMode = mode;
     if (mode === "diff" && filePath) {

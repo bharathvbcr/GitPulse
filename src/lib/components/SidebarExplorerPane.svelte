@@ -1,14 +1,16 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
-  import { Columns2, FileCode, FileText, Maximize2, SquareTerminal, Sparkles } from "@lucide/svelte";
+  import { onDestroy, tick } from "svelte";
+  import { Maximize2, SquareTerminal } from "@lucide/svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { requestPin } from "../files/pinRequests";
   import { requestReveal, treeRevealRequest } from "../files/revealRequests";
   import {
+    isFreshExplorerRequest,
+    requestDockExplorer,
     resolveFileOpen,
+    sidebarExplorerFocusRequest,
     sidebarNavStore,
-    type SidebarFileOpenTarget,
     type SidebarLastOpen,
   } from "../sidebar/layoutStore";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
@@ -29,7 +31,7 @@
   const effectiveRepoPath = $derived(repoPath ?? $currentRepoPath);
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   const openTarget = $derived($sidebarNavStore.openTarget);
-  const dockedInTerminal = $derived($terminalExplorerSidebar.open && $repoStore.terminalOpen);
+  const OPEN_TARGETS = ["auto", "code", "tab", "split"] as const;
   let lastClickMods = { altKey: false, metaOrCtrlKey: false };
   /** Where the last click on a file sent it; a double-click follows it (`resolveFileOpen`). */
   let lastOpen: SidebarLastOpen | null = null;
@@ -40,24 +42,40 @@
     inflightOpen = null;
   });
 
-  function setTarget(target: SidebarFileOpenTarget) {
-    sidebarNavStore.setOpenTarget(target);
-  }
-
   /** The full Explorer page, through the page owner every Explorer entry uses. */
   function openExplorerPage() {
     repoStore.setActiveTab("code", "explorer");
   }
 
-  function dockExplorerInTerminal() {
+  /**
+   * Moves the tree to the dock rather than copying it there: one file tree per
+   * checkout, so the dock's Explorer opens and the sidebar goes back to Git.
+   */
+  function moveExplorerToDock() {
     if (!effectiveRepoPath) return;
-    if (dockedInTerminal) {
-      terminalExplorerSidebar.setOpen(false);
-      return;
-    }
+    requestDockExplorer(effectiveRepoPath);
     terminalExplorerSidebar.setOpen(true);
     repoStore.setTerminalOpen(true);
+    sidebarNavStore.setView("git");
   }
+
+  let paneEl = $state<HTMLDivElement | null>(null);
+  /**
+   * The request number already answered. A request made while this pane was
+   * still loading (the dock asked a moment before the lazy chunk arrived) is
+   * still answered on mount; an old one is not.
+   */
+  let answeredFocus = isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1 : $sidebarExplorerFocusRequest.n;
+  $effect(() => {
+    const request = $sidebarExplorerFocusRequest.n;
+    if (request === answeredFocus || request === 0) return;
+    answeredFocus = request;
+    void tick().then(() => {
+      paneEl
+        ?.querySelector<HTMLElement>('[role="treeitem"][tabindex="0"], [role="tree"], [role="treeitem"], input')
+        ?.focus({ preventScroll: true });
+    });
+  });
 
   async function handleOpenFile(
     path: string,
@@ -129,6 +147,7 @@
      and every row and button inside keeps its own keyboard handling. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
+  bind:this={paneEl}
   class="flex-1 min-h-0 flex flex-col overflow-hidden"
   data-testid="sidebar-explorer-pane"
   ondblclick={(event) => {
@@ -141,91 +160,6 @@
     };
   }}
 >
-  <div class="px-3 pt-1.5 pb-1 shrink-0 flex items-center justify-between gap-1.5 select-none">
-    <div
-      class="inline-flex flex-1 min-w-0 items-center gap-0.5 p-0.5 rounded-lg bg-surface border border-border/65"
-      role="group"
-      aria-label="Open clicked files in"
-    >
-      <button
-        type="button"
-        data-testid="sidebar-explorer-target-auto"
-        aria-pressed={openTarget === "auto"}
-        class="inline-flex flex-1 justify-center items-center gap-1 px-1.5 py-0.5 rounded text-micro transition-colors {openTarget === 'auto'
-          ? 'bg-accent/15 text-accent font-medium'
-          : 'text-textMuted hover:text-textPrimary'}"
-        title="Open clicked files beside the terminal when it was the last thing you used, otherwise in Code view"
-        onclick={() => setTarget("auto")}
-      >
-        <Sparkles size={11} class="shrink-0" />
-        <span>Auto</span>
-      </button>
-      <button
-        type="button"
-        data-testid="sidebar-explorer-target-code"
-        aria-pressed={openTarget === "code"}
-        class="inline-flex flex-1 justify-center items-center gap-1 px-1.5 py-0.5 rounded text-micro transition-colors {openTarget === 'code'
-          ? 'bg-accent/15 text-accent font-medium'
-          : 'text-textMuted hover:text-textPrimary'}"
-        title="Open clicked files in Code view · Alt+Click opens in terminal split"
-        onclick={() => setTarget("code")}
-      >
-        <FileCode size={11} class="shrink-0" />
-        <span>Code</span>
-      </button>
-      <button
-        type="button"
-        data-testid="sidebar-explorer-target-tab"
-        aria-pressed={openTarget === "tab"}
-        class="inline-flex flex-1 justify-center items-center gap-1 px-1.5 py-0.5 rounded text-micro transition-colors {openTarget === 'tab'
-          ? 'bg-accent/15 text-accent font-medium'
-          : 'text-textMuted hover:text-textPrimary'}"
-        title={`Open clicked files in a standalone terminal Files tab · ${codeViewClick} opens in Code view`}
-        onclick={() => setTarget("tab")}
-      >
-        <FileText size={11} class="shrink-0" />
-        <span>Tab</span>
-      </button>
-      <button
-        type="button"
-        data-testid="sidebar-explorer-target-split"
-        aria-pressed={openTarget === "split"}
-        class="inline-flex flex-1 justify-center items-center gap-1 px-1.5 py-0.5 rounded text-micro transition-colors {openTarget === 'split'
-          ? 'bg-accent/15 text-accent font-medium'
-          : 'text-textMuted hover:text-textPrimary'}"
-        title={`Open clicked files side-by-side in terminal split · ${codeViewClick} opens in Code view`}
-        onclick={() => setTarget("split")}
-      >
-        <Columns2 size={11} class="shrink-0" />
-        <span>Split</span>
-      </button>
-    </div>
-    <button
-      type="button"
-      class="gp-icon-btn shrink-0 hover:text-accent"
-      data-size="sm"
-      data-testid="sidebar-explorer-open-page"
-      aria-label="Open the Explorer page"
-      title="Open the Explorer page · or double-click empty space in this pane"
-      onclick={openExplorerPage}
-    >
-      <Maximize2 size={13} />
-    </button>
-    <button
-      type="button"
-      class="gp-icon-btn shrink-0 {dockedInTerminal ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
-      data-size="sm"
-      data-testid="sidebar-explorer-dock-terminal"
-      aria-label={dockedInTerminal ? "Hide Explorer in terminal sidebar" : "Show Explorer in terminal sidebar"}
-      aria-pressed={dockedInTerminal}
-      disabled={!effectiveRepoPath}
-      title={dockedInTerminal ? "Hide docked Explorer sidebar inside the terminal" : "Show docked Explorer sidebar inside the terminal"}
-      onclick={dockExplorerInTerminal}
-    >
-      <SquareTerminal size={13} />
-    </button>
-  </div>
-
   <div class="flex-1 min-h-0 overflow-hidden">
     <ExplorerRail
       repoPath={effectiveRepoPath}
@@ -234,6 +168,42 @@
       onSelectFile={(path) => void handleOpenFile(path, null, null)}
       onPinFile={(path) => void handleOpenFile(path, null, null, true)}
       onSelectMatch={(path, line, col) => void handleOpenFile(path, line, col)}
-    />
+      openTarget={{
+        testidPrefix: "sidebar-explorer",
+        targets: OPEN_TARGETS,
+        titles: {
+          auto: "Open clicked files beside the terminal when it was the last thing you used, otherwise in Code view",
+          code: "Open clicked files in Code view · Alt+Click opens in terminal split",
+          tab: `Open clicked files in a standalone terminal Files tab · ${codeViewClick} opens in Code view`,
+          split: `Open clicked files side-by-side in terminal split · ${codeViewClick} opens in Code view`,
+        },
+      }}
+    >
+      {#snippet headerActions()}
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          data-size="sm"
+          data-testid="sidebar-explorer-open-page"
+          aria-label="Open the Explorer page"
+          title="Open the Explorer page · or double-click empty space in this pane"
+          onclick={openExplorerPage}
+        >
+          <Maximize2 size={13} />
+        </button>
+        <button
+          type="button"
+          class="gp-icon-btn shrink-0"
+          data-size="sm"
+          data-testid="sidebar-explorer-dock-terminal"
+          aria-label="Move Explorer to the dock"
+          disabled={!effectiveRepoPath}
+          title="Move the Explorer beside your terminal sessions; the sidebar goes back to Git"
+          onclick={moveExplorerToDock}
+        >
+          <SquareTerminal size={13} />
+        </button>
+      {/snippet}
+    </ExplorerRail>
   </div>
 </div>

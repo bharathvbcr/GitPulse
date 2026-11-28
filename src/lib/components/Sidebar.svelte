@@ -242,6 +242,7 @@
     if (sidebarView === "files") explorerMounted = true;
     setSidebarExplorerDocked(
       Boolean($currentRepoPath && !overlay && !collapsed && sidebarView === "files"),
+      $currentRepoPath ?? null,
     );
   });
 

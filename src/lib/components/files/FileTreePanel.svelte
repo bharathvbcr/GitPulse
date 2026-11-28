@@ -97,6 +97,8 @@
     contentQuery = $bindable(""),
     onContentSubmit,
     contents,
+    headerActions,
+    toolbarRow,
   }: {
     /** Optional checkout path override (e.g. a hosted worktree's `TerminalFilePane`). */
     repoPath?: string | null;
@@ -116,6 +118,10 @@
     onContentSubmit?: () => void;
     /** The content-search results, shown in place of the tree in Contents mode. */
     contents?: Snippet;
+    /** The host's own buttons (open page, move, close), after the tree's at the end of the title row. */
+    headerActions?: Snippet;
+    /** A host row (the shared "Open in" control) drawn on its own line above the filter. */
+    toolbarRow?: Snippet;
   } = $props();
 
   const EMPTY_STATUSES: readonly FileStatus[] = [];
@@ -1059,7 +1065,7 @@
 
 </script>
 
-<div class="flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none">
+<div class="@container flex flex-col h-full font-sans text-xs min-h-0 overflow-hidden select-none">
   <!--
     Explorer chrome.
 
@@ -1070,12 +1076,20 @@
     rows plus a shelf that opens on request. The shelf cannot hide an active
     filter: `filtersOpen` is the toggle OR'd with "a filter is actually
     applied", so a narrowed listing always shows what narrowed it.
+
+    A host that routes clicks (the sidebar, the dock) adds its buttons to the
+    title row and its "Open in" control as a row of its own above the filter,
+    so the tree's chrome is the same everywhere and nothing shares a line it
+    does not fit on.
   -->
-  <div class="relative shrink-0 h-9" data-tip-place="above">
-    <div bind:this={explorerChrome} class="gp-header-scroll h-full">
-      <div class="flex items-center justify-between gap-1 px-2.5 h-9 min-w-max w-full">
+  <div class="relative shrink-0" data-tip-place="above">
+    <div bind:this={explorerChrome} class="gp-header-scroll">
+      <!-- Wraps rather than scrolls: in a narrow rail (the dock's goes down to
+           180px) with a host's buttons added, the buttons drop to a second
+           line instead of hiding behind a scroll arrow. -->
+      <div class="flex flex-wrap items-center justify-between gap-x-1 gap-y-0.5 px-2.5 py-1 min-h-9 w-full" data-explorer-title-row>
     <div class="flex items-baseline gap-1.5 min-w-0">
-      <span class="gp-label">Explorer</span>
+      <span class="gp-label @max-[15rem]:sr-only">Explorer</span>
       <span
         class="text-micro tabular-nums font-mono {filterTruncated ? 'text-warn' : 'text-textMuted'}"
         title={filterTruncated
@@ -1087,7 +1101,7 @@
           >{/if}
       </span>
     </div>
-    <div class="flex items-center gap-0.5 shrink-0">
+    <div class="flex flex-wrap items-center justify-end gap-0.5 min-w-0 ml-auto">
       <button
         type="button"
         onclick={() => createNewFile("")}
@@ -1130,6 +1144,10 @@
       >
         <SlidersHorizontal size={13} />
       </button>
+      {#if headerActions}
+        <span class="mx-0.5 h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
+        {@render headerActions()}
+      {/if}
     </div>
       </div>
     </div>
@@ -1137,6 +1155,11 @@
   </div>
 
   <div class="px-2 pt-2 pb-1.5 shrink-0 max-h-[min(16rem,45%)] overflow-y-auto overscroll-contain space-y-1.5">
+    {#if toolbarRow}
+      <div class="pb-0.5" data-explorer-toolbar-row>
+        {@render toolbarRow()}
+      </div>
+    {/if}
     <!-- The pill is the field: its edge carries focus, the input inside it
          draws none. The clear button sits over the text's right end so the
          pill keeps one height whether or not there is a query. The contents
@@ -1206,14 +1229,15 @@
     {/if}
 
     <!--
-      Status scopes. Wordless in the rail: a coloured dot plus its count fits
-      four scopes inside 288px, which the old "Untracked (2)" labels did not —
-      they overflowed, and the overflow had no scrollbar to advertise itself.
-      The name still reaches keyboard and screen-reader users through the
-      accessible label, and the mouse through the tooltip.
+      Status scopes. Each chip is as wide as its content and the row wraps,
+      so four scopes never squeeze into one line and none is clipped (they
+      used to stretch with flex-1 and truncate). The word joins the mark and
+      count once the rail is wide enough to give it room; below that the name
+      still reaches keyboard and screen-reader users through the accessible
+      label, and the mouse through the tooltip.
     -->
     {#if anyChanges && !contentMode}
-      <div class="flex items-center gap-1" role="group" aria-label="Filter by working-tree status">
+      <div class="flex flex-wrap items-center gap-1" role="group" aria-label="Filter by working-tree status">
         <button
           type="button"
           onclick={() => (statusFilter = "all")}
@@ -1232,7 +1256,7 @@
               aria-pressed={statusFilter === scope.id}
               aria-label="{scope.label} ({count})"
               title="{scope.label} ({count})"
-              class="gp-chip min-w-0 flex-1 gap-1 font-mono {statusFilter === scope.id
+              class="gp-chip shrink-0 gap-1 font-mono {statusFilter === scope.id
                 ? 'font-semibold ring-1 ring-inset ring-current'
                 : ''}"
               data-tone={scope.tone}
@@ -1240,6 +1264,7 @@
             >
               <span class="font-semibold" aria-hidden="true">{scope.mark}</span>
               <span class="tabular-nums">{count}</span>
+              <span class="font-sans @max-[16rem]:hidden" aria-hidden="true">{scope.label}</span>
             </button>
           {/if}
         {/each}

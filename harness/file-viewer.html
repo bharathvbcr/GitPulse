@@ -547,6 +547,23 @@ const type = async value => { const area = textarea(); area.value = value; area.
   showToggle()?.click(); await tick();
   await until(() => Boolean(rail()), "Explorer column restores cleanly when Sidebar returns to Git");
 
+  // --- A dock rail on this checkout suppresses the page's rail too (sidebar > dock > page) ---
+  {
+    const { setDockExplorerShown } = await import("../src/lib/sidebar/layoutStore.ts");
+    const dockPanel = Symbol("harness-dock-rail");
+    const here = get(repoStore).currentPath;
+    check("(setup) the page's Explorer column is showing before the dock rail opens", () => Boolean(rail()) && Boolean(here));
+    setDockExplorerShown(dockPanel, `${here}/.claude/worktrees/elsewhere`); await tick(); await wait(80);
+    check("a dock rail on another worktree leaves this page's Explorer column alone", () => Boolean(rail()));
+    setDockExplorerShown(dockPanel, `${here}/`); await tick();
+    await until(() => !rail(), "the page's Explorer column yields to a dock rail on the same checkout (trailing slash and all)");
+    check("when the dock's Explorer shows this checkout, the page hides its duplicate column and offers Show Explorer", () => !rail() && Boolean(showToggle()));
+    setDockExplorerShown(dockPanel, null); await tick();
+    if (!rail()) showToggle()?.click();
+    await until(() => Boolean(rail()), "the page's Explorer column comes back when the dock rail closes");
+    check("closing the dock rail gives the page its Explorer column back", () => Boolean(rail()));
+  }
+
   // --- Live pulse hides from its own card, and stays hidden -------------------
   // Its visibility used to be per repository and in memory, defaulting to
   // shown, so a hidden Live pulse came back on the next mount.
