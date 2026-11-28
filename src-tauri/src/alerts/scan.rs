@@ -882,30 +882,50 @@ fn osc7(payload: &[u8]) -> Option<String> {
 /// ASCII case-insensitively. Userinfo (`user@host`) and ports never match.
 /// When the machine's name cannot be read only empty and `localhost` are
 /// local: an unknown host is treated as foreign.
+///
+/// The names are cached, but a miss reads the hostname again before calling
+/// the host foreign: macOS can rename the machine when the network changes,
+/// and a shell started after that reports the new name.
 fn osc7_host_is_local(host: &str) -> bool {
+    static NAMES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+    let mut cached = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    host_is_local_with(host, &mut cached, || host_names_from(local_hostname()))
+}
+
+/// [`osc7_host_is_local`] with the cache and the hostname reader given, so a
+/// rename can be driven in a test. `read` runs on first use and on each miss.
+fn host_is_local_with(
+    host: &str,
+    cached: &mut Option<Vec<String>>,
+    read: impl Fn() -> Vec<String>,
+) -> bool {
     let host = host.to_ascii_lowercase();
     if host.is_empty() || host == "localhost" {
         return true;
     }
-    local_host_names().iter().any(|name| *name == host)
+    if cached.get_or_insert_with(&read).iter().any(|name| *name == host) {
+        return true;
+    }
+    let fresh = read();
+    let matched = fresh.iter().any(|name| *name == host);
+    *cached = Some(fresh);
+    matched
 }
 
-fn local_host_names() -> &'static [String] {
-    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let Some(own) = local_hostname() else {
-            return Vec::new();
-        };
-        let own = own.trim().trim_end_matches('.').to_ascii_lowercase();
-        if own.is_empty() {
-            return Vec::new();
-        }
-        let short = own.split('.').next().unwrap_or(&own).to_owned();
-        let mut names = vec![format!("{short}.local"), short, own];
-        names.sort();
-        names.dedup();
-        names
-    })
+/// This machine's own name, its short form and `<short>.local`, lowercased.
+fn host_names_from(own: Option<String>) -> Vec<String> {
+    let Some(own) = own else {
+        return Vec::new();
+    };
+    let own = own.trim().trim_end_matches('.').to_ascii_lowercase();
+    if own.is_empty() {
+        return Vec::new();
+    }
+    let short = own.split('.').next().unwrap_or(&own).to_owned();
+    let mut names = vec![format!("{short}.local"), short, own];
+    names.sort();
+    names.dedup();
+    names
 }
 
 #[cfg(unix)]
@@ -1445,6 +1465,44 @@ mod tests {
             // Own name with a different domain suffix is another machine.
             assert_eq!(cwd_of(&format!("file://{short}.evil.example/Users/dev/repo")), none);
         }
+    }
+
+    #[test]
+    fn osc7_host_rereads_the_hostname_after_a_rename() {
+        use std::cell::{Cell, RefCell};
+        // The machine was "old-mac" when the cache filled, and is "new-mac" now.
+        let current = RefCell::new(Some("old-mac.example".to_owned()));
+        let reads = Cell::new(0u32);
+        let read = || {
+            reads.set(reads.get() + 1);
+            host_names_from(current.borrow().clone())
+        };
+        let mut cached = None;
+        assert!(host_is_local_with("OLD-MAC", &mut cached, &read));
+        assert_eq!(reads.get(), 1, "the first look fills the cache");
+        assert!(host_is_local_with("old-mac.local", &mut cached, &read));
+        assert_eq!(reads.get(), 1, "a cached name is not read again");
+
+        *current.borrow_mut() = Some("new-mac.example".to_owned());
+        assert!(
+            host_is_local_with("new-mac", &mut cached, &read),
+            "a shell started after the rename reports the new name, which is still this machine"
+        );
+        assert_eq!(reads.get(), 2, "a miss reads the hostname once more");
+        assert!(host_is_local_with("new-mac.example", &mut cached, &read));
+        assert_eq!(reads.get(), 2, "the refreshed names are cached");
+        assert!(
+            !host_is_local_with("old-mac", &mut cached, &read),
+            "the old name is no longer this machine"
+        );
+        assert!(!host_is_local_with("build-box.example.com", &mut cached, &read));
+        // Still local whatever the reader says.
+        assert!(host_is_local_with("", &mut cached, &read));
+        assert!(host_is_local_with("LocalHost", &mut cached, &read));
+        // An unreadable hostname leaves only empty and localhost local.
+        *current.borrow_mut() = None;
+        let mut empty = None;
+        assert!(!host_is_local_with("new-mac", &mut empty, &read));
     }
 
     #[test]
