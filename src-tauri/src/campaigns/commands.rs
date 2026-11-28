@@ -178,7 +178,7 @@ fn slug_campaign_id(title: &str, ms: u64) -> String {
 }
 
 /// Lists persisted Campaign DAGs for `repo_path`.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_campaign_list(repo_path: String) -> Result<Vec<CampaignDagView>, IpcError> {
     off_thread(move || {
         let sups =
@@ -189,7 +189,7 @@ pub async fn cmd_campaign_list(repo_path: String) -> Result<Vec<CampaignDagView>
 }
 
 /// Validates, initializes, and persists a new Campaign DAG on the Task Board.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_campaign_create(
     repo_path: String,
     title: String,
@@ -244,7 +244,7 @@ pub async fn cmd_campaign_create(
 }
 
 /// Exports a deterministic, `dc_redact`-scrubbed Replay Bundle for a campaign node.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_campaign_export_replay(
     repo_path: String,
     campaign_id: String,

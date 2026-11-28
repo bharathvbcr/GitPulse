@@ -3446,14 +3446,14 @@ pub fn set_custom_launchers(
 }
 
 /// Wave-3 IPC helper: lists validated BYO custom CLI launchers from `tools.json`.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_custom_launchers_list(
 ) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
     crate::commands::off_thread(move || Ok(custom_launchers())).await
 }
 
 /// Wave-3 IPC helper: validates and persists BYO custom CLI launchers to `tools.json`.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_custom_launchers_save(
     profiles: Vec<CustomLauncherProfile>,
 ) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {

@@ -164,7 +164,7 @@ impl RedactionContext {
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_export_diagnostics_bundle(
     repo_path: Option<String>,
     output_path: Option<String>,

@@ -987,7 +987,7 @@ fn shared_coordinator() -> &'static BestOfNCoordinator {
 }
 
 /// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView>, IpcError> {
     crate::commands::off_thread(move || {
         let races = shared_coordinator().list_races(Some(&repo_path));
@@ -998,7 +998,7 @@ pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView
 
 /// Wave-3 IPC helper: starts a new Best-of-N worktree race across heterogeneous
 /// candidate providers/models.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_start(
     repo_path: String,
     title: String,
@@ -1015,7 +1015,7 @@ pub async fn cmd_best_of_n_start(
 
 /// Wave-3 IPC helper: promotes the selected winning candidate into the race's
 /// base branch and retires all losing worktrees.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_best_of_n_promote(
     repo_path: String,
     race_id: String,

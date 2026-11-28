@@ -389,7 +389,7 @@ pub fn record_failed_call(
 }
 
 /// Returns recent `waylode-mcp` tool invocations from the live ring buffer.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_mcp_inspector_recent(
     tool_filter: Option<String>,
     limit: Option<usize>,

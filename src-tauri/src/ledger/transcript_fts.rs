@@ -407,7 +407,7 @@ pub fn search_repo_provenance(
 }
 
 /// Queries the cross-session SQLite FTS5 provenance index for `repo_path`.
-#[allow(dead_code)]
+#[tauri::command(async)]
 pub async fn cmd_transcript_fts_search(
     repo_path: String,
     query: String,
