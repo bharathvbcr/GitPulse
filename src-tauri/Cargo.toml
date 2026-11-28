@@ -11,6 +11,23 @@ keywords = ["git", "git-client", "tauri", "devtools", "local-first"]
 categories = ["development-tools", "gui"]
 default-run = "waylode"
 
+# The desktop shell (Tauri, its plugins, native dialogs) lives behind `gui`, which is on
+# by default so the app builds unchanged. `waylode-hook`, `waylode-mcp`, `wayloded` and
+# `waylode-ptyd` need none of it: `--no-default-features` builds them with no Tauri, GTK
+# or WebKit in the graph (spec 004 T-25). `scripts/headless-build-contract.test.ts` pins
+# that every GUI-only crate is optional and enabled only here.
+[features]
+default = ["gui"]
+gui = [
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-opener",
+    "dep:tauri-plugin-autostart",
+    "dep:tauri-plugin-single-instance",
+    "dep:rfd",
+    "dep:wry",
+]
+
 [lib]
 name = "waylode_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
@@ -29,6 +46,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [[bin]]
 name = "waylode"
 path = "src/main.rs"
+required-features = ["gui"]
 
 [[bin]]
 name = "wayloded"
@@ -77,8 +95,8 @@ path = "src/bin/waylode-ptyd.rs"
 # "macos-private-api")`), so declaring it everywhere costs nothing.
 # Based on the pinned Tauri revision below, locally ported to GTK3 0.19 /
 # GLib 0.22. Upstream provenance and local changes: framework/PATCHES.json.
-tauri = { path = "framework/tauri", features = ["macos-private-api", "tray-icon"] }
-tauri-plugin-opener = "2.7.2"
+tauri = { path = "framework/tauri", features = ["macos-private-api", "tray-icon"], optional = true }
+tauri-plugin-opener = { version = "2.7.2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
@@ -107,7 +125,7 @@ ed25519-dalek = { version = "3", default-features = false, features = ["fast", "
 zeroize = "1"
 notify = "8.2"
 regex = "1.13"
-rfd = "0.17"
+rfd = { version = "0.17", optional = true }
 portable-pty = "0.9"
 vt100 = "0.18.1"
 getrandom = "0.4.3"
@@ -193,7 +211,7 @@ markdev-vault = { path = "vendored/markdev-vault" }
 # is a `links` crate, so these must move with it.
 tree-sitter = "0.26"
 tree-sitter-javascript = "0.25"
-tauri-plugin-autostart = "2.7.0"
+tauri-plugin-autostart = { version = "2.7.0", optional = true }
 # In-process working-tree status (`engine::gix_status`): eliminates per-scan
 # `git status` spawns and `fsmonitor--daemon.ipc` hangs while falling back cleanly
 # to `git` on unsupported edge cases. Keep `default-features = false` (no `fsmonitor`).
@@ -235,7 +253,7 @@ libc = "0.2"
 # macOS mode (a socket in /tmp, claimed by unlink-and-bind) races between two
 # launches and cannot carry a banner response or an Apple-event open.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-tauri-plugin-single-instance = "2"
+tauri-plugin-single-instance = { version = "2", optional = true }
 
 # Native activity notifications. Keep platform bindings macOS-only and enable
 # only the APIs needed for delivery, settings, actions and delegate activation.
@@ -272,10 +290,10 @@ objc2-user-notifications = { version = "0.3.2", default-features = false, featur
 # the page gets no IPC bridge (see src/browser/mod.rs). The same vendored crate
 # Tauri's runtime uses ([patch.crates-io] below), with the same features, so
 # nothing extra is compiled. Owner-approved 2026-11-09 for M0.
-wry = { version = "0.57.0", default-features = false, features = ["os-webview"] }
+wry = { version = "0.57.0", default-features = false, features = ["os-webview"], optional = true }
 
 [build-dependencies]
-tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "30da1fd6e17de6107ecc850c95dfb16b5729f2dd", features = [] }
+tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "30da1fd6e17de6107ecc850c95dfb16b5729f2dd", features = [], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
@@ -314,34 +332,41 @@ path = "examples/e2e_seed_trust.rs"
 # which IS the main thread — so the menu builder is reachable from a test.
 [[test]]
 name = "native_menu_main_thread"
+required-features = ["gui"]
 harness = false
 
 [[test]]
 name = "native_status_material"
+required-features = ["gui"]
 harness = false
 
 # The browser pane's webview is built on AppKit's main thread, which a libtest
 # harness never runs a case on.
 [[test]]
 name = "browser_pane_isolation"
+required-features = ["gui"]
 harness = false
 
 [[test]]
 name = "gtk_runtime"
+required-features = ["gui"]
 harness = false
 
 [[test]]
 name = "windows_runtime"
+required-features = ["gui"]
 harness = false
 
 [[test]]
 name = "native_event_unwind"
+required-features = ["gui"]
 harness = false
 
 # Each scenario re-executes this binary on its own main thread: an approved
 # AppKit `terminate:` ends the process, so one process cannot run two.
 [[test]]
 name = "native_quit_guard"
+required-features = ["gui"]
 harness = false
 
 # Wall-clock measurement, not a pass/fail gate. `test = false` keeps it out of
@@ -402,11 +427,13 @@ test = false
 
 [[bench]]
 name = "terminal_pty"
+required-features = ["gui"]
 harness = false
 test = false
 
 [[bench]]
 name = "idle_wakeups"
+required-features = ["gui"]
 harness = false
 test = false
 
@@ -432,11 +459,13 @@ test = false
 
 [[bench]]
 name = "graph_spawns"
+required-features = ["gui"]
 harness = false
 test = false
 
 [[bench]]
 name = "churn_spawns"
+required-features = ["gui"]
 harness = false
 test = false
 
@@ -447,11 +476,13 @@ test = false
 
 [[bench]]
 name = "graph_window"
+required-features = ["gui"]
 harness = false
 test = false
 
 [[bench]]
 name = "graph_hit_path"
+required-features = ["gui"]
 harness = false
 test = false
 
@@ -530,3 +561,85 @@ tauri-runtime-wry = { path = "framework/tauri-runtime-wry" }
 name = "worktree_create"
 harness = false
 test = false
+
+# Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
+[[test]]
+name = "adv_m3_pty_stress"
+required-features = ["gui"]
+
+[[test]]
+name = "desktop_integration"
+required-features = ["gui"]
+
+[[test]]
+name = "desktop_menu_integration"
+required-features = ["gui"]
+
+[[test]]
+name = "graph_ref_scope"
+required-features = ["gui"]
+
+[[test]]
+name = "hook_gate_app"
+required-features = ["gui"]
+
+[[test]]
+name = "hook_gate_bench"
+required-features = ["gui"]
+
+[[test]]
+name = "host_load_sampler_scope"
+required-features = ["gui"]
+
+[[test]]
+name = "ipc_bridge_integration"
+required-features = ["gui"]
+
+[[test]]
+name = "real_repo_smoke"
+required-features = ["gui"]
+
+[[test]]
+name = "repository_trust"
+required-features = ["gui"]
+
+[[test]]
+name = "session_brief_bench"
+required-features = ["gui"]
+
+[[test]]
+name = "shell_gate_stress"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_hardening"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_host"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_incident"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_ipc_latency"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_output_emits"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_pty_stress"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_session_lifecycle"
+required-features = ["gui"]
+
+[[test]]
+name = "terminal_session_survival"
+required-features = ["gui"]
+

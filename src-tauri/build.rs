@@ -1,9 +1,25 @@
+#[cfg(feature = "gui")]
 #[path = "build_support/app_commands.rs"]
 mod app_commands;
 
 fn main() {
     embed_test_manifest();
     compile_apple_intelligence();
+    build_tauri();
+}
+
+/// Tauri codegen is the desktop shell's, so a headless build (`--no-default-features`,
+/// spec 004 T-25) skips it, including the scan of `src/lib.rs` for the ACL command list.
+/// `CARGO_FEATURE_GUI` is the documented signal; the `cfg` gate keeps `tauri_build` out
+/// of the headless build script, where the crate is not even a dependency.
+#[cfg(not(feature = "gui"))]
+fn build_tauri() {}
+
+#[cfg(feature = "gui")]
+fn build_tauri() {
+    if std::env::var_os("CARGO_FEATURE_GUI").is_none() {
+        return;
+    }
     // tauri-winres links its .res only as `rustc-link-arg-bins`. That .res
     // also carries RT_MANIFEST when the default app manifest is included, so
     // a second `/MANIFEST:EMBED` on bins is CVT1100 (duplicate resource).
