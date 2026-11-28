@@ -1,0 +1,80 @@
+import { describe, expect, it, vi } from "vitest";
+import { get } from "svelte/store";
+import { memoryStorage } from "../repos/persist";
+import { createFeatureStore, FEATURES_CACHE_KEY, type FeaturesView } from "./featureStore";
+
+function answer(over: Partial<FeaturesView> = {}): FeaturesView {
+  return { disabled: [], unreadable: false, error: null, knownBackground: [], ...over };
+}
+
+describe("featureStore", () => {
+  it("renders from the sanitized last-known copy before Rust answers", () => {
+    const storage = memoryStorage({
+      [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi", "view:work", "view:nope"]),
+    });
+    const store = createFeatureStore({ invoke: vi.fn(), storage });
+    expect(get(store).disabled).toEqual(["view:mavi"]);
+    expect(get(store).loaded).toBe(false);
+  });
+
+  it("ignores a corrupt copy", () => {
+    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: "{not json" });
+    expect(get(createFeatureStore({ invoke: vi.fn(), storage })).disabled).toEqual([]);
+  });
+
+  it("replaces the state and the copy with Rust's answer, and only then writes the copy", async () => {
+    const storage = memoryStorage();
+    const invoke = vi.fn().mockResolvedValue(answer({ disabled: ["view:code", "view:zzz"] }));
+    const store = createFeatureStore({ invoke: invoke as never, storage });
+    expect(storage.getItem(FEATURES_CACHE_KEY)).toBeNull();
+    await store.load();
+    expect(invoke).toHaveBeenCalledWith("cmd_features");
+    expect(get(store)).toMatchObject({ disabled: ["view:code"], unknown: ["view:zzz"], loaded: true });
+    expect(JSON.parse(storage.getItem(FEATURES_CACHE_KEY) ?? "null")).toEqual(["view:code"]);
+  });
+
+  it("keeps the last-known state and says so when Rust fails", async () => {
+    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi"]) });
+    const store = createFeatureStore({
+      invoke: vi.fn().mockRejectedValue(new Error("boom")) as never,
+      storage,
+    });
+    await store.load();
+    expect(get(store)).toMatchObject({ disabled: ["view:mavi"], error: "boom", loaded: false });
+    expect(storage.getItem(FEATURES_CACHE_KEY)).toBe(JSON.stringify(["view:mavi"]));
+  });
+
+  it("saves through cmd_features_save, preserving ids this build does not know", async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(answer({ disabled: ["view:future"] }))
+      .mockResolvedValueOnce(answer({ disabled: ["view:mavi", "view:future"] }));
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+    await store.load();
+    expect(await store.save(["view:mavi", "view:work"])).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", {
+      disabled: ["view:mavi", "view:future"],
+    });
+    expect(get(store).disabled).toEqual(["view:mavi"]);
+  });
+
+  it("refuses to save while the block is unreadable, without calling Rust", async () => {
+    const invoke = vi.fn().mockResolvedValueOnce(answer({ unreadable: true, error: "not an object" }));
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+    await store.load();
+    expect(await store.save(["view:mavi"])).toBe(false);
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(get(store)).toMatchObject({ unreadable: true, error: "not an object" });
+  });
+
+  it("surfaces a refused save and keeps the old set", async () => {
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(answer({ disabled: ["view:code"] }))
+      .mockRejectedValueOnce(new Error("too many ids"));
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+    await store.load();
+    expect(await store.save(["view:mavi"])).toBe(false);
+    expect(get(store)).toMatchObject({ disabled: ["view:code"], error: "too many ids" });
+  });
+});

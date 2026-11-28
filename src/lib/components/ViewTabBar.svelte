@@ -11,6 +11,8 @@
   import { sectionIcon, VIEW_ICONS } from "../views/viewIcons";
   import { sectionAttention, viewAttention, type AttentionContext } from "../views/viewAttention";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { enabledSectionIds } from "../features/clamp";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -61,10 +63,20 @@
   let sectionTabs: ViewSectionTabs | undefined = $state();
 
   let activeTab = $derived($repoStore.activeTab);
+  /** The view's sections that are not turned off in Settings → Features. */
+  function enabledSections(view: ViewTab) {
+    const on = new Set(enabledSectionIds(view, $featureStore.disabled));
+    return sectionsFor(view).filter((section) => on.has(section.id));
+  }
   // The header lists only the views the user kept, plus the ones visibility
   // pins on regardless (the active view, and Work while conflicts stand).
   let navItems = $derived(
-    visibleViewNav($interfaceStore.hiddenViews, { activeTab, conflictedCount }),
+    visibleViewNav(
+      $interfaceStore.hiddenViews,
+      { activeTab, conflictedCount },
+      undefined,
+      $featureStore.disabled,
+    ),
   );
   let maviCounts = $derived(maviStore.attention());
   let attention: AttentionContext = $derived({
@@ -150,7 +162,7 @@
   function onGroupEnter(event: PointerEvent, view: ViewTab) {
     if (!isHoverPointer(event)) return;
     clearTimers();
-    if (view === activeTab || sectionsFor(view).length < 2) {
+    if (view === activeTab || enabledSections(view).length < 2) {
       if (flyoutView) closeTimer = setTimeout(closeFlyout, CLOSE_GRACE_MS);
       return;
     }
@@ -248,8 +260,8 @@
       {@const guideKey = tipGuideKey(item.id)}
       {@const guide = destinationGuide(guideKey)}
       {@const Icon = VIEW_ICONS[item.id]}
-      {@const hasSections = sectionsFor(item.id).length > 1}
-      {@const flag = active ? null : viewAttention(item.id, sectionsFor(item.id).map((s) => s.id), attention)}
+      {@const hasSections = enabledSections(item.id).length > 1}
+      {@const flag = active ? null : viewAttention(item.id, enabledSections(item.id).map((s) => s.id), attention)}
       <!-- Justified: pointer enter/leave only drive the hover preview; the
            view button inside is the control, and the keyboard needs no flyout. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
@@ -336,7 +348,7 @@
       </span>
     </button>
     <div class="gp-separator my-1" aria-hidden="true"></div>
-    {#each sectionsFor(view) as section (section.id)}
+    {#each enabledSections(view) as section (section.id)}
       {@const SectionIcon = sectionIcon(view, section.id)}
       {@const flag = sectionAttention(view, section.id, attention)}
       <button

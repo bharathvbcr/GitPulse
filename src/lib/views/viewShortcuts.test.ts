@@ -158,8 +158,8 @@ describe("the cheat sheet is derived, not restated", () => {
   });
 
   it("renders the derived rows rather than a hand-written list", () => {
-    expect(sheet).toContain("...viewShortcutRows(os)");
-    expect(sheet).toContain("...sectionShortcutRows()");
+    expect(sheet).toContain("...viewShortcutRows(os, $featureStore.disabled)");
+    expect(sheet).toContain("...sectionShortcutRows($featureStore.disabled)");
   });
 
   it("produces one row per view and one per sectioned view", () => {

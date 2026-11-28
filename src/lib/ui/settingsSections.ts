@@ -12,6 +12,7 @@ export const SETTINGS_SECTION_IDS = [
   "appearance",
   "layout",
   "views",
+  "features",
   "graph",
   "diff",
   "analysis",
@@ -46,6 +47,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "views",
     label: "Views",
     summary: "Which views the header lists. Hidden ones stay in the command palette.",
+  },
+  {
+    id: "features",
+    label: "Features",
+    summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
   },
   {
     id: "graph",

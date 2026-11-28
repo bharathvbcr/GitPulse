@@ -2,6 +2,7 @@ import type { OpenRepoTab, RepoState } from "../stores/repoStore";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
+import { sectionDisabled, viewDisabled } from "../features/clamp";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
 import { jumpTargetIndex } from "../repos/stripNav";
@@ -517,6 +518,10 @@ export function buildMenuState(
   // an item that may do nothing.
   jumpStops = 0,
   agentState?: MenuAgentProjection,
+  // Feature ids turned off in Settings → Features. Their menu items are
+  // subtracted from `enabled`, so the native item greys and its accelerator
+  // does nothing.
+  disabledFeatures: readonly string[] = [],
 ): MenuState {
   const enabled = new Set(GLOBAL_ACTIONS);
   const checked = new Set([`theme-${theme}`]);
@@ -588,11 +593,11 @@ export function buildMenuState(
   if (prefs.globalSurface === "fleet") checked.add("fleet");
   if (prefs.globalSurface === "agents") checked.add("agents");
   for (const view of REGISTERED_VIEWS) {
-    allow(`tab-${view.id}`, hasRepo);
+    allow(`tab-${view.id}`, hasRepo && !viewDisabled(view.id, disabledFeatures));
     if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id) checked.add(`tab-${view.id}`);
     for (const section of view.sections ?? []) {
       const id = `section:${view.id}:${section.id}`;
-      allow(id, hasRepo);
+      allow(id, hasRepo && !sectionDisabled(view.id, section.id, disabledFeatures));
       if (hasRepo && prefs.globalSurface === "repository" && repo.activeTab === view.id && resolveSection(view.id, repo.viewSections[view.id]) === section.id) checked.add(id);
     }
   }
@@ -628,7 +633,8 @@ export function buildMenuState(
     ...workingRepos
       .slice(0, 8).map(([path, actions]) => `${path.split(/[\\/]/).pop()}: ${actions.join(", ")}`));
   const trayTarget = !hasRepo ? "open" : !loaded || repo.operation.probeFailed ? "refresh"
-    : conflicts || changes || operation || gitBusy.length ? "section:work:overview" : "section:history:graph";
+    : conflicts || changes || operation || gitBusy.length || !enabled.has("section:history:graph")
+      ? "section:work:overview" : "section:history:graph";
   const brief = !hasRepo ? "Open a repository…" : !loaded || repo.operation.probeFailed ? status
     : conflicts ? `Resolve ${conflicts} conflict${conflicts === 1 ? "" : "s"}`
     : gitBusy.length ? labelText(gitBusy[0] === "unstash" ? "stash-pop" : gitBusy[0]) ?? "Git action running…"

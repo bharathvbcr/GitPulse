@@ -47,6 +47,8 @@
   import { LAYERS } from "../../ui/layers";
   import { scrollEdgeFade } from "../../ui/scrollEdgeFade";
   import { VIEW_REGISTRY } from "../../views/viewRegistry";
+  import { featureStore } from "../../features/featureStore";
+  import { enabledSectionIds, enabledViews } from "../../features/clamp";
   import type { ViewTab } from "../../repos/persist";
   import { isImeComposition } from "../../keyboard/imeGuard";
   import type {
@@ -175,7 +177,18 @@
                 : step === "tips" && tipsVisited,
   );
   const activeViewMeta = $derived(VIEW_REGISTRY[activeView]);
-  const activeViewSections = $derived(activeViewMeta.sections ?? []);
+  // Only what is turned on: the tour must not walk the reader into a view
+  // that Settings → Features closed.
+  const tourViews = $derived(
+    enabledViews($featureStore.disabled).map((id) => VIEW_REGISTRY[id]),
+  );
+  const tourViewCount = $derived(
+    ["no", "one", "two", "three", "four", "five"][tourViews.length] ?? String(tourViews.length),
+  );
+  const activeViewSections = $derived.by(() => {
+    const on = new Set(enabledSectionIds(activeView, $featureStore.disabled));
+    return (activeViewMeta.sections ?? []).filter((section) => on.has(section.id));
+  });
   const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
   const privacyCards = $derived(privacyLayers($hostPlatform.os));
   const tipCards = $derived(powerTips($hostPlatform.os));
@@ -463,7 +476,7 @@
 
         {#if step === "welcome"}
           <p>
-            Take a guided tour of Waylode. Open a repository, switch across its five views, explore
+            Take a guided tour of Waylode. Open a repository, switch across its {tourViewCount} views, explore
             Fleet and Agents, and review local-first permissions.
           </p>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -500,7 +513,7 @@
         {:else if step === "views"}
           <p>Try a view below or use the highlighted tabs. Each opens a different lens on the same repository.</p>
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2" aria-label="Try workspace views">
-            {#each Object.values(VIEW_REGISTRY) as view (view.id)}
+            {#each tourViews as view (view.id)}
               <button
                 type="button"
                 class="gp-btn justify-center"

@@ -9,6 +9,8 @@
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
+  import { featureStore } from "../features/featureStore";
+  import { enabledSectionIds } from "../features/clamp";
 
   const macos = isMacOS();
   const [sendSelection, receiveSelection] = crossfade(liquidSelection());
@@ -47,7 +49,11 @@
     onExitUp?: () => void;
   } = $props();
 
-  const sections = $derived(sectionsFor(view));
+  // Sections turned off in Settings → Features are not drawn.
+  const sections = $derived.by(() => {
+    const on = new Set(enabledSectionIds(view, $featureStore.disabled));
+    return sectionsFor(view).filter((section) => on.has(section.id));
+  });
   const active = $derived(activeSectionFor(view, $repoStore.viewSections));
   const activeIndex = $derived(Math.max(0, sections.findIndex((s) => s.id === active)));
   const groupLabel = $derived(VIEW_REGISTRY[view].label);
