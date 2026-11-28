@@ -49,7 +49,6 @@
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
-  import InsightsView from "./lib/components/InsightsView.svelte";
   import {
     COMMIT_FILTER_SECTION,
     FOCUS_PAGE_SEARCH_EVENT,
@@ -132,6 +131,8 @@
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
+  const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
+  const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
   // none of them, yet all six were parsed at boot because App mounted them
@@ -213,6 +214,9 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
+
+  const isPopoutMode =
+    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1524,6 +1528,7 @@
 <div
   class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
 >
+  {#if !isPopoutMode}
   <!-- Top App Navigation Bar -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("header", error)}>
     <!-- Row 1 of the header (HEADER_SPEC section 2): the title bar. The window
@@ -1689,11 +1694,15 @@
                   props={{ loadReflog: loadReflogViewer, loadSuspects: loadSuspectsList }}
                 />
               {:else if $repoStore.activeTab === "insights"}
-                <InsightsView
-                  loadPulse={loadPulseView}
-                  loadCoverage={loadCoverageViewer}
-                  loadHealth={loadHealthPanel}
-                  loadStorage={loadStoragePanel}
+                <LazyView
+                  load={loadInsightsView}
+                  name="Insights"
+                  props={{
+                    loadPulse: loadPulseView,
+                    loadCoverage: loadCoverageViewer,
+                    loadHealth: loadHealthPanel,
+                    loadStorage: loadStoragePanel,
+                  }}
                 />
               {/if}
             </div>
@@ -1857,4 +1866,7 @@
     {/if}
   </svelte:boundary>
   <Splash />
+  {:else}
+    <LazyView load={loadPopoutShell} name="Detached Window" />
+  {/if}
 </div>

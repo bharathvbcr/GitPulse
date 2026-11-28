@@ -112,6 +112,29 @@
   import { createLivePoll, type LiveState } from "../delivery/livePoll";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import type { GitHubRunsReport } from "../github/types";
+  import LazyMount from "./LazyMount.svelte";
+  import { discoverForgeRemote, forgeKindLabel, type ForgeRepoRef } from "../forge/client";
+
+  const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
+  let forgeModalOpen = $state(false);
+  let forgeModalMounted = $state(false);
+  let discoveredForge = $state<ForgeRepoRef | null>(null);
+  $effect(() => {
+    if (forgeModalOpen) forgeModalMounted = true;
+  });
+  $effect(() => {
+    const repo = $currentRepoPath;
+    if (!repo) {
+      discoveredForge = null;
+      return;
+    }
+    void discoverForgeRemote(repo).then(
+      (ref) => {
+        if ($currentRepoPath === repo) discoveredForge = ref;
+      },
+      () => {},
+    );
+  });
 
   const BACKGROUND_REFRESH_MS = 60_000;
   const macos = isMacOS();
@@ -953,6 +976,14 @@
           {ciRunning ? "Running…" : "Run CI locally"}
         </span>
       </button>
+      <button
+        type="button"
+        class="gp-btn"
+        onclick={() => (forgeModalOpen = true)}
+        data-testid="remote-forge-modal-btn"
+      >
+        <span>Forge &amp; Trackers</span>
+      </button>
       <!-- Busy whenever a read is out, not only on the first one: a refresh over
            data already on screen shows nothing else changing, so without this the
            click looks like it did nothing. Disabled too, so a second click does
@@ -969,6 +1000,21 @@
     {/snippet}
   </PageHeader>
   <PageBody>
+  {#if discoveredForge && discoveredForge.kind !== "git_hub"}
+    <div class="gp-notice flex items-center justify-between gap-2" data-tone="accent" data-testid="non-github-forge-banner">
+      <span class="text-meta">
+        Detected {forgeKindLabel(discoveredForge.kind)} remote <code class="font-mono">{discoveredForge.full_path}</code> on <code class="font-mono">{discoveredForge.host}</code>.
+      </span>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        onclick={() => (forgeModalOpen = true)}
+      >
+        Open {forgeKindLabel(discoveredForge.kind)} MRs
+      </button>
+    </div>
+  {/if}
   <!-- The local pipeline's own result. It used to be a full-width banner at
        the top of the page that pushed every listing down and could not be put
        away; it is a card the reader folds up or dismisses when done with it. -->
@@ -1732,4 +1778,15 @@
     </div>
   {/if}
   </PageBody>
+  {#if forgeModalMounted}
+    <LazyMount
+      load={loadForgeImportModal}
+      name="Forge & Trackers"
+      props={{
+        isOpen: forgeModalOpen,
+        initialTab: "forge",
+        onClose: () => (forgeModalOpen = false),
+      }}
+    />
+  {/if}
 </div>

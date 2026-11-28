@@ -289,10 +289,12 @@
     AlertTriangle,
     Palette,
     PanelLeftOpen,
+    PictureInPicture2,
     Send,
     Trash2,
     WrapText,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -2856,6 +2858,17 @@
             Split
           </button>
         </div>
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted"
+          data-size="sm"
+          data-testid="diff-popout-btn"
+          title="Pop out DiffViewer into a separate window"
+          aria-label="Pop out DiffViewer"
+          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+        >
+          <PictureInPicture2 size={13} />
+        </button>
       {/if}
     </div>
   </div>

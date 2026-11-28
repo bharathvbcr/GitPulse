@@ -14,6 +14,8 @@ export const loadNativeNotificationBridge: MountLoader = () => import("./NativeN
 export const loadViewGuideArt: MountLoader = () => import("./ViewGuideArt.svelte");
 export const loadHostLoadSegment: MountLoader = () => import("./HostLoadSegment.svelte");
 export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.svelte");
+export const loadRepoLogoChoices: MountLoader = () => import("./RepoLogoChoices.svelte");
+export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPanel.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is
