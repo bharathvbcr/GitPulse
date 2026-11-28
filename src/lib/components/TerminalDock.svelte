@@ -80,13 +80,14 @@
    * with the dock closed, so an agent launched from a task sheet starts
    * without taking the reader to the repository surface.
    */
+  const openTabs = $derived($repoStore.openTabs);
   const awaited = $derived.by(() => {
     const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
     const next = new Set(
       awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
     );
     for (const spawn of $pendingChildSpawns) {
-      for (const tab of $repoStore.openTabs) {
+      for (const tab of openTabs) {
         if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
       }
     }
