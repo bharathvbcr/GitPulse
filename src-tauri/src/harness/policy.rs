@@ -384,9 +384,39 @@ pub(crate) fn check_command_on(
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
-        Ok(d) => PolicyVerdict::from_decision(command, d),
+        Ok(d) => {
+            let mut verdict = PolicyVerdict::from_decision(command, d);
+            let wd = scope.map(|s| s.worktree.as_str()).filter(|w| !w.is_empty());
+            apply_capability_grant(root, command, wd, &mut verdict);
+            verdict
+        }
         Err(e) => PolicyVerdict::unchecked(command, &e),
     }
+}
+
+/// Applies an active local scoped capability grant to `verdict` when the
+/// decision is not a hard refusal. Soft denials are upgraded to
+/// [`PolicyStatus::Granted`] with `grant_id` / `granted_by` populated; hard
+/// blocks are never waived.
+pub(crate) fn apply_capability_grant(
+    repo_path: &str,
+    command: &str,
+    working_dir: Option<&str>,
+    verdict: &mut PolicyVerdict,
+) -> Option<crate::grants::CapabilityGrantMatch> {
+    let is_hard_block = verdict.blocks() && verdict.severity == "hard";
+    if is_hard_block {
+        return None;
+    }
+    let matched = crate::grants::check_grant_match(repo_path, command, working_dir)
+        .ok()
+        .flatten()?;
+    if verdict.blocks() {
+        verdict.status = PolicyStatus::Granted;
+        verdict.grant_id = matched.grant_id.clone();
+        verdict.granted_by = matched.granted_by.clone();
+    }
+    Some(matched)
 }
 
 /// Evaluates one file write against the write gate.
@@ -565,21 +595,8 @@ pub fn evaluate_policy_dry_run(
 
     let mut verdict = super::check_command_in_scope(Lane::Shared, &canon_repo_str, command).verdict;
     let is_hard_block = verdict.blocks() && verdict.severity == "hard";
-    let active_grant = if is_hard_block {
-        None
-    } else {
-        crate::grants::check_grant_match(&canon_repo_str, command, Some(&resolved_wd))
-            .ok()
-            .flatten()
-    };
-
-    if verdict.blocks() && verdict.severity != "hard" {
-        if let Some(grant) = &active_grant {
-            verdict.status = PolicyStatus::Granted;
-            verdict.grant_id = grant.grant_id.clone();
-            verdict.granted_by = grant.granted_by.clone();
-        }
-    }
+    let active_grant =
+        apply_capability_grant(&canon_repo_str, command, Some(&resolved_wd), &mut verdict);
 
     let sandbox_eligible = support.available && wd_inside_repo && !is_hard_block;
     let sandbox_detail = if !support.available {
@@ -857,6 +874,68 @@ mod tests {
         assert_eq!(res.status, PolicyStatus::Blocked);
         assert_eq!(res.matched_rule, "command.empty");
         assert!(!res.sandbox_eligible);
+    }
+
+    #[test]
+    fn apply_capability_grant_upgrades_soft_denial_and_never_upgrades_hard_denial() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let repo = dir.path().to_str().unwrap();
+
+        let grant = crate::grants::create_grant(
+            repo,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 120,
+                path_globs: vec!["**/*".into()],
+                argv_prefixes: vec!["git".into()],
+                reason: "allow git push".into(),
+                granted_by: Some("operator".into()),
+            },
+        )
+        .unwrap();
+
+        let mut soft = PolicyVerdict::from_decision(
+            "git status",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.not_allowed".into(),
+                severity: "soft".into(),
+                reason: "not in allowlist".into(),
+                target: "git status".into(),
+                task_id: "TASK-1".into(),
+                ..Default::default()
+            },
+        );
+        let matched = apply_capability_grant(repo, "git status", None, &mut soft);
+        assert_eq!(
+            matched.as_ref().map(|m| m.grant_id.as_str()),
+            Some(grant.id.as_str())
+        );
+        assert_eq!(soft.status, PolicyStatus::Granted);
+        assert_eq!(soft.grant_id, grant.id);
+        assert_eq!(soft.granted_by, "operator");
+
+        let mut hard = PolicyVerdict::from_decision(
+            "git push --force",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.force_push".into(),
+                severity: "hard".into(),
+                reason: "force push forbidden".into(),
+                target: "git push --force".into(),
+                task_id: "TASK-1".into(),
+                ..Default::default()
+            },
+        );
+        assert!(apply_capability_grant(repo, "git push --force", None, &mut hard).is_none());
+        assert_eq!(hard.status, PolicyStatus::Blocked);
+        assert!(hard.grant_id.is_empty());
     }
 }
 

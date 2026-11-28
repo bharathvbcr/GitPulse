@@ -741,8 +741,19 @@ pub(crate) fn check_grant_match_at(
         let matched_path_glob = if grant.path_globs.is_empty() {
             None
         } else if targets.is_empty() {
-            // Path-scoped grant cannot match when no target path or non-root working_dir is known.
-            continue;
+            // Repo-wide globs (`*`, `**`, `**/*`, `.`) cover repo-root commands
+            // with no explicit path operand (protected paths were already
+            // excluded above); narrower path globs like `src/**` require a
+            // matching path operand or working_dir.
+            let repo_wide = grant
+                .path_globs
+                .iter()
+                .find(|g| matches!(g.as_str(), "*" | "**" | "**/*" | "."))
+                .cloned();
+            match repo_wide {
+                Some(g) => Some(g),
+                None => continue,
+            }
         } else {
             let mut first_glob: Option<String> = None;
             let all_match = targets.iter().all(|target| {

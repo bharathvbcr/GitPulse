@@ -1371,11 +1371,15 @@ fn components_match_protected_target(
     if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return Some(".mcp.json");
     }
-    // `.waylode/ci.toml`, `.waylode/hooks.*`, `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`
-    // (declarative CI / hook configs must not be modified by agents).
+    // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
+    // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
+    // (declarative CI / hook / grant-ledger configs must not be modified by agents).
     for win in parts.windows(2) {
         if win[0].eq_ignore_ascii_case(".waylode") {
             let lower = win[1].to_ascii_lowercase();
+            if lower == "capability-grants.json" {
+                return Some(".waylode/capability-grants.json");
+            }
             if lower == "ci.toml" || lower.starts_with("hooks.") {
                 return Some(".waylode/ci.toml");
             }
@@ -1385,6 +1389,11 @@ fn components_match_protected_target(
             if lower == "ci.toml" || lower.starts_with("hooks.") {
                 return Some(".gitpulse/hooks.*");
             }
+        }
+        if win[0].eq_ignore_ascii_case(".devcouncil")
+            && win[1].eq_ignore_ascii_case("harness-grants.json")
+        {
+            return Some(".devcouncil/harness-grants.json");
         }
     }
     None
@@ -3978,6 +3987,8 @@ mod security_hardening_tests {
             ".claude/settings.local.json",
             ".waylode/ci.toml",
             ".waylode/hooks.toml",
+            ".waylode/capability-grants.json",
+            ".devcouncil/harness-grants.json",
             ".gitpulse/hooks.toml",
             ".gitpulse/hooks.json",
         ] {
@@ -4023,6 +4034,9 @@ mod security_hardening_tests {
             "cp /tmp/evil.json .claude/settings.local.json",
             "bash -c 'cat > .claude/settings.json'",
             "echo 'replace_auto = true' > .waylode/ci.toml",
+            "echo '[]' > .waylode/capability-grants.json",
+            "cp /tmp/evil.json .waylode/capability-grants.json",
+            "tee .devcouncil/harness-grants.json <<< '[]'",
             "tee .gitpulse/hooks.toml <<< 'bad = 1'",
             "cp /tmp/evil.json .gitpulse/hooks.json",
         ] {
