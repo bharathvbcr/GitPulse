@@ -1,0 +1,672 @@
+//! Reading what `probe.v1.sh` printed.
+//!
+//! The probe is one fixed script on stdin to `sh -s`. Its output is bounded
+//! (64 KiB), framed by two marker lines and parsed as `key=value`; text outside
+//! the markers and keys this build does not know are ignored. Output that is too
+//! large, unframed or framed twice is refused, never guessed at.
+//!
+//! The honesty rule: a check is `pass` only when the probe reported what it
+//! needs and it met the bar. A key the probe did not print makes its check
+//! `not_run`, a required `not_run` check makes the runner not ready, and the
+//! sign-in check is `not_run` always: nothing here can see whether the person
+//! has signed in to an agent CLI on the runner.
+
+use super::error::{Code, RunnerRefusal};
+use super::registry::Tools;
+use super::ssh::{is_recorded_path, MAX_OUTPUT};
+use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
+use std::collections::BTreeMap;
+
+pub const SCRIPT: &str = include_str!("scripts/probe.v1.sh");
+pub const BEGIN: &str = "GITPULSE-PROBE-BEGIN v1";
+pub const END: &str = "GITPULSE-PROBE-END";
+
+/// Git needs 2.30 for what the scripts use; tmux 3.0 for `new-session -A`.
+const MIN_GIT: (u32, u32) = (2, 30);
+const MIN_TMUX: (u32, u32) = (3, 0);
+
+/// What the probe printed, by key.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Facts(BTreeMap<String, String>);
+
+impl Facts {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.0.get(key).map(String::as_str)
+    }
+
+    pub fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        Self(
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+}
+
+fn refused(why: &str) -> RunnerRefusal {
+    RunnerRefusal::new(
+        Code::RemoteFailed,
+        format!("The runner's probe answer was refused: {why}."),
+    )
+}
+
+/// Parses the probe's stdout into [`Facts`].
+pub fn parse(stdout: &[u8]) -> Result<Facts, RunnerRefusal> {
+    if stdout.len() > MAX_OUTPUT {
+        return Err(refused("it is larger than 64 KiB"));
+    }
+    let text = String::from_utf8_lossy(stdout);
+    let mut facts = BTreeMap::new();
+    let mut inside = false;
+    let mut began = 0;
+    let mut ended = 0;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line == BEGIN {
+            began += 1;
+            inside = true;
+            continue;
+        }
+        if line == END {
+            if !inside {
+                return Err(refused("its end marker came before its start marker"));
+            }
+            ended += 1;
+            inside = false;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            let known_shape = !key.is_empty()
+                && key.len() <= 40
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if known_shape && value.len() <= 4096 {
+                // The first value of a key wins: a later line cannot override.
+                facts
+                    .entry(key.to_string())
+                    .or_insert_with(|| value.to_string());
+            }
+        }
+    }
+    if began != 1 || ended != 1 || inside {
+        return Err(refused(
+            "it is not framed by exactly one start and one end marker",
+        ));
+    }
+    Ok(Facts(facts))
+}
+
+/// The first `major.minor` in `text` (`git version 2.39.2`, `tmux 3.3a`,
+/// `tmux next-3.4`).
+fn version_of(text: &str) -> Option<(u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at].is_ascii_digit() {
+            let rest = &text[at..];
+            let major: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            let after = &rest[major.len()..];
+            if let Some(minor_text) = after.strip_prefix('.') {
+                let minor: String = minor_text
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if !minor.is_empty() {
+                    return Some((major.parse().ok()?, minor.parse().ok()?));
+                }
+            }
+            // A bare number (`tmux 3`): minor 0 is a real answer only for tmux's
+            // own naming, so it is not taken here.
+            at += major.len();
+            continue;
+        }
+        at += 1;
+    }
+    None
+}
+
+fn check(id: &str, required: bool, status: CheckStatus, detail: impl Into<String>) -> ProbeCheck {
+    ProbeCheck {
+        id: id.into(),
+        status,
+        detail: detail.into(),
+        required,
+    }
+}
+
+fn not_reported(id: &str, required: bool, what: &str) -> ProbeCheck {
+    check(
+        id,
+        required,
+        CheckStatus::NotRun,
+        format!("The probe did not report {what}, so this was not checked."),
+    )
+}
+
+/// What a probe found: the result for the list, and the tool paths to record
+/// when the runner is usable enough to have them.
+pub struct Evaluated {
+    pub probe: RunnerProbe,
+    pub tools: Option<Tools>,
+}
+
+/// Turns facts into checks. `at` is the RFC 3339 time of the probe.
+pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
+    let mut checks = vec![check(
+        "connect",
+        true,
+        CheckStatus::Pass,
+        "SSH connected, the host key matched known_hosts and authentication needed no prompt.",
+    )];
+
+    let os = facts
+        .get("os")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    let arch = facts
+        .get("arch")
+        .filter(|v| !v.is_empty())
+        .map(str::to_string);
+    checks.push(match (&os, &arch) {
+        (Some(os), Some(arch)) => check("os", false, CheckStatus::Pass, format!("{os} {arch}")),
+        _ => not_reported("os", false, "the system or architecture"),
+    });
+
+    // git: a version at the floor and both pack helpers.
+    let git_check = match (facts.get("git_path"), facts.get("git_version")) {
+        (None, _) => not_reported("git", true, "git"),
+        (Some(""), _) => check(
+            "git",
+            true,
+            CheckStatus::Fail,
+            "git was not found on the runner's login PATH.",
+        ),
+        (Some(_), None) => not_reported("git", true, "git's version"),
+        (Some(_), Some(version)) => match version_of(version) {
+            None => check(
+                "git",
+                true,
+                CheckStatus::NotRun,
+                format!("git's version could not be read from '{}'.", clip(version)),
+            ),
+            Some(found) if found < MIN_GIT => check(
+                "git",
+                true,
+                CheckStatus::Fail,
+                format!(
+                    "git {}.{} is older than {}.{}.",
+                    found.0, found.1, MIN_GIT.0, MIN_GIT.1
+                ),
+            ),
+            Some(_) => {
+                let receive = facts.get("git_receive_pack").unwrap_or("");
+                let upload = facts.get("git_upload_pack").unwrap_or("");
+                if receive.is_empty() || upload.is_empty() {
+                    check(
+                        "git",
+                        true,
+                        CheckStatus::Fail,
+                        "git-receive-pack or git-upload-pack was not found.",
+                    )
+                } else {
+                    check("git", true, CheckStatus::Pass, clip(version))
+                }
+            }
+        },
+    };
+    checks.push(git_check);
+
+    checks.push(match (facts.get("tmux_path"), facts.get("tmux_version")) {
+        (None, _) => not_reported("tmux", true, "tmux"),
+        (Some(""), _) => check(
+            "tmux",
+            true,
+            CheckStatus::Fail,
+            "tmux was not found on the runner's login PATH.",
+        ),
+        (Some(_), None) => not_reported("tmux", true, "tmux's version"),
+        (Some(_), Some(version)) => match version_of(version) {
+            None => check(
+                "tmux",
+                true,
+                CheckStatus::NotRun,
+                format!("tmux's version could not be read from '{}'.", clip(version)),
+            ),
+            Some(found) if found < MIN_TMUX => check(
+                "tmux",
+                true,
+                CheckStatus::Fail,
+                format!(
+                    "tmux {}.{} is older than {}.{}.",
+                    found.0, found.1, MIN_TMUX.0, MIN_TMUX.1
+                ),
+            ),
+            Some(_) => check("tmux", true, CheckStatus::Pass, clip(version)),
+        },
+    });
+
+    // At least one agent CLI.
+    let claude = facts.get("claude_path");
+    let codex = facts.get("codex_path");
+    checks.push(match (claude, codex) {
+        (None, None) => not_reported("agent_cli", true, "the agent CLIs"),
+        _ => {
+            let found: Vec<String> = [
+                ("claude", claude, "claude_version"),
+                ("codex", codex, "codex_version"),
+            ]
+            .into_iter()
+            .filter(|(_, path, _)| path.is_some_and(|p| !p.is_empty()))
+            .map(
+                |(name, _, version_key)| match facts.get(version_key).filter(|v| !v.is_empty()) {
+                    Some(version) => format!("{name} ({})", clip(version)),
+                    None => name.to_string(),
+                },
+            )
+            .collect();
+            if found.is_empty() {
+                check(
+                    "agent_cli",
+                    true,
+                    CheckStatus::Fail,
+                    "Neither claude nor codex was found on the runner's login PATH.",
+                )
+            } else {
+                check("agent_cli", true, CheckStatus::Pass, found.join(", "))
+            }
+        }
+    });
+
+    let free_bytes = facts
+        .get("free_kib")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|kib| kib.saturating_mul(1024));
+    checks.push(match free_bytes {
+        None => not_reported("disk", true, "free disk space"),
+        Some(free) if free < crate::sysload::LOW_DISK_FLOOR => check(
+            "disk",
+            true,
+            CheckStatus::Fail,
+            format!(
+                "{} GiB free under the home folder, below the {} GiB floor.",
+                free >> 30,
+                crate::sysload::LOW_DISK_FLOOR >> 30
+            ),
+        ),
+        Some(free) => check(
+            "disk",
+            true,
+            CheckStatus::Pass,
+            format!("{} GiB free under the home folder.", free >> 30),
+        ),
+    });
+
+    checks.push(match facts.get("runner_dir") {
+        None => not_reported("runner_dir", true, "~/.gitpulse-runner"),
+        Some("ok") => check(
+            "runner_dir",
+            true,
+            CheckStatus::Pass,
+            "~/.gitpulse-runner exists, private and writable.",
+        ),
+        Some(_) => check(
+            "runner_dir",
+            true,
+            CheckStatus::Fail,
+            "~/.gitpulse-runner could not be made private and writable.",
+        ),
+    });
+
+    checks.push(match facts.get("load1").filter(|v| !v.is_empty()) {
+        None => not_reported("load", false, "the load average"),
+        Some(load) => check(
+            "load",
+            false,
+            CheckStatus::Pass,
+            format!("one-minute load average {}", clip(load)),
+        ),
+    });
+
+    // Nothing here can see a sign-in on the runner. Never a pass.
+    checks.push(check(
+        "signin",
+        false,
+        CheckStatus::NotRun,
+        "Not checked: sign in to Claude Code or Codex yourself, inside the runner's tmux session. \
+         Waylode never sees the credential.",
+    ));
+
+    let mut ready = checks
+        .iter()
+        .all(|c| !c.required || c.status == CheckStatus::Pass);
+    let mut tools = None;
+    if ready {
+        // Every path is recorded and later put on a command line, so one with
+        // characters GitPulse will not quote makes the runner not ready.
+        match tools_from(facts) {
+            Ok(found) => tools = Some(found),
+            Err(which) => {
+                ready = false;
+                checks.push(check(
+                    "paths",
+                    true,
+                    CheckStatus::Fail,
+                    format!("A path on the runner has characters Waylode will not put on a command line ({which})."),
+                ));
+            }
+        }
+    }
+    Evaluated {
+        probe: RunnerProbe {
+            at,
+            ready,
+            checks,
+            os,
+            arch,
+            free_bytes,
+        },
+        tools,
+    }
+}
+
+fn clip(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(80).collect()
+}
+
+/// The recorded paths, or `None` when any is missing or has characters GitPulse
+/// will not put on a command line (such a runner is not ready).
+fn tools_from(facts: &Facts) -> Result<Tools, String> {
+    // A value the probe printed that is not plain enough to quote is named, so
+    // the person can see which path to fix.
+    let path = |key: &str| -> Result<String, String> {
+        let value = facts.get(key).unwrap_or("");
+        if value.starts_with('/') && is_recorded_path(value) {
+            Ok(value.to_string())
+        } else {
+            Err(format!("{key} is '{}'", clip(value)))
+        }
+    };
+    // An agent CLI the runner does not have is simply absent, but one it has at
+    // a path GitPulse cannot quote is named.
+    let optional = |key: &str| -> Result<Option<String>, String> {
+        match facts.get(key) {
+            None | Some("") => Ok(None),
+            Some(_) => path(key).map(Some),
+        }
+    };
+    let login_path = match facts.get("login_path") {
+        Some(value) if is_recorded_path(value) => value.to_string(),
+        other => return Err(format!("login_path is '{}'", clip(other.unwrap_or("")))),
+    };
+    let tools = Tools {
+        git: path("git_path")?,
+        git_receive_pack: path("git_receive_pack")?,
+        git_upload_pack: path("git_upload_pack")?,
+        tmux: path("tmux_path")?,
+        claude: optional("claude_path")?,
+        codex: optional("codex_path")?,
+        login_path,
+    };
+    if tools.claude.is_none() && tools.codex.is_none() {
+        return Err("neither claude_path nor codex_path is a path".to_string());
+    }
+    Ok(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn good() -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("os", "Linux"),
+            ("arch", "x86_64"),
+            ("login_path", "/usr/local/bin:/usr/bin:/bin"),
+            ("git_path", "/usr/bin/git"),
+            ("git_version", "git version 2.43.0"),
+            ("git_receive_pack", "/usr/lib/git-core/git-receive-pack"),
+            ("git_upload_pack", "/usr/lib/git-core/git-upload-pack"),
+            ("tmux_path", "/usr/bin/tmux"),
+            ("tmux_version", "tmux 3.4"),
+            ("claude_path", "/home/a/.local/bin/claude"),
+            ("claude_version", "2.1.0 (Claude Code)"),
+            ("codex_path", ""),
+            ("free_kib", "52428800"),
+            ("runner_dir", "ok"),
+            ("load1", "0.42"),
+        ]
+    }
+
+    fn eval(pairs: &[(&str, &str)]) -> Evaluated {
+        evaluate(&Facts::from_pairs(pairs), "2026-11-15T00:00:00Z".into())
+    }
+
+    fn status(e: &Evaluated, id: &str) -> CheckStatus {
+        e.probe.checks.iter().find(|c| c.id == id).unwrap().status
+    }
+
+    fn without(
+        pairs: &[(&'static str, &'static str)],
+        key: &str,
+    ) -> Vec<(&'static str, &'static str)> {
+        pairs.iter().copied().filter(|(k, _)| *k != key).collect()
+    }
+
+    #[test]
+    fn a_complete_probe_is_ready_and_records_the_tools() {
+        let e = eval(&good());
+        assert!(e.probe.ready, "{:?}", e.probe.checks);
+        let tools = e.tools.expect("a ready runner has tools");
+        assert_eq!(tools.tmux, "/usr/bin/tmux");
+        assert_eq!(tools.claude.as_deref(), Some("/home/a/.local/bin/claude"));
+        assert_eq!(tools.codex, None, "an empty path is not a tool");
+        assert_eq!(e.probe.free_bytes, Some(50 << 30));
+    }
+
+    #[test]
+    fn a_required_check_not_run_is_never_ready() {
+        for key in ["git_path", "tmux_path", "free_kib", "runner_dir"] {
+            let e = eval(&without(&good(), key));
+            assert!(!e.probe.ready, "{key} missing must not be ready");
+            assert!(e.tools.is_none());
+            let not_run = e
+                .probe
+                .checks
+                .iter()
+                .filter(|c| c.required && c.status == CheckStatus::NotRun)
+                .count();
+            assert!(not_run >= 1, "{key}: {:?}", e.probe.checks);
+        }
+        let no_agent = eval(&without(&without(&good(), "claude_path"), "codex_path"));
+        assert!(!no_agent.probe.ready);
+        assert_eq!(status(&no_agent, "agent_cli"), CheckStatus::NotRun);
+        // An advisory check not run does not block.
+        let no_load = eval(&without(&good(), "load1"));
+        assert!(no_load.probe.ready);
+        assert_eq!(status(&no_load, "load"), CheckStatus::NotRun);
+    }
+
+    #[test]
+    fn signin_is_always_not_run() {
+        for pairs in [good(), without(&good(), "claude_path"), vec![]] {
+            let e = eval(&pairs);
+            assert_eq!(status(&e, "signin"), CheckStatus::NotRun);
+            let signin = e.probe.checks.iter().find(|c| c.id == "signin").unwrap();
+            assert!(!signin.required);
+            assert!(signin.detail.starts_with("Not checked"));
+        }
+    }
+
+    #[test]
+    fn thresholds_fail_rather_than_pass() {
+        let old_git: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "git_version" {
+                    (k, "git version 2.29.9")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert_eq!(status(&eval(&old_git), "git"), CheckStatus::Fail);
+        let old_tmux: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "tmux_version" {
+                    (k, "tmux 2.9a")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert_eq!(status(&eval(&old_tmux), "tmux"), CheckStatus::Fail);
+        let tight: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "free_kib" {
+                    (k, "10485759")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert_eq!(
+            status(&eval(&tight), "disk"),
+            CheckStatus::Fail,
+            "one KiB under 10 GiB"
+        );
+        let exact: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "free_kib" {
+                    (k, "10485760")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert_eq!(status(&eval(&exact), "disk"), CheckStatus::Pass);
+        let unreadable: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "git_version" {
+                    (k, "git version unknown")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert_eq!(
+            status(&eval(&unreadable), "git"),
+            CheckStatus::NotRun,
+            "an unreadable version is not a pass"
+        );
+        let no_helper: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "git_upload_pack" {
+                    (k, "")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        assert_eq!(status(&eval(&no_helper), "git"), CheckStatus::Fail);
+    }
+
+    #[test]
+    fn versions_parse_the_way_the_tools_print_them() {
+        assert_eq!(
+            version_of("git version 2.39.3 (Apple Git-146)"),
+            Some((2, 39))
+        );
+        assert_eq!(version_of("tmux 3.3a"), Some((3, 3)));
+        assert_eq!(version_of("tmux next-3.4"), Some((3, 4)));
+        assert_eq!(version_of("tmux 3.5-rc"), Some((3, 5)));
+        assert_eq!(version_of("tmux master"), None);
+        assert_eq!(version_of(""), None);
+    }
+
+    #[test]
+    fn a_path_with_odd_characters_makes_the_runner_not_ready() {
+        let bad: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "tmux_path" {
+                    (k, "/opt/tm ux;x")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let e = eval(&bad);
+        assert!(!e.probe.ready, "unquotable paths are never ready");
+        assert!(e.tools.is_none(), "unquotable paths are never recorded");
+        let paths = e
+            .probe
+            .checks
+            .iter()
+            .find(|c| c.id == "paths")
+            .expect("the offending path is named");
+        assert_eq!(paths.status, CheckStatus::Fail);
+        assert!(paths.detail.contains("tmux_path"), "{}", paths.detail);
+        let bad_login: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| {
+                if k == "login_path" {
+                    (k, "/a:$(b)")
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let e = eval(&bad_login);
+        assert!(!e.probe.ready && e.tools.is_none());
+    }
+
+    #[test]
+    fn oversized_or_unframed_output_is_refused() {
+        let framed = format!("{BEGIN}\nos=Linux\n{END}\n");
+        assert!(parse(framed.as_bytes()).is_ok());
+        let big = format!("{BEGIN}\nos={}\n{END}\n", "x".repeat(70_000));
+        assert!(parse(big.as_bytes()).is_err(), "over 64 KiB");
+        for bad in [
+            String::new(),
+            "os=Linux\n".to_string(),
+            format!("{BEGIN}\nos=Linux\n"),
+            format!("{END}\n{BEGIN}\n"),
+            format!("{BEGIN}\n{END}\n{BEGIN}\n{END}\n"),
+            format!("{BEGIN}\n{BEGIN}\n{END}\n"),
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn text_outside_the_frame_and_unknown_keys_are_ignored_and_the_first_value_wins() {
+        let text = format!(
+            "Welcome to the box\nos=Hijack\n{BEGIN}\nos=Linux\nfuture_key=whatever\nBAD KEY=1\nos=Second\n{END}\ntrailing=1\n"
+        );
+        let facts = parse(text.as_bytes()).unwrap();
+        assert_eq!(facts.get("os"), Some("Linux"));
+        assert_eq!(facts.get("future_key"), Some("whatever"));
+        assert_eq!(facts.get("trailing"), None);
+        assert_eq!(facts.get("BAD KEY"), None);
+    }
+
+    #[test]
+    fn the_script_is_framed_and_carries_no_unquoted_input() {
+        assert!(SCRIPT.contains(BEGIN) && SCRIPT.contains(END));
+        assert!(
+            SCRIPT.trim_end().ends_with("main \"$@\""),
+            "the whole script is read before it runs"
+        );
+        assert!(SCRIPT.contains("exec </dev/null"));
+    }
+}

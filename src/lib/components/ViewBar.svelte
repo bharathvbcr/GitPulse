@@ -21,9 +21,10 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, RefreshCw } from "@lucide/svelte";
+  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { focusModeStore } from "../stores/focusModeStore";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { plural } from "../agents/plane";
@@ -249,6 +250,21 @@
         {/if}
       </button>
     {/if}
+
+    <button
+      type="button"
+      class="gp-chip shrink-0 cursor-pointer"
+      data-tone={$focusModeStore.active ? "accent" : "neutral"}
+      data-testid="agent-focus-toggle"
+      aria-pressed={$focusModeStore.active}
+      title={$focusModeStore.active
+        ? "Exit Agent Focus mode and restore hidden views (⌘⇧Z)"
+        : "Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (⌘⇧Z)"}
+      onclick={() => focusModeStore.toggle()}
+    >
+      <Focus size={12} aria-hidden="true" />
+      <span class="hidden @min-[1200px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+    </button>
 
     <TerminalPill />
 

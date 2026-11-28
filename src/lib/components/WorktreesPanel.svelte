@@ -52,6 +52,7 @@
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
@@ -930,7 +931,26 @@
 
   function onWorktreeWindowKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event)) return;
     if (!isSurfaceShortcutEligible(panelRoot, event.target)) return;
+    if (wtBracketPrefix) {
+      const seqHit = keymapStore.resolveSequence(wtBracketPrefix, event, "global");
+      if (seqHit?.kind === "unbound") {
+        wtBracketPrefix = null;
+        event.preventDefault();
+        return;
+      }
+      if (seqHit?.kind === "action") {
+        if (seqHit.action === "worktree.next_review" || seqHit.action === "worktree.prev_review") {
+          wtBracketPrefix = null;
+          if (dirtyQueue.length > 0) {
+            event.preventDefault();
+            void stepDirtyWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
+          }
+          return;
+        }
+      }
+    }
     if (event.key === "[" || event.key === "]") {
       wtBracketPrefix = event.key;
       if (wtBracketTimer !== null) clearTimeout(wtBracketTimer);
@@ -949,6 +969,20 @@
     }
     wtBracketPrefix = null;
   }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "worktree.next_review" || action === "worktree.prev_review") {
+        rawEvent.preventDefault();
+        void stepDirtyWorktree(action === "worktree.next_review" ? 1 : -1);
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
 </script>
 
 <svelte:window onkeydown={onWorktreeWindowKeydown} />

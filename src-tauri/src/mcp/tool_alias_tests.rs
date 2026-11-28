@@ -62,7 +62,13 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_EXPOSE_LEGACY_ENV);
 
     let names = listed();
-    assert_eq!(names.len(), 66, "expected 55 waylode_* + 11 devmap_*");
+    let expected_canonical = 55 + devmap_parity::TOOL_NAMES.len();
+    assert_eq!(
+        names.len(),
+        expected_canonical,
+        "expected 55 waylode_* + {} devmap_*",
+        devmap_parity::TOOL_NAMES.len()
+    );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
@@ -87,7 +93,12 @@ fn expose_legacy_lists_all_55_deprecated_aliases_beside_canonical_66() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    assert_eq!(names.len(), 121, "expected 66 canonical + 55 legacy tools");
+    let expected_canonical = 55 + devmap_parity::TOOL_NAMES.len();
+    assert_eq!(
+        names.len(),
+        expected_canonical + 55,
+        "expected {expected_canonical} canonical + 55 legacy tools"
+    );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
     assert!(names.contains(&"devmap_search".to_string()));

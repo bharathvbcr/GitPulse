@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use dc_regress::history::HistoryRefusal;
 use dc_regress::{AffectedTestFile, BlobIdentity, BlobReader, CodeGraph, ConeEntry, GraphSymbol};
 use devmap_query::model::Request;
-use devmap_query::StoreQueryEngine;
+use devmap_query::{StackedStore, StoreQueryEngine};
 use devmap_store::Store;
 
 /// Token budget for the cone walk.
@@ -62,6 +62,8 @@ const TESTS_BUDGET: u32 = 60_000;
 
 pub struct StoreGraph<'a> {
     store: &'a Store,
+    /// Optional stacked-worktree delta overlay (`base.sqlite` + `delta.sqlite` + tombstones).
+    stacked: Option<&'a StackedStore>,
     repo: PathBuf,
     /// The commit the generation was built at. `None` when the store never
     /// recorded one, which makes every basis `Unknown` and every file refuse —
@@ -95,10 +97,34 @@ pub struct StoreGraph<'a> {
 
 impl<'a> StoreGraph<'a> {
     pub fn new(store: &'a Store, repo: &Path) -> anyhow::Result<Self> {
+        Self::new_with_stacked(store, None, repo)
+    }
+
+    /// Presents a [`StackedStore`] (`base.sqlite` + `delta.sqlite` + tombstones)
+    /// rooted at the stacked lane's worktree.
+    pub fn from_stacked(stacked: &'a StackedStore) -> anyhow::Result<Self> {
+        Self::new_with_stacked(stacked.base_store(), Some(stacked), stacked.worktree_root())
+    }
+
+    /// Presents `store` overlaid with an optional [`StackedStore`] delta
+    /// layer at `repo`. When `stacked` is `None`, behaves identically to
+    /// [`Self::new`].
+    pub fn new_with_stacked(
+        store: &'a Store,
+        stacked: Option<&'a StackedStore>,
+        repo: &Path,
+    ) -> anyhow::Result<Self> {
         let head_sha = store.latest_generation_head_sha()?;
         let mut by_file: HashMap<String, Vec<GraphSymbol>> = HashMap::new();
         let mut file_nodes: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for symbol in store.all_symbols()? {
+        let symbols = match stacked {
+            Some(stacked) => stacked
+                .all_merged_symbols()?
+                .map(|page| page.rows)
+                .unwrap_or_default(),
+            None => store.all_symbols()?,
+        };
+        for symbol in symbols {
             // The node-id shape decides, not the stored `kind`: `file_of` and
             // the cone walk already agree that an id without `::` names a
             // file, and a second rule here could disagree with them about the
@@ -122,8 +148,19 @@ impl<'a> StoreGraph<'a> {
                     body_exact: None,
                 });
         }
+        if let Some(stacked) = stacked {
+            // Delta-overlay extractions store symbol entries without bare file
+            // nodes; retain the overlay file paths so whole-file symptom lookup
+            // still resolves against newly added or edited files.
+            for path in stacked.overlay().added_extractions.keys() {
+                if !stacked.overlay().is_file_tombstoned(Path::new(path)) {
+                    file_nodes.insert(path.clone());
+                }
+            }
+        }
         Ok(Self {
             store,
+            stacked,
             repo: repo.to_path_buf(),
             head_sha,
             by_file,
@@ -186,6 +223,24 @@ impl<'a> StoreGraph<'a> {
 
     /// The blob id of `file` as of the indexed commit.
     fn basis_for(&self, file: &str) -> BlobIdentity {
+        if let Some(stacked) = self.stacked {
+            let path = Path::new(file);
+            if stacked.overlay().is_file_tombstoned(path) {
+                return BlobIdentity::Unknown;
+            }
+            // Delta-overlay spans were extracted from the worktree's edited
+            // file on disk rather than the base snapshot's `head_sha` blob.
+            // Reporting a `Worktree` identity prevents matching edited byte
+            // offsets against the stale base commit's lines.
+            if let Some(ext) = stacked.overlay().added_extractions.get(file) {
+                return BlobIdentity::Worktree {
+                    digest: format!("delta:{:016x}", ext.content_hash),
+                };
+            }
+            if stacked.overlay().modified_files.contains_key(path) {
+                return BlobIdentity::Unknown;
+            }
+        }
         let Some(head) = &self.head_sha else {
             return BlobIdentity::Unknown;
         };
@@ -266,7 +321,7 @@ impl CodeGraph for StoreGraph<'_> {
         // calls, transitively. Its *callers* cannot have caused it; they are
         // downstream of the failure, not upstream of it. So the cone is the
         // transitive callee closure, which `trace` walks.
-        let engine = StoreQueryEngine::new(self.store);
+        let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let request = Request {
             query: symbol.to_string(),
             token_budget: CONE_BUDGET,
@@ -332,7 +387,7 @@ impl CodeGraph for StoreGraph<'_> {
         if seeds.is_empty() {
             return (Vec::new(), false);
         }
-        let engine = StoreQueryEngine::new(self.store);
+        let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, (String, u32)> = HashMap::new();
         let mut incomplete = false;
 
@@ -400,7 +455,7 @@ impl CodeGraph for StoreGraph<'_> {
         // seeds, and a test's distance is the shortest any chunk reported.
         // Trimming to the cap instead would drop tests reachable only from the
         // seeds that did not fit, with nothing in the report to say so.
-        let engine = StoreQueryEngine::new(self.store);
+        let engine = StoreQueryEngine::new(self.store).with_stacked(self.stacked);
         let mut nearest: HashMap<String, u32> = HashMap::new();
         let mut incomplete = false;
 
@@ -542,5 +597,319 @@ mod tests {
     #[test]
     fn a_path_containing_a_colon_still_splits_at_the_separator() {
         assert_eq!(file_of("src/od:d/name.rs::f"), Some("src/od:d/name.rs"));
+    }
+
+    mod stacked_tests {
+        use crate::StoreGraph;
+        use dc_regress::{BlobIdentity, CodeGraph, Unavailable};
+        use devmap_query::{provision_stacked_worktree, StackedStore};
+        use devmap_store::{GenerationWriteOpts, Store};
+        use std::fs;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+        fn temp_dir(tag: &str) -> PathBuf {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dc-regress-store-stacked-{tag}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = remove_readonly_tree(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[cfg(unix)]
+        fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            if !path.exists() {
+                return Ok(());
+            }
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                let mut perms = meta.permissions();
+                if meta.is_dir() {
+                    perms.set_mode(0o755);
+                    let _ = fs::set_permissions(path, perms);
+                    if let Ok(entries) = fs::read_dir(path) {
+                        for entry in entries.flatten() {
+                            let _ = remove_readonly_tree(&entry.path());
+                        }
+                    }
+                    fs::remove_dir(path)
+                } else {
+                    perms.set_mode(0o644);
+                    let _ = fs::set_permissions(path, perms);
+                    fs::remove_file(path)
+                }
+            } else {
+                Ok(())
+            }
+        }
+
+        #[cfg(not(unix))]
+        fn remove_readonly_tree(path: &Path) -> std::io::Result<()> {
+            if path.exists() {
+                fs::remove_dir_all(path)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn git(cwd: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .current_dir(cwd)
+                .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        fn index_repo(anchor: &Path, rels: &[&str]) -> Store {
+            let db_path = anchor.join(".devmap/codeintel/devmap.sqlite");
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let canon = anchor.canonicalize().unwrap();
+            store.bind_repo_root(&canon).unwrap();
+            let exts: Vec<_> = rels
+                .iter()
+                .map(|rel| {
+                    devmap_extract::extract_file(
+                        rel,
+                        &fs::read_to_string(anchor.join(rel)).unwrap(),
+                    )
+                })
+                .collect();
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            let head = git(anchor, &["rev-parse", "HEAD"]);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+            store
+        }
+
+        fn setup_stacked_fixture(tag: &str) -> (PathBuf, PathBuf, PathBuf, String, String, Store) {
+            let root = temp_dir(tag);
+            let anchor = root.join("anchor");
+            fs::create_dir_all(anchor.join("src")).unwrap();
+            fs::create_dir_all(anchor.join("tests")).unwrap();
+            fs::write(
+                anchor.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("src/base_caller.rs"),
+                "use crate::lib::target_fn;\npub fn base_caller() -> i32 {\n    target_fn(1)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                anchor.join("tests/base_test.rs"),
+                "use crate::base_caller::base_caller;\n#[test]\nfn base_smoke() {\n    assert_eq!(base_caller(), 2);\n}\n",
+            )
+            .unwrap();
+
+            git(&anchor, &["init", "-b", "main"]);
+            git(&anchor, &["add", "."]);
+            git(&anchor, &["commit", "-m", "initial"]);
+            let c1 = git(&anchor, &["rev-parse", "HEAD"]);
+
+            // Commit c2 changes `target_fn` so blast/suspects have a real commit diff.
+            fs::write(
+                anchor.join("src/lib.rs"),
+                "pub fn target_fn(x: i32) -> i32 {\n    x + 42\n}\n",
+            )
+            .unwrap();
+            git(&anchor, &["add", "src/lib.rs"]);
+            git(&anchor, &["commit", "-m", "change target_fn"]);
+            let c2 = git(&anchor, &["rev-parse", "HEAD"]);
+
+            let store = index_repo(
+                &anchor,
+                &["src/lib.rs", "src/base_caller.rs", "tests/base_test.rs"],
+            );
+
+            let lane = root.join("lane");
+            git(
+                &anchor,
+                &["worktree", "add", "-b", "lane", lane.to_str().unwrap()],
+            );
+            provision_stacked_worktree(&anchor, &lane).unwrap();
+            (root, anchor, lane, c1, c2, store)
+        }
+
+        #[test]
+        fn stacked_store_reflects_delta_additions_in_blast_suspects_and_affected_tests() {
+            let (root, anchor, lane, c1, c2, base_store) = setup_stacked_fixture("additions");
+
+            // Add a new caller and a new test in the stacked worktree and sync delta.sqlite.
+            fs::write(
+                lane.join("src/delta_caller.rs"),
+                "use crate::lib::target_fn;\npub fn delta_symptom() -> i32 {\n    target_fn(7)\n}\n",
+            )
+            .unwrap();
+            fs::write(
+                lane.join("tests/delta_test.rs"),
+                "use crate::lib::target_fn;\n#[test]\nfn test_delta_target() {\n    assert_eq!(target_fn(1), 43);\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            assert!(stacked.has_delta_changes());
+
+            // Single-store graph does NOT see lane delta edits (backward compatibility preserved).
+            let single = StoreGraph::new(&base_store, &anchor).unwrap();
+            assert!(single.resolve_symptom("delta_symptom").is_empty());
+            let single_blast = dc_regress::blast(&anchor, &single, &c1, &c2, 3);
+            assert!(
+                !single_blast
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/delta_caller.rs::delta_symptom"),
+                "single-store blast should not see delta symbols"
+            );
+
+            // Stacked graph sees delta symbols, delta edges, and delta tests.
+            let graph = StoreGraph::from_stacked(&stacked).unwrap();
+            assert_eq!(
+                graph.resolve_symptom("delta_symptom"),
+                vec!["src/delta_caller.rs::delta_symptom".to_string()]
+            );
+            assert_eq!(
+                graph.resolve_symptom("src/delta_caller.rs"),
+                vec!["src/delta_caller.rs".to_string()]
+            );
+
+            // Untouched base file keeps git Blob basis; delta-edited file carries Worktree basis.
+            let (_, base_basis) = graph.symbols_in("src/lib.rs");
+            assert!(matches!(base_basis, BlobIdentity::Blob(_)));
+            let (delta_syms, delta_basis) = graph.symbols_in("src/delta_caller.rs");
+            assert!(!delta_syms.is_empty());
+            assert!(matches!(delta_basis, BlobIdentity::Worktree { .. }));
+
+            // Cone from delta symptom reaches committed target_fn.
+            let (cone, incomplete) = graph.cone("src/delta_caller.rs::delta_symptom", 3);
+            assert!(!incomplete);
+            assert!(
+                cone.iter()
+                    .any(|e| e.qualified_name == "src/lib.rs::target_fn"),
+                "cone from delta symptom should reach src/lib.rs::target_fn: {cone:?}"
+            );
+
+            // Suspects for delta symptom blames commit c2 (which edited target_fn).
+            let until = graph.indexed_head().unwrap().to_string();
+            let suspect_report =
+                dc_regress::suspects(&lane, &graph, "delta_symptom", &c1, &until, 3);
+            assert!(
+                suspect_report.suspects.iter().any(|s| s.commit == c2),
+                "suspects should find c2 via delta edge: {:?}",
+                suspect_report
+            );
+
+            // Blast from c1..c2 includes delta_symptom in impacted and delta_test.rs in affected_tests.
+            let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
+            assert!(
+                blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/delta_caller.rs::delta_symptom"),
+                "blast impacted missing delta_symptom: {:?}",
+                blast_report.impacted
+            );
+            assert!(
+                blast_report
+                    .tests
+                    .iter()
+                    .any(|t| t.path == "tests/delta_test.rs"),
+                "blast tests missing tests/delta_test.rs: {:?}",
+                blast_report.tests
+            );
+
+            drop(graph);
+            drop(stacked);
+            drop(base_store);
+            let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn stacked_store_reflects_delta_tombstones_in_blast_suspects_and_affected_tests() {
+            let (root, _anchor, lane, c1, _c2, _base_store) = setup_stacked_fixture("tombstones");
+
+            // Delete base_caller.rs and rewrite base_test.rs so neither depends on target_fn anymore.
+            fs::remove_file(lane.join("src/base_caller.rs")).unwrap();
+            fs::write(
+                lane.join("tests/base_test.rs"),
+                "#[test]\nfn base_smoke() {\n    assert_eq!(1 + 1, 2);\n}\n",
+            )
+            .unwrap();
+
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            assert!(stacked.has_delta_changes());
+
+            let graph =
+                StoreGraph::new_with_stacked(stacked.base_store(), Some(&stacked), &lane).unwrap();
+
+            // Tombstoned base_caller is gone from symptom resolution and blast/affected_tests.
+            assert!(graph.resolve_symptom("base_caller").is_empty());
+            assert!(graph.resolve_symptom("src/base_caller.rs").is_empty());
+
+            let until = graph.indexed_head().unwrap().to_string();
+            let suspect_report = dc_regress::suspects(&lane, &graph, "base_caller", &c1, &until, 3);
+            assert!(
+                suspect_report
+                    .unavailable
+                    .iter()
+                    .any(|u| matches!(u, Unavailable::SymptomNotFound { .. })),
+                "tombstoned symptom should report SymptomNotFound: {:?}",
+                suspect_report.unavailable
+            );
+
+            let blast_report = dc_regress::blast(&lane, &graph, &c1, &until, 3);
+            assert!(
+                !blast_report
+                    .impacted
+                    .iter()
+                    .any(|s| s.qualified_name == "src/base_caller.rs::base_caller"),
+                "tombstoned base_caller should not appear in blast impacted: {:?}",
+                blast_report.impacted
+            );
+            assert!(
+                !blast_report
+                    .tests
+                    .iter()
+                    .any(|t| t.path == "tests/base_test.rs"),
+                "rewritten base_test.rs without target_fn call should not appear in tests: {:?}",
+                blast_report.tests
+            );
+
+            drop(graph);
+            drop(stacked);
+            let _ = remove_readonly_tree(&root);
+        }
     }
 }

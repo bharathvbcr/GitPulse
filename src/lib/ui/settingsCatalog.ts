@@ -59,6 +59,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   // and Windows and Linux have no Dock to hide.
   { id: "hide-dock", section: "layout", label: "Hide Dock icon while closed",
     keywords: "dock accessory menu bar hide closed window", requires: "dockHiding" },
+  {
+    id: "keybindings-editor",
+    section: "keybindings",
+    label: "Keybindings editor & presets",
+    keywords: "keybindings shortcuts keymap vim triage leader rebind chord conflict preset",
+  },
+  {
+    id: "config-portability",
+    section: "keybindings",
+    label: "Export / import Waylode config JSON",
+    keywords: "dotfiles export import config json backup keybindings editor notifications recipes",
+  },
   { id: "status-icon-counts", section: "layout", label: "Show counts beside the icon",
     keywords: "tray title counts conflicts changed menu bar" },
   { id: "launch-at-login", section: "layout", label: "Open at login",

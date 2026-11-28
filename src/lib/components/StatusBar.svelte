@@ -1,6 +1,6 @@
 <script lang="ts">
   import { openConflicts } from "../ui/workConflicts";
-  import { repoStore } from "../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { LAYERS } from "../ui/layers";
@@ -33,6 +33,7 @@
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
   import { loadHostLoadSegment } from "./lazyLoaders";
+  import LiveSpendHud from "./LiveSpendHud.svelte";
 
   let {
     onOpenShortcuts,
@@ -365,6 +366,7 @@
          stays mounted at zero height, and a pill left in it would be a second,
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
+      <LiveSpendHud variant="statusbar" repoPath={$currentRepoPath} />
       <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
            as a static import they pushed the entry chunk past its 640 KB budget.
            Until the chunk lands the bar draws nothing here, as it does before

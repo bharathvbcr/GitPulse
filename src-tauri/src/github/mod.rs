@@ -6,6 +6,7 @@ use crate::engine::process::{
 use crate::ipc_error::CommandError;
 pub mod actions;
 pub mod avatars;
+pub mod forge;
 pub mod outcome;
 pub mod pr_worktree;
 use outcome::RunOutcome;

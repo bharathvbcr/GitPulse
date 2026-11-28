@@ -1,15 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
+
 /// Usage text for `--help` / `-h`. Without this the flag falls through to
 /// `waylode_lib::run()`, whose single-instance handoff raises the running
 /// app's window. `--cleaner-due` is deliberately omitted: it is launchd
 /// plumbing, not something a person types.
-const USAGE: &str = "waylode: the Waylode desktop app.\n\
+const USAGE: &str = "waylode: the Waylode desktop app and unified CLI.\n\
 \n\
-Run it with no arguments to open the app; it takes none for normal use.\n\
-The command-line tools are separate binaries: `waylode-mcp` (tools, describe,\n\
-call, read) queries and drives Waylode from a shell, and `waylode-hook` is the\n\
-hook executable agent hosts invoke.\n";
+Run it with no arguments (or a repository path) to open the desktop app.\n\
+\n\
+SUBCOMMANDS:\n\
+    status [--repo <path>] [--json]   Show Waylode, sandbox, harness, and repo status\n\
+    doctor [--fix] [--json]           Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
+    open <path>                       Open a repository in the desktop app\n\
+    worktree <args...>                Delegate to the waylode-worktree engine\n\
+\n\
+COMPANION TOOLS:\n\
+The MCP and hook tools also exist as standalone binaries: `waylode-mcp` (tools,\n\
+describe, call, read) queries and drives Waylode from a shell, and `waylode-hook`\n\
+is the hook executable agent hosts invoke.\n";
 
 /// Arguments that are answered before the app starts: `--help` and `-h`, as
 /// the first argument only. Every other invocation, including none, launchd's
@@ -39,6 +49,17 @@ fn main() {
     if let Some((text, code)) = early_exit(&args) {
         write_usage(&mut std::io::stdout().lock(), &text);
         std::process::exit(code);
+    }
+    if let Some(parsed) = cli::parse_args(&args) {
+        let code = match parsed {
+            Ok(cmd) => cli::execute(cmd),
+            Err(err) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr().lock(), "waylode: {err}");
+                2
+            }
+        };
+        waylode_lib::procguard::exit(code);
     }
     if std::env::args_os()
         .nth(1)

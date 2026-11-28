@@ -363,10 +363,17 @@
   import {
     getImpactAtRung,
     getImpactLayeredMany,
+    getNeighbors,
     cancelCodeintelQuery,
     newCodeintelCancelToken,
     symbolsForFile,
   } from "../codeintel/client";
+  import {
+    extractIdentifierAt,
+    pickIdentifierOnLine,
+    resolveSymbolDefinition,
+  } from "../codeintel/inlineNavigation";
+  import { requestReveal } from "../files/revealRequests";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
   import { previewMarkers } from "../codeintel/previewStore";
@@ -395,6 +402,8 @@
     type ReviewCommentSide,
   } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
 
@@ -981,11 +990,13 @@
    * never invent groups from a stale generation.
    */
   let hunkSymbols = $state<Map<string, string>>(new Map());
+  let hunkSymbolCounts = $state<Map<string, { callers: number; callees: number; incomplete: boolean }>>(new Map());
   const currentHunkSymbol = $derived.by(() => {
     if (!currentSection || !currentHunk) return "";
     const key = `${currentSection.path}#${currentHunk.index}`;
     return hunkSymbols.get(key) ?? "";
   });
+  const currentHunkCounts = $derived(currentHunkSymbol ? (hunkSymbolCounts.get(currentHunkSymbol) ?? null) : null);
 
   /**
    * Last (repo, path, commit, hunk headers) the symbol lookup ran for. A plain
@@ -1046,12 +1057,45 @@
           const page = await symbolsForFile(repo, path, headSha);
           if (!guard.isLive()) return;
           if (!page.available || !page.head_matches) continue;
-          hunkSymbols = hunkSymbolLabels(hunks, page.items);
+          const labels = hunkSymbolLabels(hunks, page.items);
+          hunkSymbols = labels;
+          const uniqueTargets = [...new Set([...labels.values()].filter(Boolean))].slice(0, 12);
+          if (uniqueTargets.length > 0) {
+            void getNeighbors(repo, uniqueTargets)
+              .then((rows) => {
+                if (!guard.isLive()) return;
+                const nextCounts = new Map<string, { callers: number; callees: number; incomplete: boolean }>();
+                for (const row of rows) {
+                  nextCounts.set(row.target, {
+                    callers: row.callers.total,
+                    callees: row.callees.total,
+                    incomplete: Boolean(
+                      row.callers.walk_incomplete ||
+                        row.callers.truncated ||
+                        row.callees.walk_incomplete ||
+                        row.callees.truncated,
+                    ),
+                  });
+                }
+                hunkSymbolCounts = nextCounts;
+              })
+              .catch(() => {
+                if (guard.isLive()) hunkSymbolCounts = new Map();
+              });
+          } else {
+            hunkSymbolCounts = new Map();
+          }
           return;
         }
-        if (guard.isLive()) hunkSymbols = new Map();
+        if (guard.isLive()) {
+          hunkSymbols = new Map();
+          hunkSymbolCounts = new Map();
+        }
       } catch {
-        if (guard.isLive()) hunkSymbols = new Map();
+        if (guard.isLive()) {
+          hunkSymbols = new Map();
+          hunkSymbolCounts = new Map();
+        }
       }
     })();
   });
@@ -1614,10 +1658,120 @@
     }, 800);
   }
 
+  let pendingDiffGdPrefix = false;
+  let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function jumpToDiffSymbol(symbolName: string): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || !symbolName) return;
+    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
+    if (!resolved) {
+      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      return;
+    }
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code");
+  }
+
+  function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const body =
+      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
+        ? line.content.slice(1)
+        : line.content;
+    const ident =
+      pickIdentifierOnLine(spanText, 1) ??
+      extractIdentifierAt(body, 1)?.name ??
+      pickIdentifierOnLine(body, 1);
+    if (!ident) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void jumpToDiffSymbol(ident);
+  }
+
+  function activeDiffIdentifier(): string | null {
+    const firstSelectedIdx = selectedLines.size > 0 ? Math.min(...selectedLines) : -1;
+    if (firstSelectedIdx >= 0 && lines[firstSelectedIdx]) {
+      const text = lines[firstSelectedIdx].content.slice(1);
+      const ident = pickIdentifierOnLine(text, 1);
+      if (ident) return ident;
+    }
+    if (currentHunkSymbol) return currentHunkSymbol;
+    return null;
+  }
+
+  $effect(() => () => {
+    if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
+  });
+
+  const DIFF_OWNED_ACTIONS = new Set([
+    "diff.next_file",
+    "diff.prev_file",
+    "diff.next_hunk",
+    "diff.prev_hunk",
+    "diff.stage_line",
+    "diff.unstage_line",
+    "code.goto_definition",
+  ]);
+
+  function runDiffKeyAction(action: string): boolean {
+    switch (action) {
+      case "diff.next_file":
+        stepUnviewed(1);
+        return true;
+      case "diff.prev_file":
+        stepUnviewed(-1);
+        return true;
+      case "diff.next_hunk":
+        stepChange(1);
+        return true;
+      case "diff.prev_hunk":
+        stepChange(-1);
+        return true;
+      case "diff.stage_line":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
+        if (selectedLines.size > 0) void stageSelected(true);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "diff.unstage_line":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
+        if (selectedLines.size > 0) void stageSelected(false);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "code.goto_definition": {
+        const ident = activeDiffIdentifier();
+        if (ident) {
+          void jumpToDiffSymbol(ident);
+          return true;
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(rootEl)) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action && runDiffKeyAction(action)) {
+        rawEvent.preventDefault();
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
+
   function onWindowKeydown(event: KeyboardEvent): void {
     // A handler nearer the key (the find box, a popover, a dialog) has already
     // answered it; this one is on the window and must not answer it twice.
     if (event.defaultPrevented) return;
+    const macos = isMacOS();
+    if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
     if (!isSurfaceShortcutVisible(rootEl)) return;
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName;
@@ -1663,6 +1817,74 @@
       return;
     }
     if (
+      !typing &&
+      !onControl &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      (nothingFocused || inPane)
+    ) {
+      if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (pendingDiffGdPrefix) {
+          const gdSeqHit =
+            keymapStore.resolveSequence("g", event, "diff") ??
+            keymapStore.resolveSequence("g", event, "view:code");
+          if (gdSeqHit?.kind === "unbound") {
+            pendingDiffGdPrefix = false;
+            if (pendingDiffGdTimer !== null) {
+              clearTimeout(pendingDiffGdTimer);
+              pendingDiffGdTimer = null;
+            }
+            event.preventDefault();
+            return;
+          }
+          if (gdSeqHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(gdSeqHit.action)) {
+            pendingDiffGdPrefix = false;
+            if (pendingDiffGdTimer !== null) {
+              clearTimeout(pendingDiffGdTimer);
+              pendingDiffGdTimer = null;
+            }
+            if (runDiffKeyAction(gdSeqHit.action)) {
+              event.preventDefault();
+            }
+            return;
+          }
+        }
+        if (bracketPrefix) {
+          const seqHit = keymapStore.resolveSequence(bracketPrefix, event, "diff");
+          if (seqHit?.kind === "unbound") {
+            bracketPrefix = null;
+            event.preventDefault();
+            return;
+          }
+          if (seqHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(seqHit.action)) {
+            if (runDiffKeyAction(seqHit.action)) {
+              bracketPrefix = null;
+              event.preventDefault();
+              return;
+            }
+          }
+        }
+      }
+      const keyHit = keymapStore.resolve(event, "diff", macos);
+      if (keyHit?.kind === "unbound") {
+        event.preventDefault();
+        return;
+      }
+      if (keyHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(keyHit.action)) {
+        if (runDiffKeyAction(keyHit.action)) {
+          event.preventDefault();
+          return;
+        }
+      }
+    }
+    if (event.key === "F12" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && isSurfaceShortcutEligible(rootEl, target) && (nothingFocused || inPane)) {
+      const ident = activeDiffIdentifier();
+      if (ident) {
+        event.preventDefault();
+        void jumpToDiffSymbol(ident);
+      }
+      return;
+    }
+    if (
       !event.metaKey &&
       !event.ctrlKey &&
       !event.altKey &&
@@ -1671,11 +1893,34 @@
       isSurfaceShortcutEligible(rootEl, target) &&
       (nothingFocused || inPane)
     ) {
+      const lower = event.key.toLowerCase();
+      if (lower === "g" && !event.shiftKey && !pendingDiffGdPrefix) {
+        pendingDiffGdPrefix = true;
+        if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
+        pendingDiffGdTimer = setTimeout(() => {
+          pendingDiffGdPrefix = false;
+          pendingDiffGdTimer = null;
+        }, 600);
+        return;
+      }
+      if (lower === "d" && !event.shiftKey && pendingDiffGdPrefix) {
+        pendingDiffGdPrefix = false;
+        if (pendingDiffGdTimer !== null) {
+          clearTimeout(pendingDiffGdTimer);
+          pendingDiffGdTimer = null;
+        }
+        const ident = activeDiffIdentifier();
+        if (ident) {
+          event.preventDefault();
+          void jumpToDiffSymbol(ident);
+        }
+        return;
+      }
+      pendingDiffGdPrefix = false;
       if (event.key === "[" || event.key === "]") {
         setBracketPrefix(event.key);
         return;
       }
-      const lower = event.key.toLowerCase();
       if (lower === "f" && bracketPrefix) {
         const delta = bracketPrefix === "]" ? 1 : -1;
         bracketPrefix = null;
@@ -2762,6 +3007,11 @@
             <span class="shrink-0 font-mono opacity-70">{currentHunk.header}</span>
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
+              {#if currentHunkCounts}
+                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="DevMap callers / callees for {currentHunkSymbol}">
+                  ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete ? "+" : ""}
+                </span>
+              {/if}
               <!-- The symbol this hunk changes, as a symptom: which commit
                    since the last known good could have broken it. -->
               <button
@@ -3093,7 +3343,7 @@
        drag. Both layouts render through this one snippet, so the marker
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
-    >{#each rowSpans(line, index) as span}<span
+    >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
             ? 'rounded-sm bg-danger/35 font-semibold'
@@ -3102,7 +3352,8 @@
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
             : 'rounded-sm bg-warn/30'
-          : ''}">{span.text}</span
+          : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
+        onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
       >{/each}</span
   >
 {/snippet}

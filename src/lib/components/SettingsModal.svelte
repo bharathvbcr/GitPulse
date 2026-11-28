@@ -29,6 +29,7 @@
     AlertTriangle,
     RotateCcw,
     Search,
+    Keyboard,
     X,
   } from "@lucide/svelte";
   import { getMcpInfo } from "../insights/client";
@@ -112,6 +113,7 @@
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
+  import KeybindingsSettings from "./KeybindingsSettings.svelte";
 
   let {
     isOpen = false,
@@ -542,6 +544,7 @@
     graph: GitBranch,
     diff: FileCode,
     analysis: FlaskConical,
+    keybindings: Keyboard,
     agents: Plug,
     hygiene: ShieldCheck,
     updates: RefreshCw,
@@ -1178,6 +1181,19 @@
                     />
                   </div>
                 </section>
+              {:else if entry.id === "keybindings"}
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
+                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
+                      <KeybindingsSettings mode="editor" />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
+                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
+                      <KeybindingsSettings mode="portability" />
+                    </div>
+                  </section>
+                </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>

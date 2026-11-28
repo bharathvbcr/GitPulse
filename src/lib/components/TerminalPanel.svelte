@@ -70,7 +70,18 @@
     ListPlus,
     Lock,
     LockOpen,
+    Radio,
+    Bookmark,
+    BookmarkPlus,
+    AlertTriangle,
   } from "@lucide/svelte";
+  import LiveSpendHud from "./LiveSpendHud.svelte";
+  import {
+    captureSplitRecipe,
+    materializeRecipeTree,
+    splitRecipesStore,
+    type SavedSplitRecipe,
+  } from "../terminal/splitRecipes";
   import { tokenizeCommand } from "../terminal/tokenize";
   import type { TerminalRunResult } from "../terminal/runResult";
   import { isImeComposition } from "../keyboard/imeGuard";
@@ -561,6 +572,17 @@
   const activeIsNonTerminal = $derived(activeLauncher === "browser" || activeLauncher === "file");
   let splitGroups = $state<SplitGroup[]>([]);
   let zoomedPaneId = $state<string | null>(null);
+  let broadcastInput = $state(false);
+  let recipesMenuOpen = $state(false);
+  let recipeNameDraft = $state("");
+  let recipesAnchorEl = $state<HTMLButtonElement | undefined>(undefined);
+  const recipesDismissal = $derived({
+    anchor: { kind: "element" as const, element: recipesAnchorEl, gap: 4, place: "below" as const, align: "end" as const },
+    estimate: { width: 272, height: 220 },
+    inset: 8,
+    dismiss: { inside: "[data-terminal-recipes-menu], [data-terminal-recipes-btn]", pointer: "pointerdown" as const, escape: "capture" as const },
+    onDismiss: () => (recipesMenuOpen = false),
+  });
   let draggedTabId = $state<string | null>(null);
   let draggedGroupId = $state<string | null>(null);
   let tabDropHint = $state<TabDropZone | null>(null);
@@ -664,6 +686,85 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
+  const broadcastTargets = $derived(
+    broadcastInput && splitRoot
+      ? allSplitLeafIds.filter((id) => {
+          const tab = tabState.tabs.find((candidate) => candidate.id === id);
+          return tab && tab.launcher !== "file" && tab.launcher !== "browser";
+        })
+      : [],
+  );
+
+  $effect(() => {
+    if (broadcastInput && (!splitRoot || broadcastTargets.length < 2)) {
+      broadcastInput = false;
+    }
+  });
+
+  function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
+    if (!broadcastInput || !splitRoot) return;
+    for (const targetId of broadcastTargets) {
+      if (targetId === sourceTabId) continue;
+      sessions[targetId]?.sendRawInput(data, binary);
+    }
+  }
+
+  let recipeBranchSeq = 0;
+  async function saveActiveSplitRecipe() {
+    if (!splitRoot) return;
+    const rawName =
+      recipeNameDraft.trim() ||
+      (await askText({
+        title: "Save split layout recipe",
+        message: "Name this split-pane layout and its pane launchers so you can replay it in one click.",
+        placeholder: "e.g. Claude + Tests + Shell",
+        confirmLabel: "Save recipe",
+      }))?.trim();
+    if (!rawName) return;
+    const recipe = captureSplitRecipe(rawName, splitRoot, tabState.tabs);
+    if (!recipe) {
+      toastStore.error("Need at least 2 panes in the active split group to save a recipe.");
+      return;
+    }
+    splitRecipesStore.save(recipe);
+    recipeNameDraft = "";
+    toastStore.info(`Saved split recipe "${recipe.name}" (${recipe.panes.length} panes).`);
+  }
+
+  function replaySplitRecipe(recipe: SavedSplitRecipe) {
+    if (!repoPath) return;
+    const createdPaneIds: string[] = [];
+    for (const spec of recipe.panes) {
+      const kind: SessionKind = spec.launcher === "file" || spec.launcher === "browser" ? "shell" : spec.launcher;
+      if (!canCreateKind(kind)) {
+        sessionError = capacityTitleFor(kind);
+        break;
+      }
+      const createdId = newTab(kind);
+      if (!createdId) break;
+      if (spec.label) tabState = renameTab(tabState, createdId, spec.label);
+      if (spec.initialCommand) tabState = setTabInitialCommand(tabState, createdId, spec.initialCommand);
+      createdPaneIds.push(createdId);
+    }
+    if (createdPaneIds.length < 2) return;
+    const materialized = materializeRecipeTree(
+      recipe.tree,
+      createdPaneIds,
+      () => `recipe-${++recipeBranchSeq}`,
+    );
+    if (materialized && materialized.kind === "branch") {
+      zoomedPaneId = null;
+      applyGroupsAndCoLocate(
+        upsertSplitGroup(splitGroups, materialized, {
+          name: recipe.name,
+          activePaneId: createdPaneIds[0],
+        }),
+        activateTab(tabState, createdPaneIds[0]),
+      );
+    }
+    recipesMenuOpen = false;
+    toastStore.info(`Opened split recipe "${recipe.name}".`);
+  }
   const splitSlotByTabId = $derived.by(() => {
     const map: Record<string, number> = {};
     allSplitLeafIds.forEach((id, index) => {
@@ -5762,6 +5863,38 @@
             }}
           >1×</button>
         {/if}
+        <LiveSpendHud variant="terminal" {repoPath} />
+        <button
+          type="button"
+          class="gp-btn px-1.5! py-0.5! text-micro! flex items-center gap-1 {broadcastInput ? 'bg-danger/15 border-danger/65 text-danger font-semibold' : 'text-textMuted'}"
+          data-size="sm"
+          data-testid="terminal-broadcast-toggle"
+          aria-pressed={broadcastInput}
+          disabled={!splitRoot}
+          title={broadcastInput
+            ? "Broadcast Input ACTIVE — keystrokes go to all panes in the active split group. Click to turn off."
+            : splitRoot
+              ? "Broadcast typed keystrokes to all panes in the active split group"
+              : "Open a split group (2+ panes) to broadcast input"}
+          onclick={() => (broadcastInput = !broadcastInput)}
+        >
+          <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
+          <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
+        </button>
+        <button
+          bind:this={recipesAnchorEl}
+          type="button"
+          class="gp-icon-btn"
+          data-terminal-recipes-btn
+          data-testid="terminal-recipes-btn"
+          aria-haspopup="menu"
+          aria-expanded={recipesMenuOpen}
+          disabled={!repoPath}
+          title="Saved split-pane layout recipes"
+          onclick={() => (recipesMenuOpen = !recipesMenuOpen)}
+        >
+          <Bookmark size={13} />
+        </button>
         <div class="relative shrink-0" data-terminal-launcher>
           <button
             bind:this={launcherTriggerEl}
@@ -6963,7 +7096,29 @@
       </form>
     {/if}
 
-    <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}>
+    <div class="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden" class:hidden={mode !== "shell"}>
+      {#if broadcastInput && splitRoot}
+        <div
+          class="gp-notice mx-2 mt-1 mb-0 shrink-0 text-micro flex items-center justify-between gap-2"
+          data-tone="danger"
+          role="status"
+          data-testid="terminal-broadcast-banner"
+        >
+          <span class="flex items-center gap-1.5 font-semibold">
+            <AlertTriangle size={12} class="shrink-0" />
+            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+          </span>
+          <button
+            type="button"
+            class="gp-btn text-danger border-danger/65"
+            data-size="sm"
+            onclick={() => (broadcastInput = false)}
+          >
+            Turn off
+          </button>
+        </div>
+      {/if}
+      <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden">
       {#if explorerSidebarOpen && repoPath}
         <aside
           bind:this={explorerAsideEl}
@@ -7574,6 +7729,7 @@
               onSendToAgent={sendReferenceToAgent}
               onRunInNewShell={(cmd, sub) => void runCommandInNewSplitShell(tab.id, cmd, sub)}
               onAgentStatus={(st) => { tabAgentStatuses = { ...tabAgentStatuses, [tab.id]: st }; }}
+              onPtyInput={(data, binary) => handlePanePtyInput(tab.id, data, binary)}
               revealSelf={() => { showShell(); selectTab(tab.id); void tick().then(() => revealTab(tab.id)); }}
               confirmCloseSelf={() => confirmClose(tab.id)}
               title={effectiveSessionTitle(tab, effectiveAgentStatuses[tab.id])}
@@ -7678,6 +7834,75 @@
       </div>
     </div>
     </div>
+    </div>
+
+    {#if recipesMenuOpen && mode === "shell"}
+      <div
+        use:portal={"body"}
+        use:popover={recipesDismissal} out:popoverExit
+        data-terminal-recipes-menu
+        data-testid="terminal-recipes-menu"
+        class="fixed w-72 max-w-[calc(100vw-16px)] gp-menu gp-pop p-2 text-meta text-textPrimary space-y-2"
+        style="z-index: {LAYERS.MENU}"
+        role="dialog"
+        aria-label="Split-pane recipes"
+      >
+        <div class="flex items-center justify-between gap-2">
+          <span class="gp-label">Split-pane recipes</span>
+          {#if splitRoot}
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              data-testid="terminal-recipe-save-btn"
+              onclick={() => void saveActiveSplitRecipe()}
+            >
+              <BookmarkPlus size={11} />
+              <span>Save current</span>
+            </button>
+          {/if}
+        </div>
+        {#if splitRoot}
+          <input
+            type="text"
+            class="gp-field w-full text-xs"
+            placeholder="Recipe name (optional)…"
+            bind:value={recipeNameDraft}
+            data-testid="terminal-recipe-name-input"
+          />
+        {/if}
+        <div class="max-h-48 overflow-y-auto space-y-1">
+          {#if $splitRecipesStore.length === 0}
+            <p class="text-micro text-textMuted px-1 py-1.5">
+              No saved split recipes yet. Open a split layout and save it for 1-click replay.
+            </p>
+          {:else}
+            {#each $splitRecipesStore as recipe (recipe.id)}
+              <div class="flex items-center gap-1 rounded-lg hover:bg-surfaceHover px-1.5 py-1">
+                <button
+                  type="button"
+                  class="flex-1 min-w-0 text-left flex items-center justify-between gap-2"
+                  data-testid="terminal-recipe-replay-{recipe.id}"
+                  onclick={() => replaySplitRecipe(recipe)}
+                >
+                  <span class="truncate font-medium text-textPrimary">{recipe.name}</span>
+                  <span class="text-micro font-mono text-textMuted shrink-0">{recipe.panes.length} panes</span>
+                </button>
+                <button
+                  type="button"
+                  class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                  data-size="sm"
+                  aria-label="Delete recipe {recipe.name}"
+                  onclick={() => splitRecipesStore.remove(recipe.id)}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            {/each}
+          {/if}
+        </div>
+      </div>
+    {/if}
 
   {#if section === "agents"}
     <div class="flex-1 min-h-0 min-w-0 overflow-hidden" data-testid="dock-agents-lens">

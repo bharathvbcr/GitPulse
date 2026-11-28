@@ -17,6 +17,7 @@
   import { describeTool, isEditTool } from "../../mavi/rows";
   import { createCopyFlash } from "../../desktop/clipboard";
   import { hostPlatform } from "../../stores/platformStore";
+  import { KEYMAP_ACTION_EVENT } from "../../stores/keymapStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import MaviHunks from "./MaviHunks.svelte";
 
@@ -97,6 +98,28 @@
       }
     }
   }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (busy || rawEvent.defaultPrevented) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "mavi.approve") {
+        rawEvent.preventDefault();
+        void answer(denying ? "deny" : "allow");
+      } else if (action === "mavi.deny") {
+        rawEvent.preventDefault();
+        if (!denying) {
+          denying = true;
+          void tick().then(() => denyNoteEl?.focus());
+        } else {
+          void answer("deny");
+        }
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
