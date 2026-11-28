@@ -23,4 +23,4 @@
 * [Repository](https://github.com/bharathvbcr/GitPulse)
 * [Releases](https://github.com/bharathvbcr/GitPulse/releases)
 * [Changelog](https://github.com/bharathvbcr/GitPulse/blob/main/CHANGELOG.md)
-* [Website](https://gitpulse.vbcr.dev/)
+* [Website](https://waylode.vbcr.dev/)

@@ -1,6 +1,6 @@
 # Views
 
-Waylode has **five views**: Work, Mavi, Code, History and Insights. Each holds sections (lenses) on one subject. Tasks, Fleet, the Agents plane and the terminal dock are workspace surfaces outside those four views.
+Waylode has **five views**: Work, Mavi, Code, History and Insights. Each holds sections (lenses) on one subject (except Mavi, which is a single-pane conversation view). Tasks, Fleet, the Agents plane and the terminal dock are workspace surfaces outside those five views.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them. Work → Overview's cleanup and policy activity, Remote's issue import and release publishing, and Tasks go through Manvi; Code → Map uses DevCouncil's `devmap` module.
 
@@ -14,11 +14,15 @@ Everything in flight, keyed on the **worktree** (or a DevCouncil task when a sto
 
 | Section | Purpose |
 | --- | --- |
-| **Overview** | One row per place work is happening: linked worktrees, PRs, runs, policy verdicts. Blocked operations sort first. Agent worktrees are detected from `/.<agent>/worktrees/` layout, never from a branch name. While a merge, rebase, cherry-pick or revert is parked, the 3-way conflict editor (ours / theirs / base, marker jump, accept current / incoming / both) leads Overview. Branch stack hierarchy, branch and tag cleanup (dead-branch cleanup with tip backups in the ledger, squash merge detection, and authorized delete commands) and policy activity (grants and recorded verdicts) are collapsible cards, with zero-round-trip churn carry-forward across matching commit tips. Supports DevMap-guided `--cone` sparse checkouts, `<512 B` zero-copy DevMap base pointers (`base_store_ref.json`), worktree copy-on-write cache sync (APFS clonefile / Linux FICLONE) paired with the `gitpulse-rustc` shared build cache, 3-layer parallel agent collision radar, named localhost routes via portless, and `.gitpulse/hooks.toml` lifecycle hooks. |
+| **Overview** | One row per place work is happening: linked worktrees, PRs, runs, policy verdicts. Blocked operations sort first. Agent worktrees are detected from `/.<agent>/worktrees/` layout, never from a branch name. While a merge, rebase, cherry-pick or revert is parked, the 3-way conflict editor (ours / theirs / base, marker jump, accept current / incoming / both) leads Overview. Branch stack hierarchy, branch and tag cleanup (dead-branch cleanup with tip backups in the ledger, squash merge detection, and authorized delete commands) and policy activity (grants and recorded verdicts) are collapsible cards, with zero-round-trip churn carry-forward across matching commit tips. Supports DevMap-guided `--cone` sparse checkouts, `StackedStore` zero-copy DevMap worktree sharing (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy `delta.sqlite`; legacy `base_store_ref.json` is retired and refused), worktree copy-on-write cache sync (APFS clonefile / Linux FICLONE), batched Land Queue (`cmd_worktree_merge_batch` / `waylode-worktree land-batch`), pure-ODB conflict proposals, `git replay` stack restacking, 3-layer parallel agent collision radar, named localhost routes via portless, and `.gitpulse/hooks.toml` lifecycle hooks. |
 | **Remote** | Outgoing commits checked before you push; PRs and issues (report an issue, add issues to tasks) in the wide column; workflows, runs, and releases (push a release tag after preflight) in a CI rail. **CI:local** runs this repo's test matrix on your machine — affected tests when the map can prove coverage, otherwise the full suite (named as such; never badged as affected when fail-closed). |
 | **Tasks** | Repository-scoped board/list over the shared profile task store: editing, selection, column "Load all" (pages up to 2,000 cards with persistent reload depth), named hidden repository notices, batched verification sweeps (`latest_many`), Manvi suggestions and agent handoff. |
 
 Uncommitted counts that could not be scanned show nothing rather than `0`. A verdict this build cannot parse is `unreadable`, never `allowed`.
+
+## Mavi (`⌥⌘4` / `Ctrl+Shift+4`)
+
+A single-pane coding-agent workspace (no sub-sections): a thread rail, structured agent conversations (local or on an SSH host), inline tool-call approvals paired with the proposed diff, explicit `AskUserQuestion` choice cards, child terminal tab cards, and live per-turn changes. See [Mavi](https://github.com/bharathvbcr/GitPulse/blob/main/docs/MAVI.md).
 
 ## Code (`⌥⌘1` / `Ctrl+Shift+1`)
 
@@ -27,7 +31,7 @@ Uncommitted counts that could not be scanned show nothing rather than `0`. A ver
 | Section | Purpose |
 | --- | --- |
 | **Explorer** | File tree with live Git status, dual-backend highlighting (MarkDev tree-sitter for six languages; regex for the rest), virtualized code viewer with proportional row-height zoom scaling (70%–160%), responsive header scroll cues (`ScrollCue`), boundary-aware tooltips, in-file search, go-to-line, inline edit, MarkDev bidirectional scrolling preview / image / hex previews, toggled **Blame** gutter (line authorship, code-age timeline/rail, and coverage gutter), and toggled repository-wide **Search** (`git grep` with honest cancellation/cap status). Status bar language mix toggle (LOC vs percentage). Commit composer shows pre-commit blast radius from `devmap preview`, drafts structured commit briefs from the patch, and supports on-device Apple Intelligence phrasing fallback. |
-| **Map** | Subsystems / entry points from the `repo_map` resolved by `devmap paths --json` (default `.devmap/repo_map.json`, legacy `.devcouncil` supported), code and doc graph canvas, docs search and broken links, cross-repo link candidates, and zero-copy worktree graph sharing (`base_store_ref.json` -> anchor `devmap.sqlite` + `overlay.json` Blake3/CAS delta overlays). Build/Refresh via the `devmap` CLI; watcher refreshes a stale index. Caps, `walk_incomplete`, and schema mismatch are named. |
+| **Map** | Subsystems / entry points from the `repo_map` resolved by `devmap paths --json` (default `.devmap/repo_map.json`, legacy `.devcouncil` supported), code and doc graph canvas, docs search and broken links, cross-repo link candidates, and `StackedStore` zero-copy worktree graph sharing (`stack_lease.json` -> sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite` overlays; legacy `base_store_ref.json` and `overlay.json` are retired and refused). Build/Refresh via the `devmap` CLI; watcher refreshes a stale index. Caps, `walk_incomplete`, and schema mismatch are named. |
 
 The graph filters include **Hide notes & Markdown**, off by default. It hides
 documentation nodes and their edges from the canvas, node browser, and
@@ -70,11 +74,11 @@ Resizable PTY under whichever view is on screen. When expanded, inerts and hides
 
 The Tasks button beside Fleet opens global and saved-workspace scopes over the same records as Work → Tasks. Saved workspace membership survives closing repository tabs. Board/list layouts, filters over loaded cards, context actions, Quick Enhance and agent copying are described in [Tasks and workspaces](https://github.com/bharathvbcr/GitPulse/blob/main/docs/TASKS_AND_WORKSPACES.md).
 
-### Agents plane (`Command/Ctrl+Shift+A`)
+### Agents plane (`Command/Ctrl+Shift+A` / `⌘⇧A`)
 
-The agent checkouts, terminals and task attempts your open repositories are holding, drawn as one tree: a terminal that continues an attempt, and a child session, nest under their parent. It also holds the agent inbox. Live sessions that Waylode did not launch are detected from the process table and reported by `gitpulse_sessions` and `gitpulse_insights`, and Work → Overview shows them against their worktree. See the [agents guide](https://github.com/bharathvbcr/GitPulse/blob/main/docs/AGENTS_GUIDE.md).
+The agent checkouts, terminals and task attempts your open repositories are holding, drawn as one tree: a terminal that continues an attempt, and a child session, nest under their parent. It also holds the agent inbox. Live sessions that Waylode did not launch are detected from the process table and reported by `waylode_sessions` and `waylode_insights` (legacy `gitpulse_*` aliases accepted), and Work → Overview shows them against their worktree. See the [agents guide](https://github.com/bharathvbcr/GitPulse/blob/main/docs/AGENTS_GUIDE.md).
 
-### Fleet (`Command/Ctrl+Shift+F`)
+### Fleet (`Command/Ctrl+Shift+F` / `⌘⇧F`)
 
 Workspace grid: every open repository and every recent one.
 

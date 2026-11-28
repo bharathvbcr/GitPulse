@@ -7,6 +7,11 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 [Website](https://gitpulse.vbcr.dev/) · [Project overview](../README.md) ·
 [Release notes](../CHANGELOG.md) · [0.2.0 notes](RELEASE_NOTES_v0.2.0.md)
 
+Need help? Email [support@vbcr.dev](mailto:support@vbcr.dev) or see
+[Getting help](../SUPPORT.md) for every channel. Security vulnerabilities go
+through a [private security advisory](SECURITY.md#2-reporting-a-vulnerability),
+not email.
+
 ## Start here
 
 | I want to… | Read |
@@ -36,10 +41,21 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Native menus and status icon](MACOS_MENUS.md) | Desktop menus, contextual actions, macOS status popover |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 
-## Integrations and trust
+## Integrations, privacy, and trust
 
 - [Security and repository trust](SECURITY.md): execution authority, local state,
   network boundaries, MCP access, and vulnerability reporting.
+- [Privacy notice](../PRIVACY.md) · [Telemetry notice](../TELEMETRY.md): every
+  network path the app can take, its default and trigger, what is stored on the
+  machine, and what the in-app "metrics" are.
+- [Legal checklist](LEGAL_CHECKLIST.md) · [Notices](../NOTICE) ·
+  [Trademarks](../TRADEMARKS.md): dual-license posture, DCO, vendored code, and
+  the separation from the hosted relay.
+- [Disclaimer](../DISCLAIMER.md): early development; each build is tested
+  internally before release, so expect rough edges.
+- [Acknowledgements](../ACKNOWLEDGEMENTS.md) ·
+  [Third-party licenses](../THIRD_PARTY_LICENSES.md): credits, and every shipped
+  package with its license (generated; `bun run check:third-party`).
 - [MCP and agents](../wiki/MCP%20and%20Agents.md): installation, compatible hosts,
   repository context, and the read-only plus trust-gated MCP surface.
 - [Module integration](MODULE_INTEGRATION.md): Waylode as host, Manvi as wrapper,

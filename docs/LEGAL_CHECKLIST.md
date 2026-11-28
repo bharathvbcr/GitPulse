@@ -67,6 +67,18 @@ contributors with legal forms:
   `gitpulse-relay`, licensed under `FCL-1.0-MIT`) live in separate repositories
   with their own license files. Never mix FCL/proprietary files into the public
   `MIT OR Apache-2.0` repositories.
+- **Privacy & Telemetry Disclosures:** Keep the root [PRIVACY.md](../PRIVACY.md)
+  and [TELEMETRY.md](../TELEMETRY.md) in step with the code on `main`. Each row
+  of the network table cites the call site and its default; a feature that adds
+  a network path adds its row in the same change. Labs (relay) behaviour is
+  documented on the Labs branches, not here.
+- **Third-Party Licenses:** [THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)
+  is generated from `cargo metadata` and `bun.lock` by
+  `node scripts/third-party-licenses.mjs`; `bun run check:third-party` fails when
+  it is stale. Regenerate it in any change that adds, removes or bumps a shipped
+  dependency, and review the "License not declared" section and any license
+  outside the permissive set (MPL-2.0 and LGPL alternatives appear today).
+  Credits live in [ACKNOWLEDGEMENTS.md](../ACKNOWLEDGEMENTS.md).
 - **Vendored & Pinned Sub-Workspaces:** Third-party vendored crates
   (`src-tauri/framework/`, `src-tauri/vendored/`) retain their upstream licenses
   documented in [NOTICE](../NOTICE). Cross-repo mirrored manifests (such as

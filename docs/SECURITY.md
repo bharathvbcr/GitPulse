@@ -1,6 +1,6 @@
 # Waylode Security Model & Policy
 
-Waylode is a **local-first, zero-telemetry** developer desktop application.
+Waylode is a **local-first** developer desktop application with no telemetry, analytics or crash-reporting SDK. The network paths traced so far, with their defaults, are listed in [PRIVACY.md](../PRIVACY.md) (the audit is still in progress); see also [TELEMETRY.md](../TELEMETRY.md).
 Repository and task state stay in local stores. Git remotes, GitHub operations,
 optional tool installation and configured agent providers can use the network.
 
@@ -47,12 +47,27 @@ flowchart TD
 
 ## 1. Core Security Guarantees
 
-### Zero Telemetry & No Remote Phoning Home
-- Waylode has no centralized backend or analytics tracking.
-- Network-capable features run through user actions or explicitly enabled settings,
-  including scheduled release checks, automatic task suggestions, and the
-  default-on GitHub alert scan (Dependabot and code scanning via the local `gh`
-  CLI when a repository opens). A failed GitHub check does not toast.
+### Telemetry Posture & Network Behavior
+- Waylode is local-first with no centralized backend and no telemetry, analytics or
+  crash-reporting SDK. The network inventory, with sources and defaults, is
+  [PRIVACY.md](../PRIVACY.md); a few areas are still unaudited and are listed there.
+- Crash reports and performance logs may be added later, only to fix bugs. They
+  would be opt-in (off until you turn them on), would exclude your code, diffs, file contents and credentials, and would be
+  documented before they ship; see
+  [TELEMETRY.md](../TELEMETRY.md#4-if-crash-reporting-is-added).
+- Most network-capable features run through user actions or explicitly enabled
+  settings (scheduled release checks, auto-fetch, automatic task suggestions).
+  Some run by default when a repository or view opens, each through your own `gh`
+  or package-manager setup:
+  - the GitHub alert scan (Dependabot and code scanning via the local `gh` CLI when
+    a repository opens; a failed GitHub check does not toast);
+  - GitHub author pictures (the webview loads `avatars.githubusercontent.com`, and
+    `gh api graphql` resolves commit hashes to accounts);
+  - the Health dependency audit (`npm audit`, `pip-audit`, `govulncheck` and
+    similar, when installed, contact their registries or advisory services;
+    `cargo audit` runs with `--no-fetch` and uses only its local database);
+  - the Work and GitHub panels, and the agent CI watcher for `gitpulse/…` attempt
+    branches in trusted repositories.
 - Firebase App Hosting listings are user-action only, never automatic, because
   they can enable an API on your Google Cloud project. See *Local `firebase`
   Credential Safety* below.
@@ -547,8 +562,8 @@ flowchart TD
   side, existing files are never overwritten, and what is copied is logged by
   path, never by content.
 
-### Zero-Copy Worktree Pointers, Agent Bus & Build Cache Boundaries
-- **Cross-repository pointer validation**: Zero-copy DevMap pointers (`base_store_ref.json`) are accepted only when `resolve_git_common_dir` proves the linked worktree and `anchor_repo_root` share the exact canonical Git common directory and contain no `..` traversal components (`codeintel/worktree_overlay.rs`, `codeintel/mod.rs`). Crafted pointers targeting unrelated repositories or arbitrary SQLite databases fail closed.
+### Stacked Worktree Leases, Agent Bus & Build Cache Boundaries
+- **Cross-repository lease & legacy pointer validation**: Canonical `StackedStore` leases (`stack_lease.json` referencing a sealed `0444` `base.sqlite` snapshot and lazy `delta.sqlite`) are accepted only when `resolve_git_common_dir` and `same_registered_repo` prove the linked worktree and `source_repo_root` share the exact canonical Git common directory and contain no `..` traversal components (`codeintel/worktree_overlay.rs`, `codeintel/mod.rs`). Retired `base_store_ref.json` pointers are actively refused fail-closed by `refuse_legacy_base_store_ref` without auto-upgrading, and crafted leases targeting unrelated repositories or arbitrary SQLite databases fail closed.
 - **Managed lane directory reservation**: `.gitpulse/worktrees/` is reserved for Waylode-managed task-attempt lanes; manual UI, CLI, and MCP worktree creation inside that directory is refused (`refuse_gitpulse_lane_target`).
 - **Bounded, lock-serialized agent coordination bus**: `<git-common-dir>/gitpulse/lanes/` serializes reads and writes under `flock(2)` on `.bus.lock`, rejects absolute paths, `..` traversal segments, and NUL bytes (`sanitize_claim_paths`), and enforces hard caps on active lanes (64), claimed paths/symbols per lane (128), retained messages (256), message body bytes (16 KiB), and `waylode_worktree_radar` wire size (64 KiB, reporting `truncated: true` when cut).
 - **MCP write & Git mutation gates**: Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state. Mutating `waylode_worktree_*` tools (and legacy `gitpulse_worktree_*` aliases) require explicit repository trust (`repository_trust::require`), canonical path containment within the repository's worktree family, and Manvi policy-harness checks (`harness::guard_command`) on Git mutations.
@@ -587,7 +602,7 @@ flowchart TD
 ### Opt-In Release Checks
 - Automatic application release checks are off by default; Waylode does not
   automatically install application updates.
-- When explicitly enabled under **Settings → Updates**, Waylode compares public release tags once a day via `git ls-remote` against the upstream repository.
+- When explicitly enabled under **Settings → Updates**, Waylode compares public release tags via `git ls-remote` against the upstream repository at launch and then once a day after a completed check (a failed check retries on the next hourly tick).
 - No user tokens, repository paths, or hardware telemetry are ever sent. The
   **Include beta releases** choice filters the tag list locally and is not sent either.
 - Release checks only notify with a link to GitHub releases. Optional-tool setup
@@ -679,7 +694,8 @@ discussion. Report it privately through GitHub's private vulnerability reporting
 👉 **[Open a private Security Advisory](https://github.com/bharathvbcr/GitPulse/security/advisories/new)**
 
 This is the only reporting channel. Waylode does not publish a security email
-address. Include the version (or commit), the platform, what you expected, what
+address; the support address, support@vbcr.dev, is for product help and is not
+a channel for vulnerability reports. Include the version (or commit), the platform, what you expected, what
 happened, and the smallest steps that reproduce it. If you cannot use GitHub's
 form, say so in a private message to the maintainer, [@bharathvbcr](https://github.com/bharathvbcr),
 through the contact options on their GitHub profile. Do not put details in the

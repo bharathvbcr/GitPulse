@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Why Waylode](WHY_WAYLODE.md) · [Tasks and workspaces](TASKS_AND_WORKSPACES.md) · [MCP and Agents (wiki)](../wiki/MCP%20and%20Agents.md)
 
-Waylode launches coding agents, watches them, guards them and lands their work. It does not replace
+Waylode (also called "Whale" out loud) launches coding agents, watches them, guards them and lands their work. It does not replace
 the agents: Claude Code, Codex, Antigravity, Grok and Manvi still run as their own CLIs, under their own
 permissions. This guide covers the parts that Waylode adds around them. The tool-by-tool MCP reference
 is the wiki page [MCP and Agents](../wiki/MCP%20and%20Agents.md).
@@ -22,8 +22,8 @@ direct registration, not both.
 
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
-`waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 66 tools and 4 prompts. The hooks are what enforce the guards, so a
+`waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools (*Whale Sonic*) and the worktree
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 66 tools (55 `waylode_*` + 11 `devmap_*`) and 4 prompts. The hooks are what enforce the guards, so a
 missing `waylode-hook` leaves them off while sessions look normal. `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
@@ -107,7 +107,7 @@ agents from killing Waylode.
 
 ## Agent-to-agent messaging
 
-Agents on different worktrees can talk to each other instead of overwriting each other's work. The peer
+Agents on different worktrees can talk to each other through Waylode's A2A peer bus (*Whale Song*) instead of overwriting each other's work. The peer
 inbox tools are:
 
 | Tool | Use |
@@ -148,9 +148,9 @@ A `messages.json` that is over 32 MiB, or that is damaged so it does not parse, 
 Two agents editing one file in different worktrees is the case Waylode warns about before the merge does.
 
 1. **Look.** `waylode_insights` shows worktrees, live sessions and overlapping files. In the UI, Work →
-   Overview and the Agents plane (`⌘⇧A`) show the worktrees, terminals and task attempts.
+   Overview and the Agents plane (`⌘⇧A`, *Whale Pod*) show the worktrees, terminals and task attempts.
 2. **Radar.** `waylode_worktree_radar` combines three layers: file and symbol claims, one-hop call-graph
-   neighbours from DevMap across dirty worktrees, and a quarantined `git merge-tree` over committed work.
+   neighbours from DevMap (*Whale Sonic*) across dirty worktrees, and a quarantined `git merge-tree` over committed work.
    `waylode_collision_risk` lists files dirty in more than one worktree; pass `path` to ask about one file
    before the first edit, because a clean worktree sees no overlap on its own.
 3. **Claim.** Before editing in a parallel lane, an agent calls `waylode_worktree_claim` with the files
