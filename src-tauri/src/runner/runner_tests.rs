@@ -683,6 +683,155 @@ fn a_secret_in_the_working_tree_refuses_and_sends_nothing() {
     assert!(w.registry().runners[0].sessions.is_empty());
 }
 
+/// What the snapshot of `repo` would do, with the hidden ref a start uses.
+fn try_snapshot(
+    repo: &Path,
+) -> Result<Option<super::bundle::Built>, super::bundle::LocalBundleError> {
+    super::bundle::build_snapshot_into(repo, "refs/gitpulse/runner/test/env-names", 1, false)
+}
+
+/// The paths a built snapshot commit holds.
+fn snapshot_paths(repo: &Path, commit: &str) -> Vec<String> {
+    lgit(repo, &["ls-tree", "-r", "--name-only", commit])
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+/// T-37: an environment file never goes to a runner, by name, at any depth,
+/// whatever `.gitignore` says. Fixtures only: every value here is a placeholder.
+#[test]
+fn snapshot_refuses_env_files_by_name() {
+    // Each of these is refused, and the refusal names the path.
+    for (path, listed) in [
+        (".env", ".env"),
+        ("app/config/.env", "app/config/.env"),
+        (".env.local", ".env.local"),
+        (".env.production", ".env.production"),
+        ("deep/er/.env.staging", "deep/er/.env.staging"),
+        (".ENV", ".ENV"),
+        (".env.example.bak", ".env.example.bak"),
+        (".env.", ".env."),
+        // A folder with that name holds the same kind of file.
+        (".env.d/settings.txt", ".env.d/settings.txt"),
+    ] {
+        let repo = laptop();
+        let r = repo.path();
+        write(r, path, "MODE=placeholder\n");
+        let error = try_snapshot(r)
+            .err()
+            .unwrap_or_else(|| panic!("{path} must refuse"));
+        assert!(
+            error.message().contains(listed),
+            "the refusal names {listed}: {}",
+            error.message()
+        );
+        assert_eq!(
+            lgit(r, &["for-each-ref", "refs/gitpulse/runner"]),
+            "",
+            "{path}: no snapshot ref is left, so nothing was built"
+        );
+    }
+
+    // Conventionally committed templates pass, and are in the snapshot.
+    let repo = laptop();
+    let r = repo.path();
+    for name in [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        "svc/.env.local.example",
+        ".envrc",
+        "my.env",
+    ] {
+        write(r, name, "MODE=placeholder\n");
+    }
+    let built = try_snapshot(r)
+        .expect("templates are allowed")
+        .expect("changes to send");
+    let paths = snapshot_paths(r, &built.commit);
+    for name in [
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        "svc/.env.local.example",
+        ".envrc",
+        "my.env",
+    ] {
+        assert!(paths.iter().any(|p| p == name), "{name} ships: {paths:?}");
+    }
+
+    // A `.env` the repository ignores stays on the laptop: it is not in the
+    // snapshot, and an ignored file is not a refusal.
+    let repo = laptop();
+    let r = repo.path();
+    write(r, ".gitignore", ".env\n.env.*\n");
+    write(r, ".env", "MODE=placeholder\n");
+    write(r, "sub/.env.local", "MODE=placeholder\n");
+    let built = try_snapshot(r)
+        .expect("an ignored .env is simply not sent")
+        .expect("changes");
+    let paths = snapshot_paths(r, &built.commit);
+    assert!(paths.iter().all(|p| !p.contains(".env")), "{paths:?}");
+
+    // `.gitignore` is not a way out: force-added or tracked, the name refuses.
+    let repo = laptop();
+    let r = repo.path();
+    write(r, ".gitignore", ".env\n");
+    write(r, ".env", "MODE=placeholder\n");
+    git_in(r, &["add", "-f", ".env"]);
+    git_in(r, &["commit", "-m", "tracked despite the ignore"]);
+    let error = try_snapshot(r).err().expect("a tracked .env refuses");
+    assert!(error.message().contains(".env"), "{}", error.message());
+
+    // Nor is `.worktreeinclude`: listing an ignored `.env` does not bring it in,
+    // and listing a tracked one does not exempt it.
+    let repo = laptop();
+    let r = repo.path();
+    write(r, ".gitignore", ".env\n");
+    write(r, ".env", "MODE=placeholder\n");
+    write(r, ".worktreeinclude", ".env\n");
+    let built = try_snapshot(r)
+        .expect("nothing to refuse")
+        .expect("changes");
+    assert!(
+        snapshot_paths(r, &built.commit).iter().all(|p| p != ".env"),
+        "a .worktreeinclude entry cannot bring an ignored .env into the snapshot"
+    );
+    let repo = laptop();
+    let r = repo.path();
+    write(r, ".gitignore", ".env\n");
+    write(r, ".env", "MODE=placeholder\n");
+    git_in(r, &["add", "-f", ".env"]);
+    git_in(r, &["commit", "-m", "tracked despite the ignore"]);
+    write(r, ".worktreeinclude", ".env\n");
+    assert!(try_snapshot(r).is_err(), "listing it does not exempt it");
+}
+
+/// A start with a `.env` refuses before any connection, naming the file.
+#[test]
+fn a_start_with_an_env_file_refuses_before_any_connection() {
+    let w = World::new();
+    let repo = laptop();
+    let r = repo.path();
+    let runner = w.add();
+    let before = w.log().len();
+    write(r, "config/.env.local", "MODE=placeholder\n");
+    let spawner = Recorder::new();
+    let error = w
+        .start(r, &runner, &spawner)
+        .expect_err("an env file refuses");
+    assert_eq!(error.code(), Some(Code::SnapshotRefused));
+    assert!(
+        error.message().contains("config/.env.local"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(w.log().len(), before, "no push, no upload, no probe");
+    assert_eq!(spawner.count(), 0);
+    assert!(w.registry().runners[0].sessions.is_empty());
+}
+
 #[test]
 fn a_detached_unreferenced_head_refuses_start() {
     let w = World::new();

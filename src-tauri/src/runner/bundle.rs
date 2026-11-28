@@ -291,6 +291,62 @@ fn apply_worktreeinclude(repo: &Path, index: &Path, head: &str) -> Result<(), Lo
     Ok(())
 }
 
+/// The suffixes after `.env` that mark a template people commit on purpose:
+/// `.env.example`, `.env.sample` and `.env.template` (and, the same way,
+/// `.env.local.example`). Any other `.env.<anything>` is a real environment file.
+const ENV_TEMPLATE_SUFFIXES: [&[u8]; 3] = [b".example", b".sample", b".template"];
+
+/// Whether one path component names an environment file: `.env`, or `.env.`
+/// followed by anything that is not a template suffix. Case-insensitive, because
+/// the folders people work in on macOS and Windows are.
+fn is_env_name(component: &[u8]) -> bool {
+    let name = component.to_ascii_lowercase();
+    if name == b".env" {
+        return true;
+    }
+    if !name.starts_with(b".env.") {
+        return false;
+    }
+    !ENV_TEMPLATE_SUFFIXES
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+}
+
+/// The paths among `listed` (NUL-separated, as `ls-files -z` prints them) that
+/// have an environment-file name in any component, so `.env`, `app/.env.local`
+/// and `.env.d/settings` all count. Control characters are shown as `?`.
+fn env_paths(listed: &[u8]) -> Vec<String> {
+    nul_split(listed)
+        .into_iter()
+        .filter(|path| path.split(|b| *b == b'/').any(is_env_name))
+        .map(|path| {
+            String::from_utf8_lossy(path)
+                .chars()
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect()
+}
+
+/// Refuses a snapshot whose index holds an environment file, by name, whatever
+/// `.gitignore` or `.worktreeinclude` says. A file the repository ignores is not
+/// in the index and stays on this machine; one that is tracked or force-added is
+/// in it, and ships unless this refuses. Nothing has been built when it does.
+fn refuse_env_files(repo: &Path, index: &Path) -> Result<(), LocalBundleError> {
+    let listed = git_with_index(repo, index, &hardened(&["ls-files", "-z", "-c"]), b"")
+        .map_err(git_failed)?;
+    let found = env_paths(&listed);
+    if found.is_empty() {
+        return Ok(());
+    }
+    Err(snapshot_refused(format!(
+        "Nothing was sent. The snapshot would carry environment files, which are never sent \
+         to a runner: {}. Remove them from the repository (git rm --cached), or rename a \
+         template to .env.example.",
+        name_list(&found)
+    )))
+}
+
 fn unpublished_objects(
     repo: &Path,
     commit: &str,
@@ -948,6 +1004,7 @@ pub fn build_snapshot_into(
     seed_skip_worktree(repo, &index)?;
     run(&["add", "-A"], b"")?;
     apply_worktreeinclude(repo, &index, &head)?;
+    refuse_env_files(repo, &index)?;
     let tree = String::from_utf8_lossy(&run(&["write-tree"], b"")?)
         .trim()
         .to_string();
