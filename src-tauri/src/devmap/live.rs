@@ -145,6 +145,10 @@ pub enum LiveRefreshDecision {
     /// build — is handed to the next ask for this repository, and until then
     /// every ask answers [`Self::SkipBuilding`] without probing anything.
     Started,
+    /// The person turned off `bg:devmap-live-refresh` in Settings → Features,
+    /// and this was a watcher tick. Nothing was examined or built. Manual
+    /// builds and worktree seeding are not watcher ticks and are unaffected.
+    SkipDisabled,
 }
 
 impl LiveRefreshDecision {
@@ -741,6 +745,23 @@ fn skip_deferred_outcome(facts: LiveRefreshFacts, reason: String) -> LiveRefresh
     }
 }
 
+/// A watcher tick refused because the person turned live refresh off.
+fn skip_disabled_outcome() -> LiveRefreshOutcome {
+    LiveRefreshOutcome {
+        decision: LiveRefreshDecision::SkipDisabled,
+        facts: UNEXAMINED.into(),
+        build: None,
+        reason: Some(
+            "live index refresh is turned off in Settings → Features; refresh the map to rebuild"
+                .into(),
+        ),
+        cooldown_remaining_ms: None,
+        artifacts_restored: false,
+        index_too_slow: false,
+        probe_pending: false,
+    }
+}
+
 /// What a build that could not be started means for the decision that wanted
 /// it. Only the gate's own predicate classifies a deferral, so this cannot
 /// drift from the message the gate writes.
@@ -972,8 +993,9 @@ pub enum LiveRefreshKind {
     Built,
     /// The store was already current; nothing needed building.
     Fresh,
-    /// The spawn gate shed the probe or the build under load, or the probe had
-    /// not answered: the index was not examined or not refreshed.
+    /// The spawn gate shed the probe or the build under load, the probe had
+    /// not answered, or live refresh is turned off: the index was not examined
+    /// or not refreshed.
     Deferred,
     /// Automatic builds for this repository were paused (a cooldown or a
     /// too-slow rest); nothing was built.
@@ -1016,7 +1038,9 @@ impl LiveRefreshOutcome {
                 _ => LiveRefreshKind::Failed,
             },
             LiveRefreshDecision::SkipFresh => LiveRefreshKind::Fresh,
-            LiveRefreshDecision::SkipDeferred => LiveRefreshKind::Deferred,
+            LiveRefreshDecision::SkipDeferred | LiveRefreshDecision::SkipDisabled => {
+                LiveRefreshKind::Deferred
+            }
             LiveRefreshDecision::SkipCooldown => LiveRefreshKind::CooledDown,
             LiveRefreshDecision::SkipBuilding
             | LiveRefreshDecision::SkipDaemon
@@ -1148,6 +1172,23 @@ pub fn maybe_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome 
 /// status probe is bounded the same way: it runs on its own thread and the call
 /// waits at most [`PROBE_GRACE`] for it (see "Off the IPC path").
 pub fn start_refresh(repo_path: &str, repo_changed: bool) -> LiveRefreshOutcome {
+    start_refresh_if(
+        repo_path,
+        repo_changed,
+        crate::tool_config::feature_enabled(LIVE_REFRESH_FEATURE),
+    )
+}
+
+/// The feature id Settings → Features turns watcher-driven refresh off by.
+const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
+
+/// [`start_refresh`] with the feature's state given, so a test states it.
+/// Only a watcher tick (`repo_changed`) is refused when it is off: activation
+/// and worktree seeding pass `false` and still build a stale index.
+fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
+    if repo_changed && !enabled {
+        return skip_disabled_outcome();
+    }
     live_refresh(
         repo_path,
         repo_changed,
@@ -1556,6 +1597,7 @@ pub(crate) fn live_refresh(
                 ),
                 LiveRefreshDecision::SkipCooldown => unreachable!(),
                 LiveRefreshDecision::SkipDeferred => unreachable!(),
+                LiveRefreshDecision::SkipDisabled => unreachable!(),
                 LiveRefreshDecision::Started => unreachable!(),
                 LiveRefreshDecision::Refresh => unreachable!(),
             }),
@@ -1950,6 +1992,30 @@ mod tests {
         assert_eq!(
             serde_json::to_value(LiveRefreshDecision::SkipDeferred).unwrap(),
             "skip_deferred"
+        );
+    }
+
+    /// A watcher tick with the feature off answers `skip_disabled` before any
+    /// probe, claim or build, and says why.
+    #[test]
+    fn a_disabled_live_refresh_refuses_a_watcher_tick_without_probing() {
+        let path = "/gitpulse-test/live-refresh-disabled";
+        let outcome = start_refresh_if(path, true, false);
+        assert_eq!(outcome.decision, LiveRefreshDecision::SkipDisabled);
+        assert!(!outcome.decision.should_refresh());
+        assert!(outcome.build.is_none() && !outcome.probe_pending);
+        assert_eq!(outcome.kind(), LiveRefreshKind::Deferred);
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("turned off")),
+            "{:?}",
+            outcome.reason
+        );
+        assert_eq!(
+            serde_json::to_value(LiveRefreshDecision::SkipDisabled).unwrap(),
+            "skip_disabled"
         );
     }
 

@@ -599,7 +599,15 @@ pub fn status_document(repo: &str) -> Result<Value, String> {
         "ledger": ledger_status,
         "codeintel": codeintel_status,
         "worktrees": worktrees,
+        "features": features_facet(),
     }))
+}
+
+/// The features the person turned off (read-only). A config that cannot be
+/// read is `unreadable` with nothing listed, never "nothing is off".
+fn features_facet() -> Value {
+    let view = crate::tool_config::features_view();
+    json!({ "disabled": view.disabled, "unreadable": view.unreadable })
 }
 
 pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
@@ -1096,6 +1104,39 @@ mod tests {
         assert_eq!(status["ledger"]["stale"], true, "{status}");
         assert_eq!(status["ledger"]["freshness_ok"], false, "{status}");
         assert!(status["ledger"]["as_of"].is_null(), "{status}");
+    }
+
+    #[test]
+    fn the_status_reports_the_features_turned_off_and_an_unreadable_block() {
+        let serial = crate::test_support::env::env_serial();
+        let config_dir = tempfile::TempDir::new().unwrap();
+        let config = config_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &config)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let (_dir, repo) = trusted_repo();
+
+        std::fs::write(
+            &config,
+            r#"{"version":1,"features":{"disabled":["bg:ci-watch"]}}"#,
+        )
+        .unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["features"],
+            json!({"disabled": ["bg:ci-watch"], "unreadable": false}),
+            "{status}"
+        );
+
+        std::fs::write(&config, r#"{"version":1,"features":{"disabled":3}}"#).unwrap();
+        crate::tool_config::invalidate_cache();
+        let status = status_document(&repo).expect("status");
+        assert_eq!(
+            status["features"],
+            json!({"disabled": [], "unreadable": true}),
+            "{status}"
+        );
     }
 
     #[test]

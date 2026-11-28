@@ -2816,9 +2816,17 @@ fn build_tools() -> Vec<Value> {
                     "repo_path": { "type": "string" },
                     "ledger": ledger_facet_output(),
                     "codeintel": { "type": "object" },
-                    "worktrees": { "type": "object" }
+                    "worktrees": { "type": "object" },
+                    "features": {
+                        "type": "object",
+                        "properties": {
+                            "disabled": { "type": "array", "items": { "type": "string" } },
+                            "unreadable": { "type": "boolean" }
+                        },
+                        "required": ["disabled", "unreadable"]
+                    }
                 },
-                "required": ["repo_path", "ledger", "codeintel", "worktrees"]
+                "required": ["repo_path", "ledger", "codeintel", "worktrees", "features"]
             }),
         ),
         tool(

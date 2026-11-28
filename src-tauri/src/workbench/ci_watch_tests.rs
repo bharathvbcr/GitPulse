@@ -1059,3 +1059,40 @@ fn a_plain_checkout_or_missing_profile_is_not_an_attempt_and_creates_nothing() {
         "looking for an attempt must not create a task profile"
     );
 }
+
+// --- turning the watcher off ----------------------------------------------
+
+#[test]
+fn a_turned_off_watcher_asks_nobody_and_says_it_is_off() {
+    let world = world();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    assert!(
+        watcher
+            .sweep_if_enabled(false, &world.store, &fake)
+            .is_none(),
+        "a disabled watcher does not sweep"
+    );
+    assert_eq!(
+        (fake.asked.get(), fake.remote_asked.get(), fake.wakes.get()),
+        (0, 0, 0),
+        "no repository was asked, so no gh call was made"
+    );
+    let off = watcher.health(false).expect("off is reported, not healthy");
+    assert!(off.contains("turned off"), "{off}");
+    assert_eq!(
+        watcher.health(true),
+        None,
+        "on and with nothing wrong, nothing is listed"
+    );
+}
+
+#[test]
+fn an_enabled_watcher_still_sweeps() {
+    let world = world();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    assert!(watcher
+        .sweep_if_enabled(true, &world.store, &fake)
+        .is_some());
+}

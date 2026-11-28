@@ -297,6 +297,12 @@ pub(crate) struct Watcher {
 /// The subsystem name Diagnostics lists while CI cannot be read.
 const SUBSYSTEM: &str = "ci-watch";
 
+/// The feature id Settings → Features turns this watcher off by.
+const FEATURE_ID: &str = "bg:ci-watch";
+
+/// Diagnostics' reason while the watcher is turned off.
+const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
+
 impl Watcher {
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
     /// repository the user has not trusted is a choice and is not a fault;
@@ -323,12 +329,33 @@ impl Watcher {
         ))
     }
 
-    /// Hands [`Self::fault`] to Diagnostics.
-    fn report_health(&self) {
-        match self.fault() {
+    /// What Diagnostics lists for the watcher: that the person turned it off,
+    /// which is neither healthy nor a fault of CI, or else [`Self::fault`].
+    pub(crate) fn health(&self, enabled: bool) -> Option<String> {
+        if enabled {
+            self.fault()
+        } else {
+            Some(TURNED_OFF.into())
+        }
+    }
+
+    /// Hands [`Self::health`] to Diagnostics.
+    fn report_health(&self, enabled: bool) {
+        match self.health(enabled) {
             Some(reason) => crate::supervisor::note_degraded(SUBSYSTEM, &reason),
             None => crate::supervisor::note_recovered(SUBSYSTEM),
         }
+    }
+
+    /// [`Self::sweep`] unless the person turned the watcher off, in which
+    /// case no repository is asked and `gh` is never run.
+    pub(crate) fn sweep_if_enabled(
+        &mut self,
+        enabled: bool,
+        store: &Store,
+        backend: &dyn Backend,
+    ) -> Option<Report> {
+        enabled.then(|| self.sweep(store, backend))
     }
 
     /// One pass: find what to watch, ask the repositories that are due, and act
@@ -1008,12 +1035,15 @@ pub(crate) fn install(host: WorkbenchState) {
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
+            let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
             if let Some(open) = watcher_store(&host, &mut held) {
-                let report = watcher.sweep(open, &backend);
-                watcher.report_health();
-                if report != Report::default() {
+                let report = watcher.sweep_if_enabled(enabled, open, &backend);
+                watcher.report_health(enabled);
+                if let Some(report) = report.filter(|report| *report != Report::default()) {
                     log::info!(target: "workbench", "ci watch: {report:?}");
                 }
+            } else if !enabled {
+                watcher.report_health(false);
             }
             std::thread::sleep(SWEEP_PERIOD);
         }

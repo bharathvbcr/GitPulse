@@ -380,7 +380,8 @@ describe("annotated but unregistered commands", () => {
     // merging main-dirty-snapshot-3, which adds cmd_mavi_set_mode,
     // cmd_terminal_grant_to_parent and the terminal console/pool commands.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(376);
+    // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
+    expect(found.size).toBe(378);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

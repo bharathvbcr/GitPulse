@@ -1407,6 +1407,122 @@ where
     )
 }
 
+/// Background work the person can turn off from Settings → Features, by id.
+/// Mirrored by the frontend's background catalog (a parity test pins both).
+pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
+
+/// Most ids one `features.disabled` list may hold, and the longest id.
+const MAX_FEATURE_IDS: usize = 64;
+const MAX_FEATURE_ID_BYTES: usize = 64;
+
+/// Which features the person has turned off (spec 005): `view:<id>`,
+/// `section:<view>:<id>` and `bg:<id>`. Enablement only narrows; an absent
+/// block means everything is enabled.
+///
+/// Read leniently like [`ReviewGateSettings`], but a block this cannot read
+/// fails *open*: everything stays enabled, `unreadable` is set, and the block
+/// is written back as it was, so saving an unrelated setting cannot replace a
+/// list nobody could read. [`set_features`] refuses while it is unreadable.
+/// Well-formed ids this build does not know are kept and ignored.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeatureSettings {
+    #[serde(default)]
+    pub disabled: Vec<String>,
+    /// Other keys of the block, kept so a newer build's settings survive.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(skip)]
+    pub unreadable: bool,
+    #[serde(skip)]
+    pub raw: Option<serde_json::Value>,
+}
+
+impl FeatureSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Whether `id` has the shape `^(view:[a-z]+|section:[a-z]+:[a-z]+|bg:[a-z-]+)$`
+/// within the byte bound.
+fn validate_feature_id(id: &str) -> Result<(), String> {
+    let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    let shaped = if let Some(rest) = id.strip_prefix("view:") {
+        word(rest)
+    } else if let Some(rest) = id.strip_prefix("section:") {
+        rest.split_once(':')
+            .is_some_and(|(view, section)| word(view) && word(section))
+    } else if let Some(rest) = id.strip_prefix("bg:") {
+        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    } else {
+        false
+    };
+    if id.len() > MAX_FEATURE_ID_BYTES {
+        return Err(format!(
+            "feature id is longer than {MAX_FEATURE_ID_BYTES} bytes"
+        ));
+    }
+    if !shaped {
+        return Err(format!("{id:?} is not a feature id"));
+    }
+    Ok(())
+}
+
+fn validate_feature_ids(ids: &[String]) -> Result<(), String> {
+    if ids.len() > MAX_FEATURE_IDS {
+        return Err(format!("more than {MAX_FEATURE_IDS} feature ids"));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for id in ids {
+        validate_feature_id(id)?;
+        if !seen.insert(id.as_str()) {
+            return Err(format!("feature id {id:?} is listed twice"));
+        }
+    }
+    Ok(())
+}
+
+fn write_features<S>(settings: &FeatureSettings, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match (&settings.raw, settings.unreadable) {
+        (Some(raw), true) => raw.serialize(serializer),
+        _ => settings.serialize(serializer),
+    }
+}
+
+fn lenient_features<'de, D>(deserializer: D) -> Result<FeatureSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    let parsed = serde_json::from_value::<FeatureSettings>(raw.clone())
+        .map_err(|error| error.to_string())
+        .and_then(|settings| validate_feature_ids(&settings.disabled).map(|()| settings));
+    Ok(parsed.unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "unreadable features block; every feature stays enabled until it is fixed: {error}"
+        );
+        FeatureSettings {
+            unreadable: true,
+            raw: Some(raw),
+            ..FeatureSettings::default()
+        }
+    }))
+}
+
+/// What the Settings → Features pane reads.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FeaturesView {
+    pub disabled: Vec<String>,
+    pub unreadable: bool,
+    pub error: Option<String>,
+    pub known_background: Vec<String>,
+}
+
 /// Which repositories have turned on posting a verification result to GitHub
 /// as a commit status, keyed by the canonical common Git directory like
 /// [`ReviewGateSettings`]. Off for every repository until the person turns it
@@ -1760,6 +1876,14 @@ pub struct ToolConfig {
         skip_serializing_if = "ReviewGateSettings::is_default"
     )]
     pub review_gate: ReviewGateSettings,
+    /// Features the person turned off (spec 005). Absent means all enabled.
+    #[serde(
+        default,
+        deserialize_with = "lenient_features",
+        serialize_with = "write_features",
+        skip_serializing_if = "FeatureSettings::is_default"
+    )]
+    pub features: FeatureSettings,
     /// Repositories that post verification results to GitHub. Off by default.
     #[serde(
         default,
@@ -1896,6 +2020,7 @@ impl Default for ToolConfig {
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
             review_gate: ReviewGateSettings::default(),
+            features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
             host_load: HostLoadSettings::default(),
             host_load_thresholds: crate::sysload::Thresholds::default(),
@@ -2248,7 +2373,9 @@ fn vacuum_sqlite_via_staged_wal_copy(from: &Path, to: &Path, dst_str: &str) -> s
             &temp_db,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
-        .map_err(|e| std::io::Error::other(format!("open staged sqlite {}: {e}", temp_db.display())))?;
+        .map_err(|e| {
+            std::io::Error::other(format!("open staged sqlite {}: {e}", temp_db.display()))
+        })?;
         let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
         conn.execute("VACUUM INTO ?1", rusqlite::params![dst_str])
             .map_err(|e| std::io::Error::other(format!("staged vacuum into {dst_str}: {e}")))?;
@@ -2541,7 +2668,12 @@ pub fn migrate_profile_in(
         .ok_or_else(|| format!("profile path {} has no parent", target_dir.display()))?;
     let target_name = target_dir
         .file_name()
-        .ok_or_else(|| format!("profile path {} has no directory name", target_dir.display()))?
+        .ok_or_else(|| {
+            format!(
+                "profile path {} has no directory name",
+                target_dir.display()
+            )
+        })?
         .to_string_lossy()
         .into_owned();
     fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -3258,6 +3390,63 @@ pub fn set_review_gate(common_dir: Option<&str>, enabled: Option<bool>) -> Resul
     })
 }
 
+/// The features block as the pane shows it. A config that cannot be loaded at
+/// all, like an unreadable block, is reported as `unreadable` with the reason,
+/// and nothing is claimed disabled.
+pub fn features_view() -> FeaturesView {
+    let known_background = KNOWN_BACKGROUND_FEATURES
+        .iter()
+        .map(|id| (*id).to_string())
+        .collect();
+    match load() {
+        Ok(cfg) if cfg.features.unreadable => FeaturesView {
+            disabled: Vec::new(),
+            unreadable: true,
+            error: Some(
+                "the features block in tools.json could not be read; every feature stays enabled until it is fixed"
+                    .into(),
+            ),
+            known_background,
+        },
+        Ok(cfg) => FeaturesView {
+            disabled: cfg.features.disabled,
+            unreadable: false,
+            error: None,
+            known_background,
+        },
+        Err(error) => FeaturesView {
+            disabled: Vec::new(),
+            unreadable: true,
+            error: Some(error),
+            known_background,
+        },
+    }
+}
+
+/// Whether the feature `id` is enabled. Fails open: an unreadable block or
+/// file enables everything, because turning a feature off is an opt-in that an
+/// unreadable setting must not impose.
+pub fn feature_enabled(id: &str) -> bool {
+    load().map_or(true, |cfg| {
+        cfg.features.unreadable || !cfg.features.disabled.iter().any(|off| off == id)
+    })
+}
+
+/// Replaces the disabled list. Refused while the block is unreadable and when
+/// an id fails the shape or bounds. Ids this build does not know are kept.
+pub fn set_features(disabled: Vec<String>) -> Result<(), String> {
+    validate_feature_ids(&disabled)?;
+    update(|cfg| {
+        if cfg.features.unreadable {
+            return Err(
+                "the features block in tools.json could not be read; fix or remove it first".into(),
+            );
+        }
+        cfg.features.disabled = disabled;
+        Ok(())
+    })
+}
+
 /// Whether the repository whose canonical common Git directory is `common_dir`
 /// has opted in to posting verification results to GitHub.
 pub fn verify_status_enabled(common_dir: &str) -> Result<bool, String> {
@@ -3684,6 +3873,145 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(stored["review_gate"]["default_on"], "yes please");
             assert!(review_gate_enabled("/repo/.git").is_err());
+        });
+    }
+
+    fn features_of(path: &Path) -> serde_json::Value {
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        stored["features"].clone()
+    }
+
+    #[test]
+    fn features_everything_is_enabled_when_the_block_is_absent() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1}"#);
+            assert!(feature_enabled("bg:ci-watch"));
+            let view = features_view();
+            assert!(view.disabled.is_empty() && !view.unreadable && view.error.is_none());
+            assert_eq!(
+                view.known_background,
+                ["bg:ci-watch", "bg:devmap-live-refresh"]
+            );
+        });
+    }
+
+    #[test]
+    fn features_a_valid_block_disables_exactly_its_ids_and_round_trips() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["view:mavi","bg:ci-watch"]}}"#,
+            );
+            assert!(!feature_enabled("bg:ci-watch"));
+            assert!(feature_enabled("bg:devmap-live-refresh"));
+            set_features(vec!["bg:devmap-live-refresh".into()]).unwrap();
+            assert!(feature_enabled("bg:ci-watch"));
+            assert!(!feature_enabled("bg:devmap-live-refresh"));
+            assert_eq!(
+                features_of(path),
+                serde_json::json!({"disabled": ["bg:devmap-live-refresh"]})
+            );
+            set_features(Vec::new()).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(
+                stored.get("features").is_none(),
+                "an empty list is the default and is not written"
+            );
+        });
+    }
+
+    #[test]
+    fn features_a_malformed_block_keeps_other_fields_and_fails_open() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/opt/devmap"},"features":{"disabled":"bg:ci-watch"}}"#,
+            );
+            assert_eq!(
+                load().unwrap().devmap.binary.as_deref(),
+                Some("/opt/devmap")
+            );
+            assert!(
+                feature_enabled("bg:ci-watch"),
+                "unreadable enables everything"
+            );
+            let view = features_view();
+            assert!(view.unreadable && view.disabled.is_empty());
+            assert!(view.error.is_some());
+        });
+    }
+
+    #[test]
+    fn features_an_unreadable_block_refuses_a_save_and_survives_an_unrelated_one() {
+        with_temp_config(|path| {
+            write_raw(path, r#"{"version":1,"features":{"disabled":[7]}}"#);
+            assert!(set_features(vec!["bg:ci-watch".into()]).is_err());
+            set_lappi_settings(LappiSettings {
+                ask_on_ambiguous_commit_type: true,
+                record_caller_data: false,
+            })
+            .unwrap();
+            invalidate_cache();
+            assert_eq!(features_of(path), serde_json::json!({"disabled": [7]}));
+            assert!(features_view().unreadable);
+        });
+    }
+
+    #[test]
+    fn features_out_of_bounds_blocks_are_unreadable_and_saves_are_refused() {
+        with_temp_config(|path| {
+            let ids = |count: usize| -> Vec<String> {
+                (0..count)
+                    .map(|n| {
+                        format!(
+                            "view:{}{}",
+                            (b'a' + (n / 26) as u8) as char,
+                            (b'a' + (n % 26) as u8) as char
+                        )
+                    })
+                    .collect()
+            };
+            let many = ids(65);
+            for bad in [
+                vec!["bg:ci-watch".to_string(), "bg:ci-watch".to_string()],
+                vec!["BG:ci-watch".to_string()],
+                vec!["view:".to_string()],
+                vec!["section:work".to_string()],
+                vec!["section:work:over-view".to_string()],
+                vec![format!("bg:{}", "a".repeat(62))],
+                many,
+            ] {
+                assert!(set_features(bad.clone()).is_err(), "{bad:?}");
+                let block = serde_json::json!({"version":1,"features":{"disabled":bad}});
+                write_raw(path, &block.to_string());
+                assert!(features_view().unreadable, "{block}");
+                assert!(feature_enabled("bg:ci-watch"));
+            }
+            let at_limit = vec![format!("bg:{}", "a".repeat(61))];
+            write_raw(path, r#"{"version":1}"#);
+            set_features(at_limit).unwrap();
+            set_features(ids(64)).unwrap();
+            assert_eq!(features_view().disabled.len(), 64);
+        });
+    }
+
+    #[test]
+    fn features_an_unknown_well_formed_id_is_kept_and_ignored() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["bg:from-the-future"],"later":true}}"#,
+            );
+            assert!(feature_enabled("bg:ci-watch"));
+            assert!(!features_view().unreadable);
+            set_features(vec!["bg:from-the-future".into(), "bg:ci-watch".into()]).unwrap();
+            assert_eq!(
+                features_of(path),
+                serde_json::json!({"disabled": ["bg:from-the-future", "bg:ci-watch"], "later": true})
+            );
+            assert!(!feature_enabled("bg:ci-watch"));
         });
     }
 
@@ -5892,8 +6220,11 @@ mod model_setting_tests {
         {
             let conn = rusqlite::Connection::open(&src_db).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
-            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)", [])
-                .unwrap();
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+                [],
+            )
+            .unwrap();
             conn.execute("INSERT INTO items (id, title) VALUES (1, 'from-wal')", [])
                 .unwrap();
             // Do not checkpoint; keep WAL frames live while closing/keeping handle.
@@ -5971,11 +6302,11 @@ mod model_setting_tests {
         fs::create_dir_all(&target).unwrap();
         fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
 
-        let _held = match crate::daemon_lock::acquire_named(&target, "instance.lock", "0.2.0-beta.1")
-        {
-            crate::daemon_lock::Acquire::Held(lock) => lock,
-            other => panic!("expected Held, got {other:?}"),
-        };
+        let _held =
+            match crate::daemon_lock::acquire_named(&target, "instance.lock", "0.2.0-beta.1") {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("expected Held, got {other:?}"),
+            };
         let outcome = migrate_profile_in(&legacy, &target).unwrap();
         assert!(
             matches!(outcome, ProfileMigrationOutcome::BlockedByLiveProcess(ref why) if why.contains("target instance.lock")),
@@ -6068,8 +6399,11 @@ mod model_setting_tests {
             let conn = rusqlite::Connection::open(&src_db).unwrap();
             conn.pragma_update(None, "journal_mode", "WAL").unwrap();
             conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
-            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)", [])
-                .unwrap();
+            conn.execute(
+                "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)",
+                [],
+            )
+            .unwrap();
             conn.execute(
                 "INSERT INTO items (id, title) VALUES (1, 'recovered-from-wal')",
                 [],
