@@ -1383,9 +1383,8 @@
   let dockMenuOpen = $state(false);
   let childrenPopoverOpen = $state(false);
   $effect(() => {
-    if (activeChildTabs.length === 0 && childrenPopoverOpen) {
-      childrenPopoverOpen = false;
-    }
+    // Write-only: the popover flag is not read here, so closing it cannot re-trigger this effect.
+    if (activeChildTabs.length === 0) childrenPopoverOpen = false;
   });
   const dockStatusSummary = $derived(
     dockStatus({ conflictedCount: checkoutInfo?.conflictedCount ?? 0, collision: collisionSummary }),

@@ -199,6 +199,13 @@
     });
   });
 
+  /** Runs after `tick()`, outside the effect that schedules it, so the `bind:this` ref is read without becoming a dependency. */
+  function scrollOutputToEnd() {
+    if (scrollContainer && consoleFollowing) {
+      scrollContainer.scrollTop = scrollContainer.scrollHeight;
+    }
+  }
+
   // Keep output scrolled to bottom while following and new output arrives.
   $effect(() => {
     const count = executions.length;
@@ -207,11 +214,7 @@
     const isVisible = visible;
     if (!isVisible || !consoleFollowing || count === 0) return;
     void tailRunning;
-    void tick().then(() => {
-      if (scrollContainer && consoleFollowing) {
-        scrollContainer.scrollTop = scrollContainer.scrollHeight;
-      }
-    });
+    void tick().then(scrollOutputToEnd);
   });
 
   // Debounced (~250ms) read-only Manvi policy preview when typing a git command.
@@ -300,10 +303,15 @@
     return matches;
   });
 
+  // Re-clamp when the match list shrinks. The index is an input the handlers
+  // move within bounds, so the effect reads it untracked and only the list drives it.
   $effect(() => {
-    if (autocompleteIndex >= autocompleteMatches.length) {
-      autocompleteIndex = autocompleteMatches.length > 0 ? autocompleteMatches.length - 1 : -1;
-    }
+    const matchCount = autocompleteMatches.length;
+    untrack(() => {
+      if (autocompleteIndex >= matchCount) {
+        autocompleteIndex = matchCount > 0 ? matchCount - 1 : -1;
+      }
+    });
   });
 
   const effectiveConflicts = $derived(
