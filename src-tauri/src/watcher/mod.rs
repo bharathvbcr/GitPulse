@@ -14,7 +14,7 @@ mod storm;
 #[cfg(test)]
 mod turn_ref_tests;
 
-pub use debouncer::RepoFileWatcher;
+pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
 
 use crate::engine::git_cli::{
@@ -121,6 +121,38 @@ pub struct WatcherState {
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+}
+
+/// Diagnostic snapshot for one active repository watch session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RepoWatchDiagnostic {
+    pub path: String,
+    pub degraded: Option<WatchDegradation>,
+}
+
+impl WatcherState {
+    /// Reports explicit diagnostic state (including Linux `inotify` `ENOSPC`
+    /// watch-limit degradations) for all active watch sessions.
+    pub fn diagnostics(&self) -> Vec<RepoWatchDiagnostic> {
+        let guard = crate::supervisor::lock_or_recover(&self.sessions);
+        let mut out: Vec<RepoWatchDiagnostic> = guard
+            .iter()
+            .map(|(path, session)| RepoWatchDiagnostic {
+                path: path.clone(),
+                degraded: session
+                    .registration
+                    .as_ref()
+                    .and_then(|reg| reg.degradation()),
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+}
+
+/// Returns diagnostic state for every active watch in `state`.
+pub fn watch_diagnostics(state: &WatcherState) -> Vec<RepoWatchDiagnostic> {
+    state.diagnostics()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1417,7 +1449,10 @@ where
                                 &mut change,
                             )
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            if debouncer::is_inotify_watch_limit_error(&err) {
+                                registration.note_inotify_limit(false, &err.to_string());
+                            }
                             change.kind(ChangeKind::Unknown);
                             true
                         }
@@ -1456,7 +1491,10 @@ where
             // A notify backend error carries no classifiable path; per the
             // fail-open rule above it counts as signal — open or extend the
             // pending window so the missed-events repo still refreshes.
-            Ok(Err(_)) => {
+            Ok(Err(err)) => {
+                if debouncer::is_inotify_watch_limit_error(&err) {
+                    registration.note_inotify_limit(false, &err.to_string());
+                }
                 change.kind(ChangeKind::Unknown);
                 if !pending {
                     first_pending = Some(env.now());
@@ -6993,6 +7031,82 @@ mod tests {
             if contaminated { "CONTAMINATED (above 30): not a result" } else { "clean" }
         );
         assert!(spawns[0].iter().chain(&spawns[2]).all(|n| *n == POLLS));
+    }
+
+    #[test]
+    fn inotify_max_files_watch_error_records_diagnostic_and_triggers_unknown_refresh() {
+        struct ErrorLoopEnv {
+            base: Instant,
+            elapsed: std::cell::Cell<Duration>,
+            sent: std::cell::Cell<bool>,
+        }
+
+        impl LoopEnv for ErrorLoopEnv {
+            fn now(&self) -> Instant {
+                self.base + self.elapsed.get()
+            }
+            fn recv(
+                &self,
+                _watcher: &RepoFileWatcher,
+                wait: Duration,
+            ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError> {
+                if !self.sent.replace(true) {
+                    return Ok(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+                }
+                let next = self.elapsed.get() + wait;
+                self.elapsed.set(next);
+                if next >= Duration::from_millis(2_000) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                }
+            }
+            fn try_next(&self, _watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>> {
+                None
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        let git_dir = root.join(".git");
+        let watcher = RepoFileWatcher::watch_repo(&git_dir, Some(&root), None).unwrap();
+
+        let env = ErrorLoopEnv {
+            base: Instant::now(),
+            elapsed: std::cell::Cell::new(Duration::ZERO),
+            sent: std::cell::Cell::new(false),
+        };
+        let ctx = WatchLoopContext {
+            git_dir: git_dir.clone(),
+            internal_roots: vec![git_dir],
+            emit_path: root.to_string_lossy().into_owned(),
+            timer_wakes: Arc::default(),
+        };
+        let payloads = std::cell::RefCell::new(Vec::new());
+        let stop = StopSignal::new();
+        run_watch_loop_with(&env, &watcher, ctx, stop.clone(), None, stop, |payload| {
+            payloads.borrow_mut().push(payload);
+        });
+
+        let diag = watcher
+            .registration()
+            .degradation()
+            .expect("MaxFilesWatch must record explicit degradation state");
+        assert_eq!(diag.kind, WatchDegradationKind::InotifyWatchLimit);
+        assert!(
+            diag.message.contains("max_user_watches"),
+            "{}",
+            diag.message
+        );
+
+        let emitted = payloads.into_inner();
+        assert!(!emitted.is_empty(), "must still emit fail-open refresh");
+        assert!(
+            emitted[0].change.kinds.contains(&ChangeKind::Unknown),
+            "{:?}",
+            emitted[0]
+        );
     }
 
     /// Linux and Windows: the root watch is not recursive, so nothing can show

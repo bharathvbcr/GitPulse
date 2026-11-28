@@ -961,10 +961,388 @@ fn clone_primitive(src: &Path, dst: &Path) -> bool {
     {
         try_linux_ficlone(src, dst).unwrap_or(false)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    {
+        try_windows_refs_duplicate_extents(src, dst).unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         let _ = (src, dst);
         false
+    }
+}
+
+/// Copy-on-Write backend detected for a filesystem path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CowBackend {
+    ApfsClonefile,
+    LinuxFiclone,
+    WindowsRefsDuplicateExtents,
+    ByteCopyFallback,
+}
+
+/// Filesystem CoW capability probe result with explicit fallback reporting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CowCapabilityReport {
+    pub backend: CowBackend,
+    pub supported: bool,
+    pub filesystem: Option<String>,
+    pub fallback_reason: Option<String>,
+}
+
+/// Classifies a macOS `statfs.f_fstypename` string.
+pub fn classify_macos_fs_type(fs_type: &str) -> CowCapabilityReport {
+    let trimmed = fs_type.trim();
+    if trimmed.eq_ignore_ascii_case("apfs") {
+        CowCapabilityReport {
+            backend: CowBackend::ApfsClonefile,
+            supported: true,
+            filesystem: Some("APFS".to_owned()),
+            fallback_reason: None,
+        }
+    } else {
+        CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+            fallback_reason: Some(format!(
+                "Filesystem '{}' does not support APFS clonefile(2); falling back to bounded byte copy",
+                if trimmed.is_empty() { "unknown" } else { trimmed }
+            )),
+        }
+    }
+}
+
+/// Classifies a Linux `statfs.f_type` filesystem magic number for `FICLONE` support.
+pub fn classify_linux_fs_magic(f_type: i64) -> CowCapabilityReport {
+    const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+    const XFS_SUPER_MAGIC: i64 = 0x5846_5342;
+    const BCACHEFS_SUPER_MAGIC: i64 = 0xCA45_1A4E;
+    const EXT4_SUPER_MAGIC: i64 = 0xEF53;
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
+    const NFS_SUPER_MAGIC: i64 = 0x6969;
+
+    match f_type {
+        BTRFS_SUPER_MAGIC => CowCapabilityReport {
+            backend: CowBackend::LinuxFiclone,
+            supported: true,
+            filesystem: Some("btrfs".to_owned()),
+            fallback_reason: None,
+        },
+        XFS_SUPER_MAGIC => CowCapabilityReport {
+            backend: CowBackend::LinuxFiclone,
+            supported: true,
+            filesystem: Some("XFS".to_owned()),
+            fallback_reason: None,
+        },
+        BCACHEFS_SUPER_MAGIC => CowCapabilityReport {
+            backend: CowBackend::LinuxFiclone,
+            supported: true,
+            filesystem: Some("bcachefs".to_owned()),
+            fallback_reason: None,
+        },
+        other => {
+            let fs_name = match other {
+                EXT4_SUPER_MAGIC => "ext4/ext3/ext2".to_owned(),
+                TMPFS_MAGIC => "tmpfs".to_owned(),
+                NFS_SUPER_MAGIC => "nfs".to_owned(),
+                magic => format!("linux-fs(0x{magic:x})"),
+            };
+            CowCapabilityReport {
+                backend: CowBackend::ByteCopyFallback,
+                supported: false,
+                filesystem: Some(fs_name.clone()),
+                fallback_reason: Some(format!(
+                    "Filesystem '{fs_name}' does not support Linux ioctl(FICLONE); falling back to bounded byte copy"
+                )),
+            }
+        }
+    }
+}
+
+/// Classifies a Windows volume from `GetVolumeInformationW` filesystem name and flags
+/// for ReFS `FSCTL_DUPLICATE_EXTENTS_TO_FILE` support.
+pub fn classify_windows_volume_caps(fs_name: &str, fs_flags: u32) -> CowCapabilityReport {
+    /// `FILE_SUPPORTS_BLOCK_REFCOUNTING` from `<winnt.h>`.
+    const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
+
+    let trimmed = fs_name.trim();
+    if trimmed.eq_ignore_ascii_case("ReFS") {
+        if (fs_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0 {
+            CowCapabilityReport {
+                backend: CowBackend::WindowsRefsDuplicateExtents,
+                supported: true,
+                filesystem: Some("ReFS".to_owned()),
+                fallback_reason: None,
+            }
+        } else {
+            CowCapabilityReport {
+                backend: CowBackend::ByteCopyFallback,
+                supported: false,
+                filesystem: Some("ReFS".to_owned()),
+                fallback_reason: Some(
+                    "ReFS volume lacks FILE_SUPPORTS_BLOCK_REFCOUNTING for FSCTL_DUPLICATE_EXTENTS_TO_FILE; falling back to bounded byte copy"
+                        .to_owned(),
+                ),
+            }
+        }
+    } else {
+        let name = if trimmed.is_empty() {
+            "unknown".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: Some(name.clone()),
+            fallback_reason: Some(format!(
+                "Filesystem '{name}' does not support Windows ReFS FSCTL_DUPLICATE_EXTENTS_TO_FILE; falling back to bounded byte copy"
+            )),
+        }
+    }
+}
+
+/// Probes Copy-on-Write capability on the volume containing `path` (or its
+/// nearest existing ancestor) and returns explicit fallback diagnostics when
+/// CoW is unsupported.
+pub fn probe_cow_capability(path: &Path) -> CowCapabilityReport {
+    let probe_path = {
+        let mut cur = Some(path);
+        let mut found = None;
+        while let Some(p) = cur {
+            if p.exists() {
+                found = Some(p.to_path_buf());
+                break;
+            }
+            cur = p.parent();
+        }
+        found.unwrap_or_else(|| path.to_path_buf())
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(probe_path.as_os_str().as_bytes()) {
+            let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is NUL-terminated and `stat` is writable.
+            if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } == 0 {
+                // SAFETY: `f_fstypename` is a NUL-terminated kernel buffer.
+                let fs_name = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) }
+                    .to_string_lossy()
+                    .into_owned();
+                return classify_macos_fs_type(&fs_name);
+            }
+        }
+        CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: None,
+            fallback_reason: Some(
+                "Could not statfs macOS volume for CoW probe; using fallback".to_owned(),
+            ),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(probe_path.as_os_str().as_bytes()) {
+            let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+            // SAFETY: `c_path` is NUL-terminated and `stat` is writable.
+            if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } == 0 {
+                return classify_linux_fs_magic(stat.f_type as i64);
+            }
+        }
+        CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: None,
+            fallback_reason: Some(
+                "Could not statfs Linux volume for CoW probe; using fallback".to_owned(),
+            ),
+        }
+    }
+    #[cfg(windows)]
+    {
+        probe_windows_volume_capability(&probe_path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = probe_path;
+        CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: None,
+            fallback_reason: Some(
+                "Copy-on-Write is unsupported on this operating system; using bounded byte copy"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_volume_capability(path: &Path) -> CowCapabilityReport {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(
+            lpszFileName: *const u16,
+            lpszVolumePathName: *mut u16,
+            cchBufferLength: u32,
+        ) -> i32;
+        fn GetVolumeInformationW(
+            lpRootPathName: *const u16,
+            lpVolumeNameBuffer: *mut u16,
+            nVolumeNameSize: u32,
+            lpVolumeSerialNumber: *mut u32,
+            lpMaximumComponentLength: *mut u32,
+            lpFileSystemFlags: *mut u32,
+            lpFileSystemNameBuffer: *mut u16,
+            nFileSystemNameSize: u32,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut vol_root = [0u16; 260];
+    // SAFETY: valid NUL-terminated input and writable output buffer.
+    if unsafe { GetVolumePathNameW(wide.as_ptr(), vol_root.as_mut_ptr(), vol_root.len() as u32) }
+        == 0
+    {
+        return CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: None,
+            fallback_reason: Some(
+                "GetVolumePathNameW failed for Windows CoW probe; falling back to bounded byte copy"
+                    .to_owned(),
+            ),
+        };
+    }
+
+    let mut fs_flags: u32 = 0;
+    let mut fs_name = [0u16; 64];
+    // SAFETY: valid NUL-terminated root path and writable output buffers.
+    let ok = unsafe {
+        GetVolumeInformationW(
+            vol_root.as_ptr(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut fs_flags,
+            fs_name.as_mut_ptr(),
+            fs_name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return CowCapabilityReport {
+            backend: CowBackend::ByteCopyFallback,
+            supported: false,
+            filesystem: None,
+            fallback_reason: Some(
+                "GetVolumeInformationW failed for Windows CoW probe; falling back to bounded byte copy"
+                    .to_owned(),
+            ),
+        };
+    }
+    let len = fs_name
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(fs_name.len());
+    let name = String::from_utf16_lossy(&fs_name[..len]);
+    classify_windows_volume_caps(&name, fs_flags)
+}
+
+#[cfg(windows)]
+fn try_windows_refs_duplicate_extents(src: &Path, dst: &Path) -> Result<bool, ()> {
+    use std::ffi::c_void;
+    use std::fs::OpenOptions;
+    use std::os::windows::io::AsRawHandle;
+
+    /// `FSCTL_DUPLICATE_EXTENTS_TO_FILE` (`CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 209, METHOD_BUFFERED, FILE_WRITE_DATA)`).
+    const FSCTL_DUPLICATE_EXTENTS_TO_FILE: u32 = 0x0009_8344;
+
+    #[repr(C)]
+    struct DuplicateExtentsData {
+        file_handle: *mut c_void,
+        source_file_offset: i64,
+        target_file_offset: i64,
+        byte_count: i64,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn DeviceIoControl(
+            hDevice: *mut c_void,
+            dwIoControlCode: u32,
+            lpInBuffer: *const c_void,
+            nInBufferSize: u32,
+            lpOutBuffer: *mut c_void,
+            nOutBufferSize: u32,
+            lpBytesReturned: *mut u32,
+            lpOverlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let parent = dst.parent().unwrap_or(dst);
+    let cap = probe_windows_volume_capability(parent);
+    if !cap.supported || cap.backend != CowBackend::WindowsRefsDuplicateExtents {
+        return Ok(false);
+    }
+
+    let src_file = OpenOptions::new().read(true).open(src).map_err(|_| ())?;
+    let src_len = src_file.metadata().map_err(|_| ())?.len();
+    let dst_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|_| ())?;
+
+    if src_len == 0 {
+        return Ok(true);
+    }
+
+    let cluster_size = crate::sysload::block_size(parent).unwrap_or(4096).max(4096);
+    let aligned = src_len
+        .checked_add(cluster_size - 1)
+        .map(|v| (v / cluster_size) * cluster_size)
+        .ok_or(())?;
+    if dst_file.set_len(aligned).is_err() {
+        let _ = fs::remove_file(dst);
+        return Ok(false);
+    }
+
+    let req = DuplicateExtentsData {
+        file_handle: src_file.as_raw_handle(),
+        source_file_offset: 0,
+        target_file_offset: 0,
+        byte_count: i64::try_from(aligned).map_err(|_| ())?,
+    };
+    let mut returned: u32 = 0;
+    // SAFETY: `dst_file` and `src_file` stay open for the duration of the ioctl,
+    // `req` is `#[repr(C)]` matching `DUPLICATE_EXTENTS_DATA`, and output is unused.
+    let ok = unsafe {
+        DeviceIoControl(
+            dst_file.as_raw_handle(),
+            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+            (&req as *const DuplicateExtentsData).cast(),
+            std::mem::size_of::<DuplicateExtentsData>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 && dst_file.set_len(src_len).is_ok() {
+        Ok(true)
+    } else {
+        drop(dst_file);
+        let _ = fs::remove_file(dst);
+        Ok(false)
     }
 }
 
@@ -3489,6 +3867,62 @@ mod tests {
             "cargo:rustc-env=DIRS=/w/lane-2/a:/w/lane-10/b:/w/lane-2\n",
         );
         assert_eq!(replace_path_prefix(input, from, to), expected);
+    }
+
+    #[test]
+    fn cow_capability_classifiers_and_host_probe_report_backends_and_fallbacks() {
+        let refs_ok = classify_windows_volume_caps("ReFS", 0x0800_0000);
+        assert_eq!(refs_ok.backend, CowBackend::WindowsRefsDuplicateExtents);
+        assert!(refs_ok.supported);
+        assert_eq!(refs_ok.filesystem.as_deref(), Some("ReFS"));
+        assert_eq!(refs_ok.fallback_reason, None);
+
+        let refs_no_refcount = classify_windows_volume_caps("ReFS", 0);
+        assert_eq!(refs_no_refcount.backend, CowBackend::ByteCopyFallback);
+        assert!(!refs_no_refcount.supported);
+        assert!(refs_no_refcount
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("FILE_SUPPORTS_BLOCK_REFCOUNTING")));
+
+        let ntfs = classify_windows_volume_caps("NTFS", 0);
+        assert_eq!(ntfs.backend, CowBackend::ByteCopyFallback);
+        assert!(!ntfs.supported);
+        assert_eq!(ntfs.filesystem.as_deref(), Some("NTFS"));
+        assert!(ntfs
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("FSCTL_DUPLICATE_EXTENTS_TO_FILE")));
+
+        let btrfs = classify_linux_fs_magic(0x9123_683E);
+        assert_eq!(btrfs.backend, CowBackend::LinuxFiclone);
+        assert!(btrfs.supported);
+        let xfs = classify_linux_fs_magic(0x5846_5342);
+        assert_eq!(xfs.backend, CowBackend::LinuxFiclone);
+        assert!(xfs.supported);
+        let ext4 = classify_linux_fs_magic(0xEF53);
+        assert_eq!(ext4.backend, CowBackend::ByteCopyFallback);
+        assert!(!ext4.supported);
+        assert_eq!(ext4.filesystem.as_deref(), Some("ext4/ext3/ext2"));
+
+        let apfs = classify_macos_fs_type("apfs");
+        assert_eq!(apfs.backend, CowBackend::ApfsClonefile);
+        assert!(apfs.supported);
+        let hfs = classify_macos_fs_type("hfs");
+        assert_eq!(hfs.backend, CowBackend::ByteCopyFallback);
+        assert!(!hfs.supported);
+
+        let dir = tempdir().unwrap();
+        let host_probe = probe_cow_capability(&dir.path().join("nonexistent-child"));
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(host_probe.backend, CowBackend::ApfsClonefile);
+            assert!(host_probe.supported);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = host_probe.backend;
+        }
     }
 
     #[cfg(target_os = "macos")]
