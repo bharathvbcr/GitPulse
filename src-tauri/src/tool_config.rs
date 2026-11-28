@@ -3167,17 +3167,13 @@ pub struct CustomLauncherProfile {
     pub id: String,
     pub label: String,
     pub binary: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default)]
     pub env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub mode: CustomLauncherMode,
-    #[serde(
-        default,
-        alias = "readyPattern",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, alias = "readyPattern")]
     pub ready_pattern: Option<String>,
 }
 
@@ -5904,6 +5900,13 @@ mod model_setting_tests {
             assert_eq!(recovered.len(), 1);
             assert_eq!(recovered[0].id, "goose");
             assert_eq!(recovered[0].mode, CustomLauncherMode::Terminal);
+
+            // Wire serialization always emits `args`, `env`, and `ready_pattern`
+            // even when empty/`None` so TS callers never see `undefined`.
+            let serialized = serde_json::to_value(&recovered[0]).unwrap();
+            assert_eq!(serialized["args"], serde_json::json!([]));
+            assert_eq!(serialized["env"], serde_json::json!({}));
+            assert!(serialized.get("ready_pattern").is_some_and(|v| v.is_null()));
         });
     }
 }
