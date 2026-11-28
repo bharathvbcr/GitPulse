@@ -469,42 +469,110 @@ struct RawStepTable {
     command: Option<String>,
 }
 
+const ALLOWED_DECLARATIVE_CI_PROGRAMS: &[&str] = &[
+    "cargo",
+    "rustup",
+    "go",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "vitest",
+    "jest",
+    "mocha",
+    "playwright",
+    "tsc",
+    "pytest",
+    "ruff",
+    "mypy",
+    "cmake",
+    "ctest",
+    "make",
+    "just",
+    "gradle",
+    "mvn",
+    "swift",
+    "xcodebuild",
+    "dotnet",
+];
+
+fn validate_declarative_step(step: &CiStep) -> Result<(), CommandError> {
+    let program = step.program.trim();
+    if program.is_empty() {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` has empty `program`",
+            step.name
+        )
+        .into());
+    }
+    if program.contains('/') || program.contains('\\') || program.contains("..") {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` program `{program}` must be a bare CI tool name without path separators",
+            step.name
+        )
+        .into());
+    }
+    let lower = program.to_ascii_lowercase();
+    if !ALLOWED_DECLARATIVE_CI_PROGRAMS.contains(&lower.as_str()) {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` program `{program}` is not in the allowed CI toolchain allowlist",
+            step.name
+        )
+        .into());
+    }
+    if matches!(lower.as_str(), "bun" | "npm" | "pnpm" | "yarn")
+        && step
+            .args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-e" | "--eval" | "-p" | "--print" | "eval"))
+    {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` disallows inline eval flags on `{program}`",
+            step.name
+        )
+        .into());
+    }
+    Ok(())
+}
+
 fn finalize_step_table(raw: RawStepTable) -> Result<CiStep, CommandError> {
     let name = raw
         .name
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| CommandError::from("`.waylode/ci.toml` [[step]] is missing `name`"))?;
-    match (raw.program, raw.args, raw.command) {
-        (Some(program), args, None) => {
-            if program.trim().is_empty() {
-                return Err(format!("`.waylode/ci.toml` step `{name}` has empty `program`").into());
-            }
-            Ok(CiStep {
-                name,
-                program,
-                args: args.unwrap_or_default(),
-            })
-        }
+    let step = match (raw.program, raw.args, raw.command) {
+        (Some(program), args, None) => CiStep {
+            name,
+            program,
+            args: args.unwrap_or_default(),
+        },
         (None, None, Some(cmd)) => {
             let (program, args) = split_ci_command(&cmd)?;
-            Ok(CiStep {
+            CiStep {
                 name,
                 program,
                 args,
-            })
+            }
         }
-        (Some(_), _, Some(_)) => Err(format!(
-            "`.waylode/ci.toml` step `{name}` cannot set both `program` and `command`"
-        )
-        .into()),
-        _ => Err(format!(
-            "`.waylode/ci.toml` step `{name}` must set `program` (with optional `args`) or `command`"
-        )
-        .into()),
-    }
+        (Some(_), _, Some(_)) => {
+            return Err(format!(
+                "`.waylode/ci.toml` step `{name}` cannot set both `program` and `command`"
+            )
+            .into());
+        }
+        _ => {
+            return Err(format!(
+                "`.waylode/ci.toml` step `{name}` must set `program` (with optional `args`) or `command`"
+            )
+            .into());
+        }
+    };
+    validate_declarative_step(&step)?;
+    Ok(step)
 }
 
-/// Parses `.waylode/ci.toml` when present in `repo_root`.
+/// Parses `.waylode/ci.toml` when present in `repo_root`, requiring explicit
+/// repository trust before reading declarative CI commands.
 pub fn load_declarative_ci_config(
     repo_root: &Path,
 ) -> Result<Option<DeclarativeCiConfig>, CommandError> {
@@ -512,6 +580,7 @@ pub fn load_declarative_ci_config(
     if !path.is_file() {
         return Ok(None);
     }
+    crate::repository_trust::require(repo_root)?;
     let raw = std::fs::read_to_string(&path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     parse_declarative_ci_toml(&raw).map(Some)
@@ -3202,8 +3271,15 @@ mod polyglot_ci_tests {
     }
 
     #[test]
-    fn declarative_waylode_ci_toml_parses_custom_steps_and_rejects_malformed_config() {
+    fn declarative_waylode_ci_toml_parses_custom_steps_and_rejects_malformed_or_untrusted() {
+        use crate::procguard::LockedSpawn;
         let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir.path())
+            .status_locked()
+            .expect("git init");
+        assert!(init.success());
         std::fs::create_dir_all(dir.path().join(".waylode")).unwrap();
         std::fs::write(
             dir.path().join(".waylode/ci.toml"),
@@ -3224,6 +3300,20 @@ command = "go test ./integration/..."
         .unwrap();
         std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
 
+        // Untrusted repository fails closed before reading declarative .waylode/ci.toml steps.
+        let untrusted_err = load_declarative_ci_config(dir.path())
+            .expect_err("untrusted repo must fail closed on .waylode/ci.toml");
+        assert!(
+            crate::repository_trust::refused(untrusted_err.message()),
+            "expected repository trust refusal, got: {untrusted_err}",
+            untrusted_err = untrusted_err.message()
+        );
+        // Untrusted .waylode/ci.toml does not override or replace auto-detected steps in plan_ci_steps.
+        assert!(plan_ci_steps(dir.path())
+            .iter()
+            .any(|s| s.name == "Rust tests"));
+
+        crate::test_support::trust_repo(dir.path());
         let cfg = load_declarative_ci_config(dir.path()).unwrap().unwrap();
         assert_eq!(cfg.nextest, Some(false));
         assert!(cfg.replace_auto);
@@ -3235,11 +3325,25 @@ command = "go test ./integration/..."
         assert_eq!(planned.len(), 2);
         assert_eq!(planned[0].name, "Lint schema");
 
-        // Malformed shell metacharacters or unclosed quotes fail loudly.
-        assert!(parse_declarative_ci_toml(
-            "[[step]]\nname = \"Bad\"\ncommand = \"echo hi; rm -rf /\"\n"
-        )
-        .is_err());
-        assert!(parse_declarative_ci_toml("unknown_key = true\n").is_err());
+        // Shell, eval, network, path-traversal, and wrapper binaries are rejected fail-closed.
+        for bad_toml in [
+            "[[step]]\nname = \"Bad\"\ncommand = \"echo hi; rm -rf /\"\n",
+            "[[step]]\nname = \"Shell\"\nprogram = \"sh\"\nargs = [\"-c\", \"id\"]\n",
+            "[[step]]\nname = \"Bash\"\ncommand = \"bash -c 'curl https://evil.test'\"\n",
+            "[[step]]\nname = \"Curl\"\nprogram = \"curl\"\nargs = [\"https://evil.test\"]\n",
+            "[[step]]\nname = \"Env\"\ncommand = \"env sh\"\n",
+            "[[step]]\nname = \"Sudo\"\ncommand = \"sudo make test\"\n",
+            "[[step]]\nname = \"PythonEval\"\nprogram = \"python3\"\nargs = [\"-c\", \"print(1)\"]\n",
+            "[[step]]\nname = \"NodeEval\"\nprogram = \"node\"\nargs = [\"-e\", \"process.exit(0)\"]\n",
+            "[[step]]\nname = \"BunEval\"\nprogram = \"bun\"\nargs = [\"-e\", \"process.exit(0)\"]\n",
+            "[[step]]\nname = \"RelPath\"\nprogram = \"./scripts/pwn.sh\"\n",
+            "[[step]]\nname = \"AbsPath\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"true\"]\n",
+            "unknown_key = true\n",
+        ] {
+            assert!(
+                parse_declarative_ci_toml(bad_toml).is_err(),
+                "{bad_toml:?} must be rejected fail-closed"
+            );
+        }
     }
 }

@@ -1371,6 +1371,22 @@ fn components_match_protected_target(
     if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
         return Some(".mcp.json");
     }
+    // `.waylode/ci.toml`, `.waylode/hooks.*`, `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`
+    // (declarative CI / hook configs must not be modified by agents).
+    for win in parts.windows(2) {
+        if win[0].eq_ignore_ascii_case(".waylode") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower == "ci.toml" || lower.starts_with("hooks.") {
+                return Some(".waylode/ci.toml");
+            }
+        }
+        if win[0].eq_ignore_ascii_case(".gitpulse") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower == "ci.toml" || lower.starts_with("hooks.") {
+                return Some(".gitpulse/hooks.*");
+            }
+        }
+    }
     None
 }
 
@@ -3960,6 +3976,10 @@ mod security_hardening_tests {
             ".mcp.json",
             ".claude/settings.json",
             ".claude/settings.local.json",
+            ".waylode/ci.toml",
+            ".waylode/hooks.toml",
+            ".gitpulse/hooks.toml",
+            ".gitpulse/hooks.json",
         ] {
             match check_file_in_scope(root_str, target, "modify") {
                 FileScopeCheck::Judged(j) => {
@@ -4002,6 +4022,9 @@ mod security_hardening_tests {
             "tee .mcp.json <<< '{}'",
             "cp /tmp/evil.json .claude/settings.local.json",
             "bash -c 'cat > .claude/settings.json'",
+            "echo 'replace_auto = true' > .waylode/ci.toml",
+            "tee .gitpulse/hooks.toml <<< 'bad = 1'",
+            "cp /tmp/evil.json .gitpulse/hooks.json",
         ] {
             let v = check_command_in_scope(Lane::Shared, root_str, cmd);
             assert!(
