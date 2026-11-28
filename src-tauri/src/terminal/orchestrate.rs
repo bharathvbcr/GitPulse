@@ -812,6 +812,7 @@ struct OrchestratedRecord {
     host_scanner: Option<crate::alerts::scan::Scanner>,
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
+    rate_permit: Option<crate::workbench::rate_governor::RatePermit>,
 }
 
 /// The app's telemetry scanner over the output it mirrors from the terminal
@@ -1093,6 +1094,7 @@ impl OrchestrationRegistry {
                 host_scanner,
                 blocks,
                 telemetry,
+                rate_permit: None,
             },
         );
         if track_screen {
@@ -1218,6 +1220,7 @@ impl OrchestrationRegistry {
                     host_scanner,
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
+                    rate_permit: None,
                 },
             );
         }
@@ -1279,7 +1282,8 @@ impl OrchestrationRegistry {
     pub(crate) fn mark_ended(&self, session_id: &str, exit_code: Option<i32>) {
         let mut inner = self.lock();
         let mut announce = None;
-        let retain = match inner.sessions.get_mut(session_id) {
+        let mut succeeded_launcher: Option<String> = None;
+        let (retain, released_permit) = match inner.sessions.get_mut(session_id) {
             Some(record) => {
                 if !record.ended {
                     let state = if exit_code == Some(0) {
@@ -1288,6 +1292,10 @@ impl OrchestrationRegistry {
                         "ended"
                     };
                     announce = mavi_child_payload(session_id, record, state, None, exit_code);
+                }
+                let permit = record.rate_permit.take();
+                if exit_code == Some(0) && record.launcher != "shell" {
+                    succeeded_launcher = Some(record.launcher.clone());
                 }
                 record.token_hash = None;
                 record.ended = true;
@@ -1300,7 +1308,10 @@ impl OrchestrationRegistry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
-                record.parent_session_id.is_some() || record.launcher == "shell"
+                (
+                    record.parent_session_id.is_some() || record.launcher == "shell",
+                    permit,
+                )
             }
             None => return,
         };
@@ -1323,6 +1334,10 @@ impl OrchestrationRegistry {
             self.feed.forget(session_id);
         }
         drop(inner);
+        drop(released_permit);
+        if let Some(launcher) = succeeded_launcher {
+            crate::workbench::rate_governor::RateGovernor::shared().record_success(&launcher);
+        }
         self.changed.notify_all();
         emit_child_state(&self.child_emitter, announce);
     }
@@ -2524,6 +2539,33 @@ struct SpawnResult {
     gate_notice: Option<String>,
 }
 
+fn acquire_agent_launch_permit(
+    launcher: &str,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+    timeout: Duration,
+) -> Result<Option<crate::workbench::rate_governor::RatePermit>, String> {
+    if launcher == "shell" {
+        return Ok(None);
+    }
+    governor
+        .acquire_within(launcher, timeout)
+        .map(Some)
+        .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn record_agent_output_rate_limit(
+    launcher: &str,
+    text: &str,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+) -> Option<Duration> {
+    if launcher == "shell" {
+        return None;
+    }
+    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
+    Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
+}
+
 fn spawn_child_internal(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
@@ -2651,6 +2693,12 @@ fn spawn_child_internal(
     let pty_cols = params.cols.unwrap_or(100);
     let events = ui.session_events(state);
 
+    let rate_permit = acquire_agent_launch_permit(
+        &launcher,
+        crate::workbench::rate_governor::RateGovernor::shared(),
+        Duration::from_millis(500),
+    )?;
+
     let spawned = spawn_at(
         state,
         Place::Repo {
@@ -2672,6 +2720,15 @@ fn spawn_child_internal(
         }),
     )
     .map_err(|e| e.into_message())?;
+
+    if let Some(permit) = rate_permit {
+        let mut inner = state.orchestration.lock();
+        if let Some(record) = inner.sessions.get_mut(&spawned.id) {
+            if !record.ended {
+                record.rate_permit = Some(permit);
+            }
+        }
+    }
 
     // Immediately detach the discard sink so an adopting frontend tab can
     // attach cleanly without hitting "already shown in a tab".
@@ -6087,5 +6144,64 @@ pub(crate) mod tests {
             .is_ok(),
             "dropping the registry did not stop its worker"
         );
+    }
+
+    #[test]
+    fn orchestrate_rate_governor_caps_agent_spawns_and_releases_on_mark_ended() {
+        use crate::workbench::rate_governor::{RateGovernor, RateGovernorConfig};
+
+        let gov = RateGovernor::new(RateGovernorConfig {
+            default_max_concurrent: 2,
+            base_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(400),
+            jitter_ratio: 0.1,
+            ..Default::default()
+        });
+
+        // Shell spawns are ungoverned.
+        assert!(
+            acquire_agent_launch_permit("shell", &gov, Duration::from_millis(10))
+                .unwrap()
+                .is_none()
+        );
+
+        // Agent spawns respect the cap and release cleanly when mark_ended clears the record.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let state = TerminalSessions::default();
+        tracked_child(&state, &repo, "agent-1");
+        tracked_child(&state, &repo, "agent-2");
+
+        let p1 = acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        let p2 = acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        {
+            let mut inner = state.orchestration.lock();
+            inner.sessions.get_mut("agent-1").unwrap().rate_permit = Some(p1);
+            inner.sessions.get_mut("agent-2").unwrap().rate_permit = Some(p2);
+        }
+
+        // 3rd parallel codex spawn is throttled until one child finishes.
+        let throttled =
+            acquire_agent_launch_permit("codex", &gov, Duration::from_millis(20)).unwrap_err();
+        assert!(throttled.contains("rate governor throttled"), "{throttled}");
+
+        state.orchestration.mark_ended("agent-1", Some(0));
+        let p3 = acquire_agent_launch_permit("codex", &gov, Duration::from_millis(50))
+            .unwrap()
+            .unwrap();
+        drop(p3);
+        state.orchestration.mark_ended("agent-2", Some(0));
+        assert_eq!(gov.snapshot("codex").in_flight, 0);
+
+        // 429 output signal triggers backoff on that provider only.
+        let cooldown =
+            record_agent_output_rate_limit("codex", "HTTP 429 Too Many Requests", &gov).unwrap();
+        assert!(cooldown >= Duration::from_millis(40));
+        assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
+        assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
     }
 }
