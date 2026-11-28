@@ -845,6 +845,73 @@ pub fn require(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo).map(|_| ())
 }
 
+/// The words of a [`REQUIRED`] refusal. A pure function of `headless` so both
+/// builds' text is tested in one: the desktop build points at the app, and the
+/// headless build (no desktop will ever open) at `waylode-mcp trust`. The
+/// marker that callers match on leads both.
+///
+/// `predates` says the repository's main checkout carries a pre-worktree
+/// approval; it is only consulted for a linked worktree.
+fn refusal_text(headless: bool, current: &Identity, predates: bool) -> String {
+    // Name the repository too when this is a linked worktree. One approval
+    // covers the family, and the checkout a user can actually reach for is
+    // more often the one the repository lives in than an agent's scratch
+    // worktree — so saying only "open this path" sends them the long way
+    // round, or nowhere at all when the worktree is gone by the time they read
+    // it.
+    let mut refusal = if headless {
+        format!(
+            "{REQUIRED}: Run `waylode-mcp trust {}` yourself, in a terminal on this host, to \
+             trust it before running repository commands. There is no Waylode app here to open.",
+            crate::harness::policy::shell_quote(&current.checkout.path.display().to_string())
+        )
+    } else {
+        format!(
+            "{REQUIRED}: Open {} in Waylode and trust it before running repository commands.",
+            current.checkout.path.display()
+        )
+    };
+    if current.git_dir != current.common_dir {
+        refusal.push_str(&format!(
+            " This is a linked worktree: approving any working tree of the repository at {} covers all of them.",
+            current.common_dir.path.display()
+        ));
+        // The one case where a reader can have done everything right and still
+        // be here. Telling someone who already approved this repository to go
+        // approve it is advice they have followed and watched fail; naming the
+        // older scheme is the difference between a dead end and one click.
+        if predates {
+            // Why they are being asked again, then the fallback — and nothing
+            // else. The sentence above already says approving any working tree
+            // covers the family, so the first line's "open this one and trust
+            // it" is the cheap path in full; restating it here made the
+            // message longer and said the same thing twice.
+            //
+            // The panel is named for the one case that path cannot serve: this
+            // worktree is already gone by the time someone reads this. Naming
+            // the button as it is actually labelled, and saying where it is,
+            // is the difference between that and a hunt.
+            if headless {
+                refusal.push_str(
+                    " That repository was approved before Waylode covered worktrees, \
+                     so the earlier approval reaches only the checkout it named — \
+                     which is why you are asked again here. Should this worktree be \
+                     gone, run the same command on the repository's own checkout.",
+                );
+            } else {
+                refusal.push_str(&format!(
+                    " That repository was approved before Waylode covered worktrees, \
+                     so the earlier approval reaches only the checkout it named — \
+                     which is why you are asked again here. If this worktree is \
+                     already gone, open that repository instead and use \
+                     \"{EXTEND_TRUST_CONTROL}\" at the top of the left sidebar."
+                ));
+            }
+        }
+    }
+    refusal
+}
+
 /// [`require`], returning the identity it validated.
 ///
 /// Admission needs the identity itself, not just the verdict: it has to prove
@@ -857,45 +924,8 @@ fn require_identified(repo: &Path) -> Result<Identity, CommandError> {
     if trusted(&current)? {
         return Ok(current);
     }
-    // Name the repository too when this is a linked worktree. One approval
-    // covers the family, and the checkout a user can actually reach for is
-    // more often the one the repository lives in than an agent's scratch
-    // worktree — so saying only "open this path" sends them the long way
-    // round, or nowhere at all when the worktree is gone by the time they read
-    // it.
-    let mut refusal = format!(
-        "{REQUIRED}: Open {} in Waylode and trust it before running repository commands.",
-        current.checkout.path.display()
-    );
-    if current.git_dir != current.common_dir {
-        refusal.push_str(&format!(
-            " This is a linked worktree: approving any working tree of the repository at {} covers all of them.",
-            current.common_dir.path.display()
-        ));
-        // The one case where a reader can have done everything right and still
-        // be here. Telling someone who already approved this repository to go
-        // approve it is advice they have followed and watched fail; naming the
-        // older scheme is the difference between a dead end and one click.
-        if predates_worktree_coverage(&current) {
-            // Why they are being asked again, then the fallback — and nothing
-            // else. The sentence above already says approving any working tree
-            // covers the family, so the first line's "open this one and trust
-            // it" is the cheap path in full; restating it here made the
-            // message longer and said the same thing twice.
-            //
-            // The panel is named for the one case that path cannot serve: this
-            // worktree is already gone by the time someone reads this. Naming
-            // the button as it is actually labelled, and saying where it is,
-            // is the difference between that and a hunt.
-            refusal.push_str(&format!(
-                " That repository was approved before Waylode covered worktrees, \
-                 so the earlier approval reaches only the checkout it named — \
-                 which is why you are asked again here. If this worktree is \
-                 already gone, open that repository instead and use \
-                 \"{EXTEND_TRUST_CONTROL}\" at the top of the left sidebar."
-            ));
-        }
-    }
+    let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
+    let refusal = refusal_text(cfg!(not(feature = "gui")), &current, predates);
     // Typed where it is written: the desktop opens its trust prompt on this
     // kind, so no other text may be able to raise it (see `crate::ipc_error`).
     // The detail names the repository the refusal is about, so a command that
@@ -1919,6 +1949,76 @@ mod tests {
         let current = identity(path).unwrap();
         let record = repository_record(&persistent_root().unwrap(), &current.common_dir.path);
         serde_json::from_str(&fs::read_to_string(record).unwrap()).unwrap()
+    }
+
+    /// The refusal a headless host gives names the command that can fix it, and
+    /// not an app that is not there; the desktop's words do not move.
+    #[test]
+    fn the_headless_refusal_names_the_cli_and_the_desktop_one_is_unchanged() {
+        let repo = fixture();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let path = current.checkout.path.display().to_string();
+
+        let headless = refusal_text(true, &current, false);
+        assert!(headless.starts_with(REQUIRED), "{headless}");
+        assert!(
+            headless.contains(&format!("`waylode-mcp trust {path}`")),
+            "{headless}"
+        );
+        assert!(headless.contains("terminal"), "{headless}");
+        assert!(!headless.contains("in Waylode"), "{headless}");
+        assert!(refused(&headless), "callers match on the marker");
+
+        assert_eq!(
+            refusal_text(false, &current, false),
+            format!(
+                "{REQUIRED}: Open {path} in Waylode and trust it before running repository commands."
+            )
+        );
+        // This build is the one it says it is.
+        let live = require(repo.path()).expect_err("untrusted").into_message();
+        assert_eq!(
+            live,
+            refusal_text(cfg!(not(feature = "gui")), &current, false)
+        );
+    }
+
+    #[test]
+    fn a_headless_refusal_quotes_a_path_a_shell_would_split() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("my repo");
+        fs::create_dir(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let current = identity(repo.to_str().unwrap()).unwrap();
+        let text = refusal_text(true, &current, false);
+        assert!(
+            text.contains(&format!(
+                "`waylode-mcp trust '{}'`",
+                current.checkout.path.display()
+            )),
+            "{text}"
+        );
+    }
+
+    /// The panel and its sidebar are the desktop's. A headless reader told to
+    /// look for them is sent to something that does not exist.
+    #[test]
+    fn a_headless_refusal_for_an_older_approval_does_not_send_anyone_to_the_sidebar() {
+        let repo = fixture();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let mut linked = current.clone();
+        linked.git_dir.path = current.common_dir.path.join("worktrees").join("w");
+        let headless = refusal_text(true, &linked, true);
+        assert!(headless.contains("which is why you are asked again here"));
+        assert!(!headless.contains(EXTEND_TRUST_CONTROL), "{headless}");
+        assert!(!headless.contains("sidebar"), "{headless}");
+        let desktop = refusal_text(false, &linked, true);
+        assert!(desktop.contains(EXTEND_TRUST_CONTROL), "{desktop}");
     }
 
     #[test]
