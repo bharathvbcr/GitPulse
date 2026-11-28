@@ -93,7 +93,13 @@ rayon = "1.12"
 # `tokio` dependency), so declaring it adds no package: `rt-multi-thread` is
 # the runtime builder, `sync` the semaphore that bounds background commands.
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
-tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+# Relay TLS is rustls with the `ring` provider and the OS root store (spec 004 T-26):
+# `rustls-tls-native-roots` is the tokio-tungstenite 0.30 feature that reads the OS trust
+# store; `rustls` and `rustls-native-certs` are direct so `remote::tunnel::relay_tls_client_config`
+# can pin the provider explicitly instead of relying on a process-default install.
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 futures-util = "0.3"
 http = "1"
 url = "2"

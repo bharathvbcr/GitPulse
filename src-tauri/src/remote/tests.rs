@@ -1566,3 +1566,43 @@ fn drain_race_matches_both_the_current_and_the_pre_rename_ptyd_refusal() {
     ));
     assert!(!is_drain_race_error("protocol version mismatch"));
 }
+
+/// Spec 004 T-26: the relay's `wss://` stack is rustls with the `ring` provider and the OS
+/// root store, and `native-tls` (Security.framework / OpenSSL) is out of the dependency graph.
+#[test]
+fn relay_tls_stack_is_rustls() {
+    // The lockfile is the resolved dependency graph for every target: a `native-tls` package
+    // means some crate still brings the platform TLS stack in.
+    let lock = include_str!("../../Cargo.lock");
+    assert!(
+        !lock.contains("name = \"native-tls\"\n"),
+        "Cargo.lock still resolves native-tls; the relay client must use rustls"
+    );
+    assert!(
+        lock.contains("name = \"rustls\"\n"),
+        "Cargo.lock does not resolve rustls"
+    );
+
+    let built = super::tunnel::relay_tls_client_config();
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let config = built.expect("the OS root store always has roots on macOS and Windows");
+        let ring = rustls::crypto::ring::default_provider();
+        assert_eq!(
+            config.crypto_provider().cipher_suites,
+            ring.cipher_suites,
+            "relay client must use the ring crypto provider"
+        );
+        assert!(
+            config.crypto_provider().cipher_suites.iter().all(|s| ring.cipher_suites.contains(s)),
+            "relay client offers a cipher suite the ring provider does not"
+        );
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        // A host with no CA bundle must fail closed, never build an empty trust store.
+        if let Err(e) = built {
+            assert!(e.contains("OS trust store"), "unexpected error: {e}");
+        }
+    }
+}
