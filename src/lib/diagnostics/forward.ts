@@ -97,7 +97,7 @@ export function createLogForwarder(deps: LogForwarderDeps): LogForwarder {
       batch.push({
         level: "info",
         source: FORWARD_SUMMARY_SOURCE,
-        message: `${reported} frontend log ${reported === 1 ? "entry was" : "entries were"} not recorded here (queue full or the log could not be reached).`,
+        message: `${reported} frontend log ${reported === 1 ? "entry was" : "entries were"} not recorded here (queue full or the log couldn't be reached).`,
         at_ms: now(),
       });
       dropped = 0;

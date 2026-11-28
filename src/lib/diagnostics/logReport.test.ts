@@ -71,7 +71,7 @@ describe("logFilesNotices", () => {
     const text = notices.map((n) => n.text).join("\n");
     expect(text).toContain("incomplete: could not list the directory");
     expect(text).toContain("covers less than the full 7-day window");
-    expect(text).toContain("could not remove 4 files");
+    expect(text).toContain("couldn't remove 4 files");
     expect(text).toContain("(and 1 more)");
     expect(notices.every((n) => n.tone === "warn")).toBe(true);
   });

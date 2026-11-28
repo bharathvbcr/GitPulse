@@ -64,7 +64,7 @@ export function logFilesNotices(report: LogFilesReport): LogFilesNotice[] {
     const more = prune.errors.length > 3 ? ` (and ${prune.errors.length - 3} more)` : "";
     notices.push({
       tone: "warn",
-      text: `The last cleanup could not remove ${prune.errors.length} file${prune.errors.length === 1 ? "" : "s"}: ${shown}${more}`,
+      text: `The last cleanup couldn't remove ${prune.errors.length} file${prune.errors.length === 1 ? "" : "s"}: ${shown}${more}`,
     });
   }
   if (!report.dir) {
@@ -108,7 +108,7 @@ export function buildIssueReport(input: IssueReportInput): string {
     ...(input.userAgent ? [`Webview: ${input.userAgent}`] : []),
     logs
       ? `Log folder: ${logs.dir_display || "(none: this build keeps no durable log)"}`
-      : `Log folder: unavailable (${input.logsError || "could not be read"})`,
+      : `Log folder: unavailable (${input.logsError || "couldn't be read"})`,
     `Log retention: ${retentionLabel(logs)}`,
     ...(logs
       ? [
