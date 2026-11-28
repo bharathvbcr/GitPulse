@@ -344,16 +344,19 @@ pub trait OrchestrateUiSink: Send + Sync {
 }
 
 /// Production UI sink backed by a Tauri `AppHandle`.
+#[cfg(feature = "gui")]
 pub struct AppOrchestrateUiSink<R: tauri::Runtime = tauri::Wry> {
     app: tauri::AppHandle<R>,
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> AppOrchestrateUiSink<R> {
     pub fn new(app: tauri::AppHandle<R>) -> Self {
         Self { app }
     }
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
     fn child_spawned(&self, payload: TerminalChildSpawnedPayload) {
         use tauri::Emitter as _;
@@ -408,6 +411,7 @@ pub trait ChildStateEmitter: Send + Sync {
     fn mavi_child_state(&self, payload: MaviChildStatePayload);
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> ChildStateEmitter for AppOrchestrateUiSink<R> {
     fn mavi_child_state(&self, payload: MaviChildStatePayload) {
         use tauri::Emitter as _;

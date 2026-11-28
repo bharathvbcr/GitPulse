@@ -1059,7 +1059,7 @@ fn record_poll_skip_into(logger: &RingLogger, line: &str) {
 
 /// Off the GUI thread: the diagnostics view polls this, and a tail read that
 /// waits on a slow disk must not freeze the window.
-#[tauri::command(async)]
+#[cfg_attr(feature = "gui", tauri::command(async))]
 pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
     record_poll_skip();
     diagnostic_tail(max_lines.unwrap_or(DEFAULT_TAIL_LINES))
@@ -1068,6 +1068,7 @@ pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
 /// On the blocking pool, not the GUI thread a plain `#[tauri::command]` runs
 /// on: the read can wait up to [`GENERATION_LOCK_WAIT`] for the cross-process
 /// lock, then reads and redacts two generations of the durable log.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_persisted_log(max_lines: Option<usize>) -> PersistedLog {
     let max_lines = max_lines.unwrap_or(DEFAULT_TAIL_LINES);

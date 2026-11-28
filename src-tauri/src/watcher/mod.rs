@@ -30,6 +30,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
 use tauri::{AppHandle, Emitter};
 
 /// Native watch sessions held at once. The frontend pools watches by recency
@@ -1542,6 +1543,7 @@ pub struct RepoGonePayload {
 ///
 /// Concurrent watches are keyed by canonical repository path. Re-watching an
 /// existing path is idempotent. Returns the canonical path used as the map key.
+#[cfg(feature = "gui")]
 pub fn start_watch(
     app: AppHandle,
     state: &WatcherState,

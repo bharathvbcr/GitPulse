@@ -1581,9 +1581,9 @@ fn post_message_locked(
         Ok(msg)
     })
     .inspect(|persisted| {
-        #[cfg(not(test))]
+        #[cfg(all(not(test), feature = "gui"))]
         crate::workbench::notifications::sync_graft_inbox_message(persisted);
-        #[cfg(test)]
+        #[cfg(any(test, not(feature = "gui")))]
         let _ = persisted;
     })
 }

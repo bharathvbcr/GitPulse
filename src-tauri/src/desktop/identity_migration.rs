@@ -375,6 +375,7 @@ pub fn run(own_identifier: Option<&str>, shipped_identifier: &str) {
 /// On macOS, unbundled binaries (`cargo run`, tests) report `None` from
 /// `NSBundle::mainBundle().bundleIdentifier()` and do not inherit. On Windows
 /// and Linux, Tauri resolves WebView storage directly from `config_identifier`.
+#[cfg(feature = "gui")]
 pub fn run_pre_webview(config_identifier: &str) {
     #[cfg(target_os = "macos")]
     let own = {

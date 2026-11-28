@@ -36,7 +36,9 @@ pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
 mod transcript;
-pub use events::{AppEvents, SessionEnded, SessionEvents};
+#[cfg(feature = "gui")]
+pub use events::AppEvents;
+pub use events::{SessionEnded, SessionEvents};
 use executor::Executor;
 use flow::{OutputFlow, Route};
 #[cfg(unix)]
@@ -50,7 +52,9 @@ pub use session_ledger::{
     TerminalResume, SESSION_LEDGER_EVENT,
 };
 use sink::OutputSlot;
-pub use sink::{OutputChannel, OutputSink, END_OF_OUTPUT};
+#[cfg(feature = "gui")]
+pub use sink::OutputChannel;
+pub use sink::{OutputSink, END_OF_OUTPUT};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -58,6 +62,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
 use tauri::AppHandle;
 pub use transcript::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
 
@@ -931,6 +936,7 @@ impl TerminalSessions {
     }
 }
 
+#[cfg(feature = "gui")]
 impl TerminalSessions {
     /// Connects what orchestration raises about a session: `mavi-child-state`
     /// events to the app, and hook reports from the alert bridge to this
@@ -1056,6 +1062,7 @@ impl TerminalSessions {
     /// Where session events go in the app (Tauri events, incidents), for the
     /// sessions it did not start itself: those a host kept from an earlier
     /// app. Called once at startup.
+    #[cfg(feature = "gui")]
     pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
         self.host.set_events(Arc::new(AppEvents::new(
             app,
@@ -1244,6 +1251,7 @@ impl TerminalSessions {
         "in-process"
     }
 
+    #[cfg(feature = "gui")]
     pub fn bind_app<R: tauri::Runtime>(&self, app: &AppHandle<R>) {
         self.bind_orchestration_events(app);
     }
@@ -2580,6 +2588,7 @@ fn validate_pty_options(
 /// never started without somewhere to send it, because a prompt printed before
 /// a view attached would be lost.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -2603,6 +2612,7 @@ pub fn spawn_session<R: tauri::Runtime>(
 /// root, because the caller asked for a place and a shell somewhere else is a
 /// different answer it has to be told about.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session_in<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -2625,6 +2635,7 @@ pub fn spawn_session_in<R: tauri::Runtime>(
 /// Every session is recorded in the ledger by the spawn owner ([`spawn_at`]),
 /// whichever route started it; this only carries what the owner cannot see.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session_recorded<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -3451,6 +3462,7 @@ fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
 /// the directory inside it — a subdirectory when the attempt was prepared
 /// for one.
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub(crate) fn spawn_tracked_session<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -3586,6 +3598,7 @@ pub(crate) fn is_session_id(id: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 fn spawn_session_inner<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -3616,6 +3629,7 @@ fn spawn_session_inner<R: tauri::Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 fn spawn_session_with_hints<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,

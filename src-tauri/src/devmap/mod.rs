@@ -21,7 +21,9 @@ pub use cli::{
     resolve_binary, status as cli_status, BuildOutcome, CliStatus, DevmapLookup, DoctorReport,
     PreviewFileResult, PreviewOutcome, PREVIEW_DEBOUNCE,
 };
-pub use diagnostics::{set_app_handle as set_build_progress_handle, DevmapBuildProgress};
+#[cfg(feature = "gui")]
+pub use diagnostics::set_app_handle as set_build_progress_handle;
+pub use diagnostics::DevmapBuildProgress;
 pub use init::{
     ensure_state_dir_excluded, initialize as initialize_repository, ExcludeOutcome, InitReport,
 };

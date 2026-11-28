@@ -1,7 +1,7 @@
 //! Which URLs the browser pane may load: loopback dev servers only, until an
 //! any-URL mode is approved (board task M3).
 
-use tauri::Url;
+use url::Url;
 
 /// Why a URL was refused, or `Ok` with the parsed URL.
 pub fn check_loopback(raw: &str) -> Result<Url, String> {
