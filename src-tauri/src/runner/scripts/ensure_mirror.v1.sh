@@ -10,7 +10,7 @@ main() {
   set -eu
   git=$1
   key=$2
-  root="$HOME/.gitpulse-runner"
+  root="$HOME/.waylode-runner"
   umask 077
   mkdir -p "$root"
   chmod 700 "$root"

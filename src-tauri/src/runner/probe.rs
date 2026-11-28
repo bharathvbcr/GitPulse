@@ -15,11 +15,11 @@ use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
 use super::ssh::{is_remote_text, MAX_OUTPUT};
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
+use super::wire::RUNNER_DIR;
 use std::collections::BTreeMap;
 
 pub const SCRIPT: &str = include_str!("scripts/probe.v1.sh");
-pub const BEGIN: &str = "GITPULSE-PROBE-BEGIN v1";
-pub const END: &str = "GITPULSE-PROBE-END";
+pub use super::wire::{PROBE_BEGIN as BEGIN, PROBE_END as END};
 
 /// Git needs 2.30 for what the scripts use; tmux 3.0 for `new-session -A`.
 const MIN_GIT: (u32, u32) = (2, 30);
@@ -307,18 +307,18 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
     });
 
     checks.push(match facts.get("runner_dir") {
-        None => not_reported("runner_dir", true, "~/.gitpulse-runner"),
+        None => not_reported("runner_dir", true, &format!("~/{RUNNER_DIR}")),
         Some("ok") => check(
             "runner_dir",
             true,
             CheckStatus::Pass,
-            "~/.gitpulse-runner exists, private and writable.",
+            format!("~/{RUNNER_DIR} exists, private and writable."),
         ),
         Some(_) => check(
             "runner_dir",
             true,
             CheckStatus::Fail,
-            "~/.gitpulse-runner could not be made private and writable.",
+            format!("~/{RUNNER_DIR} could not be made private and writable."),
         ),
     });
 

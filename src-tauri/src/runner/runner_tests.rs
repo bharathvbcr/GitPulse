@@ -261,7 +261,7 @@ impl World {
     }
 
     fn runner_dir(&self, alias: &str) -> PathBuf {
-        self.home(alias).join(".gitpulse-runner")
+        self.home(alias).join(".waylode-runner")
     }
 
     fn fail(&self, alias: &str, stderr: &str) {
@@ -363,7 +363,7 @@ impl World {
         registry::save(Some(&path), &file).unwrap();
     }
 
-    /// Makes `gp-<sid>` live on the runner by writing the pid of a process this
+    /// Makes `wl-<sid>` live on the runner by writing the pid of a process this
     /// test started and will stop.
     fn make_live(&mut self, alias: &str, sid: &str) {
         let child = Command::new("sleep")
@@ -373,14 +373,14 @@ impl World {
             .unwrap();
         let state = self.home(alias).join(".fake-tmux");
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join(format!("gp-{sid}.pid")), child.id().to_string()).unwrap();
+        std::fs::write(state.join(format!("wl-{sid}.pid")), child.id().to_string()).unwrap();
         self.sleepers.push(child);
     }
 
     fn is_live(&self, alias: &str, sid: &str) -> bool {
         self.home(alias)
             .join(".fake-tmux")
-            .join(format!("gp-{sid}.pid"))
+            .join(format!("wl-{sid}.pid"))
             .exists()
     }
 
@@ -590,7 +590,7 @@ fn unpushed_commits_and_untracked_files_arrive_uncommitted_on_the_runner() {
     );
     assert_eq!(
         rgit(&checkout, &["rev-parse", "--abbrev-ref", "HEAD"]),
-        format!("gitpulse/{sid}")
+        format!("waylode/{sid}")
     );
     let subjects = rgit(&checkout, &["log", "--format=%s"]);
     assert_eq!(subjects.lines().collect::<Vec<_>>(), ["unpushed", "base"]);
@@ -1121,7 +1121,7 @@ fn stop_pending_session_is_stopped_on_tick() {
         .collect();
     assert_eq!(kills.len(), 1, "{kills:?}");
     assert!(
-        kills[0].1.contains(&format!("'gp-{pending_sid}'")),
+        kills[0].1.contains(&format!("'wl-{pending_sid}'")),
         "{kills:?}"
     );
 }
@@ -1207,7 +1207,7 @@ fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
     assert!(words(&first).contains("new-session -A"), "{first:?}");
     assert!(words(&first).contains("start.sh"), "{first:?}");
     assert!(
-        words(&later).contains(&format!("attach-session -t 'gp-{sid}'")),
+        words(&later).contains(&format!("attach-session -t 'wl-{sid}'")),
         "{later:?}"
     );
     assert!(
@@ -1221,7 +1221,7 @@ fn reconnect_attaches_a_live_session_and_refuses_an_ended_one() {
     assert!(first
         .args
         .iter()
-        .any(|a| a.contains(&format!("'gp-{sid}'"))));
+        .any(|a| a.contains(&format!("'wl-{sid}'"))));
 
     // Once its tmux session is gone, attaching would start the agent again.
     w.service.stop(&sid).unwrap();
@@ -1992,7 +1992,7 @@ fn real_tmux_round_trip() {
         fn drop(&mut self) {
             let _ = Command::new(&self.ssh)
                 .args(["--", "mini"])
-                .arg(format!("'{}' -L gitpulse kill-server", self.tmux))
+                .arg(format!("'{}' -L waylode kill-server", self.tmux))
                 .output_locked();
         }
     }
@@ -2031,7 +2031,7 @@ fn real_tmux_round_trip() {
     w.service.reconnect(&sid, &spawner).unwrap();
     let later = spawner.last().args.last().cloned().unwrap();
     assert!(
-        later.contains(&format!("attach-session -t 'gp-{sid}'")),
+        later.contains(&format!("attach-session -t 'wl-{sid}'")),
         "{later}"
     );
 
@@ -2133,7 +2133,7 @@ fn real_ssh_round_trip() {
         String::from_utf8_lossy(&started.stderr)
     );
     let ready = crate::test_support::wait_until(std::time::Duration::from_secs(60), || {
-        host.exec("test -f $HOME/claude.cwd && test -f $HOME/.gitpulse-runner/sessions/*/start.sh")
+        host.exec("test -f $HOME/claude.cwd && test -f $HOME/.waylode-runner/sessions/*/start.sh")
             .status
             .success()
     });
@@ -2163,7 +2163,7 @@ fn real_ssh_round_trip() {
 
     // 6. Stop kills the real tmux session.
     assert_eq!(w.service.stop(&sid).unwrap().result, "stopped");
-    let gone = host.exec("tmux -L gitpulse ls 2>&1 | grep -c gp- || true");
+    let gone = host.exec("tmux -L waylode ls 2>&1 | grep -c wl- || true");
     assert_eq!(String::from_utf8_lossy(&gone.stdout).trim(), "0");
 
     // 7. A host whose key changed stays refused: no re-pinning, no connection.
@@ -2784,7 +2784,7 @@ fn tmux_permission_denied_is_not_no_sessions() {
     std::fs::create_dir_all(w.home("mini")).unwrap();
     std::fs::write(
         &error_file,
-        "error connecting to /tmp/tmux-501/gitpulse (Permission denied)\n",
+        "error connecting to /tmp/tmux-501/waylode (Permission denied)\n",
     )
     .unwrap();
 
@@ -2800,7 +2800,7 @@ fn tmux_permission_denied_is_not_no_sessions() {
     // The same words with "no server running" are a real answer: no sessions.
     std::fs::write(
         &error_file,
-        "no server running on /tmp/tmux-501/gitpulse\n",
+        "no server running on /tmp/tmux-501/waylode\n",
     )
     .unwrap();
     for _ in 0..4 {

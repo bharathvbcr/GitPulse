@@ -3,7 +3,7 @@
 #
 # Sent on stdin to `sh -s -- <git> <repo_key> <sid> <mode>`. <mode> is
 # `snapshot` (commit the checkout's state through a temporary index, point
-# refs/gitpulse/out/<sid> in the mirror at it, print `tip=`) or `peek` (print
+# refs/waylode/out/<sid> in the mirror at it, print `tip=`) or `peek` (print
 # the tree only, change nothing). The checkout's own index, HEAD and branch are
 # never touched, and no hook can run: the mirror's hooks path is /dev/null.
 
@@ -14,13 +14,13 @@ main() {
   key=$2
   sid=$3
   mode=$4
-  root="$HOME/.gitpulse-runner"
+  root="$HOME/.waylode-runner"
   mirror="$root/mirrors/$key.git"
   wt="$root/worktrees/$sid"
   umask 077
 
   [ -d "$wt" ] || { echo "the session's checkout is gone" >&2; exit 5; }
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/gp-collect.XXXXXX")
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/wl-collect.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT
   GIT_INDEX_FILE="$tmp/index"
   export GIT_INDEX_FILE
@@ -44,7 +44,7 @@ main() {
     tip=$("$git" -c user.name=GitPulse -c user.email=gitpulse@localhost -c commit.gpgsign=false \
       commit-tree "$tree" -p "$head" -m 'gitpulse runner snapshot')
   fi
-  "$git" --git-dir="$mirror" update-ref "refs/gitpulse/out/$sid" "$tip"
+  "$git" --git-dir="$mirror" update-ref "refs/waylode/out/$sid" "$tip"
   printf 'tip=%s\ntree=%s\nhead=%s\n' "$tip" "$tree" "$head"
 }
 

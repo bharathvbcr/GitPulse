@@ -18,6 +18,7 @@
 
 use super::error::{Code, RunnerRefusal};
 use super::transport;
+use super::wire;
 use crate::engine::process::run_bounded_capped;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -312,16 +313,31 @@ pub fn git_ssh_command_scrubbing(
     Ok(quoted?.join(" "))
 }
 
+/// Quoting carries any text safely, so what keeps a name on the runner honest
+/// is checking the id itself.
+fn check_session_id(sid: &str) -> Result<(), RunnerRefusal> {
+    if wire::is_session_id(sid) {
+        Ok(())
+    } else {
+        Err(RunnerRefusal::new(
+            Code::UnknownSession,
+            "That is not a session id.",
+        ))
+    }
+}
+
 /// The remote command of a session's first tab: attaches to the tmux session or
 /// creates it, running `start.sh`. Only `start` uses it: a command that can
 /// create a session can also run the agent again.
 pub fn attach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
     Ok(format!(
-        "{} -L gitpulse new-session -A -s {} {} {}",
+        "{} -L {} new-session -A -s {} {} {}",
         sh_quote(tmux)?,
-        sh_quote(&format!("gp-{sid}"))?,
+        wire::TMUX_SOCKET,
+        sh_quote(&wire::tmux_session(sid))?,
         sh_quote("/bin/sh")?,
-        sh_quote(&format!(".gitpulse-runner/sessions/{sid}/start.sh"))?
+        sh_quote(&format!("{}/start.sh", wire::session_dir(sid)))?
     ))
 }
 
@@ -330,10 +346,12 @@ pub fn attach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> {
 /// a session that ended in the meantime is an error in the tab, never a second
 /// run of the agent with the prompt sent again.
 pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
     Ok(format!(
-        "{} -L gitpulse attach-session -t {}",
+        "{} -L {} attach-session -t {}",
         sh_quote(tmux)?,
-        sh_quote(&format!("gp-{sid}"))?
+        wire::TMUX_SOCKET,
+        sh_quote(&wire::tmux_session(sid))?
     ))
 }
 
@@ -911,13 +929,18 @@ mod tests {
         assert!(first.contains("new-session -A"), "{first}");
         assert!(first.contains("start.sh"), "{first}");
         assert!(
-            later.contains("attach-session -t 'gp-0123456789abcdef'"),
+            later.contains("attach-session -t 'wl-0123456789abcdef'"),
             "{later}"
         );
         for forbidden in ["new-session", "start.sh", " sh ", "/bin/sh"] {
             assert!(!later.contains(forbidden), "{forbidden} in {later}");
         }
-        assert!(reattach_command("/opt/tmux; rm -rf ~", "0123456789abcdef").is_err());
+        // A tool path with shell syntax in it is data: one quoted word.
+        assert_eq!(
+            reattach_command("/opt/tmux; rm -rf ~", "0123456789abcdef").unwrap(),
+            "'/opt/tmux; rm -rf ~' -L waylode attach-session -t 'wl-0123456789abcdef'"
+        );
+        // An id is checked, not quoted.
         assert!(reattach_command("/opt/tmux", "x'y").is_err());
     }
 
@@ -980,8 +1003,11 @@ mod tests {
                 "{bad:?}"
             );
         }
-        // Arbitrary options containing double quotes remain rejected.
-        assert!(quote_git_ssh_word("ControlPath=\"/tmp/a\"").is_err());
+        // Any other word is one POSIX single-quoted word, double quotes and all.
+        assert_eq!(
+            quote_git_ssh_word("ControlPath=\"/tmp/a\"").unwrap(),
+            "'ControlPath=\"/tmp/a\"'"
+        );
 
         // Real OpenSSH `ssh -G` parsing check for paths containing "Application Support".
         #[cfg(unix)]
@@ -1030,10 +1056,14 @@ mod tests {
         let command = attach_command("/opt/homebrew/bin/tmux", "0123456789abcdef").unwrap();
         assert_eq!(
             command,
-            "'/opt/homebrew/bin/tmux' -L gitpulse new-session -A -s 'gp-0123456789abcdef' '/bin/sh' \
-             '.gitpulse-runner/sessions/0123456789abcdef/start.sh'"
+            "'/opt/homebrew/bin/tmux' -L waylode new-session -A -s 'wl-0123456789abcdef' '/bin/sh' \
+             '.waylode-runner/sessions/0123456789abcdef/start.sh'"
         );
-        assert!(attach_command("/opt/tmux; rm -rf ~", "0123456789abcdef").is_err());
-        assert!(attach_command("/opt/tmux", "x'y").is_err());
+        assert!(attach_command("/opt/tmux; rm -rf ~", "0123456789abcdef")
+            .unwrap()
+            .starts_with("'/opt/tmux; rm -rf ~' -L waylode "));
+        for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
+            assert!(attach_command("/opt/tmux", bad_sid).is_err(), "{bad_sid:?}");
+        }
     }
 }

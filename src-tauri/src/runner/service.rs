@@ -22,6 +22,7 @@ use super::types::{
     CloudVmView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus,
     RunnerView, StopOutcome, TeardownOutcome,
 };
+use super::wire::{self, is_session_id};
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
 use crate::ipc_error::CommandError;
@@ -619,7 +620,7 @@ impl RunnerService {
         .check(what)
     }
 
-    /// Writes `data` to `<home>/.gitpulse-runner/sessions/<sid>/<name>` (private).
+    /// Writes `data` to `<home>/.waylode-runner/sessions/<sid>/<name>` (private).
     fn put_session_file(
         &self,
         env: &SshEnv,
@@ -629,7 +630,8 @@ impl RunnerService {
         data: &[u8],
     ) -> Result<(), RunnerRefusal> {
         let remote = format!(
-            "/bin/sh -c 'umask 077 && mkdir -p .gitpulse-runner/sessions/{sid} && cat > .gitpulse-runner/sessions/{sid}/{name}'"
+            "/bin/sh -c 'umask 077 && mkdir -p {dir} && cat > {dir}/{name}'",
+            dir = wire::session_dir(sid)
         );
         // `sid` and `name` are fixed alphabets here; check rather than trust.
         if !is_session_id(sid) || !matches!(name, "lane.bundle" | "start.sh" | "prompt.txt") {
@@ -648,14 +650,18 @@ impl RunnerService {
         alias: &str,
         tools: &Tools,
     ) -> Result<BTreeSet<String>, RunnerRefusal> {
-        let remote = format!("{} -L gitpulse list-sessions", sh_quote(&tools.tmux)?);
+        let remote = format!(
+            "{} -L {} list-sessions",
+            sh_quote(&tools.tmux)?,
+            wire::TMUX_SOCKET
+        );
         let argv = ssh::batch_argv(env, alias, &remote)?;
         let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
         match run.status {
             0 => Ok(String::from_utf8_lossy(&run.stdout)
                 .lines()
                 .filter_map(|line| line.split(':').next())
-                .filter_map(|name| name.strip_prefix("gp-"))
+                .filter_map(wire::sid_of_tmux_session)
                 .filter(|sid| is_session_id(sid))
                 .map(str::to_string)
                 .collect()),
@@ -675,9 +681,10 @@ impl RunnerService {
         sid: &str,
     ) -> Result<StopFound, RunnerRefusal> {
         let remote = format!(
-            "{} -L gitpulse kill-session -t {}",
+            "{} -L {} kill-session -t {}",
             sh_quote(&tools.tmux)?,
-            sh_quote(&format!("gp-{sid}"))?
+            wire::TMUX_SOCKET,
+            sh_quote(&wire::tmux_session(sid))?
         );
         let argv = ssh::batch_argv(env, alias, &remote)?;
         let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
@@ -792,12 +799,10 @@ impl RunnerService {
             repo_path: text("repo_path", 4096),
             launcher: text("launcher", 64),
             mode: None,
-            created_at: iso(
-                record
-                    .get("created_at")
-                    .and_then(serde_json::Value::as_i64)
-                    .unwrap_or(0),
-            ),
+            created_at: iso(record
+                .get("created_at")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0)),
             head: text("head", 64),
             state: SessionState::Ended,
             liveness: "unsupported".to_string(),
@@ -1694,10 +1699,11 @@ impl RunnerService {
         }
         let mut message = format!(
             "Remove the runner '{}' ({})?\n\nGitPulse forgets it. Files a session left on the \
-             runner (under ~/.gitpulse-runner) are not deleted; use Clean up on a session first \
+             runner (under ~/{}) are not deleted; use Clean up on a session first \
              for that.",
             plain(&runner.label, 80),
-            plain(&runner.alias, 64)
+            plain(&runner.alias, 64),
+            wire::RUNNER_DIR
         );
         if !runner.unsupported.is_empty() {
             message.push_str(&format!(
@@ -2319,7 +2325,7 @@ impl RunnerService {
         tools: &Tools,
         repo_key: &str,
     ) -> Result<(), RunnerRefusal> {
-        let url = format!("{alias}:.gitpulse-runner/mirrors/{repo_key}.git");
+        let url = wire::mirror_url(alias, repo_key);
         let sshc = format!("core.sshCommand={}", ssh::git_ssh_command(env)?);
         // Git hands this string to the remote's shell as the program to run,
         // so a path with a space must arrive as one word.
@@ -2373,8 +2379,9 @@ impl RunnerService {
             Err(_) => RunnerRefusal::new(
                 error.code,
                 format!(
-                    "{} Files for the failed session {sid} may remain under ~/.gitpulse-runner on {}.",
+                    "{} Files for the failed session {sid} may remain under ~/{} on {}.",
                     error.message,
+                    wire::RUNNER_DIR,
                     plain(&runner.label, 80)
                 ),
             ),
@@ -2770,17 +2777,14 @@ impl RunnerService {
             .into());
         }
 
-        let url = format!(
-            "{}:.gitpulse-runner/mirrors/{}.git",
-            runner.alias, session.repo_key
-        );
+        let url = wire::mirror_url(&runner.alias, &session.repo_key);
         let fetched = local_bundle::fetch_into_scratch(
             &repo,
             &url,
             &ssh::git_ssh_command(&env)?,
             // One shell word: git hands it to the remote's shell as the program.
             &sh_quote(&tools.git_upload_pack)?,
-            &format!("refs/gitpulse/out/{}", session.id),
+            &wire::out_ref(&session.id),
             "fetched",
             std::slice::from_ref(&session.head),
         )
@@ -2979,10 +2983,6 @@ const ENSURE_MIRROR: &str = include_str!("scripts/ensure_mirror.v1.sh");
 const PREPARE: &str = include_str!("scripts/prepare.v1.sh");
 const COLLECT: &str = include_str!("scripts/collect.v1.sh");
 const CLEANUP: &str = include_str!("scripts/cleanup.v1.sh");
-
-fn is_session_id(text: &str) -> bool {
-    text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
 
 /// The refusal for a reconnect to a session that is not running any more.
 fn ended_session() -> RunnerError {

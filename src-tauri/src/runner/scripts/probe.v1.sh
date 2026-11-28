@@ -2,7 +2,7 @@
 # GitPulse remote runner: probe v1.
 #
 # Sent on stdin to `sh -s`; takes no arguments. Read-only except that it makes
-# ~/.gitpulse-runner (mode 0700). Prints `key=value` lines between two marker
+# ~/.waylode-runner (mode 0700). Prints `key=value` lines between two marker
 # lines; the laptop ignores everything outside them and every key it does not
 # know. It never prints the environment, a credential or a file's contents.
 #
@@ -16,7 +16,7 @@ main() {
   emit() { printf '%s=%s\n' "$1" "$2"; }
   one_line() { tr -d '\r' | head -n 1; }
 
-  printf 'GITPULSE-PROBE-BEGIN v1\n'
+  printf 'WAYLODE-PROBE-BEGIN v1\n'
 
   emit os "$(uname -s 2>/dev/null | one_line)"
   emit arch "$(uname -m 2>/dev/null | one_line)"
@@ -72,7 +72,7 @@ main() {
   emit free_kib "$free_kib"
 
   # The runner's own folder, private to the person.
-  runner_dir="$HOME/.gitpulse-runner"
+  runner_dir="$HOME/.waylode-runner"
   if (umask 077; mkdir -p "$runner_dir") 2>/dev/null && chmod 700 "$runner_dir" 2>/dev/null && [ -d "$runner_dir" ] && [ -w "$runner_dir" ]; then
     emit runner_dir ok
   else
@@ -88,7 +88,7 @@ main() {
   fi
   emit load1 "$load1"
 
-  printf 'GITPULSE-PROBE-END\n'
+  printf 'WAYLODE-PROBE-END\n'
 }
 
 main "$@"

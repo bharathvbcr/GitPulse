@@ -649,10 +649,10 @@ mod tests {
                 file
             })
             .unwrap(),
-            // A tool path with a shell metacharacter.
+            // A tool path that is not absolute.
             serde_json::to_string(&{
                 let mut file = sample();
-                file.runners[0].tools.as_mut().unwrap().tmux = "/usr/bin/tmux; reboot".into();
+                file.runners[0].tools.as_mut().unwrap().tmux = "tmux".into();
                 file
             })
             .unwrap(),
@@ -707,15 +707,26 @@ mod tests {
         let _ = (real, link);
     }
 
+    /// Unknown fields on the file and on a runner are ignored; on a session
+    /// they make that session unsupported (kept as written), because the
+    /// session's own fields are what reaches a command line.
     #[test]
-    fn unknown_fields_are_ignored() {
+    fn unknown_fields_are_ignored_except_on_a_session() {
         let dir = TempDir::new().unwrap();
         let mut value = serde_json::to_value(sample()).unwrap();
         value["future"] = serde_json::json!({"a": 1});
         value["runners"][0]["future_field"] = serde_json::json!(true);
-        value["runners"][0]["sessions"][0]["also"] = serde_json::json!("x");
         let path = write(&dir, &value.to_string());
         assert_eq!(load(Some(&path)).unwrap(), sample());
+
+        value["runners"][0]["sessions"][0]["also"] = serde_json::json!("x");
+        let path = write(&dir, &value.to_string());
+        let file = load(Some(&path)).unwrap();
+        assert!(file.runners[0].sessions.is_empty());
+        assert_eq!(
+            file.runners[0].unsupported,
+            [value["runners"][0]["sessions"][0].clone()]
+        );
     }
 
     /// The size check reads the directory entry; the read itself is bounded

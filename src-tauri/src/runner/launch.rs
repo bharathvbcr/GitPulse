@@ -19,6 +19,7 @@
 use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
 use super::ssh::{is_remote_text, quote_for_script};
+use super::wire;
 use crate::tool_config::ModelChoice;
 use crate::workbench::terminal_command::{interactive_args, LaunchOptions};
 use std::path::Path;
@@ -151,7 +152,8 @@ pub fn start_script(
     script.push_str(&format!("PATH={}\n", quote_for_script(&tools.login_path)?));
     script.push_str("export PATH\n");
     script.push_str(&format!(
-        "cd \"$HOME/.gitpulse-runner/worktrees/{sid}\" || exit 1\n"
+        "cd \"{}\" || exit 1\n",
+        wire::worktree_dir_shell(sid)
     ));
     let mut words = vec![format!("exec {}", quote_for_script(agent)?)];
     for flag in flags {
@@ -160,7 +162,8 @@ pub fn start_script(
     if has_prompt {
         words.push("--".to_string());
         words.push(format!(
-            "\"$(cat \"$HOME/.gitpulse-runner/sessions/{sid}/prompt.txt\")\""
+            "\"$(cat \"{}\")\"",
+            wire::session_file_shell(sid, "prompt.txt")
         ));
     }
     script.push_str(&words.join(" "));
@@ -220,7 +223,7 @@ mod tests {
         }
         assert!(
             exec.ends_with(
-                "\"$(cat \"$HOME/.gitpulse-runner/sessions/0123456789abcdef/prompt.txt\")\""
+                "\"$(cat \"$HOME/.waylode-runner/sessions/0123456789abcdef/prompt.txt\")\""
             ),
             "{exec}"
         );
@@ -319,7 +322,11 @@ mod tests {
     #[test]
     fn the_script_refuses_what_it_cannot_quote_or_run() {
         let mut odd = tools();
+        // Shell syntax in a PATH is data (quoted into the script), not a refusal.
         odd.login_path = "/a:$(b)".into();
+        assert!(start_script(&odd, SID, "claude", &[], false).is_ok());
+        // A line break cannot be one word of a PATH assignment.
+        odd.login_path = "/a\n/b".into();
         assert!(start_script(&odd, SID, "claude", &[], false).is_err());
         let mut none = tools();
         none.claude = None;

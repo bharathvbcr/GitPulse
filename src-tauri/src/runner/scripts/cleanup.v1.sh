@@ -11,7 +11,7 @@ main() {
   git=$1
   key=$2
   sid=$3
-  root="$HOME/.gitpulse-runner"
+  root="$HOME/.waylode-runner"
   mirror="$root/mirrors/$key.git"
   wt="$root/worktrees/$sid"
 
@@ -20,10 +20,10 @@ main() {
       "$git" --git-dir="$mirror" worktree remove --force "$wt"
     fi
     "$git" --git-dir="$mirror" worktree prune
-    if "$git" --git-dir="$mirror" show-ref --verify --quiet "refs/heads/gitpulse/$sid"; then
-      "$git" --git-dir="$mirror" branch -D -q "gitpulse/$sid"
+    if "$git" --git-dir="$mirror" show-ref --verify --quiet "refs/heads/waylode/$sid"; then
+      "$git" --git-dir="$mirror" branch -D -q "waylode/$sid"
     fi
-    "$git" --git-dir="$mirror" for-each-ref --format='%(refname)' "refs/gitpulse/in/$sid/" "refs/gitpulse/out/$sid" |
+    "$git" --git-dir="$mirror" for-each-ref --format='%(refname)' "refs/waylode/in/$sid/" "refs/waylode/out/$sid" |
       while read -r ref; do
         "$git" --git-dir="$mirror" update-ref -d "$ref"
       done

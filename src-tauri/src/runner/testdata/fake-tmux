@@ -78,7 +78,7 @@ case "$cmd" in
       fi
     done
     if [ "$found" = 0 ]; then
-      echo "no server running on /tmp/tmux-501/gitpulse" >&2
+      echo "no server running on /tmp/tmux-501/waylode" >&2
       exit 1
     fi
     ;;

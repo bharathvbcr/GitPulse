@@ -18,6 +18,7 @@ pub mod ssh;
 pub mod transport;
 pub mod tunnel;
 pub mod types;
+pub mod wire;
 
 #[cfg(test)]
 mod real_ssh_tests;
