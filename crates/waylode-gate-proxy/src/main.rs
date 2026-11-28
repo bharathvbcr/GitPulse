@@ -27,7 +27,9 @@ fn parse_args() -> Result<(String, Duration), String> {
             "--mac-pubkey" => key = Some(args.next().ok_or("--mac-pubkey needs a value")?),
             "--deadline-secs" => {
                 let raw = args.next().ok_or("--deadline-secs needs a value")?;
-                let secs: u64 = raw.parse().map_err(|_| "--deadline-secs must be a number")?;
+                let secs: u64 = raw
+                    .parse()
+                    .map_err(|_| "--deadline-secs must be a number")?;
                 deadline = Duration::from_secs(secs);
             }
             other => return Err(format!("unknown argument {other}")),

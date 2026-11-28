@@ -172,7 +172,13 @@ fn reconcile_keeps_a_runner_owned_run_without_evidence() {
         for tracked in [Some(false), None] {
             // `no_child` and `no_owner` panic if consulted: there is no
             // process to ask about and no local owner to probe.
-            let verdict = judge_at(&held(state), tracked, no_child, no_owner, far_past_any_grace);
+            let verdict = judge_at(
+                &held(state),
+                tracked,
+                no_child,
+                no_owner,
+                far_past_any_grace,
+            );
             assert!(
                 matches!(verdict, Verdict::Keep(_)),
                 "{state} {tracked:?}: {verdict:?}"

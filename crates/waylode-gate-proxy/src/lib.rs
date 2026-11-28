@@ -381,9 +381,7 @@ fn next_frame(rx: &mpsc::Receiver<FrameResult>, deadline_at: Instant) -> Result<
         Err(RecvTimeoutError::Timeout) => Err(deny(
             "no verdict from the Mac before the deadline (Mac unreachable)",
         )),
-        Err(RecvTimeoutError::Disconnected) => {
-            Err(deny("verdict channel ended without a verdict"))
-        }
+        Err(RecvTimeoutError::Disconnected) => Err(deny("verdict channel ended without a verdict")),
     }
 }
 

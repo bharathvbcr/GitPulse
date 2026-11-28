@@ -110,7 +110,10 @@ fn truncated_header_body_and_empty_stream_are_distinct_errors() {
     );
     let mut wire = 10u32.to_be_bytes().to_vec();
     wire.extend_from_slice(b"short");
-    assert_eq!(read_frame(&mut Cursor::new(wire)), Err(FrameError::Truncated));
+    assert_eq!(
+        read_frame(&mut Cursor::new(wire)),
+        Err(FrameError::Truncated)
+    );
     assert_eq!(
         read_frame(&mut Cursor::new(Vec::new())),
         Err(FrameError::Closed)
@@ -119,7 +122,10 @@ fn truncated_header_body_and_empty_stream_are_distinct_errors() {
 
 #[test]
 fn decode_rejects_invalid_utf8_and_invalid_json() {
-    assert_eq!(decode_body::<Verdict>(&[0xff, 0xfe, 0x00]), Err(FrameError::Utf8));
+    assert_eq!(
+        decode_body::<Verdict>(&[0xff, 0xfe, 0x00]),
+        Err(FrameError::Utf8)
+    );
     assert!(matches!(
         decode_body::<Verdict>(b"{not json"),
         Err(FrameError::Json(_))
@@ -137,7 +143,11 @@ fn verified_deny_ask_and_no_opinion_map_to_outcomes() {
     let (sk, vk) = pinned();
     let req = request();
     assert_eq!(
-        verify(&req, &sign(&sk, &req, Decision::Deny, "policy: rm -rf"), &vk),
+        verify(
+            &req,
+            &sign(&sk, &req, Decision::Deny, "policy: rm -rf"),
+            &vk
+        ),
         Outcome::Deny {
             reason: "policy: rm -rf".into()
         }
@@ -190,7 +200,13 @@ fn flipped_signature_bit_is_denied() {
 fn malformed_signature_encodings_are_denied() {
     let (sk, vk) = pinned();
     let req = request();
-    for bad in ["zz", "ab", &"0".repeat(127), &"0".repeat(130), &"g".repeat(128)] {
+    for bad in [
+        "zz",
+        "ab",
+        &"0".repeat(127),
+        &"0".repeat(130),
+        &"g".repeat(128),
+    ] {
         let mut v = sign(&sk, &req, Decision::NoOpinion, "");
         v.sig = bad.to_owned();
         let o = verify(&req, &v, &vk);
@@ -288,8 +304,14 @@ fn no_verdict_before_the_deadline_is_denied() {
     let o = decide(&request(), Blocked(rx), &vk, Duration::from_millis(150));
     let took = started.elapsed();
     assert!(denied(&o).contains("deadline"), "{o:?}");
-    assert!(took >= Duration::from_millis(140), "returned early: {took:?}");
-    assert!(took < Duration::from_secs(3), "overran the deadline: {took:?}");
+    assert!(
+        took >= Duration::from_millis(140),
+        "returned early: {took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(3),
+        "overran the deadline: {took:?}"
+    );
     drop(hold);
 }
 
@@ -541,7 +563,10 @@ fn nonces_are_fresh_lowercase_hex_and_requests_are_validated() {
     let b = request();
     assert_ne!(a.nonce, b.nonce);
     assert_eq!(a.nonce.len(), 64);
-    assert!(a.nonce.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    assert!(a
+        .nonce
+        .bytes()
+        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
     assert!(GateRequest::new("", "Bash", "/", HASH).is_err());
     assert!(GateRequest::new("s", "", "/", HASH).is_err());
     assert!(GateRequest::new("s", "Bash", "/", "short").is_err());
@@ -551,7 +576,10 @@ fn nonces_are_fresh_lowercase_hex_and_requests_are_validated() {
 #[test]
 fn public_key_parsing_rejects_bad_input() {
     let (_sk, vk) = pinned();
-    assert_eq!(parse_public_key_hex(&hex::encode(vk.to_bytes())).unwrap(), vk);
+    assert_eq!(
+        parse_public_key_hex(&hex::encode(vk.to_bytes())).unwrap(),
+        vk
+    );
     assert!(parse_public_key_hex("zz").is_err());
     assert!(parse_public_key_hex("abcd").is_err());
 }
@@ -590,7 +618,10 @@ fn binary_exit_codes_follow_the_outcome() {
     };
 
     let (code, out) = run_bin(&["--mac-pubkey", &key], &stream(Decision::NoOpinion), false);
-    assert_eq!((code, out["outcome"].as_str()), (Some(0), Some("no_decision")));
+    assert_eq!(
+        (code, out["outcome"].as_str()),
+        (Some(0), Some("no_decision"))
+    );
 
     let (code, out) = run_bin(&["--mac-pubkey", &key], &stream(Decision::Ask), false);
     assert_eq!((code, out["outcome"].as_str()), (Some(3), Some("ask")));
@@ -607,7 +638,11 @@ fn binary_denies_on_bad_config_garbage_and_silence() {
     // No key, bad key, unknown flag: all deny with exit 2.
     for args in [vec![], vec!["--mac-pubkey", "zz"], vec!["--bogus"]] {
         let (code, out) = run_bin(&args, b"", false);
-        assert_eq!((code, out["outcome"].as_str()), (Some(2), Some("deny")), "{args:?}");
+        assert_eq!(
+            (code, out["outcome"].as_str()),
+            (Some(2), Some("deny")),
+            "{args:?}"
+        );
     }
 
     // Garbage on stdin.
