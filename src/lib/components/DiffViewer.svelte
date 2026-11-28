@@ -13,6 +13,7 @@
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
   const parseCache = createParseCache();
 
@@ -1617,6 +1618,7 @@
     // A handler nearer the key (the find box, a popover, a dialog) has already
     // answered it; this one is on the window and must not answer it twice.
     if (event.defaultPrevented) return;
+    if (!isSurfaceShortcutVisible(rootEl)) return;
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName;
     const typing =
@@ -1660,7 +1662,15 @@
       stepSearch(event.shiftKey ? -1 : 1);
       return;
     }
-    if (!event.metaKey && !event.ctrlKey && !event.altKey && !typing && !onControl && (nothingFocused || inPane)) {
+    if (
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !typing &&
+      !onControl &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      (nothingFocused || inPane)
+    ) {
       if (event.key === "[" || event.key === "]") {
         setBracketPrefix(event.key);
         return;

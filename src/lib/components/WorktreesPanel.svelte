@@ -51,6 +51,7 @@
   } from "../worktrees/reviewQueue";
   import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
+  import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
@@ -924,15 +925,11 @@
   let wtBracketPrefix: "[" | "]" | null = null;
   let wtBracketTimer: ReturnType<typeof setTimeout> | null = null;
 
+  let panelRoot: HTMLDivElement | undefined = $state();
+
   function onWorktreeWindowKeydown(event: KeyboardEvent) {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-    const target = event.target as HTMLElement | null;
-    const typing =
-      target?.isContentEditable === true ||
-      target?.tagName === "INPUT" ||
-      target?.tagName === "TEXTAREA" ||
-      target?.tagName === "SELECT";
-    if (typing) return;
+    if (!isSurfaceShortcutEligible(panelRoot, event.target)) return;
     if (event.key === "[" || event.key === "]") {
       wtBracketPrefix = event.key;
       if (wtBracketTimer !== null) clearTimeout(wtBracketTimer);
@@ -955,7 +952,7 @@
 
 <svelte:window onkeydown={onWorktreeWindowKeydown} />
 
-<div>
+<div bind:this={panelRoot}>
   <div class="gp-label flex items-center justify-between px-2 mb-1">
     <span class="flex items-center gap-1.5">
       <FolderGit2 size={11} />

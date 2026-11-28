@@ -1,11 +1,12 @@
 import { readFileSync } from "node:fs";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import DiffFileRail from "./DiffFileRail.svelte";
 import OperationBanner from "./OperationBanner.svelte";
 import SessionAlertSettings from "./SessionAlertSettings.svelte";
 import ToastContainer from "./ToastContainer.svelte";
 import { buildFileRail } from "../diff/fileRail";
+import { buildResolvedProposalTree, loadConflictProposal } from "../diff/conflictSession";
 import { notificationRoutingStore } from "../notifications/routing";
 import { toastStore } from "../stores/toastStore";
 import type { OperationState } from "../repos/operation";
@@ -160,13 +161,76 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain('"cmd_worktree_merge_batch"');
   });
 
-  it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder", () => {
+  it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder using $currentRepoPath", async () => {
     const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
     expect(source).toContain("nonStandardRefInventory");
     expect(source).toContain('data-testid="odb-proposal-panel"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');
+
+    // Guard against passing serialized `reviewedRepository` instead of raw `$currentRepoPath`.
+    const proposalSection = source.slice(
+      source.indexOf("async function refreshProposalRefs"),
+      source.indexOf("async function buildProposalTree") + 700,
+    );
+    expect(proposalSection).not.toContain("const repo = reviewedRepository;");
+    expect(proposalSection.match(/const repo = \$currentRepoPath;/g)?.length).toBe(3);
+
+    const invokeMock = vi.fn();
+    vi.stubGlobal("window", {
+      __TAURI_INTERNALS__: {
+        invoke: invokeMock,
+      },
+    });
+    try {
+      invokeMock.mockResolvedValueOnce({ repo_path: "/real/repo", proposal_ref: "refs/gitpulse/proposals/p1", files: [] });
+      await loadConflictProposal("/real/repo", "refs/gitpulse/proposals/p1");
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_load_conflict_proposal",
+        {
+          repoPath: "/real/repo",
+          proposalRef: "refs/gitpulse/proposals/p1",
+        },
+        undefined,
+      );
+
+      invokeMock.mockResolvedValueOnce({ tree_oid: "abc123", resolved_files: ["a.ts"] });
+      await buildResolvedProposalTree("/real/repo", {
+        proposal_ref: "refs/gitpulse/proposals/p1",
+        expected_proposal_commit_oid: "deadbeef",
+        target_tip_oid: "cafebabe",
+        resolutions: [{ file_path: "a.ts", revision: null, choice: "AcceptProposal" }],
+      });
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_build_resolved_proposal_tree",
+        {
+          repoPath: "/real/repo",
+          request: {
+            proposal_ref: "refs/gitpulse/proposals/p1",
+            expected_proposal_commit_oid: "deadbeef",
+            target_tip_oid: "cafebabe",
+            resolutions: [{ file_path: "a.ts", revision: null, choice: "AcceptProposal" }],
+          },
+        },
+        undefined,
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("guards window shortcuts in FileViewer, DiffViewer, and WorktreesPanel against hidden surfaces and modals", () => {
+    const fileSource = readFileSync(new URL("./FileViewer.svelte", import.meta.url), "utf8");
+    const diffSource = readFileSync(new URL("./DiffViewer.svelte", import.meta.url), "utf8");
+    const wtSource = readFileSync(new URL("./WorktreesPanel.svelte", import.meta.url), "utf8");
+
+    expect(fileSource).toContain("isSurfaceShortcutVisible(fileViewRoot)");
+    expect(fileSource).toContain("isSurfaceShortcutEligible(fileViewRoot, e.target)");
+    expect(diffSource).toContain("isSurfaceShortcutVisible(rootEl)");
+    expect(diffSource).toContain("isSurfaceShortcutEligible(rootEl, target)");
+    expect(wtSource).toContain("isSurfaceShortcutEligible(panelRoot, event.target)");
+    expect(wtSource).toContain("<div bind:this={panelRoot}>");
   });
 
   it("wires RebaseModal Alt+ArrowUp/Down commit reordering & buttons", () => {

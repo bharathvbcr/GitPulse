@@ -58,6 +58,7 @@
     XCircle,
   } from "@lucide/svelte";
   import { describeError } from "../ui/copy/describeFailure";
+  import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { askConfirm } from "../stores/modalStore";
@@ -584,7 +585,12 @@
     // mounted but `inert`, and a chord it does not consume (⌘⇧D outside shell
     // mode) would otherwise flip a column nobody can see — and Live pulse's
     // visibility is remembered, so the flip would outlive the session.
-    if (e.defaultPrevented || !fileViewRoot || fileViewRoot.closest("[inert]")) return;
+    if (
+      e.defaultPrevented ||
+      !fileViewRoot ||
+      fileViewRoot.closest("[inert]") ||
+      !isSurfaceShortcutVisible(fileViewRoot)
+    ) return;
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey) {
       e.preventDefault();
       toggleSidePane("explorer");
@@ -592,14 +598,7 @@
       e.preventDefault();
       toggleSidePane("dashboard");
     } else if (!e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === "o" && activeTabPath && !isBrowseFolder) {
-      const target = e.target as HTMLElement | null;
-      const typing =
-        target?.isContentEditable === true ||
-        target?.tagName === "INPUT" ||
-        target?.tagName === "TEXTAREA" ||
-        target?.tagName === "SELECT" ||
-        Boolean(target?.closest?.("[data-terminal-dock], [role='dialog']"));
-      if (!typing) {
+      if (isSurfaceShortcutEligible(fileViewRoot, e.target)) {
         e.preventDefault();
         void openActiveInPreferredEditor();
       }

@@ -482,7 +482,7 @@
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
 
   async function refreshProposalRefs(surfaceError = false) {
-    const repo = reviewedRepository;
+    const repo = $currentRepoPath;
     if (!repo) {
       proposalRefs = [];
       return;
@@ -509,7 +509,7 @@
   }
 
   async function inspectProposal(refOverride?: string) {
-    const repo = reviewedRepository;
+    const repo = $currentRepoPath;
     const targetRef = (refOverride ?? selectedProposalRef).trim();
     if (!repo || !targetRef) return;
     proposalLoading = true;
@@ -550,7 +550,7 @@
   }
 
   async function buildProposalTree() {
-    const repo = reviewedRepository;
+    const repo = $currentRepoPath;
     const snap = proposalSnapshot;
     if (!repo || !snap) return;
     proposalBuilding = true;
