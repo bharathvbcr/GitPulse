@@ -9,9 +9,12 @@
 //! exists but cannot be used is an error ([`Unusable`], `state_unusable` on the
 //! wire), never an empty registry: a runner list that could not be read must
 //! not read as "no runners", because the next write would erase the real one.
-//! Unknown fields are ignored so a newer build's file still opens; the version
-//! must be the one this build writes. Writes are atomic (a private temp file in
-//! the same directory, then a rename).
+//! The version must be the one this build writes. A session this build cannot
+//! read (a launcher it does not run, a field or state it does not know, a value
+//! that fails the checks on what reaches a command line) is unsupported on its
+//! own: it is kept in `Runner::unsupported` exactly as written, written back on
+//! save, and never acted on, while every other runner and session stays usable.
+//! Writes are atomic (a private temp file in the same directory, then a rename).
 
 use super::bundle::is_hex_oid;
 use super::provision::BudgetCapConfig;
@@ -124,7 +127,11 @@ impl Tools {
     }
 }
 
+/// `deny_unknown_fields`: a record carrying a field this build does not know was
+/// written by a build that means more by it than this one does, so it is
+/// unsupported, not read with the field dropped (and lost on the next save).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Session {
     /// 16 lowercase hex characters.
     pub id: String,
@@ -185,6 +192,11 @@ pub struct Runner {
     pub last_used_at: Option<i64>,
     #[serde(default)]
     pub sessions: Vec<Session>,
+    /// Session records this build cannot read, as they were written. They sit in
+    /// the file's `sessions` array: [`load`] sets them aside and [`save`] puts
+    /// them back, so this field is never serialised on its own.
+    #[serde(skip)]
+    pub unsupported: Vec<serde_json::Value>,
 }
 
 /// Where the file lives, beside `account-state.json` and `team-state.json`
@@ -228,10 +240,64 @@ pub fn load(path: Option<&Path>) -> Result<RunnersFile, Unusable> {
         BoundedReadError::Io(kind) => unusable(format!("it could not be read ({kind})")),
     })?;
     let text = String::from_utf8(bytes).map_err(|_| unusable("it is not valid UTF-8 text"))?;
-    let file: RunnersFile = serde_json::from_str(&text)
+    let mut value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|_| unusable("it is not valid JSON of the expected shape"))?;
+    // The version is read first and stays strict: a file in another shape is
+    // refused whole, whatever its sessions hold.
+    if let Some(version) = value.get("version").and_then(serde_json::Value::as_u64) {
+        if version != u64::from(VERSION) {
+            return Err(unusable(format!(
+                "its version is {version}, this build reads {VERSION}"
+            )));
+        }
+    }
+    let unsupported = set_aside_unsupported(&mut value);
+    let mut file: RunnersFile = serde_json::from_value(value)
+        .map_err(|_| unusable("it is not valid JSON of the expected shape"))?;
+    for (runner, held) in file.runners.iter_mut().zip(unsupported) {
+        runner.unsupported = held;
+    }
     validate(&file)?;
     Ok(file)
+}
+
+/// Takes every session record this build cannot use out of each runner's
+/// `sessions` array and returns them per runner, in file order. A record is
+/// unusable when it is not a [`Session`] (an unknown launcher is checked below,
+/// an unknown field or state fails the parse) or fails [`validate_session`].
+/// A runner entry that is not an object with a `sessions` array is left alone
+/// for the strict parse to refuse.
+fn set_aside_unsupported(value: &mut serde_json::Value) -> Vec<Vec<serde_json::Value>> {
+    let Some(runners) = value
+        .get_mut("runners")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        return Vec::new();
+    };
+    runners
+        .iter_mut()
+        .map(|runner| {
+            let Some(sessions) = runner
+                .get_mut("sessions")
+                .and_then(serde_json::Value::as_array_mut)
+            else {
+                return Vec::new();
+            };
+            let mut kept = Vec::new();
+            let mut aside = Vec::new();
+            for record in std::mem::take(sessions) {
+                let readable = serde_json::from_value::<Session>(record.clone())
+                    .is_ok_and(|session| validate_session(&session).is_ok());
+                if readable {
+                    kept.push(record);
+                } else {
+                    aside.push(record);
+                }
+            }
+            *sessions = kept;
+            aside
+        })
+        .collect()
 }
 
 /// Why [`read_bounded`] stopped.
@@ -341,29 +407,40 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
                 ));
             }
         }
-        if runner.sessions.len() > MAX_SESSIONS_PER_RUNNER {
+        if runner.sessions.len() + runner.unsupported.len() > MAX_SESSIONS_PER_RUNNER {
             return Err(unusable("a runner lists too many sessions"));
         }
         let mut sids = std::collections::BTreeSet::new();
         for session in &runner.sessions {
-            if !is_hex(&session.id, 16) || !sids.insert(session.id.as_str()) {
+            if !sids.insert(session.id.as_str()) {
                 return Err(unusable("a session has a bad or repeated id"));
             }
-            if !is_hex_oid(&session.repo_key) || !is_hex_oid(&session.head) {
-                return Err(unusable("a session has a bad commit id"));
-            }
-            if let Some(tree) = &session.brought_back_tree {
-                if !is_hex_oid(tree) {
-                    return Err(unusable("a session has a bad tree id"));
-                }
-            }
-            if session.launcher != "claude" && session.launcher != "codex" {
-                return Err(unusable("a session has an unknown launcher"));
-            }
-            if session.repo_path.len() > 4096 || session.repo_path.contains('\0') {
-                return Err(unusable("a session has a bad repository path"));
-            }
+            validate_session(session)?;
         }
+    }
+    Ok(())
+}
+
+/// The checks on one session's values, each of which reaches a command line or
+/// a script. A session that fails them is unsupported when read ([`load`]) and
+/// refused when written ([`save`]), never trusted.
+fn validate_session(session: &Session) -> Result<(), Unusable> {
+    if !is_hex(&session.id, 16) {
+        return Err(unusable("a session has a bad or repeated id"));
+    }
+    if !is_hex_oid(&session.repo_key) || !is_hex_oid(&session.head) {
+        return Err(unusable("a session has a bad commit id"));
+    }
+    if let Some(tree) = &session.brought_back_tree {
+        if !is_hex_oid(tree) {
+            return Err(unusable("a session has a bad tree id"));
+        }
+    }
+    if session.launcher != "claude" && session.launcher != "codex" {
+        return Err(unusable("a session has an unknown launcher"));
+    }
+    if session.repo_path.len() > 4096 || session.repo_path.contains('\0') {
+        return Err(unusable("a session has a bad repository path"));
     }
     Ok(())
 }
@@ -403,8 +480,24 @@ pub fn save(path: Option<&Path>, file: &RunnersFile) -> Result<(), Unusable> {
         ));
     };
     validate(file)?;
+    let mut value =
+        serde_json::to_value(file).map_err(|_| unusable("it could not be serialised"))?;
+    // Records this build cannot read go back in as they were written.
+    if let Some(runners) = value
+        .get_mut("runners")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for (runner, written) in runners.iter_mut().zip(&file.runners) {
+            if let Some(sessions) = runner
+                .get_mut("sessions")
+                .and_then(serde_json::Value::as_array_mut)
+            {
+                sessions.extend(written.unsupported.iter().cloned());
+            }
+        }
+    }
     let bytes =
-        serde_json::to_vec_pretty(file).map_err(|_| unusable("it could not be serialised"))?;
+        serde_json::to_vec_pretty(&value).map_err(|_| unusable("it could not be serialised"))?;
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(unusable("it would grow past 256 KiB"));
     }
@@ -500,6 +593,7 @@ mod tests {
                     missed: 1,
                     last_missed_at: Some(1_800_000_001_000),
                 }],
+                unsupported: Vec::new(),
             }],
         }
     }

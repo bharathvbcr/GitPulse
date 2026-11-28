@@ -1459,6 +1459,7 @@ fn a_registry_entry_is_what_the_view_shows() {
         tools: None,
         last_used_at: None,
         sessions: Vec::new(),
+        unsupported: Vec::new(),
     };
     let file = RunnersFile {
         version: registry::VERSION,
@@ -2482,6 +2483,7 @@ fn a_key_that_differs_from_one_on_record_is_refused_without_asking() {
         tools: None,
         last_used_at: None,
         sessions: Vec::new(),
+        unsupported: Vec::new(),
     };
     file.runners.push(runner);
     registry::save(Some(&w.root().join(registry::FILE_NAME)), &file).unwrap();
@@ -2647,6 +2649,7 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
             tools: None,
             last_used_at: None,
             sessions: Vec::new(),
+            unsupported: Vec::new(),
         }],
         provision_budget: None,
     };
@@ -2673,4 +2676,93 @@ fn remove_refuses_provisioned_cloud_vm_without_teardown() {
         "provisioned runner must remain tracked"
     );
     assert_eq!(after.runners[0].id, vm_id);
+}
+
+/// Spec 004 US1: a session written by a newer or different build (a launcher
+/// this build does not run, a field or state it does not know, a value that
+/// fails the checks on what reaches a command line) is unsupported on its own.
+/// The rest of the file stays usable, the unsupported session is kept as it was
+/// written, and the file's version stays strict.
+#[test]
+fn registry_tolerates_unknown_launcher_per_session() {
+    let mut w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let good = "1111111111111111";
+    w.inject_session(&runner.id, good, repo.path(), SessionState::Active);
+    w.make_live("mini", good);
+
+    let path = w.root().join(registry::FILE_NAME);
+    let mut value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let base = value["runners"][0]["sessions"][0].clone();
+    let variant = |sid: &str, key: &str, to: serde_json::Value| {
+        let mut session = base.clone();
+        session["id"] = serde_json::json!(sid);
+        session[key] = to;
+        session
+    };
+    let others = [
+        variant("2222222222222222", "launcher", serde_json::json!("agy")),
+        variant("3333333333333333", "future_field", serde_json::json!({"a": [1]})),
+        variant("4444444444444444", "state", serde_json::json!("paused")),
+        // The value would reach a command line: a session failing the check on
+        // it is unsupported, never trusted.
+        variant("5555555555555555", "head", serde_json::json!("$(reboot)")),
+    ];
+    for other in &others {
+        value["runners"][0]["sessions"]
+            .as_array_mut()
+            .unwrap()
+            .push(other.clone());
+    }
+    std::fs::write(&path, value.to_string()).unwrap();
+
+    let file = registry::load(Some(&path))
+        .expect("one session this build cannot read must not make the file unusable");
+    let sessions = &file.runners[0].sessions;
+    assert_eq!(sessions.len(), 1, "only the claude session is supported");
+    assert_eq!(sessions[0].id, good);
+
+    // The service reports each one as unsupported and the good one as live.
+    let listed = w.service.sessions(None).unwrap();
+    assert_eq!(listed.len(), 5);
+    for sid in ["2222222222222222", "3333333333333333", "4444444444444444", "5555555555555555"] {
+        assert_eq!(
+            listed.iter().find(|s| s.id == sid).unwrap().liveness,
+            "unsupported",
+            "{sid}"
+        );
+    }
+    assert_eq!(listed.iter().find(|s| s.id == good).unwrap().liveness, "live");
+    // Nothing acts on an unsupported session.
+    assert_eq!(
+        code_of(w.service.stop("2222222222222222")),
+        Code::UnknownSession
+    );
+    assert!(
+        !w.log().iter().any(|(_, c)| c.contains("kill-session")),
+        "an unsupported session is never killed: {:?}",
+        w.log()
+    );
+
+    // Saving the registry writes every session back as it was read.
+    registry::save(Some(&path), &file).unwrap();
+    let after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let kept = after["runners"][0]["sessions"].as_array().unwrap();
+    assert_eq!(kept.len(), 5);
+    for other in &others {
+        assert!(
+            kept.contains(other),
+            "{} is preserved verbatim on save",
+            other["id"]
+        );
+    }
+
+    // The version of the file itself stays strict.
+    let mut future = after.clone();
+    future["version"] = serde_json::json!(2);
+    std::fs::write(&path, future.to_string()).unwrap();
+    assert!(registry::load(Some(&path)).is_err());
 }

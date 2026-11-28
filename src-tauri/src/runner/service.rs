@@ -767,6 +767,40 @@ impl RunnerService {
         }
     }
 
+    /// A session record this build cannot read, as the list shows it: whatever
+    /// text it holds, bounded and stripped of control characters, with the
+    /// liveness `unsupported`. `state` is `ended` because nothing here may act on
+    /// it (stop, reconnect and clean up find no session of that id).
+    fn unsupported_view(runner: &Runner, record: &serde_json::Value) -> RunnerSession {
+        let text = |key: &str, max: usize| {
+            record
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(|value| plain(value, max))
+                .unwrap_or_default()
+        };
+        RunnerSession {
+            id: text("id", 64),
+            runner_id: runner.id.clone(),
+            runner_label: runner.label.clone(),
+            repo_path: text("repo_path", 4096),
+            launcher: text("launcher", 64),
+            mode: None,
+            created_at: iso(
+                record
+                    .get("created_at")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0),
+            ),
+            head: text("head", 64),
+            state: SessionState::Ended,
+            liveness: "unsupported".to_string(),
+            brought_back: false,
+            ungated: true,
+            run_id: None,
+        }
+    }
+
     fn activity_of(runner: &Runner) -> Activity {
         Activity {
             last_used_at: runner.last_used_at,
@@ -1209,6 +1243,7 @@ impl RunnerService {
             tools: None,
             last_used_at: None,
             sessions: Vec::new(),
+            unsupported: Vec::new(),
         };
         let view = Self::view(&runner);
 
@@ -1509,6 +1544,7 @@ impl RunnerService {
             tools: evaluated.tools,
             last_used_at: None,
             sessions: Vec::new(),
+            unsupported: Vec::new(),
         };
         let view = Self::view(&runner);
         if let Err(err) = self.update(|file| {
@@ -1647,6 +1683,13 @@ impl RunnerService {
             plain(&runner.label, 80),
             plain(&runner.alias, 64)
         );
+        if !runner.unsupported.is_empty() {
+            message.push_str(&format!(
+                "\n\n{} session record(s) were written by another build and are not readable \
+                 here. Removing the runner forgets them too.",
+                runner.unsupported.len()
+            ));
+        }
         if !open.is_empty() {
             message.push_str(&format!(
                 "\n\nGitPulse could not reach the runner to check, and it has {} session(s) not \
@@ -2360,6 +2403,17 @@ impl RunnerService {
                     None => "unknown",
                 };
                 views.push(Self::session_view(runner, session, liveness));
+            }
+            // Records another build wrote that this one cannot read: shown, so
+            // they are not silently lost, and never acted on.
+            for record in &runner.unsupported {
+                let view = Self::unsupported_view(runner, record);
+                if let Some(wanted) = &filter {
+                    if Path::new(&view.repo_path) != wanted.as_path() {
+                        continue;
+                    }
+                }
+                views.push(view);
             }
         }
         Ok(views)
