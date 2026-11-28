@@ -2039,45 +2039,7 @@ impl GitReader {
             }
         };
 
-        let lang = LanguageDetector::detect_from_bytes(file_path, &bytes);
-        let has_nul = bytes.contains(&0);
-        let is_image_lang = lang.name == "Image";
-        let mime = if is_image_lang {
-            mime_from_path(file_path)
-        } else {
-            "application/octet-stream".into()
-        };
-        let is_svg = mime == "image/svg+xml";
-        let is_image = if is_svg { !has_nul } else { is_image_lang };
-        let is_binary = if is_svg {
-            has_nul
-        } else {
-            is_image_lang || has_nul
-        };
-
-        Ok(FileBlob {
-            path: file_path.to_string(),
-            is_binary,
-            is_image,
-            mime,
-            text: if is_binary {
-                None
-            } else {
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            },
-            base64: if is_binary {
-                Some(b64_encode(&bytes))
-            } else {
-                None
-            },
-            invalid_utf8_bytes: if is_binary {
-                0
-            } else {
-                text_shape::invalid_utf8_bytes(&bytes)
-            },
-            eol: (!is_binary).then(|| text_shape::line_ending(&bytes)),
-            disk_base,
-        })
+        Ok(build_file_blob(file_path, &bytes, disk_base))
     }
 
     /// One commit's metadata and changed files, from a single `git show`.
@@ -8085,6 +8047,55 @@ mod lang_probe {
         let mut n = 0;
         with(repo, |c| n = c.reads);
         n
+    }
+}
+
+/// Constructs a [`FileBlob`] from raw file bytes using the same language,
+/// image/SVG, binary, UTF-8, and line-ending classification shared by
+/// repository and plain-folder file reads.
+pub(crate) fn build_file_blob(
+    file_path: &str,
+    bytes: &[u8],
+    disk_base: Option<String>,
+) -> FileBlob {
+    let lang = LanguageDetector::detect_from_bytes(file_path, bytes);
+    let has_nul = bytes.contains(&0);
+    let is_image_lang = lang.name == "Image";
+    let mime = if is_image_lang {
+        mime_from_path(file_path)
+    } else {
+        "application/octet-stream".into()
+    };
+    let is_svg = mime == "image/svg+xml";
+    let is_image = if is_svg { !has_nul } else { is_image_lang };
+    let is_binary = if is_svg {
+        has_nul
+    } else {
+        is_image_lang || has_nul
+    };
+
+    FileBlob {
+        path: file_path.to_string(),
+        is_binary,
+        is_image,
+        mime,
+        text: if is_binary {
+            None
+        } else {
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        },
+        base64: if is_binary {
+            Some(b64_encode(bytes))
+        } else {
+            None
+        },
+        invalid_utf8_bytes: if is_binary {
+            0
+        } else {
+            text_shape::invalid_utf8_bytes(bytes)
+        },
+        eol: (!is_binary).then(|| text_shape::line_ending(bytes)),
+        disk_base,
     }
 }
 

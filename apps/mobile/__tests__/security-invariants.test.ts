@@ -29,8 +29,9 @@ import {
 import {
   ControlPlaneClient,
   isPtyInputUnlocked,
-  type WebSocketLike,
+  type EncryptedTunnelSocket,
 } from "../src/client/ControlPlaneClient";
+import { parsePairingQrPayload } from "../src/protocol/types";
 
 const MOBILE_ROOT = path.resolve(__dirname, "..");
 
@@ -88,6 +89,9 @@ function makeMockBinding(
     },
     async tunnelInitiatorNew() {
       return { session_id: "sess-1", handshake_init_b64: "initB64==" };
+    },
+    async tunnelHandshakeComplete() {
+      return { session_id: "sess-1", handshake_hash_b64: "hashB64==" };
     },
     async tunnelEncrypt() {
       return "ctB64==";
@@ -355,9 +359,9 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
   });
 
   it("ControlPlaneClient.submitApprovalDecision blocks payloads containing updatedInput", () => {
-    const sent: string[] = [];
-    const mockWs: WebSocketLike = {
-      send: (d) => sent.push(d),
+    const sent: Array<Record<string, unknown>> = [];
+    const mockWs: EncryptedTunnelSocket = {
+      sendEncryptedEvent: (d) => sent.push(d),
       close: () => {},
       onopen: null,
       onmessage: null,
@@ -367,7 +371,10 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
     const client = new ControlPlaneClient({
       relayWsBaseUrl: "wss://relay.example.test/v1/tunnel/ws",
       deviceId: "ios-dev-1",
-      transport: { connect: () => mockWs },
+      transport: {
+        protocol: "noise_ik_gptf_v1",
+        connectEncrypted: () => mockWs,
+      },
     });
     client.connect();
 
@@ -377,7 +384,39 @@ describe("Opus P0-4: ApprovalDecision rejects updatedInput and updatedPermission
         updatedInput: { cmd: "echo hacked" },
       } as unknown as SignedApprovalDecision),
     ).toThrow(/Opus P0-4/i);
-    expect(sent.filter((s) => s.includes("approval_decide"))).toHaveLength(0);
+    expect(sent.filter((s) => s.type === "approval_decide")).toHaveLength(0);
+  });
+
+  it("eliminates plaintext GlobalWs / JSON.stringify bypass in mobile client and context sources", () => {
+    const ctxSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "src/state/ControlPlaneContext.tsx"),
+      "utf8",
+    );
+    expect(ctxSrc).not.toContain("createBrowserOrRnWebSocket");
+    expect(ctxSrc).not.toMatch(/new\s+GlobalWs\s*\(/);
+    expect(ctxSrc).toContain("createNoiseRelayTransport");
+    expect(ctxSrc).toContain("assertSecureRelayUrl");
+
+    const clientSrc = fs.readFileSync(
+      path.join(MOBILE_ROOT, "src/client/ControlPlaneClient.ts"),
+      "utf8",
+    );
+    expect(clientSrc).not.toContain("this.ws.send(JSON.stringify(");
+    expect(clientSrc).toContain("noise_ik_gptf_v1");
+
+    expect(() =>
+      parsePairingQrPayload(
+        JSON.stringify({
+          v: 1,
+          host_id: "mac-1",
+          relay_url: "ws://relay.attacker.example/v1/tunnel/ws",
+          host_x25519_pub_b64: "pub==",
+          pairing_token: "tok-1",
+          safety_code: "482-910",
+          expires_at_ms: 1_900_000_000_000,
+        }),
+      ),
+    ).toThrow(/SECURITY VIOLATION/i);
   });
 });
 

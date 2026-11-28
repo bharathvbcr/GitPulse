@@ -146,6 +146,11 @@ export interface TerminalTab {
    * `pinned`, which is about a split slot, not which file a pane shows.
    */
   kept?: boolean;
+  /**
+   * True when a `file` tab displays a file from a read-only non-git or
+   * untrusted folder via `cmd_get_folder_file_blob` rather than a Git checkout.
+   */
+  folderMode?: boolean;
   /** Pre-arms quiescent peer auto-wake on unattended kickoff sessions. */
   autoWake?: boolean;
   /** What the session was launched for; sent with every spawn of this tab so a restart keeps its model. */
@@ -986,26 +991,29 @@ export function normalizePaneFilePath(raw: string | null | undefined): string | 
 }
 
 /**
- * Finds an existing non-snippet `file` tab in the same checkout: the one
- * already showing `filePath` when supplied, or else the first disk `file` tab
- * in that checkout that is not `kept` (a kept tab is never handed out to be
- * repointed at another file).
+ * Finds an existing non-snippet `file` tab in the same checkout and mode: the
+ * one already showing `filePath` when supplied, or else the first disk `file`
+ * tab in that checkout and mode that is not `kept` (a kept tab is never handed
+ * out to be repointed at another file).
  */
 export function fileTabFor(
   state: TabState,
   filePath?: string,
   checkout?: string,
+  folderMode?: boolean,
 ): TerminalTab | undefined {
   const cleanPath = normalizePaneFilePath(filePath);
   const normalizedCheckout = checkout?.trim() || undefined;
-  const sameCheckout = (tab: TerminalTab) => (tab.checkout || undefined) === normalizedCheckout;
+  const wantFolderMode = Boolean(folderMode);
+  const sameScope = (tab: TerminalTab) =>
+    (tab.checkout || undefined) === normalizedCheckout && Boolean(tab.folderMode) === wantFolderMode;
   if (cleanPath) {
     const exact = state.tabs.find(
-      (tab) => tab.launcher === "file" && !tab.snippet && sameCheckout(tab) && tab.filePath === cleanPath,
+      (tab) => tab.launcher === "file" && !tab.snippet && sameScope(tab) && tab.filePath === cleanPath,
     );
     if (exact) return exact;
   }
-  return state.tabs.find((tab) => tab.launcher === "file" && !tab.snippet && sameCheckout(tab) && !tab.kept);
+  return state.tabs.find((tab) => tab.launcher === "file" && !tab.snippet && sameScope(tab) && !tab.kept);
 }
 
 /**
@@ -1057,6 +1065,7 @@ export function setTabFile(
     checkout?: string;
     fallbackPath?: string;
     preserveReveal?: boolean;
+    folderMode?: boolean;
   },
 ): TabState {
   const tab = state.tabs.find((candidate) => candidate.id === id);
@@ -1066,6 +1075,13 @@ export function setTabFile(
   const effectiveFallback =
     cleanFallback && cleanFallback !== cleanPath ? cleanFallback : undefined;
   const nextCheckout = options?.checkout !== undefined ? (options.checkout.trim() || undefined) : tab.checkout;
+  const checkoutChanged = nextCheckout !== tab.checkout;
+  const nextFolderMode =
+    options?.folderMode !== undefined
+      ? (options.folderMode ? true : undefined)
+      : checkoutChanged
+        ? undefined
+        : tab.folderMode;
   const nextLine = options?.preserveReveal
     ? (tab.revealLine ?? null)
     : (line && line > 0 ? Math.floor(line) : null);
@@ -1086,6 +1102,7 @@ export function setTabFile(
               : {}),
             fallbackPath: effectiveFallback,
             ...(nextCheckout ? { checkout: nextCheckout } : { checkout: undefined }),
+            ...(nextFolderMode ? { folderMode: true } : candidate.folderMode ? { folderMode: undefined } : {}),
             revealLine: nextLine,
             revealColumn: nextColumn,
             revealSeq: nextSeq,
@@ -1108,6 +1125,7 @@ export function openFileTab(
     filePath?: string;
     fallbackPath?: string;
     checkout?: string;
+    folderMode?: boolean;
     line?: number | null;
     column?: number | null;
     reuseExisting?: boolean;
@@ -1118,6 +1136,7 @@ export function openFileTab(
     filePath,
     fallbackPath,
     checkout,
+    folderMode = false,
     line = null,
     column = null,
     reuseExisting = true,
@@ -1128,15 +1147,17 @@ export function openFileTab(
   const effectiveFallback =
     cleanFallback && cleanFallback !== cleanPath ? cleanFallback : undefined;
   const cleanCheckout = checkout?.trim() || undefined;
+  const isFolderMode = Boolean(folderMode);
   if (filePath !== undefined && filePath.trim() !== "" && !cleanPath) {
     return { state, id: null, opened: false };
   }
   if (reuseExisting) {
-    const existing = fileTabFor(state, cleanPath, cleanCheckout);
+    const existing = fileTabFor(state, cleanPath, cleanCheckout, isFolderMode);
     if (existing) {
       const updated = setTabFile(state, existing.id, cleanPath ?? existing.filePath, line, column, {
         checkout: cleanCheckout,
         fallbackPath: effectiveFallback,
+        folderMode: isFolderMode,
       });
       return {
         state: focus ? activateTab(updated, existing.id) : updated,
@@ -1150,6 +1171,7 @@ export function openFileTab(
   if (cleanPath) tab.filePath = cleanPath;
   if (effectiveFallback) tab.fallbackPath = effectiveFallback;
   if (cleanCheckout) tab.checkout = cleanCheckout;
+  if (isFolderMode) tab.folderMode = true;
   tab.revealLine = line && line > 0 ? Math.floor(line) : null;
   tab.revealColumn = column && column > 0 ? Math.floor(column) : null;
   tab.revealSeq = 1;

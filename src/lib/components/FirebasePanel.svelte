@@ -447,7 +447,11 @@
       fetchedAt = Date.now();
       persist();
       return true;
-    } catch {
+    } catch (err) {
+      if (pollableTarget === target && `${selectedProjectId}/${selectedBackend}` === target) {
+        rolloutsError = formatError(err);
+        reportPanelError("firebase", err);
+      }
       return false;
     }
   }
@@ -835,7 +839,8 @@
 
       {#if rolloutsError}
         <div class="gp-notice" data-tone="warn">
-          Rollout listing unavailable: {rolloutsError}
+          <div class="min-w-0 flex-1">Rollout listing unavailable: {rolloutsError}</div>
+          <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
         </div>
       {:else if rollouts && !rollouts.checked && rollouts.failure}
         {@render failureNotice("Rollout listing did not run", rollouts.failure, rollouts.account, rollouts.error)}

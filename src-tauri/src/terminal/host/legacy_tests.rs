@@ -12,8 +12,8 @@ use std::os::unix::net::UnixListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// The protocol the app under test pretends to speak.
-const PRETEND: u32 = 5;
+/// A protocol higher than any supported dialect, for discovery tests.
+const PRETEND: u32 = proto::PROTOCOL + 1;
 /// A deadline short enough for a test to wait out and long enough not to flake.
 const SHORT: Duration = Duration::from_millis(400);
 
@@ -309,7 +309,7 @@ fn a_protocol_without_a_dialect_is_reported_and_never_connected_to() {
     assert_eq!(scan.hosts[0].protocol, 3);
     assert_eq!(scan.hosts[0].status, LegacyStatus::NoCompat);
     assert_eq!(fake.accepts.load(Ordering::Acquire), 0);
-    assert!(!has_compat(PRETEND) && !has_compat(3) && has_compat(4));
+    assert!(!has_compat(PRETEND) && !has_compat(3) && has_compat(4) && has_compat(proto::PROTOCOL));
 }
 
 #[test]
@@ -642,4 +642,18 @@ fn a_listed_host_that_is_gone_leaves_the_record_but_a_failure_stays_one() {
     };
     assert_eq!(listed.after_rescan(failed.clone()), Some(failed));
     assert_eq!(listed.after_rescan(listed.clone()), Some(listed));
+}
+
+#[test]
+fn discover_with_legacy_scans_legacy_dir_alongside_primary() {
+    let primary = short_tempdir();
+    let fake_legacy = Fake::v4(well_behaved());
+    let scan = discover_with_legacy(primary.path(), Some(fake_legacy.dir()), proto::PROTOCOL);
+    assert_eq!(scan.hosts.len(), 1, "{:?}", scan.hosts);
+    assert_eq!(scan.hosts[0].protocol, 4);
+    assert_eq!(
+        scan.hosts[0].socket,
+        fake_legacy.dir().join(super::super::socket_name(4))
+    );
+    assert!(matches!(scan.hosts[0].status, LegacyStatus::Listed { .. }));
 }

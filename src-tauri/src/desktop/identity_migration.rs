@@ -36,6 +36,16 @@ const EB_WEBVIEW: &str = "EBWebView";
 const ORIGIN_DATA: &str = "Default";
 const SALT: &str = "salt";
 const WINDOWS_LOCKFILE: &str = "Lockfile";
+const LINUX_IGNORE_ROOT_FILES: &[&str] = &[
+    SALT,
+    "lock",
+    WINDOWS_LOCKFILE,
+    ".initialized",
+    ".migrated",
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+];
 
 /// A WebView data store is a few levels deep; refuse anything deeper rather
 /// than follow a loop.
@@ -50,6 +60,8 @@ pub enum Outcome {
     NothingToMigrate,
     /// The target identifier already holds website data; it is left alone.
     NewStoreInUse,
+    /// A live legacy process holds an instance or WebView lock; migration skipped.
+    BlockedByLiveProcess(String),
 }
 
 #[derive(Clone)]
@@ -80,7 +92,53 @@ pub fn linux_cache_dir(xdg_cache_home: &Path, identifier: &str) -> PathBuf {
 
 fn should_skip_copy(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
-    text.ends_with(".lock") || text.ends_with(".sock") || text == WINDOWS_LOCKFILE
+    text.ends_with(".lock")
+        || text.ends_with(".sock")
+        || text == WINDOWS_LOCKFILE
+        || text == "lock"
+        || text == "SingletonLock"
+        || text == "SingletonCookie"
+        || text == "SingletonSocket"
+}
+
+fn check_ebwebview_lock(dir: &Path) -> io::Result<bool> {
+    let lock_path = dir.join(WINDOWS_LOCKFILE);
+    if !lock_path.exists() {
+        return Ok(false);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(false)
+            .share_mode(0)
+            .open(&lock_path)
+        {
+            Ok(_) => Ok(false),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Ok(true),
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match crate::daemon_lock::running_named(dir, WINDOWS_LOCKFILE) {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(err) => Err(io::Error::other(err)),
+        }
+    }
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn check_legacy_instance_lock(legacy_config_dir: Option<&Path>) -> Option<String> {
+    let dir = legacy_config_dir?;
+    match crate::daemon_lock::running_named(dir, "instance.lock") {
+        Ok(Some(owner)) => Some(format!("legacy instance.lock held by pid {:?}", owner.pid)),
+        Ok(None) => None,
+        Err(err) => Some(format!("cannot check legacy instance.lock: {err}")),
+    }
 }
 
 /// Whether `dir` (or `dir/origin_subpath`) holds any regular file beyond
@@ -187,12 +245,16 @@ fn migrate_ordered_stores<'a>(
     sources: &[&str],
     target: &str,
     build_stores: impl Fn(&str) -> Vec<StoreTarget<'a>>,
+    check_live_lock: impl Fn(&str, &[StoreTarget<'a>]) -> io::Result<Option<String>>,
 ) -> io::Result<Outcome> {
     let target_stores = build_stores(target);
     for store in &target_stores {
         if holds_origin_data(&store.path, store.origin_subpath, store.ignore_root_files)? {
             return Ok(Outcome::NewStoreInUse);
         }
+    }
+    if let Some(reason) = check_live_lock(target, &target_stores)? {
+        return Ok(Outcome::BlockedByLiveProcess(reason));
     }
 
     for &source in sources {
@@ -212,6 +274,9 @@ fn migrate_ordered_stores<'a>(
         if !any_origin {
             continue;
         }
+        if let Some(reason) = check_live_lock(source, &source_stores)? {
+            return Ok(Outcome::BlockedByLiveProcess(reason));
+        }
         let mut total_files = 0;
         for ((src, dst), has_data) in source_stores.iter().zip(target_stores.iter()).zip(active) {
             if has_data {
@@ -228,13 +293,18 @@ fn migrate_ordered_stores<'a>(
 }
 
 pub fn migrate_macos_stores(home: &Path, sources: &[&str], target: &str) -> io::Result<Outcome> {
-    migrate_ordered_stores(sources, target, |id| {
-        vec![StoreTarget {
-            path: webkit_data(home, id),
-            origin_subpath: Some(ORIGIN_DATA),
-            ignore_root_files: &[SALT],
-        }]
-    })
+    migrate_ordered_stores(
+        sources,
+        target,
+        |id| {
+            vec![StoreTarget {
+                path: webkit_data(home, id),
+                origin_subpath: Some(ORIGIN_DATA),
+                ignore_root_files: &[SALT],
+            }]
+        },
+        |_, _| Ok(None),
+    )
 }
 
 pub fn migrate_windows_stores(
@@ -242,13 +312,27 @@ pub fn migrate_windows_stores(
     sources: &[&str],
     target: &str,
 ) -> io::Result<Outcome> {
-    migrate_ordered_stores(sources, target, |id| {
-        vec![StoreTarget {
-            path: windows_webview_data(local_app_data, id),
-            origin_subpath: None,
-            ignore_root_files: &[WINDOWS_LOCKFILE],
-        }]
-    })
+    migrate_ordered_stores(
+        sources,
+        target,
+        |id| {
+            vec![StoreTarget {
+                path: windows_webview_data(local_app_data, id),
+                origin_subpath: None,
+                ignore_root_files: &[WINDOWS_LOCKFILE],
+            }]
+        },
+        |id, stores| {
+            for store in stores {
+                if check_ebwebview_lock(&store.path)? {
+                    return Ok(Some(format!(
+                        "{id} {WINDOWS_LOCKFILE} is held by a live WebView2 process"
+                    )));
+                }
+            }
+            Ok(None)
+        },
+    )
 }
 
 pub fn migrate_linux_stores(
@@ -257,20 +341,25 @@ pub fn migrate_linux_stores(
     sources: &[&str],
     target: &str,
 ) -> io::Result<Outcome> {
-    migrate_ordered_stores(sources, target, |id| {
-        vec![
-            StoreTarget {
-                path: linux_data_dir(xdg_data_home, id),
-                origin_subpath: None,
-                ignore_root_files: &[],
-            },
-            StoreTarget {
-                path: linux_cache_dir(xdg_cache_home, id),
-                origin_subpath: None,
-                ignore_root_files: &[],
-            },
-        ]
-    })
+    migrate_ordered_stores(
+        sources,
+        target,
+        |id| {
+            vec![
+                StoreTarget {
+                    path: linux_data_dir(xdg_data_home, id),
+                    origin_subpath: None,
+                    ignore_root_files: LINUX_IGNORE_ROOT_FILES,
+                },
+                StoreTarget {
+                    path: linux_cache_dir(xdg_cache_home, id),
+                    origin_subpath: None,
+                    ignore_root_files: LINUX_IGNORE_ROOT_FILES,
+                },
+            ]
+        },
+        |_, _| Ok(None),
+    )
 }
 
 /// Carries `old` identifier's macOS WebKit website data to `new` when `new` has none.
@@ -311,6 +400,12 @@ fn log_outcome(outcome: io::Result<Outcome>, target: &str) {
                 "carried {files} WebView files from {source} to {target}"
             );
         }
+        Ok(Outcome::BlockedByLiveProcess(reason)) => {
+            log::warn!(
+                target: "setup",
+                "WebView data was not carried over to {target} ({reason})"
+            );
+        }
         Ok(_) => {}
         Err(error) => {
             log::warn!(
@@ -324,9 +419,31 @@ fn log_outcome(outcome: io::Result<Outcome>, target: &str) {
 /// Runs the migration for the running bundle. A failure is logged and never
 /// stops the app from starting.
 pub fn run(own_identifier: Option<&str>, shipped_identifier: &str) {
+    run_with_legacy_config_dir(
+        own_identifier,
+        shipped_identifier,
+        crate::tool_config::legacy_config_dir().as_deref(),
+    );
+}
+
+fn run_with_legacy_config_dir(
+    own_identifier: Option<&str>,
+    shipped_identifier: &str,
+    legacy_config_dir: Option<&Path>,
+) {
     if own_identifier != Some(shipped_identifier) {
         return;
     }
+    #[cfg(not(target_os = "macos"))]
+    if let Some(reason) = check_legacy_instance_lock(legacy_config_dir) {
+        log::warn!(
+            target: "setup",
+            "WebView data was not carried over to {shipped_identifier}: {reason}"
+        );
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let _ = legacy_config_dir;
     #[cfg(target_os = "macos")]
     {
         let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
@@ -386,7 +503,11 @@ pub fn run_pre_webview(config_identifier: &str) {
     #[cfg(not(target_os = "macos"))]
     let own = Some(config_identifier.to_string());
 
-    run(own.as_deref(), SHIPPED_IDENTIFIER);
+    run_with_legacy_config_dir(
+        own.as_deref(),
+        SHIPPED_IDENTIFIER,
+        crate::tool_config::legacy_config_dir().as_deref(),
+    );
 }
 
 #[cfg(test)]
@@ -713,5 +834,101 @@ mod tests {
             migrate_for_bundle(home.path(), Some(NEW), NEW).unwrap(),
             Outcome::Copied { .. }
         ));
+    }
+
+    #[test]
+    fn windows_ebwebview_migration_blocks_when_lockfile_is_held() {
+        let local_app_data = tempfile::tempdir().unwrap();
+        let v2 = windows_webview_data(local_app_data.path(), OLD_V2);
+        write(&v2.join("Default/Preferences"), "{\"k\":1}");
+        let held = match crate::daemon_lock::acquire_named(&v2, WINDOWS_LOCKFILE, "0.1.0") {
+            crate::daemon_lock::Acquire::Held(lock) => lock,
+            other => panic!("failed to acquire EBWebView Lockfile: {other:?}"),
+        };
+
+        let outcome =
+            migrate_windows_stores(local_app_data.path(), &LEGACY_IDENTIFIERS, NEW).unwrap();
+        assert!(
+            matches!(outcome, Outcome::BlockedByLiveProcess(_)),
+            "expected BlockedByLiveProcess while Lockfile held, got {outcome:?}"
+        );
+        assert!(!windows_webview_data(local_app_data.path(), NEW).exists());
+
+        drop(held);
+        let after =
+            migrate_windows_stores(local_app_data.path(), &LEGACY_IDENTIFIERS, NEW).unwrap();
+        assert_eq!(
+            after,
+            Outcome::Copied {
+                files: 1,
+                source: OLD_V2.to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn linux_benign_root_lock_and_marker_files_do_not_abort_migration() {
+        let root = tempfile::tempdir().unwrap();
+        let data_home = root.path().join("data");
+        let cache_home = root.path().join("cache");
+
+        write(
+            &linux_data_dir(&data_home, OLD_V2).join("localstorage/db.sqlite"),
+            "v2-data",
+        );
+        write(
+            &linux_cache_dir(&cache_home, OLD_V2).join("WebKitCache/entry"),
+            "v2-cache",
+        );
+
+        // Benign lock/marker files in target dev.vbcr.waylode must not trigger NewStoreInUse.
+        let target_data = linux_data_dir(&data_home, NEW);
+        let target_cache = linux_cache_dir(&cache_home, NEW);
+        for marker in [
+            "salt",
+            "lock",
+            ".lock",
+            "Lockfile",
+            ".initialized",
+            ".migrated",
+            "SingletonLock",
+            "SingletonCookie",
+            "SingletonSocket",
+        ] {
+            write(&target_data.join(marker), "marker");
+            write(&target_cache.join(marker), "marker");
+        }
+
+        let outcome =
+            migrate_linux_stores(&data_home, &cache_home, &LEGACY_IDENTIFIERS, NEW).unwrap();
+        assert_eq!(
+            outcome,
+            Outcome::Copied {
+                files: 2,
+                source: OLD_V2.to_string()
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(target_data.join("localstorage/db.sqlite")).unwrap(),
+            "v2-data"
+        );
+        assert_eq!(
+            fs::read_to_string(target_cache.join("WebKitCache/entry")).unwrap(),
+            "v2-cache"
+        );
+    }
+
+    #[test]
+    fn legacy_instance_lock_check_detects_live_gitpulse_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(check_legacy_instance_lock(Some(dir.path())), None);
+        let held = match crate::daemon_lock::acquire_named(dir.path(), "instance.lock", "0.1.0") {
+            crate::daemon_lock::Acquire::Held(lock) => lock,
+            other => panic!("failed to acquire instance.lock: {other:?}"),
+        };
+        assert!(check_legacy_instance_lock(Some(dir.path()))
+            .is_some_and(|msg| msg.contains("instance.lock")));
+        drop(held);
+        assert_eq!(check_legacy_instance_lock(Some(dir.path())), None);
     }
 }

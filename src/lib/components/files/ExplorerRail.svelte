@@ -23,6 +23,8 @@
     onSelectFile,
     onPinFile,
     onSelectMatch,
+    onOpenRepo,
+    supportsBrowseFolder = false,
   }: {
     repoPath?: string | null;
     selectedFile?: string | null;
@@ -30,6 +32,9 @@
     onSelectFile?: (path: string) => void;
     onPinFile?: (path: string) => void;
     onSelectMatch?: (path: string, line: number | null, column: number | null) => void;
+    onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
+    /** True when the host handles opening files from `$explorerBrowseFolder` (e.g. FileViewer / SidebarExplorerPane). */
+    supportsBrowseFolder?: boolean;
   } = $props();
 
   const rail = $derived($explorerLens.rail);
@@ -50,6 +55,8 @@
     {revealRequest}
     {onSelectFile}
     {onPinFile}
+    {onOpenRepo}
+    {supportsBrowseFolder}
     bind:contentQuery={contentPattern}
     onContentSubmit={() => void contentSearch?.run()}
   >

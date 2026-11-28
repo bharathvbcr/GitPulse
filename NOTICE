@@ -1,12 +1,13 @@
-GitPulse
+Waylode (formerly GitPulse)
 Copyright (c) 2026 Bharath Chandra Vaddaram
 
 This software is dual-licensed under your option of either the MIT License
 (LICENSE-MIT) or the Apache License, Version 2.0 (LICENSE-APACHE).
+See PRIVACY.md and TELEMETRY.md for privacy and telemetry notices.
 
 Third-Party Notices & Vendored Upstream Projects
 ------------------------------------------------
-GitPulse includes patched/vendored Rust framework crates under `src-tauri/framework/`
+Waylode includes patched/vendored Rust framework crates under `src-tauri/framework/`
 and builds on the following open-source projects:
 
 1. Tauri Framework (`tauri`, `wry`, `tao`, `muda`, `tauri-runtime-wry`, `tauri-build`, `tauri-codegen`, `tauri-macros`, `tauri-utils`)
@@ -49,5 +50,18 @@ and builds on the following open-source projects:
    source files are not edited, and `bun run vendor:check` compares each copy with
    its upstream.
 
-The GitPulse name and logo are trademarks of Bharath Chandra Vaddaram and are not
-licensed under the MIT or Apache-2.0 licenses. See TRADEMARKS.md.
+7. Cryptographic, Transport, and Mobile FFI Open-Source Dependencies
+   Waylode desktop, mobile (`apps/mobile`), and protocol crates (`waylode-protocol`)
+   use audited, permissively licensed open-source cryptography and transport
+   libraries declared in `Cargo.toml` and `package.json`, including:
+   - `snow`, `chacha20poly1305`, `ed25519-dalek`, `x25519-dalek`, `p256`, `sha2`,
+     `hmac`, `hkdf`, `zeroize`, `getrandom`, and `ring` (Noise IK / AEAD / curves)
+   - `russh` / `rustls` (where SSH / TLS transports are compiled) and `uniffi`
+   - `@noble/curves`, `@noble/ciphers`, and `@noble/hashes` (JavaScript / TypeScript
+     Noise `IK` and AEAD verification where applicable)
+   Each library remains subject to its upstream MIT / Apache-2.0 / ISC / BSD
+   license terms reflected in Cargo/npm manifests.
+
+The "Waylode" and "GitPulse" names and logos are trademarks of Bharath Chandra
+Vaddaram and are not licensed under the MIT or Apache-2.0 licenses. See
+TRADEMARKS.md.

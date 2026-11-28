@@ -26,9 +26,10 @@
 //!   `not_scanned`. It is never an empty facet standing in for a scan that
 //!   did not run, and the asker answers from its own scan instead.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,10 @@ pub const HANDLER_DEADLINE: Duration = Duration::from_millis(1600);
 
 /// Abandoned readings that may still be running before the app refuses new ones.
 const MAX_ABANDONED: usize = 4;
+/// How long an abandoned reading may stay counted before its slot is reclaimed
+/// (past Git's own 90s subprocess timeout), preventing permanent lockout.
+const ABANDONED_STALE_AFTER: Duration = Duration::from_secs(95);
+const MAX_CACHED_FACETS: usize = 32;
 
 /// A facet the app did not answer, and why.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,11 +117,12 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
     // The reading runs on a thread of its own, which the request's cancel flag
     // (thread-local) does not follow, so it is carried in by hand.
     let cancel = crate::engine::process::read_cancel::current();
-    serve_bounded(canonical, scaled(HANDLER_DEADLINE), move || {
+    let result = serve_bounded_tracked(canonical.clone(), scaled(HANDLER_DEADLINE), move || {
         let _cancellable = crate::engine::process::read_cancel::enter(cancel.as_ref());
-        // The class the asker's own scan runs in (`gitpulse-mcp` is a
-        // background process), so agents' reads do not compete with the UI's.
-        with_admission(Admission::Background, || {
+        // Read-only insights snapshots run under Reactive admission (not
+        // Background), so memory-pressure background shedding and the 48-token
+        // background reserve do not starve MCP callers into fallback git scans.
+        with_admission(Admission::Reactive, || {
             serve_with(
                 &reading,
                 &live_sessions::observe(),
@@ -126,7 +132,14 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
                 budget,
             )
         })
-    })
+    });
+    match result {
+        Ok(facets) => {
+            remember_clean_facets(&canonical, &facets);
+            Ok(facets)
+        }
+        Err(err) => cached_clean_facets(&canonical, APP_TTL).ok_or(err),
+    }
 }
 
 /// `bound` as production uses it. Under test a literal sub-second bound that a
@@ -149,21 +162,127 @@ const ABANDONED_STATE: u8 = 2;
 
 /// Readings the handler gave up on that have not ended yet.
 static ABANDONED: AtomicUsize = AtomicUsize::new(0);
+static ABANDONED_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct AbandonedTracker {
+    abandoned: &'static AtomicUsize,
+    slots: Mutex<Vec<(u64, Instant)>>,
+}
+
+impl AbandonedTracker {
+    const fn new(abandoned: &'static AtomicUsize) -> Self {
+        Self {
+            abandoned,
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn reclaim_stale(&self, now: Instant, stale_after: Duration) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = slots.len();
+        slots.retain(|(_, started)| now.saturating_duration_since(*started) < stale_after);
+        let reclaimed = before.saturating_sub(slots.len());
+        if reclaimed > 0 {
+            let _ = self.abandoned.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(reclaimed)),
+            );
+        }
+    }
+
+    fn track(&self, now: Instant) -> u64 {
+        let id = ABANDONED_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((id, now));
+        self.abandoned.fetch_add(1, Ordering::AcqRel);
+        id
+    }
+
+    fn release(&self, id: u64) {
+        let mut slots = self
+            .slots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = slots.iter().position(|(slot_id, _)| *slot_id == id) {
+            slots.remove(pos);
+            let _ = self.abandoned.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |cur| Some(cur.saturating_sub(1)),
+            );
+        }
+    }
+}
+
+static APP_TRACKER: AbandonedTracker = AbandonedTracker::new(&ABANDONED);
+
+fn last_facets_cache() -> &'static Mutex<HashMap<String, (Instant, AppFacets)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, AppFacets)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_clean_facets(repo: &str, facets: &AppFacets) {
+    let is_clean_whole = !facets.deadline_expired
+        && facets.worktrees.is_some()
+        && facets.agents.is_some()
+        && facets.changes.is_some()
+        && facets
+            .collisions
+            .as_ref()
+            .is_some_and(|c| c.overlapping_files == 0 && c.shared_worktree_files == 0);
+    if !is_clean_whole {
+        return;
+    }
+    let mut cache = last_facets_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= MAX_CACHED_FACETS && !cache.contains_key(repo) {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+    cache.insert(repo.to_string(), (Instant::now(), facets.clone()));
+}
+
+fn cached_clean_facets(repo: &str, ttl: Duration) -> Option<AppFacets> {
+    let cache = last_facets_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let (at, facets) = cache.get(repo)?;
+    let elapsed = at.elapsed();
+    let adjusted_age_ms = facets.age_ms.saturating_add(elapsed.as_millis() as u64);
+    if adjusted_age_ms > ttl.as_millis() as u64 {
+        return None;
+    }
+    let mut out = facets.clone();
+    out.age_ms = adjusted_age_ms;
+    Some(out)
+}
+
+fn serve_bounded_tracked(
+    repo: String,
+    wait: Duration,
+    work: impl FnOnce() -> AppFacets + Send + 'static,
+) -> Result<AppFacets, String> {
+    serve_bounded_with_tracker(&APP_TRACKER, ABANDONED_STALE_AFTER, repo, wait, work)
+}
 
 /// Runs `work` and waits `wait` for it. Past that the reading is abandoned
 /// (its thread ends when git does) and every facet is answered not scanned, so
 /// a hung `git` cannot hold the handler, and with it a mailbox slot, for git's
 /// own 90 s cap. At most [`MAX_ABANDONED`] abandoned readings may be running
 /// before new asks are refused.
-fn serve_bounded(
-    repo: String,
-    wait: Duration,
-    work: impl FnOnce() -> AppFacets + Send + 'static,
-) -> Result<AppFacets, String> {
-    serve_bounded_in(&ABANDONED, repo, wait, work)
-}
-
-/// [`serve_bounded`] counting its abandoned readings in `abandoned`.
+#[cfg(test)]
 fn serve_bounded_in(
     abandoned: &'static AtomicUsize,
     repo: String,
@@ -176,12 +295,7 @@ fn serve_bounded_in(
     let state = Arc::new(AtomicU8::new(RUNNING));
     let (send, receive) = mpsc::channel();
     let worker_state = Arc::clone(&state);
-    // A reading outlives the request that asked for it when it is abandoned, so
-    // it starts under the supervisor: a panic is recorded in Diagnostics (several
-    // readings may be alive at once, hence one-of-many) instead of vanishing.
     crate::supervisor::spawn_one_of_many("insights-read", "insights read", move || {
-        // Settles the hand-over however the reading ends, a panic included: an
-        // abandoned reading that panicked must still give its slot back.
         struct Settle {
             state: Arc<AtomicU8>,
             abandoned: &'static AtomicUsize,
@@ -223,8 +337,85 @@ fn serve_bounded_in(
                     &format!("the read did not finish within {} ms", wait.as_millis()),
                 ));
             }
-            // It finished between the timeout and the hand-over: take its answer.
             abandoned.fetch_sub(1, Ordering::AcqRel);
+            receive
+                .try_recv()
+                .map_err(|_| "the read ended without an answer".to_string())
+        }
+    }
+}
+
+fn serve_bounded_with_tracker(
+    tracker: &'static AbandonedTracker,
+    stale_after: Duration,
+    repo: String,
+    wait: Duration,
+    work: impl FnOnce() -> AppFacets + Send + 'static,
+) -> Result<AppFacets, String> {
+    tracker.reclaim_stale(Instant::now(), stale_after);
+    if tracker.abandoned.load(Ordering::Acquire) >= MAX_ABANDONED {
+        return Err(format!("{MAX_ABANDONED} earlier reads are still running"));
+    }
+    let state = Arc::new(AtomicU8::new(RUNNING));
+    let slot_id = Arc::new(AtomicU64::new(0));
+    let (send, receive) = mpsc::channel();
+    let worker_state = Arc::clone(&state);
+    let worker_slot = Arc::clone(&slot_id);
+    // A reading outlives the request that asked for it when it is abandoned, so
+    // it starts under the supervisor: a panic is recorded in Diagnostics (several
+    // readings may be alive at once, hence one-of-many) instead of vanishing.
+    crate::supervisor::spawn_one_of_many("insights-read", "insights read", move || {
+        // Settles the hand-over however the reading ends, a panic included: an
+        // abandoned reading that panicked must still give its slot back.
+        struct Settle {
+            state: Arc<AtomicU8>,
+            tracker: &'static AbandonedTracker,
+            slot_id: Arc<AtomicU64>,
+        }
+        impl Drop for Settle {
+            fn drop(&mut self) {
+                if self
+                    .state
+                    .compare_exchange(RUNNING, DONE, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    let id = self.slot_id.load(Ordering::Acquire);
+                    if id != 0 {
+                        self.tracker.release(id);
+                    }
+                }
+            }
+        }
+        let _settle = Settle {
+            state: worker_state,
+            tracker,
+            slot_id: worker_slot,
+        };
+        let _ = send.send(work());
+    })
+    .map_err(|error| format!("cannot start the read: {error}"))?;
+    match receive.recv_timeout(wait) {
+        Ok(answer) => Ok(answer),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("the read ended without an answer".into()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            let id = tracker.track(Instant::now());
+            slot_id.store(id, Ordering::Release);
+            if state
+                .compare_exchange(
+                    RUNNING,
+                    ABANDONED_STATE,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return Ok(unscanned(
+                    repo,
+                    &format!("the read did not finish within {} ms", wait.as_millis()),
+                ));
+            }
+            // It finished between the timeout and the hand-over: take its answer.
+            tracker.release(id);
             receive
                 .try_recv()
                 .map_err(|_| "the read ended without an answer".to_string())

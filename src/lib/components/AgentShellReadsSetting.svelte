@@ -1,6 +1,6 @@
 <script lang="ts">
   /**
-   * Opt-in toggle controlling whether authenticated MCP / `gitpulse-hook term`
+   * Opt-in toggle controlling whether authenticated MCP / `waylode-hook term`
    * callers may list and read secret-scrubbed screen output from user-opened
    * shell sessions inside the same trusted repository (`allow_agent_shell_reads`).
    *
@@ -63,7 +63,7 @@
     onchange={(next) => void choose(next)}
   />
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="agent-shell-reads-note">
-    Off by default: when enabled, agents running via MCP or <code>gitpulse-hook term</code> inside a trusted
+    Off by default: when enabled, agents running via MCP or <code>waylode-hook term</code> inside a trusted
     repository can list and read secret-redacted screen output from user-opened shell tabs. Sending input and
     executing commands remains restricted to new shells the agent spawned itself.
   </p>

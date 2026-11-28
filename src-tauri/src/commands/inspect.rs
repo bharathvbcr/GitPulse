@@ -359,6 +359,40 @@ pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcEr
 }
 
 #[tauri::command(async)]
+pub async fn cmd_resolve_path_target(
+    path: String,
+    base_dir: Option<String>,
+) -> Result<crate::engine::folder_browse::ResolvedPathTarget, IpcError> {
+    off_thread(move || {
+        crate::engine::folder_browse::resolve_path_target(&path, base_dir.as_deref())
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_list_folder_files(
+    folder_path: String,
+) -> Result<crate::engine::folder_browse::FolderFileListing, IpcError> {
+    off_thread(move || crate::engine::folder_browse::list_folder_files(&folder_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_folder_file_blob(
+    folder_path: String,
+    file_path: String,
+    with_digest: Option<bool>,
+) -> Result<FileBlob, IpcError> {
+    off_thread(move || {
+        crate::engine::folder_browse::get_folder_file_blob(
+            &folder_path,
+            &file_path,
+            with_digest.unwrap_or(false),
+        )
+    })
+    .await
+}
+
+#[tauri::command(async)]
 pub async fn cmd_list_tags(
     repo_path: String,
 ) -> Result<crate::engine::git_reader::TagList, IpcError> {

@@ -80,19 +80,19 @@ pub struct FrontmatterField {
 
 /// Renders `text` for embedding.
 ///
-/// `note` is where it lives — a repository and a repository-relative path —
-/// when it is a file: relative pictures are then read from the repository
-/// and embedded, never from outside it. Without one (a commit message, a PR
-/// body) nothing is read from disk.
+/// `note` is where it lives — a repository (or a read-only browsed folder registered
+/// in [`crate::engine::folder_browse`]) and a root-relative path — when it is a file:
+/// relative pictures are then read from that root and embedded, never from outside it.
+/// Without one (a commit message, a PR body) nothing is read from disk.
 pub fn render(text: &str, note: Option<(&str, &str)>) -> Result<RenderedMarkdown, CommandError> {
     let slice = cap(text);
     let omitted_bytes = text.len() - slice.len();
     let fragment = match note {
         Some((repo_path, file_path)) => {
-            let repo = validate_repo(repo_path)?;
-            let entry = sandbox_join_entry(&repo, file_path)?;
-            let folder = entry.parent().unwrap_or(&repo).to_path_buf();
-            render_with(slice, Some((&repo, &folder)))
+            let root = resolve_note_root(repo_path)?;
+            let entry = sandbox_join_entry(&root, file_path)?;
+            let folder = entry.parent().unwrap_or(&root).to_path_buf();
+            render_with(slice, Some((&root, &folder)))
         }
         None => render_with(slice, None),
     }
@@ -115,6 +115,19 @@ pub fn render(text: &str, note: Option<(&str, &str)>) -> Result<RenderedMarkdown
             .unwrap_or_default(),
         omitted_bytes,
     })
+}
+
+fn resolve_note_root(repo_path: &str) -> Result<std::path::PathBuf, CommandError> {
+    match validate_repo(repo_path) {
+        Ok(repo) => Ok(repo),
+        Err(repo_err) => {
+            if let Ok(folder) = crate::engine::folder_browse::require_registered_folder(repo_path) {
+                Ok(folder)
+            } else {
+                Err(repo_err)
+            }
+        }
+    }
 }
 
 /// `files` is the repository root and the note's folder inside it.
@@ -453,6 +466,38 @@ mod tests {
         assert!(!unplaced.html.contains("data:image"), "{}", unplaced.html);
         // A location outside the repository is refused, not rendered unconfined.
         assert!(render("x", Some((repo_path, "../outside.md"))).is_err());
+    }
+
+    #[test]
+    fn a_note_in_a_registered_browsed_folder_renders_confined_to_that_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("111-how-i-build");
+        std::fs::create_dir_all(&folder).unwrap();
+        let png: &[u8] =
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\xc4\x89";
+        std::fs::write(folder.join("thumb.png"), png).unwrap();
+        std::fs::write(root.path().join("secret.png"), png).unwrap();
+        std::fs::write(folder.join("SHORTS.md"), "# Shorts\n").unwrap();
+        let folder_str = folder.to_str().unwrap();
+
+        // Unregistered plain folder fails closed (not a git repo and not open for browsing).
+        assert!(render("![in](thumb.png)", Some((folder_str, "SHORTS.md"))).is_err());
+
+        // Opening the folder registers it; relative images inside it embed while escapes are withheld.
+        let _ = crate::engine::folder_browse::list_folder_files(folder_str).unwrap();
+        let rendered = render(
+            "![in](thumb.png) ![out](../secret.png) ![abs](/etc/hosts)",
+            Some((folder_str, "SHORTS.md")),
+        )
+        .unwrap();
+        assert_eq!(
+            rendered.html.matches("src=\"data:image/png").count(),
+            1,
+            "{}",
+            rendered.html
+        );
+        // Traversal out of the registered folder is still refused.
+        assert!(render("x", Some((folder_str, "../outside.md"))).is_err());
     }
 
     /// `harness/markdown.html` drives the viewer with this command's answer

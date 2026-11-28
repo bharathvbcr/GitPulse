@@ -178,7 +178,22 @@ impl Retention {
     }
 
     pub(crate) fn tick(&mut self, host: &WorkbenchState) {
+        self.tick_with_shed(host, crate::sysload::shed);
+    }
+
+    pub(crate) fn tick_with_shed(
+        &mut self,
+        host: &WorkbenchState,
+        shed_fn: impl FnOnce() -> crate::sysload::Shed,
+    ) {
         if !self.due_to_check(Instant::now()) {
+            return;
+        }
+        if shed_fn().background {
+            log::debug!(
+                target: "workbench",
+                "retention deferred under host load; will retry next check"
+            );
             return;
         }
         let Ok(profile) = host.profile_path() else {

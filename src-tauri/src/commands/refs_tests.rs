@@ -70,4 +70,54 @@ fn restore_turn_checkpoint_and_non_standard_ref_inventory_commands_work() {
         std::fs::read_to_string(repo.join("tracked.txt")).unwrap(),
         "v2-checkpoint\n"
     );
+
+    // Linked worktree restore checks policy against `wt_str` and records a ledger event.
+    let wt = dir.path().join("linked-wt");
+    crate::test_support::git_in(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/wt-restore",
+            wt.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(wt.join("tracked.txt"), "wt-v2\n").unwrap();
+    let wt_str = wt.to_str().unwrap().to_string();
+    let wt_cap = crate::engine::turn_checkpoint::capture_turn_checkpoint(
+        &wt_str,
+        &crate::engine::turn_checkpoint::CaptureRequest {
+            event: crate::engine::turn_checkpoint::TurnEvent::TurnEnd,
+            session_id: Some("sess-wt"),
+            label: Some("wt turn"),
+        },
+        &crate::engine::turn_checkpoint::CaptureConfig::production(),
+    );
+    let wt_ref = wt_cap.ref_name.expect("wt checkpoint ref");
+    std::fs::write(wt.join("tracked.txt"), "wt-v3-dirty\n").unwrap();
+    crate::test_support::trust_repo(&wt);
+    let wt_restored = tauri::async_runtime::block_on(cmd_restore_turn_checkpoint(
+        repo.to_str().unwrap().to_string(),
+        Some(wt_str.clone()),
+        wt_ref.clone(),
+        Some(true),
+    ))
+    .expect("linked worktree restore");
+    assert_eq!(wt_restored.checkpoint_ref, wt_ref);
+    assert_eq!(
+        std::fs::read_to_string(wt.join("tracked.txt")).unwrap(),
+        "wt-v2\n"
+    );
+
+    let ledger_path = crate::ledger::ledger_path(repo.to_str().unwrap());
+    let conn = rusqlite::Connection::open(ledger_path).expect("open ledger");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE action = ?1 AND object = ?2",
+            rusqlite::params![crate::ledger::TURN_CHECKPOINT_RESTORE_ACTION, wt_ref],
+            |row| row.get(0),
+        )
+        .expect("query turn.checkpoint.restore event");
+    assert!(count >= 1, "expected turn.checkpoint.restore ledger event");
 }

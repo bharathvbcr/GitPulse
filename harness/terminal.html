@@ -223,6 +223,43 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Repository logos: GitPulse ships an icon, Other has none, so the
           // session list draws one logo and one set of initials.
           case "cmd_list_repo_files": return args?.repoPath === "/fixture/GitPulse" ? ["src-tauri/icons/128x128.png", "src/lib.ts", "src/main.ts"] : ["src/main.ts"];
+          case "cmd_resolve_path_target": {
+            const raw = String(args?.path ?? "").replace(/\\/g, "/");
+            const base = String(args?.baseDir ?? "/fixture/GitPulse").replace(/\\/g, "/").replace(/\/+$/, "");
+            const combined = raw.startsWith("/") ? raw : `${base}/${raw}`;
+            const segs = [];
+            for (const part of combined.split("/")) {
+              if (!part || part === ".") continue;
+              if (part === "..") segs.pop();
+              else segs.push(part);
+            }
+            const canonicalPath = `/${segs.join("/")}`;
+            const fixtureRepos = ["/fixture/GitPulse", "/fixture/Other"];
+            const gitRoot = fixtureRepos.find((root) => canonicalPath === root || canonicalPath.startsWith(`${root}/`)) ?? null;
+            const relativeToGitRoot = gitRoot
+              ? (canonicalPath === gitRoot ? "" : canonicalPath.slice(gitRoot.length + 1))
+              : null;
+            const isDir = canonicalPath === gitRoot || raw.endsWith("/");
+            const lastSlash = canonicalPath.lastIndexOf("/");
+            const folderPath = isDir ? canonicalPath : (lastSlash > 0 ? canonicalPath.slice(0, lastSlash) : "/");
+            const fileName = isDir ? null : canonicalPath.slice(lastSlash + 1);
+            return {
+              exists: true,
+              targetKind: isDir ? "directory" : "file",
+              canonicalPath,
+              folderPath,
+              fileName,
+              gitRoot,
+              relativeToGitRoot,
+            };
+          }
+          case "cmd_list_folder_files":
+            return {
+              folderPath: String(args?.folderPath ?? "/fixture/folder"),
+              files: ["README.md"],
+              truncated: false,
+            };
+          case "cmd_get_folder_file_blob":
           case "cmd_get_file_blob":
             if (String(args?.filePath).endsWith(".png")) return { path: args.filePath, is_binary: true, is_image: true, mime: "image/png", text: null, base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", invalid_utf8_bytes: 0 };
             if (String(args?.filePath).endsWith(".svg")) return { path: args.filePath, is_binary: false, is_image: true, mime: "image/svg+xml", text: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="12" fill="currentColor"/></svg>', base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "fixture-svg" };

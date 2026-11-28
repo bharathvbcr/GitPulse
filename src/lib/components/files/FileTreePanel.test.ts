@@ -194,4 +194,62 @@ describe("FileTreePanel source contracts", () => {
     expect(helper).toContain("requestSvgViewMode(effectiveRepoPath, path, mode)");
     expect(helper).toContain("onSelectFile(path)");
   });
+
+  it("classifies pasted paths, probes external paths, and wires Enter in Names mode to submitNameSearch", () => {
+    expect(source).toContain("classifyExplorerPathInput(query, effectiveRepoPath)");
+    expect(source).toContain("parseFileQuery(debouncedQuery, effectiveRepoPath)");
+    expect(source).toContain("resolvePathTarget(");
+    expect(source).toContain('data-testid="explorer-path-action"');
+    expect(source).toContain('data-testid="explorer-path-missing"');
+    expect(source).toContain('data-testid="explorer-path-ancestor"');
+    const keydown = functionBody(source, "handleFieldKeydown");
+    expect(keydown).toContain("submitNameSearch()");
+    const submitName = functionBody(source, "submitNameSearch");
+    expect(submitName).toContain("submitExternalPath()");
+    expect(submitName).toContain('if (pathIntent.relativePath === "")');
+    expect(submitName).toContain("clearNames()");
+    expect(submitName).toContain("findExactListedFile(");
+    expect(submitName).toContain("findExactListedDir(");
+  });
+
+  it("lists a non-git folder before entering browse-folder mode and guards read-only controls", () => {
+    const openFolder = functionBody(source, "openFolderBrowse");
+    const listIdx = openFolder.indexOf("await listFolderFiles(folderPath)");
+    const guardIdx = openFolder.indexOf("if (!guard.isLive() || $currentRepoPath !== originRepo) return;");
+    const setIdx = openFolder.indexOf("setExplorerBrowseFolder(");
+    const chooseIdx = openFolder.indexOf("chooseFile(fileName)");
+    expect(listIdx).toBeGreaterThan(-1);
+    expect(guardIdx).toBeGreaterThan(listIdx);
+    expect(setIdx).toBeGreaterThan(guardIdx);
+    expect(chooseIdx).toBeGreaterThan(setIdx);
+    expect(openFolder).toContain("if (!isOverrideRepo) inflight?.cancel();");
+    expect(openFolder).toContain("if (!supportsBrowseFolder || isOverrideRepo)");
+
+    expect(source).toContain("syncBrowseFolderWithRepo(");
+    expect(source).toContain('data-testid="explorer-browse-banner"');
+    expect(source).toContain('data-testid="explorer-browse-back"');
+    expect(source).toContain("exitBrowseFolder");
+    expect(source).toContain("clearExplorerBrowseFolder()");
+    expect(source).toContain("isOverrideRepo || isBrowseFolder ? EMPTY_STATUSES");
+    expect(source).toContain("disabled={isBrowseFolder}");
+    // Open in editor requires repository_trust::require (Git repos only), so it stays inside !isBrowseFolder.
+    const browseGateStart = source.indexOf("{#if !isBrowseFolder}\n        <button type=\"button\" role=\"menuitem\" class=\"gp-menu-item\" onclick={() => openInExternalEditor(row.path)}>");
+    expect(browseGateStart).toBeGreaterThan(-1);
+  });
+
+  it("threads onOpenRepo and supportsBrowseFolder through ExplorerRail into FileTreePanel without leaking repoStore into TerminalPanel", () => {
+    const rail = readFileSync(new URL("./ExplorerRail.svelte", import.meta.url), "utf8");
+    expect(rail).toContain("onOpenRepo");
+    expect(rail).toContain("supportsBrowseFolder");
+    expect(source).toContain("onOpenRepo?:");
+    expect(source).toContain("supportsBrowseFolder = false");
+    const openGit = functionBody(source, "openGitRepoTarget");
+    expect(openGit).toContain('typeof onOpenRepo === "function"');
+    expect(openGit.indexOf("requestReveal(relativePath, line, column)")).toBeLessThan(openGit.indexOf("await onOpenRepo("));
+    const choose = functionBody(source, "chooseFile");
+    expect(choose).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
+    const pin = functionBody(source, "pinFile");
+    expect(pin).toContain("if (isBrowseFolder && !supportsBrowseFolder)");
+    expect(pin).toContain("requestPin(effectiveRepoPath, path)");
+  });
 });

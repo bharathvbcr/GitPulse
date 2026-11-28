@@ -1,7 +1,13 @@
 <script lang="ts">
-  import { onDestroy } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { Columns2, FileCode, FileText, Maximize2, SquareTerminal, Sparkles } from "@lucide/svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
+  import {
+    clearExplorerBrowseFolder,
+    explorerBrowseFolder,
+    isExplorerBrowseFolder,
+    syncBrowseFolderWithRepo,
+  } from "../files/explorerFolder";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { requestPin } from "../files/pinRequests";
   import { requestReveal, treeRevealRequest } from "../files/revealRequests";
@@ -26,7 +32,9 @@
     repoPath?: string | null;
   } = $props();
 
-  const effectiveRepoPath = $derived(repoPath ?? $currentRepoPath);
+  const baseRepoPath = $derived(repoPath ?? $currentRepoPath);
+  const browseFolderPath = $derived($explorerBrowseFolder?.folderPath ?? null);
+  const effectiveRepoPath = $derived(browseFolderPath ?? baseRepoPath);
   const codeViewClick = $derived(platformChord("⌘/Ctrl+Click", "Ctrl+Click", $hostPlatform.os));
   const openTarget = $derived($sidebarNavStore.openTarget);
   const dockedInTerminal = $derived($terminalExplorerSidebar.open && $repoStore.terminalOpen);
@@ -34,6 +42,21 @@
   /** Where the last click on a file sent it; a double-click follows it (`resolveFileOpen`). */
   let lastOpen: SidebarLastOpen | null = null;
   let inflightOpen: { key: string; controller: AbortController } | null = null;
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => syncBrowseFolderWithRepo(repo));
+  });
+
+  async function handleOpenRepo(repoRoot: string, relativePath: string | null) {
+    clearExplorerBrowseFolder();
+    const opened = await repoStore.openRepo(repoRoot);
+    if (!opened) return;
+    if (relativePath) {
+      repoStore.selectFilePath(relativePath);
+      repoStore.setActiveTab("code", "explorer");
+    }
+  }
 
   onDestroy(() => {
     inflightOpen?.controller.abort();
@@ -70,25 +93,27 @@
     const mods = lastClickMods;
     lastClickMods = { altKey: false, metaOrCtrlKey: false };
     const now = Date.now();
-    const action = resolveFileOpen({
-      path,
-      pin,
-      lastOpen,
-      now,
-      defaultTarget: openTarget,
-      // A click here is on the sidebar, which `lastSurface` ignores, so this
-      // is where the user was before it; the dock must also be showing.
-      terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen,
-      altKey: mods.altKey,
-      metaOrCtrlKey: mods.metaOrCtrlKey,
-    });
+    const action = isExplorerBrowseFolder(targetRepo)
+      ? "code"
+      : resolveFileOpen({
+          path,
+          pin,
+          lastOpen,
+          now,
+          defaultTarget: openTarget,
+          // A click here is on the sidebar, which `lastSurface` ignores, so this
+          // is where the user was before it; the dock must also be showing.
+          terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen,
+          altKey: mods.altKey,
+          metaOrCtrlKey: mods.metaOrCtrlKey,
+        });
     lastOpen = { path, action, at: now };
 
     if (action === "code") {
       // Double-click keeps the file's tab: the Explorer page owns the tabs, so
       // ask it to pin rather than leave a preview the next click replaces.
       if (pin) requestPin(targetRepo, path);
-      requestReveal(path, line, column);
+      if (line !== null) requestReveal(path, line, column);
       repoStore.selectFilePath(path);
       repoStore.setActiveTab("code", "explorer");
       return;
@@ -228,12 +253,14 @@
 
   <div class="flex-1 min-h-0 overflow-hidden">
     <ExplorerRail
-      repoPath={effectiveRepoPath}
+      repoPath={baseRepoPath}
       selectedFile={$repoStore.selectedFilePath}
       revealRequest={$treeRevealRequest}
       onSelectFile={(path) => void handleOpenFile(path, null, null)}
       onPinFile={(path) => void handleOpenFile(path, null, null, true)}
       onSelectMatch={(path, line, col) => void handleOpenFile(path, line, col)}
+      onOpenRepo={handleOpenRepo}
+      supportsBrowseFolder={true}
     />
   </div>
 </div>

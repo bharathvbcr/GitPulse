@@ -175,6 +175,31 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run build
 
+      - name: Core Package Typecheck & Tests (waylode-core)
+        if: ${{ !cancelled() }}
+        run: |
+          bun install --frozen-lockfile --cwd packages/waylode-core
+          bun --cwd packages/waylode-core typecheck
+          bun --cwd packages/waylode-core test
+
+      - name: Mobile App Typecheck & Tests (apps/mobile)
+        if: ${{ !cancelled() }}
+        run: |
+          bun install --frozen-lockfile --cwd apps/mobile
+          bun --cwd apps/mobile typecheck
+          bun --cwd apps/mobile test
+
+      # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
+      # checkouts (DevCouncil), so hosted CI runs the portable tier2..tier5 E2E suites.
+      - name: E2E Portable Suites (Vitest)
+        if: ${{ !cancelled() }}
+        run: |
+          bun x vitest run --config vitest.e2e.config.ts \
+            tests/e2e/tier2-boundary-corner.test.ts \
+            tests/e2e/tier3-cross-feature.test.ts \
+            tests/e2e/tier4-application-scenarios.test.ts \
+            tests/e2e/tier5-adversarial-hardening.test.ts
+
   # fmt and clippy of both Rust workspaces. Clippy builds `check` artifacts, not
   # the test profile's, so it shares nothing with the test job but dependencies,
   # and the two compile side by side instead of one after the other.
@@ -207,6 +232,7 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: '1.100.0'
           components: clippy, rustfmt
 
       # ImageOS/ImageVersion are runner process env vars. They are not in the
@@ -306,6 +332,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -448,6 +476,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -557,6 +587,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -710,6 +742,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -780,6 +814,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -931,6 +967,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -1130,6 +1168,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -1225,6 +1265,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7

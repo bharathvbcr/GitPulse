@@ -20,6 +20,7 @@ import {
   type SteeringPreviewReq,
   type SteeringPreviewResp,
 } from "../protocol/types";
+import { assertSecureRelayUrl } from "./noiseRelayTransport";
 
 export { RECONNECT_MIN_MS, RECONNECT_MAX_MS };
 export const RELAY_CLOSE_REVOKED_OR_DOWNGRADED = WS_CLOSE_REVOKED;
@@ -44,8 +45,8 @@ export interface ControlPlaneState {
   readonly banners: readonly BannerAlert[];
 }
 
-export interface WebSocketLike {
-  send(data: string): void;
+export interface EncryptedTunnelSocket {
+  sendEncryptedEvent(payload: Record<string, unknown>): void;
   close(code?: number, reason?: string): void;
   onopen: (() => void) | null;
   onmessage: ((event: { data: string }) => void) | null;
@@ -54,7 +55,14 @@ export interface WebSocketLike {
 }
 
 export interface ControlPlaneTransport {
-  connect(url: string): WebSocketLike;
+  readonly protocol: "noise_ik_gptf_v1";
+  connectEncrypted(requestUri: string): EncryptedTunnelSocket;
+  fetchJson?<TResponse>(
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    body?: unknown,
+    headers?: Record<string, string>,
+  ): Promise<TResponse>;
   previewSteering?(req: SteeringPreviewReq): Promise<SteeringPreviewResp>;
   confirmSteering?(req: SteeringConfirmReq): Promise<SteeringConfirmResp>;
   revokeDevice?(deviceId: string): Promise<void>;
@@ -132,7 +140,7 @@ export class ControlPlaneClient {
     banners: [],
   };
 
-  private ws: WebSocketLike | null = null;
+  private tunnel: EncryptedTunnelSocket | null = null;
   private listeners = new Set<(state: ControlPlaneState) => void>();
   private ptyOutputListeners = new Set<(sessionKey: string, chunkB64: string) => void>();
   private reconnectAttempt = 0;
@@ -146,6 +154,16 @@ export class ControlPlaneClient {
   private readonly clearTimer: (id: ReturnType<typeof setTimeout>) => void;
 
   constructor(private readonly options: ControlPlaneClientOptions) {
+    assertSecureRelayUrl(options.relayWsBaseUrl);
+    if (
+      !options.transport ||
+      options.transport.protocol !== "noise_ik_gptf_v1" ||
+      typeof options.transport.connectEncrypted !== "function"
+    ) {
+      throw new Error(
+        "SECURITY VIOLATION: ControlPlaneClient requires a fail-closed Noise IK E2EE transport (noise_ik_gptf_v1). Plaintext WebSocket transports are forbidden.",
+      );
+    }
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? (() => Math.random());
     this.scheduleTimer = options.scheduleTimer ?? ((fn, ms) => setTimeout(fn, ms));
@@ -174,15 +192,19 @@ export class ControlPlaneClient {
     if (this.state.connectionState === "revoked") {
       return;
     }
+    assertSecureRelayUrl(this.options.relayWsBaseUrl);
     this.closedByUser = false;
     this.clearReconnectTimer();
 
-    const separator = this.options.relayWsBaseUrl.includes("?") ? "&" : "?";
-    const url = `${this.options.relayWsBaseUrl}${separator}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
+    const parsed = assertSecureRelayUrl(this.options.relayWsBaseUrl);
+    const basePath = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "/v1/tunnel/ws";
+    const existingQuery = parsed.search ? parsed.search.slice(1) : "";
+    const queryPrefix = existingQuery ? `${existingQuery}&` : "";
+    const requestUri = `${basePath}?${queryPrefix}role=client&after_epoch=${this.state.hostEpoch}&after_seq=${this.state.lastSeq}`;
 
     this.setState({ connectionState: "connecting" });
-    const socket = this.options.transport.connect(url);
-    this.ws = socket;
+    const socket = this.options.transport.connectEncrypted(requestUri);
+    this.tunnel = socket;
 
     socket.onopen = () => {
       this.reconnectAttempt = 0;
@@ -196,7 +218,7 @@ export class ControlPlaneClient {
     };
 
     socket.onclose = (event) => {
-      this.ws = null;
+      this.tunnel = null;
       if (event.code === RELAY_CLOSE_REVOKED_OR_DOWNGRADED) {
         this.handleRevocationOrDowngrade(
           event.reason || "Device revoked or remote_control entitlement downgraded (close 4003).",
@@ -217,8 +239,8 @@ export class ControlPlaneClient {
   disconnect(): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
-    this.ws?.close(1000, "client_disconnect");
-    this.ws = null;
+    this.tunnel?.close(1000, "client_disconnect");
+    this.tunnel = null;
     if (this.state.connectionState !== "revoked") {
       this.setState({ connectionState: "disconnected", resyncing: false });
     }
@@ -573,8 +595,8 @@ export class ControlPlaneClient {
   private handleRevocationOrDowngrade(reason: string): void {
     this.closedByUser = true;
     this.clearReconnectTimer();
-    this.ws?.close(1000, "revoked");
-    this.ws = null;
+    this.tunnel?.close(1000, "revoked");
+    this.tunnel = null;
     this.setState({
       connectionState: "revoked",
       resyncing: false,
@@ -590,10 +612,10 @@ export class ControlPlaneClient {
   }
 
   private sendControlFrame(payload: Record<string, unknown>): void {
-    if (!this.ws) {
+    if (!this.tunnel) {
       return;
     }
-    this.ws.send(JSON.stringify(payload));
+    this.tunnel.sendEncryptedEvent(payload);
   }
 
   private scheduleReconnect(): void {
