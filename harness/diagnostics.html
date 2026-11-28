@@ -68,6 +68,15 @@
     }),
     cmd_diagnostic_log_tail: () => [],
     cmd_diagnostic_persisted_log: () => ({path:"",lines:[],degraded:"Harness: no backend log"}),
+    // The modal's collapsed "Log files" section reads these only when opened.
+    cmd_diagnostic_log_files: () => ({
+      dir:"/Users/harness/Logs/Waylode", dir_display:"~/Logs/Waylode", home_dir:"/Users/harness",
+      retention_days:7, max_total_bytes:52428800, total_bytes:1048576, files:[],
+      oldest_retained_utc:null, capped_short:false, detailed:false, last_prune:null, degraded:null,
+    }),
+    cmd_diagnostic_log_forward: () => ({accepted:0,dropped:0}),
+    cmd_diagnostic_set_detailed: ({enabled}) => !!enabled,
+    cmd_diagnostic_reveal_logs: () => null,
   };
   window.__TAURI_INTERNALS__ = {
     invoke: async (cmd,args) => {
