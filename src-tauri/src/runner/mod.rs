@@ -16,6 +16,7 @@ pub mod registry;
 pub mod service;
 pub mod ssh;
 pub mod transport;
+pub mod tunnel;
 pub mod types;
 
 #[cfg(test)]
