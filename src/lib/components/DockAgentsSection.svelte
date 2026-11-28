@@ -299,7 +299,13 @@
       {/if}
       <span class="flex min-w-0 flex-1 flex-col">
         <span class="flex min-w-0 items-center gap-2">
+          {#if row.parentSessionId}
+            <span class="text-accent shrink-0" title="Child session spawned by parent agent" data-testid="dock-agent-child-badge">↳</span>
+          {/if}
           <span class="truncate font-medium text-textPrimary">{row.title}</span>
+          {#if row.childAlias}
+            <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+          {/if}
           {#if row.active}
             <span class="gp-chip shrink-0" data-tone="accent" data-kind="label" data-testid="dock-agent-active">Active</span>
           {/if}
@@ -600,7 +606,13 @@
                     {/if}
                     <span class="flex min-w-0 flex-1 flex-col">
                       <span class="flex min-w-0 items-center gap-2">
+                        {#if row.parentSessionId}
+                          <span class="text-accent shrink-0" title="Child session spawned by parent agent">↳</span>
+                        {/if}
                         <span class="truncate font-medium text-textPrimary">{row.title}</span>
+                        {#if row.childAlias}
+                          <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+                        {/if}
                         {#if row.active}
                           <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">Active</span>
                         {/if}

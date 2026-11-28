@@ -45,7 +45,11 @@ fn call(tool: &str, args: &[(&str, String)]) -> (i32, Value, String) {
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     let v = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
-    (out.status.code().unwrap_or(-1), v, format!("{stdout}{stderr}"))
+    (
+        out.status.code().unwrap_or(-1),
+        v,
+        format!("{stdout}{stderr}"),
+    )
 }
 
 /// One hook invocation with `stdin` as the host would send it.
@@ -121,12 +125,19 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
     // 1. Each host's SessionStart hook is the only registration.
     let (code, raw) = hook(&["peer-inbox"], &root, &claude_event(&root, "SessionStart"));
     assert_eq!(code, 0, "claude SessionStart: {raw}");
-    let (code, raw) = hook(&["--host=agy", "peer-inbox"], &root, &agy_event(&root, "SessionStart"));
+    let (code, raw) = hook(
+        &["--host=agy", "peer-inbox"],
+        &root,
+        &agy_event(&root, "SessionStart"),
+    );
     assert_eq!(code, 0, "agy SessionStart: {raw}");
 
     // 2. Each can see the other.
     let peers = peer_ids(&repo);
-    assert!(peers.contains(&claude_peer), "claude peer missing: {peers:?}");
+    assert!(
+        peers.contains(&claude_peer),
+        "claude peer missing: {peers:?}"
+    );
     assert!(peers.contains(&agy_peer), "agy peer missing: {peers:?}");
 
     // 3. Claude asks Antigravity something.
@@ -142,17 +153,34 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
     );
     assert_eq!(code, 0, "send: {raw}");
     assert_eq!(sent["ok"], true, "send: {raw}");
-    let ask_id = sent["msg_id"].as_str().unwrap_or_else(|| panic!("msg_id: {raw}")).to_owned();
+    let ask_id = sent["msg_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("msg_id: {raw}"))
+        .to_owned();
 
     // 4. Antigravity's next invocation boundary shows it, framed as untrusted.
-    let (code, shown) = hook(&["--host=agy", "peer-inbox"], &root, &agy_event(&root, "PreInvocation"));
+    let (code, shown) = hook(
+        &["--host=agy", "peer-inbox"],
+        &root,
+        &agy_event(&root, "PreInvocation"),
+    );
     assert_eq!(code, 0, "agy PreInvocation: {shown}");
-    assert!(shown.contains("e2e-ask-7731"), "agy never saw the ask: {shown}");
-    assert!(shown.contains("unverified_peer_agent"), "ask not framed as untrusted: {shown}");
+    assert!(
+        shown.contains("e2e-ask-7731"),
+        "agy never saw the ask: {shown}"
+    );
+    assert!(
+        shown.contains("unverified_peer_agent"),
+        "ask not framed as untrusted: {shown}"
+    );
     assert!(shown.contains(&ask_id), "envelope lacks msg_id: {shown}");
 
     // A second boundary must not deliver it again.
-    let (_, again) = hook(&["--host=agy", "peer-inbox"], &root, &agy_event(&root, "PostInvocation"));
+    let (_, again) = hook(
+        &["--host=agy", "peer-inbox"],
+        &root,
+        &agy_event(&root, "PostInvocation"),
+    );
     assert!(!again.contains("e2e-ask-7731"), "delivered twice: {again}");
 
     // 5. Antigravity replies in-thread.
@@ -169,12 +197,22 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
     );
     assert_eq!(code, 0, "reply: {raw}");
     assert_eq!(reply["ok"], true, "reply: {raw}");
-    assert_eq!(reply["thread_key"], sent["thread_key"], "reply left the thread: {raw}");
+    assert_eq!(
+        reply["thread_key"], sent["thread_key"],
+        "reply left the thread: {raw}"
+    );
 
     // 6. Claude's next prompt boundary shows the reply.
-    let (code, shown) = hook(&["peer-inbox"], &root, &claude_event(&root, "UserPromptSubmit"));
+    let (code, shown) = hook(
+        &["peer-inbox"],
+        &root,
+        &claude_event(&root, "UserPromptSubmit"),
+    );
     assert_eq!(code, 0, "claude UserPromptSubmit: {shown}");
-    assert!(shown.contains("e2e-reply-4410"), "claude never saw the reply: {shown}");
+    assert!(
+        shown.contains("e2e-reply-4410"),
+        "claude never saw the reply: {shown}"
+    );
 }
 
 fn git_out(cwd: &Path, args: &[&str]) -> String {
@@ -187,14 +225,22 @@ fn git_out(cwd: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_EMAIL", "test@example.com")
         .output_locked()
         .expect("spawn git");
-    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
 fn both_sessions_started(root: &Path) {
     let (code, raw) = hook(&["peer-inbox"], root, &claude_event(root, "SessionStart"));
     assert_eq!(code, 0, "claude SessionStart: {raw}");
-    let (code, raw) = hook(&["--host=agy", "peer-inbox"], root, &agy_event(root, "SessionStart"));
+    let (code, raw) = hook(
+        &["--host=agy", "peer-inbox"],
+        root,
+        &agy_event(root, "SessionStart"),
+    );
     assert_eq!(code, 0, "agy SessionStart: {raw}");
 }
 
@@ -233,19 +279,36 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
     assert_eq!(code, 0, "handoff: {raw}");
     assert_eq!(handed["ok"], true, "handoff: {raw}");
     let handoff_id = handed["handoff_id"].as_str().unwrap().to_owned();
-    let work_oid = handed["work_oid"].as_str().unwrap_or_else(|| panic!("work_oid: {raw}")).to_owned();
-    assert_eq!(handed["base_oid"], head_before.as_str(), "base is not HEAD: {raw}");
+    let work_oid = handed["work_oid"]
+        .as_str()
+        .unwrap_or_else(|| panic!("work_oid: {raw}"))
+        .to_owned();
+    assert_eq!(
+        handed["base_oid"],
+        head_before.as_str(),
+        "base is not HEAD: {raw}"
+    );
     // The sender's checkout is exactly as it was.
     assert_eq!(git_out(&root, &["status", "--porcelain"]), status_before);
     assert_eq!(git_out(&root, &["rev-parse", "HEAD"]), head_before);
     // The shared commit carries both changes.
-    assert_eq!(git_out(&root, &["show", &format!("{work_oid}:split.rs")]), "fn split() {}");
+    assert_eq!(
+        git_out(&root, &["show", &format!("{work_oid}:split.rs")]),
+        "fn split() {}"
+    );
     assert!(git_out(&root, &["show", &format!("{work_oid}:parser.rs")]).contains("split()"));
 
     // Antigravity sees the handoff, addressed to itself.
-    let (code, shown) = hook(&["--host=agy", "peer-inbox"], &root, &agy_event(&root, "PreInvocation"));
+    let (code, shown) = hook(
+        &["--host=agy", "peer-inbox"],
+        &root,
+        &agy_event(&root, "PreInvocation"),
+    );
     assert_eq!(code, 0, "agy PreInvocation: {shown}");
-    assert!(shown.contains(&handoff_id), "agy never saw the handoff: {shown}");
+    assert!(
+        shown.contains(&handoff_id),
+        "agy never saw the handoff: {shown}"
+    );
     assert!(
         shown.contains("to=") && shown.contains(&agy_peer),
         "envelope does not name the recipient: {shown}"
@@ -254,7 +317,18 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
     // Antigravity builds on the shared commit in its own worktree.
     let agy_wt = tempfile::tempdir().unwrap();
     let agy_dir = agy_wt.path().join("lane");
-    git_out(&root, &["worktree", "add", "-q", "-b", "agy-parser", agy_dir.to_str().unwrap(), &work_oid]);
+    git_out(
+        &root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agy-parser",
+            agy_dir.to_str().unwrap(),
+            &work_oid,
+        ],
+    );
     std::fs::write(agy_dir.join("split.rs"), "pub fn split() {}\n").unwrap();
     git_out(&agy_dir, &["commit", "-q", "-am", "agy: finish split"]);
     let agy_head = git_out(&agy_dir, &["rev-parse", "HEAD"]);
@@ -270,7 +344,10 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
             ("summary", s("not mine to cancel")),
         ],
     );
-    assert_ne!(forged["ok"], true, "a non-addressee closed the handoff: {raw}");
+    assert_ne!(
+        forged["ok"], true,
+        "a non-addressee closed the handoff: {raw}"
+    );
 
     // A done result on a commit that does not exist is refused.
     let (_, bogus, raw) = call(
@@ -300,12 +377,22 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
         ],
     );
     assert_eq!(code, 0, "result: {raw}");
-    assert_eq!(done["verified"], true, "a real descendant was not verified: {raw}");
+    assert_eq!(
+        done["verified"], true,
+        "a real descendant was not verified: {raw}"
+    );
 
     // Claude's next prompt shows the verified result.
-    let (code, shown) = hook(&["peer-inbox"], &root, &claude_event(&root, "UserPromptSubmit"));
+    let (code, shown) = hook(
+        &["peer-inbox"],
+        &root,
+        &claude_event(&root, "UserPromptSubmit"),
+    );
     assert_eq!(code, 0, "claude UserPromptSubmit: {shown}");
-    assert!(shown.contains("e2e-result-5521"), "claude never saw the result: {shown}");
+    assert!(
+        shown.contains("e2e-result-5521"),
+        "claude never saw the result: {shown}"
+    );
 }
 
 /// The sender can ask what happened to a message, and an Antigravity Stop
@@ -331,7 +418,10 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
     assert_eq!(code, 0, "provider fan-out: {raw}");
     assert_eq!(sent["ok"], true, "provider fan-out: {raw}");
     let delivered = sent["delivered_count"].as_u64().unwrap_or(1);
-    assert_eq!(delivered, 1, "fan-out should reach exactly the one agy peer: {raw}");
+    assert_eq!(
+        delivered, 1,
+        "fan-out should reach exactly the one agy peer: {raw}"
+    );
     let msg_id = sent["msg_id"]
         .as_str()
         .or_else(|| sent["deliveries"][0]["msg_id"].as_str())
@@ -343,14 +433,23 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
     stop["terminationReason"] = json!("NO_TOOL_CALL");
     let (code, out) = hook(&["--host=agy", "stop-or-notify"], &root, &stop);
     assert_eq!(code, 0, "agy Stop: {out}");
-    assert!(out.contains("e2e-fan-8812"), "agy Stop did not continue with the message: {out}");
+    assert!(
+        out.contains("e2e-fan-8812"),
+        "agy Stop did not continue with the message: {out}"
+    );
 
     let (code, st, raw) = call(
         "waylode_agent_status",
         &[("repo_path", s(&repo)), ("msg_id", s(&msg_id))],
     );
     assert_eq!(code, 0, "status: {raw}");
-    assert!(raw.contains(&agy_peer), "receipt does not name the agy reader: {raw}");
-    assert!(!raw.contains(&format!("claude:{AGY_SID}")), "agy claim recorded under a claude reader id: {raw}");
+    assert!(
+        raw.contains(&agy_peer),
+        "receipt does not name the agy reader: {raw}"
+    );
+    assert!(
+        !raw.contains(&format!("claude:{AGY_SID}")),
+        "agy claim recorded under a claude reader id: {raw}"
+    );
     let _ = st;
 }

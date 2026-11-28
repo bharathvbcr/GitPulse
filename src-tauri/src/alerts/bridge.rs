@@ -1131,12 +1131,13 @@ pub(crate) fn observe_hook_prompts(observer: impl Fn(&Notice) + Send + Sync + 's
 
 #[cfg(unix)]
 fn note_hook_prompt(notice: &Notice) {
-    let raises = notice.event == Some("permission_prompt");
-    let resolves = notice
-        .event
-        .and_then(event)
-        .is_some_and(|event| event.role == Role::Resolve);
-    if raises || resolves {
+    // Forward all closed-vocabulary lifecycle events (`permission_prompt`,
+    // `permission_request`, `agent_needs_input`, `elicitation_dialog`,
+    // `turn_finished`, `idle_prompt`, `agent_completed`, `error`, and
+    // `Role::Resolve`) so terminal orchestration sees real-time turn state
+    // transitions alongside permission dialogs.
+    let known = notice.event.and_then(event).is_some();
+    if known {
         if let Some(observer) = PROMPT_OBSERVER.get() {
             observer(notice);
         }

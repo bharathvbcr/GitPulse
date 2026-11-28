@@ -87,6 +87,10 @@ pub enum Request {
     Context {
         session: String,
     },
+    /// Lightweight foreground process probe (skipping `all_pids()` session-member scans).
+    Foreground {
+        session: String,
+    },
     ListeningPorts {
         session: String,
     },

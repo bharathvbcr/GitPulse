@@ -3,7 +3,6 @@ import type { MonitorPhase } from "./phase";
 import {
   anyInFlight,
   settledSince,
-  successesSince,
   verdictRate,
   type PhasedRow,
 } from "./transitions";
@@ -35,19 +34,12 @@ describe("what counts as a transition", () => {
     expect(transitions[0].row.id).toBe("1");
   });
 
-  it("detects in-flight becoming a success", () => {
-    const transitions = successesSince([row("1", "in_flight")], [row("1", "settled_ok")]);
-    expect(transitions).toHaveLength(1);
-    expect(transitions[0].to).toBe("settled_ok");
-  });
-
-  it("treats in-flight becoming unjudgeable as settled but as neither verdict", () => {
+  it("treats in-flight becoming unjudgeable as settled", () => {
     // A state this build has never heard of stops the poll — it has stopped
-    // moving — but it is not a failure to announce and not a success to count.
+    // moving — so it transitions cleanly out of in_flight.
     const previous = [row("1", "in_flight")];
     const next = [row("1", "unknown")];
     expect(settledSince(previous, next)).toHaveLength(1);
-    expect(successesSince(previous, next)).toEqual([]);
   });
 
   it("does not announce the same outcome twice", () => {

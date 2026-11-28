@@ -348,4 +348,23 @@ describe("parseAgentKickoffRequest", () => {
       }),
     ).toBeNull();
   });
+
+  it("forwards valid permission_mode values and ignores unknown modes", () => {
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "agy",
+        prompt: "Audit",
+        permission_mode: "auto_review",
+      })?.permissionMode,
+    ).toBe("auto_review");
+    expect(
+      parseAgentKickoffRequest({
+        repo: "/repo",
+        provider: "agy",
+        prompt: "Audit",
+        permission_mode: "invalid-mode",
+      })?.permissionMode,
+    ).toBeUndefined();
+  });
 });

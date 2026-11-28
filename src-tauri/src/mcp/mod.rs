@@ -49,7 +49,7 @@ pub mod complete;
 pub mod devmap_parity;
 #[cfg(test)]
 mod handoff_tests;
-mod handoff_tools;
+pub(crate) mod handoff_tools;
 #[cfg(test)]
 mod merge_conflicts_adv_tests;
 #[cfg(test)]
@@ -1082,13 +1082,49 @@ tool_args! {
             1,
             1024,
         ),
+        resume_conversation_id: Option<String> = Spec::bytes(
+            "Optional native conversation UUID to resume an existing agent session ('claude' or 'agy')",
+            1,
+            64,
+        ),
+        resume_row_id: Option<String> = Spec::bytes(
+            "Optional Waylode session ledger row id whose native conversation UUID should be resumed",
+            1,
+            64,
+        ),
+        name: Option<String> = Spec::bytes(
+            "Optional parent-scoped alias for this child (1..=64 chars of [A-Za-z0-9_-], usable in wait/read/send/close/exec)",
+            1,
+            crate::terminal::orchestrate::MAX_CHILD_NAME_BYTES,
+        ),
+        labels: Option<Vec<String>> = Spec::bytes_array(
+            "Optional key=value metadata labels attached to the child session (e.g. ['role=reviewer', 'wave=1'])",
+            crate::terminal::orchestrate::MAX_CHILD_LABELS,
+            192,
+        ),
+        outlive_parent: Option<bool> = Spec::flag(
+            "Keep this child alive when the spawning parent exits so a future session can adopt it with pool_id",
+        ),
+        isolate_worktree: Option<bool> = Spec::flag(
+            "Provision an isolated git worktree lane for this child so parallel agents do not collide in the same checkout (default false)",
+        ),
+        worktree_branch: Option<String> = Spec::bytes(
+            "Optional branch name for isolate_worktree (implies isolate_worktree: true)",
+            1,
+            120,
+        ),
+        pool_id: Option<String> = Spec::bytes(
+            "Optional pool identifier; returns a one-time pool_token on creation for cross-session adoption via waylode_terminal_adopt_pool",
+            1,
+            crate::terminal::orchestrate::MAX_CHILD_NAME_BYTES,
+        ),
         caller_session_id: Option<String> = Spec::bytes(
-            "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION from the environment",
+            "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION (or GITPULSE_TERMINAL_SESSION) from the environment",
             1,
             64,
         ),
         caller_token: Option<String> = Spec::bytes(
-            "Optional parent session capability token override; defaults to GITPULSE_SESSION_TOKEN from the environment",
+            "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN (or GITPULSE_SESSION_TOKEN) from the environment",
             1,
             128,
         ),
@@ -1181,13 +1217,18 @@ tool_args! {
         include_repo_shells: Option<bool> = Spec::flag(
             "Include read-only repository user shells (owned=false) when Settings -> Agents allow_agent_shell_reads is enabled",
         ),
+        label: Option<String> = Spec::bytes(
+            "Optional label filter ('key=value' or 'key') matching child session labels",
+            1,
+            192,
+        ),
         caller_session_id: Option<String> = Spec::bytes(
-            "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION or standalone caller when omitted",
+            "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION or standalone caller when omitted",
             1,
             64,
         ),
         caller_token: Option<String> = Spec::bytes(
-            "Optional parent session capability token override; defaults to GITPULSE_SESSION_TOKEN or standalone caller when omitted",
+            "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN or standalone caller when omitted",
             1,
             128,
         ),
@@ -1197,13 +1238,30 @@ tool_args! {
 tool_args! {
     struct TerminalWaitArgs {
         repo_path: String = repo_spec(),
-        child_session_id: String = Spec::bytes(
-            "Child terminal session id previously spawned by this parent session",
+        child_session_id: Option<String> = Spec::bytes(
+            "Child terminal session id or alias previously spawned by this parent session",
             1,
             64,
         ),
+        child_session_ids: Option<Vec<String>> = Spec::bytes_array(
+            "Multiple child terminal session ids or aliases for fan-in wait (mutually exclusive with child_session_id)",
+            crate::terminal::orchestrate::MAX_FANIN_CHILDREN,
+            64,
+        ),
+        mode: Option<String> = Spec::one_of(
+            "Wait mode: 'any' (default, returns on first match), 'all' (waits for every target), or 'ready' (waits until boot readiness)",
+            &["any", "all", "ready"],
+        ),
+        wait_for_ready: Option<bool> = Spec::flag(
+            "Wait until the spawned agent reaches interactive boot readiness (bracketed-paste mode / hook / output quiescence)",
+        ),
+        quiesce_ms: Option<u64> = Spec::int(
+            "Milliseconds of output quiet required alongside boot readiness when wait_for_ready is true (default 1500, max 30000)",
+            0,
+            crate::terminal::orchestrate::MAX_QUIESCE_MS,
+        ),
         timeout_ms: Option<u64> = Spec::int(
-            "Maximum milliseconds to wait before returning timed_out=true (default 10000, max 25000)",
+            "Maximum milliseconds to wait before returning timed_out=true (default 10000, max 60000)",
             1,
             crate::terminal::orchestrate::MAX_WAIT_TIMEOUT_MS,
         ),
@@ -1276,25 +1334,64 @@ tool_args! {
     struct TerminalSendArgs {
         repo_path: String = repo_spec(),
         child_session_id: String = Spec::bytes(
-            "Child terminal session id previously spawned by this parent session",
+            "Child terminal session id or alias previously spawned by this parent session",
             1,
             64,
         ),
-        input: String = Spec::bytes(
-            "Plain-text command or prompt to write to the child PTY (or Ctrl-C / Ctrl-D; ANSI escapes are refused and shell commands pass through the command gate)",
+        input: Option<String> = Spec::bytes(
+            "Plain-text command or prompt to write to the child PTY (bracketed-paste framed automatically when ?2004h is active; omit when sending key)",
             1,
             crate::terminal::orchestrate::MAX_SEND_BYTES,
         ),
         append_newline: Option<bool> = Spec::flag(
-            "Append a trailing newline when submitting input (default true; ignored for pure Ctrl-C/Ctrl-D)",
+            "Deprecated alias for submit (default true; ignored for pure Ctrl-C/Ctrl-D)",
+        ),
+        submit: Option<bool> = Spec::flag(
+            "Submit input with Enter/CR after writing (defaults to true for input, false for key)",
+        ),
+        key: Option<String> = Spec::one_of(
+            "Send a named keystroke instead of input text",
+            &["ctrl+c", "ctrl+d", "enter", "escape", "tab", "shift+tab", "up", "down", "left", "right"],
+        ),
+        if_idle: Option<bool> = Spec::flag(
+            "Refuse with child_not_idle if the child session is currently active or printing output (default false)",
+        ),
+        allow_raw_multiline: Option<bool> = Spec::flag(
+            "Allow raw multi-line writes without bracketed-paste wrapping (?2004h) (default false)",
         ),
         caller_session_id: Option<String> = Spec::bytes(
-            "Optional parent session id override; defaults to GITPULSE_TERMINAL_SESSION from the environment",
+            "Optional parent session id override; defaults to WAYLODE_TERMINAL_SESSION from the environment",
             1,
             64,
         ),
         caller_token: Option<String> = Spec::bytes(
-            "Optional parent session capability token override; defaults to GITPULSE_SESSION_TOKEN from the environment",
+            "Optional parent session capability token override; defaults to WAYLODE_SESSION_TOKEN from the environment",
+            1,
+            128,
+        ),
+    }
+}
+
+tool_args! {
+    struct TerminalAdoptPoolArgs {
+        repo_path: String = repo_spec(),
+        pool_id: String = Spec::bytes(
+            "Pool identifier previously passed to waylode_terminal_spawn",
+            1,
+            crate::terminal::orchestrate::MAX_CHILD_NAME_BYTES,
+        ),
+        pool_token: String = Spec::bytes(
+            "Secret pool capability token returned when the pool was created",
+            16,
+            128,
+        ),
+        caller_session_id: Option<String> = Spec::bytes(
+            "Optional caller session id override; defaults to WAYLODE_TERMINAL_SESSION from the environment",
+            1,
+            64,
+        ),
+        caller_token: Option<String> = Spec::bytes(
+            "Optional caller session capability token override; defaults to WAYLODE_SESSION_TOKEN from the environment",
             1,
             128,
         ),
@@ -1381,6 +1478,10 @@ tool_args! {
         thread_key: Option<String> = Spec::bytes("Optional thread key to filter specific conversation", 1, 80),
         status: Option<String> = Spec::bytes("Status filter: 'open', 'answered', 'withdrawn', or 'all'", 1, 32),
         agent_id: Option<String> = Spec::bytes("Optional agent filter", 1, 128),
+        kind: Option<String> = Spec::bytes("Optional message kind filter (e.g. 'ask', 'reply', 'handoff')", 1, 64),
+        peer: Option<String> = Spec::bytes("Optional peer filter matching sender or recipient", 1, 128),
+        unread_only: Option<bool> = Spec::flag("When true, keep only threads containing unread messages for agent_id/peer"),
+        include_messages: Option<bool> = Spec::flag("Include full message timeline in each thread (default true)"),
         limit: Option<u32> = Spec::int("Maximum number of threads to return (default 100)", 1, 256),
     }
 }
@@ -1408,7 +1509,7 @@ tool_args! {
 }
 
 const KICKOFF_PROVIDERS: &[&str] = &["claude", "agy", "codex"];
-const PEER_PROVIDERS: &[&str] = &["claude", "agy", "antigravity", "codex"];
+const PEER_PROVIDERS: &[&str] = &["claude", "agy", "antigravity", "codex", "cursor"];
 const KICKOFF_SPAWN_SURFACES: &[&str] = &["terminal", "managed"];
 const KICKOFF_PERMISSION_MODES: &[&str] = &["edit", "auto_review", "preapproved", "ask", "inspect"];
 const PEER_SURFACES: &[&str] = &["terminal", "managed", "external_cli", "ide"];
@@ -1483,7 +1584,7 @@ tool_args! {
             128,
         ),
         provider: Option<String> = Spec::one_of(
-            "Agent runtime provider ('claude', 'agy', 'antigravity', or 'codex'; inferred from existing session when omitted)",
+            "Agent runtime provider ('claude', 'agy', 'antigravity', 'codex', or 'cursor'; inferred from existing session when omitted)",
             PEER_PROVIDERS,
         ),
         surface: Option<String> = Spec::one_of(
@@ -1539,8 +1640,8 @@ tool_args! {
             0,
             64,
         ),
-        capabilities: Option<Vec<String>> = Spec::bytes_array(
-            "Short capability tokens other peers can filter by (a-z, 0-9, '-', '_', '.', ':', '/', '+'; at most 16 tokens of 32 bytes; an empty list clears them). Registering again replaces them",
+        skills: Option<Vec<String>> = Spec::bytes_array(
+            "Short skill tokens other peers can filter by (a-z, 0-9, '-', '_', '.', ':', '/', '+'; at most 16 tokens of 32 bytes; an empty list clears them). Registering again replaces them",
             16,
             32,
         ),
@@ -1549,6 +1650,31 @@ tool_args! {
             0,
             1120,
         ),
+        availability: Option<String> = Spec::bytes(
+            "Optional peer availability ('available', 'busy', or 'away')",
+            1,
+            16,
+        ),
+        current_task_id: Option<String> = Spec::bytes(
+            "Optional task identifier currently owned by this peer",
+            1,
+            128,
+        ),
+        current_task_summary: Option<String> = Spec::bytes(
+            "Optional short summary of current task work",
+            1,
+            512,
+        ),
+        capabilities: Option<Vec<String>> = Spec::bytes_array(
+            "Optional capability tags ('idle_wake', 'ungated', 'gating:<label>', 'idle_wake_label:<label>', 'max_continuations:<n>')",
+            16,
+            128,
+        ),
+        workspace_paths: Option<Vec<String>> = Spec::bytes_array(
+            "Optional workspace repository paths hosted in this session",
+            32,
+            1024,
+        ),
     }
 }
 
@@ -1556,14 +1682,14 @@ tool_args! {
     pub(crate) struct AgentPeersArgs {
         repo_path: String = repo_spec(),
         provider: Option<String> = Spec::one_of(
-            "Optional provider filter ('claude', 'agy', 'antigravity', or 'codex')",
+            "Optional provider filter ('claude', 'agy', 'antigravity', 'codex', or 'cursor')",
             PEER_PROVIDERS,
         ),
         include_exited: Option<bool> = Spec::flag(
             "Also list what the default listing hides: exited non-resumable peers, dormant Antigravity IDE conversations (nobody is in them right now), and resumable sessions idle for over 24 hours. The default listing counts what it hid under discovery (exited_hidden, dormant_hidden, stale_resumable_hidden) (default false)",
         ),
-        capability: Option<String> = Spec::bytes(
-            "Optional capability filter: only peers that advertised this capability token through waylode_agent_register",
+        skill: Option<String> = Spec::bytes(
+            "Optional skill filter: only peers that advertised this skill token through waylode_agent_register",
             1,
             32,
         ),
@@ -1578,7 +1704,12 @@ fn agent_status_output_schema() -> Value {
         "properties": {
             "peer_id": { "type": "string" },
             "session_id": { "type": ["string", "null"] },
-            "read": { "type": "boolean" },
+            "read": { "type": "boolean", "description": "Read by this recipient: its receipt's read stamp, else the message's read_by" },
+            "read_at_ms": { "type": ["integer", "null"], "description": "When the receipt says it was read" },
+            "receipt": { "type": "boolean", "description": "Whether a delivery receipt exists for this message and recipient; false means delivery and read come from the message itself" },
+            "delivery_outcome": { "type": ["string", "null"], "description": "The delivery outcome the receipt recorded" },
+            "mailbox_deposited": { "type": ["boolean", "null"] },
+            "delivered_at_ms": { "type": ["integer", "null"] },
             "mailbox": {
                 "type": "string",
                 "enum": ["pending", "claimed", "absent", "expired", "no_session", "unavailable"]
@@ -1711,21 +1842,68 @@ tool_args! {
             1,
             32,
         ),
+        handoff_id: Option<String> = Spec::bytes(
+            "Optional structured work handoff identifier associated with this message",
+            1,
+            64,
+        ),
     }
 }
+
+const HANDOFF_ACTIONS: &[&str] = &[
+    "offer", "accept", "decline", "progress", "complete", "fail", "block", "cancel", "list",
+];
 
 tool_args! {
     pub(crate) struct AgentHandoffArgs {
         repo_path: String = repo_spec(),
-        from_peer: String = Spec::bytes("Sender peer or agent identifier handing the work off", 1, 128),
-        to_peer: String = Spec::bytes(
-            "Receiving peer selector (peer_id, provider_session_id, role, branch, or a bare provider when unambiguous). A single selector prefers a live peer over a dormant or resumable one. 'provider:<name>' fans out to every live peer of that provider except the sender (prefix only, live peers only, at most 32)",
+        action: Option<String> = Spec::one_of(
+            "What to do (default 'offer'). 'offer' hands work to one peer; the addressee 'accept's, 'decline's or reports 'progress'; the addressee ends it with 'complete' (a verified done), 'fail' or 'block' ('block' stays open and resumes with 'progress'); the offerer may 'cancel' while it is open; 'list' reads the handoff records",
+            HANDOFF_ACTIONS,
+        ),
+        handoff_id: Option<String> = Spec::bytes(
+            "The handoff to act on (required for every action but 'offer' and 'list'). On 'offer', an optional id (1-64 ASCII letters, digits, '-' or '_'; generated when omitted; an id is used once)",
+            1,
+            64,
+        ),
+        from_peer: Option<String> = Spec::bytes(
+            "Offering peer or agent identifier (required for 'offer'); on any other action, the acting peer when actor_peer is omitted",
             1,
             128,
         ),
-        title: String = Spec::bytes("One-line statement of the work being handed off", 1, 200),
+        to_peer: Option<String> = Spec::bytes(
+            "Receiving peer selector (required for 'offer'): peer_id, provider_session_id, role, branch, or a bare provider when unambiguous. A handoff goes to exactly one peer, and a single selector prefers a live peer over a dormant or resumable one; use waylode_agent_send to reach several",
+            1,
+            128,
+        ),
+        actor_peer: Option<String> = Spec::bytes(
+            "The peer acting on an existing handoff (accept, decline, progress, complete, fail, block, cancel). Defaults to from_peer, then peer",
+            1,
+            128,
+        ),
+        peer: Option<String> = Spec::bytes(
+            "On 'list', only handoffs this peer offered or was offered; on any other action, the acting peer when neither actor_peer nor from_peer is given",
+            1,
+            128,
+        ),
+        status: Option<String> = Spec::bytes(
+            "On 'list', only handoffs in this status (offered, accepted, declined, in_progress, blocked, completed, failed, cancelled)",
+            1,
+            32,
+        ),
+        title: Option<String> = Spec::bytes("One-line statement of the work being handed off (required for 'offer')", 1, 256),
+        summary: Option<String> = Spec::bytes(
+            "Detailed scope and context for the receiver ('offer'; the title when omitted). On complete, fail, block and cancel it is the result summary when result_summary is omitted",
+            1,
+            4096,
+        ),
         acceptance: Option<Vec<String>> = Spec::bytes_array(
-            "What the receiver must show for the work to count as done (required: at least one criterion)",
+            "What the receiver must show for the work to count as done (an agent's 'offer' needs at least one criterion)",
+            crate::engine::handoff::MAX_ACCEPTANCE,
+            crate::engine::handoff::MAX_ACCEPTANCE_BYTES,
+        ),
+        acceptance_criteria: Option<Vec<String>> = Spec::bytes_array(
+            "Alias of acceptance, kept for callers of the earlier handoff tool; pass one of the two",
             crate::engine::handoff::MAX_ACCEPTANCE,
             crate::engine::handoff::MAX_ACCEPTANCE_BYTES,
         ),
@@ -1734,8 +1912,12 @@ tool_args! {
             crate::engine::handoff::MAX_FILES,
             crate::engine::handoff::MAX_FILE_BYTES,
         ),
+        symbols: Option<Vec<String>> = Spec::bytes_array("Qualified symbols the work concerns", 64, 256),
         include_uncommitted: Option<bool> = Spec::flag(
             "Share the sender's tracked changes plus the named files as a commit under refs/waylode/handoffs/<handoff_id>, without touching the sender's index, worktree or branch (default false)",
+        ),
+        force_ignored: Option<bool> = Spec::flag(
+            "With include_uncommitted, also snapshot named files the repository's .gitignore ignores (default false: they are refused). It never overrides secret-like names (.env, keys, credentials): those are always refused",
         ),
         steps: Option<Vec<String>> = Spec::bytes_array(
             "Suggested steps for the receiver",
@@ -1747,15 +1929,36 @@ tool_args! {
             1,
             crate::engine::handoff::MAX_NOTES_BYTES,
         ),
+        verification_commands: Option<Vec<String>> = Spec::bytes_array(
+            "Commands the receiver can run to check the work",
+            16,
+            512,
+        ),
         task_id: Option<String> = Spec::bytes("Board task this handoff is for", 1, 128),
         branch: Option<String> = Spec::bytes("Branch the work belongs on", 1, 256),
-        handoff_id: Option<String> = Spec::bytes(
-            "Optional handoff id (1-64 ASCII letters, digits, '-' or '_'; generated when omitted). A handoff id is used once",
+        worktree_path: Option<String> = path_spec("Worktree the work is in; the offer reads the base commit there"),
+        base_commit: Option<String> = Spec::bytes(
+            "An optional check on 'offer': when given it must be the sender's HEAD (full or abbreviated commit id). The base a result is verified against is always HEAD at offer time",
+            1,
+            128,
+        ),
+        head_commit: Option<String> = Spec::bytes(
+            "The commit the work ends at: the full 40 or 64 digit id, required for 'complete'. Checked against the offer's base",
             1,
             64,
         ),
-        force_ignored: Option<bool> = Spec::flag(
-            "With include_uncommitted, also snapshot named files the repository's .gitignore ignores (default false: they are refused). It never overrides secret-like names (.env, keys, credentials): those are always refused",
+        result_summary: Option<String> = Spec::bytes(
+            "What was done or why it stopped (required for complete, fail and block)",
+            1,
+            crate::engine::handoff::MAX_SUMMARY_BYTES,
+        ),
+        evidence: Option<Vec<String>> = Spec::bytes_array(
+            "Commands run or checks made, one line each, for complete, fail and block",
+            crate::engine::handoff::MAX_EVIDENCE,
+            crate::engine::handoff::MAX_EVIDENCE_BYTES,
+        ),
+        transfer_claims: Option<bool> = Spec::flag(
+            "On 'offer', move the listed files' and symbols' claims from from_peer to to_peer when the handoff is accepted",
         ),
     }
 }
@@ -1901,6 +2104,21 @@ tool_args! {
         ),
         ack: Option<bool> = Spec::flag(
             "Acknowledge returned messages across agent_bus and agent_mailbox (default true: a wait consumes what it returns, since a non-acking wait would return the same message again; pass ack=false with since_seq and since_mailbox_ms to wait without consuming)",
+        ),
+        kinds: Option<Vec<String>> = Spec::bytes_array(
+            "Optional message kind filter (e.g. ['ask', 'handoff', 'reply'])",
+            16,
+            64,
+        ),
+        from_peer: Option<String> = Spec::bytes(
+            "Optional sender peer filter (peer_id, role, or session id)",
+            1,
+            128,
+        ),
+        reply_to: Option<String> = Spec::bytes(
+            "Optional parent msg_id filter matching replies on that thread",
+            1,
+            64,
         ),
         limit: Option<u32> = Spec::int("Maximum messages to return on wake (default 20)", 1, 256),
     }
@@ -2199,6 +2417,30 @@ tool_args! {
         repo_path: String = repo_spec(),
         commit: String = path_spec("Commit (SHA or any revision) to ask about"),
         base: Option<String> = path_spec("Base branch or revision it should have landed on (default HEAD)"),
+    }
+}
+
+tool_args! {
+    pub(crate) struct ClaimTransferArgs {
+        repo_path: String = repo_spec(),
+        from_peer: String = Spec::bytes("Current claim owner peer/agent identifier", 1, 128),
+        to_peer: String = Spec::bytes("Recipient peer/agent identifier", 1, 128),
+        files: Option<Vec<String>> = Spec::bytes_array("Repository-relative file paths to transfer", 64, 512),
+        symbols: Option<Vec<String>> = Spec::bytes_array("Symbol names to transfer", 64, 256),
+        worktree_path: Option<String> = path_spec("Optional destination worktree path for recipient lane"),
+    }
+}
+
+tool_args! {
+    struct CodeintelBlastArgs {
+        repo_path: String = repo_spec(),
+        since: Option<String> = path_spec("Optional base revision for diff range (defaults to working tree + staged changes when omitted)"),
+        at: Option<String> = path_spec("Optional commit or target revision for diff range"),
+        depth: Option<u32> = Spec::int(
+            "Maximum caller hop depth in code graph (default 3, max 10)",
+            1,
+            10,
+        ),
     }
 }
 
@@ -3223,7 +3465,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_spawn",
             "Spawn a scoped child terminal session",
-            "Ask the running Waylode (macOS) to spawn a scoped child terminal session (shell or coding agent) inside a trusted repository. Inside a Waylode PTY it authenticates via WAYLODE_SESSION_TOKEN (or legacy GITPULSE_SESSION_TOKEN); standalone MCP callers spawn under a caller-scoped mcp-<pid> identity (never touching user shells or another caller's children). To run another agent, prefer an agent launcher with prompt, mode, model and settings over launcher 'shell' with a hand-typed command line, then call waylode_terminal_wait: matched_reason 'needs_input' means that child is waiting on the user (tell them which tab). Allow rules in a settings file must match the exact command shapes your brief mandates ('git -C <path> log' is not matched by 'git log')",
+            "Spawn a scoped child terminal session (shell or coding agent) inside a trusted repository. Supports alias names, key=value labels, worktree isolation (isolate_worktree / worktree_branch), outlive_parent pools (pool_id + pool_token), and conversation resume. Inside a Waylode PTY it authenticates via WAYLODE_SESSION_TOKEN; standalone callers spawn under mcp-<pid>. When no desktop GUI window is running, falls back headlessly to waylode-ptyd",
             TerminalSpawnArgs::properties(),
             &TerminalSpawnArgs::required(),
             json!({
@@ -3237,7 +3479,16 @@ fn build_tools() -> Vec<Value> {
                     "split": { "type": "boolean" },
                     "baseline_seq": { "type": "integer", "minimum": 0 },
                     "gate_checked": { "type": "boolean" },
-                    "gate_notice": { "type": ["string", "null"] }
+                    "gate_notice": { "type": ["string", "null"] },
+                    "name": { "type": ["string", "null"] },
+                    "labels": { "type": "object" },
+                    "outlive_parent": { "type": "boolean" },
+                    "pool_id": { "type": ["string", "null"] },
+                    "pool_token": { "type": ["string", "null"] },
+                    "ledger_row_id": { "type": ["string", "null"] },
+                    "provider_session_id": { "type": ["string", "null"] },
+                    "load_warning": { "type": ["string", "null"] },
+                    "shared_cwd_warning": { "type": ["string", "null"] }
                 },
                 "required": [
                     "ok", "repo_path", "child_session_id", "launcher",
@@ -3347,14 +3598,15 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_terminal_wait",
             "Wait for a child terminal session event or screen pattern",
-            "Wait without busy-polling until a child session spawned by this parent matches a plain-text substring on its rendered screen, finishes an OSC 133 shell command, reports OSC 7501 idle/done/blocked/error, exposes a loopback dev server, exits, or reaches timeout_ms. A child blocked on an agent dialog (agy asking permission to run a command) ends the wait as matched_reason 'needs_input' with agent_prompt {kind, detail, since_ms}: it cannot continue until someone answers it, so tell the user rather than waiting again",
+            "Wait without busy-polling until a single child (child_session_id) or fan-in group (child_session_ids, mode 'any' | 'all' | 'ready') reaches boot readiness (wait_for_ready + quiesce_ms), matches a plain-text pattern, finishes an OSC 133 command, reports OSC 7501 status, stops on a permission prompt (matched_reason 'needs_input'), exposes a loopback dev server, exits, or reaches timeout_ms (default 10000, max 60000)",
             TerminalWaitArgs::properties(),
             &TerminalWaitArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
-                    "child_session_id": { "type": "string" },
+                    "child_session_id": { "type": ["string", "null"] },
+                    "mode": { "type": ["string", "null"] },
                     "matched": { "type": "boolean" },
                     "timed_out": { "type": "boolean" },
                     "matched_reason": { "type": "string" },
@@ -3365,12 +3617,21 @@ fn build_tools() -> Vec<Value> {
                     "last_exit_code": { "type": ["integer", "null"] },
                     "herdr_status": { "type": ["string", "null"] },
                     "dev_server_url": { "type": ["string", "null"] },
-                    "agent_prompt": agent_prompt_schema()
+                    "boot_ready": { "type": "boolean" },
+                    "agent_prompt": agent_prompt_schema(),
+                    "completed_child_session_id": { "type": ["string", "null"] },
+                    "completed_child_session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "pending_child_session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "results": { "type": "array" }
                 },
                 "required": [
-                    "ok", "child_session_id", "matched", "timed_out", "matched_reason",
-                    "event_seq", "ended", "exit_code", "command_running", "last_exit_code",
-                    "herdr_status", "dev_server_url"
+                    "ok", "matched", "timed_out", "matched_reason"
                 ]
             }),
         ),
@@ -3412,7 +3673,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_send",
             "Send gated input to a child terminal session",
-            "Write a plain-text command, prompt, or Ctrl-C/Ctrl-D interrupt to a child terminal session spawned by this parent. ANSI escape injection is refused and commands pass through the safety gate before reaching the PTY",
+            "Write a plain-text command, prompt, or named keystroke to a child terminal session spawned by this parent (accepts child session id or alias name). Uses bracketed-paste framing when ?2004h is active, refuses when waiting on human input or while a human is typing, and runs shell commands through the safety gate",
             TerminalSendArgs::properties(),
             &TerminalSendArgs::required(),
             json!({
@@ -3423,7 +3684,8 @@ fn build_tools() -> Vec<Value> {
                     "bytes_sent": { "type": "integer", "minimum": 1 },
                     "baseline_seq": { "type": "integer", "minimum": 0 },
                     "gate_checked": { "type": "boolean" },
-                    "gate_notice": { "type": ["string", "null"] }
+                    "gate_notice": { "type": ["string", "null"] },
+                    "bracketed_paste": { "type": "boolean" }
                 },
                 "required": [
                     "ok", "child_session_id", "bytes_sent", "baseline_seq", "gate_checked", "gate_notice"
@@ -3434,7 +3696,7 @@ fn build_tools() -> Vec<Value> {
         open_world(mutating_tool(
             "waylode_terminal_close",
             "Close an owned child or idle repo terminal session",
-            "Terminate a child terminal session spawned by this parent (or, with allow_repo_session: true, an idle non-caller terminal session in the same trusted repository), release its concurrency slot immediately, and close its pane in the Waylode window",
+            "Terminate a child terminal session spawned by this parent (accepts id or alias name, or with allow_repo_session: true, an idle non-caller terminal session in the same trusted repository), release its concurrency slot immediately, and close its pane in the Waylode window",
             TerminalCloseArgs::properties(),
             &TerminalCloseArgs::required(),
             json!({
@@ -3449,6 +3711,28 @@ fn build_tools() -> Vec<Value> {
             }),
             false,
         )),
+        mutating_tool(
+            "waylode_terminal_adopt_pool",
+            "Adopt an outlive_parent terminal worker pool",
+            "Transfer ownership of all terminal child sessions spawned under pool_id in this repository family to the calling parent session using its one-time pool_token capability secret",
+            TerminalAdoptPoolArgs::properties(),
+            &TerminalAdoptPoolArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "pool_id": { "type": "string" },
+                    "adopted_count": { "type": "integer", "minimum": 0 },
+                    "adopted_session_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    }
+                },
+                "required": ["ok", "repo_path", "pool_id", "adopted_count", "adopted_session_ids"]
+            }),
+            false,
+        ),
         tool(
             "waylode_worktree_inbox",
             "Read agent coordination inbox",
@@ -3566,7 +3850,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_kickoff_agent",
             "Kick off or delegate a task to another agent lane",
-            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a structured handoff thread, and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
+            "Delegate a task or decomposed subtask to another agent (claude, agy, or codex), provisioning or reusing an isolated worktree for the target branch by default (isolate_worktree: true), moving the board task to in_progress if present, registering pre-edit lane claims with the isolated worktree_path, posting a handoff-shaped message thread (no handoff record), and optionally launching an unattended terminal or managed run (default permission_mode: 'edit')",
             KickoffAgentArgs::properties(),
             &KickoffAgentArgs::required(),
             json!({
@@ -3655,7 +3939,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_register",
             "Register live peer agent identity and wake mode",
-            "Register or update a live coding agent session (claude, agy, or codex) in peers.json with role, wake_mode ('boundary' or 'auto'), and optional pre-edit lane claims",
+            "Register or update a live coding agent session (claude, agy, codex, or cursor) in peers.json with role, wake_mode ('boundary' or 'auto'), and optional pre-edit lane claims",
             AgentRegisterArgs::properties(),
             &AgentRegisterArgs::required(),
             json!({
@@ -3790,38 +4074,43 @@ fn build_tools() -> Vec<Value> {
         ),
         mutating_tool(
             "waylode_agent_handoff",
-            "Hand work to another agent with a base commit and optional uncommitted snapshot",
-            "Hand a piece of work to another peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid. The snapshot refuses secret-like names (.env, keys, credentials) and, unless force_ignored is set, files the repository ignores. The ref is deleted when a verified done or a cancelled result closes the handoff, and refs nobody answered for 14 days are swept whenever a new handoff is created",
+            "Offer, answer, move or list a work handoff to another agent",
+            "One tool for the whole life of a handoff (action: offer, accept, decline, progress, complete, fail, block, cancel, list; offer when omitted). An offer hands work to ONE peer as a typed, versioned envelope (title, acceptance criteria, files, steps, base_oid = the sender's HEAD) posted on thread handoff-<handoff_id> as kind 'handoff', delivered and woken exactly like waylode_agent_send, and recorded in lanes/handoffs.json. With include_uncommitted, the sender's tracked changes plus the named files are committed on top of HEAD under refs/waylode/handoffs/<handoff_id> without touching the sender's index, worktree or branch, and the envelope carries that ref and its oid. The snapshot refuses secret-like names (.env, keys, credentials) and, unless force_ignored is set, files the repository ignores. Only the addressee accepts, declines or reports progress; complete, fail, block and cancel are results, checked exactly like waylode_agent_result (a verified done needs a head_commit with commits_ahead > 0). The ref is deleted when a verified done or a cancelled result closes the handoff, and refs of handoffs no longer open and untouched for 14 days are swept whenever a new handoff is created",
             AgentHandoffArgs::properties(),
             &AgentHandoffArgs::required(),
             json!({
                 "type": "object",
                 "properties": {
                     "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "action": { "type": "string" },
+                    "total": { "type": "integer", "minimum": 0 },
+                    "handoff": { "type": ["object", "null"], "description": "The handoff record after the call" },
+                    "handoffs": { "type": "array", "description": "The records a 'list' matched" },
+                    "claim_transfer": { "type": ["object", "null"] },
+                    "record_note": { "type": ["string", "null"], "description": "Why the record did not move to the status a result reported, when it did not" },
                     "handoff_id": { "type": "string" },
                     "thread_key": { "type": "string" },
                     "base_oid": { "type": "string" },
                     "work_ref": { "type": ["string", "null"] },
                     "work_oid": { "type": ["string", "null"] },
-                    "repo_path": { "type": "string" },
+                    "commits_ahead": { "type": ["integer", "null"] },
+                    "verified": { "type": "boolean" },
+                    "reasons": { "type": "array" },
                     "liveness": { "type": "string" },
                     "auto_wake_suppressed": { "type": "boolean", "description": "True when the message is at or past its hop limit, so it never auto-wakes anyone" },
                     "replayed": { "type": "boolean" },
                     "hop": { "type": "integer", "minimum": 0 },
                     "max_hops": { "type": "integer", "minimum": 1 },
                     "truncated_in_mailbox": { "type": "boolean" },
-                    "broadcast": { "type": "boolean" },
-                    "delivered_count": { "type": "integer", "minimum": 0 },
-                    "failed_count": { "type": "integer", "minimum": 0 },
-                    "deliveries": { "type": "array" },
                     "envelope": { "type": "object" },
                     "msg_id": { "type": "string" },
                     "to_peer": { "type": "string" },
                     "delivery_outcome": { "type": "string", "description": DELIVERY_OUTCOME_DESCRIPTION },
                     "mailbox": { "type": "object" },
-                    "message": { "type": "object" }
+                    "message": { "type": ["object", "null"] }
                 },
-                "required": ["ok", "handoff_id", "thread_key", "base_oid", "envelope", "message"]
+                "required": ["ok", "repo_path", "action"]
             }),
             false,
         ),
@@ -3937,7 +4226,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_agent_wait",
             "Wait for incoming peer message with bounded kqueue notify",
-            "Block up to 45s (MAX_WAIT_CALLS = 4 concurrent slots) watching lanes/messages.json and agent_mailbox for an incoming peer reply, cross-acknowledging both stores on wake",
+            "Block up to 45s (MAX_WAIT_CALLS = 8 concurrent slots) watching lanes/messages.json and agent_mailbox for an incoming peer reply, cross-acknowledging both stores on wake",
             AgentWaitArgs::properties(),
             &AgentWaitArgs::required(),
             json!({
@@ -3975,6 +4264,36 @@ fn build_tools() -> Vec<Value> {
                     "ok", "repo_path", "for_peer", "timed_out", "waited_ms",
                     "effective_timeout_ms", "acked", "acked_count", "latest_seq",
                     "dropped_before_seq", "has_more", "messages"
+                ]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_claim_transfer",
+            "Atomically transfer file and symbol claims between peers",
+            "Move file and symbol claims from from_peer to to_peer across lanes/claims.json and file-claims.jsonl in a single atomic transition, returning dirty_files_warning when transferred paths hold uncommitted edits",
+            ClaimTransferArgs::properties(),
+            &ClaimTransferArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "repo_path": { "type": "string" },
+                    "from_peer": { "type": "string" },
+                    "to_peer": { "type": "string" },
+                    "transferred_files": { "type": "array", "items": { "type": "string" } },
+                    "transferred_symbols": { "type": "array", "items": { "type": "string" } },
+                    "from_worktree": { "type": ["string", "null"] },
+                    "to_worktree": { "type": ["string", "null"] },
+                    "dirty_files_warning": { "type": "array", "items": { "type": "string" } },
+                    "file_claims_updated": { "type": "integer", "minimum": 0 },
+                    "from_lane_remaining": { "type": ["object", "null"] },
+                    "to_lane": { "type": "object" }
+                },
+                "required": [
+                    "ok", "repo_path", "from_peer", "to_peer", "transferred_files",
+                    "transferred_symbols", "dirty_files_warning", "file_claims_updated",
+                    "to_lane"
                 ]
             }),
             false,
@@ -4494,6 +4813,33 @@ fn build_tools() -> Vec<Value> {
             }),
         ),
         tool(
+            "waylode_codeintel_blast",
+            "Change-set blast radius",
+            "Compute bounded forward blast radius over the devmap code graph for working-tree changes or a specified revision range, preserving unattributed ranges, affected tests, and completeness guarantees",
+            CodeintelBlastArgs::properties(),
+            &CodeintelBlastArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "response": codeintel_output(),
+                    "change": { "type": "string" },
+                    "complete": { "type": "boolean" },
+                    "seeds": { "type": "array" },
+                    "unattributed": { "type": "array" },
+                    "impacted": { "type": "array" },
+                    "files": { "type": "array" },
+                    "modules": { "type": "array" },
+                    "affected_tests": { "type": "array" },
+                    "owners": { "type": "array" },
+                    "scope": { "type": ["object", "null"] }
+                },
+                "required": [
+                    "response", "change", "complete", "seeds", "unattributed",
+                    "impacted", "files", "modules", "affected_tests", "owners", "scope"
+                ]
+            }),
+        ),
+        tool(
             "waylode_provenance",
             "Commit provenance",
             "Read Git-native verification notes and confidence decay for a commit. `distance` is how many commits the base has that the commit lacks (`rev-list --count <commit>..<base>`), so it is 0 for a commit AHEAD of the base as well as for the base tip: it says how far the base moved, not whether the commit is on it. Read `landed_on_base` / `on_base` (reachable from the base), `ahead`, `behind`, `merge_base` and `base_oid` for that; each is null with `base_relation_reason` when it could not be measured (unresolvable base, shallow clone), never false. `verified` is true only when a verification note is attached AND records a pass of the whole suite: a note recording a failure, a pass of the affected tests only (`passed-affected`) or an unrecognised verdict is `verified: false`, with the note still in `verification` (read `verification.verdict` for what it found). `confidence` is how much a recorded pass still counts (it decays with `distance`) and is null whenever `verified` is false, so a failed or unverified commit is never confident however fresh. A verification is keyed to the commit's sha and does not survive a rewrite: a rebased, amended or squashed commit is a new commit with no verification, even when `waylode_landed` finds its work on the base.",
@@ -4596,7 +4942,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (80 canonical tools by default: 69 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_handoff, waylode_agent_result, waylode_agent_inbox, waylode_agent_wait), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (83 canonical tools by default: 72 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -4964,13 +5310,48 @@ fn ask_app_to_orchestrate(
     {
         static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let profile = crate::browser::profile_dir()
-            .ok_or("GitPulse's profile directory is unknown (no HOME)")?;
-        let owner =
+            .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+        if let Some(owner) =
             crate::desktop::instance::reach_owner(&profile, std::time::Duration::from_secs(2))
-                .ok_or("GitPulse is not running, so there is no terminal orchestrator to reach")?;
-        let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let req_id = format!("mcp-{}-{seq}", std::process::id());
-        owner.orchestrate(&req_id, call)
+        {
+            let seq = NEXT_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let req_id = format!("mcp-{}-{seq}", std::process::id());
+            return owner.orchestrate(&req_id, call);
+        }
+        #[cfg(not(test))]
+        {
+            if matches!(
+                call,
+                crate::terminal::orchestrate::OrchestrateCall::OpenFile { .. }
+            ) {
+                return Err(
+                    "Waylode desktop window is not running, so the split-pane file viewer cannot open"
+                        .to_string(),
+                );
+            }
+            static HEADLESS_SESSIONS: std::sync::OnceLock<
+                Result<crate::terminal::TerminalSessions, String>,
+            > = std::sync::OnceLock::new();
+            let sessions = HEADLESS_SESSIONS.get_or_init(|| {
+                let s = crate::terminal::TerminalSessions::from_settings();
+                s.connect_host()?;
+                Ok(s)
+            });
+            let state = sessions.as_ref().map_err(Clone::clone)?;
+            let ui = crate::terminal::orchestrate::HeadlessOrchestrateUiSink;
+            let allow_shell_reads = crate::tool_config::agent_defaults().allows_agent_shell_reads();
+            crate::terminal::orchestrate::execute_with_shell_reads(
+                state,
+                &ui,
+                call,
+                allow_shell_reads,
+            )
+        }
+        #[cfg(test)]
+        {
+            let _ = call;
+            Err("Waylode is not running, so there is no terminal orchestrator to reach".to_string())
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -5850,6 +6231,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 a.branch.as_deref(),
             )
             .map_err(CommandError::into_message)?;
+            a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
             Ok(json!({
                 "ok": true,
                 "message": message
@@ -5881,8 +6263,26 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         }
         "waylode_terminal_spawn" => {
             let a: TerminalSpawnArgs = parse(name, arguments)?;
+            let labels = match a.labels {
+                Some(entries) => {
+                    let mut map = std::collections::BTreeMap::new();
+                    for entry in entries {
+                        let (k, v) = entry.split_once('=').ok_or_else(|| {
+                            format!("labels item {entry:?} must be formatted as 'key=value'")
+                        })?;
+                        map.insert(k.trim().to_owned(), v.trim().to_owned());
+                    }
+                    Some(map)
+                }
+                None => None,
+            };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            let has_agent = a.model.is_some()
+                || a.mode.is_some()
+                || a.settings.is_some()
+                || a.resume_conversation_id.is_some()
+                || a.resume_row_id.is_some();
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Spawn {
                 repo_path,
                 caller_session_id,
@@ -5896,13 +6296,19 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 split: a.split,
                 rows: a.rows.map(|r| r as u16),
                 cols: a.cols.map(|c| c as u16),
-                agent: (a.model.is_some() || a.mode.is_some() || a.settings.is_some()).then_some(
-                    crate::terminal::orchestrate::AgentLaunchOptions {
-                        model: a.model,
-                        mode: a.mode,
-                        settings: a.settings,
-                    },
-                ),
+                agent: has_agent.then_some(crate::terminal::orchestrate::AgentLaunchOptions {
+                    model: a.model,
+                    mode: a.mode,
+                    settings: a.settings,
+                    resume_conversation_id: a.resume_conversation_id,
+                    resume_row_id: a.resume_row_id,
+                }),
+                name: a.name,
+                labels,
+                outlive_parent: a.outlive_parent,
+                isolate_worktree: a.isolate_worktree,
+                worktree_branch: a.worktree_branch,
+                pool_id: a.pool_id,
             })
         }
         "waylode_terminal_exec" => {
@@ -5949,6 +6355,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 caller_token,
                 external_caller_id,
                 include_repo_shells: a.include_repo_shells,
+                label: a.label,
             })
         }
         "waylode_terminal_wait" => {
@@ -5961,6 +6368,10 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 caller_token,
                 external_caller_id,
                 child_session_id: a.child_session_id,
+                child_session_ids: a.child_session_ids,
+                mode: a.mode,
+                wait_for_ready: a.wait_for_ready,
+                quiesce_ms: a.quiesce_ms,
                 timeout_ms: a.timeout_ms,
                 pattern: a.pattern,
                 wait_for_idle: a.wait_for_idle,
@@ -5993,8 +6404,25 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 caller_token,
                 external_caller_id,
                 child_session_id: a.child_session_id,
-                input: a.input,
+                input: a.input.unwrap_or_default(),
                 append_newline: a.append_newline,
+                submit: a.submit,
+                key: a.key,
+                if_idle: a.if_idle,
+                allow_raw_multiline: a.allow_raw_multiline,
+            })
+        }
+        "waylode_terminal_adopt_pool" => {
+            let a: TerminalAdoptPoolArgs = parse(name, arguments)?;
+            let (repo_path, caller_session_id, caller_token, external_caller_id) =
+                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+            ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::AdoptPool {
+                repo_path,
+                caller_session_id,
+                caller_token,
+                external_caller_id,
+                pool_id: a.pool_id,
+                pool_token: a.pool_token,
             })
         }
         "waylode_terminal_close" => {
@@ -6103,6 +6531,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 a.branch.as_deref(),
             )
             .map_err(CommandError::into_message)?;
+            a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
             Ok(json!({
                 "ok": true,
                 "thread_key": a.thread_key,
@@ -6111,14 +6540,28 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         }
         "waylode_inbox_read" => {
             let a: InboxReadArgs = parse(name, arguments)?;
-            let mut threads = crate::engine::agent_bus::list_inbox_threads(
+            let mut threads = crate::engine::agent_bus::list_inbox_threads_filtered(
                 &a.repo_path,
-                a.agent_id.as_deref(),
-                a.status.as_deref(),
+                crate::engine::agent_bus::InboxThreadFilter {
+                    agent_id: a.agent_id.clone(),
+                    status: a.status.clone(),
+                    kind: a.kind.clone(),
+                    peer: a.peer.clone(),
+                    limit: None,
+                },
             )
             .map_err(CommandError::into_message)?;
             if let Some(ref tk) = a.thread_key {
                 threads.retain(|t| &t.thread_key == tk);
+            }
+            if a.unread_only.unwrap_or(false) {
+                let reader_filter = a.peer.as_deref().or(a.agent_id.as_deref());
+                threads.retain(|t| {
+                    t.messages.iter().any(|m| match reader_filter {
+                        Some(reader) => !m.read_by.iter().any(|r| r == reader),
+                        None => m.read_by.is_empty(),
+                    })
+                });
             }
             let lanes = crate::engine::agent_bus::list_lanes(&a.repo_path)
                 .map_err(CommandError::into_message)?;
@@ -6126,6 +6569,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             let cap = a.limit.map(|l| l as usize).unwrap_or(100);
             if threads.len() > cap {
                 threads.truncate(cap);
+            }
+            if a.include_messages == Some(false) {
+                for t in &mut threads {
+                    t.messages.clear();
+                }
             }
             Ok(json!({
                 "ok": true,
@@ -6167,6 +6615,29 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 &a.body,
             )
             .map_err(CommandError::into_message)?;
+            if message.to_agent.is_some() {
+                a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
+            } else {
+                a2a::notify_in_process_waiters();
+                if let Ok(threads) = crate::engine::agent_bus::list_inbox_threads(
+                    &a.repo_path,
+                    None,
+                    Some(&a.thread_key),
+                ) {
+                    if let Some(asker) = threads.into_iter().find_map(|t| {
+                        t.messages
+                            .into_iter()
+                            .find(|m| m.kind == "ask" && m.from_agent != a.from_agent)
+                            .map(|m| m.from_agent)
+                    }) {
+                        a2a::deliver_bus_message_to_selector_if_live(
+                            &a.repo_path,
+                            &asker,
+                            &message,
+                        );
+                    }
+                }
+            }
             Ok(json!({
                 "ok": true,
                 "thread_key": a.thread_key,
@@ -6367,7 +6838,8 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
 
             // A queued-offline spawn started nothing: say so, instead of letting a success
             // flag stand for a running agent.
-            let spawn = crate::engine::handoff::spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
+            let spawn =
+                crate::engine::handoff::spawn_report(a.spawn.is_some(), spawn_outcome.as_deref());
             let mut result = json!({
                 "ok": true,
                 "task_id": a.task_id,
@@ -6404,6 +6876,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_agent_peek" => a2a::handle_agent_peek(parse(name, arguments)?),
         "waylode_agent_status" => a2a::handle_agent_status(parse(name, arguments)?),
         "waylode_agent_wait" => a2a::handle_agent_wait(parse(name, arguments)?),
+        "waylode_claim_transfer" => a2a::handle_claim_transfer(parse(name, arguments)?),
         "waylode_worktree_radar" => {
             let a: RepoArgs = parse(name, arguments)?;
             let report = crate::engine::agent_bus::scan_parallel_agent_radar(&a.repo_path)
@@ -6521,6 +6994,15 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 &a.repo_path,
                 &a.symptom,
                 &a.since,
+                a.depth
+            )))
+        }
+        "waylode_codeintel_blast" => {
+            let a: CodeintelBlastArgs = parse(name, arguments)?;
+            Ok(json!(crate::codeintel::blast::blast_report(
+                &a.repo_path,
+                a.since.as_deref(),
+                a.at.as_deref(),
                 a.depth
             )))
         }
@@ -6731,44 +7213,43 @@ fn read_reconciled_board_view(repo_path: &str, task_id: Option<&str>) -> Value {
         matched_task_ids.insert(tid.to_string());
     }
     let repo_common = crate::harness::steward::canonical_common_dir(repo_path);
-    let runs: Vec<Value> = match store
-        .workbench_request("runs.list", &json!({ "limit": 50 }).to_string())
-    {
-        Ok(raw) => serde_json::from_str::<Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|run| {
-                if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
-                    let run_tid = run.get("task_id").and_then(Value::as_str).unwrap_or("");
-                    return run_tid == tid || matched_task_ids.contains(run_tid);
-                }
-                if let Some(run_tid) = run.get("task_id").and_then(Value::as_str) {
-                    if matched_task_ids.contains(run_tid) {
-                        return true;
+    let runs: Vec<Value> =
+        match store.workbench_request("runs.list", &json!({ "limit": 50 }).to_string()) {
+            Ok(raw) => serde_json::from_str::<Value>(&raw)
+                .ok()
+                .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|run| {
+                    if let Some(tid) = task_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        let run_tid = run.get("task_id").and_then(Value::as_str).unwrap_or("");
+                        return run_tid == tid || matched_task_ids.contains(run_tid);
                     }
+                    if let Some(run_tid) = run.get("task_id").and_then(Value::as_str) {
+                        if matched_task_ids.contains(run_tid) {
+                            return true;
+                        }
+                    }
+                    if let (Some(ref want), Some(cwd)) = (
+                        &repo_common,
+                        run.get("cwd")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        return crate::harness::steward::canonical_common_dir(cwd).as_ref()
+                            == Some(want);
+                    }
+                    false
+                })
+                .take(20)
+                .collect(),
+            Err(e) => {
+                if error.is_empty() {
+                    error = format!("runs.list failed: {e}");
                 }
-                if let (Some(ref want), Some(cwd)) = (
-                    &repo_common,
-                    run.get("cwd")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    return crate::harness::steward::canonical_common_dir(cwd).as_ref()
-                        == Some(want);
-                }
-                false
-            })
-            .take(20)
-            .collect(),
-        Err(e) => {
-            if error.is_empty() {
-                error = format!("runs.list failed: {e}");
+                Vec::new()
             }
-            Vec::new()
-        }
-    };
+        };
 
     json!({
         "available": true,
@@ -6796,32 +7277,30 @@ fn handle_host_load(a: HostLoadArgs) -> Result<Value, String> {
             .ok()
             .and_then(|v| v.as_str().map(str::to_string))
     });
-    let effective_sensor =
-        if st.governor.verdict.reason == crate::sysload::Reason::NotGoverned {
-            st.sensor.state
-        } else {
-            st.governor.verdict.sensor
-        };
+    let effective_sensor = if st.governor.verdict.reason == crate::sysload::Reason::NotGoverned {
+        st.sensor.state
+    } else {
+        st.governor.verdict.sensor
+    };
     let sensor_state = serde_json::to_value(effective_sensor)
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| "unknown".to_string());
-    let defer_background = !st.governor.verdict.admit
-        || st.governor.verdict.tier != crate::sysload::Tier::Clear;
+    let defer_background =
+        !st.governor.verdict.admit || st.governor.verdict.tier != crate::sysload::Tier::Clear;
     let base_workers: u32 = match st.profile.tier {
         crate::sysload::ProfileTier::Compact => 2,
         crate::sysload::ProfileTier::Standard => 4,
         crate::sysload::ProfileTier::Roomy => 8,
     };
-    let recommended_max_workers: u32 = if !st.governor.verdict.admit
-        || st.governor.verdict.tier == crate::sysload::Tier::Severe
-    {
-        0
-    } else if st.governor.verdict.tier == crate::sysload::Tier::Elevated {
-        (base_workers / 2).max(1)
-    } else {
-        base_workers
-    };
+    let recommended_max_workers: u32 =
+        if !st.governor.verdict.admit || st.governor.verdict.tier == crate::sysload::Tier::Severe {
+            0
+        } else if st.governor.verdict.tier == crate::sysload::Tier::Elevated {
+            (base_workers / 2).max(1)
+        } else {
+            base_workers
+        };
 
     let host = st.snapshot.as_ref().map(|s| &s.host);
     let level = host
@@ -6930,11 +7409,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         match a2a::reach_desktop_teardown(&repo_root, &op, None, caller_sid.as_deref()) {
             Some(Ok(reply)) => {
                 if let Some(arr) = reply["closed_terminals"].as_array() {
-                    closed_terminals.extend(
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string),
-                    );
+                    closed_terminals
+                        .extend(arr.iter().filter_map(Value::as_str).map(str::to_string));
                 }
                 if let Some(arr) = reply["skipped_terminals"].as_array() {
                     skipped_terminals.extend(arr.iter().cloned());
@@ -6961,12 +7437,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 } else {
                     "teardown:terminal"
                 };
-                match a2a::reach_desktop_teardown(
-                    &repo_root,
-                    op,
-                    Some(tid),
-                    caller_sid.as_deref(),
-                ) {
+                match a2a::reach_desktop_teardown(&repo_root, op, Some(tid), caller_sid.as_deref())
+                {
                     Some(Ok(_)) => closed_terminals.push(tid.to_string()),
                     Some(Err(err)) => errors.push(format!("terminal teardown {tid}: {err}")),
                     None => errors.push(format!(
@@ -6975,12 +7447,7 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
                 }
             }
         }
-        if let Some(rid) = a
-            .run_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(rid) = a.run_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             if !dry_run {
                 match a2a::reach_desktop_teardown(
                     &repo_root,
@@ -7046,8 +7513,8 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
 fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
-    let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
-        .map_err(CommandError::into_message)?;
+    let repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     let target = match a
         .target_branch
         .as_deref()
@@ -7067,10 +7534,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
     };
 
     let target_ref = format!("refs/heads/{target}");
-    let before_oid = crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let before_oid =
+        crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     let remove_worktrees = a.remove_worktrees.unwrap_or(false);
 
     let mut outcomes: Vec<Option<Value>> = vec![None; a.lanes.len()];
@@ -7376,10 +7844,11 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         .filter(|o| matches!(o["status"].as_str(), Some("landed" | "already_landed")))
         .count();
     let failed_count = final_outcomes.len().saturating_sub(landed_count);
-    let after_oid = crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
+    let after_oid =
+        crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", &target_ref])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
     Ok(json!({
         "ok": failed_count == 0,
@@ -7396,8 +7865,8 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
     use crate::engine::land_proposals as lp;
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
-    let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
-        .map_err(CommandError::into_message)?;
+    let repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
 
     match a.action.as_str() {
         "list" => {
@@ -7519,10 +7988,7 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                     .ok_or("action 'drop' requires ref_name or both branch and source_oid")?;
                 lp::proposal_ref_name(branch, oid).map_err(CommandError::into_message)?
             };
-            crate::harness::guard_command(
-                &a.repo_path,
-                &["git", "update-ref", "-d", &exact_ref],
-            )?;
+            crate::harness::guard_command(&a.repo_path, &["git", "update-ref", "-d", &exact_ref])?;
             let dropped =
                 lp::drop_proposal_by_ref(&repo, &exact_ref).map_err(CommandError::into_message)?;
             Ok(json!({
@@ -7537,8 +8003,8 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
-    let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
-        .map_err(CommandError::into_message)?;
+    let repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
@@ -7553,8 +8019,8 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
     for b in &locals {
         branch_tips.insert(b.name.clone(), b.tip_commit_id.clone());
     }
-    let raw_commits = crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None)
-        .unwrap_or_default();
+    let raw_commits =
+        crate::engine::GitReader::read_commit_history(&a.repo_path, 500, None).unwrap_or_default();
     let mut commit_parents = std::collections::HashMap::new();
     for c in raw_commits {
         commit_parents.insert(c.id, c.parent_ids);
@@ -7574,12 +8040,7 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
         &persisted_meta,
     );
 
-    if let Some(filter_branch) = a
-        .branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(filter_branch) = a.branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let mut keep: std::collections::HashSet<String> = std::collections::HashSet::new();
         keep.insert(filter_branch.to_string());
         for ancestor in
@@ -7621,12 +8082,10 @@ fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
 fn handle_stack_restack(a: StackRestackArgs) -> Result<Value, String> {
     crate::repository_trust::require(std::path::Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
-    let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
-        .map_err(CommandError::into_message)?;
-    crate::engine::git_writer::validate_ref_name(&a.branch)
-        .map_err(CommandError::into_message)?;
-    crate::engine::git_writer::validate_ref_name(&a.onto)
-        .map_err(CommandError::into_message)?;
+    let repo =
+        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+    crate::engine::git_writer::validate_ref_name(&a.branch).map_err(CommandError::into_message)?;
+    crate::engine::git_writer::validate_ref_name(&a.onto).map_err(CommandError::into_message)?;
 
     let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
     let _guard = repo_lock
@@ -7815,7 +8274,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         .to_string();
     let staged_paths: Vec<String> = crate::engine::git_cli::git_text(
         &family.worktree,
-        &["diff-tree", "--no-commit-id", "--name-only", "-r", &commit_sha],
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            &commit_sha,
+        ],
     )
     .ok()
     .map(|raw| {
@@ -8793,6 +9258,7 @@ mod tests {
                             | "waylode_terminal_open_file"
                             | "waylode_terminal_send"
                             | "waylode_terminal_close"
+                            | "waylode_terminal_adopt_pool"
                             | "waylode_session_teardown"
                             | "waylode_worktree_overlay_sync"
                             | "waylode_land_proposals"
@@ -8809,6 +9275,7 @@ mod tests {
                             | "waylode_agent_result"
                             | "waylode_agent_inbox"
                             | "waylode_agent_wait"
+                            | "waylode_claim_transfer"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -9643,7 +10110,6 @@ mod tests {
             "waylode_terminal_open_file",
             "one open-file split receipt, no list",
         ),
-        ("waylode_terminal_wait", "one child wait outcome, no list"),
         (
             "waylode_terminal_read",
             "one rendered screen snapshot, no list",
@@ -9700,10 +10166,16 @@ mod tests {
     /// terminal orchestration (macOS): elsewhere they answer "available on
     /// macOS only for now", so there is no list to probe. On macOS they are
     /// probed like any other, and off it the test checks that they do refuse.
-    const PROBED_ON_MACOS_ONLY: &[(&str, &str)] = &[(
-        "waylode_terminal_list",
-        "terminal orchestration is macOS only for now, so off macOS there is no children list",
-    )];
+    const PROBED_ON_MACOS_ONLY: &[(&str, &str)] = &[
+        (
+            "waylode_terminal_list",
+            "terminal orchestration is macOS only for now, so off macOS there is no children list",
+        ),
+        (
+            "waylode_terminal_adopt_pool",
+            "terminal orchestration is macOS only for now, so off macOS there is no adopted_session_ids list",
+        ),
+    ];
 
     /// Tools whose every answer is the desktop app's, reached over its mailbox,
     /// which carries browser sessions and terminal orchestration on macOS only
@@ -9712,7 +10184,7 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 9] {
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 10] {
         [
             (
                 "waylode_browser_open",
@@ -9743,6 +10215,10 @@ mod tests {
             (
                 "waylode_terminal_close",
                 json!({ "repo_path": repo, "child_session_id": "term-1-1" }),
+            ),
+            (
+                "waylode_terminal_adopt_pool",
+                json!({ "repo_path": repo, "pool_id": "pool-1", "pool_token": "tok_0123456789abcdef" }),
             ),
         ]
     }
@@ -9818,6 +10294,10 @@ mod tests {
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "waylode_terminal_wait",
+            "single-child wait probes populate results only in multi-child fan-in mode",
+        ),
     ];
 
     fn is_object_only_exempt(name: &str) -> bool {
@@ -10373,6 +10853,47 @@ mod tests {
                     .contains("MCP_EXEC_READY_88"),
                 "{exec_out}"
             );
+            let pooled_child = call_writer(
+                "waylode_terminal_spawn",
+                json!({
+                    "repo_path": wt_repo,
+                    "launcher": "shell",
+                    "title": "mcp-schema-pool-child",
+                    "split": false,
+                    "outlive_parent": true,
+                    "pool_id": "mcp-schema-pool",
+                    "caller_session_id": parent_id,
+                    "caller_token": parent_token,
+                }),
+                &mut validated,
+            )
+            .expect("waylode_terminal_spawn (pooled) succeeds");
+            let pooled_child_id = pooled_child["child_session_id"]
+                .as_str()
+                .expect("pooled child_session_id")
+                .to_string();
+            let pool_token = pooled_child["pool_token"]
+                .as_str()
+                .expect("pool_token")
+                .to_string();
+            let parent2_id = "term-99999-2";
+            let parent2_token = term_state
+                .orchestration
+                .register_test_parent(parent2_id, std::path::Path::new(&wt_repo));
+            let adopt_out = call_writer(
+                "waylode_terminal_adopt_pool",
+                json!({
+                    "repo_path": wt_repo,
+                    "pool_id": "mcp-schema-pool",
+                    "pool_token": pool_token,
+                    "caller_session_id": parent2_id,
+                    "caller_token": parent2_token,
+                }),
+                &mut validated,
+            )
+            .expect("waylode_terminal_adopt_pool succeeds");
+            assert_eq!(adopt_out["adopted_count"], 1, "{adopt_out}");
+
             call_writer(
                 "waylode_terminal_close",
                 json!({
@@ -10387,6 +10908,11 @@ mod tests {
             let _ = crate::terminal::kill_session(
                 &term_state,
                 &child_id,
+                crate::terminal::KillOrigin::Unspecified,
+            );
+            let _ = crate::terminal::kill_session(
+                &term_state,
+                &pooled_child_id,
                 crate::terminal::KillOrigin::Unspecified,
             );
             drop(owner);
@@ -10551,6 +11077,51 @@ mod tests {
                 "repo_path": wt_repo,
                 "peer_id": "99999999-9999-4999-8999-999999999999",
                 "release_lane": true,
+            }),
+            &mut validated,
+        );
+        // Exercise structured handoff offer + list (populates `handoffs` array) and
+        // atomic claim transfer (populates `transferred_files` array).
+        call_writer(
+            "waylode_agent_handoff",
+            json!({
+                "repo_path": wt_repo,
+                "action": "offer",
+                "from_peer": "claude:schema-lead",
+                "to_peer": "agy:schema-impl",
+                "title": "Schema handoff probe",
+                "summary": "Review README.md changes",
+                "files": ["README.md"],
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_agent_handoff",
+            json!({
+                "repo_path": wt_repo,
+                "action": "list",
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_worktree_claim",
+            json!({
+                "repo_path": wt_repo,
+                "agent_id": "claude:transfer-from",
+                "branch": "main",
+                "worktree_path": wt_repo,
+                "claimed_files": ["README.md"],
+            }),
+            &mut validated,
+        );
+        call_writer(
+            "waylode_claim_transfer",
+            json!({
+                "repo_path": wt_repo,
+                "from_peer": "claude:transfer-from",
+                "to_peer": "agy:transfer-to",
+                "files": ["README.md"],
+                "worktree_path": wt_repo,
             }),
             &mut validated,
         );
@@ -13902,7 +14473,10 @@ mod tests {
         match schema["type"].as_str() {
             Some("string") => match schema["enum"].as_array().and_then(|e| e.first()) {
                 Some(first) => first.clone(),
-                None => json!("x"),
+                None => {
+                    let min_len = schema["minLength"].as_u64().unwrap_or(1).max(1) as usize;
+                    json!("x".repeat(min_len))
+                }
             },
             Some("integer" | "number") => schema["minimum"].clone(),
             Some("boolean") => json!(false),
@@ -14112,7 +14686,13 @@ mod tests {
             "commits_ahead is returned, so it is declared"
         );
         let result_text = result["description"].as_str().expect("description");
-        for phrase in ["self-asserted", "addressee", "delegator", "commits_ahead > 0", "evidence"] {
+        for phrase in [
+            "self-asserted",
+            "addressee",
+            "delegator",
+            "commits_ahead > 0",
+            "evidence",
+        ] {
             assert!(result_text.contains(phrase), "{phrase}: {result_text}");
         }
         let handoff = find("waylode_agent_handoff");
@@ -14384,6 +14964,7 @@ mod tests {
             ("waylode_terminal_read", TerminalReadArgs),
             ("waylode_terminal_send", TerminalSendArgs),
             ("waylode_terminal_close", TerminalCloseArgs),
+            ("waylode_terminal_adopt_pool", TerminalAdoptPoolArgs),
             ("waylode_worktree_inbox", WorktreeInboxArgs),
             ("waylode_inbox_post", InboxPostArgs),
             ("waylode_inbox_read", InboxReadArgs),
@@ -14400,6 +14981,7 @@ mod tests {
             ("waylode_agent_inbox", AgentInboxArgs),
             ("waylode_agent_peek", AgentPeekArgs),
             ("waylode_agent_wait", AgentWaitArgs),
+            ("waylode_claim_transfer", ClaimTransferArgs),
             ("waylode_worktree_radar", RepoArgs),
             ("waylode_campaign_audit", CampaignAuditArgs),
             ("waylode_worktree_overlay_sync", WorktreeOverlaySyncArgs),
@@ -14417,6 +14999,7 @@ mod tests {
             ("waylode_codeintel_trace", CodeintelTraceArgs),
             ("waylode_codeintel_dead_symbols", BudgetArgs),
             ("waylode_codeintel_suspects", SuspectsArgs),
+            ("waylode_codeintel_blast", CodeintelBlastArgs),
             ("waylode_provenance", ProvenanceArgs),
             ("waylode_landed", LandedArgs),
             ("devmap_status", RepoArgs),
@@ -14532,6 +15115,7 @@ mod tests {
                 ("waylode_terminal_read", TerminalReadArgs),
                 ("waylode_terminal_send", TerminalSendArgs),
                 ("waylode_terminal_close", TerminalCloseArgs),
+                ("waylode_terminal_adopt_pool", TerminalAdoptPoolArgs),
                 ("waylode_worktree_inbox", WorktreeInboxArgs),
                 ("waylode_inbox_post", InboxPostArgs),
                 ("waylode_inbox_read", InboxReadArgs),
@@ -14548,6 +15132,7 @@ mod tests {
                 ("waylode_agent_inbox", AgentInboxArgs),
                 ("waylode_agent_peek", AgentPeekArgs),
                 ("waylode_agent_wait", AgentWaitArgs),
+                ("waylode_claim_transfer", ClaimTransferArgs),
                 ("waylode_worktree_radar", RepoArgs),
                 ("waylode_campaign_audit", CampaignAuditArgs),
                 ("waylode_worktree_overlay_sync", WorktreeOverlaySyncArgs),
@@ -14565,6 +15150,7 @@ mod tests {
                 ("waylode_codeintel_trace", CodeintelTraceArgs),
                 ("waylode_codeintel_dead_symbols", BudgetArgs),
                 ("waylode_codeintel_suspects", SuspectsArgs),
+                ("waylode_codeintel_blast", CodeintelBlastArgs),
                 ("waylode_provenance", ProvenanceArgs),
                 ("waylode_landed", LandedArgs),
                 ("devmap_status", RepoArgs),
@@ -16864,7 +17450,8 @@ mod deferral_retry_tests {
     fn task_view_reconciles_profile_board_tasks_alongside_dc_store() {
         let dir = crate::test_support::git_repo();
         let profile = tempfile::tempdir().expect("profile dir");
-        PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(profile.path().join("workbench.sqlite")));
+        PROFILE_OVERRIDE
+            .with(|cell| *cell.borrow_mut() = Some(profile.path().join("workbench.sqlite")));
         let repo = dir.path().to_str().unwrap().to_string();
 
         let added = handle_tool_call(
@@ -16885,7 +17472,9 @@ mod deferral_retry_tests {
         PROFILE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
         assert_eq!(view["board"]["available"], true, "{view}");
         assert_eq!(view["board"]["total"], 1, "{view}");
-        let tasks = view["board"]["tasks"].as_array().expect("board tasks array");
+        let tasks = view["board"]["tasks"]
+            .as_array()
+            .expect("board tasks array");
         assert_eq!(tasks.len(), 1);
     }
 
@@ -17061,7 +17650,11 @@ mod deferral_retry_tests {
         assert_eq!(normal_merge["ok"], true, "{normal_merge}");
         let backup_refs = crate::engine::git_cli::git_text(
             repo_p,
-            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/backups/"],
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/gitpulse/backups/",
+            ],
         )
         .expect("list backup refs");
         assert!(

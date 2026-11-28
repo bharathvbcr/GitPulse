@@ -115,8 +115,13 @@ pub const CLAIM_DEADLINE: Duration = Duration::from_secs(8);
 const RETRY: Duration = Duration::from_millis(50);
 
 /// What a launch that found GitPulse already running asks of it.
+///
+/// `TerminalOrchestrate` carries a whole [`OrchestrateCall`](crate::terminal::orchestrate::OrchestrateCall),
+/// which makes the enum large. A request is decoded once, handed to the owner's
+/// mailbox and consumed, so boxing it would only add an allocation per request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Open these repositories (Finder's "Open with", a dropped folder, a path
     /// on the command line), revealing the window on the way.
@@ -2175,17 +2180,26 @@ fn answer_orchestrate(
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
+    let abandonable = matches!(
+        call,
+        crate::terminal::orchestrate::OrchestrateCall::Wait { .. }
+            | crate::terminal::orchestrate::OrchestrateCall::Read { .. }
+            | crate::terminal::orchestrate::OrchestrateCall::List { .. }
+    );
     let outcome = if shared.closing.load(Ordering::Acquire) {
         Err("Waylode is quitting".to_string())
     } else if slot.is_none() {
         Err("terminal orchestration is busy".to_string())
+    } else if abandonable && crate::local_socket::peer_hung_up_silently(stream) {
+        return Err(ASKER_GONE.to_string());
     } else {
         match sink {
+            Some(sink) if abandonable => call_while_asker_stays(stream, || sink(call)),
             Some(sink) => sink(call),
             None => Err("terminal orchestration is not attached".to_string()),
         }
     };
-    let ack = match outcome {
+    let mut ack = match outcome {
         Ok(reply) => Ack {
             accepted: true,
             reason: None,
@@ -2194,6 +2208,32 @@ fn answer_orchestrate(
         },
         Err(reason) => Ack::refused(reason),
     };
+    let encoded = serde_json::to_vec(&ack).map_err(|error| error.to_string())?;
+    if encoded.len() >= MAX_FRAME {
+        if let Some(serde_json::Value::Object(map)) = ack.reply.as_mut() {
+            if let Some(serde_json::Value::String(text)) = map.get_mut("text") {
+                let excess = encoded.len().saturating_sub(MAX_FRAME) + 2048;
+                let keep = text.len().saturating_sub(excess);
+                let mut cut = text.len().saturating_sub(keep);
+                while cut < text.len() && !text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                *text = text[cut..].to_string();
+                map.insert("truncated".to_string(), serde_json::Value::Bool(true));
+                let reencoded = serde_json::to_vec(&ack).map_err(|error| error.to_string())?;
+                if reencoded.len() < MAX_FRAME {
+                    return write_frame(stream, &ack);
+                }
+            }
+        }
+        return write_frame(
+            stream,
+            &Ack::refused(format!(
+                "terminal orchestration: reply is {} bytes (limit {MAX_FRAME})",
+                encoded.len()
+            )),
+        );
+    }
     write_frame(stream, &ack)
 }
 

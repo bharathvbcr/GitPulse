@@ -398,23 +398,6 @@ export function matchSvgViewMode(
   return { mode: request.mode, nonce: request.nonce };
 }
 
-/** Consumes the pending mode request if it matches `(repo, path)` and has not expired. */
-export function consumeSvgViewMode(
-  repo: string | null | undefined,
-  path: string,
-  now: number = Date.now(),
-): SvgViewMode | null {
-  const current = get(pendingMode);
-  if (!current) return null;
-  if (now - current.at > SVG_MODE_TTL_MS) {
-    pendingMode.set(null);
-    return null;
-  }
-  if (!peekSvgViewModeMatch(current, repo, path, now)) return null;
-  pendingMode.set(null);
-  return current.mode;
-}
-
 /** Clears the pending mode request when it matches `(repo, path)` or has expired. */
 export function clearSvgViewModeIfMatches(
   repo: string | null | undefined,

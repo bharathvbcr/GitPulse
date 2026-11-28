@@ -43,6 +43,10 @@ export interface PillSession {
   splitSlot?: number | null;
   /** Urgent agent attention phrase (e.g. "Needs input", "Error"), or null. */
   attention?: string | null;
+  /** Option A parent PTY session id when spawned/granted as a child. */
+  parentSessionId?: string | null;
+  /** Optional parent-scoped alias assigned at spawn/grant time. */
+  childAlias?: string | null;
 }
 
 export interface PillSessionView extends PillSession {

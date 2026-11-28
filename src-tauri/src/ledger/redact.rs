@@ -158,10 +158,22 @@ static URL_TOKEN_USERINFO: OnceLock<Regex> = OnceLock::new();
 /// These three names have distinct header value grammars above. Every ordinary
 /// assignment uses the same credential-name owner as JSON fields and CLI flags,
 /// including vendor-prefixed suffixes.
+/// Specific `*_key` compound names that hold cryptographic/signing secrets
+/// (kept separate from `SECRET_FIELD_SUFFIXES` so benign names like `public_key`,
+/// `cache_key`, or `primary_key` remain unredacted).
+const SECRET_KEY_ASSIGNMENT_NAMES: [&str; 5] = [
+    "signing_key",
+    "encryption_key",
+    "master_key",
+    "jwt_key",
+    "secret_key",
+];
+
 fn credential_name_alternation() -> String {
     let mut names: Vec<String> = SECRET_FIELD_NAMES
         .iter()
         .chain(SECRET_FIELD_SUFFIXES.iter())
+        .chain(SECRET_KEY_ASSIGNMENT_NAMES.iter())
         .filter(|name| !matches!(**name, "authorization" | "cookie" | "set_cookie"))
         .map(|name| regex::escape(name).replace('_', "[_. -]?"))
         .collect();
@@ -893,7 +905,7 @@ mod reference {
     use super::{
         is_secret_field_name, json_array_end, redact_cli_array, redacted_assignment,
         redacted_authorization, redacted_embedded_assignment, SECRET_FIELD_NAMES,
-        SECRET_FIELD_SUFFIXES,
+        SECRET_FIELD_SUFFIXES, SECRET_KEY_ASSIGNMENT_NAMES,
     };
     use regex::{Captures, Regex};
     use std::collections::HashMap;
@@ -928,6 +940,7 @@ mod reference {
             let mut names: Vec<String> = SECRET_FIELD_NAMES
                 .iter()
                 .chain(SECRET_FIELD_SUFFIXES.iter())
+                .chain(SECRET_KEY_ASSIGNMENT_NAMES.iter())
                 .filter(|name| !matches!(**name, "authorization" | "cookie" | "set_cookie"))
                 .map(|name| regex::escape(name).replace('_', "[_. -]?"))
                 .collect();

@@ -182,7 +182,6 @@ fn build_hook_wrapper(hook_bin: &Path) -> String {
   it("scopes the rename to app copy and user docs", () => {
     expect(kindOf("src/lib/ui/formatError.ts")).toBe("ts");
     expect(kindOf("src/lib/ui/formatError.test.ts")).toBeNull();
-    expect(kindOf("src/lib/tools/agentConnect.ts")).toBeNull();
     expect(kindOf("src-tauri/src/mcp/mod.rs")).toBeNull();
     expect(kindOf("src-tauri/src/hooks/mod.rs")).toBeNull();
     expect(kindOf("src-tauri/src/desktop/tray.rs")).toBe("rust");

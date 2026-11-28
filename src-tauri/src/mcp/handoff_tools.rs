@@ -5,10 +5,10 @@
 //! module only checks trust, builds the arguments of `waylode_agent_send`, and calls its handler,
 //! so mailbox deposit, hop accounting and wake are the ones every other peer message gets.
 
-use super::{a2a, parse, AgentHandoffArgs, AgentResultArgs, AgentSendArgs};
-use crate::engine::agent_bus;
+use super::{a2a, parse, AgentHandoffArgs, AgentResultArgs, AgentSendArgs, HANDOFF_ACTIONS};
+use crate::engine::agent_bus::{self, HandoffStatus, MessageOrigin, WorkHandoffOffer};
 use crate::engine::handoff::{
-    self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, HANDOFF_KIND, RESULT_KIND,
+    self, HandoffEnvelope, OpenHandoff, ResultEnvelope, ResultStatus, RESULT_KIND,
 };
 use crate::ipc_error::CommandError;
 use crate::workbench::intake;
@@ -57,54 +57,121 @@ fn send(
     a2a::handle_agent_send(parse::<AgentSendArgs>("waylode_agent_send", &args)?)
 }
 
-pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String> {
-    gate(&a.repo_path, &a.from_peer)?;
-    let acceptance = a.acceptance.clone().unwrap_or_default();
-    if acceptance.iter().all(|c| c.trim().is_empty()) {
+/// What one offer needs, from the MCP tool or from the app's IPC command: one function builds the
+/// envelope, takes the snapshot, writes the record and the offer row, and delivers it.
+pub(crate) struct OfferParams {
+    pub repo_path: String,
+    pub origin: MessageOrigin,
+    pub from_peer: String,
+    pub to_peer: String,
+    pub title: String,
+    pub summary: Option<String>,
+    pub acceptance: Vec<String>,
+    pub files: Vec<String>,
+    pub symbols: Vec<String>,
+    pub steps: Vec<String>,
+    pub notes: Option<String>,
+    pub verification_commands: Vec<String>,
+    pub include_uncommitted: bool,
+    pub force_ignored: bool,
+    pub task_id: Option<String>,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub base_commit: Option<String>,
+    pub handoff_id: Option<String>,
+    pub transfer_claims: bool,
+}
+
+/// An offer that is on the bus and on the record.
+pub(crate) struct Offered {
+    pub record: agent_bus::AgentWorkHandoff,
+    pub message: agent_bus::AgentBusMessage,
+    pub envelope: HandoffEnvelope,
+    target: a2a::SendTarget,
+}
+
+/// Offers work to exactly one peer. In order: the checks that need nothing on disk (trust,
+/// sender, acceptance, one addressee, id, base), the 14-day sweep (sparing open handoffs), the
+/// snapshot ref, then one bus row plus the record under one lock
+/// ([`agent_bus::create_work_handoff`]); a failure after the snapshot drops the ref, so no
+/// snapshot is kept for a handoff nobody received. Delivery is [`offer_handoff`]'s: the app's
+/// command leaves it to the app.
+pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
+    crate::repository_trust::require(Path::new(&p.repo_path))
+        .map_err(CommandError::into_message)?;
+    let agent = p.origin == MessageOrigin::Agent;
+    if agent {
+        gate(&p.repo_path, &p.from_peer)?;
+        a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+    }
+    let acceptance: Vec<String> = p
+        .acceptance
+        .iter()
+        .filter(|c| !c.trim().is_empty())
+        .cloned()
+        .collect();
+    if agent && acceptance.is_empty() {
         return Err(
             "acceptance is required: give at least one criterion the receiver can check".into(),
         );
     }
-    let repo = Path::new(&a.repo_path);
-    let handoff_id = a.handoff_id.clone().unwrap_or_else(handoff::new_handoff_id);
+    let selector = p.to_peer.trim();
+    if selector.eq_ignore_ascii_case("all") || agent_bus::provider_class_of(selector).is_some() {
+        return Err(
+            "a handoff goes to one peer: name a peer_id, session id, role or branch (waylode_agent_send reaches several)"
+                .into(),
+        );
+    }
+    let target = a2a::resolve_send_target(&p.repo_path, selector)?;
+    let repo = Path::new(&p.repo_path);
+    let handoff_id = p.handoff_id.clone().unwrap_or_else(handoff::new_handoff_id);
     handoff::validate_handoff_id(&handoff_id)?;
     let base_oid = handoff::head_oid(repo)?;
-    // Snapshots nobody answered for two weeks are abandoned; sweeping here needs no thread.
+    if let Some(want) = p
+        .base_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+    {
+        if !base_oid.starts_with(&want.to_ascii_lowercase()) {
+            return Err(format!(
+                "base_commit {want} is not the sender's HEAD ({base_oid}); a result is verified against HEAD at offer time, so name it or leave base_commit out"
+            ));
+        }
+    }
+    // Snapshots of handoffs no longer open and untouched for two weeks are abandoned; sweeping
+    // here needs no thread. An unreadable record sweeps nothing.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
-    let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS);
-    let include = a.include_uncommitted.unwrap_or(false);
+    if let Ok(open) = agent_bus::open_handoff_ids(&p.repo_path) {
+        let _ = handoff::sweep_stale_work_refs(repo, now, handoff::WORK_REF_MAX_AGE_SECS, &open);
+    }
     let work_ref = handoff::work_ref_name(&handoff_id);
 
     let mut envelope = HandoffEnvelope {
         v: handoff::ENVELOPE_VERSION,
         handoff_id: handoff_id.clone(),
-        task_id: a.task_id.clone(),
-        title: a.title.clone(),
-        from_peer: a.from_peer.clone(),
-        to_peer: Some(a.to_peer.clone()),
-        repo_root: repo_root_of(&a.repo_path),
-        branch: a.branch.clone(),
+        task_id: p.task_id.clone(),
+        title: p.title.clone(),
+        from_peer: p.from_peer.clone(),
+        to_peer: Some(target.peer_id.clone()),
+        repo_root: repo_root_of(&p.repo_path),
+        branch: p.branch.clone(),
         base_oid: base_oid.clone(),
-        work_ref: include.then(|| work_ref.clone()),
-        work_oid: include.then(|| base_oid.clone()),
-        files: a.files.clone().unwrap_or_default(),
-        acceptance,
-        steps: a.steps.clone().unwrap_or_default(),
-        notes: a.notes.clone(),
+        work_ref: p.include_uncommitted.then(|| work_ref.clone()),
+        work_oid: p.include_uncommitted.then(|| base_oid.clone()),
+        files: p.files.clone(),
+        acceptance: acceptance.clone(),
+        steps: p.steps.clone(),
+        notes: p.notes.clone(),
     };
     // Validated and sized with a stand-in work_oid, before any snapshot or ref exists.
     envelope.to_body()?;
 
-    let snapshot = if include {
-        crate::harness::guard_command(&a.repo_path, &["git", "update-ref", &work_ref, &base_oid])?;
-        let snap = handoff::snapshot_work(
-            repo,
-            &handoff_id,
-            &envelope.files,
-            a.force_ignored.unwrap_or(false),
-        )?;
+    let snapshot = if p.include_uncommitted {
+        crate::harness::guard_command(&p.repo_path, &["git", "update-ref", &work_ref, &base_oid])?;
+        let snap = handoff::snapshot_work(repo, &handoff_id, &envelope.files, p.force_ignored)?;
         envelope.base_oid = snap.base_oid.clone();
         envelope.work_ref = Some(snap.work_ref.clone());
         envelope.work_oid = Some(snap.work_oid.clone());
@@ -112,60 +179,348 @@ pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String>
     } else {
         None
     };
-    let posted = envelope
-        .to_body()
-        .and_then(|body| {
-            send(
-                &a.repo_path,
-                &a.from_peer,
-                &a.to_peer,
-                &body,
-                HANDOFF_KIND,
-                &handoff::thread_key(&handoff_id),
-                Some(&handoff_id),
-                None,
-            )
-        })
-        .inspect_err(|_| {
-            if snapshot.is_some() {
-                handoff::drop_work_ref(repo, &handoff_id);
-            }
-        })?;
+    let (record, message) = agent_bus::create_work_handoff(
+        &p.repo_path,
+        p.origin,
+        WorkHandoffOffer {
+            handoff_id: Some(handoff_id.clone()),
+            title: p.title.clone(),
+            summary: p.summary.clone().unwrap_or_else(|| p.title.clone()),
+            from_peer: p.from_peer.clone(),
+            to_peer: target.peer_id.clone(),
+            worktree_path: p.worktree_path.clone(),
+            branch: p.branch.clone(),
+            base_commit: None,
+            head_commit: None,
+            files: envelope.files.clone(),
+            symbols: p.symbols.clone(),
+            acceptance,
+            verification_commands: p.verification_commands.clone(),
+            steps: envelope.steps.clone(),
+            notes: envelope.notes.clone(),
+            base_oid: Some(envelope.base_oid.clone()),
+            work_ref: envelope.work_ref.clone(),
+            work_oid: envelope.work_oid.clone(),
+            repo_root: Some(envelope.repo_root.clone()),
+            task_id: p.task_id.clone(),
+            transfer_claims: p.transfer_claims,
+            expires_at_ms: None,
+        },
+    )
+    .map_err(CommandError::into_message)
+    .inspect_err(|_| {
+        if snapshot.is_some() {
+            handoff::drop_work_ref(repo, &handoff_id);
+        }
+    })?;
+    a2a::notify_in_process_waiters();
+    Ok(Offered {
+        record,
+        message,
+        envelope,
+        target,
+    })
+}
 
-    let mut out = posted;
-    out["handoff_id"] = json!(handoff_id);
-    out["thread_key"] = json!(handoff::thread_key(&handoff_id));
+/// [`record_offer`], then the offer is delivered and woken like a send.
+pub(crate) fn offer_handoff(p: OfferParams) -> Result<Value, String> {
+    let offered = record_offer(&p)?;
+    let mut out = a2a::deliver_existing_bus_message_to_target(
+        &p.repo_path,
+        &repo_root_of(&p.repo_path),
+        &offered.target,
+        &offered.message,
+        offered.message.hop.unwrap_or(1),
+        offered
+            .message
+            .max_hops
+            .unwrap_or(agent_bus::DEFAULT_MAX_HOPS),
+    );
+    let envelope = &offered.envelope;
+    out["ok"] = json!(true);
+    out["repo_path"] = json!(p.repo_path);
+    out["action"] = json!("offer");
+    out["total"] = json!(1);
+    out["handoff"] = serde_json::to_value(&offered.record).map_err(|e| e.to_string())?;
+    out["handoff_id"] = json!(envelope.handoff_id);
+    out["thread_key"] = json!(handoff::thread_key(&envelope.handoff_id));
     out["base_oid"] = json!(envelope.base_oid);
     out["work_ref"] = json!(envelope.work_ref);
     out["work_oid"] = json!(envelope.work_oid);
-    out["envelope"] = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
+    out["envelope"] = serde_json::to_value(envelope).map_err(|e| e.to_string())?;
     Ok(out)
 }
 
+fn required_text(value: &Option<String>, what: &str, action: &str) -> Result<String, String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| format!("{what} is required when action='{action}'"))
+}
+
+/// `waylode_agent_handoff`: one tool for a handoff's whole life. Each action validates what it
+/// needs here; the work is [`offer_handoff`], the engine's transitions, [`report_result`] (the
+/// path `waylode_agent_result` takes too) and the record listing.
+pub(super) fn handle_agent_handoff(a: AgentHandoffArgs) -> Result<Value, String> {
+    let action = a
+        .action
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "offer".to_string());
+    match action.as_str() {
+        "offer" => {
+            if a.acceptance.is_some() && a.acceptance_criteria.is_some() {
+                return Err("pass acceptance or its alias acceptance_criteria, not both".into());
+            }
+            offer_handoff(OfferParams {
+                from_peer: required_text(&a.from_peer, "from_peer", "offer")?,
+                to_peer: required_text(&a.to_peer, "to_peer", "offer")?,
+                title: required_text(&a.title, "title", "offer")?,
+                origin: MessageOrigin::Agent,
+                summary: a.summary.clone(),
+                acceptance: a
+                    .acceptance
+                    .clone()
+                    .or(a.acceptance_criteria.clone())
+                    .unwrap_or_default(),
+                files: a.files.clone().unwrap_or_default(),
+                symbols: a.symbols.clone().unwrap_or_default(),
+                steps: a.steps.clone().unwrap_or_default(),
+                notes: a.notes.clone(),
+                verification_commands: a.verification_commands.clone().unwrap_or_default(),
+                include_uncommitted: a.include_uncommitted.unwrap_or(false),
+                force_ignored: a.force_ignored.unwrap_or(false),
+                task_id: a.task_id.clone(),
+                branch: a.branch.clone(),
+                worktree_path: a.worktree_path.clone(),
+                base_commit: a.base_commit.clone(),
+                handoff_id: a.handoff_id.clone(),
+                transfer_claims: a.transfer_claims.unwrap_or(false),
+                repo_path: a.repo_path.clone(),
+            })
+        }
+        "list" => list_handoffs(&a),
+        "accept" | "decline" | "progress" => move_handoff(&a, &action),
+        "complete" | "fail" | "block" | "cancel" => close_handoff(&a, &action),
+        other => Err(format!(
+            "unknown action '{other}'; expected one of {}",
+            HANDOFF_ACTIONS.join(", ")
+        )),
+    }
+}
+
+fn open_repo(repo_path: &str) -> Result<(), String> {
+    crate::repository_trust::require(Path::new(repo_path)).map_err(CommandError::into_message)?;
+    crate::harness::guard_command(repo_path, &["git", "worktree", "list"])?;
+    Ok(())
+}
+
+fn list_handoffs(a: &AgentHandoffArgs) -> Result<Value, String> {
+    open_repo(&a.repo_path)?;
+    let status = a
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "all")
+        .map(HandoffStatus::parse)
+        .transpose()
+        .map_err(CommandError::into_message)?;
+    let handoffs = agent_bus::list_work_handoffs(&a.repo_path, a.peer.as_deref(), status)
+        .map_err(CommandError::into_message)?;
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "action": "list",
+        "total": handoffs.len(),
+        "handoffs": handoffs,
+    }))
+}
+
+/// The peer acting on an existing handoff: actor_peer, else from_peer, else peer.
+fn actor_of(a: &AgentHandoffArgs, action: &str) -> Result<String, String> {
+    [&a.actor_peer, &a.from_peer, &a.peer]
+        .into_iter()
+        .find_map(|v| v.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .ok_or_else(|| format!("actor_peer is required when action='{action}'"))
+}
+
+/// accept, decline, progress: the addressee only, through the engine's transition (which
+/// checks that, and moves the claims of an accepted handoff that asked for it).
+fn move_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
+    open_repo(&a.repo_path)?;
+    let id = required_text(&a.handoff_id, "handoff_id", action)?;
+    let actor = actor_of(a, action)?;
+    agent_bus::require_agent_sender(&actor).map_err(CommandError::into_message)?;
+    a2a::require_caller_is(&a.repo_path, &actor)?;
+    let next = match action {
+        "accept" => HandoffStatus::Accepted,
+        "decline" => HandoffStatus::Declined,
+        _ => HandoffStatus::InProgress,
+    };
+    let (record, message) = agent_bus::transition_work_handoff(
+        &a.repo_path,
+        MessageOrigin::Agent,
+        &actor,
+        &id,
+        next,
+        a.result_summary.as_deref().or(a.summary.as_deref()),
+        a.head_commit.as_deref(),
+    )
+    .map_err(CommandError::into_message)?;
+    a2a::deliver_bus_message_to_peer_if_live(&a.repo_path, &message);
+    let claim_transfer = if next == HandoffStatus::Accepted
+        && (!record.files.is_empty() || !record.symbols.is_empty())
+    {
+        if record.transfer_claims {
+            // The transition moved them under its own lock.
+            Some(json!({
+                "ok": true,
+                "from_peer": record.from_peer,
+                "to_peer": record.to_peer,
+                "transferred_files": record.files,
+                "transferred_symbols": record.symbols,
+                "dirty_files_warning": record.dirty_files_warning,
+            }))
+        } else if a.transfer_claims == Some(true) {
+            let moved = agent_bus::execute_claim_transfer(agent_bus::ClaimTransferRequest {
+                repo_path: a.repo_path.clone(),
+                from_peer: record.from_peer.clone(),
+                to_peer: record.to_peer.clone(),
+                files: record.files.clone(),
+                symbols: record.symbols.clone(),
+                worktree_path: a
+                    .worktree_path
+                    .clone()
+                    .or_else(|| record.worktree_path.clone()),
+            })
+            .map_err(CommandError::into_message)?;
+            Some(json!(moved))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(json!({
+        "ok": true,
+        "repo_path": a.repo_path,
+        "action": action,
+        "total": 1,
+        "handoff": record,
+        "message": message,
+        "claim_transfer": claim_transfer,
+    }))
+}
+
+/// complete, fail, block, cancel are results: they go through [`report_result`] like
+/// `waylode_agent_result`, so there is one verification and one record update.
+fn close_handoff(a: &AgentHandoffArgs, action: &str) -> Result<Value, String> {
+    let id = required_text(&a.handoff_id, "handoff_id", action)?;
+    let actor = actor_of(a, action)?;
+    let (status, needs_summary) = match action {
+        "complete" => (ResultStatus::Done, true),
+        "fail" => (ResultStatus::Failed, true),
+        "block" => (ResultStatus::Blocked, true),
+        _ => (ResultStatus::Cancelled, false),
+    };
+    let summary = a
+        .result_summary
+        .clone()
+        .or_else(|| a.summary.clone())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let summary = match summary {
+        Some(summary) => summary,
+        None if needs_summary => {
+            return Err(format!("result_summary is required when action='{action}'"));
+        }
+        None => "Cancelled.".to_string(),
+    };
+    let mut out = report_result(ResultParams {
+        repo_path: a.repo_path.clone(),
+        from_peer: actor,
+        handoff_id: id,
+        status,
+        head_oid: a.head_commit.clone(),
+        branch: a.branch.clone(),
+        summary,
+        evidence: a.evidence.clone().unwrap_or_default(),
+    })?;
+    out["action"] = json!(action);
+    out["total"] = json!(1);
+    Ok(out)
+}
+
+/// A result, from `waylode_agent_result` or a closing action of `waylode_agent_handoff`.
+pub(crate) struct ResultParams {
+    pub repo_path: String,
+    pub from_peer: String,
+    pub handoff_id: String,
+    pub status: ResultStatus,
+    pub head_oid: Option<String>,
+    pub branch: Option<String>,
+    pub summary: String,
+    pub evidence: Vec<String>,
+}
+
 pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
-    gate(&a.repo_path, &a.from_peer)?;
-    handoff::validate_handoff_id(&a.handoff_id)?;
-    let status = ResultStatus::parse(&a.status)?;
+    report_result(ResultParams {
+        status: ResultStatus::parse(&a.status)?,
+        repo_path: a.repo_path,
+        from_peer: a.from_peer,
+        handoff_id: a.handoff_id,
+        head_oid: a.head_oid,
+        branch: a.branch,
+        summary: a.summary,
+        evidence: a.evidence.unwrap_or_default(),
+    })
+}
+
+/// The one way a handoff's addressee ends it, or its offerer cancels it. The row is checked
+/// before anything is posted (authority from the stored offer, the head against the stored
+/// base, the done gate); the result row is posted through `waylode_agent_send`; the handoff's
+/// record then moves to the status the result reports (a record already past it stays, and
+/// `record_note` says so); a verified done or a cancellation drops the snapshot ref.
+pub(crate) fn report_result(p: ResultParams) -> Result<Value, String> {
+    gate(&p.repo_path, &p.from_peer)?;
+    a2a::require_caller_is(&p.repo_path, &p.from_peer)?;
+    handoff::validate_handoff_id(&p.handoff_id)?;
+    let status = p.status;
     let envelope = ResultEnvelope {
         v: handoff::ENVELOPE_VERSION,
-        handoff_id: a.handoff_id.clone(),
+        handoff_id: p.handoff_id.clone(),
         status,
-        head_oid: a.head_oid.clone(),
-        branch: a.branch.clone(),
-        summary: a.summary.clone(),
-        evidence: a.evidence.clone().unwrap_or_default(),
+        head_oid: p.head_oid.clone(),
+        branch: p.branch.clone(),
+        summary: p.summary.clone(),
+        evidence: p.evidence.clone(),
     };
     envelope.to_body()?;
 
-    let ask = handoff::find_handoff_message(&a.repo_path, &a.handoff_id)?.ok_or_else(|| {
+    let ask = handoff::find_handoff_message(&p.repo_path, &p.handoff_id)?.ok_or_else(|| {
         format!(
             "no handoff {} is on the bus (it may have been evicted); a result needs the handoff it answers",
-            a.handoff_id
+            p.handoff_id
         )
     })?;
     // Who may answer comes from the stored row (from_peer is self-asserted on this bus).
-    let recipient = handoff::authorize_result(&ask, &a.from_peer, status)?;
-    let repo = Path::new(&a.repo_path);
+    let recipient = handoff::authorize_result(&ask, &p.from_peer, status)?;
+    if status == ResultStatus::Cancelled && ask.to_agent.as_deref() != Some(p.from_peer.trim()) {
+        // The offerer is cancelling: it may only while the handoff is open.
+        if let Ok(Some(record)) = agent_bus::get_work_handoff(&p.repo_path, &p.handoff_id) {
+            if !record.status.is_open() {
+                return Err(format!(
+                    "the offerer may cancel a handoff only while it is open; this one is {}",
+                    record.status.as_str()
+                ));
+            }
+        }
+    }
+    let repo = Path::new(&p.repo_path);
     // The base is read from the stored handoff row, never from the result.
     let base = handoff::base_oid_from_body(&ask.body);
     let shared_work = handoff::had_work_ref(&ask.body);
@@ -207,12 +562,12 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
     }
 
     let opening = OpenHandoff {
-        thread_key: handoff::thread_key(&a.handoff_id),
+        thread_key: handoff::thread_key(&p.handoff_id),
         ask: ask.clone(),
     };
     let sent = send(
-        &a.repo_path,
-        &a.from_peer,
+        &p.repo_path,
+        &p.from_peer,
         &recipient,
         &envelope.to_body()?,
         RESULT_KIND,
@@ -220,18 +575,57 @@ pub(super) fn handle_agent_result(a: AgentResultArgs) -> Result<Value, String> {
         None,
         Some(&opening.reply_id()),
     )?;
-    // The result is recorded: a verified done or a cancellation ends the handoff, and its
-    // snapshot ref has nothing left to keep. A blocked or failed one may be retried.
-    if (status == ResultStatus::Done && verified) || status == ResultStatus::Cancelled {
-        handoff::drop_work_ref(repo, &a.handoff_id);
-    }
+    // The record follows the result row; a record that cannot be written is reported, never
+    // allowed to undo a row that is already on the bus.
+    let recorded = agent_bus::record_handoff_result(
+        &p.repo_path,
+        &p.handoff_id,
+        handoff_status_of(status),
+        Some(&envelope.summary),
+        envelope.head_oid.as_deref(),
+        agent_bus::ResultCheck {
+            verified,
+            commits_ahead,
+        },
+    );
+    // Recording an ended handoff released its snapshot ref (`agent_bus::record_handoff_result`
+    // owns that for every way a handoff ends); a blocked one keeps it and may resume.
     let mut out = sent;
-    out["handoff_id"] = json!(a.handoff_id);
+    out["ok"] = json!(true);
+    out["repo_path"] = json!(p.repo_path);
+    out["handoff_id"] = json!(p.handoff_id);
     out["commits_ahead"] = json!(commits_ahead);
     out["verified"] = json!(verified);
     out["reasons"] = json!(reasons);
+    match recorded {
+        Ok(Some(done)) => {
+            out["handoff"] = serde_json::to_value(&done.handoff).map_err(|e| e.to_string())?;
+            out["record_note"] = json!(done.note);
+        }
+        Ok(None) => {
+            out["handoff"] = Value::Null;
+            out["record_note"] = json!("no handoff record exists for this id (a kickoff row)");
+        }
+        Err(error) => {
+            out["handoff"] = Value::Null;
+            out["record_note"] = json!(format!(
+                "the record could not be updated: {}",
+                error.into_message()
+            ));
+        }
+    }
     out["envelope"] = serde_json::to_value(&envelope).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// The record status a result reports.
+pub(crate) fn handoff_status_of(status: ResultStatus) -> HandoffStatus {
+    match status {
+        ResultStatus::Done => HandoffStatus::Completed,
+        ResultStatus::Blocked => HandoffStatus::Blocked,
+        ResultStatus::Failed => HandoffStatus::Failed,
+        ResultStatus::Cancelled => HandoffStatus::Cancelled,
+    }
 }
 
 /// The body `waylode_kickoff_agent` posts, and the base commit it carries. The envelope fields
@@ -384,9 +778,16 @@ pub(super) fn notify_delegator(
     } else {
         format!("Task {task_ref} was handed to a person for review.")
     };
+    let mut recorded_check = agent_bus::ResultCheck::default();
     if let (Some(head), Some(base)) = (&head, handoff::base_oid_from_body(&ask.ask.body)) {
         match handoff::verify_descends(Path::new(&work_dir), &base, head) {
-            Ok(check) if check.verified => evidence.extend(check.reasons),
+            Ok(check) if check.verified => {
+                recorded_check = agent_bus::ResultCheck {
+                    verified: true,
+                    commits_ahead: check.commits_ahead,
+                };
+                evidence.extend(check.reasons);
+            }
             Ok(check) => {
                 if status == ResultStatus::Done {
                     status = ResultStatus::Blocked;
@@ -427,6 +828,17 @@ pub(super) fn notify_delegator(
             Some(&ask.reply_id()),
         )
     });
+    if sent.is_ok() {
+        // The record follows the result row, as it does for a result the worker reports itself.
+        let _ = agent_bus::record_handoff_result(
+            repo_path,
+            &ask.handoff_id(),
+            handoff_status_of(status),
+            Some(&envelope.summary),
+            envelope.head_oid.as_deref(),
+            recorded_check,
+        );
+    }
     match sent {
         Ok(delivery) => Some(json!({
             "notified": true,

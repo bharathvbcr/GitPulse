@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -460,7 +460,24 @@ pub struct HostClient {
     inner: Arc<Inner>,
 }
 
+/// A handle that does not keep the host connection open: the connection closes
+/// when the last [`HostClient`] goes, however many of these remain. For a
+/// callback stored where the client itself is reachable (the orchestration
+/// registry), which would otherwise hold its owner open for ever.
+#[derive(Clone)]
+pub(crate) struct WeakHostClient(std::sync::Weak<Inner>);
+
+impl WeakHostClient {
+    pub(crate) fn upgrade(&self) -> Option<HostClient> {
+        self.0.upgrade().map(|inner| HostClient { inner })
+    }
+}
+
 impl HostClient {
+    pub(crate) fn downgrade(&self) -> WeakHostClient {
+        WeakHostClient(Arc::downgrade(&self.inner))
+    }
+
     pub fn new(config: HostConfig) -> Self {
         Self::with_shared_state(config, Arc::default(), Arc::default())
     }
@@ -615,8 +632,12 @@ impl HostClient {
         let after: Vec<_> = before
             .into_iter()
             .filter_map(|report| {
+                let dir = report
+                    .socket
+                    .parent()
+                    .unwrap_or(&self.inner.config.dir);
                 let status = report.status.after_rescan(super::legacy::inspect(
-                    &self.inner.config.dir,
+                    dir,
                     report.protocol,
                 ))?;
                 Some(super::legacy::LegacyHostReport { status, ..report })
@@ -634,7 +655,8 @@ impl HostClient {
         protocol: u32,
         session: &str,
     ) -> Result<(), super::legacy::LegacyError> {
-        super::legacy::LegacyHost::connect(&self.inner.config.dir, protocol)?.kill(session)
+        let dir = self.legacy_dir_for(protocol);
+        super::legacy::LegacyHost::connect(&dir, protocol)?.kill(session)
     }
 
     /// The newest `max_bytes` of `session`'s saved output on the host of the
@@ -646,8 +668,17 @@ impl HostClient {
         max_bytes: usize,
         redact: bool,
     ) -> Result<crate::terminal::TranscriptRead, super::legacy::LegacyError> {
-        super::legacy::LegacyHost::connect(&self.inner.config.dir, protocol)?
+        let dir = self.legacy_dir_for(protocol);
+        super::legacy::LegacyHost::connect(&dir, protocol)?
             .transcript_tail(session, max_bytes, redact)
+    }
+
+    fn legacy_dir_for(&self, protocol: u32) -> PathBuf {
+        lock(&self.inner.legacy)
+            .iter()
+            .find(|report| report.protocol == protocol)
+            .and_then(|report| report.socket.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| self.inner.config.dir.clone())
     }
 
     /// Connects (starting the host if nothing answers), adopts what it holds
@@ -776,6 +807,15 @@ impl HostClient {
     /// Types `bytes` into `session`, answered once the host's lane has
     /// delivered them. Called on the session's input lane.
     pub fn write_blocking(&self, session: &str, bytes: &[u8]) -> Result<(), String> {
+        self.write_blocking_with_origin(session, bytes, crate::terminal::InputOrigin::Human)
+    }
+
+    pub(crate) fn write_blocking_with_origin(
+        &self,
+        session: &str,
+        bytes: &[u8],
+        origin: crate::terminal::InputOrigin,
+    ) -> Result<(), String> {
         self.conn()?
             .call(
                 Request::Write {
@@ -785,13 +825,15 @@ impl HostClient {
                 CALL_DEADLINE,
             )
             .map(|_| ())?;
-        // Every keystroke into a hosted session passes here, so a dialog the
-        // user answers in the tab is closed on the app's side too.
-        self.inner.orchestration.note_input(session, bytes);
+        // Every keystroke into a hosted session passes here; only human
+        // keystrokes dismiss standing dialogs or latch a human draft.
+        self.inner
+            .orchestration
+            .note_input_with_origin(session, bytes, origin);
         Ok(())
     }
 
-    /// Resizes `session`'s PTY. Called on the session's geometry lane.
+    /// Resizes `session`'s PTY and keeps the app's headless `vt100` parser in sync.
     pub fn resize_blocking(&self, session: &str, rows: u16, cols: u16) -> Result<(), String> {
         self.call::<serde_json::Value>(
             Request::Resize {
@@ -801,7 +843,9 @@ impl HostClient {
             },
             CALL_DEADLINE,
         )
-        .map(|_| ())
+        .map(|_| ())?;
+        self.inner.orchestration.resize(session, rows, cols);
+        Ok(())
     }
 
     /// Repays credit for output the view has painted, and says when the
@@ -890,6 +934,29 @@ impl HostClient {
             },
             CALL_DEADLINE,
         )
+    }
+
+    /// Lightweight foreground process probe (avoids full-host PID scans),
+    /// falling back to `Request::Context` on an older host process.
+    pub(crate) fn foreground_fast(
+        &self,
+        session: &str,
+    ) -> Result<crate::terminal::ForegroundFast, String> {
+        match self.call::<crate::terminal::ForegroundFast>(
+            Request::Foreground {
+                session: session.to_owned(),
+            },
+            CALL_DEADLINE,
+        ) {
+            Ok(fast) => Ok(fast),
+            Err(_) => {
+                let ctx = self.context(session)?;
+                Ok(crate::terminal::ForegroundFast {
+                    process: ctx.process,
+                    busy: ctx.busy,
+                })
+            }
+        }
     }
 
     /// Whether a view in this app is currently attached to `session` (so live
@@ -1003,6 +1070,9 @@ impl HostClient {
             if let Some(proxy) = lock(&self.inner.proxies).get_mut(session) {
                 proxy.viewed = false;
             }
+            self.inner
+                .orchestration
+                .mark_needs_transcript_refresh(session);
         }
         attached
     }
@@ -1313,7 +1383,71 @@ impl Inner {
                 return Err(trouble);
             }
         };
-        let conn = self.open(stream)?;
+        let (mut conn, hello) = self.open_with_hello(stream)?;
+        // On a same-protocol app upgrade, an idle host from an older build is
+        // retired and replaced immediately so patched daemon binaries take
+        // effect without waiting for a reboot; one holding live sessions stays
+        // up so no terminal is killed, and surfaces a non-fatal notice.
+        if hello.build != crate::updates::CURRENT_VERSION {
+            if hello.sessions == 0 {
+                let stale_build = hello.build.clone();
+                let stale_pid = hello.pid;
+                conn.close();
+                if try_retire_idle_socket(&socket) {
+                    let wait_gone = Instant::now() + Duration::from_secs(2);
+                    while Instant::now() < wait_gone {
+                        if UnixStream::connect(&socket).is_err() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    log::info!(
+                        target: "terminal",
+                        "retired idle terminal host build {stale_build} (pid {stale_pid}) to start {}",
+                        crate::updates::CURRENT_VERSION
+                    );
+                    self.start_host()
+                        .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
+                    let fresh_stream = self.wait_for_socket(&socket)?;
+                    conn = self.open_with_hello(fresh_stream)?.0;
+                } else {
+                    // Could not retire (e.g. a session started meanwhile, or the
+                    // idle host exited on its own between close and retire).
+                    match UnixStream::connect(&socket) {
+                        Ok(retry_stream) => {
+                            conn = self.open_with_hello(retry_stream)?.0;
+                        }
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                            ) =>
+                        {
+                            self.start_host()
+                                .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
+                            let fresh_stream = self.wait_for_socket(&socket)?;
+                            conn = self.open_with_hello(fresh_stream)?.0;
+                        }
+                        Err(error) => {
+                            let trouble = format!(
+                                "The terminal host at {} could not be reached: {error}",
+                                socket.display()
+                            );
+                            self.note_trouble(trouble.clone());
+                            return Err(trouble);
+                        }
+                    }
+                }
+            } else {
+                self.note_trouble(format!(
+                    "The terminal host from Waylode {} (pid {}) is still running {} active session(s); this app is {}. It will refresh once those sessions end.",
+                    hello.build,
+                    hello.pid,
+                    hello.sessions,
+                    crate::updates::CURRENT_VERSION
+                ));
+            }
+        }
         {
             // Under the lock `disconnect` takes: a quit that came while this
             // was connecting either is seen here or finds this connection.
@@ -1358,7 +1492,10 @@ impl Inner {
 
     /// Opens a connection on `stream`: its reader, its deadline sweeper, and
     /// the introduction.
-    fn open(self: &Arc<Self>, stream: UnixStream) -> Result<Arc<Connection>, String> {
+    fn open_with_hello(
+        self: &Arc<Self>,
+        stream: UnixStream,
+    ) -> Result<(Arc<Connection>, Hello), String> {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
             .map_err(|e| e.to_string())?;
@@ -1438,7 +1575,7 @@ impl Inner {
         if hello.build != crate::updates::CURRENT_VERSION {
             log::info!(target: "terminal", "terminal host build {} (pid {}) serves app build {}", hello.build, hello.pid, crate::updates::CURRENT_VERSION);
         }
-        Ok(conn)
+        Ok((conn, hello))
     }
 
     /// Every session the host holds gets a proxy; every exit recorded while
@@ -2163,8 +2300,75 @@ impl Inner {
                 }
             }
         }
+        // Also probe legacy `GitPulse/pty-host/` read-only when distinct from
+        // `self.config.dir`, so live sessions started before the GitPulse ->
+        // Waylode rename remain discoverable under Legacy Sessions.
+        if let Some(legacy_dir) = crate::tool_config::legacy_config_dir()
+            .map(|d| d.join("pty-host"))
+            .filter(|d| d != &self.config.dir && d.is_dir())
+        {
+            self.probe_legacy_dir_for(&legacy_dir, current, &mut legacy);
+        }
         *lock(&self.legacy) = legacy;
     }
+
+    /// Probes a legacy `pty-host/` directory read-only, passing each socket's
+    /// own parsed protocol in `Request::Hello` so older protocol hosts (e.g.
+    /// protocol-4 `gitpulse-ptyd`) do not reject the handshake.
+    pub(crate) fn probe_legacy_dir_for(
+        &self,
+        legacy_dir: &std::path::Path,
+        current: u32,
+        legacy: &mut Vec<super::legacy::LegacyHostReport>,
+    ) {
+        let Ok(entries) = std::fs::read_dir(legacy_dir) else {
+            return;
+        };
+        for entry in entries.flatten().take(64) {
+            let name = entry.file_name();
+            let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
+                continue;
+            };
+            let path = entry.path();
+            if let Ok(hello) = probe(
+                &path,
+                Request::Hello {
+                    protocol,
+                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                },
+            )
+            .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
+            {
+                if hello.sessions == 0 {
+                    let _ = try_retire_idle_socket(&path);
+                } else {
+                    let status = super::legacy::inspect(legacy_dir, protocol);
+                    let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
+                    self.note_trouble(skew(
+                        current,
+                        protocol,
+                        &hello.build,
+                        hello.pid,
+                        hello.sessions,
+                        listed,
+                    ));
+                    legacy.push(super::legacy::LegacyHostReport {
+                        protocol,
+                        socket: path,
+                        status,
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Sends `Request::Retire` to a terminal host socket and returns `true` when
+/// the host confirmed retirement (`sessions == 0` and no connected app).
+pub(crate) fn try_retire_idle_socket(path: &std::path::Path) -> bool {
+    probe(path, Request::Retire)
+        .and_then(|value| serde_json::from_value::<Retired>(value).map_err(|e| e.to_string()))
+        .is_ok_and(|retired| retired.retired)
 }
 
 fn skew(
@@ -2316,3 +2520,129 @@ mod tests;
 #[cfg(test)]
 #[path = "client_adversarial_tests.rs"]
 mod adversarial;
+
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    use std::io::BufReader;
+    use std::os::unix::net::UnixListener;
+
+    /// Serves a single protocol-v4 socket that answers Hello (with configurable
+    /// build & session count) and Retire (exiting when sessions == 0).
+    fn spawn_mock_host(
+        socket_path: PathBuf,
+        build: &'static str,
+        sessions: usize,
+        retired_flag: Arc<AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        let listener = UnixListener::bind(&socket_path).expect("bind mock socket");
+        std::thread::spawn(move || {
+            let mut served_connections = 0usize;
+            while let Ok((stream, _)) = listener.accept() {
+                served_connections += 1;
+                if served_connections > 6 {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut should_exit = false;
+                while let Ok(Some((header, _))) = proto::read_frame(&mut reader) {
+                    let env: Envelope = match proto::decode(&header) {
+                        Ok(e) => e,
+                        Err(_) => break,
+                    };
+                    let reply = match env.request {
+                        Request::Hello { .. } => HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(
+                                serde_json::to_value(Hello {
+                                    protocol: PROTOCOL,
+                                    build: build.to_owned(),
+                                    pid: std::process::id(),
+                                    sessions,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        },
+                        Request::Retire => {
+                            let retired = sessions == 0;
+                            if retired {
+                                retired_flag.store(true, Ordering::Release);
+                                should_exit = true;
+                            }
+                            HostFrame::Reply {
+                                id: env.id,
+                                ok: Some(
+                                    serde_json::to_value(Retired { retired, sessions }).unwrap(),
+                                ),
+                                error: None,
+                            }
+                        }
+                        Request::List => HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::json!([])),
+                            error: None,
+                        },
+                        Request::Receipts => HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::json!([])),
+                            error: None,
+                        },
+                        _ => HostFrame::Reply {
+                            id: env.id,
+                            ok: Some(serde_json::Value::Null),
+                            error: None,
+                        },
+                    };
+                    if proto::write_frame(&mut writer, &reply, &[]).is_err() {
+                        break;
+                    }
+                    if should_exit {
+                        break;
+                    }
+                }
+                if should_exit {
+                    let _ = std::fs::remove_file(&socket_path);
+                    break;
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn try_retire_idle_socket_retires_empty_host_and_leaves_busy_host_running() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let idle_sock = dir.path().join(super::super::socket_name(PROTOCOL));
+        let idle_retired = Arc::new(AtomicBool::new(false));
+        let handle = spawn_mock_host(idle_sock.clone(), "0.9.0", 0, idle_retired.clone());
+        assert!(try_retire_idle_socket(&idle_sock));
+        handle.join().unwrap();
+        assert!(idle_retired.load(Ordering::Acquire));
+
+        let busy_sock = dir.path().join("ptyd-v99.sock");
+        let busy_retired = Arc::new(AtomicBool::new(false));
+        let _busy = spawn_mock_host(busy_sock.clone(), "0.9.0", 2, busy_retired.clone());
+        assert!(!try_retire_idle_socket(&busy_sock));
+        assert!(!busy_retired.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join(super::super::socket_name(PROTOCOL));
+        let retired = Arc::new(AtomicBool::new(false));
+        let _handle = spawn_mock_host(sock.clone(), "1.4.0", 1, retired);
+
+        let scan = super::super::legacy::discover_all(dir.path());
+        assert_eq!(scan.hosts.len(), 1);
+        assert_eq!(scan.hosts[0].protocol, PROTOCOL);
+        assert_eq!(scan.hosts[0].socket, sock);
+        assert!(matches!(
+            scan.hosts[0].status,
+            super::super::legacy::LegacyStatus::Listed { .. }
+        ));
+    }
+}

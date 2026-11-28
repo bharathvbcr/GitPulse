@@ -138,14 +138,31 @@ fn read_tail(path: &Path, max: u64) -> std::io::Result<(String, bool)> {
     Ok((text, cut))
 }
 
-/// The prompt text of a `user` entry, or None when it is not a prompt.
-fn prompt_text(entry: &Value) -> Option<String> {
+struct ExtractedPrompt {
+    text: String,
+    attachments: Vec<wire::MaviAttachmentInfo>,
+}
+
+fn image_ext_for_mime(mime: Option<&str>) -> &'static str {
+    match mime {
+        Some("image/png") => "png",
+        Some("image/jpeg") => "jpg",
+        Some("image/gif") => "gif",
+        Some("image/webp") => "webp",
+        _ => "img",
+    }
+}
+
+/// Extracts prompt text and lightweight image attachment placeholders from a
+/// `user` entry, or None when it is not a user prompt.
+fn extract_prompt(entry: &Value) -> Option<ExtractedPrompt> {
     if entry.get("isMeta").and_then(Value::as_bool) == Some(true)
         || entry.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
     {
         return None;
     }
     let content = entry.pointer("/message/content")?;
+    let mut attachments = Vec::new();
     let text = match content {
         Value::String(text) => text.clone(),
         Value::Array(blocks) => {
@@ -155,23 +172,52 @@ fn prompt_text(entry: &Value) -> Option<String> {
             {
                 return None;
             }
-            blocks
+            let mut texts = Vec::new();
+            let image_total = blocks
                 .iter()
-                .filter_map(|b| match b.get("type").and_then(Value::as_str) {
-                    Some("text") => b.get("text").and_then(Value::as_str).map(str::to_owned),
-                    Some("image") => Some("[image]".to_owned()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+                .count();
+            let mut image_index = 0usize;
+            for block in blocks {
+                match block.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        if let Some(t) = block.get("text").and_then(Value::as_str) {
+                            texts.push(t.to_owned());
+                        }
+                    }
+                    Some("image") => {
+                        image_index += 1;
+                        let mime = block
+                            .pointer("/source/media_type")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let ext = image_ext_for_mime(mime.as_deref());
+                        let name = if image_total <= 1 {
+                            format!("image.{ext}")
+                        } else {
+                            format!("image-{image_index}.{ext}")
+                        };
+                        attachments.push(wire::MaviAttachmentInfo {
+                            path: None,
+                            name,
+                            kind: "image".into(),
+                            mime_type: mime,
+                            size_bytes: None,
+                            preview_data_url: None,
+                            warning: None,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            texts.join("\n")
         }
         _ => return None,
     };
     let trimmed = text.trim();
     // Slash-command plumbing and caveats Claude Code records, not words the
     // person typed to the agent.
-    if trimmed.is_empty()
-        || trimmed.starts_with("<command-")
+    if trimmed.starts_with("<command-")
         || trimmed.starts_with("<local-command")
         || trimmed.starts_with("<bash-")
         || trimmed.starts_with("Caveat:")
@@ -179,7 +225,10 @@ fn prompt_text(entry: &Value) -> Option<String> {
     {
         return None;
     }
-    Some(text)
+    if trimmed.is_empty() && attachments.is_empty() {
+        return None;
+    }
+    Some(ExtractedPrompt { text, attachments })
 }
 
 fn is_interruption(entry: &Value) -> bool {
@@ -224,7 +273,7 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
         }
         match entry.get("type").and_then(Value::as_str) {
             Some("user") => {
-                if let Some(prompt) = prompt_text(&entry) {
+                if let Some(prompt) = extract_prompt(&entry) {
                     if open {
                         close(&mut out, interrupted);
                     }
@@ -240,7 +289,11 @@ pub(crate) fn convert(text: &str, cut: bool) -> History {
                     let mut line = if automatic {
                         json!({"type": "mavi_user", "text": "", "turn": turns, "history": true, "automatic": true})
                     } else {
-                        json!({"type": "mavi_user", "text": prompt.trim_end(), "turn": turns, "history": true})
+                        let mut obj = json!({"type": "mavi_user", "text": prompt.text.trim_end(), "turn": turns, "history": true});
+                        if !prompt.attachments.is_empty() {
+                            obj["attachments"] = json!(prompt.attachments);
+                        }
+                        obj
                     };
                     if let Some(at) = timestamp_ms(&entry) {
                         line["at"] = json!(at);
@@ -438,6 +491,67 @@ mod tests {
                 .to_string();
         let history = convert(&text, false);
         assert!(!history.lines.iter().any(|l| l.contains(&token)));
+    }
+
+    #[test]
+    fn resumed_user_messages_with_image_blocks_preserve_text_and_lightweight_attachments() {
+        let transcript = [
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgoAAAANSUhEUg=="}},
+                        {"type": "text", "text": "What is wrong in this screenshot?"}
+                    ]
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "message": {"id": "a1", "content": [{"type": "text", "text": "Look at line 4."}]}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": "/9j/4AAQ"}},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "UklGRg=="}}
+                    ]
+                }
+            }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+        let history = convert(&transcript, false);
+        assert_eq!(history.turns, 2);
+        let lines = parsed(&history);
+        let user1 = &lines[1];
+        assert_eq!(user1["type"], "mavi_user");
+        assert_eq!(user1["text"], "What is wrong in this screenshot?");
+        assert_eq!(user1["attachments"][0]["kind"], "image");
+        assert_eq!(user1["attachments"][0]["mimeType"], "image/png");
+        assert_eq!(user1["attachments"][0]["name"], "image.png");
+        assert!(user1["attachments"][0].get("previewDataUrl").is_none());
+
+        let user2 = lines
+            .iter()
+            .find(|l| l["type"] == "mavi_user" && l["turn"] == 2)
+            .expect("image-only user turn is preserved");
+        assert_eq!(user2["text"], "");
+        assert_eq!(user2["attachments"].as_array().unwrap().len(), 2);
+        assert_eq!(user2["attachments"][0]["name"], "image-1.jpg");
+        assert_eq!(user2["attachments"][1]["name"], "image-2.webp");
+        assert!(
+            !history.lines.iter().any(|l| l.contains("iVBORw0KGgo")),
+            "raw base64 is never placed in history timeline lines"
+        );
     }
 }
 

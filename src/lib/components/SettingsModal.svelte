@@ -35,9 +35,17 @@
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
+  import { APP_VERSION } from "../diagnostics/diagnostics";
   import {
     checkForAppUpdate,
+    describeInstallGuidance,
     describeUpdateCheck,
+    formatChecksumsCommand,
+    isBetaVersion,
+    isDismissed,
+    lastUpdateCheck,
+    updateCheckInFlight,
+    type UpdateCheck,
     type UpdateStatus,
   } from "../updates/updateCheck";
   import { openExternal } from "../desktop/openExternal";
@@ -76,6 +84,7 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
+  import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
@@ -112,9 +121,11 @@
 
   let {
     isOpen = false,
+    requestedSection = null,
     onClose,
   }: {
     isOpen?: boolean;
+    requestedSection?: SettingsSectionId | null;
     onClose?: () => void;
   } = $props();
 
@@ -139,6 +150,26 @@
   const CLI_NAMES = { codeMap: "devmap", policy: "manvi" } as const;
 
   let activeSection = $state<SettingsSectionId>("appearance");
+
+  $effect(() => {
+    const onOpenSettings = (event: Event) => {
+      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      if (!isSettingsSectionId(section)) return;
+      query = "";
+      activeSection = section;
+    };
+    window.addEventListener("waylode:open-settings", onOpenSettings);
+    return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
+  });
+
+  $effect(() => {
+    if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+      untrack(() => {
+        query = "";
+        activeSection = requestedSection;
+      });
+    }
+  });
   let themePreference = $state<ThemePreference>(themeStore.preference());
   // Only the very first open shows "Checking…"; later opens keep the last known
   // state while the read-back runs, so the toggle does not blink disabled.
@@ -401,16 +432,58 @@
     railEl?.querySelector<HTMLElement>(`#settings-tab-${railSections[next].id}`)?.focus();
   }
 
-  /** Result of the most recent manual check; null until one is pressed. */
-  let updateStatus = $state<UpdateStatus | null>(null);
-  let updateUrl = $state("");
+  /** Result of the most recent manual check; null until one is pressed or synced. */
+  let manualUpdateResult = $state<UpdateCheck | null>(null);
+  let updateOpenError = $state<string | null>(null);
   let checkingUpdate = $state(false);
+  let updateBusy = $derived(checkingUpdate || $updateCheckInFlight);
+  let activeUpdateChannel = $derived($interfaceStore.includeBetaUpdates ? "beta" : "stable");
+  let displayedUpdate = $derived.by(() => {
+    const candidate = manualUpdateResult ?? $lastUpdateCheck;
+    if (!candidate) return null;
+    if (candidate.channel && candidate.channel !== activeUpdateChannel) return null;
+    return candidate;
+  });
+  let updateStatus = $derived<UpdateStatus | null>(
+    displayedUpdate ? describeUpdateCheck(displayedUpdate) : null,
+  );
+  let updateUrl = $derived(displayedUpdate?.releaseUrl ?? "");
+  let installGuidance = $derived(
+    displayedUpdate ? describeInstallGuidance(displayedUpdate) : null,
+  );
+  let checksumsCommand = $derived(
+    displayedUpdate ? formatChecksumsCommand(displayedUpdate, $hostPlatform.os) : null,
+  );
+  let updateAlreadySkipped = $derived(
+    displayedUpdate
+      ? isDismissed(displayedUpdate, $interfaceStore.dismissedUpdateVersion)
+      : false,
+  );
+  let installedBuildChannel = $derived(isBetaVersion(APP_VERSION) ? "beta" : "stable");
+  let lastCheckedLabel = $derived(
+    $interfaceStore.lastUpdateCheckAt > 0
+      ? new Date($interfaceStore.lastUpdateCheckAt).toLocaleString()
+      : "Never",
+  );
   let mcpInfo = $state<McpInfo | null>(null);
   let mcpError = $state<string | null>(null);
   let mcpCopied = $state("");
   let mcpCopyTimer: ReturnType<typeof setTimeout> | undefined;
 
   let hiddenViews = $derived($interfaceStore.hiddenViews);
+
+  $effect(() => {
+    // Clearing stale manual status whenever the user switches release channels.
+    void activeUpdateChannel;
+    manualUpdateResult = null;
+    updateOpenError = null;
+  });
+
+  $effect(() => {
+    // Clear any prior external-open error when a new update result lands.
+    void displayedUpdate;
+    updateOpenError = null;
+  });
 
   $effect(() => {
     if (!isOpen) return;
@@ -452,31 +525,36 @@
   }
 
   async function runManualUpdateCheck() {
-    if (checkingUpdate) return;
+    if (updateBusy) return;
+    const expectedChannel = activeUpdateChannel;
     checkingUpdate = true;
-    updateStatus = null;
+    manualUpdateResult = null;
+    updateOpenError = null;
     try {
-      const result = await checkForAppUpdate();
-      updateStatus = describeUpdateCheck(result);
-      // Only offer the link when the check actually ran; a failed check has
-      // nothing to point at beyond the generic releases page.
-      updateUrl = result.checked ? result.releaseUrl : "";
-      if (result.checked && result.updateAvailable) {
-        // A version the user has now seen here should not also nag on the
-        // next launch.
-        interfaceStore.dismissUpdateVersion(result.latestVersion);
+      const result = await checkForAppUpdate({ manual: true });
+      if (activeUpdateChannel !== expectedChannel) return;
+      manualUpdateResult = result;
+      if (result.checked) {
+        interfaceStore.markUpdateChecked(Date.now());
       }
     } finally {
       checkingUpdate = false;
     }
   }
 
-  async function openReleasePage() {
+  async function openExternalUrl(url: string) {
+    if (!url) return;
+    updateOpenError = null;
     try {
-      await openExternal(updateUrl);
+      await openExternal(url);
     } catch (error) {
-      updateStatus = { kind: "failed", message: formatError(error) };
+      updateOpenError = formatError(error);
     }
+  }
+
+  function skipAvailableUpdate() {
+    if (!displayedUpdate?.checked || !displayedUpdate.updateAvailable) return;
+    interfaceStore.dismissUpdateVersion(displayedUpdate.latestVersion);
   }
 
   /**
@@ -503,6 +581,7 @@
     diff: FileCode,
     analysis: FlaskConical,
     agents: Plug,
+    permissions: Lock,
     hygiene: ShieldCheck,
     updates: RefreshCw,
   };
@@ -1463,6 +1542,12 @@
                   </div>
                 </section>
                 </div>
+              {:else if entry.id === "permissions"}
+                <PermissionsSettings
+                  active={isOpen && activeSection === "permissions"}
+                  {shown}
+                  filtering={!filter.all}
+                />
               {:else if entry.id === "hygiene"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4" data-setting="hygiene-defaults" hidden={!shown("hygiene-defaults")}>
@@ -1475,7 +1560,14 @@
                   class="gp-card p-4 flex flex-col gap-2"
                   hidden={!any(["update-check", "update-betas", "update-now"])}
                 >
-                  <h3 class="gp-label">Releases</h3>
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <h3 class="gp-label">Releases</h3>
+                    <div class="flex items-center gap-2 text-micro text-textMuted">
+                      <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-surfaceHover uppercase tracking-wide">{installedBuildChannel}</span>
+                      <span>Last checked: {lastCheckedLabel}</span>
+                    </div>
+                  </div>
                   <div data-setting="update-check" hidden={!shown("update-check")}>
                     <SettingToggle
                       label="Check for new releases"
@@ -1505,11 +1597,11 @@
                     <button
                       type="button"
                       onclick={runManualUpdateCheck}
-                      disabled={checkingUpdate}
+                      disabled={updateBusy}
                       class="gp-btn flex items-center gap-1.5" data-size="sm"
                     >
-                      <RefreshCw size={11} class={checkingUpdate ? "animate-spin" : ""} />
-                      {checkingUpdate ? "Checking…" : "Check"}
+                      <RefreshCw size={11} class={updateBusy ? "animate-spin" : ""} />
+                      {updateBusy ? "Checking…" : "Check"}
                     </button>
                   </div>
 
@@ -1526,11 +1618,80 @@
                       {#if updateStatus.kind === "available" && updateUrl}
                         <button
                           type="button"
-                          onclick={openReleasePage}
+                          onclick={() => openExternalUrl(updateUrl)}
                           class="underline underline-offset-2 hover:text-textPrimary ml-1"
                         >
                           View release
                         </button>
+                        {#if !updateAlreadySkipped}
+                          <button
+                            type="button"
+                            onclick={skipAvailableUpdate}
+                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary ml-2"
+                          >
+                            Skip this version
+                          </button>
+                        {:else}
+                          <span class="ml-2 text-textMuted">(Skipped)</span>
+                        {/if}
+                      {:else if updateStatus.kind === "failed" && updateUrl}
+                        <button
+                          type="button"
+                          onclick={() => openExternalUrl(updateUrl)}
+                          class="underline underline-offset-2 hover:text-textPrimary ml-1"
+                        >
+                          Open releases page
+                        </button>
+                      {/if}
+                    </div>
+                  {/if}
+
+                  {#if updateOpenError}
+                    <div class="text-micro text-danger" role="alert">
+                      {updateOpenError}
+                    </div>
+                  {/if}
+
+                  {#if installGuidance && displayedUpdate}
+                    <div class="mt-1 rounded-lg border border-edge bg-background/60 p-3 flex flex-col gap-2 text-micro">
+                      <div class="flex items-center justify-between gap-2">
+                        <span class="font-medium text-textPrimary">{installGuidance.title}</span>
+                        {#if displayedUpdate.checksumsUrl}
+                          <button
+                            type="button"
+                            onclick={() => openExternalUrl(displayedUpdate.checksumsUrl ?? "")}
+                            class="underline underline-offset-2 text-textMuted hover:text-textPrimary"
+                          >
+                            SHA256SUMS.txt
+                          </button>
+                        {/if}
+                      </div>
+                      <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
+                      {#if checksumsCommand}
+                        <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-[11px] text-textPrimary">
+                          <code class="truncate">{checksumsCommand}</code>
+                          <button
+                            type="button"
+                            onclick={() => copyMcp("update-checksum", checksumsCommand)}
+                            class="gp-btn shrink-0 flex items-center gap-1"
+                            data-size="sm"
+                            aria-label="Copy SHA-256 verification command"
+                          >
+                            {#if mcpCopied === "update-checksum"}
+                              <Check size={11} />
+                              Copied
+                            {:else}
+                              <Copy size={11} />
+                              Copy
+                            {/if}
+                          </button>
+                        </div>
+                      {/if}
+                      {#if installGuidance.warning}
+                        <p class="flex items-start gap-1.5 text-warn leading-relaxed">
+                          <AlertTriangle size={12} class="shrink-0 mt-0.5" />
+                          <span>{installGuidance.warning}</span>
+                        </p>
                       {/if}
                     </div>
                   {/if}

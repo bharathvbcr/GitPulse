@@ -369,7 +369,7 @@ describe("SettingsModal restore defaults", () => {
 
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [...(source + appearanceSource + permissionsSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -382,6 +382,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     // external-tools.
     expect(nestedSettings(source)).toEqual([]);
     expect(nestedSettings(appearanceSource)).toEqual([]);
+    expect(nestedSettings(permissionsSource)).toEqual([]);
     expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
     expect(nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>')).toEqual([]);
   });
@@ -427,7 +428,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     for (const id of stamped) {
       if (soleControl.has(id)) continue;
       expect(
-        prose(source + appearanceSource),
+        prose(source + appearanceSource + permissionsSource),
         `data-setting="${id}" is not gated on the filter`,
       ).toContain(`data-setting="${id}" hidden={!shown("${id}")}`);
     }
@@ -743,5 +744,65 @@ describe("SettingsModal native rendering switches", () => {
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeGreaterThan(-1);
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(rows.indexOf("{:else if restartNote !== null}"));
     expect(rows).toContain("{#if answer === null}");
+  });
+});
+
+describe("SettingsModal Privacy & Permissions panel", () => {
+  const body = open();
+  const permissions = panel(body, "permissions");
+
+  it("renders all four privacy and permissions catalog sections inside the permissions panel", () => {
+    for (const id of [
+      "permissions-environment",
+      "permissions-macos",
+      "permissions-repo-trust",
+      "permissions-privacy-label",
+    ]) {
+      expect(permissions, `missing ${id}`).toContain(`data-setting="${id}"`);
+    }
+    expect(permissions).toContain("App install &amp; signing identity");
+    expect(permissions).toContain("Operating system permissions");
+    expect(permissions).toContain("Trusted repositories");
+    expect(permissions).toContain("What Waylode never requests");
+  });
+
+  it("matches all four permissions controls through the search catalog and wires waylode:open-settings", () => {
+    for (const [query, expectedId] of [
+      ["translocation", "permissions-environment"],
+      ["full disk access", "permissions-macos"],
+      ["trusted repositories", "permissions-repo-trust"],
+      ["camera", "permissions-privacy-label"],
+    ] as const) {
+      const result = matchSettings(query);
+      expect(result.settings, query).toContain(expectedId);
+      expect(result.sections, query).toContain("permissions");
+    }
+    expect(source).toContain('window.addEventListener("waylode:open-settings"');
+    expect(source).toContain("requestedSection = null");
+  });
+});
+
+describe("SettingsModal Updates panel", () => {
+  const body = open();
+  const updates = panel(body, "updates");
+
+  it("renders installed version, build channel, and last-checked metadata without adding catalog-untracked data-setting rows", () => {
+    expect(updates).toContain("data-installed-version");
+    expect(updates).toContain("Last checked:");
+    expect(updates).toContain('data-setting="update-check"');
+    expect(updates).toContain('data-setting="update-betas"');
+    expect(updates).toContain('data-setting="update-now"');
+  });
+
+  it("wires manual bypass, channel-change reset, failed releases-page fallback, skip action, and SHA-256 install guidance", () => {
+    expect(source).toContain("checkForAppUpdate({ manual: true })");
+    expect(source).toContain("if (activeUpdateChannel !== expectedChannel) return;");
+    expect(source).toContain("updateBusy = $derived(checkingUpdate || $updateCheckInFlight)");
+    expect(source).toContain("Open releases page");
+    expect(source).toContain("Skip this version");
+    expect(source).toContain("{#if updateOpenError}");
+    expect(source).toContain("describeInstallGuidance");
+    expect(source).toContain("formatChecksumsCommand");
+    expect(source).toContain("SHA256SUMS.txt");
   });
 });

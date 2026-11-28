@@ -1,4 +1,4 @@
-GitPulse — short video narration (75 s)
+Waylode — short video narration (75 s)
 For Google or Grok TTS. One block per shot; the time is the slot the line must fit.
 Pace target: about 150 words per minute. Leave the blank lines as pauses.
 
@@ -6,25 +6,25 @@ Pace target: about 150 words per minute. Leave the blank lines as pauses.
 Many agents. Many repositories. One person.
 
 [0:06–0:14]
-Most agent tools give you a chat window. GitPulse gives you the whole workspace.
+Most agent tools give you a chat window. Waylode — also called Whale out loud — gives you the whole workspace.
 
 [0:14–0:26]
-Write a task, pick an agent, launch. Each one gets its own worktree.
+Write a task, pick an agent, launch. Each one gets its own worktree, stacked on a shared base.
 
 [0:26–0:36]
 When an agent finds more work, it files it on your board. Nothing gets lost.
 
 [0:36–0:46]
-Two agents on one file? GitPulse warns you first, and they can message each other.
+Two agents on one file? Waylode's collision radar warns you first, and its peer bus — Whale Song — lets them message each other.
 
 [0:46–0:54]
-Claude Code and Codex commands pass a policy gate before they run.
+Shell commands pass a policy gate before they run, and pure Git merge trains land branches cleanly.
 
 [0:54–1:02]
-DevMap shows what a change touches, and runs only the tests it affects.
+DevMap — Whale Sonic — maps the blast radius of every change and runs only the tests it affects.
 
 [1:02–1:09]
-Plus a full git client, and a terminal built for power users.
+Plus stacked branches, a full git client, and a persistent terminal built for power users.
 
 [1:09–1:15]
-GitPulse. Free, open source, built for the agentic era.
+Waylode. Free, open source, built for the agentic era. Download at waylode dot v-b-c-r dot dev.

@@ -39,30 +39,6 @@ pub async fn cmd_codeintel_symbols_for_file(
     .await
 }
 
-/// Blast radius and impact graph for a symbol or file.
-#[tauri::command(async)]
-pub async fn cmd_codeintel_impact(
-    repo_path: String,
-    target: String,
-    token_budget: Option<u32>,
-    cancel_token: Option<String>,
-) -> Result<crate::codeintel::CodeintelResponse<crate::codeintel::CodeintelEdge>, IpcError> {
-    off_thread(move || {
-        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
-        let result = crate::codeintel::impact_at_rung(
-            &repo_path,
-            &target,
-            token_budget,
-            None,
-            WalkBounds::default(),
-            Some(cancel),
-        );
-        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
-        Ok(result)
-    })
-    .await
-}
-
 /// Which commits between `since` and the indexed head could have caused a
 /// symptom.
 ///
@@ -98,50 +74,6 @@ pub async fn cmd_codeintel_dead_symbols(
     off_thread(move || Ok(crate::codeintel::dead_symbols(&repo_path, token_budget))).await
 }
 
-/// File dependencies for a path.
-#[tauri::command(async)]
-pub async fn cmd_codeintel_dependencies(
-    repo_path: String,
-    file_path: String,
-    token_budget: Option<u32>,
-    min_rung: Option<String>,
-) -> Result<crate::codeintel::CodeintelResponse<crate::codeintel::CodeintelEdge>, IpcError> {
-    off_thread(move || {
-        Ok(crate::codeintel::dependencies_at_rung(
-            &repo_path,
-            &file_path,
-            token_budget,
-            min_rung.as_deref(),
-            WalkBounds::default(),
-            None,
-        ))
-    })
-    .await
-}
-
-/// Trace a path between two symbols.
-#[tauri::command(async)]
-pub async fn cmd_codeintel_trace(
-    repo_path: String,
-    from: String,
-    to: String,
-    token_budget: Option<u32>,
-    min_rung: Option<String>,
-) -> Result<crate::codeintel::CodeintelResponse<crate::codeintel::CodeintelEdge>, IpcError> {
-    off_thread(move || {
-        Ok(crate::codeintel::trace_between_at_rung(
-            &repo_path,
-            &from,
-            &to,
-            token_budget,
-            min_rung.as_deref(),
-            WalkBounds::default(),
-            None,
-        ))
-    })
-    .await
-}
-
 /// Callers and callees for one or more targets.
 #[tauri::command(async)]
 pub async fn cmd_codeintel_neighbors(
@@ -158,79 +90,6 @@ pub async fn cmd_codeintel_neighbors(
             min_rung.as_deref(),
             WalkBounds::default(),
         )
-    })
-    .await
-}
-
-/// Explore a symbol: definitions plus blast radius.
-#[tauri::command(async)]
-pub async fn cmd_codeintel_explore(
-    repo_path: String,
-    query: String,
-    token_budget: Option<u32>,
-    limit: Option<u32>,
-) -> Result<crate::codeintel::CodeintelExplore, IpcError> {
-    off_thread(move || {
-        Ok(crate::codeintel::explore(
-            &repo_path,
-            &query,
-            token_budget,
-            limit,
-            WalkBounds::default(),
-        ))
-    })
-    .await
-}
-
-/// Affected test files for a seed set (fail-closed metadata included).
-#[tauri::command(async)]
-pub async fn cmd_codeintel_affected_tests(
-    repo_path: String,
-    targets: Vec<String>,
-    token_budget: Option<u32>,
-    max_depth: Option<usize>,
-) -> Result<crate::codeintel::CodeintelAffectedTests, IpcError> {
-    off_thread(move || {
-        Ok(crate::codeintel::affected_tests(
-            &repo_path,
-            &targets,
-            token_budget,
-            WalkBounds {
-                max_depth,
-                min_confidence: None,
-            },
-        ))
-    })
-    .await
-}
-
-/// Duplicate-code groups.
-#[tauri::command(async)]
-pub async fn cmd_codeintel_clones(
-    repo_path: String,
-    token_budget: Option<u32>,
-) -> Result<crate::codeintel::CodeintelClones, IpcError> {
-    off_thread(move || Ok(crate::codeintel::clones(&repo_path, token_budget))).await
-}
-
-/// Layered blast radius for one target (do not combine with min_rung).
-#[tauri::command(async)]
-pub async fn cmd_codeintel_impact_layered(
-    repo_path: String,
-    target: String,
-    token_budget: Option<u32>,
-    cancel_token: Option<String>,
-) -> Result<crate::codeintel::CodeintelLayeredImpact, IpcError> {
-    off_thread(move || {
-        let cancel = crate::codeintel::begin_cancellable_query(cancel_token.as_deref());
-        let result = crate::codeintel::impact_layered_with_cancel(
-            &repo_path,
-            &target,
-            token_budget,
-            Some(cancel),
-        );
-        crate::codeintel::finish_cancellable_query(cancel_token.as_deref());
-        Ok(result)
     })
     .await
 }
@@ -343,22 +202,6 @@ pub async fn cmd_devmap_status(repo_path: String) -> Result<crate::devmap::CliSt
     off_thread(move || Ok(crate::devmap::cli_status(&repo_path))).await
 }
 
-/// Preview what an unsaved buffer would break (`devmap preview`).
-#[tauri::command(async)]
-pub async fn cmd_devmap_preview(
-    repo_path: String,
-    file_path: String,
-    content: String,
-) -> Result<crate::devmap::PreviewFileResult, IpcError> {
-    // Refused before the buffer is moved into the worker or copied again.
-    super::payload::check_content(
-        "preview file content",
-        &content,
-        super::payload::MAX_PREVIEW_FILE_BYTES,
-    )?;
-    off_thread(move || Ok(crate::devmap::preview(&repo_path, &file_path, &content))).await
-}
-
 /// Preview many changed files; cancellable between files.
 ///
 /// `cancel_token` names the request: `cmd_codeintel_cancel` with the same
@@ -426,28 +269,6 @@ pub async fn cmd_devmap_map_preview(
 }
 
 // --- multi-repo workspace registry (devmap workspace.json) ------------
-
-/// Register one repository in the workspace registry rooted at `registry_root`.
-#[tauri::command(async)]
-pub async fn cmd_workspace_register(
-    registry_root: String,
-    repo_path: String,
-    name: Option<String>,
-) -> Result<crate::workspace_registry::WorkspaceRegisterResult, IpcError> {
-    off_thread(move || {
-        crate::workspace_registry::register(&registry_root, &repo_path, name.as_deref())
-    })
-    .await
-}
-
-/// Remove a repository from the workspace registry by name.
-#[tauri::command(async)]
-pub async fn cmd_workspace_unregister(
-    registry_root: String,
-    name: String,
-) -> Result<crate::workspace_registry::WorkspaceUnregisterResult, IpcError> {
-    off_thread(move || crate::workspace_registry::unregister(&registry_root, &name)).await
-}
 
 /// List repositories in the workspace registry.
 #[tauri::command(async)]
@@ -616,20 +437,6 @@ pub async fn cmd_fleet_record_metrics(
 mod payload_cap_tests {
     use super::*;
     use crate::commands::payload::{MAX_CONTENT_BYTES, MAX_PREVIEW_FILE_BYTES};
-
-    /// The over-cap request is refused with a size error before any worker
-    /// runs: a repository that does not exist would otherwise be the error.
-    #[test]
-    fn devmap_preview_refuses_an_oversized_buffer_at_the_boundary() {
-        let huge = "x".repeat(MAX_PREVIEW_FILE_BYTES + 1);
-        let err = tauri::async_runtime::block_on(cmd_devmap_preview(
-            "/no/such/repo".into(),
-            "src/lib.rs".into(),
-            huge,
-        ))
-        .expect_err("over the cap");
-        assert!(err.contains("too large"), "{err}");
-    }
 
     #[test]
     fn preview_many_refuses_seventeen_files_with_one_huge_body_before_any_work() {

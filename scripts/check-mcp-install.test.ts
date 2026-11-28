@@ -8,6 +8,7 @@ import {
   HOOK_BIN,
   LEGACY_PLUGIN_ID,
   SERVER_BIN,
+  appConfigDir,
   auditHostRegistrations,
   classify,
   classifyHook,
@@ -113,6 +114,26 @@ describe("resolveOnPath", () => {
 
   it("ignores empty PATH segments instead of probing the working directory", () => {
     expect(resolveOnPath(SERVER_BIN, { pathValue: "::", platform: "linux" })).toBeNull();
+  });
+});
+
+describe("appConfigDir", () => {
+  it("resolves macOS, Windows APPDATA, and Linux XDG config directories", () => {
+    expect(appConfigDir({ home: "/Users/dev", platform: "darwin" })).toBe(
+      path.join("/Users/dev", "Library", "Application Support", "Waylode"),
+    );
+    expect(appConfigDir({ home: "C:\\Users\\dev", platform: "win32", appData: "C:\\Users\\dev\\AppData\\Roaming" })).toBe(
+      path.join("C:\\Users\\dev\\AppData\\Roaming", "Waylode"),
+    );
+    expect(appConfigDir({ home: "C:\\Users\\dev", platform: "win32", appData: "" })).toBe(
+      path.join("C:\\Users\\dev", "AppData", "Roaming", "Waylode"),
+    );
+    expect(appConfigDir({ home: "/home/dev", platform: "linux", xdg: "/xdg" })).toBe(
+      path.join("/xdg", "waylode"),
+    );
+    expect(appConfigDir({ home: "/home/dev", platform: "linux", xdg: "" })).toBe(
+      path.join("/home/dev", ".config", "waylode"),
+    );
   });
 });
 

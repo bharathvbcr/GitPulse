@@ -187,6 +187,12 @@ struct StoredRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Entry {
     Valid(Box<StoredRow>),
+    UnsupportedVersion {
+        row_id: String,
+        version: u32,
+        raw_line: String,
+        detail: String,
+    },
     Corrupt {
         row_id: String,
         raw_line: String,
@@ -1198,7 +1204,7 @@ impl SessionLedger {
         let before = guard.entries.len();
         let mut changed = false;
         guard.entries.retain(|entry| match entry {
-            Entry::Corrupt { row_id: id, .. } => {
+            Entry::Corrupt { row_id: id, .. } | Entry::UnsupportedVersion { row_id: id, .. } => {
                 if id == row_id {
                     changed = true;
                     false
@@ -1268,6 +1274,9 @@ impl SessionLedger {
         for entry in &mut guard.entries {
             match entry {
                 Entry::Corrupt {
+                    row_id: id, detail, ..
+                }
+                | Entry::UnsupportedVersion {
                     row_id: id, detail, ..
                 } if id == row_id => {
                     found = Some(project_corrupt_row(id, detail));
@@ -1365,7 +1374,8 @@ impl SessionLedger {
             .collect();
         for entry in guard.entries.iter().rev() {
             match entry {
-                Entry::Corrupt { row_id, detail, .. } => {
+                Entry::Corrupt { row_id, detail, .. }
+                | Entry::UnsupportedVersion { row_id, detail, .. } => {
                     offers.push(project_corrupt_row(row_id, detail));
                 }
                 Entry::Valid(row) => {
@@ -1459,7 +1469,7 @@ impl SessionLedger {
             .iter()
             .map(|entry| match entry {
                 Entry::Valid(r) => (r.row_id.clone(), r.end_state, r.withdrawn),
-                Entry::Corrupt { row_id, .. } => {
+                Entry::Corrupt { row_id, .. } | Entry::UnsupportedVersion { row_id, .. } => {
                     (row_id.clone(), SessionEndState::Unreadable, false)
                 }
             })
@@ -1756,6 +1766,18 @@ fn archive_evicted(archive: Option<&RotatingJsonl>, evicted: &[Entry]) {
                 "corrupt": raw_line,
                 "detail": detail,
             })),
+            Entry::UnsupportedVersion {
+                row_id,
+                version,
+                raw_line,
+                detail,
+            } => Ok(serde_json::json!({
+                "archived_at": archived_at,
+                "row_id": row_id,
+                "unsupported_version": version,
+                "raw": raw_line,
+                "detail": detail,
+            })),
         };
         match line.and_then(|value| serde_json::to_string(&value)) {
             Ok(text) => archive.append(&text),
@@ -1805,6 +1827,15 @@ fn enforce_bound(entries: &mut Vec<Entry>) -> Vec<Entry> {
             evicted.push(entries.remove(pos));
             continue;
         }
+        // Never evict newer-version rows (`Entry::UnsupportedVersion`) while
+        // any current-schema row can still be evicted first.
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| !matches!(e, Entry::UnsupportedVersion { .. }))
+        {
+            evicted.push(entries.remove(pos));
+            continue;
+        }
         evicted.push(entries.remove(0));
     }
     evicted
@@ -1845,11 +1876,17 @@ fn corrupt_row_id(index: usize, raw: &str) -> String {
     format!("corrupt-{hex}")
 }
 
-fn sanitize_raw_line(line: &str) -> String {
-    let mut clean: String = line
-        .chars()
+/// Strips control delimiters (`\n`, `\r`, `\0`) without truncating at
+/// [`MAX_CORRUPT_RAW_BYTES`], used for valid newer-schema rows (`v > LEDGER_SCHEMA_VERSION`,
+/// already bounded by [`MAX_LINE_BYTES`]) so 4–16 KiB future rows survive rewrites intact.
+fn sanitize_preserved_line(line: &str) -> String {
+    line.chars()
         .filter(|c| *c != '\n' && *c != '\r' && *c != '\0')
-        .collect();
+        .collect()
+}
+
+fn sanitize_raw_line(line: &str) -> String {
+    let mut clean = sanitize_preserved_line(line);
     if clean.len() > MAX_CORRUPT_RAW_BYTES {
         let mut end = MAX_CORRUPT_RAW_BYTES;
         while !clean.is_char_boundary(end) {
@@ -1858,6 +1895,21 @@ fn sanitize_raw_line(line: &str) -> String {
         clean.truncate(end);
     }
     clean
+}
+
+/// In-place migration hook for older ledger row versions (`1..LEDGER_SCHEMA_VERSION`).
+/// Kept inside `terminal-sessions.v1.jsonl` so future schema bumps evolve in place
+/// without creating a versioned side file.
+fn migrate_row(value: serde_json::Value) -> Result<serde_json::Value, String> {
+    let version = value
+        .get("v")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "missing or non-integer schema version `v`".to_string())?;
+    match version {
+        v if v == u64::from(LEDGER_SCHEMA_VERSION) => Ok(value),
+        0 => Err("unsupported ledger row schema version 0".to_string()),
+        other => Err(format!("no migration path from ledger row version {other}")),
+    }
 }
 
 /// Reads the ledger; the second list is what the row cap evicted.
@@ -1903,7 +1955,46 @@ fn load_entries(path: &Path) -> Result<(Vec<Entry>, Vec<Entry>), String> {
             });
             continue;
         }
-        match serde_json::from_str::<StoredRow>(trimmed) {
+        let value: serde_json::Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(error) => {
+                let row_id = unique_corrupt_id(idx, trimmed, &mut seen_corrupt);
+                entries.push(Entry::Corrupt {
+                    row_id,
+                    raw_line: sanitize_raw_line(trimmed),
+                    detail: format!("corrupt JSON on line {}: {error}", idx + 1),
+                });
+                continue;
+            }
+        };
+        if let Some(raw_v) = value.get("v").and_then(serde_json::Value::as_u64) {
+            if raw_v > u64::from(LEDGER_SCHEMA_VERSION) {
+                let version = u32::try_from(raw_v).unwrap_or(u32::MAX);
+                let row_id = unique_corrupt_id(idx, trimmed, &mut seen_corrupt);
+                entries.push(Entry::UnsupportedVersion {
+                    row_id,
+                    version,
+                    raw_line: sanitize_preserved_line(trimmed),
+                    detail: format!(
+                        "session row created by newer Waylode (schema v{version}; this build supports v{LEDGER_SCHEMA_VERSION}); update Waylode to recover it"
+                    ),
+                });
+                continue;
+            }
+        }
+        let migrated = match migrate_row(value) {
+            Ok(v) => v,
+            Err(detail) => {
+                let row_id = unique_corrupt_id(idx, trimmed, &mut seen_corrupt);
+                entries.push(Entry::Corrupt {
+                    row_id,
+                    raw_line: sanitize_raw_line(trimmed),
+                    detail: format!("unsupported or malformed ledger row on line {}: {detail}", idx + 1),
+                });
+                continue;
+            }
+        };
+        match serde_json::from_value::<StoredRow>(migrated) {
             Ok(row) if row.v == LEDGER_SCHEMA_VERSION && !row.row_id.trim().is_empty() => {
                 entries.push(Entry::Valid(Box::new(row)));
             }
@@ -2006,7 +2097,7 @@ fn write_entries_atomically(path: &Path, entries: &[Entry]) -> Result<(), String
                 payload.push_str(&serialized);
                 payload.push('\n');
             }
-            Entry::Corrupt { raw_line, .. } => {
+            Entry::Corrupt { raw_line, .. } | Entry::UnsupportedVersion { raw_line, .. } => {
                 payload.push_str(raw_line);
                 payload.push('\n');
             }
@@ -3279,5 +3370,88 @@ mod tests {
         let (ledger, _, _) = reopened(dir.path(), UUID_1, "claude");
         assert!(ledger.mark_user_closed("term-r"));
         assert!(offered(&ledger).is_empty());
+    }
+
+    #[test]
+    fn newer_schema_v2_rows_are_preserved_verbatim_and_spared_from_bound_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let future_line = r#"{"v":2,"row_id":"row-future-1","launcher":"claude","repo_path":"/repo","cwd":"/repo","started_at":1,"end_state":"app_quit","future_field":"keep-me"}"#;
+        // Seed 1 newer v2 row + MAX_LEDGER_ROWS valid v1 rows so enforce_bound must evict.
+        let mut lines = vec![future_line.to_string()];
+        for i in 0..MAX_LEDGER_ROWS {
+            let row = StoredRow {
+                v: LEDGER_SCHEMA_VERSION,
+                row_id: format!("row-v1-{i}"),
+                terminal_id: Some(format!("term-{i}")),
+                launcher: "claude".into(),
+                native_id: None,
+                repo_path: "/repo".into(),
+                start_dir: None,
+                cwd: "/repo".into(),
+                mode: None,
+                started_at: 100 + i as u64,
+                ended_at: Some(200 + i as u64),
+                end_state: SessionEndState::Lost,
+                signal: None,
+                exit_code: None,
+                last_error: None,
+                title: None,
+                title_pinned: false,
+                withdrawn: false,
+                closed_by: None,
+                protected: false,
+                resume_unconfirmed: false,
+                resumes_row_id: None,
+                parent_row_id: None,
+            };
+            lines.push(serde_json::to_string(&row).unwrap());
+        }
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+
+        let (entries, evicted) = load_entries(&path).unwrap();
+        assert_eq!(evicted.len(), 1);
+        assert!(
+            matches!(evicted[0], Entry::Valid(_)),
+            "enforce_bound must evict v1 row before newer v2 row"
+        );
+        assert!(
+            entries.iter().any(|e| matches!(
+                e,
+                Entry::UnsupportedVersion { version: 2, raw_line, detail, .. }
+                    if raw_line == future_line && detail.contains("newer Waylode")
+            )),
+            "newer v2 row must be preserved as UnsupportedVersion"
+        );
+
+        // Rewriting through write_entries_atomically preserves the v2 line verbatim.
+        write_entries_atomically(&path, &entries).unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+        assert!(persisted.lines().any(|l| l == future_line));
+    }
+
+    #[test]
+    fn large_newer_schema_v2_row_between_4kib_and_16kib_is_not_truncated_on_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let padding = "x".repeat(6 * 1024);
+        let future_line = format!(
+            r#"{{"v":2,"row_id":"row-future-big","launcher":"claude","repo_path":"/repo","cwd":"/repo","started_at":1,"end_state":"app_quit","payload":"{padding}"}}"#
+        );
+        assert!(future_line.len() > MAX_CORRUPT_RAW_BYTES);
+        assert!(future_line.len() < MAX_LINE_BYTES);
+        fs::write(&path, format!("{future_line}\n")).unwrap();
+
+        let (entries, evicted) = load_entries(&path).unwrap();
+        assert!(evicted.is_empty());
+        assert_eq!(entries.len(), 1);
+        write_entries_atomically(&path, &entries).unwrap();
+        let persisted = fs::read_to_string(&path).unwrap();
+        let line = persisted.lines().next().expect("preserved line");
+        assert_eq!(line, future_line);
+        let reparsed: serde_json::Value =
+            serde_json::from_str(line).expect("preserved v2 row must remain valid JSON");
+        assert_eq!(reparsed["v"], 2);
+        assert_eq!(reparsed["payload"], padding);
     }
 }

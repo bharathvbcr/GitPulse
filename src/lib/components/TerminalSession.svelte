@@ -302,6 +302,9 @@
     isActive = false,
     splitSlot = null,
     attentionLabel = null,
+    initialPermissionMode = null,
+    parentSessionId = null,
+    childAlias = null,
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
     repoPath: string;
@@ -324,6 +327,9 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    initialPermissionMode?: PermissionMode | null;
+    parentSessionId?: string | null;
+    childAlias?: string | null;
     active: boolean;
     /**
      * Whether the user can actually see this session right now — the selected
@@ -1299,6 +1305,7 @@
     // A resumed conversation continues the attempt, so it keeps that
     // attempt's mode rather than taking the host-wide default.
     if (resume) return resume.mode;
+    if (initialPermissionMode) return initialPermissionMode;
     const view = agentDefaults();
     return effectiveMode(view.defaults, launcher, view.launchers);
   }
@@ -1417,6 +1424,8 @@
       reveal: revealSelf,
       confirmClose: confirmCloseSelf,
       title,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(childAlias ? { childAlias } : {}),
       taskRunId,
       continuesRunId: resume?.runId,
       transport: {
@@ -2443,7 +2452,7 @@
     let unlistenPeerInbox: (() => void) | null = null;
     if (isTauri()) {
       void listen("gitpulse-peer-inbox", (event) => {
-        if (disposed || launcher !== "agy") return;
+        if (disposed || !launcher) return;
         const wake = parsePeerWake(event.payload);
         if (!wake) return;
         const currentProvider =
@@ -2980,12 +2989,12 @@
 
   /**
    * Verdict 2 5-invariant quiescent auto-wake: armed only when toggled On or
-   * spawned unattended via `gitpulse_kickoff_agent`.
+   * spawned unattended via `waylode_kickoff_agent`.
    */
   $effect(() => {
     if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
     if (
-      launcher !== "agy" ||
+      !launcher ||
       !peerInboxPending ||
       !peerAutoWake ||
       exited ||
@@ -3091,15 +3100,15 @@
     {#if scrolledBack}
       <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
     {/if}
-    {#if peerInboxPending && launcher === "agy" && !exited}
+    {#if peerInboxPending && launcher && !exited}
       <div
         role="status"
         data-testid="terminal-peer-inbox-pill"
         style="z-index: {LAYERS.SCROLL_CUE}"
         class="gp-card absolute top-3 right-5 flex items-center gap-1.5 bg-surface/95 px-2.5 py-1.5 text-xs text-textPrimary shadow-lg"
       >
-        <span class="truncate max-w-48">
-          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}
+        <span class="truncate max-w-56">
+          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}{peerInboxGeneration > 1 ? ` · ${peerInboxGeneration} unread` : ""}
         </span>
         <button
           type="button"

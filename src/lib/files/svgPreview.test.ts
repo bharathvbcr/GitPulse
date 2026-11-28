@@ -7,7 +7,6 @@ import {
   clearSvgViewMode,
   clearSvgViewModeIfMatches,
   computeSvgDisplaySize,
-  consumeSvgViewMode,
   encodeSvgDataUrl,
   extractSvgBlobText,
   inlineLocalSvgAssets,
@@ -76,7 +75,7 @@ describe("isSvgFile", () => {
 });
 
 describe("svgViewModeRequest one-shot store", () => {
-  it("records, matches, and consumes mode requests once", () => {
+  it("records, matches, and clears mode requests by target", () => {
     expect(requestSvgViewMode("/repo/", "./assets/logo.svg", "split", 1000)).toBe(true);
     const current = get(svgViewModeRequest);
     expect(current?.mode).toBe("split");
@@ -84,14 +83,16 @@ describe("svgViewModeRequest one-shot store", () => {
     expect(peekSvgViewModeMatch(current, "/other", "assets/logo.svg", 1050)).toBe(false);
     expect(peekSvgViewModeMatch(current, "/repo", "assets/other.svg", 1050)).toBe(false);
 
-    expect(consumeSvgViewMode("/other", "assets/logo.svg", 1050)).toBeNull();
-    expect(consumeSvgViewMode("/repo", "assets/logo.svg", 1050)).toBe("split");
-    expect(consumeSvgViewMode("/repo", "assets/logo.svg", 1050)).toBeNull();
+    expect(matchSvgViewMode(current, "/other", "assets/logo.svg", 1050)).toBeNull();
+    expect(matchSvgViewMode(current, "/repo", "assets/logo.svg", 1050)?.mode).toBe("split");
+    clearSvgViewModeIfMatches("/repo", "assets/logo.svg", 1050);
+    expect(get(svgViewModeRequest)).toBeNull();
   });
 
   it("expires stale requests past TTL", () => {
     requestSvgViewMode("/repo", "logo.svg", "preview", 1000);
-    expect(consumeSvgViewMode("/repo", "logo.svg", 1000 + SVG_MODE_TTL_MS + 1)).toBeNull();
+    expect(matchSvgViewMode(get(svgViewModeRequest), "/repo", "logo.svg", 1000 + SVG_MODE_TTL_MS + 1)).toBeNull();
+    clearSvgViewModeIfMatches("/repo", "logo.svg", 1000 + SVG_MODE_TTL_MS + 1);
     expect(get(svgViewModeRequest)).toBeNull();
   });
 

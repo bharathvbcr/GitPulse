@@ -165,13 +165,36 @@ export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDep
 }
 
 export async function checkUpdatesFromMenu(): Promise<void> {
-  const result = await checkForAppUpdate();
+  const expectedChannel = get(interfaceStore).includeBetaUpdates ? "beta" : "stable";
+  const result = await checkForAppUpdate({ manual: true });
+  const channelStillMatches =
+    (get(interfaceStore).includeBetaUpdates ? "beta" : "stable") === expectedChannel;
+  if (result.checked && channelStillMatches) {
+    interfaceStore.markUpdateChecked(Date.now());
+  }
   const status = describeUpdateCheck(result);
-  if (status.kind === "failed") { toastStore.error(status.message); return; }
+  if (status.kind === "failed") {
+    if (result.releaseUrl) {
+      toastStore.error(status.message, {
+        label: "Releases page",
+        onClick: () => {
+          void openExternal(result.releaseUrl).catch((error) => toastStore.error(formatError(error)));
+        },
+      });
+    } else {
+      toastStore.error(status.message);
+    }
+    return;
+  }
   if (result.updateAvailable) {
-    interfaceStore.dismissUpdateVersion(result.latestVersion);
-    toastStore.action(status.message, "View release", () => {
-      void openExternal(result.releaseUrl).catch((error) => toastStore.error(formatError(error)));
+    toastStore.action(status.message, "View release", async () => {
+      try {
+        await openExternal(result.releaseUrl);
+        interfaceStore.dismissUpdateVersion(result.latestVersion);
+      } catch (error) {
+        toastStore.error(formatError(error));
+        return false;
+      }
     }, 12000);
   } else toastStore.success(status.message);
 }

@@ -1060,7 +1060,17 @@ fn require_identified(repo: &Path) -> Result<Identity, CommandError> {
 /// is then put through the same identity and membership proofs as any other
 /// checkout rather than trusted for its shape.
 fn predates_worktree_coverage(current: &Identity) -> bool {
-    persistent_root().is_ok_and(|root| approval_predates_worktree_coverage(&root, current))
+    let Ok(primary) = persistent_root() else {
+        return false;
+    };
+    let effective = if primary.exists() {
+        primary
+    } else if let Some(legacy) = legacy_persistent_root().filter(|p| p.is_dir()) {
+        legacy
+    } else {
+        primary
+    };
+    approval_predates_worktree_coverage(&effective, current)
 }
 
 /// [`predates_worktree_coverage`] over a given store.
@@ -1164,12 +1174,35 @@ fn lock_directory(root: &Path) -> Result<Option<File>, CommandError> {
 }
 
 #[cfg(not(unix))]
-fn lock_directory(_root: &Path) -> Result<Option<File>, CommandError> {
-    Ok(None)
+fn lock_directory(root: &Path) -> Result<Option<File>, CommandError> {
+    let lock_path = root.join(STORE_LOCK);
+    let file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        // A directory that is not there holds no records to race over.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot lock repository trust storage: {error}").into()),
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(error) => {
+                return Err(format!("Cannot lock repository trust storage: {error}").into());
+            }
+        }
+    }
 }
 
 /// The lock file's name. A leading dot keeps it out of migration and listing.
-#[cfg(unix)]
 const STORE_LOCK: &str = ".store.lock";
 
 /// Renames `source` to `dest` and never replaces an existing `dest`: the
@@ -1299,7 +1332,11 @@ pub fn grant(repo_path: &str, expected_identity: &str, remember: bool) -> Result
         approved: current.checkout,
     };
     if remember {
-        save_grant(&persistent_root()?, &granted)
+        save_grant_with_fallback(
+            &persistent_root()?,
+            legacy_persistent_root().as_deref(),
+            &granted,
+        )
     } else {
         let mut grants = sessions()
             .lock()
@@ -1339,7 +1376,7 @@ pub fn grant_confirmed(
 ) -> Result<(), CommandError> {
     let preview = inspect(repo_path)?;
     let message = format!(
-        "Trust the repository at:\n\n{}\n\nGitPulse and its agents will be allowed to run \
+        "Trust the repository at:\n\n{}\n\nWaylode and its agents will be allowed to run \
          this repository's Git hooks, filters and tools on this computer. Only continue if you \
          trust everyone who can change it.",
         preview.path
@@ -1494,7 +1531,168 @@ fn relocate_record(source: &Path, dest: &Path) {
 /// siblings, would make "revoked" mean "revoked except where you forgot" —
 /// so every record naming this repository goes, not only the one keyed by it.
 pub fn revoke(repo_path: &str) -> Result<(), CommandError> {
-    revoke_at(&persistent_root()?, repo_path)
+    revoke_with_fallback(&persistent_root()?, legacy_persistent_root().as_deref(), repo_path)
+}
+
+/// Parent-level lock file serializing first-time legacy trust materialization
+/// so concurrent `grant` / `revoke` calls cannot race on creating `primary`.
+const MATERIALIZE_LOCK: &str = ".repository-trust-v1.materialize.lock";
+
+fn with_materialize_lock<T>(
+    parent: &Path,
+    f: impl FnOnce() -> Result<T, CommandError>,
+) -> Result<T, CommandError> {
+    #[cfg(not(unix))]
+    let _local = {
+        static LOCAL: Mutex<()> = Mutex::new(());
+        LOCAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    let lock_path = parent.join(MATERIALIZE_LOCK);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&lock_path)
+        .map_err(|e| format!("Cannot lock repository trust materialization: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        loop {
+            // SAFETY: descriptor is open for the duration of the call.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                break;
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(format!("Cannot lock repository trust materialization: {error}").into());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(error) => {
+                    return Err(
+                        format!("Cannot lock repository trust materialization: {error}").into(),
+                    );
+                }
+            }
+        }
+    }
+    let _guard = file;
+    f()
+}
+
+fn save_grant_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+    current: &Grant,
+) -> Result<(), CommandError> {
+    materialize_from_legacy_if_needed(primary, legacy)?;
+    save_grant(primary, current)
+}
+
+/// Materializes `primary` from `legacy` when `primary` does not exist yet and
+/// `legacy` holds records, so subsequent mutations (`grant` or `revoke`) make
+/// `primary` strictly authoritative without hiding legacy approvals.
+fn materialize_from_legacy_if_needed(
+    primary: &Path,
+    legacy: Option<&Path>,
+) -> Result<(), CommandError> {
+    if primary.exists() {
+        return Ok(());
+    }
+    let Some(legacy_root) = legacy.filter(|p| *p != primary && p.is_dir()) else {
+        return Ok(());
+    };
+    let parent = primary
+        .parent()
+        .ok_or("Cannot resolve repository trust parent directory")?;
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Cannot create repository trust parent directory: {e}"))?;
+    with_materialize_lock(parent, || {
+        if primary.exists() {
+            return Ok(());
+        }
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let staging = parent.join(format!(
+            ".repository-trust-materialize-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<(), CommandError> {
+            fs::create_dir_all(&staging)
+                .map_err(|e| format!("Cannot stage repository trust migration: {e}"))?;
+            let entries = fs::read_dir(legacy_root)
+                .map_err(|e| format!("Cannot read legacy repository trust: {e}"))?;
+            for entry in entries.take(MAX_MIGRATION_ENTRIES) {
+                let entry =
+                    entry.map_err(|e| format!("Cannot read legacy repository trust entry: {e}"))?;
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with('.') || !name.ends_with(".json") {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    continue;
+                }
+                let dst = staging.join(name);
+                fs::copy(&path, &dst)
+                    .map_err(|e| format!("Cannot copy legacy trust record {name}: {e}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(0o600));
+                }
+            }
+            match fs::rename(&staging, primary) {
+                Ok(()) => Ok(()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                    ) || primary.exists() =>
+                {
+                    let _ = fs::remove_dir_all(&staging);
+                    Ok(())
+                }
+                Err(error) => {
+                    Err(format!("Cannot publish materialized trust store: {error}").into())
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&staging);
+        }
+        result
+    })
+}
+
+fn revoke_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+    repo_path: &str,
+) -> Result<(), CommandError> {
+    materialize_from_legacy_if_needed(primary, legacy)?;
+    revoke_at(primary, repo_path)
 }
 
 fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
@@ -3914,5 +4112,124 @@ mod tests {
         assert_eq!(missing_entry.scope, "repository");
         assert_eq!(missing_entry.protected_folder, None);
         assert_eq!(missing_entry.exists, Some(false));
+    }
+
+    #[test]
+    fn revoking_when_only_legacy_store_exists_materializes_primary_and_blocks_revoked_repo() {
+        let base = tempfile::tempdir().unwrap();
+        let legacy = base.path().join("GitPulse/repository-trust-v1");
+        let primary = base.path().join("Waylode/repository-trust-v1");
+        let repo_a = base.path().join("repo-a");
+        let repo_b = base.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        crate::test_support::git_in(&repo_a, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo_b, &["init", "-b", "main"]);
+
+        let id_a = identity(repo_a.to_str().unwrap()).unwrap();
+        let id_b = identity(repo_b.to_str().unwrap()).unwrap();
+        save_grant(
+            &legacy,
+            &Grant {
+                version: GRANT_VERSION,
+                repository: id_a.common_dir.clone(),
+                approved: id_a.checkout.clone(),
+            },
+        )
+        .unwrap();
+        save_grant(
+            &legacy,
+            &Grant {
+                version: GRANT_VERSION,
+                repository: id_b.common_dir.clone(),
+                approved: id_b.checkout.clone(),
+            },
+        )
+        .unwrap();
+
+        assert!(!primary.exists());
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_a).unwrap(),
+            TrustScope::Repository
+        );
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
+            TrustScope::Repository
+        );
+
+        // Revoking repo_a must materialize `primary`, remove repo_a from it,
+        // keep repo_b trusted, and never fall back to `legacy` again.
+        revoke_with_fallback(&primary, Some(&legacy), repo_a.to_str().unwrap()).unwrap();
+        assert!(primary.is_dir());
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_a).unwrap(),
+            TrustScope::None
+        );
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
+            TrustScope::Repository
+        );
+        // Legacy store remains intact for rollback.
+        assert_eq!(read_grant(&legacy, &id_a).unwrap(), TrustScope::Repository);
+
+        // Revoking the last remaining repo leaves an authoritative empty primary.
+        revoke_with_fallback(&primary, Some(&legacy), repo_b.to_str().unwrap()).unwrap();
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
+            TrustScope::None
+        );
+    }
+
+    #[test]
+    fn grant_with_remember_materializes_legacy_records_before_saving_primary() {
+        let base = tempfile::tempdir().unwrap();
+        let legacy = base.path().join("GitPulse/repository-trust-v1");
+        let primary = base.path().join("Waylode/repository-trust-v1");
+        let repo_a = base.path().join("repo-a");
+        let repo_b = base.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        crate::test_support::git_in(&repo_a, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo_b, &["init", "-b", "main"]);
+
+        let id_a = identity(repo_a.to_str().unwrap()).unwrap();
+        let id_b = identity(repo_b.to_str().unwrap()).unwrap();
+        save_grant(
+            &legacy,
+            &Grant {
+                version: GRANT_VERSION,
+                repository: id_a.common_dir.clone(),
+                approved: id_a.checkout.clone(),
+            },
+        )
+        .unwrap();
+
+        assert!(!primary.exists());
+        // Granting repo_b while only legacy exists must materialize repo_a into
+        // `primary` first so repo_a does not disappear once `primary` is created.
+        save_grant_with_fallback(
+            &primary,
+            Some(&legacy),
+            &Grant {
+                version: GRANT_VERSION,
+                repository: id_b.common_dir.clone(),
+                approved: id_b.checkout.clone(),
+            },
+        )
+        .unwrap();
+
+        assert!(primary.is_dir());
+        assert_eq!(read_grant(&primary, &id_a).unwrap(), TrustScope::Repository);
+        assert_eq!(read_grant(&primary, &id_b).unwrap(), TrustScope::Repository);
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_a).unwrap(),
+            TrustScope::Repository
+        );
+        assert_eq!(
+            read_grant_with_fallback(&primary, Some(&legacy), &id_b).unwrap(),
+            TrustScope::Repository
+        );
+        // Materialization lock file was created in parent dir.
+        assert!(base.path().join("Waylode").join(MATERIALIZE_LOCK).exists());
     }
 }

@@ -79,6 +79,19 @@ it.each(["AGENTS.md", "CLAUDE.md"])("%s lists the five DevMap skills and all twe
   }
 });
 
+// Antigravity loads only the first 24000 bytes of a skill body and `agy plugin
+// validate --strict` rejects a longer one, so the staged plugin bundle fails to
+// validate. The file size bounds the body size from above.
+const SKILL_BYTE_BUDGET = 24_000;
+it.each(
+  readdirSync(path.join(ROOT, "plugins", "waylode", "skills"))
+    .filter((entry) => statSync(path.join(ROOT, "plugins", "waylode", "skills", entry)).isDirectory())
+    .sort(),
+)("plugin skill %s stays under the Antigravity load limit", (skill) => {
+  const bytes = statSync(path.join(ROOT, "plugins", "waylode", "skills", skill, "SKILL.md")).size;
+  expect(bytes, `${skill}/SKILL.md is ${bytes} bytes; keep it under ${SKILL_BYTE_BUDGET}`).toBeLessThan(SKILL_BYTE_BUDGET);
+});
+
 it("does not ship GitNexus skills under .claude/skills", () => {
   const result = spawnSync("test", ["!", "-e", ".claude/skills/gitnexus"], {
     cwd: new URL("..", import.meta.url),

@@ -8,6 +8,7 @@
  * showing.
  */
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
+import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
@@ -20,6 +21,7 @@ import {
   type ThreadStatus,
 } from "./threads";
 import type {
+  MaviAttachmentDraft,
   MaviEntry,
   MaviSummary,
   MaviSummaryEngine,
@@ -53,7 +55,14 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
     let line: string | null = null;
     if (item.kind === "user") {
       const text = item.text.trim();
-      if (text) line = `User: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}`;
+      const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
+      const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
+      if (text) {
+        const clipped = text.length > 2000 ? `${text.slice(0, 1999)}…` : text;
+        line = attNote ? `User: ${clipped} ${attNote}` : `User: ${clipped}`;
+      } else if (attNote) {
+        line = `User: ${attNote}`;
+      }
     } else if (item.kind === "assistant") {
       const text = item.text.trim();
       if (text) line = `Assistant: ${text.length > 2000 ? `${text.slice(0, 1999)}…` : text}`;
@@ -125,6 +134,7 @@ export interface NewThreadOptions {
   acknowledged?: boolean;
   model?: string;
   firstMessage: string;
+  attachments?: readonly MaviAttachmentDraft[];
 }
 
 class MaviStore {
@@ -133,8 +143,12 @@ class MaviStore {
   timelines = $state<Record<string, ThreadState>>({});
   /** Messages written while a turn runs, sent in order when it ends. */
   queues = $state<Record<string, string[]>>({});
+  /** Attachments queued in strict index lockstep with `queues`. */
+  queuedAttachments = $state<Record<string, MaviAttachmentDraft[][]>>({});
   /** Unsent composer text per thread, so switching threads never moves it. */
   drafts = $state<Record<string, string>>({});
+  /** Unsent composer attachments per thread. */
+  draftAttachments = $state<Record<string, MaviAttachmentDraft[]>>({});
   openKey = $state<string | null>(null);
   /**
    * The Mavi view is on screen (mounted, and the window visible). Only then
@@ -213,7 +227,7 @@ class MaviStore {
     const out: Record<string, string> = {};
     for (const record of this.records) {
       // Queued messages first: they were written before the draft.
-      const queued = this.queues[record.key] ?? [];
+      const queued = (this.queues[record.key] ?? []).filter((q) => q.trim().length > 0);
       const draft = this.drafts[record.key]?.trim();
       const parts = [...queued, ...(draft ? [draft] : [])];
       if (parts.length) out[record.key] = parts.join("\n\n");
@@ -234,6 +248,12 @@ class MaviStore {
     this.#saveUnsent();
   }
 
+  /** The composer's attachments for a thread changed. */
+  setDraftAttachments(key: string, attachments: readonly MaviAttachmentDraft[]): void {
+    if (attachments.length > 0) this.draftAttachments[key] = [...attachments];
+    else delete this.draftAttachments[key];
+  }
+
   #onSummary(summary: MaviSummary): void {
     this.summaries[summary.id] = summary;
     const record = this.recordFor(summary.id);
@@ -245,6 +265,10 @@ class MaviStore {
       }
       if (summary.conversation_id && record.conversationId !== summary.conversation_id) {
         record.conversationId = summary.conversation_id;
+        changed = true;
+      }
+      if (summary.phase !== "ended" && summary.mode && record.mode !== summary.mode) {
+        record.mode = summary.mode;
         changed = true;
       }
       if (this.viewing && this.openKey === record.key) {
@@ -265,10 +289,23 @@ class MaviStore {
    */
   #returnQueue(key: string): void {
     const queue = this.queues[key];
-    if (!queue?.length) return;
-    const draft = this.drafts[key]?.trim();
-    this.drafts[key] = [...queue, ...(draft ? [draft] : [])].join("\n\n");
+    const queuedAtts = this.queuedAttachments[key];
+    const hasQueue = Boolean(queue?.length);
+    const hasAtts = Boolean(queuedAtts?.some((list) => list.length > 0));
+    if (!hasQueue && !hasAtts) return;
+    if (hasQueue) {
+      const nonEmpty = queue!.filter((q) => q.trim().length > 0);
+      const draft = this.drafts[key]?.trim();
+      const parts = [...nonEmpty, ...(draft ? [draft] : [])];
+      if (parts.length > 0) this.drafts[key] = parts.join("\n\n");
+      else delete this.drafts[key];
+    }
+    if (hasAtts) {
+      const merged = mergeAttachments(this.draftAttachments[key] ?? [], queuedAtts!.flat());
+      if (merged.items.length > 0) this.draftAttachments[key] = merged.items;
+    }
     delete this.queues[key];
+    delete this.queuedAttachments[key];
     this.#saveUnsent();
   }
 
@@ -372,7 +409,7 @@ class MaviStore {
     const record: ThreadRecord = {
       key: threadKey,
       sessionId: summary.id,
-      title: titleFrom(options.firstMessage),
+      title: titleFrom(options.firstMessage || fallbackTitleForAttachments(options.attachments)),
       target,
       mode: options.mode,
       model: options.model ?? null,
@@ -390,12 +427,13 @@ class MaviStore {
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
     try {
-      await this.send(record.key, options.firstMessage);
+      await this.send(record.key, options.firstMessage, options.attachments);
     } catch (error) {
       // The thread exists either way: a retry from the form would start a
       // second agent (and, with a new worktree, a second worktree). The
       // message waits in the thread's composer with the reason beside it.
-      this.drafts[record.key] = options.firstMessage;
+      if (options.firstMessage) this.drafts[record.key] = options.firstMessage;
+      if (options.attachments?.length) this.draftAttachments[record.key] = [...options.attachments];
       this.#saveUnsent();
       this.errors[record.key] = error instanceof Error ? error.message : String(error);
     }
@@ -520,22 +558,30 @@ class MaviStore {
   }
 
   /** Sends now when the agent is between turns, otherwise queues. */
-  async send(key: string, text: string): Promise<void> {
+  async send(key: string, text: string, attachments?: readonly MaviAttachmentDraft[]): Promise<void> {
     const record = this.record(key);
     if (!record?.sessionId) throw new Error("Resume this thread before sending.");
+    const items = [...(attachments ?? [])];
     const summary = this.summaries[record.sessionId];
     if (summary && (summary.phase === "working" || summary.phase === "approval")) {
       this.queues[key] = [...(this.queues[key] ?? []), text];
+      this.queuedAttachments[key] = [...(this.queuedAttachments[key] ?? []), items];
       this.#saveUnsent();
       return;
     }
-    await maviClient.send(record.sessionId, text);
+    const inputs = toAttachmentInputs(items);
+    if (inputs.length > 0) await maviClient.send(record.sessionId, text, inputs);
+    else await maviClient.send(record.sessionId, text);
   }
 
   unqueue(key: string, index: number): void {
     const queue = this.queues[key];
     if (!queue) return;
     this.queues[key] = queue.filter((_, i) => i !== index);
+    const queuedAtts = this.queuedAttachments[key];
+    if (queuedAtts) {
+      this.queuedAttachments[key] = queuedAtts.filter((_, i) => i !== index);
+    }
     this.#saveUnsent();
   }
 
@@ -544,18 +590,25 @@ class MaviStore {
     const queue = this.queues[key];
     const record = this.record(key);
     if (!queue?.length || !record?.sessionId) return;
+    const queuedAtts = this.queuedAttachments[key] ?? [];
     this.#flushing.add(key);
     try {
       // All queued messages go as one turn, in the order they were written.
-      const text = queue.join("\n\n");
+      const text = queue.filter((q) => q.trim().length > 0).join("\n\n");
+      const mergedAtts = mergeAttachments([], queuedAtts.flat()).items;
       this.queues[key] = [];
-      await maviClient.send(record.sessionId, text);
+      this.queuedAttachments[key] = [];
+      const inputs = toAttachmentInputs(mergedAtts);
+      if (inputs.length > 0) await maviClient.send(record.sessionId, text, inputs);
+      else await maviClient.send(record.sessionId, text);
       delete this.errors[key];
       this.#saveUnsent();
     } catch (error) {
       // Not sent (a turn the agent started itself, say): the messages go back
       // to the front of the queue, ahead of anything written since.
       this.queues[key] = [...queue, ...(this.queues[key] ?? [])];
+      const restoredAtts = queue.map((_, i) => queuedAtts[i] ?? []);
+      this.queuedAttachments[key] = [...restoredAtts, ...(this.queuedAttachments[key] ?? [])];
       this.#saveUnsent();
       this.errors[key] = error instanceof Error ? error.message : String(error);
     } finally {
@@ -567,6 +620,29 @@ class MaviStore {
     const record = this.record(key);
     if (!record?.sessionId) return;
     await maviClient.answer(record.sessionId, requestId, decision, message);
+  }
+
+  async setMode(key: string, mode: MaviModeId, acknowledged = false): Promise<void> {
+    const record = this.record(key);
+    if (!record) return;
+    const summary = this.summaryOf(record);
+    const live = Boolean(record.sessionId && summary && summary.phase !== "ended");
+    if (record.mode === mode && (!live || summary?.mode === mode)) return;
+    if (live && record.sessionId) {
+      const updated = await maviClient.setMode(record.sessionId, mode, acknowledged);
+      const existing = this.summaries[updated.id];
+      if (!existing || (existing.phase !== "ended" && updated.last_activity_ms >= existing.last_activity_ms)) {
+        this.summaries[updated.id] = updated;
+      }
+      const current = this.record(key);
+      if (current && current.sessionId === updated.id && this.summaries[updated.id]?.phase !== "ended") {
+        current.mode = updated.mode;
+        this.#persist();
+      }
+      return;
+    }
+    record.mode = mode;
+    this.#persist();
   }
 
   async interrupt(key: string): Promise<void> {
@@ -653,7 +729,9 @@ class MaviStore {
     this.records = this.records.filter((r) => r.key !== key);
     delete this.timelines[key];
     delete this.queues[key];
+    delete this.queuedAttachments[key];
     delete this.drafts[key];
+    delete this.draftAttachments[key];
     this.#saveUnsent();
     delete this.errors[key];
     delete this.summarizing[key];

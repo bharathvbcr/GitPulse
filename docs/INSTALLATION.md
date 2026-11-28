@@ -11,9 +11,9 @@ checkout and do not establish which release is publicly available.
 
 | Platform | Release target | Package |
 | --- | --- | --- |
-| macOS | Universal: Apple Silicon and Intel | `.dmg` |
-| Linux | x86_64; Ubuntu 22.04 build baseline, glibc 2.35+ | `.AppImage`, `.deb` |
-| Windows | x64; Windows 10/11 | `.msi`, `.exe` |
+| macOS | Universal: Apple Silicon (`arm64`) and Intel (`x86_64`) | `.dmg` |
+| Linux | `x86_64` and `aarch64`; Ubuntu 22.04 build baseline, glibc 2.35+ | `.AppImage`, `.deb` (`.rpm` on stable releases) |
+| Windows | `x64` and `arm64`; Windows 10/11 | `.msi`, `.exe` |
 
 These are the release workflow's targets. Check that the chosen release includes
 the asset for your machine. Building an installer does not establish that every
@@ -72,7 +72,7 @@ from a source checkout.
   path. Running translocated breaks macOS TCC permission persistence across launches
   and prevents **Settings → Agents → Connect your agent** from writing durable
   `~/.local/bin` CLI symlinks.
-- **No unsolicited OS permission prompts.** Waylode never fires macOS TCC dialogs on
+- **Asks for no macOS permissions at launch.** Waylode never triggers macOS TCC dialogs on
   startup. Folder access (Desktop, Documents, Downloads) is requested by macOS only
   when you pick a repository inside one of those directories; Notifications, Full Disk
   Access (optional), Automation, and Login Items remain opt-in or on-demand.
@@ -80,8 +80,9 @@ from a source checkout.
   (or **Help → Privacy & Permissions…**) to check live bundle location/App Translocation
   status, see your signing identity, inspect live macOS permission states with System
   Settings deep-link actions, manage/revoke Trusted Repositories, and review the
-  Zero-Access Privacy Matrix (never requests Camera, Microphone, Screen Recording,
-  Accessibility/keylogging, Contacts/Calendar/Photos, or remote telemetry).
+  capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording,
+  Accessibility/keylogging, or Contacts/Calendar/Photos; local-first with no analytics
+  dependency added — full network audit pending).
 - **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
   stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
   across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and
@@ -221,14 +222,32 @@ Follow platform prompts, then open Waylode and choose a repository. See
 | --- | --- |
 | GitHub CLI (`gh`) | GitHub pull requests, issues, Actions, releases, and security alerts; authenticate with your own account |
 | DevMap (`devmap`) | Code intelligence and Code → Map |
-| Manvi (`manvi`) | Policy, task enhancement, and agent integration according to configuration |
-| Local model server | Built-in AI assistance through a configured loopback endpoint |
+| DevCouncil analysis suite (`dcstore`, `dcverify`, `dcgrep`, `dcredact`) | Task/lease store, deterministic rigor gates, ignore-aware search, and secret redaction used by Manvi |
+| Manvi (`manvi`) | Policy gates for git mutations, profile workbench, and local/cloud agent runs |
+| Local model server | Built-in AI assistance through a configured loopback endpoint (`Ollama`, `LM Studio`, `vLLM`, `llama.cpp`, `Jan`) |
 | Apple Intelligence | Optional task title/description drafting on supported Mac hardware, OS, settings, and builds |
 
-**Help → Set Up Optional Tools** installs DevMap by default. The setup also offers
-the analysis suite or full DevCouncil host; use only the components you need.
-Copy the offered command or run it in the app's terminal with a repository open.
-Tool installation is separate from GitHub authentication and provider setup.
+### Setting up DevCouncil and Manvi
+
+Open **Help → Set Up Optional Tools** (or **Settings → Agents → Setup**) to run the guided setup wizard, or install from a terminal:
+
+- **DevMap only (Cargo, no local clone required):**
+  ```sh
+  cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli
+  ```
+- **DevCouncil analysis suite (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact` — recommended with Manvi):**
+  ```sh
+  git clone https://github.com/bharathvbcr/DevCouncil.git
+  bash DevCouncil/scripts/install.sh analysis
+  ```
+- **Manvi (requires Go matching `Manvi/manvi/go.mod`):**
+  ```sh
+  go install github.com/bharathvbcr/Manvi/manvi/cmd/manvi@latest
+  manvi use local   # or: manvi use cloud
+  manvi doctor
+  ```
+
+Waylode resolves `devmap` and `manvi` from `WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN` (and legacy `GITPULSE_*_BIN`), saved tool configuration, `~/.local/bin`, `~/.cargo/bin`, `~/go/bin`, and `PATH`. Tool installation is separate from GitHub authentication and provider setup.
 
 A missing tool is reported as unavailable. A missing policy check is **unchecked**,
 not a successful policy verdict. See [Module integration](MODULE_INTEGRATION.md)
@@ -250,12 +269,29 @@ have been withdrawn; [CHANGELOG.md](../CHANGELOG.md) keeps their history.
 
 On Windows, a beta's `.msi` carries the version `X.Y.Z.N`, because the MSI
 format allows only numbers. On Linux, a beta ships `.deb` and `.AppImage`
-installers only, because the RPM format forbids hyphens in package versions;
-`.rpm` installers ship on stable `X.Y.Z` releases.
+installers only, because RPM forbids hyphens in package versions and the
+bundler has no separate RPM version override; `.rpm` installers ship on stable
+`X.Y.Z` releases.
 
-On Linux, a beta ships the `.deb` and the AppImage but no `.rpm`: RPM does not
-allow `-` in a version, and the bundler has no way to give the rpm a different
-version than the app. Stable releases also ship the `.rpm`.
+## Verifying downloads
+
+Every release attaches `Waylode_<version>_SHA256SUMS.txt` listing the SHA-256
+digest of every installer and SBOM. Download the checksums file beside your
+installer and verify before opening:
+
+- **macOS:**
+  ```sh
+  shasum -a 256 -c --ignore-missing Waylode_<version>_SHA256SUMS.txt
+  ```
+- **Linux:**
+  ```sh
+  sha256sum -c --ignore-missing Waylode_<version>_SHA256SUMS.txt
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  Get-FileHash Waylode_<version>_x64_en-US.msi -Algorithm SHA256
+  # Compare the Hash against the matching line in Waylode_<version>_SHA256SUMS.txt
+  ```
 
 ## Updates
 

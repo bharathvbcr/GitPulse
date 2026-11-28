@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Getting started](GETTING_STARTED.md) · [Why Waylode](WHY_WAYLODE.md) · [Tasks and workspaces](TASKS_AND_WORKSPACES.md) · [MCP and Agents (wiki)](../wiki/MCP%20and%20Agents.md)
 
-Waylode launches coding agents, watches them, guards them and lands their work. It does not replace
+Waylode (also called "Whale" out loud) launches coding agents, watches them, guards them and lands their work. It does not replace
 the agents: Claude Code, Codex, Antigravity, Grok and Manvi still run as their own CLIs, under their own
 permissions. This guide covers the parts that Waylode adds around them. The tool-by-tool MCP reference
 is the wiki page [MCP and Agents](../wiki/MCP%20and%20Agents.md).
@@ -22,8 +22,8 @@ direct registration, not both.
 
 The MCP server gives an agent the same facts the UI shows you: `waylode_insights` for worktrees, live
 sessions, collisions, ledger and code-graph health, plus `waylode_sessions`, `waylode_collision_risk`,
-`waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools and the worktree
-coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 80 tools and 4 prompts. The hooks are what enforce the guards, so a
+`waylode_change_context`, the task-board tools, the `devmap_*` code-graph tools (*Whale Sonic*) and the worktree
+coordination tools (legacy `gitpulse_*` tool aliases also resolve, and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises them). The server exposes 83 tools (72 `waylode_*` + 11 `devmap_*`) and 4 prompts. The hooks are what enforce the guards, so a
 missing `waylode-hook` leaves them off while sessions look normal. `bun run mcp:doctor` (source checkouts)
 and the Settings card both report that.
 
@@ -107,18 +107,18 @@ agents from killing Waylode.
 
 ## Agent-to-agent messaging
 
-Agents on different worktrees can talk to each other instead of overwriting each other's work. The peer
+Agents on different worktrees can talk to each other through Waylode's A2A peer bus (*Whale Song*) instead of overwriting each other's work. The peer
 inbox tools are:
 
 | Tool | Use |
 | --- | --- |
-| `waylode_agent_register` | Register a live session (Claude, Antigravity or Codex) with a role and a wake mode (`boundary` or `auto`) |
+| `waylode_agent_register` | Register a live session (Claude, Antigravity, Codex or Cursor) with a role and a wake mode (`boundary` or `auto`), plus an optional `model`, `skills` and `status_note` |
 | `waylode_agent_peers` | List live and resumable peers across the repository's worktrees. The default list leaves out exited peers, `dormant` Antigravity IDE conversations (idle for over 2 hours, no presence lock of their own) and resumable sessions idle for over 24 hours; `include_exited: true` lists them, and the `discovery` object counts what was hidden (`exited_hidden`, `dormant_hidden`, `stale_resumable_hidden`) |
-| `waylode_agent_send` | Send a message to one peer, up to 16 KiB; `in_reply_to` answers an earlier message. An ambiguous target is refused rather than guessed; a selector matching both a live and a dormant peer picks the live one (live, then dormant, then resumable). `to_peer: "provider:<name>"` (a prefix only) fans out to every live peer of that provider, at most 32 |
+| `waylode_agent_send` | Send a message up to 16 KiB to one peer, several (`to_peers`), all live peers (`to_peer: "all"`) or a provider class (`provider:<name>`, at most 32); handoffs go to exactly one peer; `in_reply_to` answers an earlier message. An ambiguous target is refused rather than guessed; a selector matching both a live and a dormant peer picks the live one (live, then dormant, then resumable). `to_peer: "provider:<name>"` (a prefix only) fans out to every live peer of that provider |
 | `waylode_agent_handoff` | Hand work to a peer as a typed envelope with your HEAD as `base_oid`; `include_uncommitted` shares your tracked changes plus the named `files` as a commit under `refs/waylode/handoffs/<handoff_id>`. Secret-like names are always refused, and ignored files are refused unless `force_ignored` is true (which never overrides a secret-like name) |
 | `waylode_agent_result` | Report a handoff's outcome. `from_peer` is self-asserted, so this guards against mistakes, not impersonation: only the addressee may report any status and only the delegator may report `cancelled`. `done` needs a `head_oid` that descends from the stored base with `commits_ahead` > 0, or evidence when the handoff shared no snapshot. A verified `done` or a `cancelled` result deletes the snapshot ref; refs unanswered for 14 days are swept when a new handoff is created |
 | `waylode_agent_inbox` | Read unread messages, deduplicated. A read only peeks; pass `ack: true` to acknowledge what it returns. A `for_peer` that matches several peers is refused with their `peer_id`s; a failed acknowledgement is reported in `ack_error` and `acked_count` counts only what succeeded |
-| `waylode_agent_wait` | Block for up to 45 seconds for a reply, with at most 4 waiters at a time per server process. It acknowledges what it returns (`ack` defaults to true); pass `ack: false` with `since_seq` and `since_mailbox_ms` to wait without consuming (see below). Like the inbox, it returns `has_more` and `dropped_before_seq` |
+| `waylode_agent_wait` | Block for up to 45 seconds for a reply, with at most 8 waiters at a time per server process. It acknowledges what it returns (`ack` defaults to true); pass `ack: false` with `since_seq` and `since_mailbox_ms` to wait without consuming (see below). Like the inbox, it returns `has_more` and `dropped_before_seq` |
 
 A session also sees unread peer messages when it starts and after tool calls, through the `peer-inbox`
 hook. Separately, the `waylode_worktree_*` family carries lane-level handoff messages
@@ -150,9 +150,9 @@ A `messages.json` that is over 32 MiB, or that is damaged so it does not parse, 
 Two agents editing one file in different worktrees is the case Waylode warns about before the merge does.
 
 1. **Look.** `waylode_insights` shows worktrees, live sessions and overlapping files. In the UI, Work →
-   Overview and the Agents plane (`⌘⇧A`) show the worktrees, terminals and task attempts.
+   Overview and the Agents plane (`⌘⇧A`, *Whale Pod*) show the worktrees, terminals and task attempts.
 2. **Radar.** `waylode_worktree_radar` combines three layers: file and symbol claims, one-hop call-graph
-   neighbours from DevMap across dirty worktrees, and a quarantined `git merge-tree` over committed work.
+   neighbours from DevMap (*Whale Sonic*) across dirty worktrees, and a quarantined `git merge-tree` over committed work.
    `waylode_collision_risk` lists files dirty in more than one worktree; pass `path` to ask about one file
    before the first edit, because a clean worktree sees no overlap on its own.
 3. **Claim.** Before editing in a parallel lane, an agent calls `waylode_worktree_claim` with the files

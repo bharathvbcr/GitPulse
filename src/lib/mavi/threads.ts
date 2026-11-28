@@ -8,6 +8,7 @@
  * agent's view of the person's files, and Claude Code keeps the real
  * transcript. A resumed thread says so instead of pretending to remember.
  */
+import { isPermissionMode } from "../terminal/agentDefaults";
 import type { MaviPhase, MaviSummary, MaviTarget, ThreadState, ThreadWorkSummary, TimelineItem } from "./types";
 
 export const THREADS_STORAGE_KEY = "gitpulse.mavi.threads.v1";
@@ -88,7 +89,7 @@ export function readThreadRecords(storage: StorageLike | null): ThreadRecord[] {
         sessionId: typeof r.sessionId === "string" && r.sessionId.startsWith("mavi-") ? r.sessionId : null,
         title: typeof r.title === "string" ? r.title.slice(0, 200) : "Untitled thread",
         target: r.target,
-        mode: typeof r.mode === "string" ? r.mode : "ask",
+        mode: typeof r.mode === "string" && isPermissionMode(r.mode) ? r.mode : "ask",
         model: typeof r.model === "string" ? r.model : null,
         conversationId: typeof r.conversationId === "string" && /^[0-9a-f-]{36}$/i.test(r.conversationId) ? r.conversationId : null,
         createdAt: typeof r.createdAt === "number" ? r.createdAt : 0,

@@ -565,6 +565,56 @@ impl WorkbenchState {
         )
     }
 
+    /// Runs the desktop host's single backed-up schema upgrade gate when the
+    /// profile already exists on disk. Never creates a new profile file.
+    pub(crate) fn ensure_existing_profile_upgraded(&self) -> Result<bool, WorkbenchError> {
+        self.check_open()?;
+        let path = self.profile_path()?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        self.with_store(|_| Ok(()))?;
+        Ok(true)
+    }
+
+    /// Opens an independent read-write handle to an existing profile after
+    /// ensuring the host's single backed-up upgrade gate has run. The returned
+    /// handle refuses workbench schema upgrades so background threads can never
+    /// race or bypass [`upgrade_owned_profile`]. Returns `Ok(None)` when no
+    /// profile file exists yet.
+    pub(crate) fn open_existing_upgraded(&self) -> Result<Option<Store>, WorkbenchError> {
+        if !self.ensure_existing_profile_upgraded()? {
+            return Ok(None);
+        }
+        let path = self.profile_path()?;
+        let mut store = Store::open_existing(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        store.refuse_workbench_upgrades();
+        Ok(Some(store))
+    }
+
+    /// Opens an independent read-only handle after running the upgrade gate if
+    /// the profile already exists, preventing first-launch `schema_upgrade_required`
+    /// races on read-only IPC surfaces (`verifications.board`, `items.lineage`,
+    /// `verifications.status`).
+    pub(crate) fn open_readonly_upgraded(&self) -> Result<Store, WorkbenchError> {
+        self.ensure_existing_profile_upgraded()?;
+        let path = self.profile_path()?;
+        Store::open_readonly(&path).map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+    }
+
+    /// Opens an independent writable handle after running the single backed-up
+    /// upgrade gate (creating the profile if absent). The returned handle
+    /// refuses workbench schema upgrades.
+    pub(crate) fn open_writable_upgraded(&self) -> Result<Store, WorkbenchError> {
+        self.with_store(|_| Ok(()))?;
+        let path = self.profile_path()?;
+        let mut store = Store::open_existing(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        store.refuse_workbench_upgrades();
+        Ok(store)
+    }
+
     /// Only the native observer of an already claimed process uses this path.
     /// Shutdown refuses new requests, but must retain that process's receipts.
     /// Never lazily creates profile state or accepts an IPC method here.
@@ -729,9 +779,9 @@ impl WorkbenchState {
                 .collect::<Option<_>>()
                 .ok_or_else(|| WorkbenchError::new("invalid_input", "ids are strings."))?;
             // Read-only: a view the board takes on every refresh runs no DDL
-            // and can never contend for the profile's write lock.
-            let store = Store::open_readonly(&self.profile_path()?)
-                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            // and can never contend for the profile's write lock, after the
+            // single backed-up upgrade gate has run if the profile exists.
+            let store = self.open_readonly_upgraded()?;
             return verification_driver::status_batch(
                 &store,
                 &verification_driver::HostBackend(self.clone()),
@@ -743,8 +793,7 @@ impl WorkbenchState {
         // opens read-only, so a view the board takes on every refresh commits
         // nothing and cannot contend for the profile's write lock.
         if method == "items.lineage" {
-            let store = Store::open_readonly(&self.profile_path()?)
-                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            let store = self.open_readonly_upgraded()?;
             return lineage::read(&store, input);
         }
         if method == "verifications.status" || method == "verifications.run" {
@@ -760,13 +809,11 @@ impl WorkbenchState {
             // The status read is polled while a verification runs. A
             // read-write open commits (it re-applies the schema), and each
             // commit woke every open surface as a change, so it reads only.
-            let path = self.profile_path()?;
             let store = if method == "verifications.status" {
-                Store::open_readonly(&path)
+                self.open_readonly_upgraded()?
             } else {
-                Store::open(&path)
-            }
-            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+                self.open_writable_upgraded()?
+            };
             let backend = verification_driver::HostBackend(self.clone());
             return if method == "verifications.status" {
                 verification_driver::status(&store, &backend, id)

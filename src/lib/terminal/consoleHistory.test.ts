@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { boundedCommand, followsConsoleOutput, retainCommand, retainExecutions } from "./consoleHistory";
-import { moveTab, renameTab, initialState, openTab, setTabTitle, tabLabel } from "./tabs";
+import { renameTab, initialState, setTabTitle, tabLabel } from "./tabs";
 
 describe("terminal retained state bounds", () => {
   it("bounds commands by UTF-8 bytes before recording or executing them", () => {
@@ -29,13 +29,5 @@ describe("terminal retained state bounds", () => {
     const named = renameTab(state, state.activeId!, "Build");
     expect(tabLabel(setTabTitle(named, state.activeId!, "automatic").tabs[0])).toBe("Build");
     expect(tabLabel(renameTab(named, state.activeId!, "").tabs[0])).toBe("Shell");
-  });
-  it("reorders without changing identity, active selection, or session count", () => {
-    const state = openTab(initialState(), "codex");
-    const moved = moveTab(state, state.activeId!, -1);
-    expect(moved.activeId).toBe(state.activeId);
-    expect(moved.tabs).toEqual([...state.tabs].reverse());
-    expect(moveTab(moved, "missing", 1)).toBe(moved);
-    expect(moveTab(moved, moved.tabs[0].id, -1)).toBe(moved);
   });
 });

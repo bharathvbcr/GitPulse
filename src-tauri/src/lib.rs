@@ -156,6 +156,19 @@ fn install_lease_links() {
         log::warn!(target: "leases", "cannot locate waylode-hook; build leases have no links");
         return;
     };
+    if desktop::launch_agent::is_ephemeral_mount(&hook) {
+        let kind = if desktop::launch_agent::is_appimage_mount(&hook) {
+            "a Linux AppImage temporary mount; install a package (.deb/.rpm) or standalone binaries for persistent build lease links"
+        } else {
+            "a macOS App Translocation path; move Waylode.app into /Applications and reopen it"
+        };
+        log::warn!(
+            target: "leases",
+            "skipping build lease links: {} runs from {kind}",
+            hook.display()
+        );
+        return;
+    }
     if let Err(error) = sysload::lease::ensure_links(&config, &hook) {
         log::warn!(target: "leases", "build lease links not installed: {error}");
     }
@@ -175,8 +188,9 @@ pub fn run() {
     }
     #[cfg(not(test))]
     logging::install_panic_hook();
-    // Carry over legacy GitPulse/ -> Waylode/ profile data before any lock or
-    // SQLite store opens in Waylode/.
+    // Carry over legacy GitPulse/ -> Waylode/ profile data before
+    // `desktop::launch::establish()` opens `Waylode/instance.lock` and binds
+    // `Waylode/instance.sock` (serialized cross-process by `.Waylode.migrate.lock`).
     tool_config::migrate_profile_dir();
     // Before anything else is built. LaunchServices starts a second copy of
     // Waylode whenever it prefers another bundle of the same identifier —
@@ -243,24 +257,19 @@ pub fn run() {
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
-            // Once, off this thread. Dual-read still finds a record this has
-            // not renamed yet, so a failed migration does not block startup.
-            // MCP and wayloded do not run this path and stay read-only.
-            if let Err(error) = supervisor::spawn_once(
-                "repository-trust-migrate",
-                "trust migration",
-                || match repository_trust::persistent_root() {
-                    Ok(root) => {
-                        if let Err(error) = repository_trust::migrate_store(&root) {
-                            log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
-                        }
+            // Run synchronously after single-instance ownership is established
+            // and before hooks/MCP/terminals open, so filename migration never
+            // races live readers or revocations. Dual-read still finds any
+            // record past the cap, so a failure never blocks startup.
+            match repository_trust::persistent_root() {
+                Ok(root) => {
+                    if let Err(error) = repository_trust::migrate_store(&root) {
+                        log::warn!(target: "trust", "repository trust migration failed: {error}", error = error.message());
                     }
-                    Err(error) => {
-                        log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
-                    }
-                })
-            {
-                log::warn!(target: "trust", "repository trust migration did not start: {error}");
+                }
+                Err(error) => {
+                    log::warn!(target: "trust", "repository trust migration skipped: {error}", error = error.message());
+                }
             }
             // The cleaner and launch-at-login agents each record one fixed
             // executable path, rewritten only on a Settings save. Compare them
@@ -505,8 +514,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             mavi::cmd_mavi_start,
             mavi::cmd_mavi_send,
+            mavi::cmd_mavi_pick_files,
+            mavi::cmd_mavi_inspect_attachments,
             mavi::cmd_mavi_answer,
             mavi::cmd_mavi_interrupt,
+            mavi::cmd_mavi_set_mode,
             mavi::cmd_mavi_stop,
             mavi::cmd_mavi_list,
             mavi::cmd_mavi_events,
@@ -691,8 +703,12 @@ pub fn run() {
             cmd_worktree_ai_summary,
             cmd_inbox_read,
             cmd_inbox_post,
+            cmd_inbox_answer,
             cmd_worktree_send_message,
             cmd_inbox_withdraw,
+            cmd_agent_peers,
+            cmd_agent_handoff,
+            cmd_claim_transfer,
             cmd_create_tag,
             cmd_delete_tag,
             cmd_publish_release,
@@ -737,6 +753,7 @@ pub fn run() {
             cmd_terminal_session_ledger_dismiss,
             cmd_terminal_session_ledger_reopen_check,
             cmd_terminal_set_title,
+            cmd_terminal_grant_to_parent,
             cmd_terminal_backend,
             cmd_terminal_context,
             cmd_terminal_listening_ports,
@@ -745,6 +762,8 @@ pub fn run() {
             cmd_terminal_attach,
             cmd_terminal_detach,
             cmd_terminal_run,
+            cmd_terminal_console_context,
+            cmd_terminal_policy_preview,
             cmd_manvi_run_action,
             cmd_take_pending_open,
             cmd_set_recent_menu,
@@ -786,16 +805,9 @@ pub fn run() {
             cmd_codeintel_status,
             cmd_codeintel_search,
             cmd_codeintel_symbols_for_file,
-            cmd_codeintel_impact,
             cmd_codeintel_dead_symbols,
             cmd_codeintel_suspects,
-            cmd_codeintel_dependencies,
-            cmd_codeintel_trace,
             cmd_codeintel_neighbors,
-            cmd_codeintel_explore,
-            cmd_codeintel_affected_tests,
-            cmd_codeintel_clones,
-            cmd_codeintel_impact_layered,
             cmd_codeintel_impact_layered_many,
             cmd_codeintel_impact_at_rung,
             cmd_codeintel_cancel,
@@ -803,13 +815,10 @@ pub fn run() {
             cmd_devmap_refresh,
             cmd_devmap_maybe_refresh,
             cmd_devmap_status,
-            cmd_devmap_preview,
             cmd_devmap_preview_many,
             cmd_devmap_repo_map,
             cmd_devmap_viz,
             cmd_devmap_map_preview,
-            cmd_workspace_register,
-            cmd_workspace_unregister,
             cmd_workspace_list,
             cmd_workspace_sync,
             cmd_devcouncil_init,

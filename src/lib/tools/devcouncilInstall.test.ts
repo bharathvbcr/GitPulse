@@ -1,18 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
+  MANVI_GO_INSTALL_LATEST,
   PUBLIC_DEVCOUNCIL_GIT,
   buildDevcouncilInstallCommand,
+  buildManviInstallCommand,
 } from "./devcouncilInstall";
 
 describe("buildDevcouncilInstallCommand", () => {
-  it("installs standalone devmap from a checkout without the Go host", () => {
+  it("installs standalone devmap from a checkout via the unified install.sh script", () => {
     const got = buildDevcouncilInstallCommand({
       preset: "devmap",
       sourceCheckout: "/Users/me/DevCouncil",
     });
-    expect(got.command).toContain("install-components.sh");
-    expect(got.command).toContain("devmap");
-    expect(got.command).not.toContain("install.sh'");
+    expect(got.command).toBe("bash '/Users/me/DevCouncil/scripts/install.sh' --only=devmap");
+    expect(got.command).not.toContain("install-components.sh");
     expect(got.command).not.toContain("uv");
     expect(got.runnable).toBe(true);
   });
@@ -22,17 +23,30 @@ describe("buildDevcouncilInstallCommand", () => {
       preset: "all",
       sourceCheckout: "/opt/DevCouncil",
     });
-    expect(got.command).toContain("scripts/install.sh");
+    expect(got.command).toBe("bash '/opt/DevCouncil/scripts/install.sh'");
     expect(got.command).not.toContain("uv");
+    expect(got.runnable).toBe(true);
   });
 
-  it("installs the analysis suite from a checkout without the host script", () => {
+  it("installs the analysis suite from a checkout via install.sh analysis", () => {
     const got = buildDevcouncilInstallCommand({
       preset: "analysis",
       sourceCheckout: "/opt/DevCouncil",
     });
-    expect(got.command).toContain("install-components.sh");
-    expect(got.command).toContain("analysis");
+    expect(got.command).toBe("bash '/opt/DevCouncil/scripts/install.sh' analysis");
+    expect(got.command).not.toContain("install-components.sh");
+    expect(got.runnable).toBe(true);
+  });
+
+  it("refuses remote bulk host install without a checkout because the Go host requires Gusset via cgo", () => {
+    const got = buildDevcouncilInstallCommand({
+      preset: "all",
+      sourceCheckout: null,
+    });
+    expect(got.runnable).toBe(false);
+    expect(got.command).toBe("");
+    expect(got.command).not.toContain("cmd/devcouncil@latest");
+    expect(got.note).toContain("Gusset");
   });
 
   it("falls back to cargo --git when there is no checkout", () => {
@@ -101,5 +115,37 @@ describe("buildDevcouncilInstallCommand", () => {
     expect(got.command).toContain("powershell");
     expect(got.command).toContain("install.ps1");
     expect(got.command).toContain("-Components devmap");
+  });
+});
+
+describe("buildManviInstallCommand", () => {
+  it("installs manvi from a local checkout on Unix", () => {
+    const got = buildManviInstallCommand({ sourceCheckout: "/Users/me/Manvi" });
+    expect(got.runnable).toBe(true);
+    expect(got.command).toBe("go -C '/Users/me/Manvi/manvi' install ./cmd/manvi");
+  });
+
+  it("installs manvi from a local checkout on Windows", () => {
+    const got = buildManviInstallCommand({
+      sourceCheckout: "C:\\Users\\me\\Manvi",
+      windows: true,
+    });
+    expect(got.runnable).toBe(true);
+    expect(got.command).toBe("go -C 'C:\\Users\\me\\Manvi\\manvi' install ./cmd/manvi");
+  });
+
+  it("falls back to go install @latest when no checkout exists", () => {
+    const got = buildManviInstallCommand({ sourceCheckout: null });
+    expect(got.runnable).toBe(true);
+    expect(got.command).toBe(MANVI_GO_INSTALL_LATEST);
+  });
+
+  it("escapes single quotes and rejects newline/NUL checkout paths", () => {
+    const quoted = buildManviInstallCommand({ sourceCheckout: "/Users/o'brien/Manvi" });
+    expect(quoted.runnable).toBe(true);
+    expect(quoted.command).toContain("/Users/o'\\''brien/Manvi/manvi");
+
+    expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
+    expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);
   });
 });

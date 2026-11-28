@@ -1412,6 +1412,50 @@ pub(crate) fn apply_permission_mode(
     Ok(Some(expanded))
 }
 
+/// Validates a permission mode update for a running Claude Code control stream
+/// against the shared policy table and returns the wire mode value Claude Code
+/// accepts for `control_request` `set_permission_mode`.
+///
+/// Enforces the same `(mode == BYPASS_MODE) == acknowledged` symmetry as
+/// [`apply_permission_mode`], and normalizes the CLI flag `"manual"` to the
+/// canonical control-wire mode `"default"`.
+pub(crate) fn claude_control_permission_mode(
+    mode: &str,
+    acknowledged: bool,
+) -> Result<&'static str, String> {
+    let mode = mode.trim();
+    if mode.is_empty() {
+        return Err("Unsupported provider permission mode.".into());
+    }
+    if (mode == BYPASS_MODE) != acknowledged {
+        return Err(if acknowledged {
+            "Only bypass takes an acknowledgment.".into()
+        } else {
+            "Bypass requires acknowledgment for this attempt.".to_owned()
+        });
+    }
+    let (flags, _) = policy("claude", mode).map_err(|error| error.message)?;
+    match flags.as_slice() {
+        ["--permission-mode", "manual"] => Ok("default"),
+        ["--permission-mode", wire_mode] => Ok(*wire_mode),
+        _ => Err("Unsupported provider permission mode.".into()),
+    }
+}
+
+/// Maps a Claude Code wire or `system/status` `permissionMode` value back to
+/// Mavi's canonical permission mode id. Returns `None` for unrecognized values.
+pub(crate) fn mavi_mode_from_claude_wire(wire_mode: &str) -> Option<&'static str> {
+    match wire_mode.trim() {
+        "plan" => Some("inspect"),
+        "default" | "manual" => Some("ask"),
+        "acceptEdits" => Some("edit"),
+        "auto" => Some("auto_review"),
+        "dontAsk" => Some("preapproved"),
+        "bypassPermissions" => Some("bypass"),
+        _ => None,
+    }
+}
+
 fn policy(provider: &str, mode: &str) -> Result<(Vec<&'static str>, bool), WorkbenchError> {
     let flags = match (provider, mode) {
         ("codex", "inspect") => vec!["--sandbox", "read-only", "--ask-for-approval", "never"],
@@ -1550,13 +1594,18 @@ pub(super) fn arguments(
         COMPLETION
     };
     let skill = |name: &str| super::agy_plugin::skill_reference(provider, name);
+    let (a2a, parallel_tasks, worktrees) = (
+        skill("a2a"),
+        skill("parallel-tasks"),
+        skill("worktrees"),
+    );
     let (terminal, load, merge_train) = (skill("terminal"), skill("load"), skill("merge-train"));
     let (commit_and_merge, merge_prs, wrap_up) = (
         skill("commit-and-merge"),
         skill("merge-prs"),
         skill("wrap-up"),
     );
-    args.push(format!("Read the UTF-8 task brief at {quoted}. It opens with how to work in this repository (its own instructions, Waylode, DevMap and DevCouncil, and the verification rules), then the user's saved task and repository references. In this Waylode terminal, the {terminal} skill covers spawning and orchestrating child terminals or split file panes, the {load} skill covers checking host load before a heavy build or test and what a refusal for load means, and the {merge_train} skill covers verifying several finished branches together with one full gate run. When the user asks you to land work, the {commit_and_merge} skill commits and merges finished branches while keeping locked-in ones, the {merge_prs} skill merges pull requests, and the {wrap_up} skill winds agents down and lands everything; run those three only on the user's request. {scope} Do not publish changes (push, merge, release) on the user's behalf."));
+    args.push(format!("Read the UTF-8 task brief at {quoted}. It opens with how to work in this repository (its own instructions, Waylode, DevMap and DevCouncil, and the verification rules), then the user's saved task and repository references. In this Waylode terminal, the {a2a} skill covers peer discovery, messaging, and handoffs across Claude Code and Antigravity sessions, the {parallel_tasks} skill covers splitting multi-lane task launches, the {worktrees} skill covers worktree lifecycle, the {terminal} skill covers spawning and orchestrating child terminals or split file panes, the {load} skill covers checking host load before a heavy build or test and what a refusal for load means, and the {merge_train} skill covers verifying several finished branches together with one full gate run. When the user asks you to land work, the {commit_and_merge} skill commits and merges finished branches while keeping locked-in ones, the {merge_prs} skill merges pull requests, and the {wrap_up} skill winds agents down and lands everything; run those three only on the user's request. {scope} Do not publish changes (push, merge, release) on the user's behalf."));
     if args.iter().any(|a| a.len() > 16 * 1024 || a.contains('\0')) {
         return Err(error(
             "invalid_input",
@@ -1569,8 +1618,8 @@ pub(super) fn arguments(
 #[cfg(test)]
 mod permission_default_tests {
     use super::{
-        apply_permission_mode, permission_launchers, policy, validate_permission_default,
-        BYPASS_MODE, PERMISSION_MODES,
+        apply_permission_mode, claude_control_permission_mode, mavi_mode_from_claude_wire,
+        permission_launchers, policy, validate_permission_default, BYPASS_MODE, PERMISSION_MODES,
     };
 
     fn args(items: &[&str]) -> Option<Vec<String>> {
@@ -1712,6 +1761,64 @@ mod permission_default_tests {
                 .is_none(),
             "a plain shell gained arguments it never asked for"
         );
+    }
+
+    #[test]
+    fn claude_control_mode_maps_all_six_modes_and_enforces_bypass_ack() {
+        let cases = [
+            ("inspect", false, "plan"),
+            ("ask", false, "default"),
+            ("edit", false, "acceptEdits"),
+            ("auto_review", false, "auto"),
+            ("preapproved", false, "dontAsk"),
+            ("bypass", true, "bypassPermissions"),
+            (" ask ", false, "default"),
+        ];
+        for (mode, ack, expected) in cases {
+            assert_eq!(
+                claude_control_permission_mode(mode, ack).unwrap(),
+                expected,
+                "{mode} (ack={ack})"
+            );
+        }
+        assert!(
+            claude_control_permission_mode("bypass", false).is_err(),
+            "bypass without ack must fail"
+        );
+        for mode in PERMISSION_MODES.iter().filter(|m| **m != BYPASS_MODE) {
+            assert!(
+                claude_control_permission_mode(mode, true).is_err(),
+                "{mode} with ack must fail"
+            );
+        }
+        for bogus in ["", "  ", "yolo", "default", "manual", "BYPASS"] {
+            assert!(
+                claude_control_permission_mode(bogus, false).is_err(),
+                "{bogus:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn mavi_mode_from_claude_wire_round_trips_all_six_modes_and_manual_alias() {
+        for mode in PERMISSION_MODES {
+            let ack = mode == BYPASS_MODE;
+            let wire = claude_control_permission_mode(mode, ack).unwrap();
+            assert_eq!(
+                mavi_mode_from_claude_wire(wire),
+                Some(mode),
+                "round-trip failed for {mode} -> {wire}"
+            );
+        }
+        assert_eq!(mavi_mode_from_claude_wire("manual"), Some("ask"));
+        assert_eq!(mavi_mode_from_claude_wire(" default "), Some("ask"));
+        for unknown in ["", "  ", "yolo", "ask", "bypass", "PLAN", "accept_edits"] {
+            assert_eq!(
+                mavi_mode_from_claude_wire(unknown),
+                None,
+                "{unknown:?} must return None"
+            );
+        }
     }
 
     /// The chooser's list is derived, so this pins what it derives *to* — a
@@ -2577,6 +2684,9 @@ mod tests {
                 ("waylode:", "waylode-")
             };
             for skill in [
+                "a2a",
+                "parallel-tasks",
+                "worktrees",
                 "terminal",
                 "load",
                 "merge-train",

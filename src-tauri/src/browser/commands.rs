@@ -5,7 +5,8 @@
 //! [`UNSUPPORTED`](super::UNSUPPORTED).
 
 use super::{
-    policy, validate_id, validate_inspect_point, Bounds, BrowserElementPick, BrowserSnapshotPreview,
+    policy, sanitize_inspect_option, validate_id, validate_inspect_point, Bounds,
+    BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, MAX_URL_CHARS,
 };
 use serde::Deserialize;
 use tauri::AppHandle;
@@ -108,8 +109,10 @@ pub async fn cmd_browser_snapshot_preview(
 }
 
 /// Evaluates a zero-IPC hit-test inside `WKContentWorld.defaultClientWorld` at `(x, y)`
-/// within `viewport_width` x `viewport_height` and returns bounded element metadata.
+/// within `viewport_width` x `viewport_height` (or resolves `selector`/`query` directly)
+/// and returns bounded element metadata.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_browser_inspect_point(
     app: AppHandle,
     id: String,
@@ -117,10 +120,24 @@ pub async fn cmd_browser_inspect_point(
     y: f64,
     viewport_width: f64,
     viewport_height: f64,
+    stack_index: Option<u32>,
+    ancestor_depth: Option<u32>,
+    selector: Option<String>,
+    query: Option<String>,
+    frame_url: Option<String>,
+    shadow_host: Option<String>,
 ) -> Result<BrowserElementPick, String> {
     validate_id(&id)?;
     let (norm_x, norm_y) = validate_inspect_point(x, y, viewport_width, viewport_height)?;
-    imp::inspect_point(app, id, norm_x, norm_y).await
+    let options = InspectPointOptions {
+        stack_index: stack_index.unwrap_or(0).min(32),
+        ancestor_depth: ancestor_depth.unwrap_or(0).min(32),
+        selector: sanitize_inspect_option(selector, 512),
+        query: sanitize_inspect_option(query, 256),
+        frame_url: sanitize_inspect_option(frame_url, MAX_URL_CHARS),
+        shadow_host: sanitize_inspect_option(shadow_host, 256),
+    };
+    imp::inspect_point(app, id, norm_x, norm_y, options).await
 }
 
 /// Discovers loopback local servers (`portless` + bounded `lsof`) and any
@@ -286,6 +303,7 @@ mod imp {
         id: String,
         norm_x: f64,
         norm_y: f64,
+        options: browser::InspectPointOptions,
     ) -> Result<browser::BrowserElementPick, String> {
         let (sender, receiver) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
         on_main_thread(app, move |_| {
@@ -293,6 +311,7 @@ mod imp {
                 &id,
                 norm_x,
                 norm_y,
+                &options,
                 Box::new(move |outcome| {
                     let _ = sender.send(outcome);
                 }),
@@ -314,7 +333,9 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
-    use super::super::{Bounds, BrowserElementPick, BrowserSnapshotPreview, UNSUPPORTED};
+    use super::super::{
+        Bounds, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, UNSUPPORTED,
+    };
     use super::BrowserGo;
     use tauri::AppHandle;
 
@@ -350,6 +371,7 @@ mod imp {
         _: String,
         _: f64,
         _: f64,
+        _: InspectPointOptions,
     ) -> Result<BrowserElementPick, String> {
         Err(UNSUPPORTED.into())
     }

@@ -28,10 +28,14 @@ const CHANGELOG = `# Changelog
 `;
 
 describe("release notes extraction", () => {
-  it("accepts a tag with or without the leading v", () => {
+  it("accepts a tag with or without the leading v and rejects non-release headings", () => {
     expect(normalizeTag("v1.2.0")).toBe("1.2.0");
     expect(normalizeTag("1.2.0")).toBe("1.2.0");
+    expect(normalizeTag("v0.2.0-beta.2")).toBe("0.2.0-beta.2");
     expect(() => normalizeTag("  ")).toThrow();
+    expect(() => normalizeTag("Unreleased")).toThrow(/not a valid release version/);
+    expect(() => normalizeTag("v1.2.0-rc.1")).toThrow(/not a valid release version/);
+    expect(main(["--tag", "Unreleased"])).toBe(2);
   });
 
   it("returns only the requested version's section", () => {

@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   MAX_AGENT_ACTIONS,
-  actionKindForCommand,
   appendAction,
   makeAgentAction,
   type AgentActionEntry,
@@ -57,47 +56,5 @@ describe("makeAgentAction", () => {
   it("defaults verdict to null when absent", () => {
     const a = makeAgentAction({ kind: "stage", label: "f.rs", ok: true });
     expect(a.verdict).toBeNull();
-  });
-});
-
-describe("actionKindForCommand", () => {
-  it("maps guarded commands to coarse verbs", () => {
-    expect(actionKindForCommand("cmd_commit")).toBe("commit");
-    expect(actionKindForCommand("cmd_quick_commit")).toBe("commit");
-    expect(actionKindForCommand("cmd_push")).toBe("push");
-    expect(actionKindForCommand("cmd_rebase_interactive")).toBe("rebase");
-    expect(actionKindForCommand("cmd_stage_selective_patch")).toBe("stage");
-    expect(actionKindForCommand("cmd_add_worktree")).toBe("worktree");
-    expect(actionKindForCommand("cmd_write_file_content")).toBe("edit");
-    expect(actionKindForCommand("cmd_create_file")).toBe("edit");
-  });
-
-  it("maps every mutating surface to a human-readable verb", () => {
-    // The journal is the record of what an unattended agent did; a raw
-    // command name there is legible but inconsistent with its neighbours.
-    expect(actionKindForCommand("cmd_cherry_pick")).toBe("cherry-pick");
-    expect(actionKindForCommand("cmd_revert")).toBe("revert");
-    expect(actionKindForCommand("cmd_reset")).toBe("reset");
-    expect(actionKindForCommand("cmd_stash_action")).toBe("unstash");
-    expect(actionKindForCommand("cmd_repo_operation_action")).toBe("operation");
-    expect(actionKindForCommand("cmd_remote_change")).toBe("remote");
-    expect(actionKindForCommand("cmd_submodule_change")).toBe("submodule");
-    // The ones whose raw name is not already a verb must not leak it.
-    // `cmd_revert` and `cmd_reset` are excluded on purpose: their command
-    // name IS the verb, so mapping them to themselves is correct.
-    for (const cmd of [
-      "cmd_cherry_pick",
-      "cmd_stash_action",
-      "cmd_repo_operation_action",
-      "cmd_remote_change",
-      "cmd_submodule_change",
-    ]) {
-      expect(actionKindForCommand(cmd), cmd).not.toBe(cmd.slice(4));
-    }
-    expect(actionKindForCommand("cmd_terminal_run")).toBe("terminal");
-  });
-
-  it("passes unknown names through rather than guessing", () => {
-    expect(actionKindForCommand("cmd_something_new")).toBe("something_new");
   });
 });

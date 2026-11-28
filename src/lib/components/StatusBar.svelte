@@ -323,6 +323,7 @@
     {#if detail === "full"}
     <button
       type="button"
+      data-tour="palette"
       onclick={openCommandPalette}
       class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors text-micro"
       title="Open command palette"

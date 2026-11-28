@@ -5,14 +5,14 @@ import {
   computeSplitLayout,
   equalizeSplits,
   hasPane,
-  hydrateSplitTree,
+  insertChildSplitPane,
   leafPaneIds,
   MAX_SPLIT_PANES,
   movePaneToSplit,
   removePane,
+  removePaneAndReequalize,
   replacePane,
   resizeBranch,
-  serializeSplitTree,
   SPLIT_RATIO_MAX,
   SPLIT_RATIO_MIN,
   splitPane,
@@ -20,6 +20,7 @@ import {
   visiblePaneIds,
   minimumSplitHeight,
   MIN_PANE_HEIGHT_PX,
+  MIN_PANE_WIDTH_PX,
   normalizeSplitGroups,
   remapSplitTree,
   upsertSplitGroup,
@@ -179,23 +180,6 @@ describe("splitTree", () => {
     expect(adjacentPane(root, "topRight", "down")).toBe("bottomRight");
     expect(adjacentPane(root, "bottomRight", "up")).toBe("topRight");
     expect(adjacentPane(root, "bottomRight", "left")).toBe("left");
-  });
-
-  it("serializes and hydrates safely, pruning missing or duplicate panes", () => {
-    let root = splitPane(null, "p1", "p2", "row", "after", 0.6);
-    root = splitPane(root, "p2", "p3", "col", "after", 0.3);
-    const raw = serializeSplitTree(root);
-
-    const hydratedFull = hydrateSplitTree(raw, new Set(["p1", "p2", "p3"]));
-    expect(leafPaneIds(hydratedFull)).toEqual(["p1", "p2", "p3"]);
-
-    // p2 closed while persisted: collapses cleanly to [p1, p3].
-    const hydratedPartial = hydrateSplitTree(raw, new Set(["p1", "p3"]));
-    expect(leafPaneIds(hydratedPartial)).toEqual(["p1", "p3"]);
-
-    // Only 1 valid pane left: collapses to null (unsplit).
-    expect(hydrateSplitTree(raw, new Set(["p1"]))).toBeNull();
-    expect(hydrateSplitTree("{corrupt", new Set(["p1", "p2"]))).toBeNull();
   });
 
   it("serializes and remaps v2 persisted split workspaces across cold-boot tab id changes", async () => {
@@ -1042,5 +1026,46 @@ describe("split runs: equalize, resize and branch identity", () => {
     const map = new Map(["a", "b", "c"].map((id) => [id, id]));
     const ids = branchIds(remapSplitTree(shared, map)!);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+});
+
+describe("insertChildSplitPane and removePaneAndReequalize", () => {
+  it("arranges parent + 3 children as master/stack and re-equalizes when one closes", () => {
+    const t1 = insertChildSplitPane(null, "parent", "c1", 1200, 800)!;
+    expect(t1.kind).toBe("branch");
+    expect(leafPaneIds(t1)).toEqual(["parent", "c1"]);
+
+    const t2 = insertChildSplitPane(t1, "parent", "c2", 1200, 800)!;
+    expect(t2.kind).toBe("branch");
+    if (t2.kind === "branch") {
+      expect(t2.direction).toBe("row");
+      expect(t2.a).toEqual({ kind: "leaf", paneId: "parent" });
+      expect(t2.b.kind).toBe("branch");
+      if (t2.b.kind === "branch") expect(t2.b.direction).toBe("col");
+    }
+    expect(leafPaneIds(t2)).toEqual(["parent", "c1", "c2"]);
+
+    const t3 = insertChildSplitPane(t2, "parent", "c3", 1200, 800)!;
+    expect(leafPaneIds(t3)).toEqual(["parent", "c1", "c2", "c3"]);
+
+    // Narrow viewport below 2x minimum pane width refuses split (returns null).
+    expect(insertChildSplitPane(t1, "parent", "c2", MIN_PANE_WIDTH_PX * 2 - 10, 800)).toBeNull();
+
+    // Closing one child re-equalizes the surviving stack.
+    const rebalanced = removePaneAndReequalize(t3, "c2")!;
+    expect(leafPaneIds(rebalanced)).toEqual(["parent", "c1", "c3"]);
+    if (rebalanced.kind === "branch" && rebalanced.b.kind === "branch") {
+      expect(rebalanced.b.ratio).toBeCloseTo(0.5, 6);
+    }
+  });
+
+  it("caps splits at MAX_SPLIT_PANES", () => {
+    let tree: SplitNode | null = null;
+    for (let i = 1; i < MAX_SPLIT_PANES; i += 1) {
+      tree = insertChildSplitPane(tree, "parent", `c${i}`, 1200, 800);
+      expect(tree).not.toBeNull();
+    }
+    expect(leafPaneIds(tree)).toHaveLength(MAX_SPLIT_PANES);
+    expect(insertChildSplitPane(tree, "parent", "overflow", 1200, 800)).toBeNull();
   });
 });

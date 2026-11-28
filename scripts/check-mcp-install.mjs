@@ -904,10 +904,16 @@ export function readRepoHooks(root = REPO_ROOT) {
 /**
  * Where the app keeps its per-user state (`tool_config::default_config_dir`).
  *
- * @param {{ home?: string, platform?: string, xdg?: string | undefined }} [env]
+ * @param {{ home?: string, platform?: string, xdg?: string | undefined, appData?: string | undefined }} [env]
  */
-export function appConfigDir({ home = homedir(), platform = process.platform, xdg = process.env.XDG_CONFIG_HOME } = {}) {
+export function appConfigDir({
+  home = homedir(),
+  platform = process.platform,
+  xdg = process.env.XDG_CONFIG_HOME,
+  appData = process.env.APPDATA,
+} = {}) {
   if (platform === "darwin") return path.join(home, "Library", "Application Support", "Waylode");
+  if (platform === "win32") return path.join(appData || path.join(home, "AppData", "Roaming"), "Waylode");
   return path.join(xdg || path.join(home, ".config"), "waylode");
 }
 
@@ -1077,7 +1083,7 @@ export function auditHostRegistrations({ home = homedir(), claudeDir, env = proc
   /** @type {string[]} */
   const scanned = [];
 
-  const hasLegacyServer = (servers) => {
+  const hasLegacyServer = (/** @type {unknown} */ servers) => {
     if (!isRecord(servers)) return false;
     if ("gitpulse" in servers) return true;
     return Object.values(servers).some((entry) => {

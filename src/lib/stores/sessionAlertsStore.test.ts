@@ -68,7 +68,7 @@ describe("loading the alert settings", () => {
     const view = await store.loadSessionAlerts();
     expect(view.settings).toEqual(store.DEFAULT_SESSION_ALERT_SETTINGS);
     expect(invoke).not.toHaveBeenCalled();
-    expect(store.sessionAlertSettings()).toEqual(store.DEFAULT_SESSION_ALERT_SETTINGS);
+    expect(get(store.sessionAlerts).settings).toEqual(store.DEFAULT_SESSION_ALERT_SETTINGS);
   });
 
   it("starts with no hook reply misses on record and no record error, before the backend has said", async () => {
@@ -107,7 +107,7 @@ describe("loading the alert settings", () => {
     expect(invoke).toHaveBeenCalledTimes(1);
     expect(invoke).toHaveBeenCalledWith("cmd_session_alerts");
     expect(second.settings.enabled).toBe(true);
-    expect(store.sessionAlertSettings().enabled).toBe(true);
+    expect(get(store.sessionAlerts).settings.enabled).toBe(true);
     expect(get(store.sessionAlerts).status.delivered).toBe(3);
   });
 
@@ -132,7 +132,7 @@ describe("loading the alert settings", () => {
     invoke.mockResolvedValueOnce(viewWith({ enabled: true }));
     await store.loadSessionAlerts();
     expect(invoke).toHaveBeenCalledTimes(2);
-    expect(store.sessionAlertSettings().enabled).toBe(true);
+    expect(get(store.sessionAlerts).settings.enabled).toBe(true);
   });
 });
 
@@ -194,7 +194,7 @@ describe("refreshing and saving", () => {
     const settings = { ...store.DEFAULT_SESSION_ALERT_SETTINGS, enabled: false, sound: true };
     const view = await store.saveSessionAlerts(settings);
     expect(view.settings).toEqual(settings);
-    expect(store.sessionAlertSettings()).toEqual(settings);
+    expect(get(store.sessionAlerts).settings).toEqual(settings);
     expect(invoke).not.toHaveBeenCalled();
   });
 
@@ -206,7 +206,7 @@ describe("refreshing and saving", () => {
     const view = await store.saveSessionAlerts(asked);
     expect(invoke).toHaveBeenCalledWith("cmd_session_alerts_save", { settings: asked });
     expect(view.settings.enabled).toBe(true);
-    expect(store.sessionAlertSettings().enabled).toBe(true);
+    expect(get(store.sessionAlerts).settings.enabled).toBe(true);
   });
 
   it("a failed save reaches the caller and leaves the settings alone", async () => {
@@ -214,7 +214,7 @@ describe("refreshing and saving", () => {
     const store = await freshStore();
     invoke.mockRejectedValueOnce(new Error("save refused"));
     await expect(store.saveSessionAlerts({ ...store.DEFAULT_SESSION_ALERT_SETTINGS, sound: true })).rejects.toThrow("save refused");
-    expect(store.sessionAlertSettings()).toEqual(store.DEFAULT_SESSION_ALERT_SETTINGS);
+    expect(get(store.sessionAlerts).settings).toEqual(store.DEFAULT_SESSION_ALERT_SETTINGS);
   });
 });
 

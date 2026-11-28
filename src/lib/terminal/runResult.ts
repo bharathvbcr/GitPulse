@@ -220,6 +220,8 @@ export interface TerminalListing {
   parent_session_id?: string;
   /** Live or user-named session title, when recorded by the host or durable ledger. */
   title?: string;
+  /** Optional parent-scoped alias assigned at orchestrated spawn/grant time. */
+  name?: string;
   /**
    * Milliseconds since its terminal last printed, when the host that holds the
    * PTY can say. Absent is unknown, never quiet.

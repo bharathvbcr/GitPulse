@@ -112,7 +112,7 @@ export function workspaceSurfaces(os: HostOS): readonly WorkspaceSurfaceCard[] {
       id: "fleet",
       name: "Fleet",
       shortcut: shortcutTextLabel("⌘⇧F", os),
-      summary: "Multi-repo command center for dirty trees, sync counts, worktrees, and health.",
+      summary: "Multi-repository command center for dirty trees, sync counts, worktrees, and health.",
     },
     {
       id: "agents",
@@ -144,13 +144,13 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
     id: "mcp",
     name: "Connect your agent",
     badge: "Bundled · No Rust needed",
-    summary: "Links bundled waylode-mcp (80 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
+    summary: "Links bundled waylode-mcp (83 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
   },
   {
     id: "devmap",
-    name: "DevMap",
+    name: "DevCouncil (DevMap + Analysis)",
     badge: "Optional CLI",
-    summary: "Structural code map powering Code → Map, symbol search, callers, and blast radius.",
+    summary: "Structural code map (devmap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
   },
   {
     id: "manvi",
@@ -191,7 +191,7 @@ export function privacyLayers(os: HostOS): readonly PrivacyLayerCard[] {
     {
       id: "repo-trust",
       title: "2. Waylode Repository Trust",
-      summary: "Per-folder Trust and Open check before background scans or repo hooks run. Separate from OS folder access.",
+      summary: "Per-folder Trust and Open check before background scans or repository hooks run. Separate from OS folder access.",
     },
     {
       id: "never-requested",
@@ -214,13 +214,13 @@ export function powerTips(os: HostOS): readonly PowerTipItem[] {
       id: "palette",
       title: "Command Palette (8 modes)",
       keys: shortcutTextLabel("⌘K", os),
-      detail: "Switch prefixes: > commands, / files, % repos, # commits, @ branches, : symbols, :: workspace, ? help.",
+      detail: "Switch prefixes: > commands, / files, % repositories, # commits, @ branches, : symbols, :: workspace, ? help.",
     },
     {
       id: "nav-chords",
       title: "Tabs, Views & Lenses",
       keys: `${shortcutTextLabel("⌘1–9", os)} · ${platformChord("⌥⌘1–4", "Ctrl+Shift+1–4", os)} · ${shortcutTextLabel("⌥1–4", os)}`,
-      detail: "Jump repo tabs, switch views, or switch active-view sections without leaving the keyboard.",
+      detail: "Jump repository tabs, switch views, or switch active-view sections without leaving the keyboard.",
     },
     {
       id: "undo",

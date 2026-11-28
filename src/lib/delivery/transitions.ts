@@ -78,21 +78,6 @@ export function settledSince<T extends PhasedRow>(
   return transitions;
 }
 
-/**
- * The transitions that ended well.
- *
- * Filtered on `settled_ok` rather than derived by negating "ended badly",
- * because that complement includes `unknown`, and calling that a success is
- * the exact mistake [`isVerdict`] exists to prevent. An unjudgeable state is
- * settled but is neither a success to count nor a failure to announce.
- */
-export function successesSince<T extends PhasedRow>(
-  previous: readonly T[],
-  next: readonly T[],
-): PhaseTransition<T>[] {
-  return settledSince(previous, next).filter((t) => t.to === "settled_ok");
-}
-
 /** Whether any row in a snapshot is still moving — the poll gate. */
 export function anyInFlight(rows: readonly PhasedRow[]): boolean {
   return rows.some((row) => isInFlight(row.phase));

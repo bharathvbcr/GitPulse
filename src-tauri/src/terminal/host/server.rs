@@ -399,6 +399,9 @@ impl Host {
             Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
             Request::List => json(engine::list_sessions(&self.engine)?),
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
+            Request::Foreground { session } => {
+                json(crate::terminal::engine_foreground_fast(&self.engine, &session)?)
+            }
             Request::ListeningPorts { session } => {
                 json(engine::session_listening_ports(&self.engine, &session)?)
             }
@@ -583,6 +586,7 @@ fn operation_label(request: &Request) -> &'static str {
         Request::StopAll => "host_stop_all",
         Request::Attach { .. } | Request::AttachTracked { .. } => "host_attach",
         Request::Context { .. } => "host_context",
+        Request::Foreground { .. } => "host_foreground",
         Request::Transcript { .. } => "host_transcript",
         Request::Telemetry { .. } => "host_telemetry",
         Request::SetAgentMeta { .. } => "host_agent_meta",

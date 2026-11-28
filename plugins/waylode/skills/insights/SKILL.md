@@ -11,7 +11,7 @@ metadata:
 
 # Waylode insights
 
-Waylode's `waylode-mcp` server exposes **80 canonical tools** (**69 `waylode_*`** + **11 `devmap_*`**) and **4 MCP Prompts** (**43** read-only tools with `readOnlyHint: true`, and **37** mutating tools — **30** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 11 embedded `devmap_*` tools and expose only the **69 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
+Waylode's `waylode-mcp` server exposes **83 canonical tools** (**72 `waylode_*`** + **11 `devmap_*`**) and **4 MCP Prompts** (**44** read-only tools with `readOnlyHint: true`, and **39** mutating tools — **32** non-destructive and **7** destructive). Set `WAYLODE_MCP_NO_DEVMAP=1` (legacy `GITPULSE_MCP_NO_DEVMAP=1`) when standalone `devmap mcp` is already loaded to suppress the 11 embedded `devmap_*` tools and expose only the **72 `waylode_*`** tools without tool-name collisions. Legacy `gitpulse_*` tool aliases are accepted silently (or advertised when `WAYLODE_MCP_EXPOSE_LEGACY=1`).
 
 Read-only tools never touch git or task state: they create and migrate nothing. All mutating and destructive tools require the repository to be **trusted** in Waylode, and git mutations additionally run through `harness::guard_command`. Destructive tools (`waylode_delete_task`, `waylode_merge_tasks`, `waylode_worktree_prune`, `waylode_worktree_merge`, `waylode_worktree_merge_batch`, `waylode_checkpoint_restore`, `waylode_session_teardown`) are marked `destructiveHint: true`.
 
@@ -48,7 +48,7 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | When |
 | --- | --- |
-| `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects` | In-process DevMap symbol search, callers/impact, dependencies, shortest call trace, dead symbols, and regression suspects |
+| `waylode_codeintel_search`, `waylode_codeintel_impact`, `waylode_codeintel_dependencies`, `waylode_codeintel_trace`, `waylode_codeintel_dead_symbols`, `waylode_codeintel_suspects`, `waylode_codeintel_blast` | In-process DevMap symbol search, callers/impact, dependencies, shortest call trace, dead symbols, regression suspects, and change-set blast radius |
 | `devmap_status`, `devmap_search`, `devmap_dependencies`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_clones`, `devmap_preview`, `devmap_explore`, `devmap_affected_tests` | Embedded DevMap parity (11 tools: suppressed when `WAYLODE_MCP_NO_DEVMAP=1` is set alongside standalone `devmap mcp`) |
 
 ### Worktrees, stacks, commits, landing, and checkpoints (see `waylode:worktrees`, `waylode:collisions`, `waylode:commit-and-merge`)
@@ -64,8 +64,8 @@ It surfaces Waylode-owned facts and selected **DevCouncil** modules (in-process 
 
 | Tool | Kind | Purpose |
 | --- | --- | --- |
-| `waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`, `waylode_inbox_read` | read | Discover peers (with a `discovery` report and `capability` filter), non-destructive inbox peek (`acked: false`), per-message delivery receipts (mailbox state, readers, expiry notices), and read structured inbox `threads` + `lanes` |
-| `waylode_agent_register`, `waylode_agent_send`, `waylode_agent_inbox`, `waylode_agent_wait`, `waylode_agent_deregister`, `waylode_inbox_post`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | write | Peer registration, direct/multi-peer/broadcast (`to_peer: "all"`) A2A messaging, ack drain, bounded `<=45s` waits, deregister, and structured asks |
+| `waylode_agent_peers`, `waylode_agent_peek`, `waylode_agent_status`, `waylode_inbox_read` | read | Discover peers (with a `discovery` report plus `skill` and `provider` filters), non-destructive inbox peek (`acked: false`), per-message delivery receipts read from `lanes/receipts.json` (mailbox state, readers, expiry notices), and read structured inbox `threads`, `lanes`, `peers`, and `handoffs` |
+| `waylode_agent_register`, `waylode_agent_send`, `waylode_agent_inbox`, `waylode_agent_wait`, `waylode_agent_handoff`, `waylode_agent_result`, `waylode_claim_transfer`, `waylode_agent_deregister`, `waylode_inbox_post`, `waylode_inbox_answer`, `waylode_inbox_withdraw` | write | Peer registration, direct/multi-peer/broadcast (`to_peer: "all"`) A2A messaging, ack drain, bounded `<=45s` waits, one structured work handoff tool (`waylode_agent_handoff`, an `action` lifecycle over one durable record) with verified results (`waylode_agent_result`), atomic claim transfers, deregister, and structured asks |
 
 ### Task board, parallel kickoff, terminals, and browser (see `waylode:tasks`, `waylode:parallel-tasks`, `waylode:terminal`, `waylode:wrap-up`)
 
@@ -101,11 +101,15 @@ waylode-mcp tools                             # catalog, one line each, read or 
 waylode-mcp describe waylode_insights         # description and input schema
 waylode-mcp call waylode_insights repo_path=/abs/repo
 waylode-mcp call waylode_collision_risk repo_path=/abs/repo path=src/lib.rs --compact
+waylode-mcp call waylode_agent_send --write repo_path=/abs/repo from_peer=claude:coord to_peers='["codex-1","agy-1"]' body='Ready'
+printf '{"repo_path":"/abs/repo","from_peer":"claude:coord","to_peers":["codex-1"],"body":"Ready"}\n' | waylode-mcp call waylode_agent_send --write --json -
 waylode-mcp read waylode://server/manifest    # resources and URI templates
-waylode-mcp read waylode://status/abs/repo    # one facet by name and absolute repo path
+waylode-mcp read waylode://status/abs/repo    # repo facets: status, peers, threads, handoffs, radar, blast
+# Also: waylode://peers{+repo_path}, waylode://threads{+repo_path}, waylode://handoffs{+repo_path},
+#       waylode://radar{+repo_path}, waylode://blast{+repo_path}
 ```
 
-`call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`).
+`call` runs the server's own in-process validation, trust, and policy gates. Non-read-only tools require `--write`. Pass `repo_path` explicitly as a literal absolute path (never `$PWD`), pass array arguments as JSON-quoted values (e.g. `to_peers='[...]'`), or pass a full JSON object via `--json -` on stdin.
 
 | Exit | Meaning |
 | --- | --- |

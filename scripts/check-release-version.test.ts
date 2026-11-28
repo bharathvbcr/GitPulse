@@ -131,6 +131,8 @@ describe("release version gate", () => {
       "src-tauri/Cargo.toml",
       `src-tauri/Cargo.lock (${CRATE_NAME})`,
       `crates/waylode-worktree/Cargo.lock (${CRATE_NAME})`,
+      "crates/waylode-worktree/Cargo.toml",
+      "crates/waylode-worktree/Cargo.lock (waylode-worktree)",
       "plugins/waylode/plugin.json",
       "plugins/waylode/.claude-plugin/plugin.json",
       "plugins/waylode/.codex-plugin/plugin.json",
@@ -189,6 +191,64 @@ describe("release version gate", () => {
     const { code, stdout } = await runScript(["--root", dir]);
     expect(code).toBe(0);
     expect(stdout).not.toContain("crates/standalone");
+  });
+
+  it("fails when a companion crate's Cargo.toml or lock entry drifts from the app version", async () => {
+    const dir = await scratchTree("companion-crate-drift");
+    await mkdir(path.join(dir, "crates", "waylode-worktree"), { recursive: true });
+    await writeFile(
+      path.join(dir, "crates", "waylode-worktree", "Cargo.toml"),
+      `[package]\nname = "waylode-worktree"\nversion = "9.9.9"\n`,
+    );
+    await writeFile(
+      path.join(dir, "crates", "waylode-worktree", "Cargo.lock"),
+      `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "0.4.2"\n\n[[package]]\nname = "waylode-worktree"\nversion = "9.9.9"\n`,
+    );
+    const { code, stdout } = await runScript(["--root", dir]);
+    expect(code).toBe(1);
+    expect(stdout).toMatch(/crates\/waylode-worktree\/Cargo\.toml = "9\.9\.9"/);
+    expect(stdout).toMatch(/crates\/waylode-worktree\/Cargo\.lock \(waylode-worktree\) = "9\.9\.9"/);
+  });
+
+  it("fails when an internal crate under src-tauri/crates/ disagrees with its lockfile or src-tauri/Cargo.lock", async () => {
+    const dir = await scratchTree("internal-crate-lock-drift");
+    await mkdir(path.join(dir, "src-tauri", "crates", "waylode-protocol"), { recursive: true });
+    await writeFile(
+      path.join(dir, "src-tauri", "crates", "waylode-protocol", "Cargo.toml"),
+      `[package]\nname = "waylode-protocol"\nversion = "0.2.0"\n`,
+    );
+    await writeFile(
+      path.join(dir, "src-tauri", "crates", "waylode-protocol", "Cargo.lock"),
+      `version = 4\n\n[[package]]\nname = "waylode-protocol"\nversion = "0.1.0"\n`,
+    );
+    const { code, stdout } = await runScript(["--root", dir]);
+    expect(code).toBe(1);
+    expect(stdout).toMatch(/internal crate lock drift: src-tauri\/crates\/waylode-protocol\/Cargo\.lock \(waylode-protocol\) = "0\.1\.0"/);
+  });
+
+  it("checks optional version fields in root marketplace manifests when present", async () => {
+    const dir = await scratchTree("marketplace-drift");
+    await mkdir(path.join(dir, ".claude-plugin"), { recursive: true });
+    await writeFile(
+      path.join(dir, ".claude-plugin", "marketplace.json"),
+      JSON.stringify({ name: "waylode", plugins: [{ name: "waylode", version: "0.4.1" }] }, null, 2),
+    );
+    const { code, stdout } = await runScript(["--root", dir]);
+    expect(code).toBe(1);
+    expect(stdout).toMatch(/\.claude-plugin\/marketplace\.json \(waylode\) = "0\.4\.1"/);
+  });
+
+  it("reports MSI and bundle-target violations even when another manifest disagrees", async () => {
+    const dir = await scratchTree("drift-plus-wix", {
+      tauri: "0.4.2-beta.1",
+      wix: "0.4.2.99",
+      targets: "all",
+    });
+    const { code, stdout } = await runScript(["--root", dir]);
+    expect(code).toBe(1);
+    expect(stdout).toMatch(/manifest versions disagree/);
+    expect(stdout).toMatch(/needs bundle\.windows\.wix\.version = "0\.4\.2\.1"/);
+    expect(stdout).toMatch(/needs bundle\.targets/);
   });
 
   it("does not gate on a package-lock.json, which Bun neither writes nor reads", async () => {

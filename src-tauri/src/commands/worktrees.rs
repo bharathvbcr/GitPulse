@@ -1024,6 +1024,10 @@ pub struct InboxSnapshot {
     pub repo_path: String,
     pub threads: Vec<crate::engine::agent_bus::AgentInboxThread>,
     pub lanes: Vec<crate::engine::agent_bus::AgentLaneClaim>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
     pub total: usize,
 }
 
@@ -1034,7 +1038,26 @@ pub struct InboxMessageReceipt {
     pub message: crate::engine::agent_bus::AgentBusMessage,
 }
 
-/// Reads persistent Agent Inbox threads plus active registered agent lanes.
+#[derive(Debug, Serialize)]
+pub struct AgentPeersSnapshot {
+    pub ok: bool,
+    pub repo_path: String,
+    pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AgentHandoffReceipt {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::engine::agent_bus::AgentWorkHandoff>,
+    pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<crate::engine::agent_bus::AgentBusMessage>,
+}
+
+/// Reads persistent Agent Inbox threads plus active registered agent lanes,
+/// reconciled peers, and structured work handoffs.
 #[tauri::command(async)]
 pub async fn cmd_inbox_read(
     repo_path: String,
@@ -1062,11 +1085,15 @@ pub async fn cmd_inbox_read(
             threads.truncate(cap);
         }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
+        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path)?;
+        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
             repo_path,
             threads,
             lanes,
+            peers,
+            handoffs,
             total,
         })
     })
@@ -1191,6 +1218,209 @@ pub async fn cmd_inbox_withdraw(
             thread_key: Some(thread_key),
             message,
         })
+    })
+    .await
+}
+
+/// Posts a developer answer onto an open structured ask thread (`thread_key`).
+#[tauri::command(async)]
+pub async fn cmd_inbox_answer(
+    repo_path: String,
+    from_agent: String,
+    thread_key: String,
+    body: String,
+) -> Result<InboxMessageReceipt, IpcError> {
+    off_thread(move || {
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        crate::engine::process::mark_user_action(&repo_path);
+        let message = crate::engine::agent_bus::answer_ask(
+            &repo_path,
+            crate::engine::agent_bus::MessageOrigin::Person,
+            &from_agent,
+            &thread_key,
+            &body,
+        )?;
+        Ok(InboxMessageReceipt {
+            ok: true,
+            thread_key: Some(thread_key),
+            message,
+        })
+    })
+    .await
+}
+
+/// Lists live reconciled peers (`peers.json` + OS/lock/transcript truth) and
+/// durable structured work handoffs (`handoffs.json`).
+#[tauri::command(async)]
+pub async fn cmd_agent_peers(repo_path: String) -> Result<AgentPeersSnapshot, IpcError> {
+    off_thread(move || {
+        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path)?;
+        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+        Ok(AgentPeersSnapshot {
+            ok: true,
+            repo_path,
+            peers,
+            handoffs,
+        })
+    })
+    .await
+}
+
+/// Creates, transitions, or lists durable structured work handoffs (`lanes/handoffs.json`).
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_agent_handoff(
+    repo_path: String,
+    action: String,
+    actor_peer: Option<String>,
+    handoff_id: Option<String>,
+    to_peer: Option<String>,
+    title: Option<String>,
+    summary: Option<String>,
+    files: Option<Vec<String>>,
+    symbols: Option<Vec<String>>,
+    worktree_path: Option<String>,
+    branch: Option<String>,
+    base_commit: Option<String>,
+    head_commit: Option<String>,
+    acceptance_criteria: Option<Vec<String>>,
+    verification_commands: Option<Vec<String>>,
+    task_id: Option<String>,
+    transfer_claims: Option<bool>,
+    result_summary: Option<String>,
+    status: Option<String>,
+) -> Result<AgentHandoffReceipt, IpcError> {
+    off_thread(move || {
+        let normalized_action = action.trim().to_ascii_lowercase();
+        if normalized_action == "list" {
+            let status_filter = status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != "all")
+                .map(crate::engine::agent_bus::HandoffStatus::parse)
+                .transpose()?;
+            let handoffs = crate::engine::agent_bus::list_work_handoffs(
+                &repo_path,
+                actor_peer.as_deref(),
+                status_filter,
+            )?;
+            return Ok(AgentHandoffReceipt {
+                ok: true,
+                handoff: None,
+                handoffs,
+                message: None,
+            });
+        }
+
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        crate::engine::process::mark_user_action(&repo_path);
+        let actor = actor_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("developer")
+            .to_string();
+
+        if normalized_action == "offer" {
+            // The same offer the MCP tool makes (envelope, base commit, record and offer row
+            // under one lock); delivery to a live peer is left to the app, as it always was.
+            let offered = crate::mcp::handoff_tools::record_offer(
+                &crate::mcp::handoff_tools::OfferParams {
+                    repo_path: repo_path.clone(),
+                    origin: crate::engine::agent_bus::MessageOrigin::Person,
+                    from_peer: actor,
+                    to_peer: to_peer.unwrap_or_default(),
+                    title: title.unwrap_or_default(),
+                    summary,
+                    acceptance: acceptance_criteria.unwrap_or_default(),
+                    files: files.unwrap_or_default(),
+                    symbols: symbols.unwrap_or_default(),
+                    steps: Vec::new(),
+                    notes: None,
+                    verification_commands: verification_commands.unwrap_or_default(),
+                    include_uncommitted: false,
+                    force_ignored: false,
+                    task_id,
+                    branch,
+                    worktree_path,
+                    base_commit,
+                    handoff_id,
+                    transfer_claims: transfer_claims.unwrap_or(false),
+                },
+            )
+            .map_err(CommandError::plain)?;
+            let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+            return Ok(AgentHandoffReceipt {
+                ok: true,
+                handoff: Some(offered.record),
+                handoffs,
+                message: Some(offered.message),
+            });
+        }
+
+        let next_status = match normalized_action.as_str() {
+            "accept" => crate::engine::agent_bus::HandoffStatus::Accepted,
+            "decline" => crate::engine::agent_bus::HandoffStatus::Declined,
+            "progress" | "in_progress" => crate::engine::agent_bus::HandoffStatus::InProgress,
+            "complete" | "completed" => crate::engine::agent_bus::HandoffStatus::Completed,
+            "fail" | "failed" => crate::engine::agent_bus::HandoffStatus::Failed,
+            "block" | "blocked" => crate::engine::agent_bus::HandoffStatus::Blocked,
+            "cancel" | "cancelled" => crate::engine::agent_bus::HandoffStatus::Cancelled,
+            other => {
+                return Err(CommandError::plain(format!(
+                    "Unsupported handoff action '{other}'; expected list, offer, accept, decline, progress, complete, fail, block, or cancel."
+                )));
+            }
+        };
+        let target_id = handoff_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CommandError::plain("handoff_id is required for handoff transitions."))?;
+        let (handoff, message) = crate::engine::agent_bus::transition_work_handoff(
+            &repo_path,
+            crate::engine::agent_bus::MessageOrigin::Person,
+            &actor,
+            target_id,
+            next_status,
+            result_summary.as_deref(),
+            head_commit.as_deref(),
+        )?;
+        let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
+        Ok(AgentHandoffReceipt {
+            ok: true,
+            handoff: Some(handoff),
+            handoffs,
+            message: Some(message),
+        })
+    })
+    .await
+}
+
+/// Atomically transfers file and symbol claims from `from_peer` to `to_peer`
+/// across `lanes/claims.json` and `file-claims.jsonl`.
+#[tauri::command(async)]
+pub async fn cmd_claim_transfer(
+    repo_path: String,
+    from_peer: String,
+    to_peer: String,
+    files: Option<Vec<String>>,
+    symbols: Option<Vec<String>>,
+    worktree_path: Option<String>,
+) -> Result<crate::engine::agent_bus::ClaimTransferResult, IpcError> {
+    off_thread(move || {
+        crate::repository_trust::require(std::path::Path::new(&repo_path))?;
+        crate::engine::process::mark_user_action(&repo_path);
+        crate::engine::agent_bus::execute_claim_transfer(
+            crate::engine::agent_bus::ClaimTransferRequest {
+                repo_path,
+                from_peer,
+                to_peer,
+                files: files.unwrap_or_default(),
+                symbols: symbols.unwrap_or_default(),
+                worktree_path,
+            },
+        )
     })
     .await
 }

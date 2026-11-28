@@ -263,6 +263,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                             ending: false,
                             parent_session_id: None,
                             title: None,
+                            name: None,
                             quiet_ms: None,
                             protected: false,
                         })

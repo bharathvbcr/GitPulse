@@ -1,177 +1,148 @@
-# GitPulse promo threads (Nov 2026)
+# Waylode promo threads (Nov 2026)
 
-Each post sits in its own block so you can copy it on its own. Every post is 280 characters or fewer
-(X counts each URL as 23), so the same text also works on Threads and Bluesky.
+Each post sits in its own block so you can copy it on its own. Every X/Threads/Bluesky post below
+is 280 characters or fewer (with X counting each URL as 23 characters), so the same text works on
+X, Threads, and Bluesky.
+
+Brand rule: **Waylode** is the sole official product name; *"also called 'Whale' out loud"* is a
+light spoken recall cue, and *Whale Sonic* (DevMap Code Graph), *Whale Song* (A2A Peer Bus), and
+*Whale Pod* (Fleet & Agents Tree) stay secondary to the canonical names.
 
 ---
 
-## A. Main thread (8 posts), with privacy as the hook
+## A. Main thread (8 posts) — Local-first multi-agent workspace
 
 ```text
 "If the product is free, you're the product."
 
-GitPulse is free too. So here's how you can check it isn't doing that to you:
+Waylode — also called "Whale" out loud — is free too. So you can check it instead of trusting it:
 
-• no telemetry in the app
 • no account, no sign-in
-• the code is MIT/Apache-2.0 on GitHub, so you can read it yourself
+• local-first; no analytics dependency added
+• MIT/Apache-2.0 on GitHub
 
 🧵
 ```
 
 ```text
-What GitPulse is: a local-first desktop app for running coding agents across your repos.
+What Waylode is: a local-first Rust/Tauri 2 workspace for running coding agents across your repos.
 
-It's a full Git client (commit graph, diffs, 3-way conflict editor, reflog, PRs, Actions), plus what you need once several agents are working at the same time.
+A full Git client (graph, diffs, 3-way conflicts, pure-ODB proposals, AIMD merge train, reflog, PRs, Actions), plus what you need once 4–10 agents run at once.
 ```
 
 ```text
 Your agents stay yours.
 
-Claude Code, Codex, Antigravity and Grok run as their own CLIs, in your terminal, signed in to your own accounts.
+Claude Code, Codex, Antigravity, Manvi and Grok run in your terminal from your own CLIs and accounts.
 
-GitPulse doesn't sit between you and the model. It launches, watches and guards the agents.
+Waylode doesn't sit between you and the model. It launches, watches, guards and lands their work.
 ```
 
 ```text
-What it adds on top:
+How it stops 4–10 agents from colliding:
 
-• each agent gets its own worktree
-• a collision radar warns before two agents edit the same file
-• a command gate and a secret check on commits
-• undo snapshots before risky operations
-• a load scheduler so your laptop stays usable
+• Whale Pod (Fleet & Agents tree): live detection of unlaunched sessions
+• Whale Song (A2A Peer Bus): cross-vendor mailbox + structured asks
+• 3-layer CSR/ODB collision radar + file claims + PreToolUse guard hook
 ```
 
 ```text
-Agents connect to GitPulse over MCP, so they see the same worktrees, sessions and tasks you do.
+How agents actually know the codebase:
 
-When an agent finds out-of-scope work, it files a task on your board instead of burying it in a transcript. You can launch the next agent from that card.
+• Whale Sonic (DevMap Code Graph): StackedStore shares a sealed base.sqlite + lazy delta.sqlite across worktrees
+• layered blast radius (disclosing unattributed lines), regression suspects, affected tests + scoped CI:local
 ```
 
 ```text
-About "free":
+Systems primitives under the hood:
 
-Everything you use as an individual stays free. If I ever charge, it will be for team features, not for what you already have.
-
-Today there are no paid plans at all. It's an early beta.
+• APFS clonefile CoW caches (1.8 MB private bytes vs 26.7 GB cold build)
+• git replay stack restacking + AIMD batched Land Queue
+• Host-Load Governor + build slot leases
+• Manvi 8-status gate, Turn Checkpoints, persistent waylode-ptyd
 ```
 
 ```text
 Honest status:
 
-• v0.2 beta
-• tested on macOS; Windows and Linux builds exist but I haven't tested them yet
-• it still uses the network for what you ask it to do: git remotes, GitHub, update checks
+• v0.2.0-beta.1 out for macOS (Linux/Windows builds exist in CI, not yet tested)
+• no analytics dependency added (full network audit pending)
+• still uses the network for git remotes, GitHub, and your configured providers
 
-Bug reports and blunt feedback are welcome.
+Blunt feedback welcome.
 ```
 
 ```text
-Download the beta: https://gitpulse.vbcr.dev
+Download the beta: https://waylode.vbcr.dev/
+Live browser demo (no install; works on Linux & Windows too): https://waylode.vbcr.dev/waylode-app/index.html
 Code: https://github.com/bharathvbcr/GitPulse
-Demo: https://youtu.be/xaOntdnH4aM
 
-If it's useful to you, a star or a repost helps an early project a lot.
+5 views, 11 sections, 83 MCP tools (72 waylode_* + 11 devmap_*), MIT/Apache-2.0.
 ```
 
 ---
 
-## B. Short thread (4 posts), with the product as the hook
+## B. Short thread (4 posts) — *Whale Sonic* + *Whale Song* + ADE Primitives
 
 ```text
-I built GitPulse: a free, open-source Git client with an agent workspace built in.
+I built Waylode (also called "Whale" out loud): a free, open-source Rust + Tauri 2 workspace for parallel coding agents.
 
-Run Claude Code, Codex, Antigravity or Grok across your repos. Each one gets its own worktree, and GitPulse warns you before two of them edit the same file.
+Run Claude Code, Codex, Antigravity or Manvi across repos with stacked DevMap graphs, cross-vendor A2A messaging, and a full Git client.
 
 🧵
 ```
 
 ```text
-Your agents run in your own terminal, from your own CLIs and accounts.
+Whale Sonic (DevMap Code Graph) + Whale Song (A2A Peer Bus):
 
-GitPulse doesn't proxy them or sit between you and the model. It launches, watches and guards them, and it gives you the Git client to land their work.
+Agents share a zero-copy StackedStore across worktrees for blast radius, regression suspects & affected tests—and coordinate cross-vendor via peer inbox, structured asks, file claims & 3-layer CSR/ODB radar.
 ```
 
 ```text
-No telemetry. No account. MIT/Apache-2.0, so you can read every line.
+Built to keep your Mac usable under 4–10 agents:
 
-Individual features stay free. There are no paid plans today. If paid plans come later, they'll be for teams.
+• APFS clonefile dependency caches + Host-Load Governor & build slot leases
+• AIMD batched Land Queue (git merge-tree --stdin + CoW scratch verify)
+• Manvi 8-status gate, CAS undo, Turn Checkpoints, persistent waylode-ptyd
 ```
 
 ```text
-Beta, tested on macOS: https://gitpulse.vbcr.dev
+Beta (tested on macOS): https://waylode.vbcr.dev/
+Live UI in browser (no install, Linux/Win too): https://waylode.vbcr.dev/waylode-app/index.html
 Code: https://github.com/bharathvbcr/GitPulse
-Demo: https://youtu.be/xaOntdnH4aM
 
-Feedback welcome, especially from Windows and Linux users.
+No account, local-first, MIT/Apache-2.0.
 ```
 
 ---
 
-## C. Single post (links go in the first reply)
+## C. Single X / Threads / Bluesky post (links in first reply)
 
 ```text
-GitPulse: a free, open-source Git client that runs your coding agents side by side.
+Waylode (also called "Whale" out loud): a free, MIT/Apache-2.0 Git client and workspace for running Claude Code, Codex, Antigravity & Manvi side by side.
 
-Claude Code, Codex, Antigravity and Grok stay in your own terminal. Each one gets its own worktree, with collision warnings and undo snapshots.
-
-No telemetry. No account. MIT/Apache-2.0.
+Stacked DevMap graphs (Whale Sonic), A2A peer bus (Whale Song), 3-layer collision radar, load governor & AIMD merge train.
 ```
 
 First reply:
 
 ```text
-Beta (tested on macOS): https://gitpulse.vbcr.dev
+Beta (tested on macOS): https://waylode.vbcr.dev/
+Try the real UI in your browser (no install, Linux & Windows too): https://waylode.vbcr.dev/waylode-app/index.html
 Code: https://github.com/bharathvbcr/GitPulse
 Demo: https://youtu.be/xaOntdnH4aM
 ```
 
 ---
 
-## D. Reply for the telemetry conversation (doesn't name anyone)
+## D. Local-first & inspectable open-source reply
 
 ```text
-This is why GitPulse has no telemetry and no account. The code is MIT/Apache-2.0, so "trust me" isn't the deal. You can read it.
+Waylode (also called "Whale" out loud) is local-first, needs no account, and adds no analytics dependency—under MIT/Apache-2.0 so you can inspect every line instead of trusting a policy.
 
-It's a free Git client plus an agent workspace. Your agents run from your own terminal.
+Your agents stay in your own terminal.
 
 https://github.com/bharathvbcr/GitPulse
-```
-
----
-
-## F. Replies under the T3 telemetry thread (pick one; link goes in a second reply)
-
-Value-first:
-
-```text
-The real fix isn't a better privacy policy. It's code you can read.
-
-That's how I built GitPulse, a Git client and agent workspace: no telemetry, no account, MIT/Apache-2.0. Your agents run in your own terminal, and GitPulse never sits between you and the model.
-```
-
-Practical tip:
-
-```text
-Before you trust a dev tool: search its dependencies for posthog, sentry, segment or mixpanel, then watch its traffic with LuLu or Little Snitch.
-
-My app GitPulse has none of those in its dependencies and needs no account. It's MIT/Apache-2.0, so you can run the check yourself.
-```
-
-Direct:
-
-```text
-If you want an agent workspace without the telemetry: GitPulse is free and open source (MIT/Apache-2.0). No account, no telemetry, and your agents run from your own terminal.
-
-Link below if you want to read the code first.
-```
-
-Follow-up reply with the links:
-
-```text
-https://github.com/bharathvbcr/GitPulse
-Beta (tested on macOS): https://gitpulse.vbcr.dev
 ```
 
 ---
@@ -181,37 +152,79 @@ Beta (tested on macOS): https://gitpulse.vbcr.dev
 ```text
 "If the product is free, you're the product."
 
-GitPulse is free. So I made it something you can check instead of something you have to trust:
+Waylode — also called "Whale" out loud — is free and dual-licensed under MIT OR Apache-2.0, so you can read the code instead of taking anyone's word for it:
 
-• no telemetry in the app
-• no account or sign-in
-• all of the code is on GitHub under MIT/Apache-2.0
+• no account or sign-in required
+• local-first; no analytics dependency added (full network audit pending)
+• 83 MCP tools (72 waylode_* + 11 devmap_*), 4 prompts, 12 resource facets
 
-GitPulse is a local-first desktop Git client built for agentic coding. It has a commit graph, diffs, a 3-way conflict editor, the reflog, PRs and Actions. Around that sits a workspace for running several coding agents across your repositories at once.
+Waylode is a native Rust (Tauri 2) and Svelte 5 desktop workspace and full Git client built for supervising 4–10 parallel coding agents across your repositories. Claude Code, Codex, Antigravity, Manvi and Grok stay in your own terminal on your own accounts—Waylode launches, watches, guards, and lands their work.
 
-The agents stay yours. Claude Code, Codex, Antigravity and Grok run as their own CLIs, in your terminal, signed in to your own accounts. GitPulse doesn't sit between you and the model. It launches, watches and guards them:
+What changes once you move out of isolated chat transcripts:
 
-→ each agent gets its own git worktree
-→ a collision radar warns before two agents edit the same file
-→ a command gate, plus a secret check on commits
-→ undo snapshots before risky operations
-→ a load scheduler so the laptop stays responsive
+→ Whale Sonic (DevMap Code Graph): StackedStore shares a sealed base.sqlite + lazy per-worktree Tree-sitter delta.sqlite overlays so agents query layered blast radius (with unattributed-line honesty), backward regression suspects, confidence-tiered dead symbols (0.9 vs 0.4), and affected tests + scoped CI:local.
+→ Whale Song & Whale Pod (A2A Peer Bus + Fleet & Agents Tree): Live detection of sessions Waylode did not even launch, cross-vendor peer mailbox (waylode_agent_*), structured asks (waylode_inbox_*), worktree lane bus, Send to agent, and a 3-layer CSR/ODB collision radar + file claims + PreToolUse guard hook.
+→ Pure-ODB Git & Systems Primitives: AIMD batched Land Queue (git merge-tree --stdin + CoW scratch verification), pure-ODB Conflict Proposals (refs/gitpulse/proposals/), git replay stack restacking, APFS clonefile CoW dependency caches (1.8 MB private bytes out of 66 GB logical vs 26.7 GB cold build), Host-Load Governor + build slot leases, verification-gated 5-column task board, Turn Checkpoints + CAS undo + WAL provenance, Manvi 8-status gate, and persistent waylode-ptyd + localhost Browser pane.
 
-On pricing: individual features stay free. If I ever charge, it will be for team features. There are no paid plans today.
+Status: v0.2.0-beta.1 is tested on macOS. Release CI also builds Linux and Windows binaries, which are not yet tested.
 
-It's an early beta (v0.2), tested on macOS. Windows and Linux builds exist but haven't been tested yet.
-
-If you run more than one coding agent at a time, what breaks first for you?
+If you run 4–10 coding agents at once, what breaks first for you—collisions, stale context, merge queues, or laptop load?
 
 Links are in the first comment.
 
-#GitClient #AIAgents #OpenSource
+#GitClient #AIAgents #OpenSource #Rust #MCP #LocalFirst
 ```
 
 First comment:
 
 ```text
-Download the beta: https://gitpulse.vbcr.dev
+Download the beta: https://waylode.vbcr.dev/
+Try the real UI in your browser—no install, works on Linux & Windows too: https://waylode.vbcr.dev/waylode-app/index.html
 Code: https://github.com/bharathvbcr/GitPulse
 Demo video: https://youtu.be/xaOntdnH4aM
+```
+
+---
+
+## F. Conductor migration thread (5 posts, macOS parallel-agent users)
+
+```text
+Conductor Cloud shut down on Nov 20 after joining Meta, with its macOS app winding down into early 2027.
+
+If you're looking for a local-first macOS workspace for parallel Claude Code & Codex worktrees—with zero cloud shutdown risk—take a look at Waylode ("Whale").
+
+🧵
+```
+
+```text
+What transfers 1:1 from Conductor to Waylode:
+
+• multi-repo workspace + worktree per agent
+• Claude Code & Codex on your own accounts (plus Antigravity, Manvi, Grok)
+• .worktreeinclude + diff/PR review
+• Rust backend (Tauri 2, no bundled Chromium, MIT OR Apache-2.0)
+```
+
+```text
+What Waylode adds that Conductor didn't ship:
+
+• Whale Sonic (DevMap StackedStore): AST blast radius, suspects & affected tests
+• Whale Song (A2A bus) + 3-layer CSR/ODB collision radar + guard hook
+• Load & Agent Scheduler (memory-pressure governor, build leases, APFS CoW)
+```
+
+```text
+Plus landing & safety once 4–10 agents finish:
+
+• AIMD batched Land Queue (git merge-tree --stdin + CoW scratch verify)
+• pure-ODB Conflict Proposals + git replay stack restacking
+• full Git GUI (graph, 3-way conflicts, reflog) + Manvi 8-status gate
+```
+
+```text
+Honest limits: macOS tested only, no cloud runners, no PostHog/analytics dep added.
+
+Guide: https://github.com/bharathvbcr/GitPulse/blob/main/docs/launch/MIGRATING_FROM_CONDUCTOR.md
+Browser demo (no install): https://waylode.vbcr.dev/waylode-app/index.html
+Site: https://waylode.vbcr.dev/
 ```

@@ -63,16 +63,28 @@ fn register_and_peers_reconcile_live_and_exited_sessions() {
     assert_eq!(reg_live["peer"]["auto_wake"], true);
     assert_eq!(reg_live["peer"]["role"], "implementer");
 
-    // Updating role/wake_mode without repeating `provider` infers it from the live session.
-    let updated_live = handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "role": "lead-implementer",
-            "wake_mode": "boundary",
-        }),
-    )
-    .expect("update live peer without explicit provider");
+    // Updating role/wake_mode without repeating `provider` infers it from the live session. The
+    // caller is that session, as a hosted session's environment says. Without that, the
+    // provider falls back to whichever agent this test process happens to run under (a
+    // Claude shell reads as `claude`), which has no live peer in this worktree, so the
+    // update would register a new peer instead of updating the agy one.
+    let updated_live = {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_SESSION_ID", live_sid)
+            .set("GITPULSE_SESSION_ID", live_sid)
+            .remove("WAYLODE_TERMINAL_SESSION")
+            .remove("GITPULSE_TERMINAL_SESSION");
+        handle_tool_call(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": repo,
+                "role": "lead-implementer",
+                "wake_mode": "boundary",
+            }),
+        )
+        .expect("update live peer without explicit provider")
+    };
     assert_eq!(updated_live["peer"]["provider"], "agy");
     assert_eq!(updated_live["peer"]["role"], "lead-implementer");
     assert_eq!(updated_live["peer"]["auto_wake"], false);
@@ -342,6 +354,9 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
             include_broadcasts: None,
             timeout_ms: Some(100),
             ack: None,
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: None,
         },
         &counter,
@@ -374,6 +389,9 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
             include_broadcasts: None,
             timeout_ms: Some(500),
             ack: Some(true),
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: Some(10),
         },
         &counter,
@@ -425,6 +443,9 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
             include_broadcasts: Some(false),
             timeout_ms: Some(5_000),
             ack: Some(true),
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: Some(10),
         },
         &counter,
@@ -509,6 +530,48 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
 
     drop(owner);
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn cursor_provider_registers_lists_and_fans_out() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "77777777-7777-4777-8777-777777777777";
+
+    let reg = handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "cursor",
+            "surface": "terminal",
+            "provider_session_id": sid,
+            "role": "cursor-peer",
+            "pid": std::process::id(),
+        }),
+    )
+    .expect("register with provider=cursor");
+    assert_eq!(reg["peer"]["provider"], "cursor", "{reg}");
+    assert_eq!(reg["peer"]["peer_id"], format!("cursor:{sid}"), "{reg}");
+
+    let listed = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "provider": "cursor", "include_exited": true }),
+    )
+    .expect("list peers filtered to cursor");
+    let peers = listed["peers"].as_array().unwrap();
+    assert!(
+        peers
+            .iter()
+            .any(|p| p["peer_id"] == format!("cursor:{sid}")),
+        "the cursor peer is listed under its provider filter: {listed}"
+    );
+
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:cursor", "body": "cursor peers, sync",
+                "msg_id": "cursor-fan-1" }),
+    )
+    .expect("provider:cursor fan-out");
+    assert_eq!(sent["delivered_count"], 1, "{sent}");
 }
 
 #[test]
@@ -1466,7 +1529,7 @@ fn a_failed_acknowledgement_is_reported_beside_the_messages_it_could_not_ack() {
         .expect("lanes dir")
         .to_path_buf();
     let _restore = Restore(lanes.clone());
-    std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o555))
+    std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o500))
         .expect("make the bus directory read-only");
 
     let read = handle_tool_call(
@@ -1500,6 +1563,9 @@ fn a_wait_reports_has_more_and_dropped_before_seq_like_the_inbox() {
                 include_broadcasts: None,
                 timeout_ms: Some(timeout_ms),
                 ack: Some(false),
+                kinds: None,
+                from_peer: None,
+                reply_to: None,
                 limit: Some(limit),
             },
             &counter,
@@ -1666,6 +1732,9 @@ fn an_inbox_and_a_wait_list_only_the_returned_rows_below_dropped_before_seq() {
             include_broadcasts: None,
             timeout_ms: Some(0),
             ack: Some(false),
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: Some(10),
         },
         &counter,
@@ -2617,7 +2686,7 @@ fn peers_explains_an_empty_answer_and_counts_registered_peers() {
 }
 
 #[test]
-fn registering_again_updates_model_capabilities_and_note_and_peers_can_filter_by_capability() {
+fn registering_again_updates_model_skills_and_note_and_peers_can_filter_by_skill() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01";
     let reg = |extra: serde_json::Value| {
@@ -2629,13 +2698,13 @@ fn registering_again_updates_model_capabilities_and_note_and_peers_can_filter_by
         handle_tool_call("waylode_agent_register", &args)
     };
     let first = reg(
-        json!({ "model": "claude-opus-4", "capabilities": ["Rust", "review", "rust"],
+        json!({ "model": "claude-opus-4", "skills": ["Rust", "review", "rust"],
                             "status_note": "reading  the\nbus" }),
     )
     .expect("register with presence");
     assert_eq!(first["peer"]["model"], "claude-opus-4", "{first}");
     assert_eq!(
-        first["peer"]["capabilities"],
+        first["peer"]["skills"],
         json!(["review", "rust"]),
         "{first}"
     );
@@ -2645,7 +2714,7 @@ fn registering_again_updates_model_capabilities_and_note_and_peers_can_filter_by
     let second = reg(json!({ "status_note": "implementing the status tool" })).expect("update");
     assert_eq!(second["peer"]["model"], "claude-opus-4", "{second}");
     assert_eq!(
-        second["peer"]["capabilities"],
+        second["peer"]["skills"],
         json!(["review", "rust"]),
         "{second}"
     );
@@ -2654,40 +2723,37 @@ fn registering_again_updates_model_capabilities_and_note_and_peers_can_filter_by
         "{second}"
     );
 
-    let by_capability = handle_tool_call(
+    let by_skill = handle_tool_call(
         "waylode_agent_peers",
-        &json!({ "repo_path": repo, "capability": "RUST" }),
+        &json!({ "repo_path": repo, "skill": "RUST" }),
     )
-    .expect("peers by capability");
-    assert_eq!(by_capability["total"], 1, "{by_capability}");
+    .expect("peers by skill");
+    assert_eq!(by_skill["total"], 1, "{by_skill}");
+    assert_eq!(by_skill["peers"][0]["model"], "claude-opus-4", "{by_skill}");
     assert_eq!(
-        by_capability["peers"][0]["model"], "claude-opus-4",
-        "{by_capability}"
-    );
-    assert_eq!(
-        by_capability["peers"][0]["capabilities"],
+        by_skill["peers"][0]["skills"],
         json!(["review", "rust"]),
-        "{by_capability}"
+        "{by_skill}"
     );
     let none = handle_tool_call(
         "waylode_agent_peers",
-        &json!({ "repo_path": repo, "capability": "gpu" }),
+        &json!({ "repo_path": repo, "skill": "gpu" }),
     )
-    .expect("peers by a capability nobody has");
+    .expect("peers by a skill nobody has");
     assert_eq!(none["total"], 0, "{none}");
     assert!(
         none["discovery"]["hints"]
             .as_array()
             .expect("hints")
             .iter()
-            .any(|h| h.as_str().is_some_and(|h| h.contains("capability 'gpu'"))),
+            .any(|h| h.as_str().is_some_and(|h| h.contains("skill 'gpu'"))),
         "{none}"
     );
 
     // An empty value clears a field.
-    let cleared = reg(json!({ "status_note": "", "capabilities": [] })).expect("clear");
+    let cleared = reg(json!({ "status_note": "", "skills": [] })).expect("clear");
     assert!(cleared["peer"].get("status_note").is_none(), "{cleared}");
-    assert!(cleared["peer"].get("capabilities").is_none(), "{cleared}");
+    assert!(cleared["peer"].get("skills").is_none(), "{cleared}");
     assert_eq!(cleared["peer"]["model"], "claude-opus-4", "{cleared}");
 }
 
@@ -2720,10 +2786,10 @@ fn presence_is_bounded_and_a_bad_value_registers_nothing() {
     );
 
     for bad in [
-        json!({ "capabilities": ["has space"] }),
-        json!({ "capabilities": ["ok", "UPPER\u{0}"] }),
-        json!({ "capabilities": (0..40).map(|i| format!("cap{i}")).collect::<Vec<_>>() }),
-        json!({ "capabilities": ["y".repeat(33)] }),
+        json!({ "skills": ["has space"] }),
+        json!({ "skills": ["ok", "UPPER\u{0}"] }),
+        json!({ "skills": (0..40).map(|i| format!("cap{i}")).collect::<Vec<_>>() }),
+        json!({ "skills": ["y".repeat(33)] }),
         json!({ "model": "bad\u{7}model" }),
     ] {
         let refused = handle_tool_call("waylode_agent_register", &args(bad.clone()));
@@ -2733,7 +2799,7 @@ fn presence_is_bounded_and_a_bad_value_registers_nothing() {
         handle_tool_call("waylode_agent_peers", &json!({ "repo_path": repo })).expect("peers");
     let peer = &listed["peers"][0];
     assert!(
-        peer.get("capabilities").is_none() && peer.get("model").is_none(),
+        peer.get("skills").is_none() && peer.get("model").is_none(),
         "{peer}"
     );
 }
@@ -2757,7 +2823,7 @@ fn a_peers_file_written_before_presence_existed_still_reads_and_writes_clean() {
     let stored = crate::engine::agent_bus::list_stored_peers(&repo).expect("read old file");
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].model, None);
-    assert!(stored[0].capabilities.is_empty());
+    assert!(stored[0].skills.is_empty());
     assert_eq!(stored[0].status_note, None);
 
     // Updating the record writes the new fields, and a record without them writes none.
@@ -2766,15 +2832,15 @@ fn a_peers_file_written_before_presence_existed_still_reads_and_writes_clean() {
         &stored[0].peer_id,
         crate::engine::agent_bus::PeerPresence {
             model: Some("m".into()),
-            capabilities: Some(vec!["a".into()]),
+            skills: Some(vec!["a".into()]),
             status_note: None,
         },
     )
     .expect("update presence");
-    assert_eq!(updated.capabilities, ["a"]);
+    assert_eq!(updated.skills, ["a"]);
     let text = std::fs::read_to_string(&peers_path).expect("read back");
     assert!(
-        text.contains("\"capabilities\"") && !text.contains("status_note"),
+        text.contains("\"skills\"") && !text.contains("status_note"),
         "{text}"
     );
     let missing = crate::engine::agent_bus::update_peer_presence(
@@ -3106,4 +3172,132 @@ fn a_deposit_to_a_peer_that_is_not_live_names_how_it_will_be_read() {
             "queued_for_hook_boundary"
         );
     }
+}
+
+#[test]
+fn status_reads_delivery_and_read_state_from_the_delivery_receipts() {
+    let (_dir, repo) = trusted_git_repo();
+    let (_sender, _target_sid, msg_id) = send_one_unread(&repo, "rcpt");
+    let status = || {
+        handle_tool_call(
+            "waylode_agent_status",
+            &json!({ "repo_path": repo, "msg_id": msg_id }),
+        )
+        .expect("status")
+    };
+    let receipts = || {
+        crate::engine::agent_bus::get_delivery_receipts(&repo, Some(&msg_id), None)
+            .expect("receipts")
+    };
+
+    let first = status();
+    let before = &first["messages"][0]["recipients"][0];
+    let stored = receipts();
+    assert_eq!(stored.len(), 1, "the send recorded one receipt: {stored:?}");
+    assert_eq!(before["receipt"], true, "{before}");
+    assert_eq!(
+        before["delivery_outcome"],
+        stored[0].delivery_outcome.as_str(),
+        "{before}"
+    );
+    assert_eq!(
+        before["delivered_at_ms"],
+        json!(stored[0].delivered_at_ms),
+        "{before}"
+    );
+    assert_eq!(before["read"], false, "{before}");
+    assert!(before["read_at_ms"].is_null(), "{before}");
+
+    handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": "rcpt-target", "ack": true }),
+    )
+    .expect("the recipient reads it");
+    let second = status();
+    let after = &second["messages"][0]["recipients"][0];
+    assert_eq!(after["read"], true, "{after}");
+    assert!(after["read_at_ms"].is_u64(), "{after}");
+    assert_eq!(
+        after["read_at_ms"],
+        json!(receipts()[0].read_at_ms),
+        "the receipt's own stamp: {after}"
+    );
+}
+
+#[test]
+fn status_falls_back_to_the_message_read_by_when_no_receipt_exists() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "cccccccc-cccc-4ccc-8ccc-0000000000f1";
+    register_inbox_peer(&repo, sid, "nofb-target");
+    let peer = format!("claude:{sid}");
+    // Posted straight to the bus, so nothing delivered it and no receipt exists.
+    crate::engine::agent_bus::post_peer_message(
+        &repo,
+        crate::engine::agent_bus::MessageOrigin::Agent,
+        "claude:poster",
+        Some(&peer),
+        Some("nofb-thread"),
+        "note",
+        "hello",
+        None,
+        Some("nofb-msg"),
+        1,
+        6,
+    )
+    .expect("post");
+    let status = || {
+        handle_tool_call(
+            "waylode_agent_status",
+            &json!({ "repo_path": repo, "msg_id": "nofb-msg" }),
+        )
+        .expect("status")
+    };
+    let unread = status();
+    assert_eq!(
+        unread["messages"][0]["recipients"][0]["receipt"], false,
+        "{unread}"
+    );
+    assert_eq!(
+        unread["messages"][0]["recipients"][0]["read"], false,
+        "{unread}"
+    );
+    crate::engine::agent_bus::ack_messages(&repo, &peer, &["nofb-msg".to_string()]).expect("ack");
+    let read = status();
+    let recipient = &read["messages"][0]["recipients"][0];
+    assert_eq!(
+        recipient["read"], true,
+        "the bus row's read_by answers: {recipient}"
+    );
+    assert_eq!(recipient["receipt"], false, "{recipient}");
+    assert!(recipient["delivery_outcome"].is_null(), "{recipient}");
+}
+
+#[test]
+fn status_of_a_broadcast_names_the_peers_its_receipts_say_it_reached() {
+    let (_dir, repo) = trusted_git_repo();
+    let sender_sid = "cccccccc-cccc-4ccc-8ccc-0000000000b1";
+    let target_sid = "cccccccc-cccc-4ccc-8ccc-0000000000b2";
+    register_inbox_peer(&repo, sender_sid, "bc-sender");
+    register_inbox_peer(&repo, target_sid, "bc-target");
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": format!("claude:{sender_sid}"), "to_peer": "all",
+                "body": "hello everyone", "msg_id": "bc-msg", "thread_key": "bc-thread" }),
+    )
+    .expect("broadcast");
+    assert_eq!(sent["broadcast"], true, "{sent}");
+    let status = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "msg_id": "bc-msg" }),
+    )
+    .expect("status");
+    let message = &status["messages"][0];
+    assert_eq!(message["broadcast"], true, "{status}");
+    let recipients = message["recipients"].as_array().expect("recipients");
+    let reached = recipients
+        .iter()
+        .find(|r| r["peer_id"] == format!("claude:{target_sid}"))
+        .unwrap_or_else(|| panic!("the receipted peer is a recipient: {status}"));
+    assert_eq!(reached["receipt"], true, "{reached}");
+    assert!(reached["delivery_outcome"].is_string(), "{reached}");
 }

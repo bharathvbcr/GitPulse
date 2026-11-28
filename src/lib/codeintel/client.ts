@@ -8,11 +8,8 @@ import {
   parseSuiteReport,
   parseSuspectsPayload,
   type CodeintelSuspectsPayload,
-  type CodeintelAffectedTests,
-  type CodeintelClones,
   type CodeintelDeadSymbol,
   type CodeintelEdge,
-  type CodeintelExplore,
   type CodeintelFileSymbols,
   type CodeintelLayeredImpact,
   type CodeintelNeighbors,
@@ -24,7 +21,6 @@ import {
   type SuiteReport,
   type DevmapBuildOutcome,
   type DevmapCliStatus,
-  type DevmapPreviewFileResult,
   type DevmapPreviewOutcome,
   type GraphVizLoad,
   type IntegrationHost,
@@ -32,10 +28,8 @@ import {
   type LiveRefreshOutcome,
   type RepoMapLoad,
   type WorkspaceLinksResult,
-  type WorkspaceRegisterResult,
   type WorkspaceSearchResult,
   type WorkspaceSnapshot,
-  type WorkspaceUnregisterResult,
 } from "./types";
 
 function asResponse<T>(command: string) {
@@ -71,20 +65,6 @@ export async function symbolsForFile(
     await invoke("cmd_codeintel_symbols_for_file", { repoPath, filePath, headSha }),
     "cmd_codeintel_symbols_for_file",
   );
-}
-
-export async function getImpact(
-  repoPath: string,
-  target: string,
-  tokenBudget?: number,
-  cancelToken?: string,
-): Promise<CodeintelResponse<CodeintelEdge>> {
-  return invoke("cmd_codeintel_impact", {
-    repoPath,
-    target,
-    tokenBudget,
-    ...(cancelToken ? { cancelToken } : {}),
-  }).then(asResponse("cmd_codeintel_impact"));
 }
 
 export async function getImpactAtRung(
@@ -149,36 +129,6 @@ export async function getSuspects(
   }).then((raw) => parseSuspectsPayload(raw, "cmd_codeintel_suspects"));
 }
 
-export async function getDependencies(
-  repoPath: string,
-  filePath: string,
-  tokenBudget?: number,
-  minRung?: CodeintelRung,
-): Promise<CodeintelResponse<CodeintelEdge>> {
-  return invoke("cmd_codeintel_dependencies", {
-    repoPath,
-    filePath,
-    tokenBudget,
-    minRung,
-  }).then(asResponse("cmd_codeintel_dependencies"));
-}
-
-export async function traceBetween(
-  repoPath: string,
-  from: string,
-  to: string,
-  tokenBudget?: number,
-  minRung?: CodeintelRung,
-): Promise<CodeintelResponse<CodeintelEdge>> {
-  return invoke("cmd_codeintel_trace", {
-    repoPath,
-    from,
-    to,
-    tokenBudget,
-    minRung,
-  }).then(asResponse("cmd_codeintel_trace"));
-}
-
 export async function getNeighbors(
   repoPath: string,
   targets: string[],
@@ -190,58 +140,6 @@ export async function getNeighbors(
     targets,
     tokenBudget,
     minRung,
-  });
-}
-
-export async function exploreSymbol(
-  repoPath: string,
-  query: string,
-  tokenBudget?: number,
-  limit?: number,
-): Promise<CodeintelExplore> {
-  return invoke<CodeintelExplore>("cmd_codeintel_explore", {
-    repoPath,
-    query,
-    tokenBudget,
-    limit,
-  });
-}
-
-export async function getAffectedTests(
-  repoPath: string,
-  targets: string[],
-  tokenBudget?: number,
-  maxDepth?: number,
-): Promise<CodeintelAffectedTests> {
-  return invoke<CodeintelAffectedTests>("cmd_codeintel_affected_tests", {
-    repoPath,
-    targets,
-    tokenBudget,
-    maxDepth,
-  });
-}
-
-export async function getClones(
-  repoPath: string,
-  tokenBudget?: number,
-): Promise<CodeintelClones> {
-  return invoke<CodeintelClones>("cmd_codeintel_clones", {
-    repoPath,
-    tokenBudget,
-  });
-}
-
-export async function getImpactLayered(
-  repoPath: string,
-  target: string,
-  tokenBudget?: number,
-  cancelToken?: string,
-): Promise<CodeintelLayeredImpact> {
-  return invoke<CodeintelLayeredImpact>("cmd_codeintel_impact_layered", {
-    repoPath,
-    target,
-    tokenBudget,
-    ...(cancelToken ? { cancelToken } : {}),
   });
 }
 
@@ -311,18 +209,6 @@ export async function getCodeGraphViz(
 
 export async function getMapPreviewViz(repoPath: string): Promise<GraphVizLoad> {
   return invoke<GraphVizLoad>("cmd_devmap_map_preview", { repoPath });
-}
-
-export async function previewDevmapEdit(
-  repoPath: string,
-  filePath: string,
-  content: string,
-): Promise<DevmapPreviewFileResult> {
-  return invoke<DevmapPreviewFileResult>("cmd_devmap_preview", {
-    repoPath,
-    filePath,
-    content,
-  });
 }
 
 export async function previewDevmapEdits(
@@ -410,28 +296,6 @@ export async function applyDevmapIntegration(
 }
 
 /* ── Multi-repo workspace registry ─────────────────────────────────────── */
-
-export async function registerWorkspaceRepo(
-  registryRoot: string,
-  repoPath: string,
-  name?: string,
-): Promise<WorkspaceRegisterResult> {
-  return invoke<WorkspaceRegisterResult>("cmd_workspace_register", {
-    registryRoot,
-    repoPath,
-    name,
-  });
-}
-
-export async function unregisterWorkspaceRepo(
-  registryRoot: string,
-  name: string,
-): Promise<WorkspaceUnregisterResult> {
-  return invoke<WorkspaceUnregisterResult>("cmd_workspace_unregister", {
-    registryRoot,
-    name,
-  });
-}
 
 export async function listWorkspaceRepos(registryRoot: string): Promise<WorkspaceSnapshot> {
   return invoke<WorkspaceSnapshot>("cmd_workspace_list", { registryRoot });

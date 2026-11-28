@@ -39,6 +39,8 @@ function handlers(): NativeMenuHandlers & { calls: string[] } {
     releaseNotes: () => calls.push("releaseNotes"),
     reportIssue: () => calls.push("reportIssue"),
     setupTools: () => calls.push("setupTools"),
+    openWalkthrough: () => calls.push("openWalkthrough"),
+    openPermissions: () => calls.push("openPermissions"),
     zoomIn: () => calls.push("zoomIn"),
     zoomOut: () => calls.push("zoomOut"),
     resetZoom: () => calls.push("resetZoom"),
@@ -101,11 +103,11 @@ describe("dispatchNativeMenu", () => {
   it("routes Help and zoom commands exactly once", () => {
     const h = handlers();
     for (const id of ["shortcuts", "diagnostics", "documentation", "release-notes",
-      "report-issue", "setup-tools", "zoom-in", "zoom-out", "reset-zoom"]) {
+      "report-issue", "setup-tools", "walkthrough", "permissions", "zoom-in", "zoom-out", "reset-zoom"]) {
       expect(dispatchNativeMenu({ id }, h)).toBe(true);
     }
     expect(h.calls).toEqual(["shortcuts", "diagnostics", "documentation", "releaseNotes",
-      "reportIssue", "setupTools", "zoomIn", "zoomOut", "resetZoom"]);
+      "reportIssue", "setupTools", "openWalkthrough", "openPermissions", "zoomIn", "zoomOut", "resetZoom"]);
   });
 
   it("routes file and repository commands", () => {
@@ -237,6 +239,8 @@ describe("dispatchNativeMenu — every id reaches its own handler", () => {
     ["release-notes", "releaseNotes", "releaseNotes"],
     ["report-issue", "reportIssue", "reportIssue"],
     ["setup-tools", "setupTools", "setupTools"],
+    ["walkthrough", "openWalkthrough", "openWalkthrough"],
+    ["permissions", "openPermissions", "openPermissions"],
     ["zoom-in", "zoomIn", "zoomIn"],
     ["zoom-out", "zoomOut", "zoomOut"],
     ["reset-zoom", "resetZoom", "resetZoom"],

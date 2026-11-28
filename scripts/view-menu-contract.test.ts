@@ -53,7 +53,7 @@ describe("native section menus match the frontend registry", () => {
 
   it("exposes all Help and zoom actions in the built menu", () => {
     for (const name of ["SHORTCUTS", "DIAGNOSTICS", "DOCUMENTATION", "RELEASE_NOTES",
-      "REPORT_ISSUE", "SETUP_TOOLS", "ZOOM_IN", "ZOOM_OUT", "RESET_ZOOM"]) {
+      "REPORT_ISSUE", "SETUP_TOOLS", "WALKTHROUGH", "PERMISSIONS", "ZOOM_IN", "ZOOM_OUT", "RESET_ZOOM"]) {
       expect(menu).toContain(`actions::${name}`);
       expect(actions).toContain(`${name} => Self::`);
     }

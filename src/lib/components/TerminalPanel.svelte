@@ -10,6 +10,7 @@
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
+  import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
   import { claimedFileOpen, claimedReference, isPromptLauncher, terminalLaunchRequests } from "../terminal/launchRequests";
   import {
@@ -27,20 +28,14 @@
   import { taskTerminalRequests, taskTerminalHolds, consumeTaskTerminalRequest, heldElsewhere, holdTaskTerminal, launchFor, releaseTaskTerminal, requestFor, type HostCandidate, type TaskTerminalRequest } from "../terminal/taskLaunches";
   import { displayName, isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { consoleLaunchRequests, consumeConsoleLaunch } from "../terminal/consoleLaunches";
-  import { boundedCommand, retainCommand, retainExecutions, followsConsoleOutput } from "../terminal/consoleHistory";
+  import { boundedCommand, retainCommand, retainExecutions } from "../terminal/consoleHistory";
   import { harnessStore } from "../stores/harnessStore";
   import { dockSection, dockSectionForChord, dockStatus, type DockSection } from "../terminal/dockSections";
   import { invoke } from "../ipc/invoke";
   import {
-    Terminal,
-    Play,
-    LoaderCircle,
     Trash2,
-    Clipboard,
     Check,
     AlertCircle,
-    Shield,
-    Clock,
     SquareTerminal,
     X,
     Plus,
@@ -81,6 +76,7 @@
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
+  import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
     clampExplorerSidebarWidth,
     TERMINAL_EXPLORER_WIDTH_DEFAULT,
@@ -110,7 +106,7 @@
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
-  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, reclaimAdoptedSession } from "../terminal/detachedSessions";
+  import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
     buildTabStrip,
@@ -141,6 +137,7 @@
   import { classifyDropRegion, terminalDropZones, type DropRegion } from "../terminal/dropZoneRegistry";
   import {
     agentEvents,
+    consumePendingChildSpawns,
     type TerminalAgentTouchedFilePayload,
     type TerminalChildClosedPayload,
     type TerminalChildSpawnedPayload,
@@ -170,6 +167,7 @@
     findGroupForPane,
     flipSplitOrientation,
     hasPane,
+    insertChildSplitPane,
     leafPaneIds,
     MAX_SPLIT_PANES,
     minimumSplitHeight,
@@ -182,6 +180,7 @@
     parsePersistedSplitWorkspace,
     recordGroupActivePane,
     remapSplitGroups,
+    removePaneAndReequalize,
     removePaneFromGroups,
     removeSplitGroup,
     renameSplitGroup,
@@ -231,6 +230,7 @@
     tabFor,
     paneOnScreen,
     setTabAutoWake,
+    setTabPermissionMode,
     setTabPurpose,
     setTabResume,
     setTabStartDir,
@@ -341,22 +341,12 @@
     checkouts?: readonly (CheckoutTab & HostCandidate)[];
   } = $props();
 
-  interface ExecutionEntry {
-    id: string;
-    command: string;
-    timestamp: number;
-    running: boolean;
-    result?: TerminalRunResponse;
-    error?: string;
-  }
+  type ExecutionEntry = ConsoleExecutionEntry;
 
   let commandInput = $state("");
   let history = $state<string[]>([]);
-  let historyIndex = $state(-1);
-  let savedDraft = $state("");
   let executions = $state<ExecutionEntry[]>([]);
   let running = $state(false);
-  let consoleFollowing = $state(true);
   let discardedExecutions = $state(0);
   let validationError = $state<string | null>(null);
   /**
@@ -368,7 +358,6 @@
   let copiedId = $state<string | null>(null);
 
   let inputEl = $state<HTMLInputElement | null>(null);
-  let scrollContainer = $state<HTMLDivElement | null>(null);
   let tabScroller: HTMLDivElement | undefined = $state();
   /** Copy-feedback reset timer; cleared on teardown so it cannot fire post-unmount. */
   let copiedResetTimer: ReturnType<typeof setTimeout> | null = null;
@@ -433,6 +422,41 @@
       onTouchedFile: handleAgentTouchedFile,
     });
     const unsubSessionLedger = subscribeSessionLedger();
+    if (repoPath) {
+      for (const pending of consumePendingChildSpawns(repoPath, pathOpts)) {
+        handleChildSpawned(pending);
+      }
+      if (isTauri()) {
+        const panelRepo = repoPath;
+        void invoke<unknown[]>("cmd_terminal_sessions")
+          .then((raw) => {
+            if (!Array.isArray(raw) || repoPath !== panelRepo) return;
+            for (const entry of raw) {
+              const listing = parseListing(entry);
+              if (
+                !listing ||
+                !listing.parent_session_id ||
+                !sameRepo(listing.repo, panelRepo, pathOpts) ||
+                tabIdForBackendSession(listing.id)
+              ) {
+                continue;
+              }
+              handleChildSpawned({
+                id: listing.id,
+                parent_session_id: listing.parent_session_id,
+                repo_path: listing.repo,
+                cwd: listing.cwd,
+                shell: listing.shell,
+                launcher: listing.launcher ?? "shell",
+                title: listing.title ?? null,
+                name: listing.name ?? undefined,
+                split: false,
+              });
+            }
+          })
+          .catch(() => {});
+      }
+    }
     window.addEventListener("pagehide", flushPendingSplitPersist);
     return () => {
       window.removeEventListener("pagehide", flushPendingSplitPersist);
@@ -1357,6 +1381,12 @@
   let collisionSummary = $state<CollisionRisk | null>(null);
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */
   let dockMenuOpen = $state(false);
+  let childrenPopoverOpen = $state(false);
+  $effect(() => {
+    if (activeChildTabs.length === 0 && childrenPopoverOpen) {
+      childrenPopoverOpen = false;
+    }
+  });
   const dockStatusSummary = $derived(
     dockStatus({ conflictedCount: checkoutInfo?.conflictedCount ?? 0, collision: collisionSummary }),
   );
@@ -1430,6 +1460,8 @@
           done,
           attentionDetail: act?.attention?.detail ?? (attention ? (agentStatus?.detail ?? null) : null),
           lastActivityAt: act?.lastOutputAt ?? null,
+          parentSessionId: tab.parentSessionId ?? null,
+          childAlias: tab.childAlias ?? null,
         };
       }),
   );
@@ -1492,6 +1524,8 @@
         done,
         attentionDetail: live?.attention?.detail ?? null,
         lastActivityAt: live?.lastOutputAt ?? null,
+        parentSessionId: session.parentSessionId ?? null,
+        childAlias: session.childAlias ?? null,
       };
     }),
   );
@@ -1836,6 +1870,7 @@
 
   function closeChrome() {
     dockMenuOpen = false;
+    childrenPopoverOpen = false;
     tabOptions = false;
     sessionListOpen = false;
     sessionSearchOpen = false;
@@ -2446,6 +2481,7 @@
     resume?: ResumeLaunch,
     customName?: string,
     purpose?: "commit",
+    permissionMode?: PermissionMode,
   ): string | null {
     if (!repoPath || !canCreateKind(launcher)) return null;
     focusTabStrip = false;
@@ -2455,6 +2491,7 @@
     tabState = openedState;
     if (autoWake) tabState = setTabAutoWake(tabState, created.id, true);
     if (purpose) tabState = setTabPurpose(tabState, created.id, purpose);
+    if (permissionMode) tabState = setTabPermissionMode(tabState, created.id, permissionMode);
     if (resume) tabState = setTabResume(tabState, created.id, resume, customName);
     return created.id;
   }
@@ -2634,6 +2671,7 @@
         claimed.resume,
         claimed.name,
         claimed.purpose,
+        claimed.permissionMode,
       );
       // Only a prompt-carrying launch is an AGENT session; a plain shell
       // started from the palette must not appear in the agent list that
@@ -2811,6 +2849,14 @@
       inlineRenameGroupId = null;
     }
     splitGroups = removePaneFromGroups(splitGroups, id);
+    if (ownerGroup) {
+      const rebalanced = removePaneAndReequalize(ownerGroup.tree, id);
+      if (rebalanced && rebalanced.kind === "branch") {
+        splitGroups = splitGroups.map((group) =>
+          group.id === ownerGroup.id ? { ...group, tree: rebalanced } : group,
+        );
+      }
+    }
     tabState = closeTab(tabState, id, partner);
     const { [id]: _status, ...statuses } = tabStatuses;
     tabStatuses = statuses;
@@ -3012,15 +3058,50 @@
     return null;
   }
 
+  function parentTitleForTab(tab: TerminalTab): string | null {
+    if (!tab.parentSessionId) return null;
+    const parentTabId = tabIdForBackendSession(tab.parentSessionId);
+    if (!parentTabId) return null;
+    const parentTab = tabState.tabs.find((candidate) => candidate.id === parentTabId);
+    return parentTab ? tabLabel(parentTab) : null;
+  }
+
+  async function grantTabToParent(childTabId: string, parentTabId: string) {
+    if (!repoPath) return;
+    const childTab = tabState.tabs.find((candidate) => candidate.id === childTabId);
+    const sessionId = backendSessionIdByTabId[childTabId];
+    const parentSessionId = backendSessionIdByTabId[parentTabId];
+    if (!childTab || !sessionId || !parentSessionId || childTab.parentSessionId) return;
+    try {
+      await invoke("cmd_terminal_grant_to_parent", {
+        repoPath,
+        sessionId,
+        parentSessionId,
+        alias: childTab.name ?? null,
+      });
+      tabState = {
+        ...tabState,
+        tabs: tabState.tabs.map((candidate) =>
+          candidate.id === childTabId ? { ...candidate, parentSessionId } : candidate,
+        ),
+      };
+    } catch (error: unknown) {
+      sessionError = describeError(error, "terminal");
+    }
+  }
+
   function handleChildSpawned(payload: TerminalChildSpawnedPayload) {
     if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
     const startDir = relativeToRepo(payload.cwd, repoPath);
+    const checkout = startDir === null && payload.cwd && payload.cwd !== repoPath ? payload.cwd : null;
     const parentTabId = tabIdForBackendSession(payload.parent_session_id) ?? tabState.activeId;
     const result = openAttachedChildTab(tabState, {
       sessionId: payload.id,
       parentSessionId: payload.parent_session_id,
       launcher: payload.launcher,
       title: payload.title,
+      name: payload.name ?? null,
+      checkout,
       startDir: startDir && startDir !== "." ? startDir : null,
       focus: false,
     });
@@ -3037,10 +3118,18 @@
         ? (hasPane(parentTree, parentTabId) ? parentTabId : leafPaneIds(parentTree)[0])
         : parentTabId;
       if (splitTarget && leafPaneIds(parentTree).length < MAX_SPLIT_PANES) {
-        if (zoomedPaneId && zoomedPaneId !== parentTabId) zoomedPaneId = null;
-        const nextTree = splitPane(parentTree, splitTarget, result.id, "row", "after", 0.5);
-        upsertGroupForAnchor(parentTabId, nextTree, result.state, result.state.activeId);
-        return;
+        const nextTree = insertChildSplitPane(
+          parentTree,
+          splitTarget,
+          result.id,
+          panesContainerEl?.clientWidth ?? 1200,
+          panesContainerEl?.clientHeight ?? 700,
+        );
+        if (nextTree) {
+          if (zoomedPaneId && zoomedPaneId !== parentTabId) zoomedPaneId = null;
+          upsertGroupForAnchor(parentTabId, nextTree, result.state, result.state.activeId);
+          return;
+        }
       }
     }
     tabState = result.state;
@@ -4512,21 +4601,6 @@
     executions = retained;
   }
 
-  const QUICK_COMMANDS = [
-    "git status",
-    "git log -n 5 --oneline",
-    "git diff --stat",
-    "npm test",
-    "cargo check",
-  ];
-
-  async function scrollToBottom() {
-    await tick();
-    if (scrollContainer) {
-      scrollContainer.scrollTop = scrollContainer.scrollHeight;
-    }
-  }
-
   async function execute(rawCommand?: string, timeoutSecs = 600) {
     const textToRun = (rawCommand ?? commandInput).trim();
     if (!textToRun || running) return;
@@ -4550,8 +4624,6 @@
 
     // Update command history
     history = retainCommand(history, textToRun);
-    historyIndex = -1;
-    savedDraft = "";
     commandInput = "";
 
     const entryId = `exec-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -4564,9 +4636,7 @@
 
     executions = [...executions, entry];
     trimExecutions();
-    consoleFollowing = true;
     running = true;
-    void scrollToBottom();
 
     try {
       const response = await invoke<TerminalRunResponse>("cmd_terminal_run", {
@@ -4602,38 +4672,34 @@
     } finally {
       running = false;
       trimExecutions();
-      if (consoleFollowing && visible && section === "console") void scrollToBottom();
     }
   }
 
-  function handleKeyDown(e: KeyboardEvent) {
-    // Enter/Arrow keys during an IME conversion belong to the composition,
-    // not to command execution or history navigation.
-    if (isImeComposition(e)) return;
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      void execute();
-    } else if (e.key === "ArrowUp") {
-      if (history.length === 0) return;
-      e.preventDefault();
-      if (historyIndex === -1) {
-        savedDraft = commandInput;
-        historyIndex = history.length - 1;
-      } else if (historyIndex > 0) {
-        historyIndex -= 1;
-      }
-      commandInput = history[historyIndex] ?? "";
-    } else if (e.key === "ArrowDown") {
-      if (historyIndex === -1) return;
-      e.preventDefault();
-      if (historyIndex < history.length - 1) {
-        historyIndex += 1;
-        commandInput = history[historyIndex] ?? "";
-      } else {
-        historyIndex = -1;
-        commandInput = savedDraft;
-      }
+  function openCommandInShell(command: string) {
+    const cleaned = command.trim();
+    if (!cleaned || !repoPath) return;
+    if (!canCreateKind("shell")) {
+      sessionError = capacityTitleFor("shell");
+      return;
     }
+    const createdId = newTab("shell");
+    if (!createdId) {
+      sessionError = capacityTitleFor("shell");
+      return;
+    }
+    tabState = setTabInitialCommand(tabState, createdId, cleaned);
+    showShell();
+    void tick().then(() => revealTab(createdId));
+  }
+
+  function openConsoleSnippetSplit(title: string, content: string): boolean {
+    const err = openSnippetSplitFor(title, content);
+    if (err) {
+      sessionError = err;
+      return false;
+    }
+    showShell();
+    return true;
   }
 
   function clearOutput() {
@@ -4658,11 +4724,6 @@
         if (copiedId === entry.id) copiedId = null;
       }, 1500);
     }
-  }
-
-  function formatDuration(ms: number): string {
-    if (ms < 1000) return `${ms}ms`;
-    return `${(ms / 1000).toFixed(2)}s`;
   }
 </script>
 
@@ -5273,7 +5334,7 @@
             onkeydown={handleTabKey}
             title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title="Child session spawned by parent agent">↳</span>{/if}{tabLabel(tab)}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
           {#if canOpenInSplit}
             <button
@@ -5623,13 +5684,60 @@
 
       <div class="flex items-center gap-1 shrink-0 pl-1.5">
         {#if activeChildTabs.length > 0}
-          <button
-            type="button"
-            class="gp-btn py-0! px-1.5! text-micro! text-danger border-danger/35"
-            data-testid="terminal-stop-children-btn"
-            title="Terminate and close child sessions spawned by this agent"
-            onclick={() => void stopActiveChildren()}
-          >Stop children ({activeChildTabs.length})</button>
+          <div class="relative inline-flex items-center gap-1">
+            <button
+              type="button"
+              class="gp-btn py-0! px-1.5! text-micro!"
+              data-testid="terminal-children-popover-btn"
+              aria-expanded={childrenPopoverOpen}
+              title="Inspect child sessions spawned by this agent"
+              onclick={() => (childrenPopoverOpen = !childrenPopoverOpen)}
+            >
+              <span>Children ({activeChildTabs.length})</span>
+              <ChevronDown size={10} />
+            </button>
+            <button
+              type="button"
+              class="gp-btn py-0! px-1.5! text-micro! text-danger border-danger/35"
+              data-testid="terminal-stop-children-btn"
+              title="Terminate and close child sessions spawned by this agent"
+              onclick={() => void stopActiveChildren()}
+            >Stop children ({activeChildTabs.length})</button>
+            {#if childrenPopoverOpen}
+              <div
+                class="absolute right-0 top-full mt-1 z-30 min-w-52 max-w-72 rounded-lg border border-border bg-surface p-1 shadow-lg flex flex-col gap-0.5"
+                data-testid="terminal-children-popover"
+              >
+                {#each activeChildTabs as child (child.id)}
+                  <div class="flex items-center justify-between gap-2 px-1.5 py-1 rounded hover:bg-surfaceHover text-micro">
+                    <button
+                      type="button"
+                      class="flex-1 min-w-0 text-left truncate text-textPrimary hover:text-accent"
+                      onclick={() => {
+                        childrenPopoverOpen = false;
+                        showShell();
+                        selectTab(child.id);
+                      }}
+                    >
+                      ↳ {tabLabel(child)}{#if child.childAlias && child.childAlias !== tabLabel(child)} ({child.childAlias}){/if}
+                    </button>
+                    <button
+                      type="button"
+                      class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                      data-size="sm"
+                      aria-label={`Close ${tabLabel(child)}`}
+                      onclick={() => {
+                        childrenPopoverOpen = false;
+                        void requestClose(child.id);
+                      }}
+                    >
+                      <X size={10} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+          </div>
         {/if}
         {#each pairHandoffTargets as target (target.id)}
           <button
@@ -6310,6 +6418,32 @@
                 <span>Protect from Batch Close</span>
               {/if}
             </button>
+            {#if !ctxTab.parentSessionId && tabStatuses[ctxTab.id] !== "exited"}
+              {@const eligibleParents = tabState.tabs.filter(
+                (candidate) =>
+                  candidate.id !== ctxTab.id &&
+                  isHandoffCapableLauncher(candidate.launcher) &&
+                  tabStatuses[candidate.id] !== "exited" &&
+                  Boolean(backendSessionIdByTabId[candidate.id]),
+              )}
+              {#each eligibleParents as parentTab (parentTab.id)}
+                <button
+                  type="button"
+                  role="menuitem"
+                  class="gp-menu-item text-textMuted"
+                  data-testid="terminal-tab-ctx-grant-parent"
+                  onclick={() => {
+                    const childId = ctxTab.id;
+                    const parentId = parentTab.id;
+                    closeChrome();
+                    void grantTabToParent(childId, parentId);
+                  }}
+                >
+                  <span class="shrink-0 text-accent">↳</span>
+                  <span class="truncate">Grant to {tabLabel(parentTab)}</span>
+                </button>
+              {/each}
+            {/if}
           {/if}
           <button
             type="button"
@@ -7335,7 +7469,7 @@
                 {/if}
                 <LauncherIcon kind={tab.launcher} size={11} class="shrink-0" />
                 {#if tab.parentSessionId}
-                  <span class="text-accent shrink-0" title="Child session spawned by parent agent">↳</span>
+                  <span class="text-accent shrink-0" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>
                 {/if}
                 {#if isRenamingThisPane}
                   <input
@@ -7540,6 +7674,9 @@
               userNamed={Boolean(tab.userNamed)}
               isActive={tab.id === tabState.activeId}
               splitSlot={paneSlot ?? null}
+              initialPermissionMode={tab.permissionMode ?? null}
+              parentSessionId={tab.parentSessionId ?? null}
+              childAlias={tab.childAlias ?? null}
               attentionLabel={oscAttentionLabel(effectiveAgentStatuses[tab.id])}
               onStatus={(status) => { tabStatuses = { ...tabStatuses, [tab.id]: status }; terminalLaunchRequests.update(tab.id, status); }}
               onActivity={() => { if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return; if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]); }}
@@ -7659,201 +7796,26 @@
   {/if}
 
   {#if section === "console"}
-  <div class="px-3 h-7 shrink-0 flex items-center gap-1.5 text-micro text-textMuted"><Shield size={11} />Direct & bounded · git commands Manvi-gated</div>
-  <!-- Output Area -->
-  <div
-    bind:this={scrollContainer}
-    onscroll={() => { if (scrollContainer) consoleFollowing = followsConsoleOutput(scrollContainer.scrollTop, scrollContainer.clientHeight, scrollContainer.scrollHeight); }}
-    class="flex-1 overflow-auto p-4 space-y-4 font-mono text-meta leading-relaxed"
-  >
-    {#if discardedExecutions > 0}<div role="status" class="text-textMuted">{discardedExecutions} older results removed · retains up to 100 results / 8 MiB.</div>{/if}
-    {#if executions.length === 0}
-      <div class="flex flex-col items-center justify-center h-full max-w-lg mx-auto text-center space-y-4 text-textMuted font-sans">
-        <div class="p-3 rounded-2xl bg-surface border border-border shadow-xs text-accent">
-          <Terminal size={28} />
-        </div>
-          <div>
-            <h3 class="font-semibold text-textPrimary text-sm">Run one command, directly</h3>
-            <p class="text-xs text-textMuted mt-1">
-              Execute commands directly in your repository — no shell in between, so arguments stay
-              literal. Git commands are judged by the Manvi gate before they run; other tools run
-              with hard timeouts and capped output.
-            </p>
-          </div>
-
-        <div class="w-full space-y-1.5 pt-2">
-          <div class="gp-label">Quick commands</div>
-          <div class="flex flex-wrap gap-1.5 justify-center font-mono text-xs">
-            {#each QUICK_COMMANDS as qc}
-              <button
-                type="button"
-                onclick={() => void execute(qc)}
-                class="gp-btn font-mono" data-size="sm"
-              >
-                {qc}
-              </button>
-            {/each}
-          </div>
-        </div>
-      </div>
-    {:else}
-      {#each executions as entry (entry.id)}
-        <div class="rounded-xl border border-edgeSoft bg-surface/80 shadow-xs overflow-hidden font-mono">
-          <!-- Command line header -->
-          <div class="px-3 py-1.5 bg-surface flex items-center justify-between gap-2 text-xs">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="text-accent font-semibold">$</span>
-              <span class="font-semibold text-textPrimary truncate">{entry.command}</span>
-            </div>
-            <div class="flex items-center gap-2 shrink-0 text-micro">
-              {#if entry.running}
-                <span class="flex items-center gap-1 text-accent">
-                  <LoaderCircle size={12} class="animate-spin" />
-                  Running…
-                </span>
-              {:else if entry.result}
-                <span class="text-textMuted flex items-center gap-1">
-                  <Clock size={10} />
-                  {formatDuration(entry.result.duration_ms)}
-                </span>
-                {#if entry.result.policy}
-                  {@const p = entry.result.policy}
-                  <span
-                    class="gp-chip"
-                    data-tone={p.status === 'allowed' ? 'ok' : p.status === 'blocked' ? 'danger' : 'warn'}
-                    title={p.reason || p.detail}
-                  >
-                    Manvi: {p.status}
-                  </span>
-                {:else if !entry.result.gated}
-                  <span
-                    class="gp-chip"
-                    data-tone="neutral"
-                    title="Non-git commands are not judged by the Manvi gate; they run bounded (timeout, capped output) instead."
-                  >
-                    not gate-checked
-                  </span>
-                {/if}
-                {#if entry.result.timed_out}
-                  <span class="gp-chip" data-tone="warn">
-                    timed out
-                  </span>
-                {:else if entry.result.exit_code === 0}
-                  <span class="gp-chip" data-tone="ok">
-                    exit 0
-                  </span>
-                {:else}
-                  <span class="gp-chip" data-tone="danger">
-                    exit {entry.result.exit_code ?? "?"}
-                  </span>
-                {/if}
-              {:else if entry.error}
-                <span class="gp-chip" data-tone="danger">
-                  failed
-                </span>
-              {/if}
-              <button
-                type="button"
-                onclick={() => void copyOutput(entry)}
-                class="gp-icon-btn"
-                data-size="sm"
-                aria-label="Copy command and output"
-                title="Copy command and output"
-              >
-                {#if copiedId === entry.id}
-                  <Check size={12} class="text-ok" />
-                {:else}
-                  <Clipboard size={12} />
-                {/if}
-              </button>
-            </div>
-          </div>
-
-          <!-- Output stream contents -->
-          <div class="p-3 bg-background/50 space-y-2 overflow-x-auto select-text whitespace-pre-wrap leading-relaxed text-meta">
-            {#if entry.running}
-              <div class="text-textMuted italic">Executing command…</div>
-            {:else if entry.result}
-              {#if entry.result.stdout_tail}
-                <div class="text-textPrimary">{entry.result.stdout_tail}</div>
-              {/if}
-              {#if entry.result.stderr_tail}
-                <div class="text-danger">{entry.result.stderr_tail}</div>
-              {/if}
-              {#if !entry.result.stdout_tail && !entry.result.stderr_tail}
-                <div class="text-textMuted italic">(No output produced)</div>
-              {/if}
-              {#if entry.result.truncated}
-                <!-- The backend says WHY. It used to say "exceeded cap" for
-                     every prefix, including a stream we simply never finished
-                     reading — a cause the UI is in no position to assert. -->
-                <div class="text-warn text-micro pt-1">
-                  [Output is incomplete: {entry.result.truncation_reason ??
-                    "reason unavailable"}]
-                </div>
-              {/if}
-            {:else if entry.error}
-              <div class="text-danger flex items-start gap-1.5">
-                <AlertCircle size={14} class="shrink-0 mt-0.5" />
-                <span>{entry.error}</span>
-              </div>
-            {/if}
-          </div>
-        </div>
-      {/each}
-    {/if}
-  </div>
-
-  <!-- Input Bar -->
-  <div class="p-3 shrink-0 space-y-2">
-    {#if validationError}
-      <div class="gp-notice mx-0! mt-0! flex items-center gap-1.5" data-tone="danger">
-        <AlertCircle size={13} class="shrink-0" />
-        <span class="flex-1">{validationError}</span>
-        <button
-          type="button"
-          onclick={() => (validationError = null)}
-          class="gp-icon-btn"
-          data-size="sm"
-          aria-label="Dismiss"
-        >
-          ✕
-        </button>
-      </div>
-    {/if}
-
-    <div class="flex items-center gap-2">
-      <div class="flex-1 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-background border border-border focus-within:border-(--field-focus-edge) transition-colors font-mono">
-        <span class="text-accent font-semibold select-none">$</span>
-        <!-- A placeholder is not an accessible name: it is announced as a hint
-             and vanishes the moment anything is typed, so this field read as
-             unlabelled for the whole time it actually held a command. -->
-        <input
-          bind:this={inputEl}
-          bind:value={commandInput}
-          onkeydown={handleKeyDown}
-          type="text"
-          aria-label="Console command"
-          placeholder="Enter command (e.g. git status, npm test, cargo update)…"
-          disabled={running}
-          class="flex-1 bg-transparent text-xs text-textPrimary placeholder:text-faint focus:outline-hidden disabled:opacity-50"
-        />
-      </div>
-      <button
-        type="button"
-        onclick={() => void execute()}
-        disabled={running || !commandInput.trim()}
-        class="gp-btn shrink-0 px-4!" data-variant="primary" data-size="md"
-      >
-        {#if running}
-          <LoaderCircle size={14} class="animate-spin" />
-        {:else}
-          <Play size={13} />
-          <span>Run</span>
-        {/if}
-      </button>
-    </div>
-  </div>
+    <DockConsoleSection
+      {repoPath}
+      visible={visible && section === "console"}
+      {executions}
+      {history}
+      {running}
+      {discardedExecutions}
+      {copiedId}
+      bind:commandInput
+      bind:validationError
+      bind:inputEl
+      collision={collisionSummary}
+      conflictedCount={checkoutInfo?.conflictedCount ?? 0}
+      onExecute={execute}
+      onCopyOutput={copyOutput}
+      onOpenInShell={openCommandInShell}
+      onOpenSnippetSplit={openConsoleSnippetSplit}
+      {onOpenInCodeView}
+      onAskMavi={(prompt) => composeMaviThread(prompt)}
+    />
   {/if}
 </div>
 

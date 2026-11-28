@@ -31,10 +31,13 @@ pub const REF_PREFIX: &str = "refs/waylode/handoffs/";
 pub const HANDOFF_KIND: &str = "handoff";
 /// Bus message kind of a result post.
 pub const RESULT_KIND: &str = "result";
+/// Kind of the short row an accept, decline or progress leaves on a handoff's thread. It neither
+/// opens nor closes the thread, so the offer stays the row a result is verified against.
+pub const HANDOFF_UPDATE_KIND: &str = "handoff_update";
 
 const MAX_ID_BYTES: usize = 64;
 const MAX_TASK_ID_BYTES: usize = 128;
-const MAX_TITLE_BYTES: usize = 200;
+const MAX_TITLE_BYTES: usize = 256;
 const MAX_PEER_BYTES: usize = 128;
 const MAX_REPO_ROOT_BYTES: usize = 1024;
 const MAX_BRANCH_BYTES: usize = 256;
@@ -654,11 +657,14 @@ pub fn drop_work_ref(repo: &Path, handoff_id: &str) {
 
 /// Drops every handoff ref whose snapshot commit is older than `max_age_secs` at `now_unix`:
 /// the work was never answered or never closed, and a ref nobody will read only pins objects.
-/// Returns the refs dropped. Runs from the handoff path, so no thread is needed.
+/// A ref whose handoff is still open (`keep_open`: offered, accepted, in progress or blocked)
+/// is kept whatever its age. Returns the refs dropped. Runs from the handoff path, so no
+/// thread is needed.
 pub fn sweep_stale_work_refs(
     repo: &Path,
     now_unix: i64,
     max_age_secs: i64,
+    keep_open: &std::collections::BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
     let listed = git_captured(
         repo,
@@ -680,7 +686,10 @@ pub fn sweep_stale_work_refs(
         let Ok(created) = stamp.trim().parse::<i64>() else {
             continue;
         };
-        if validate_handoff_id(id).is_ok() && now_unix.saturating_sub(created) > max_age_secs {
+        if validate_handoff_id(id).is_ok()
+            && !keep_open.contains(id)
+            && now_unix.saturating_sub(created) > max_age_secs
+        {
             drop_work_ref(repo, id);
             dropped.push(reference.to_string());
         }
@@ -829,13 +838,21 @@ fn opens(kind: &str) -> bool {
     matches!(kind, "ask" | HANDOFF_KIND)
 }
 
-/// Kinds that close it. `result` closes a handoff, though the bus's own eviction pinning
-/// does not yet count it.
-fn closes(kind: &str) -> bool {
-    matches!(
-        kind,
-        "reply" | "answer" | "withdraw" | "withdrawn" | RESULT_KIND
-    )
+/// Whether a row closes the thread it is on: a reply, an answer, a withdrawal, or a `result`
+/// that ends the handoff. A `blocked` result does not: a blocked handoff is still open, and
+/// resumes with a progress update.
+fn closes(message: &AgentBusMessage) -> bool {
+    match message.kind.as_str() {
+        "reply" | "answer" | "withdraw" | "withdrawn" => true,
+        RESULT_KIND => {
+            serde_json::from_str::<Value>(&message.body)
+                .ok()
+                .and_then(|v| v.get("status")?.as_str().map(str::to_string))
+                .as_deref()
+                != Some("blocked")
+        }
+        _ => false,
+    }
 }
 
 /// A handoff thread with no answer yet, and the message that asked.
@@ -901,10 +918,20 @@ pub fn open_handoffs(repo_path: &str) -> Result<Vec<OpenHandoff>, String> {
                 thread_key: key,
                 ask: message,
             });
-        } else if closes(&message.kind) {
+        } else if closes(&message) {
             open.retain(|o| o.thread_key != key);
         }
     }
+    // The record is the truth where one exists: a handoff ended without a result row (a person's
+    // completion in the UI posts only a `handoff_update`) is not open.
+    let ended: std::collections::HashSet<String> =
+        agent_bus::list_work_handoffs(repo_path, None, None)
+            .map_err(crate::ipc_error::CommandError::into_message)?
+            .into_iter()
+            .filter(|h| h.status.is_terminal())
+            .map(|h| h.thread_key)
+            .collect();
+    open.retain(|o| !ended.contains(&o.thread_key));
     Ok(open)
 }
 
@@ -1334,12 +1361,40 @@ mod tests {
         )
         .unwrap();
         let day = 24 * 60 * 60;
-        let kept = sweep_stale_work_refs(root, now + 13 * day, WORK_REF_MAX_AGE_SECS).unwrap();
+        let none_open = std::collections::BTreeSet::new();
+        let kept =
+            sweep_stale_work_refs(root, now + 13 * day, WORK_REF_MAX_AGE_SECS, &none_open).unwrap();
         assert!(kept.is_empty(), "{kept:?}");
         assert!(run_ok(root, &["rev-parse", "--verify", &snap.work_ref]).is_ok());
-        let dropped = sweep_stale_work_refs(root, now + 15 * day, WORK_REF_MAX_AGE_SECS).unwrap();
+        let dropped =
+            sweep_stale_work_refs(root, now + 15 * day, WORK_REF_MAX_AGE_SECS, &none_open).unwrap();
         assert_eq!(dropped, vec![snap.work_ref.clone()]);
         assert!(run_ok(root, &["rev-parse", "--verify", "--quiet", &snap.work_ref]).is_err());
+    }
+
+    #[test]
+    fn the_sweep_keeps_the_ref_of_a_handoff_that_is_still_open_whatever_its_age() {
+        let (dir, _repo) = repo_with_commit();
+        let root = dir.path();
+        let open = snapshot_work(root, "ho-open", &[], false).unwrap();
+        let ended = snapshot_work(root, "ho-ended", &[], false).unwrap();
+        let now = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+        let keep_open: std::collections::BTreeSet<String> = ["ho-open".to_string()].into();
+        let dropped = sweep_stale_work_refs(
+            root,
+            now + 60 * 24 * 60 * 60,
+            WORK_REF_MAX_AGE_SECS,
+            &keep_open,
+        )
+        .unwrap();
+        assert_eq!(dropped, vec![ended.work_ref.clone()], "{dropped:?}");
+        assert!(run_ok(root, &["rev-parse", "--verify", &open.work_ref]).is_ok());
     }
 
     #[test]

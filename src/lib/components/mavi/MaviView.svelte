@@ -16,6 +16,7 @@
     PanelLeftClose,
     PanelLeftOpen,
     PanelRightOpen,
+    Paperclip,
     Play,
     RotateCcw,
     Server,
@@ -25,11 +26,20 @@
   } from "@lucide/svelte";
   import { bringBackToMavi, canContinueInTerminal, continueInTerminal, openShellHere, terminalHolding } from "../../mavi/handoff";
   import { focusTerminalSession } from "../../terminal/sessionFocus";
+  import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { askConfirm } from "../../stores/modalStore";
-  import { currentRepoPath } from "../../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { toastStore } from "../../stores/toastStore";
   import { maviStore } from "../../mavi/store.svelte";
-  import { MAVI_MODES } from "../../mavi/client";
+  import { maviClient, type MaviModeId } from "../../mavi/client";
+  import {
+    MAX_MAVI_ATTACHMENTS,
+    attachmentDraftFromInfo,
+    mergeAttachments,
+    planPathAttachments,
+    readBrowserFiles,
+  } from "../../mavi/attachments";
+  import type { MaviAttachmentDraft } from "../../mavi/types";
   import { openApprovals } from "../../mavi/reduce";
   import { collectChanges, hasAnyChange } from "../../mavi/changes";
   import { STATUS_LABEL, statusTone, targetLabel } from "../../mavi/threads";
@@ -49,6 +59,7 @@
   import MaviChildTabs from "./MaviChildTabs.svelte";
   import MaviChanges from "./MaviChanges.svelte";
   import MaviNewThread from "./MaviNewThread.svelte";
+  import MaviModePicker from "./MaviModePicker.svelte";
   import MaviCustomizePopover from "./MaviCustomizePopover.svelte";
   import MaviEndSessionDialog from "./MaviEndSessionDialog.svelte";
   import Checkbox from "../Checkbox.svelte";
@@ -88,6 +99,12 @@
   let endDialogTarget = $state<{ key: string; title: string; working: boolean; hasActivity: boolean } | null>(null);
 
   let viewEl: HTMLDivElement | undefined = $state();
+  let mainSectionEl: HTMLElement | undefined = $state();
+  let newThreadRef: ReturnType<typeof MaviNewThread> | undefined = $state();
+  let composerRef: ReturnType<typeof MaviComposer> | undefined = $state();
+  let osDropActive = $state(false);
+  let inAppDropActive = $state(false);
+  let mainDragDepth = 0;
 
   // Left rail splitter state
   let draggingRail = $state(false);
@@ -200,7 +217,24 @@
     const pane = viewEl?.closest(".gp-view");
     const watch = typeof MutationObserver === "undefined" || !pane ? null : new MutationObserver(visible);
     if (pane) watch?.observe(pane, { attributes: true, attributeFilter: ["inert"] });
+    const unregisterDropZone = terminalDropZones.register({
+      id: "mavi-chat",
+      getRect: () => mainSectionEl?.getBoundingClientRect() ?? null,
+      isVisible: () =>
+        Boolean(
+          viewEl &&
+            !viewEl.closest("[inert]") &&
+            mainSectionEl &&
+            mainSectionEl.offsetParent !== null,
+        ),
+      canSplitEdges: () => false,
+      onHover: (region) => {
+        osDropActive = region !== null;
+      },
+      onDrop: (paths) => handleOsFileDrop(paths),
+    });
     return () => {
+      unregisterDropZone();
       document.removeEventListener("visibilitychange", visible);
       watch?.disconnect();
       maviStore.setViewing(false);
@@ -212,6 +246,7 @@
   let preferWorktree = $state(false);
   let initialAgent = $state<"claude" | "agy" | undefined>(undefined);
   let initialModel = $state<string | undefined>(undefined);
+  let handoffAttachments = $state<readonly MaviAttachmentDraft[] | undefined>(undefined);
   let composeId = $state(0);
   /** The last request taken; plain, so the effect never reads what it writes. */
   let handledCompose = 0;
@@ -224,6 +259,7 @@
     preferWorktree = request.newWorktree;
     initialAgent = undefined;
     initialModel = undefined;
+    handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
   });
@@ -234,6 +270,7 @@
     preferWorktree = false;
     initialAgent = undefined;
     initialModel = undefined;
+    handoffAttachments = undefined;
     pendingHandoff = null;
     composing = true;
   }
@@ -259,7 +296,10 @@
     try {
       const result = await continueInTerminal(key);
       if (!result.ok) toastStore.warning(result.reason);
-      else if (result.note) toastStore.info(result.note);
+      else {
+        resumeAck = false;
+        if (result.note) toastStore.info(result.note);
+      }
     } finally {
       moving = false;
     }
@@ -272,6 +312,7 @@
     try {
       const result = await bringBackToMavi(record.key, record.mode === "bypass" ? resumeAck : false);
       if (!result.ok) resumeError = result.reason;
+      else resumeAck = false;
     } finally {
       moving = false;
     }
@@ -361,8 +402,151 @@
     preferWorktree = false;
     initialAgent = chosen.agent;
     initialModel = chosen.model ?? "";
+    handoffAttachments = record ? maviStore.draftAttachments[record.key] : undefined;
     pendingHandoff = null;
     composing = true;
+  }
+
+  function mergeDraftAttachments(key: string, incoming: readonly MaviAttachmentDraft[], preSkipped = 0) {
+    if (incoming.length === 0) {
+      if (preSkipped > 0) {
+        toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${preSkipped} skipped).`);
+      }
+      return;
+    }
+    const existing = maviStore.draftAttachments[key] ?? [];
+    const { items, dropped } = mergeAttachments(existing, incoming);
+    maviStore.setDraftAttachments(key, items);
+    const totalSkipped = preSkipped + dropped;
+    if (totalSkipped > 0) {
+      toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${totalSkipped} skipped).`);
+    }
+    if (items.length > existing.length) {
+      void tick().then(() => composerRef?.focus());
+    }
+  }
+
+  function targetRootFor(key: string): string | null {
+    const rec = maviStore.record(key);
+    return rec?.target.kind === "local" ? rec.target.root : $currentRepoPath;
+  }
+
+  async function pickFilesForThread(key: string) {
+    try {
+      const picked = await maviClient.pickFiles(root ?? $currentRepoPath);
+      if (picked.length === 0) return;
+      const targetRoot = targetRootFor(key);
+      mergeDraftAttachments(
+        key,
+        picked.map((info) => attachmentDraftFromInfo(info, targetRoot)),
+      );
+    } catch (e) {
+      toastStore.warning(`Couldn't pick files: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function attachPathsToThread(key: string, paths: readonly string[]) {
+    if (paths.length === 0) return;
+    const existing = maviStore.draftAttachments[key] ?? [];
+    const { toInspect, skipped } = planPathAttachments(existing, paths);
+    if (toInspect.length === 0) {
+      if (skipped > 0) {
+        toastStore.warning(`Attached up to ${MAX_MAVI_ATTACHMENTS} files (${skipped} skipped).`);
+      }
+      return;
+    }
+    try {
+      const inspected = await maviClient.inspectAttachments(toInspect);
+      const targetRoot = targetRootFor(key);
+      mergeDraftAttachments(
+        key,
+        inspected.map((info) => attachmentDraftFromInfo(info, targetRoot)),
+        skipped,
+      );
+    } catch (e) {
+      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async function attachBrowserFilesToThread(key: string, files: FileList | readonly File[]) {
+    try {
+      const drafts = await readBrowserFiles(files);
+      mergeDraftAttachments(key, drafts);
+    } catch (e) {
+      toastStore.warning(`Couldn't attach files: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  function resetMainDrag() {
+    mainDragDepth = 0;
+    inAppDropActive = false;
+  }
+
+  function handleOsFileDrop(paths: readonly string[]): boolean {
+    osDropActive = false;
+    if (paths.length === 0) return false;
+    if (showNew) {
+      void newThreadRef?.attachPaths(paths);
+      return true;
+    }
+    if (record && running) {
+      void attachPathsToThread(record.key, paths);
+      return true;
+    }
+    toastStore.info("Resume this thread to attach files");
+    return true;
+  }
+
+  function hasMainDropPayload(event: DragEvent): boolean {
+    if (terminalDropZones.currentInAppDrag()) return true;
+    const types = event.dataTransfer?.types;
+    if (!types) return false;
+    return types.includes("application/x-waylode-filepath") || types.includes("Files");
+  }
+
+  function handleMainDragEnter(event: DragEvent) {
+    if (!hasMainDropPayload(event)) return;
+    event.preventDefault();
+    mainDragDepth += 1;
+    inAppDropActive = true;
+  }
+
+  function handleMainDragOver(event: DragEvent) {
+    if (!hasMainDropPayload(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    inAppDropActive = true;
+  }
+
+  function handleMainDragLeave() {
+    if (!inAppDropActive && mainDragDepth === 0) return;
+    mainDragDepth = Math.max(0, mainDragDepth - 1);
+    if (mainDragDepth === 0) inAppDropActive = false;
+  }
+
+  function handleMainDrop(event: DragEvent) {
+    mainDragDepth = 0;
+    inAppDropActive = false;
+    if (event.defaultPrevented) return;
+    const inApp = terminalDropZones.currentInAppDrag();
+    const transferred = event.dataTransfer?.getData("application/x-waylode-filepath")?.trim();
+    const files = event.dataTransfer?.files;
+    const paths = inApp?.paths ?? (transferred ? [transferred] : []);
+    const hasFiles = Boolean(files && files.length > 0);
+    if (paths.length === 0 && !hasFiles) return;
+    event.preventDefault();
+    if (paths.length > 0) {
+      terminalDropZones.endInAppDrag();
+      handleOsFileDrop(paths);
+    } else if (files && files.length > 0) {
+      if (showNew) {
+        void newThreadRef?.attachFiles(files);
+      } else if (record && running) {
+        void attachBrowserFilesToThread(record.key, files);
+      } else {
+        toastStore.info("Resume this thread to attach files");
+      }
+    }
   }
 
   let record = $derived(maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined);
@@ -375,7 +559,6 @@
   let running = $derived(!!summary && summary.phase !== "ended");
   let approvals = $derived(thread ? openApprovals(thread) : []);
   let status = $derived(record ? maviStore.status(record) : null);
-  let modeLabel = $derived(MAVI_MODES.find((m) => m.id === record?.mode)?.label ?? record?.mode ?? "");
   let hasChanges = $derived(thread ? hasAnyChange(thread) : false);
   let changedFileCount = $derived(thread ? collectChanges(thread, root, { kind: "thread" }).length : 0);
   let canSummarizeEnded = $derived(
@@ -447,6 +630,7 @@
     pendingHandoff = null;
     focusPath = null;
     focusTurn = null;
+    resumeAck = false;
     resumeError = null;
     await maviStore.open(key);
   }
@@ -454,6 +638,20 @@
   function showFile(path: string) {
     focusPath = path;
     changesOpen = true;
+  }
+
+  function openAttachmentFile(relPath: string) {
+    const activeRoot = $currentRepoPath;
+    if (root && activeRoot && root.replace(/\/+$/, "") === activeRoot.replace(/\/+$/, "")) {
+      repoStore.selectFilePath(relPath);
+      repoStore.setActiveTab("code", "explorer");
+      return;
+    }
+    if (thread && collectChanges(thread, root, { kind: "thread" }).some((c) => c.path === relPath)) {
+      showFile(relPath);
+      return;
+    }
+    toastStore.info("Switch to this thread's worktree to open this file in Explorer.");
   }
 
   function showTurn(turn: number) {
@@ -472,7 +670,7 @@
   }
 
   async function resume() {
-    if (!record) return;
+    if (!record || resuming) return;
     resuming = true;
     resumeError = null;
     try {
@@ -481,8 +679,10 @@
         // Refuses while a terminal tab still runs this conversation.
         const result = await bringBackToMavi(record.key, ack);
         if (!result.ok) resumeError = result.reason;
+        else resumeAck = false;
       } else {
         await maviStore.resume(record.key, ack);
+        resumeAck = false;
       }
     } catch (e) {
       resumeError = e instanceof Error ? e.message : String(e);
@@ -491,6 +691,8 @@
     }
   }
 </script>
+
+<svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />
 
 <div
   class="mavi-view flex-1 flex min-h-0"
@@ -531,7 +733,31 @@
     </div>
   {/if}
 
-  <section class="mavi-main flex-1 flex flex-col min-w-0 min-h-0" aria-label="Conversation">
+  <!-- Justified: main conversation pane acts as an HTML5 dropzone for in-app Explorer file drags and browser file drops. -->
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <section
+    class="mavi-main relative flex-1 flex flex-col min-w-0 min-h-0"
+    aria-label="Conversation"
+    bind:this={mainSectionEl}
+    ondragenter={handleMainDragEnter}
+    ondragover={handleMainDragOver}
+    ondragleave={handleMainDragLeave}
+    ondrop={handleMainDrop}
+  >
+    {#if osDropActive || inAppDropActive}
+      <div
+        class="mavi-drop-overlay pointer-events-none absolute inset-2 flex items-center justify-center rounded-xl"
+        style:z-index={LAYERS.DROP_OVERLAY}
+        aria-hidden="true"
+      >
+        <div class="mavi-drop-card gp-card flex items-center gap-2 px-4 py-2.5 shadow-float">
+          <Paperclip size={16} class="text-accent shrink-0" aria-hidden="true" />
+          <span class="text-xs font-medium text-textPrimary">
+            {showNew || (record && running) ? "Drop files to attach" : "Resume this thread to attach files"}
+          </span>
+        </div>
+      </div>
+    {/if}
     <header class="mavi-head flex items-center gap-2.5">
       <button
         class="gp-icon-btn shrink-0"
@@ -641,10 +867,13 @@
           {/if}
           {#key composeId}
             <MaviNewThread
+              bind:this={newThreadRef}
               {prefill}
               {preferWorktree}
               {initialAgent}
               {initialModel}
+              initialAttachments={handoffAttachments}
+              dropActive={osDropActive || inAppDropActive}
               onOpenCustomize={() => (customizeOpen = true)}
               onStarted={(key) => open(key)}
               onCancel={record ? () => (composing = false) : undefined}
@@ -678,6 +907,7 @@
           onAnswer={(requestId, decision, message) => maviStore.answer(record.key, requestId, decision, message)}
           onShowTurn={showTurn}
           onOpenFile={showFile}
+          onOpenAttachment={openAttachmentFile}
         />
       {/key}
       {#if maviStore.errors[record.key]}
@@ -687,12 +917,21 @@
       {#if running}
         {#key record.key}
           <MaviComposer
+            bind:this={composerRef}
             {working}
             queue={maviStore.queues[record.key] ?? []}
+            queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}
             pendingApprovals={offScreenApprovals}
             draft={maviStore.drafts[record.key] ?? ""}
+            attachments={maviStore.draftAttachments[record.key] ?? []}
+            dropActive={osDropActive || inAppDropActive}
             onDraft={(text) => maviStore.setDraft(record.key, text)}
-            {modeLabel}
+            onAttachmentsChange={(next) => maviStore.setDraftAttachments(record.key, next)}
+            onPickFiles={() => pickFilesForThread(record.key)}
+            onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
+            onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
+            mode={record.mode as MaviModeId}
+            onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
             repoPath={root ?? $currentRepoPath}
@@ -702,62 +941,94 @@
             onDismissHandoff={() => (pendingHandoff = null)}
             onSlashAction={handleSlashAction}
             onPickAgentModel={handlePickAgentModel}
-            onSend={(text) => maviStore.send(record.key, text)}
+            onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}
             onStop={() => maviStore.interrupt(record.key)}
             onUnqueue={(i) => maviStore.unqueue(record.key, i)}
             onReviewApproval={reviewApproval}
           />
         {/key}
       {:else if moved}
-        <div class="mavi-resume-wrap">
-          <div class="mavi-lane">
-            <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-              <span>This conversation continues in a terminal tab.</span>
-              <button class="gp-btn" onclick={showTerminalTab}><SquareTerminal size={12} aria-hidden="true" /> Show the tab</button>
-              {#if record.mode === "bypass"}
-                <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
-              {/if}
-              <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
-                <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
-              </button>
-              {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
-            </div>
-          </div>
-        </div>
-      {:else}
-        <div class="mavi-resume-wrap">
-          <div class="mavi-lane">
-            <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
-              <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
-              {#if record.mode === "bypass"}
-                <Checkbox
-                  label="Bypass: run everything without asking"
-                  checked={resumeAck}
-                  onchange={(next) => (resumeAck = next)}
+        {#key record.key}
+          <div class="mavi-resume-wrap">
+            <div class="mavi-lane">
+              <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
+                <span>This conversation continues in a terminal tab.</span>
+                <MaviModePicker
+                  mode={record.mode as MaviModeId}
+                  place="above"
+                  requireBypassAck={false}
+                  disabled={moving || resuming}
+                  testId="mavi-moved-mode-pill"
+                  onSelect={(next) => {
+                    resumeAck = false;
+                    resumeError = null;
+                    return maviStore.setMode(record.key, next, false).catch((e) => {
+                      resumeError = e instanceof Error ? e.message : String(e);
+                    });
+                  }}
                 />
-              {/if}
-              {#if canSummarizeEnded}
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-variant="secondary"
-                  disabled={!!maviStore.summarizing[record.key]}
-                  onclick={() =>
-                    void maviStore.summarize(record.key, {
-                      engine: maviPrefs.summaryEngine,
-                      model: maviPrefs.summaryModel,
-                    })}
-                >
-                  <Sparkles size={12} aria-hidden="true" /> Summarize work
+                <button class="gp-btn" onclick={showTerminalTab}><SquareTerminal size={12} aria-hidden="true" /> Show the tab</button>
+                {#if record.mode === "bypass"}
+                  <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
+                {/if}
+                <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
+                  <ArrowRightLeft size={12} aria-hidden="true" /> Bring back to Mavi
                 </button>
-              {/if}
-              <button class="gp-btn" data-variant="primary" disabled={resuming || (record.mode === "bypass" && !resumeAck)} onclick={resume}>
-                {#if record.conversationId}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> Start again{/if}
-              </button>
-              {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+                {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+              </div>
             </div>
           </div>
-        </div>
+        {/key}
+      {:else}
+        {#key record.key}
+          <div class="mavi-resume-wrap">
+            <div class="mavi-lane">
+              <div class="mavi-resume gp-card flex flex-wrap items-center gap-3 justify-center text-xs text-textMuted">
+                <span>{record.conversationId ? "This thread's agent is not running." : "This thread's agent ended before it saved a conversation."}</span>
+                <MaviModePicker
+                  mode={record.mode as MaviModeId}
+                  place="above"
+                  requireBypassAck={false}
+                  disabled={moving || resuming}
+                  testId="mavi-resume-mode-pill"
+                  onSelect={(next) => {
+                    resumeAck = false;
+                    resumeError = null;
+                    return maviStore.setMode(record.key, next, false).catch((e) => {
+                      resumeError = e instanceof Error ? e.message : String(e);
+                    });
+                  }}
+                />
+                {#if record.mode === "bypass"}
+                  <Checkbox
+                    label="Bypass: run everything without asking"
+                    checked={resumeAck}
+                    onchange={(next) => (resumeAck = next)}
+                  />
+                {/if}
+                {#if canSummarizeEnded}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="secondary"
+                    disabled={!!maviStore.summarizing[record.key]}
+                    onclick={() =>
+                      void maviStore.summarize(record.key, {
+                        engine: maviPrefs.summaryEngine,
+                        model: maviPrefs.summaryModel,
+                      })}
+                  >
+                    <Sparkles size={12} aria-hidden="true" /> Summarize work
+                  </button>
+                {/if}
+                <button class="gp-btn" data-variant="primary" disabled={resuming || (record.mode === "bypass" && !resumeAck)} onclick={resume}>
+                  {#if record.conversationId}<RotateCcw size={12} aria-hidden="true" /> Resume{:else}<Play size={12} aria-hidden="true" /> Start again{/if}
+                </button>
+                {#if resumeError}<span class="w-full text-center text-danger" role="alert">{resumeError}</span>{/if}
+              </div>
+            </div>
+          </div>
+        {/key}
       {/if}
     {/if}
   </section>
@@ -862,5 +1133,9 @@
   }
   .mavi-resume {
     padding: 12px 16px;
+  }
+  .mavi-drop-overlay {
+    border: 2px dashed rgb(var(--c-accent) / 0.65);
+    background: rgb(var(--c-accent) / 0.08);
   }
 </style>

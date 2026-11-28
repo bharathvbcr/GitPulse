@@ -1,16 +1,35 @@
 # Waylode Wiki
 
-**Waylode is a workspace, not a chat window: a local-first command centre for agentic coding.** It is built for the agentic era and gives the same information and the same tools to the people and to the agents doing the work. It runs Claude Code, Codex and other agents side by side across your repositories, each in its own worktree with a policy guard and a code map, and keeps a full Git client, a task board and a terminal in the same window. A native Rust backend (Tauri 2) owns every privileged operation; a Svelte 5 frontend renders the graph, diffs, and audits. Nothing is sent to a Waylode server — there isn't one. Waylode is free and dual-licensed under `MIT OR Apache-2.0`. It is tested on macOS; Windows and Linux builds exist but have not been tested.
+**Waylode (also called "Whale" out loud) is a workspace, not a chat window: a local-first command centre for agentic coding.** It is built for the agentic era and gives the same information and the same tools to the people and to the agents doing the work. It runs Claude Code, Codex, Antigravity, Grok, and Manvi side by side across your repositories, each in its own worktree with a policy guard and a code map, and keeps a full Git client, a task board and a terminal in the same window. A native Rust backend (Tauri 2) owns every privileged operation; a Svelte 5 frontend renders the graph, diffs, and audits. Nothing is sent to a Waylode server — there isn't one. Waylode is free and dual-licensed under `MIT OR Apache-2.0`. It is tested on macOS; Windows and Linux builds exist but have not been tested.
+
+Key coordination and `HEAD` highlights:
+- **DevMap Code Graph (*Whale Sonic*):** In-process DevMap AST graph with zero-copy `StackedStore` worktree sharing (`stack_lease.json` + sealed `base.sqlite` + lazy Tree-sitter `delta.sqlite`), layered blast radius with unattributed-line disclosure, backward regression suspects, confidence-tiered dead symbols (`0.9` vs `0.4`), affected tests, and scoped `CI:local`.
+- **A2A Peer Bus (*Whale Song*):** Cross-vendor peer mailbox (`waylode_agent_*`), structured asks (`waylode_inbox_*`), file/symbol claims, and a 3-layer CSR/ODB collision radar with `PreToolUse` guard hooks.
+- **Fleet & Agents Tree (*Whale Pod*):** Workspace-wide Fleet grid (`⌘⇧F`, up to 1,000 open tabs / 24 watched) and collapsible Agents plane (`⌘⇧A`) detecting live Claude Code, Codex, Antigravity, DevCouncil, and Manvi sessions (including sessions Waylode did not launch), alongside Mavi structured threads.
+- **Pure-ODB Land Queue & Checkpoints:** AIMD batched Land Queue (`git merge-tree --stdin` + CoW scratch verification), pure-ODB Conflict Proposals, `git replay` ODB stack restacking, and Turn Checkpoints with CAS pre-op undo snapshots and WAL provenance.
 
 **Product stack.** [DevCouncil](https://github.com/bharathvbcr/DevCouncil) is components and modules. [Manvi](https://github.com/bharathvbcr/Manvi) wraps them. Waylode uses Manvi for policy, workbench, and agent hosting, and DevCouncil modules for code intelligence. Update them independently; this app does not require the whole suite.
 
 Waylode is also the successor to the deprecated [LiquiTask](https://github.com/bharathvbcr/LiquiTask) agentic task workbench. New boards and agent handoff belong here.
 
-[Website](https://gitpulse.vbcr.dev/) · [Releases](https://github.com/bharathvbcr/GitPulse/releases) · [Repository](https://github.com/bharathvbcr/GitPulse)
+[Website](https://waylode.vbcr.dev/) · [Try live in browser](https://waylode.vbcr.dev/waylode-app/index.html) (*Try the real UI in your browser—no install, works on Linux & Windows too*) · [Releases](https://github.com/bharathvbcr/GitPulse/releases) · [Repository](https://github.com/bharathvbcr/GitPulse)
 
 ![Waylode: a Claude Code agent working in its own worktree, with Follow agent showing each file it edits](https://raw.githubusercontent.com/bharathvbcr/GitPulse/main/docs/assets/hero-agents.webp)
 
 [Complete documentation index](https://github.com/bharathvbcr/GitPulse/blob/main/docs/README.md)
+
+## What sets Waylode apart
+
+Across the 18 agentic workspaces, editors, terminals, and Git clients checked against official docs on `2026-11-27`, none combined all six of these capabilities in one local-first native app (sources in [Why Waylode](https://github.com/bharathvbcr/GitPulse/blob/main/docs/WHY_WAYLODE.md)):
+
+| Differentiator | Outcome & Shipped Mechanism | Typical ADE Gap (`2026-11-27`) |
+| --- | --- | --- |
+| **1. Code Index Integration (*Whale Sonic* · DevMap)** *(on `main` / upcoming 0.2.0)* | **Every agent knows what an edit breaks before writing.** Sealed `base.sqlite` + lazy Tree-sitter `delta.sqlite` overlays across worktrees (`StackedStore`), layered blast radius + `unattributed` honesty, regression suspects, `0.9`/`0.4` dead symbols, and affected tests + scoped `CI:local`. | AST blast radius + affected tests over a stacked worktree graph was **not found in the 18 products we checked**. |
+| **2. Cross-Vendor A2A & 3-Layer Collision Radar (*Whale Song* & *Whale Pod*)** | **Stop parallel agents from colliding—across vendors.** Unlaunched session discovery (`claude`, `codex`, `antigravity`, `devcouncil`, `manvi`), peer mailbox (`waylode_agent_*`), structured asks (`waylode_inbox_*`), lane bus, **Send to agent**, and 3-layer CSR/ODB radar + `PreToolUse` guard. | Cross-agent 3-layer file collision warnings + cross-vendor A2A bus were **not found in the 18 products we checked**. |
+| **3. Pure-ODB Merge Train & `git replay` Stack Restacking** *(on `main` / upcoming 0.2.0)* | **Land 10 agent branches without thrashing your working tree.** AIMD batched Land Queue (`merge-tree --stdin` + CoW scratch verification), pure-ODB Conflict Proposals (`refs/gitpulse/proposals/`), and `git replay` stack restacking with disjoint-dirty fast path. | Pure-ODB batched merge train, conflict proposals, and `git replay` restacking in an ADE/Git client were **not found in the 18 products we checked**. |
+| **4. Load & Agent Scheduler** | **Run 8 agents without melting your Mac.** Memory-pressure launch admission (admit/queue/shed + **Admit anyway**), build slot leases & queue, one-click idle session parking, macOS QoS isolation + shared git spawn gate, live host-load strip, plus APFS `clonefile` CoW caches (`worktrunk` ships CLI CoW without an ADE or load governor). | Host load-aware agent and build scheduling was **not found in any of the 18 products we checked** (zero of 18). |
+| **5. Verification-Gated, Agent-Writable Task Board** | **Follow-up bugs become verified cards, not lost scroll-back.** Five-column cross-repo Kanban (up to 2,000 cards per fill), launch-from-card tracking, `waylode_add_task` dup-gated + `expected_revision`, and `Done` gated on passed `HEAD` verification. | Agents filing dup-gated, verification-gated follow-up tasks onto a shared cross-repo board was **not found in the 18 products we checked**. |
+| **6. Manvi Guards, Provenance & Full Native Git GUI** *(Mavi threads on `main` / upcoming 0.2.0)* | **Policy gates, undo snapshots, and a full Git GUI in one native window.** 8-status command gate, `HostScope` fences, desktop-only `.git` inode-bound trust, `dc-redact`, CAS pre-op undo, Turn Checkpoints, WAL provenance, persistent `waylode-ptyd` + Browser pane, Mavi threads, and `~41 ms` lane solve on 100k synthetic commits. | Electron ADEs lack a full Git GUI, CAS undo, WAL provenance, and 8-status command gate; native Git GUIs lack agent A2A, code graphs, and load schedulers. |
 
 ## Start here
 

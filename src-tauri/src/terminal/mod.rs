@@ -12,6 +12,7 @@ use crate::engine::process::{
 use crate::harness::{guard_command, PolicyVerdict};
 use crate::ipc_error::CommandError;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
+pub mod console_context;
 pub mod events;
 mod executor;
 mod flow;
@@ -421,6 +422,24 @@ pub struct SessionTelemetry {
     pub agent_prompt: Option<AgentPrompt>,
     #[serde(default)]
     pub last_prompt_event_seq: u64,
+    /// Sticky DECSET/DECRST `?2004h`/`?2004l` bracketed paste mode state.
+    #[serde(default)]
+    pub bracketed_paste_mode: bool,
+    /// True once the agent TUI or `SessionStart` hook signals readiness.
+    #[serde(default)]
+    pub boot_ready: bool,
+    /// Unix milliseconds of the most recent PTY output byte observed.
+    #[serde(default)]
+    pub last_output_ms: u64,
+}
+
+/// Origin of a PTY write, used by the per-session input arbiter so only human
+/// keystrokes dismiss standing permission dialogs or latch active human drafts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputOrigin {
+    Human,
+    Orchestrator,
+    PeerWake,
 }
 
 /// What an agent's dialog asks. Only commands waiting for a permission are
@@ -874,6 +893,95 @@ impl Default for TerminalSessions {
     }
 }
 
+/// [`TerminalSessions`] without the claim on the host connection: it can be
+/// stored inside the registry the sessions own and still let them drop.
+#[cfg(unix)]
+struct WeakTerminalSessions {
+    host: host::client::WeakHostClient,
+    orchestration: std::sync::Weak<orchestrate::OrchestrationRegistry>,
+    rest: SessionParts,
+}
+
+/// What a weak handle keeps strongly: state that owns no connection.
+#[cfg(unix)]
+struct SessionParts {
+    limit: Arc<AtomicUsize>,
+    output_stall_ms: Arc<AtomicU64>,
+    incidents: Arc<incident::Recorder>,
+    control: Executor,
+    leave_running: Arc<AtomicBool>,
+    agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
+    session_ledger: Arc<session_ledger::SessionLedger>,
+    #[cfg(test)]
+    test_engine: Engine,
+    #[cfg(test)]
+    unit_host_dir: Option<Arc<tempfile::TempDir>>,
+}
+
+#[cfg(unix)]
+impl TerminalSessions {
+    fn downgrade(&self) -> WeakTerminalSessions {
+        WeakTerminalSessions {
+            host: self.host.downgrade(),
+            orchestration: Arc::downgrade(&self.orchestration),
+            rest: SessionParts {
+                limit: self.limit.clone(),
+                output_stall_ms: self.output_stall_ms.clone(),
+                incidents: self.incidents.clone(),
+                control: self.control.clone(),
+                leave_running: self.leave_running.clone(),
+                agent_meta: self.agent_meta.clone(),
+                session_ledger: self.session_ledger.clone(),
+                #[cfg(test)]
+                test_engine: self.test_engine.clone(),
+                #[cfg(test)]
+                unit_host_dir: self._unit_host_dir.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(unix)]
+impl WeakTerminalSessions {
+    /// `None` once the app has dropped its sessions.
+    fn upgrade(&self) -> Option<TerminalSessions> {
+        let rest = &self.rest;
+        Some(TerminalSessions {
+            limit: rest.limit.clone(),
+            output_stall_ms: rest.output_stall_ms.clone(),
+            incidents: rest.incidents.clone(),
+            control: rest.control.clone(),
+            host: self.host.upgrade()?,
+            leave_running: rest.leave_running.clone(),
+            agent_meta: rest.agent_meta.clone(),
+            orchestration: self.orchestration.upgrade()?,
+            session_ledger: rest.session_ledger.clone(),
+            #[cfg(test)]
+            test_engine: rest.test_engine.clone(),
+            #[cfg(test)]
+            _unit_host_dir: rest.unit_host_dir.clone(),
+        })
+    }
+}
+
+/// No host connection exists off Unix, so there is nothing to keep open.
+#[cfg(not(unix))]
+struct WeakTerminalSessions(TerminalSessions);
+
+#[cfg(not(unix))]
+impl TerminalSessions {
+    fn downgrade(&self) -> WeakTerminalSessions {
+        WeakTerminalSessions(self.clone())
+    }
+}
+
+#[cfg(not(unix))]
+impl WeakTerminalSessions {
+    fn upgrade(&self) -> Option<TerminalSessions> {
+        Some(self.0.clone())
+    }
+}
+
 /// The durable session ledger is the same on every platform: Unix keeps it
 /// beside the terminal host, Windows beside the in-process engine.
 impl TerminalSessions {
@@ -942,12 +1050,40 @@ impl TerminalSessions {
         ));
         let registry = self.orchestration.clone();
         crate::alerts::bridge::observe_hook_prompts(move |notice| {
-            if notice.event == Some("permission_prompt") {
-                registry.note_prompt_notice(notice);
-            } else {
-                registry.note_hook_resolution(&notice.key);
-            }
+            registry.note_hook_lifecycle(notice);
         });
+        // The registry holds this closer and the registry is reachable from the
+        // host client, so a strong `TerminalSessions` here would keep the host
+        // connection open after the app dropped it, and an exit that happened
+        // with no app would be delivered live instead of kept as a receipt.
+        let sessions = self.downgrade();
+        let app_handle = app.clone();
+        self.orchestration.set_parent_exit_closer(Arc::new(move |parent_id, child_ids| {
+            let parent = parent_id.to_owned();
+            let Some(state) = sessions.upgrade() else {
+                return;
+            };
+            let ui = orchestrate::AppOrchestrateUiSink::new(app_handle.clone());
+            let _ = crate::supervisor::spawn_once(
+                "terminal-parent-exit-close",
+                "close orchestrated children after parent exit",
+                move || {
+                    orchestrate::close_children_on_parent_exit(&state, &ui, &parent, &child_ids);
+                },
+            );
+        }));
+    }
+
+    pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
+        #[cfg(unix)]
+        {
+            self.host.input_lane(session_id)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = session_id;
+            Err("input lane unavailable".into())
+        }
     }
 }
 
@@ -1202,6 +1338,7 @@ impl TerminalSessions {
         let _ = self
             .session_ledger
             .bind_native_id(session_id, &meta.agent, &meta.conversation_id);
+        self.orchestration.note_agent_meta(session_id, &meta);
         let mut map = self
             .agent_meta
             .lock()
@@ -1842,11 +1979,13 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 18] = [
+    const SCRUB_ENV_KEYS: [&str; 20] = [
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         orchestrate::SESSION_TOKEN_ENV,
         orchestrate::LEGACY_SESSION_TOKEN_ENV,
+        orchestrate::ORCHESTRATE_CALLER_ENV,
+        orchestrate::LEGACY_ORCHESTRATE_CALLER_ENV,
         crate::alerts::bridge::SESSION_ENV,
         crate::alerts::bridge::LEGACY_SESSION_ENV,
         TERMINAL_SESSION_ENV,
@@ -2056,6 +2195,15 @@ pub(crate) fn apply_telemetry_events(
                 state.last_dev_event_seq = state.event_seq;
                 notify = true;
             }
+            crate::alerts::scan::TelemetryEvent::BracketedPasteMode(on) => {
+                if state.bracketed_paste_mode != on || (on && !state.boot_ready) {
+                    state.bracketed_paste_mode = on;
+                    if on {
+                        state.boot_ready = true;
+                    }
+                    notify = true;
+                }
+            }
             crate::alerts::scan::TelemetryEvent::AgentPrompt { detail } => {
                 let detail: String = orchestrate::scrub_screen_text(&detail)
                     .chars()
@@ -2157,6 +2305,13 @@ impl SessionWatcher {
     }
 
     fn observe(&mut self, bytes: &[u8]) -> bool {
+        if !bytes.is_empty() {
+            let now = clock_ms();
+            let (lock, _) = &*self.telemetry;
+            lock.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .last_output_ms = now;
+        }
         for signal in self.scanner.feed(bytes) {
             self.events.notice(crate::alerts::Notice {
                 key: self.key.clone(),
@@ -2762,6 +2917,105 @@ pub fn session_context(
     }
 }
 
+/// Lightweight foreground process snapshot (skips full-host PID table walks).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForegroundFast {
+    pub process: Option<String>,
+    pub busy: Option<bool>,
+}
+
+/// Interactive shells and terminal editors where sending raw agent prose
+/// un-gated would either execute arbitrary commands or corrupt an editor buffer.
+pub(crate) fn is_interactive_shell_or_editor(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_prefix('-').unwrap_or(&lower);
+    matches!(
+        stem,
+        "zsh"
+            | "bash"
+            | "sh"
+            | "fish"
+            | "dash"
+            | "csh"
+            | "tcsh"
+            | "ksh"
+            | "nu"
+            | "pwsh"
+            | "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "vim"
+            | "nvim"
+            | "vi"
+            | "nano"
+            | "emacs"
+            | "less"
+            | "more"
+            | "man"
+            | "tmux"
+            | "screen"
+    )
+}
+
+pub(crate) fn foreground_fast(
+    state: &TerminalSessions,
+    session_id: &str,
+) -> Result<ForegroundFast, String> {
+    #[cfg(unix)]
+    {
+        state.host.foreground_fast(session_id)
+    }
+    #[cfg(not(unix))]
+    {
+        engine_foreground_fast(&state.engine, session_id)
+    }
+}
+
+pub(in crate::terminal) fn engine_foreground_fast(
+    engine: &Engine,
+    session_id: &str,
+) -> Result<ForegroundFast, String> {
+    let (child, master, closing) = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|s| (s.child.clone(), s.master.clone(), s.closing.clone()))
+        .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
+    #[cfg(unix)]
+    {
+        let mut child = child
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if closing.load(Ordering::SeqCst) > 0 {
+            return Ok(ForegroundFast::default());
+        }
+        if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+            return Ok(ForegroundFast::default());
+        }
+        let Some(root) = child.process_id().and_then(|p| i32::try_from(p).ok()) else {
+            return Ok(ForegroundFast::default());
+        };
+        let group = master
+            .lock()
+            .map_err(|e| format!("Terminal size lock error: {e}"))?
+            .as_ref()
+            .and_then(|open| open.process_group_leader());
+        // SAFETY: getsid takes a numeric id and reads nothing else.
+        let leader = group.filter(|g| *g > 1 && unsafe { libc::getsid(*g) } == root);
+        let view = foreground::describe(leader.unwrap_or(root));
+        drop(child);
+        Ok(ForegroundFast {
+            process: view.name,
+            busy: leader.map(|g| g != root),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (child, master, closing);
+        Ok(ForegroundFast::default())
+    }
+}
+
 pub(in crate::terminal) fn engine_session_context(
     engine: &Engine,
     session_id: &str,
@@ -2979,6 +3233,9 @@ pub struct TerminalListing {
     /// Live or user-named session title observed via OSC 0/2 or the session ledger.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Optional parent-scoped alias assigned at orchestrated spawn or grant time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     /// Milliseconds since the session's child last wrote output (or since it
     /// started, if it never has). `None` when the engine holding the session
     /// cannot say (an older terminal host), which a reader must never treat as
@@ -3012,6 +3269,14 @@ pub fn list_sessions(state: &TerminalSessions) -> Result<Vec<TerminalListing>, S
             .session_ledger()
             .resolved_title_for_terminal(&item.id, item.title.as_deref());
         item.protected = state.session_ledger().is_protected(&item.id);
+        if let Some((parent, name, _labels)) = state.orchestration().listing_meta(&item.id) {
+            if item.parent_session_id.is_none() {
+                item.parent_session_id = parent;
+            }
+            if item.name.is_none() {
+                item.name = name;
+            }
+        }
     }
     Ok(listed)
 }
@@ -3043,6 +3308,7 @@ pub(in crate::terminal) fn engine_list_sessions(
                 detached: s.flow.is_detached() || s.dead.load(Ordering::Acquire),
                 parent_session_id: s.parent_session_id.clone(),
                 title: s.child_title.clone().or(osc_title),
+                name: None,
                 quiet_ms: Some(clock_ms().saturating_sub(s.last_output_ms.load(Ordering::Relaxed))),
                 protected: false,
             }
@@ -3721,9 +3987,10 @@ pub(crate) fn spawn_at_with_hints(
 
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
     let (repo, start) = place.resolve()?;
-    // An agent CLI is a launch the load governor may refuse under severe
-    // memory pressure; the user's own shell (no program) never is.
-    if program.as_deref().is_some_and(|p| !p.trim().is_empty()) {
+    // An agent CLI or any orchestrated child is a launch the load governor may
+    // refuse under severe memory pressure; the user's own interactive shell
+    // (no program and not orchestrated) is never gated.
+    if program.as_deref().is_some_and(|p| !p.trim().is_empty()) || orchestrated.is_some() {
         crate::sysload::admit(crate::sysload::Site::PtySpawn, &repo.to_string_lossy())
             .map_err(|refused| refused.message())?;
     }
@@ -4753,18 +5020,23 @@ pub(crate) fn deliver_peer_wake_with_mailbox(
     {
         return Ok(false);
     }
+    if !state.orchestration.can_deliver_peer_wake(session_id) {
+        return Ok(false);
+    }
     #[cfg(unix)]
     {
-        let context = state.host.context(session_id)?;
+        let context = foreground_fast(state, session_id)?;
         if !is_agy_foreground_process(context.process.as_deref()) {
             return Err(format!(
                 "Antigravity (`agy`) is not the foreground process in this terminal (found {}).",
                 context.process.as_deref().unwrap_or("unknown")
             ));
         }
-        state
-            .host
-            .write_blocking(session_id, PEER_WAKE_PROMPT.as_bytes())?;
+        state.host.write_blocking_with_origin(
+            session_id,
+            PEER_WAKE_PROMPT.as_bytes(),
+            InputOrigin::PeerWake,
+        )?;
         Ok(true)
     }
     #[cfg(not(unix))]
@@ -4817,6 +5089,15 @@ pub(crate) fn write_input(
     session_id: &str,
     data: &[u8],
 ) -> Result<(), String> {
+    write_input_with_origin(state, session_id, data, InputOrigin::Human)
+}
+
+pub(crate) fn write_input_with_origin(
+    state: &TerminalSessions,
+    session_id: &str,
+    data: &[u8],
+    origin: InputOrigin,
+) -> Result<(), String> {
     #[cfg(unix)]
     {
         if data.len() > MAX_PTY_INPUT_BYTES {
@@ -4825,11 +5106,17 @@ pub(crate) fn write_input(
                 data.len()
             ));
         }
-        state.host.write_blocking(session_id, data)
+        state
+            .host
+            .write_blocking_with_origin(session_id, data, origin)
     }
     #[cfg(not(unix))]
     {
-        engine_write_pty_bytes(&state.engine, session_id, data)
+        engine_write_pty_bytes_with_origin(&state.engine, session_id, data, origin)?;
+        state
+            .orchestration
+            .note_input_with_origin(session_id, data, origin);
+        Ok(())
     }
 }
 
@@ -4898,6 +5185,15 @@ pub(in crate::terminal) fn engine_write_pty_bytes(
     session_id: &str,
     data: &[u8],
 ) -> Result<(), String> {
+    engine_write_pty_bytes_with_origin(engine, session_id, data, InputOrigin::Human)
+}
+
+pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
+    engine: &Engine,
+    session_id: &str,
+    data: &[u8],
+    origin: InputOrigin,
+) -> Result<(), String> {
     if data.len() > MAX_PTY_INPUT_BYTES {
         return Err(format!(
             "Terminal input is {} bytes; the per-write limit is {MAX_PTY_INPUT_BYTES}",
@@ -4918,9 +5214,9 @@ pub(in crate::terminal) fn engine_write_pty_bytes(
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
     note_erase_input(data);
-    // Whatever the keystrokes do, a dialog they answer is no longer open; the
-    // session's watcher says so when the agent next draws (`resolve_answered_prompt`).
-    if input_answers_prompt(data) {
+    // Only human keystrokes dismiss a standing permission dialog; agent/peer
+    // writes are already refused while one is open and must never clear it.
+    if origin == InputOrigin::Human && input_answers_prompt(data) {
         let (lock, cvar) = &*telemetry;
         if clear_agent_prompt(
             &mut lock
@@ -5263,6 +5559,7 @@ pub fn kill_session_as(
     {
         engine_kill_session(&state.engine, session_id)?;
     }
+    state.orchestration.mark_ended(session_id, None);
     Ok(KillOutcome::Killed)
 }
 
@@ -5890,7 +6187,7 @@ fn run_terminal_inner(
 /// the review gate and the ledger's action names match the literal `git`, so
 /// the raw spelling would be gated but read as a non-git command by both. The
 /// program that is spawned stays the one the caller named.
-fn judged_argv<'a>(args: &[&'a str], is_git: bool) -> Vec<&'a str> {
+pub(crate) fn judged_argv<'a>(args: &[&'a str], is_git: bool) -> Vec<&'a str> {
     let mut judged = args.to_vec();
     if is_git {
         if let Some(program) = judged.first_mut() {
@@ -5900,7 +6197,7 @@ fn judged_argv<'a>(args: &[&'a str], is_git: bool) -> Vec<&'a str> {
     judged
 }
 
-fn validate_argv_bounds(args: &[String]) -> Result<(), String> {
+pub(crate) fn validate_argv_bounds(args: &[String]) -> Result<(), String> {
     if args.len() > TERMINAL_ARG_COUNT_CAP {
         return Err(format!(
             "Command has {} arguments; the limit is {TERMINAL_ARG_COUNT_CAP}",
@@ -5942,7 +6239,7 @@ pub(crate) fn normalized_program(program: &str) -> String {
 /// accepted, folded by [`normalized_program`] (lower-case, `.exe`/`.cmd`/`.bat`
 /// stripped), so `git`, `/usr/bin/GIT`, `C:\Git\bin\git.exe` and `git.cmd` all
 /// are.
-fn is_git_program(program: &str) -> bool {
+pub(crate) fn is_git_program(program: &str) -> bool {
     let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
     // Windows resolves `git.` and `git ` to `git.exe`, so trailing dots and
     // spaces are not part of the name. Unix has no such rule; gating there is
@@ -11857,6 +12154,105 @@ mod tests {
         assert!(
             mailbox.has_pending(conv_id, now).unwrap(),
             "wake delivery must leave envelope pending so PreInvocation claims it"
+        );
+
+        // 4. Claim that message, then deposit hop-limited, SystemSteward, and
+        // non-auto-wake TeammatePeerAgent envelopes: none may fire PEER_WAKE_PROMPT.
+        assert_eq!(mailbox.try_claim_batch(conv_id, 4, now).unwrap().len(), 1);
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-hop-cap",
+                "hop cap reached",
+                crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
+                    msg_id: "m-hop-cap".into(),
+                    from_peer: "claude-main".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "t1".into(),
+                    hop: 6,
+                    max_hops: 6,
+                    truncated_in_bus: false,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                },
+                now,
+            )
+            .unwrap();
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-steward",
+                "steward note",
+                crate::agent_mailbox::EnvelopeProvenance::SystemSteward {
+                    msg_id: "m-steward".into(),
+                    model: "m".into(),
+                    mode: "advise".into(),
+                    tier: "severe".into(),
+                    binding: "cpu".into(),
+                    repo_root: repo.to_string_lossy().into_owned(),
+                    bus_seq: 1,
+                },
+                now,
+            )
+            .unwrap();
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-teammate-no-wake",
+                "teammate note",
+                crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+                    msg_id: "m-teammate-no-wake".into(),
+                    space_id: "sp-1".into(),
+                    from_member: "bob".into(),
+                    from_device: "dev-2".into(),
+                    from_peer: "claude:bob".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "t1".into(),
+                    hop: 1,
+                    max_hops: 6,
+                    handoff_id: String::new(),
+                    allow_auto_wake: false,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            !deliver_peer_wake_with_mailbox(&state, &mailbox, &agy_session.id, conv_id, now)
+                .unwrap(),
+            "hop-limited, SystemSteward, and allow_auto_wake=false teammate envelopes must not wake"
+        );
+        assert_eq!(mailbox.pending(conv_id), 3);
+
+        // 5. Opted-in TeammatePeerAgent (allow_auto_wake=true, hop < max_hops) DOES wake.
+        mailbox
+            .deposit_with_provenance(
+                conv_id,
+                "m-teammate-wake",
+                "opted-in teammate note",
+                crate::agent_mailbox::EnvelopeProvenance::TeammatePeerAgent {
+                    msg_id: "m-teammate-wake".into(),
+                    space_id: "sp-1".into(),
+                    from_member: "bob".into(),
+                    from_device: "dev-2".into(),
+                    from_peer: "claude:bob".into(),
+                    provider: "claude".into(),
+                    branch: "main".into(),
+                    thread_key: "t1".into(),
+                    hop: 1,
+                    max_hops: 6,
+                    handoff_id: String::new(),
+                    allow_auto_wake: true,
+                    repo_root: repo.to_string_lossy().into_owned(),
+                },
+                now,
+            )
+            .unwrap();
+        assert!(
+            deliver_peer_wake_with_mailbox(&state, &mailbox, &agy_session.id, conv_id, now)
+                .unwrap(),
+            "opted-in TeammatePeerAgent below max_hops should fire PEER_WAKE_PROMPT"
         );
 
         kill_session(&state, &sh_session.id, KillOrigin::Unspecified).unwrap();

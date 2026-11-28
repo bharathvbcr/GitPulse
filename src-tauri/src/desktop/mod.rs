@@ -585,6 +585,51 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                     artifact_dir: artifact_dir.clone(),
                 },
             );
+            let repo_path = sessions
+                .session_ledger()
+                .brief(&terminal_id)
+                .map(|b| b.repo_path)
+                .or_else(|| {
+                    crate::terminal::list_sessions(sessions.inner())
+                        .ok()
+                        .and_then(|list| {
+                            list.into_iter()
+                                .find(|s| s.id == terminal_id)
+                                .map(|s| s.repo)
+                        })
+                });
+            if let Some(repo) = repo_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|r| !r.is_empty() && crate::repository_trust::require(Path::new(r)).is_ok())
+            {
+                let provider_sid =
+                    crate::workbench::terminal_command::is_canonical_uuid(&conversation_id)
+                        .then(|| conversation_id.to_ascii_lowercase());
+                let _ = crate::engine::agent_bus::upsert_peer_with_meta(
+                    repo,
+                    crate::engine::agent_bus::PeerRichUpsert {
+                        base: crate::engine::agent_bus::PeerUpsert {
+                            peer_id: None,
+                            provider: agent.clone(),
+                            surface: "terminal".to_string(),
+                            provider_session_id: provider_sid,
+                            terminal_session_id: Some(terminal_id.clone()),
+                            run_id: None,
+                            worktree_path: String::new(),
+                            branch: None,
+                            role: None,
+                            turn_state: None,
+                            auto_wake: None,
+                            pid: None,
+                            proc_start_ns: None,
+                            transcript_path: None,
+                        },
+                        artifact_dir: artifact_dir.clone(),
+                        ..Default::default()
+                    },
+                );
+            }
             sessions.session_ledger().emit_view(&handle);
             let payload = crate::terminal::TerminalAgentMetaPayload {
                 id: terminal_id,
@@ -680,9 +725,12 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
     crate::repository_trust::require(Path::new(repo)).map_err(|e| e.message().to_string())?;
 
     if let Some(mode) = spawn.as_deref() {
-        let permission_mode = peer_id
-            .strip_prefix("kickoff:")
-            .filter(|m| matches!(*m, "edit" | "auto_review" | "preapproved" | "ask" | "inspect"));
+        let permission_mode = peer_id.strip_prefix("kickoff:").filter(|m| {
+            matches!(
+                *m,
+                "edit" | "auto_review" | "preapproved" | "ask" | "inspect"
+            )
+        });
         return serve_kickoff_spawn(
             app,
             repo,
@@ -901,6 +949,50 @@ pub fn serve_agent_deliver<R: tauri::Runtime>(
                     "channel": "mailbox",
                 }));
             }
+            if peer.record.turn_state != "working" {
+                if let Some(tid) = peer.record.terminal_session_id.as_deref() {
+                    let main_live =
+                        !should_queue_for_main(app) && app.get_webview_window("main").is_some();
+                    let claude_live = main_live
+                        && app
+                            .try_state::<crate::terminal::TerminalSessions>()
+                            .and_then(|ts| crate::terminal::session_context(ts.inner(), tid).ok())
+                            .is_some_and(|ctx| {
+                                !matches!(
+                                    ctx.process.as_deref(),
+                                    None | Some(
+                                        "zsh"
+                                            | "bash"
+                                            | "sh"
+                                            | "fish"
+                                            | "dash"
+                                            | "csh"
+                                            | "tcsh"
+                                            | "ksh"
+                                    )
+                                )
+                            });
+                    if claude_live {
+                        let _ = app.emit(
+                            PEER_INBOX_EVENT,
+                            serde_json::json!({
+                                "session_id": peer.record.terminal_session_id,
+                                "provider_session_id": peer.record.provider_session_id,
+                                "peer_id": peer.record.peer_id,
+                                "from_peer": msg.as_ref().map(|m| m.from_agent.as_str()),
+                                "msg_id": msg_id,
+                                "repo": repo,
+                                "waiter_expired": true,
+                            }),
+                        );
+                        return Ok(serde_json::json!({
+                            "ok": true,
+                            "delivery_outcome": "awaiting_banner_confirm",
+                            "channel": "banner",
+                        }));
+                    }
+                }
+            }
         }
     }
 
@@ -940,6 +1032,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "provider": chosen_provider,
                 "branch": branch,
                 "prompt": prompt_text,
+                "permission_mode": permission_mode,
                 "auto_wake": true,
             });
             let main_was_live = !should_queue_for_main(app);
@@ -971,6 +1064,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 "provider": chosen_provider,
                 "worktree_path": repo,
                 "branch": branch,
+                "permission_mode": permission_mode,
                 "auto_wake": true,
                 "delivery_outcome": outcome,
             }))
@@ -1032,7 +1126,10 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                 .unwrap_or(repo)
                 .to_string();
             let launch_id = run_id.clone();
-            let kickoff_prompt = prompt.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            let kickoff_prompt = prompt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             crate::supervisor::spawn_one_of_many(
                 "agent-kickoff-managed",
                 "agent-kickoff",
@@ -1057,10 +1154,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
                     if let Some(note) = kickoff_prompt {
                         let req_id = format!("kickoff_ctx_{launch_id}");
                         let _ = crate::workbench::managed_run::deliver_peer_follow_up(
-                            &wb,
-                            &launch_id,
-                            &req_id,
-                            &note,
+                            &wb, &launch_id, &req_id, &note,
                         );
                     }
                 },
@@ -2474,8 +2568,14 @@ mod tests {
             transcript_path: None,
             updated_at_ms: 0,
             model: None,
-            capabilities: Vec::new(),
+            skills: Vec::new(),
             status_note: None,
+            capabilities: None,
+            availability: None,
+            current_task_id: None,
+            current_task_summary: None,
+            workspace_paths: Vec::new(),
+            artifact_dir: None,
         }
     }
 
@@ -2583,5 +2683,104 @@ mod tests {
             "the tab that spawns the terminal has not answered yet: {ans}"
         );
         assert_eq!(desktop.hibernation.pending_len(), 0);
+    }
+
+    #[test]
+    fn serve_agent_deliver_emits_banner_fallback_when_hosted_claude_waiter_expired() {
+        use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};
+        let serial = crate::test_support::env::env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("HOME", home.path())
+            .set("XDG_CONFIG_HOME", home.path().join(".config"));
+
+        let repo_dir = crate::codeintel::tests::repo_with_one_generation();
+        let repo = repo_dir.path().to_str().unwrap().to_string();
+        crate::test_support::trust_repo(repo_dir.path());
+
+        let app = tauri::test::mock_builder()
+            .manage(DesktopState::default())
+            .manage(crate::terminal::TerminalSessions::default())
+            .build(crate::context())
+            .unwrap();
+        let _main = WebviewWindowBuilder::new(&app, "main", WebviewUrl::App("index.html".into()))
+            .build()
+            .unwrap();
+        let desktop = app.state::<DesktopState>();
+        desktop
+            .hibernation
+            .set_lifecycle(hibernate::MainWindowLifecycle::Visible);
+        desktop.hibernation.set_main_ready(true);
+
+        let terminals = app.state::<crate::terminal::TerminalSessions>();
+        let spawned = crate::terminal::spawn_session_in(
+            app.handle(),
+            terminals.inner(),
+            &repo,
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            crate::terminal::OutputSink::events(app.handle()),
+        )
+        .unwrap();
+
+        let claude_sid = "88888888-8888-4888-8888-888888888801";
+        let peer = crate::engine::agent_bus::upsert_peer(
+            &repo,
+            crate::engine::agent_bus::PeerUpsert {
+                peer_id: None,
+                provider: "claude".into(),
+                surface: "terminal".into(),
+                provider_session_id: Some(claude_sid.into()),
+                terminal_session_id: Some(spawned.id.clone()),
+                run_id: None,
+                worktree_path: repo.clone(),
+                branch: Some("main".into()),
+                role: Some("claude-pty".into()),
+                turn_state: Some("idle".into()),
+                auto_wake: Some(false),
+                pid: Some(std::process::id()),
+                proc_start_ns: crate::workbench::process_birth::started_unix_nanos(
+                    std::process::id(),
+                ),
+                transcript_path: None,
+            },
+        )
+        .unwrap();
+
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&captured);
+        let _listener = app.listen_any(PEER_INBOX_EVENT, move |ev| {
+            sink.lock().unwrap().push(ev.payload().to_string());
+        });
+
+        let req = instance::Request::AgentDeliver {
+            id: "req-expired-waiter".into(),
+            repo: repo.clone(),
+            peer_id: peer.peer_id.clone(),
+            msg_id: "msg-expired-1".into(),
+            spawn: None,
+            provider: None,
+            branch: None,
+            prompt: None,
+            task_id: None,
+        };
+        let ans = serve_agent_deliver(app.handle(), &req).expect("serve_agent_deliver");
+        assert_eq!(ans["delivery_outcome"], "awaiting_banner_confirm", "{ans}");
+        assert_eq!(ans["channel"], "banner", "{ans}");
+        let payloads = captured.lock().unwrap();
+        assert_eq!(payloads.len(), 1, "{payloads:?}");
+        let parsed: serde_json::Value = serde_json::from_str(&payloads[0]).unwrap();
+        assert_eq!(parsed["waiter_expired"], true);
+        assert_eq!(parsed["session_id"], spawned.id);
+
+        let _ = crate::terminal::kill_session(
+            terminals.inner(),
+            &spawned.id,
+            crate::terminal::KillOrigin::Unspecified,
+        );
     }
 }

@@ -35,6 +35,67 @@ export interface BrowserElementRect {
   height: number;
 }
 
+/** Per-side pixel measurements for CSS margin, border, or padding. */
+export interface BrowserBoxSides {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+/** CSS box model measurements for an inspected element. */
+export interface BrowserBoxModel {
+  margin: BrowserBoxSides;
+  border: BrowserBoxSides;
+  padding: BrowserBoxSides;
+}
+
+/** Allowlisted, bounded DOM attribute key/value pair on an inspected element. */
+export interface BrowserElementAttr {
+  name: string;
+  value: string;
+}
+
+/** Bounded subset of `getComputedStyle` properties for an inspected element. */
+export interface BrowserComputedStyles {
+  display: string;
+  position: string;
+  color: string;
+  background_color: string;
+  font_family: string;
+  font_size: string;
+  font_weight: string;
+  line_height: string;
+  border_radius: string;
+  border: string;
+  gap: string;
+  flex_direction: string;
+  justify_content: string;
+  align_items: string;
+  grid_template_columns: string;
+  overflow: string;
+  z_index: string;
+  opacity: string;
+}
+
+/** Summary node for an ancestor, child, sibling, search match, or overlapping stack item at an inspected point. */
+export interface BrowserElementNode {
+  selector: string;
+  short_selector: string;
+  tag: string;
+  id: string;
+  classes: string[];
+  test_id: string;
+  role: string;
+  text: string;
+  rect: BrowserElementRect;
+  in_shadow_dom?: boolean;
+  shadow_host?: string;
+  in_iframe?: boolean;
+  frame_url?: string;
+  pointer_events_none?: boolean;
+}
+
 /** Metadata returned by `cmd_browser_inspect_point` for the element at `(x, y)`. */
 export interface BrowserElementPick {
   selector: string;
@@ -46,6 +107,31 @@ export interface BrowserElementPick {
   rect: BrowserElementRect;
   viewport_width: number;
   viewport_height: number;
+  short_selector?: string;
+  test_id?: string;
+  role?: string;
+  accessible_name?: string;
+  attributes?: BrowserElementAttr[];
+  box_model?: BrowserBoxModel;
+  styles?: BrowserComputedStyles;
+  html_snippet?: string;
+  ancestors?: BrowserElementNode[];
+  stack?: BrowserElementNode[];
+  stack_index?: number;
+  ancestor_depth?: number;
+  in_shadow_dom?: boolean;
+  shadow_host?: string;
+  in_iframe?: boolean;
+  frame_url?: string;
+  scroll_x?: number;
+  scroll_y?: number;
+  device_pixel_ratio?: number;
+  pointer_events_none?: boolean;
+  children?: BrowserElementNode[];
+  prev_sibling?: BrowserElementNode | null;
+  next_sibling?: BrowserElementNode | null;
+  interactive_ancestor?: BrowserElementNode | null;
+  matches?: BrowserElementNode[];
 }
 
 /** What a session's page did, as `src-tauri/src/browser` reports it. */
@@ -88,13 +174,33 @@ export const browserIpc = {
   close: (id: string) => invoke<void>("cmd_browser_close", { id }),
   snapshot: (id: string) => invoke<string>("cmd_browser_snapshot", { id }),
   snapshotPreview: (id: string) => invoke<BrowserSnapshotPreview>("cmd_browser_snapshot_preview", { id }),
-  inspectPoint: (id: string, x: number, y: number, viewportWidth: number, viewportHeight: number) =>
+  inspectPoint: (
+    id: string,
+    x: number,
+    y: number,
+    viewportWidth: number,
+    viewportHeight: number,
+    options?: {
+      stackIndex?: number;
+      ancestorDepth?: number;
+      selector?: string;
+      query?: string;
+      frameUrl?: string;
+      shadowHost?: string;
+    },
+  ) =>
     invoke<BrowserElementPick>("cmd_browser_inspect_point", {
       id,
       x,
       y,
       viewportWidth,
       viewportHeight,
+      ...(options?.stackIndex !== undefined ? { stackIndex: options.stackIndex } : {}),
+      ...(options?.ancestorDepth !== undefined ? { ancestorDepth: options.ancestorDepth } : {}),
+      ...(options?.selector !== undefined ? { selector: options.selector } : {}),
+      ...(options?.query !== undefined ? { query: options.query } : {}),
+      ...(options?.frameUrl !== undefined ? { frameUrl: options.frameUrl } : {}),
+      ...(options?.shadowHost !== undefined ? { shadowHost: options.shadowHost } : {}),
     }),
   discoverLocalServers: (repoPath?: string | null) =>
     invoke<LocalServerDiscovery>("cmd_browser_discover_local_servers", {
@@ -393,14 +499,26 @@ export function computeElementCropBox(
 }
 
 /**
- * Crops `dataUrl` around `pick.rect` onto an offscreen 2D canvas and returns
- * PNG base64, or `null` if cropping is unavailable so callers can fall back to
- * the full-viewport snapshot file.
+ * Chooses crop context padding (in CSS pixels) around an element so tiny
+ * controls keep enough visual surroundings while larger panels stay tight.
  */
-export async function cropSnapshotToElementBase64(
+export function computeSmartCropPadding(rect: BrowserElementRect): number {
+  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return 12;
+  const minSide = Math.min(rect.width, rect.height);
+  if (minSide < 40) return 24;
+  if (minSide < 140) return 16;
+  return 12;
+}
+
+/**
+ * Crops `dataUrl` around `pick.rect` onto an offscreen 2D canvas and returns a
+ * PNG `Blob`, or `null` if cropping is unavailable or exceeds the size limit.
+ */
+export async function cropSnapshotToElementBlob(
   dataUrl: string,
   pick: BrowserElementPick,
-): Promise<string | null> {
+  paddingCssPx?: number,
+): Promise<Blob | null> {
   if (typeof document === "undefined" || typeof fetch !== "function" || typeof createImageBitmap !== "function") {
     return null;
   }
@@ -409,13 +527,14 @@ export async function cropSnapshotToElementBase64(
     const blob = await response.blob();
     const bitmap = await createImageBitmap(blob);
     try {
+      const pad = paddingCssPx ?? computeSmartCropPadding(pick.rect);
       const box = computeElementCropBox(
         pick.rect,
         pick.viewport_width,
         pick.viewport_height,
         bitmap.width,
         bitmap.height,
-        8,
+        pad,
       );
       if (!box) return null;
       const canvas = document.createElement("canvas");
@@ -430,12 +549,27 @@ export async function cropSnapshotToElementBase64(
       if (!pngBlob || pngBlob.size === 0 || pngBlob.size > MAX_CLIPBOARD_IMAGE_BYTES) {
         return null;
       }
-      const buf = await pngBlob.arrayBuffer();
-      return bytesToBase64(new Uint8Array(buf));
+      return pngBlob;
     } finally {
       bitmap.close();
     }
   } catch {
     return null;
   }
+}
+
+/**
+ * Crops `dataUrl` around `pick.rect` onto an offscreen 2D canvas and returns
+ * PNG base64, or `null` if cropping is unavailable so callers can fall back to
+ * the full-viewport snapshot file.
+ */
+export async function cropSnapshotToElementBase64(
+  dataUrl: string,
+  pick: BrowserElementPick,
+  paddingCssPx?: number,
+): Promise<string | null> {
+  const pngBlob = await cropSnapshotToElementBlob(dataUrl, pick, paddingCssPx);
+  if (!pngBlob) return null;
+  const buf = await pngBlob.arrayBuffer();
+  return bytesToBase64(new Uint8Array(buf));
 }

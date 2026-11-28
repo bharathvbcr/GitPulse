@@ -682,26 +682,46 @@ fn advertised_tools(session: &mut Session) -> Vec<Value> {
 const WAIT: Duration = Duration::from_secs(30);
 
 /// Arguments that satisfy `required` for `schema`, with `field` left out.
-fn required_except(schema: &Value, field: &str) -> serde_json::Map<String, Value> {
-    let mut arguments = serde_json::Map::new();
-    for key in schema["required"].as_array().unwrap() {
-        let key = key.as_str().unwrap();
-        if key == field {
-            continue;
+/// A value the server accepts for a property, built from its advertised schema
+/// alone: the first enum value, the minimum, or a minimal instance of each
+/// required member of an object.
+fn valid_value(prop: &Value) -> Value {
+    if prop["enum"][0].is_string() {
+        return prop["enum"][0].clone();
+    }
+    match prop["type"].as_str() {
+        Some("integer") => prop["minimum"].clone(),
+        Some("object") => Value::Object(required_members(prop, "")),
+        Some("array") if prop["minItems"].is_null() => json!([]),
+        Some("array") => {
+            // As many members as `minItems` asks for, each valid for `items`.
+            let count = prop["minItems"].as_u64().unwrap_or(1).max(1) as usize;
+            Value::Array(vec![valid_value(&prop["items"]); count])
         }
-        let value = match key {
-            "repo_path" => json!("/no/such/gitpulse-stdio-repo"),
-            _ => match schema["properties"][key]["type"].as_str() {
-                Some("integer") => schema["properties"][key]["minimum"].clone(),
-                Some("array") if schema["properties"][key]["minItems"].is_null() => json!([]),
-                Some("array") if schema["properties"][key]["items"]["type"] == "object" => {
-                    json!([{ "task_id": "x" }])
-                }
-                Some("array") => json!(["x"]),
-                _ => json!("x"),
-            },
-        };
-        arguments.insert(key.to_string(), value);
+        // Long enough for `minLength`: a tool that advertises a floor (a pool
+        // token is at least 16 characters) rejects the one-character stand-in.
+        _ => {
+            let length = prop["minLength"].as_u64().unwrap_or(1).max(1) as usize;
+            json!("x".repeat(length))
+        }
+    }
+}
+
+fn required_members(schema: &Value, field: &str) -> serde_json::Map<String, Value> {
+    let mut arguments = serde_json::Map::new();
+    for key in schema["required"].as_array().into_iter().flatten() {
+        let key = key.as_str().unwrap();
+        if key != field {
+            arguments.insert(key.to_string(), valid_value(&schema["properties"][key]));
+        }
+    }
+    arguments
+}
+
+fn required_except(schema: &Value, field: &str) -> serde_json::Map<String, Value> {
+    let mut arguments = required_members(schema, field);
+    if arguments.contains_key("repo_path") {
+        arguments.insert("repo_path".into(), json!("/no/such/gitpulse-stdio-repo"));
     }
     arguments
 }

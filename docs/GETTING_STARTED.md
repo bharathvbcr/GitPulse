@@ -18,8 +18,8 @@ Before opening your first repository:
    **Settings → Appearance → Guided walkthrough**.
 3. **Review Privacy & Permissions:** Open **Help → Privacy & Permissions…** (or
    **Settings → Privacy & Permissions**) to check live macOS permission status, System
-   Settings deep links, trusted repositories, and Waylode's zero-access guarantees
-   (no unsolicited OS prompts; no camera, mic, screen recording, accessibility, or telemetry).
+   Settings deep links, trusted repositories, and capabilities Waylode does not request
+   (asks for no macOS permissions at launch; no camera, mic, screen recording, or accessibility entitlements; local-first with no analytics dependency added).
 
 See [Onboarding and permissions](ONBOARDING.md) for the full chapter guide and
 macOS TCC / signing details.
@@ -46,7 +46,7 @@ deferred tour or replays a finished one.
 | Question | Go to | Shortcut |
 | --- | --- | --- |
 | What is in flight, blocked, or ready to push? | **Work → Overview / Remote / Tasks** | `F10` |
-| How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Alt+4` |
+| How is a coding agent conversation progressing, and what did each turn change? | **Mavi** | `⌥⌘4` / `Ctrl+Shift+4` |
 | Where is this code, and who changed it? | **Code → Explorer** (Search & Blame toggles) · **Map** | `⌥⌘1` / `Ctrl+Shift+1` |
 | What changed in this commit, reflog, or suspect rank? | **History → Graph**, select a commit, then **Diff** | `⌥⌘2` / `Ctrl+Shift+2` |
 | What do the repository's measurements say? | **Insights → Pulse / Coverage / Health / Storage** | `⌥⌘3` / `Ctrl+Shift+3` |
@@ -153,9 +153,11 @@ Manvi card and status pill do the same for Manvi.
   supported Mac builds also offer Apple Intelligence for task drafting and, for
   commit messages, to phrase a subject the app has already classified. With no
   model at all, a commit message is still written from the staged change.
-- **Agents and policy:** set up Manvi from the same wizard (it builds from
-  source, which needs a Go toolchain; no published Manvi release reads this
-  version's task store yet) and configure the provider you intend to use.
+- **Agents and policy:** set up Manvi from **Help → Set Up Optional Tools** (it builds from
+  source or `go install ...@latest`, which needs a Go toolchain; also install DevCouncil's
+  **Analysis suite** preset so `dcstore`, `dcverify`, and `dcgrep` are on `PATH`), then run
+  `manvi use local` (or `manvi use cloud`) and `manvi doctor` to verify readiness. See
+  [Setting up DevCouncil and Manvi](INSTALLATION.md#setting-up-devcouncil-and-manvi).
   Without Manvi, Git actions run unchecked and say so. Explicit agent sessions
   have their own permissions and network behavior.
 

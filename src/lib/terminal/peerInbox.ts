@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke } from "../ipc/invoke";
 import { clean } from "./sessionActivity";
 
 /** A peer message waiting to wake one hosted `agy` tab (`desktop::peer_wake::PeerWake`). */

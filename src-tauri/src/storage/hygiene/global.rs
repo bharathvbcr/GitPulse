@@ -915,8 +915,27 @@ impl Cleaner {
         if bytes.len() as u64 > MAX_STATE_BYTES {
             return Err("Cleaner state exceeded its budget".into());
         }
-        let saved: Saved =
+        let value: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
+        if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
+            let Some(version) = raw_version.as_u64() else {
+                return Err("Unsupported cleaner policy version (non-integer version)".into());
+            };
+            if version > u64::from(VERSION) {
+                return Err(format!(
+                    "Cleaner state uses schema version {version}, which is newer than this build supports ({VERSION}). Update Waylode before running storage hygiene."
+                )
+                .into());
+            }
+            if version != u64::from(VERSION) {
+                return Err(format!(
+                    "Unsupported cleaner policy version {version} (expected {VERSION})"
+                )
+                .into());
+            }
+        }
+        let saved: Saved =
+            serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
         saved.config.validate()?;
         if saved.history.len() > 20
             || saved
@@ -2578,4 +2597,29 @@ pub fn run_due_headless() -> Result<(), CommandError> {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod schema_version_tests {
+    use super::*;
+
+    #[test]
+    fn read_reports_future_schema_version_before_deny_unknown_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("state.json");
+        std::fs::write(
+            &state_path,
+            r#"{"config":{"version":2,"future_setting":true},"history":[],"future_top_level":1}"#,
+        )
+        .unwrap();
+        let cleaner = Cleaner::new(dir.path().to_path_buf());
+        let err = cleaner
+            .read()
+            .expect_err("future hygiene state version must fail closed");
+        let msg = err.into_message();
+        assert!(
+            msg.contains("schema version 2") && msg.contains("newer than this build supports"),
+            "expected version mismatch error before deny_unknown_fields, got: {msg}"
+        );
+    }
 }

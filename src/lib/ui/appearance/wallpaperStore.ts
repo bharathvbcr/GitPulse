@@ -219,7 +219,18 @@ function openDb(): Promise<IDBDatabase> {
       if (!request.result.objectStoreNames.contains(STORE)) request.result.createObjectStore(STORE);
     };
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error ?? new Error("IndexedDB refused to open."));
+    request.onerror = () => {
+      const error = request.error;
+      if (error?.name === "VersionError") {
+        reject(
+          new Error(
+            "Custom wallpaper was saved by a newer version of Waylode and was left untouched.",
+          ),
+        );
+        return;
+      }
+      reject(error ?? new Error("IndexedDB refused to open."));
+    };
     request.onblocked = () => reject(new Error("IndexedDB is held open by another window."));
   });
 }

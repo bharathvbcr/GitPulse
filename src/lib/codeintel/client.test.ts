@@ -4,17 +4,10 @@ import {
   getCodeintelStatus,
   searchSymbols,
   symbolsForFile,
-  getImpact,
   getImpactAtRung,
-  getImpactLayered,
   getImpactLayeredMany,
   getDeadSymbols,
-  getDependencies,
-  traceBetween,
   getNeighbors,
-  exploreSymbol,
-  getAffectedTests,
-  getClones,
   cancelCodeintelQuery,
   newCodeintelCancelToken,
   buildDevmap,
@@ -22,15 +15,12 @@ import {
   maybeRefreshDevmap,
   getDevmapCliStatus,
   getDevmapRepoMap,
-  previewDevmapEdit,
   previewDevmapEdits,
   getCodeGraphViz,
   getMapPreviewViz,
   syncWorkspaceTabs,
   searchWorkspaceSymbols,
   listWorkspaceRepos,
-  registerWorkspaceRepo,
-  unregisterWorkspaceRepo,
   getWorkspaceLinkCandidates,
 } from "./client";
 
@@ -120,34 +110,6 @@ describe("codeintel client", () => {
     });
     expect(res.head_matches).toBe(true);
     expect(res.items[0].symbol_name).toBe("main");
-  });
-
-  it("computes impact and callers", async () => {
-    vi.mocked(invoke).mockResolvedValueOnce({
-      source_freshness: sourceFreshness,
-      available: true,
-      reason: null,
-      items: [
-        {
-          source_file: "src/caller.rs",
-          target_file: "src/callee.rs",
-          source_symbol: "caller_fn",
-          target_symbol: "callee_fn",
-          confidence: 0.95,
-        },
-      ],
-      total: 1,
-      shown: 1,
-      truncated: false,
-    });
-
-    const res = await getImpact("/repo", "callee_fn");
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_impact", {
-      repoPath: "/repo",
-      target: "callee_fn",
-      tokenBudget: undefined,
-    });
-    expect(res.items[0].confidence).toBe(0.95);
   });
 
   it("queries dead symbols", async () => {
@@ -291,21 +253,6 @@ describe("codeintel client", () => {
     await listWorkspaceRepos("/a");
     expect(invoke).toHaveBeenCalledWith("cmd_workspace_list", { registryRoot: "/a" });
 
-    vi.mocked(invoke).mockResolvedValueOnce({ name: "b", root: "/b", replaced: false, registry_path: "/a/.devmap/workspace.json" });
-    await registerWorkspaceRepo("/a", "/b", "b");
-    expect(invoke).toHaveBeenCalledWith("cmd_workspace_register", {
-      registryRoot: "/a",
-      repoPath: "/b",
-      name: "b",
-    });
-
-    vi.mocked(invoke).mockResolvedValueOnce({ name: "b", removed: true, registry_path: "/a/.devmap/workspace.json" });
-    await unregisterWorkspaceRepo("/a", "b");
-    expect(invoke).toHaveBeenCalledWith("cmd_workspace_unregister", {
-      registryRoot: "/a",
-      name: "b",
-    });
-
     vi.mocked(invoke).mockResolvedValueOnce({ links: [], coverage_gaps: [], count: 0, repos_considered: 1 });
     await getWorkspaceLinkCandidates("/a");
     expect(invoke).toHaveBeenCalledWith("cmd_workspace_link_candidates", {
@@ -314,38 +261,10 @@ describe("codeintel client", () => {
   });
 
   it("covers the remaining codeintel and digmap IPC wrappers", async () => {
-    const envelope = {
-      source_freshness: sourceFreshness,
-      available: true,
-      reason: null,
-      items: [],
-      total: 0,
-      shown: 0,
-      truncated: false,
-    };
     vi.mocked(invoke).mockImplementation(async (command) => {
       if (command === "cmd_codeintel_neighbors") return [];
-      if (command === "cmd_codeintel_impact_layered_many") return [];
       if (command === "cmd_codeintel_cancel") return true;
-      if (String(command).startsWith("cmd_codeintel_")) return envelope;
       return {};
-    });
-
-    await getDependencies("/repo", "src/a.ts", 10);
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_dependencies", {
-      repoPath: "/repo",
-      filePath: "src/a.ts",
-      tokenBudget: 10,
-      minRung: undefined,
-    });
-
-    await traceBetween("/repo", "a", "b", 20);
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_trace", {
-      repoPath: "/repo",
-      from: "a",
-      to: "b",
-      tokenBudget: 20,
-      minRung: undefined,
     });
 
     await getNeighbors("/repo", ["src/a.ts"], 30);
@@ -354,35 +273,6 @@ describe("codeintel client", () => {
       targets: ["src/a.ts"],
       tokenBudget: 30,
       minRung: undefined,
-    });
-
-    await exploreSymbol("/repo", "Foo", 40);
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_explore", {
-      repoPath: "/repo",
-      query: "Foo",
-      tokenBudget: 40,
-      limit: undefined,
-    });
-
-    await getAffectedTests("/repo", ["src/a.ts"], 50);
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_affected_tests", {
-      repoPath: "/repo",
-      targets: ["src/a.ts"],
-      tokenBudget: 50,
-      maxDepth: undefined,
-    });
-
-    await getClones("/repo", 60);
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_clones", {
-      repoPath: "/repo",
-      tokenBudget: 60,
-    });
-
-    await getImpactLayered("/repo", "src/a.ts", 70);
-    expect(invoke).toHaveBeenCalledWith("cmd_codeintel_impact_layered", {
-      repoPath: "/repo",
-      target: "src/a.ts",
-      tokenBudget: 70,
     });
 
     const token = newCodeintelCancelToken();
@@ -403,12 +293,6 @@ describe("codeintel client", () => {
     expect(invoke).toHaveBeenCalledWith("cmd_devmap_status", { repoPath: "/repo" });
     await getDevmapRepoMap("/repo");
     expect(invoke).toHaveBeenCalledWith("cmd_devmap_repo_map", { repoPath: "/repo" });
-    await previewDevmapEdit("/repo", "src/a.ts", "x");
-    expect(invoke).toHaveBeenCalledWith("cmd_devmap_preview", {
-      repoPath: "/repo",
-      filePath: "src/a.ts",
-      content: "x",
-    });
   });
 
   it("rejects a null dead-symbol payload instead of returning it to Health", async () => {

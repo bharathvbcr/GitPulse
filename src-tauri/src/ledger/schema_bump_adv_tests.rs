@@ -816,7 +816,7 @@ fn a_stamp_3_ledger_is_refused_for_writes_clearly_and_not_modified() {
     let error = open(&db).expect_err("refused");
     assert_eq!(error.code, "writer_too_old");
     assert!(error.message.contains("generation 3"), "{error:?}");
-    assert!(error.message.contains("Update GitPulse"), "{error:?}");
+    assert!(error.message.contains("Update Waylode"), "{error:?}");
     let after = (file_hash(&db), file_hash(&wal));
     assert_eq!(before.0, after.0, "the main database file changed");
     // And through the public append path.

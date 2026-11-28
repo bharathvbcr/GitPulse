@@ -47,6 +47,7 @@ pub enum IntegrationHost {
     Claude,
     Cursor,
     Codex,
+    Antigravity,
 }
 
 impl IntegrationHost {
@@ -55,6 +56,7 @@ impl IntegrationHost {
             Self::Claude => "claude",
             Self::Cursor => "cursor",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -64,16 +66,22 @@ impl IntegrationHost {
             Self::Claude => "Claude Code",
             Self::Cursor => "Cursor",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
         }
     }
 
     /// CLI executable name probed by the shared host preflight seam.
     pub fn cli_program(self) -> &'static str {
-        self.as_str()
+        match self {
+            Self::Claude => "claude",
+            Self::Cursor => "cursor",
+            Self::Codex => "codex",
+            Self::Antigravity => "agy",
+        }
     }
 
-    pub fn all() -> [Self; 3] {
-        [Self::Claude, Self::Cursor, Self::Codex]
+    pub fn all() -> [Self; 4] {
+        [Self::Claude, Self::Cursor, Self::Codex, Self::Antigravity]
     }
 }
 
@@ -634,11 +642,9 @@ mod tests {
             .into_iter()
             .map(IntegrationHost::as_str)
             .collect();
-        // These are the three values `devmap integrate <HOST>` accepts. A
-        // fourth added upstream is a feature this app does not yet offer, not
-        // a silent mismatch: an unknown host is rejected by the CLI and comes
-        // back as an unavailable plan.
-        assert_eq!(ids, vec!["claude", "cursor", "codex"]);
+        // These are the four values `devmap integrate <HOST>` accepts that
+        // Waylode surfaces across host integration and Connect.
+        assert_eq!(ids, vec!["claude", "cursor", "codex", "antigravity"]);
     }
 
     #[test]
@@ -649,16 +655,26 @@ mod tests {
             (program == "claude").then(|| "/usr/local/bin/claude".to_string())
         };
         let statuses = probe_host_clis_with(&find);
-        assert_eq!(seen.borrow().as_slice(), &["claude", "cursor", "codex"]);
+        assert_eq!(
+            seen.borrow().as_slice(),
+            &["claude", "cursor", "codex", "agy"]
+        );
         assert_eq!(
             host_cli_program(&statuses, IntegrationHost::Claude),
             Some("/usr/local/bin/claude")
         );
         assert_eq!(host_cli_program(&statuses, IntegrationHost::Cursor), None);
         assert_eq!(host_cli_program(&statuses, IntegrationHost::Codex), None);
+        assert_eq!(
+            host_cli_program(&statuses, IntegrationHost::Antigravity),
+            None
+        );
         assert!(host_cli_preflight_note(IntegrationHost::Claude, true).is_none());
         let cursor_note = host_cli_preflight_note(IntegrationHost::Cursor, false)
             .expect("absent CLI emits preflight note");
         assert!(cursor_note.contains("Cursor CLI (`cursor`)"));
+        let agy_note = host_cli_preflight_note(IntegrationHost::Antigravity, false)
+            .expect("absent agy CLI emits preflight note");
+        assert!(agy_note.contains("Antigravity CLI (`agy`)"));
     }
 }

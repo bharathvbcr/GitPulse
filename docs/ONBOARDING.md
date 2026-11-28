@@ -5,7 +5,7 @@
 Waylode separates **interactive product onboarding** from **OS permissions and repository trust**.
 The 9-step walkthrough never grants OS access or trusts a repository behind your back, and the
 **Privacy & Permissions** panel surfaces live bundle status, macOS System Settings breadcrumbs,
-repository trust revocation, and zero-access guarantees in one place.
+repository trust revocation, and capabilities Waylode does not request in one place.
 
 ---
 
@@ -31,11 +31,11 @@ anytime with **Later**, the close button, or `Escape`.
 | --- | --- | --- |
 | 1 | **Welcome** | Introduces the local-first workspace model ("Your work, in one place") and how optional steps work. |
 | 2 | **Repository & Trust** | Guides opening or cloning a repository with **Choose a repository** and reviewing **Trust and Open**. Canceling the picker keeps you on the step without claiming success. |
-| 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Alt+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
+| 3 | **Five Views & 11 Lenses** | Interactive switcher for **Work** (`F10`), **Mavi** (`⌥⌘4` / `Ctrl+Shift+4`), **Code** (`⌥⌘1` / `Ctrl+Shift+1`), **History** (`⌥⌘2` / `Ctrl+Shift+2`), and **Insights** (`⌥⌘3` / `Ctrl+Shift+3`), explaining their 11 lenses. |
 | 4 | **Workspace — Fleet, Agents & Terminal Dock** | Covers the three global/docked surfaces: **Fleet** (`⌘⇧F` / `Ctrl+Shift+F`), **Agents** plane (`⌘⇧A` / `Ctrl+Shift+A`), and persistent **Terminal Dock** (`⌃\`` / `Ctrl+\``). |
 | 5 | **Shared Task Board** | Opens the real 5-column **Tasks** board (Backlog, Ready, In progress, Review, Done) without creating placeholder cards, and explains `waylode_add_task` and card-to-agent handoffs. |
 | 6 | **Connect Agents & Optional Tools** | Walks through **Settings → Agents → Connect your agent** (links bundled `waylode-mcp` and `waylode-hook` into `~/.local/bin`) and **Help → Set Up Optional Tools** (DevMap, Manvi). |
-| 7 | **Privacy & Permissions** | Opens **Settings → Privacy & Permissions** (without modifying grants or credentials), explaining OS folder access, Repository Trust, and Zero-Access guarantees. |
+| 7 | **Privacy & Permissions** | Opens **Settings → Privacy & Permissions** (without modifying grants or credentials), explaining OS folder access, Repository Trust, and capabilities Waylode does not request. |
 | 8 | **Command Palette & Power Tips** | Highlights `⌘K` / `Ctrl+K` with all 8 modes (`>` commands, `/` files, `%` repos, `#` commits, `@` branches, `:` symbols, `::` workspace symbols, `?` help) and `⌥1`–`⌥4` section chords. |
 | 9 | **Ready Checklist** | Summarizes completed vs. skipped chapters and offers **Finish** (or **Finish and open a repository**) to record completion. |
 
@@ -62,7 +62,7 @@ Open the Privacy & Permissions panel anytime from:
 - **Help → Privacy & Permissions…** (native menu bar)
 - **Settings → Privacy & Permissions**
 
-The panel enforces a strict **no unsolicited prompts** rule: Waylode never triggers macOS TCC
+The panel enforces an **asks for no macOS permissions at launch** rule: Waylode never triggers macOS TCC
 dialogs on startup or in the background. Permissions are only requested by macOS when you
 explicitly trigger an action that requires them, or when you follow a System Settings deep link.
 
@@ -89,9 +89,9 @@ diagnostics:
 
 | Permission | Live status & why Waylode uses it | System Settings breadcrumb | Deep-link & prompt behavior |
 | --- | --- | --- | --- |
-| **Files & Folders** *(Desktop, Documents, Downloads)* | Needed only when you open or clone repositories stored inside `~/Desktop`, `~/Documents`, or `~/Downloads`. (`NSDesktopFolderUsageDescription`, `NSDocumentsFolderUsageDescription`, `NSDownloadsFolderUsageDescription`) | **System Settings → Privacy & Security → Files and Folders → Waylode** | **Zero unsolicited prompts.** macOS prompts once when you pick a repository inside a protected folder. Deep-link opens the Files & Folders pane if previously denied. |
+| **Files & Folders** *(Desktop, Documents, Downloads)* | Needed only when you open or clone repositories stored inside `~/Desktop`, `~/Documents`, or `~/Downloads`. (`NSDesktopFolderUsageDescription`, `NSDocumentsFolderUsageDescription`, `NSDownloadsFolderUsageDescription`) | **System Settings → Privacy & Security → Files and Folders → Waylode** | **Asks for no macOS permissions at launch.** macOS prompts once when you pick a repository inside a protected folder. Deep-link opens the Files & Folders pane if previously denied. |
 | **Notifications** | Optional desktop alerts for agent attention requests (`needs_input`), blocked worktrees, and completed background tasks. | **System Settings → Notifications → Waylode** | **Opt-in.** Never alerts without user action or enabled notification settings. Deep-link opens Notifications settings. |
-| **Full Disk Access** *(optional)* | **Not required** for normal repositories. Only needed if you explicitly inspect protected system paths or Time Machine snapshots. | **System Settings → Privacy & Security → Full Disk Access** | **Never prompted automatically.** Guidance and System Settings deep-link are available in the panel if you ever choose to grant it. |
+| **Full Disk Access** *(optional)* | **Not required** for normal repositories. Only needed if you explicitly inspect protected system paths or Time Machine snapshots. | **System Settings → Privacy & Security → Full Disk Access** | **Never prompted automatically.** Guidance and System Settings deep-link are available in the panel if you ever choose to grant it; toggling it requires relaunching Waylode. |
 | **Automation** *(Apple events)* | Only needed when external scripts or agents drive or quit Waylode via Apple events (`osascript`). | **System Settings → Privacy & Security → Automation** | **On-demand by OS.** macOS prompts the calling terminal/agent only when an Apple event is actually sent. |
 | **Login Items & Background Activity** | Controls optional **Launch at login** (`--background` menu-bar mode) and the optional background hygiene LaunchAgent. | **System Settings → General → Login Items & Extensions** | **Off by default.** Managed explicitly via Settings toggles; deep-link opens Login Items. |
 
@@ -110,19 +110,19 @@ Repository trust is Waylode's own execution boundary, independent of macOS folde
   stops hooks, watchers, indexing, and MCP writes for that repository and all its linked worktrees.
 - **Desktop-only authority:** `waylode-mcp` and agent hooks can never grant repository trust.
 
-### 4. Zero-Access Privacy Matrix
+### 4. Capabilities Waylode Does Not Request
 
-Waylode does not bundle analytics SDKs, remote telemetry endpoints, or invasive OS entitlements.
+Waylode is local-first with no analytics dependency added (full network audit pending) and omits invasive OS entitlements.
 The following capabilities are **never requested**:
 
-| Capability | Status | Guarantee |
+| Capability | Status | Details |
 | --- | --- | --- |
 | **Camera** | Never requested | No `NSCameraUsageDescription`; Waylode never accesses video hardware. |
 | **Microphone** | Never requested | No `NSMicrophoneUsageDescription`; no voice or audio capture. |
 | **Screen Recording** | Never requested | Never captures pixels or other windows on your screen. |
 | **Accessibility / Input Monitoring** | Never requested | No global keystroke logging, mouse interception, or UI scripting. |
-| **Contacts / Calendar / Photos** | Never requested | Zero access to personal Apple databases or photo libraries. |
-| **Remote Telemetry** | None | No analytics, usage pings, or crash-upload daemons. Network traffic occurs only for Git remotes, `gh` CLI actions you trigger, opt-in release checks (`git ls-remote`), optional tool installs, or configured AI/agent providers. |
+| **Contacts / Calendar / Photos** | Never requested | Never accesses personal Apple databases or photo libraries. |
+| **Remote Telemetry** | None added | Local-first; no analytics dependency added (full network audit pending). Network traffic occurs only for Git remotes, `gh` CLI actions you trigger, opt-in release checks (`git ls-remote`), optional tool installs, or configured AI/agent providers. |
 
 ---
 

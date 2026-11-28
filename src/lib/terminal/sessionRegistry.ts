@@ -42,6 +42,10 @@ export interface TerminalSessionRecord {
    * say which of three Claude sessions is the one waiting on you.
    */
   title?: string;
+  /** Parent backend PTY session id when spawned or granted as an Option A child. */
+  parentSessionId?: string;
+  /** Parent-scoped alias name when set at spawn or grant time. */
+  childAlias?: string;
   /** True when this session is currently focused in its repository's terminal dock. */
   isActive?: boolean;
   /** 1-based visible split slot index when shown in a multi-pane split layout, or null. */

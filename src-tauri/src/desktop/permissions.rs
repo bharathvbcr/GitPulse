@@ -321,23 +321,41 @@ fn probe_full_disk_access() -> PermissionStatus {
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn same_existing_file(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn probe_login_items_in(
     launch_agents_dir: &Path,
     current_exe: &Path,
 ) -> (PermissionStatus, Option<String>) {
-    let agents = [
-        ("Waylode.plist", "Launch at login (Waylode.plist)"),
-        (
-            "dev.vbcr.waylode.hygiene.plist",
-            "Hygiene cleaner (dev.vbcr.waylode.hygiene.plist)",
-        ),
-    ];
     let mut active = Vec::new();
     let mut stale = Vec::new();
     let mut errors = Vec::new();
 
-    for (file, label) in agents {
-        match launch_agent::inspect(&launch_agents_dir.join(file), current_exe) {
+    // `tauri-plugin-autostart` defaults to `package_info().name` (`waylode.plist`),
+    // while older or manual registrations may use product casing (`Waylode.plist`).
+    // Deduplicate via canonical path so case-insensitive APFS does not double-report.
+    let waylode_upper = launch_agents_dir.join("Waylode.plist");
+    let waylode_lower = launch_agents_dir.join("waylode.plist");
+    let mut current_agents: Vec<(PathBuf, &str)> = vec![(
+        waylode_upper.clone(),
+        "Launch at login (Waylode.plist)",
+    )];
+    if waylode_lower.exists() && !same_existing_file(&waylode_upper, &waylode_lower) {
+        current_agents.push((waylode_lower, "Launch at login (waylode.plist)"));
+    }
+    current_agents.push((
+        launch_agents_dir.join("dev.vbcr.waylode.hygiene.plist"),
+        "Hygiene cleaner (dev.vbcr.waylode.hygiene.plist)",
+    ));
+
+    for (path, label) in current_agents {
+        match launch_agent::inspect(&path, current_exe) {
             Ok(Registration::Current) => active.push(label.to_string()),
             Ok(Registration::Stale { registered }) => {
                 if registered.is_empty() {
@@ -347,6 +365,43 @@ pub(crate) fn probe_login_items_in(
                 }
             }
             Ok(Registration::Absent) => {}
+            Err(error) => errors.push(format!("{label}: {error}")),
+        }
+    }
+
+    // Surface any unmigrated legacy GitPulse LaunchAgents as Stale so users can
+    // see and clean them up from Privacy & Permissions.
+    let legacy_upper = launch_agents_dir.join("GitPulse.plist");
+    let legacy_lower = launch_agents_dir.join("gitpulse.plist");
+    let mut legacy_agents: Vec<(PathBuf, &str)> = vec![(
+        legacy_upper.clone(),
+        "Legacy login item (GitPulse.plist)",
+    )];
+    if legacy_lower.exists() && !same_existing_file(&legacy_upper, &legacy_lower) {
+        legacy_agents.push((legacy_lower, "Legacy login item (gitpulse.plist)"));
+    }
+    legacy_agents.push((
+        launch_agents_dir.join("dev.vbcr.gitpulse.hygiene.plist"),
+        "Legacy hygiene cleaner (dev.vbcr.gitpulse.hygiene.plist)",
+    ));
+    legacy_agents.push((
+        launch_agents_dir.join("com.gitpulse.hygiene.plist"),
+        "Legacy hygiene cleaner (com.gitpulse.hygiene.plist)",
+    ));
+
+    for (path, label) in legacy_agents {
+        match launch_agent::inspect(&path, current_exe) {
+            Ok(Registration::Absent) => {}
+            Ok(Registration::Current) => {
+                stale.push(format!("{label} is unmigrated and should be replaced by Waylode"));
+            }
+            Ok(Registration::Stale { registered }) => {
+                if registered.is_empty() {
+                    stale.push(format!("{label} is unmigrated"));
+                } else {
+                    stale.push(format!("{label} is unmigrated and points to {registered}"));
+                }
+            }
             Err(error) => errors.push(format!("{label}: {error}")),
         }
     }
@@ -575,7 +630,7 @@ fn never_requested_entries() -> Vec<NeverRequestedPermission> {
         NeverRequestedPermission {
             id: "telemetry".into(),
             label: "Remote Telemetry & Analytics".into(),
-            reason: "Waylode runs locally with zero analytics SDKs or background usage telemetry.".into(),
+            reason: "Waylode runs locally without third-party analytics SDKs or background usage telemetry.".into(),
         },
     ]
 }
@@ -599,16 +654,22 @@ pub(crate) fn system_settings_uri(pane: &str) -> Result<&'static str, String> {
     }
 }
 
+pub(crate) fn system_permissions_status<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> SystemPermissionsSnapshot {
+    SystemPermissionsSnapshot {
+        os: std::env::consts::OS.to_string(),
+        bundle: probe_bundle(app),
+        permissions: build_permissions_entries(app),
+        never_requested: never_requested_entries(),
+    }
+}
+
 #[tauri::command(async)]
 pub fn cmd_system_permissions_status<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
 ) -> SystemPermissionsSnapshot {
-    SystemPermissionsSnapshot {
-        os: std::env::consts::OS.to_string(),
-        bundle: probe_bundle(&app),
-        permissions: build_permissions_entries(&app),
-        never_requested: never_requested_entries(),
-    }
+    system_permissions_status(&app)
 }
 
 #[tauri::command(async)]
@@ -877,6 +938,32 @@ mod tests {
         let (status, detail) = probe_login_items_in(&agents_dir, &exe);
         assert_eq!(status, PermissionStatus::Stale);
         assert!(detail.unwrap().contains("dev.vbcr.waylode.hygiene.plist"));
+
+        // Lowercase package-name plist (`waylode.plist`) and unmigrated legacy
+        // GitPulse plists are both detected honestly.
+        let dir2 = tempfile::tempdir().unwrap();
+        let agents2 = dir2.path().join("LaunchAgents");
+        std::fs::create_dir_all(&agents2).unwrap();
+        std::fs::write(
+            agents2.join("waylode.plist"),
+            format!(
+                "<plist><dict><key>ProgramArguments</key><array><string>{}</string></array></dict></plist>",
+                exe.display()
+            ),
+        )
+        .unwrap();
+        let (status, detail) = probe_login_items_in(&agents2, &exe);
+        assert_eq!(status, PermissionStatus::Active);
+        assert!(detail.unwrap().contains("Launch at login"));
+
+        std::fs::write(
+            agents2.join("gitpulse.plist"),
+            "<plist><dict><key>ProgramArguments</key><array><string>/Applications/GitPulse.app/Contents/MacOS/gitpulse</string></array></dict></plist>",
+        )
+        .unwrap();
+        let (status, detail) = probe_login_items_in(&agents2, &exe);
+        assert_eq!(status, PermissionStatus::Stale);
+        assert!(detail.unwrap().to_ascii_lowercase().contains("gitpulse.plist"));
     }
 
     #[test]
@@ -885,7 +972,7 @@ mod tests {
             .manage(crate::desktop::DesktopState::default())
             .build(crate::context())
             .unwrap();
-        let snapshot = cmd_system_permissions_status(app.handle().clone());
+        let snapshot = system_permissions_status(app.handle());
         let json = serde_json::to_value(&snapshot).unwrap();
 
         assert_eq!(json["os"], std::env::consts::OS);

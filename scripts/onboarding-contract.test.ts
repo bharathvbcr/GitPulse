@@ -27,6 +27,7 @@ describe("onboarding integration and native permission purposes", () => {
     const gate = read("src/lib/components/onboarding/ProductTourGate.svelte");
     expect(gate).toContain('import { loadProductTour } from "../lazyLoaders";');
     expect(gate).toContain("onMount(() => tour.initialize());");
+    expect(gate).toContain('window.addEventListener("waylode:open-walkthrough"');
     expect(app).toContain("<ProductTour onOpenRepository={() => repoStore.pickAndOpenRepo()}");
     expect(app).toContain("onSettings={() => (isSettingsModalOpen = true)}");
     expect(app).toContain('onTools={() => openSetupWizard("devmap", "explain")}');
@@ -34,12 +35,15 @@ describe("onboarding integration and native permission purposes", () => {
     expect(app).toContain('repoStore.setActiveTab(view)');
     expect(app).toContain('repositoryPath={$repoStore.currentPath}');
     expect(app).toContain('settingsOpen={isSettingsModalOpen}');
-    expect(read("src/lib/components/RepoTabBar.svelte")).toContain('data-tour="repository"');
+    const repoTabs = read("src/lib/components/RepoTabBar.svelte");
+    expect(repoTabs).toContain('data-tour="repository"');
     expect(read("src/lib/components/ViewTabBar.svelte")).toContain('data-tour="views"');
-    // The Tasks tab is a surfaceTab snippet now, so it names its tour stop as
-    // data (`tour: "tasks"`, rendered as data-tour) rather than as a literal.
-    expect(read("src/lib/components/RepoTabBar.svelte")).toContain('tour: "tasks"');
-    expect(read("src/lib/components/RepoTabBar.svelte")).toContain("data-tour={spec.tour}");
+    // The surface tabs name their tour stops as data (`tour: ...`, rendered as data-tour).
+    expect(repoTabs).toContain('tour: "fleet"');
+    expect(repoTabs).toContain('tour: "agents"');
+    expect(repoTabs).toContain('tour: "tasks"');
+    expect(repoTabs).toContain("data-tour={spec.tour}");
+    expect(read("src/lib/components/StatusBar.svelte")).toContain('data-tour="palette"');
   });
 
   it("keeps the title bar clear of the walkthrough pill and replays from Settings", () => {

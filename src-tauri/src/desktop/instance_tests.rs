@@ -2649,6 +2649,7 @@ fn terminal_orchestrate_roundtrips_over_the_mailbox_and_refuses_when_unattached(
         caller_token: Some(token.clone()),
         external_caller_id: None,
         include_repo_shells: None,
+        label: None,
     };
 
     // Before `attach_terminal_orchestrate`, the owner fails closed with an explicit reason.

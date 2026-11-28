@@ -1763,6 +1763,7 @@
         icon: LayoutGrid,
         onselect: () => interfaceStore.toggleFleet(),
         onclose: () => interfaceStore.setFleetOpen(false),
+        tour: "fleet",
       })}
       {@render surfaceTab({
         id: "agents",
@@ -1775,6 +1776,7 @@
         count: liveAgents,
         countTitle: `${plural(liveAgents, "live agent terminal", "live agent terminals")} this window started`,
         countNoun: "running",
+        tour: "agents",
       })}
       {@render surfaceTab({
         id: "tasks",

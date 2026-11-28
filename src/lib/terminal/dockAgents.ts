@@ -28,6 +28,8 @@ export interface DockAgentRow {
   done?: boolean;
   attentionDetail?: string | null;
   lastActivityAt?: number | null;
+  parentSessionId?: string | null;
+  childAlias?: string | null;
 }
 
 export type DockAgentFilter = "all" | "running" | "attention" | "done";
@@ -83,6 +85,7 @@ export function filterDockAgents(rows: readonly DockAgentRow[], query: string): 
       row.attention,
       row.attentionDetail,
       row.status?.label,
+      row.childAlias,
     ]
       .filter((part): part is string => typeof part === "string" && part.length > 0)
       .join("\n")
@@ -129,17 +132,6 @@ export function dockRowSecondary(row: DockAgentRow, preferCheckout: boolean): st
     }
   }
   return detail;
-}
-
-/** True when any row across `here` or `elsewhere` needs attention or is done. */
-export function hasDockAttentionOrDone(
-  here: readonly DockAgentRow[],
-  elsewhere: readonly DockAgentRow[],
-): boolean {
-  return (
-    here.some((row) => Boolean(row.attention) || Boolean(row.done)) ||
-    elsewhere.some((row) => Boolean(row.attention) || Boolean(row.done))
-  );
 }
 
 function triageTier(row: DockAgentRow): number {

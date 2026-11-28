@@ -554,6 +554,61 @@ impl SessionAlertSettings {
         }
         Ok(())
     }
+
+    /// Reads `session_alerts` from `tools.json` one field at a time so an
+    /// unknown future key or a single malformed field never breaks parsing of
+    /// the entire `tools.json` file on downgrade.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut settings = Self::default();
+        let Some(object) = raw.as_object() else {
+            if !raw.is_null() {
+                log::warn!(
+                    target: "tool_config",
+                    "ignoring unreadable session_alerts block (not an object), keeping defaults"
+                );
+            }
+            return settings;
+        };
+        fn field<T: serde::de::DeserializeOwned>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            name: &str,
+            into: &mut T,
+        ) {
+            if let Some(value) = object.get(name) {
+                match serde_json::from_value(value.clone()) {
+                    Ok(read) => *into = read,
+                    Err(error) => log::warn!(
+                        target: "tool_config",
+                        "ignoring unreadable session_alerts.{name}, keeping its default: {error}"
+                    ),
+                }
+            }
+        }
+        field(object, "enabled", &mut settings.enabled);
+        field(object, "sound", &mut settings.sound);
+        field(object, "shell_bell", &mut settings.shell_bell);
+        field(object, "configure_agents", &mut settings.configure_agents);
+        field(object, "hook_bridge", &mut settings.hook_bridge);
+        field(object, "quiet_start", &mut settings.quiet_start);
+        field(object, "quiet_end", &mut settings.quiet_end);
+        if settings.validate().is_err() {
+            log::warn!(
+                target: "tool_config",
+                "ignoring invalid session_alerts quiet hours, clearing them"
+            );
+            settings.quiet_start = None;
+            settings.quiet_end = None;
+        }
+        settings
+    }
+}
+
+fn lenient_session_alerts<'de, D>(deserializer: D) -> Result<SessionAlertSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(SessionAlertSettings::from_stored(raw))
 }
 
 /// GitPulse's two Lappi switches (`docs/caller-contract.md` in Lappi-decision).
@@ -1668,7 +1723,9 @@ pub struct ToolConfig {
     pub onboarding: OnboardingState,
     /// Absent in a `tools.json` written before this existed, which is exactly
     /// why the default is the shipped behaviour rather than "off".
-    #[serde(default)]
+    /// Read leniently so a future field added to `session_alerts` never breaks
+    /// parsing of the rest of `tools.json` on an older build.
+    #[serde(default, deserialize_with = "lenient_session_alerts")]
     pub session_alerts: SessionAlertSettings,
     /// Absent in a `tools.json` written before this existed; the default is
     /// "no stored default", which leaves every CLI on its own.
@@ -2023,6 +2080,55 @@ pub enum ProfileMigrationOutcome {
     BlockedByLiveProcess(String),
 }
 
+fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, String> {
+    let pty_host_dir = base_dir.join("pty-host");
+    let entries = match fs::read_dir(&pty_host_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot scan {}: {err}", pty_host_dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot scan {}: {e}", pty_host_dir.display()))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
+            if let Some(mut owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                // An idle ptyd can be asked to retire cleanly so it does not
+                // permanently block first-run profile migration.
+                #[cfg(unix)]
+                if let Some(stem) = name_str.strip_suffix(".lock") {
+                    let sock = pty_host_dir.join(format!("{stem}.sock"));
+                    if sock.exists() && crate::terminal::host::client::try_retire_idle_socket(&sock)
+                    {
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(2);
+                        while std::time::Instant::now() < deadline {
+                            match crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                                None => {
+                                    owner.pid = None;
+                                    break;
+                                }
+                                Some(still) => {
+                                    owner = still;
+                                    std::thread::sleep(std::time::Duration::from_millis(25));
+                                }
+                            }
+                        }
+                        if crate::daemon_lock::running_named(&pty_host_dir, &name_str)?.is_none() {
+                            continue;
+                        }
+                    }
+                }
+                return Ok(Some(format!(
+                    "{label} {name_str} held by pid {:?}",
+                    owner.pid
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
     if let Some(owner) = crate::daemon_lock::running_named(legacy_dir, "instance.lock")? {
         return Ok(Some(format!(
@@ -2040,31 +2146,182 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
             owner.pid
         )));
     }
-    let pty_host_dir = legacy_dir.join("pty-host");
-    let entries = match fs::read_dir(&pty_host_dir) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(format!("cannot scan {}: {err}", pty_host_dir.display())),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("cannot scan {}: {e}", pty_host_dir.display()))?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
-            if let Some(owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
-                return Ok(Some(format!(
-                    "legacy {name_str} held by pid {:?}",
-                    owner.pid
-                )));
-            }
-        }
+    check_pty_host_locks(legacy_dir, "legacy")
+}
+
+fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
+    if let Some(owner) = crate::daemon_lock::running_named(target_dir, "instance.lock")? {
+        return Ok(Some(format!(
+            "target instance.lock held by pid {:?}",
+            owner.pid
+        )));
     }
-    Ok(None)
+    let daemon_dir = target_dir.join("wayloded");
+    if let Some(owner) =
+        crate::daemon_lock::running_named(&daemon_dir, crate::daemon_lock::LOCK_FILE)?
+    {
+        return Ok(Some(format!(
+            "target {} held by pid {:?}",
+            crate::daemon_lock::LOCK_FILE,
+            owner.pid
+        )));
+    }
+    check_pty_host_locks(target_dir, "target")
 }
 
 fn is_transient_socket_or_lock(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
     text.ends_with(".lock") || text.ends_with(".sock")
+}
+
+fn is_sqlite_sidecar(name: &str) -> bool {
+    name.ends_with(".sqlite-wal")
+        || name.ends_with(".sqlite-shm")
+        || name.ends_with(".db-wal")
+        || name.ends_with(".db-shm")
+}
+
+fn is_sqlite_backup_name(name: &str) -> bool {
+    name.contains(".pre-upgrade-")
+}
+
+fn sqlite_sidecar_path(db: &Path, suffix: &str) -> PathBuf {
+    let mut os = db.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn is_install_record_file(name: &str) -> bool {
+    name.starts_with("mcp-install-v") && name.ends_with(".json")
+}
+
+fn has_sqlite_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).is_ok() && &header == b"SQLite format 3\0"
+}
+
+fn vacuum_sqlite_readonly(from: &Path, dst_str: &str) -> std::io::Result<()> {
+    let conn = rusqlite::Connection::open_with_flags(
+        from,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| std::io::Error::other(format!("open sqlite {}: {e}", from.display())))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    conn.execute("VACUUM INTO ?1", rusqlite::params![dst_str])
+        .map_err(|e| std::io::Error::other(format!("vacuum into {dst_str}: {e}")))?;
+    Ok(())
+}
+
+fn vacuum_sqlite_via_staged_wal_copy(from: &Path, to: &Path, dst_str: &str) -> std::io::Result<()> {
+    let parent = to
+        .parent()
+        .ok_or_else(|| std::io::Error::other("staged sqlite destination has no parent"))?;
+    let file_name = to
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("db.sqlite");
+    let temp_db = parent.join(format!(".wal-recover-{}-{file_name}", std::process::id()));
+    let temp_wal = sqlite_sidecar_path(&temp_db, "-wal");
+    let temp_shm = sqlite_sidecar_path(&temp_db, "-shm");
+    let cleanup = || {
+        let _ = fs::remove_file(&temp_db);
+        let _ = fs::remove_file(&temp_wal);
+        let _ = fs::remove_file(&temp_shm);
+    };
+    cleanup();
+    let result = (|| -> std::io::Result<()> {
+        fs::copy(from, &temp_db)?;
+        let src_wal = sqlite_sidecar_path(from, "-wal");
+        if src_wal.is_file() {
+            fs::copy(&src_wal, &temp_wal)?;
+        }
+        let src_shm = sqlite_sidecar_path(from, "-shm");
+        if src_shm.is_file() {
+            fs::copy(&src_shm, &temp_shm)?;
+        }
+        let _ = fs::remove_file(to);
+        let conn = rusqlite::Connection::open_with_flags(
+            &temp_db,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| std::io::Error::other(format!("open staged sqlite {}: {e}", temp_db.display())))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+        conn.execute("VACUUM INTO ?1", rusqlite::params![dst_str])
+            .map_err(|e| std::io::Error::other(format!("staged vacuum into {dst_str}: {e}")))?;
+        Ok(())
+    })();
+    cleanup();
+    result
+}
+
+/// Copies a SQLite database transactionally via `VACUUM INTO`, folding any WAL
+/// frames into a clean single-file destination without mutating the source.
+/// If a legacy crash left an unrecovered `-wal` without `-shm`, recovers a
+/// temporary copy inside `staging` without touching `from`. For non-primary
+/// backup `.sqlite` files (`*.pre-upgrade-*`) that still fail `VACUUM INTO`,
+/// logs a warning and falls back to raw file copy so one corrupt backup cannot
+/// abort the whole migration.
+fn copy_sqlite_file(from: &Path, to: &Path, is_backup: bool) -> std::io::Result<()> {
+    if !has_sqlite_magic(from) {
+        fs::copy(from, to)?;
+        return Ok(());
+    }
+    let Some(dst_str) = to.to_str() else {
+        return Err(std::io::Error::other(format!(
+            "destination SQLite path is not valid UTF-8: {}",
+            to.display()
+        )));
+    };
+    // When a `-wal` sidecar exists, stage a writable `(db, -wal, -shm)` copy
+    // inside `staging` first so SQLite never mutates `legacy_dir` (e.g. by
+    // creating `-shm` during `walIndexRecover`) and recovers crash-left WAL
+    // files cleanly even when `legacy_dir` is read-only.
+    let result = if sqlite_sidecar_path(from, "-wal").is_file() {
+        vacuum_sqlite_via_staged_wal_copy(from, to, dst_str)
+    } else {
+        vacuum_sqlite_readonly(from, dst_str)
+    };
+    let Err(final_err) = result else {
+        return Ok(());
+    };
+    let _ = fs::remove_file(to);
+    if is_backup {
+        log::warn!(
+            target: "setup",
+            "VACUUM INTO failed for backup SQLite {} ({final_err}); falling back to raw copy",
+            from.display()
+        );
+        fs::copy(from, to)?;
+        return Ok(());
+    }
+    Err(final_err)
+}
+
+fn is_volatile_profile_entry(rel_depth: usize, parent_name: Option<&str>, name: &str) -> bool {
+    if is_sqlite_sidecar(name) {
+        return true;
+    }
+    if rel_depth == 0 {
+        return matches!(
+            name,
+            "lease-bin"
+                | "spawn-budget.v2"
+                | "host-load.v1"
+                | "host-load.v1.json"
+                | "relief.v1.json"
+                | "agent-session-state.json"
+                | "shell-integration"
+                | ".DS_Store"
+        );
+    }
+    if rel_depth == 1 && parent_name == Some("manvi-host") {
+        return matches!(name, "host.json" | "serve.log");
+    }
+    false
 }
 
 fn copy_profile_tree(
@@ -2079,14 +2336,19 @@ fn copy_profile_tree(
         ));
     }
     fs::create_dir_all(to)?;
+    let parent_name = from.file_name().and_then(|n| n.to_str());
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
         if is_transient_socket_or_lock(&name) {
             continue;
         }
+        let name_str = name.to_string_lossy();
+        if is_volatile_profile_entry(depth, parent_name, &name_str) {
+            continue;
+        }
         let kind = entry.file_type()?;
-        let target = to.join(name);
+        let target = to.join(&name);
         if kind.is_dir() {
             copy_profile_tree(&entry.path(), &target, depth + 1, files)?;
         } else if kind.is_file() {
@@ -2096,21 +2358,39 @@ fn copy_profile_tree(
                     "profile directory has too many files",
                 ));
             }
-            fs::copy(entry.path(), &target)?;
+            if name_str.ends_with(".sqlite") || name_str.ends_with(".db") {
+                copy_sqlite_file(&entry.path(), &target, is_sqlite_backup_name(&name_str))?;
+            } else {
+                fs::copy(entry.path(), &target)?;
+            }
         }
     }
     Ok(())
 }
 
-/// Provenance record written by `bun run mcp:install` (`scripts/record-install.mjs`).
-/// Like `bin/`, its sole presence before first app launch must not block migrating
-/// real profile state (`workbench.sqlite`, `repository-trust-v1`, `tools.json`) from
-/// legacy `GitPulse/`.
-const INSTALL_RECORD_FILE: &str = "mcp-install-v1.json";
+/// Returns `true` if `pty-host/` contains real persisted receipts or
+/// transcripts (as opposed to only sockets, locks, logs, or empty dirs created
+/// by a pre-GUI sidecar start).
+fn pty_host_has_persisted_state(pty_host_dir: &Path) -> bool {
+    for sub in ["receipts", "transcripts"] {
+        let dir = pty_host_dir.join(sub);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if !is_transient_socket_or_lock(&name) && name != ".DS_Store" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
-/// Returns `true` when `dir` already contains real profile state (as opposed to
-/// being absent, empty, or containing only transient files / an installer-created
-/// `bin/` helper directory or `mcp-install-v1.json` provenance record).
+/// Returns `true` when `dir` already contains real authoritative profile state
+/// (as opposed to being absent, empty, or containing only transient files,
+/// pre-GUI sidecar/helper artifacts like `bin/`, `mcp-install-v*.json`,
+/// `spawn-budget.v2`, `host-load.v1*`, `relief.v1.json`, `lease-bin/`,
+/// `wayloded/`, or an empty `pty-host/`).
 fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -2124,18 +2404,67 @@ fn target_has_profile_state(dir: &Path) -> Result<bool, String> {
         if is_transient_socket_or_lock(&name) || name_str == ".DS_Store" {
             continue;
         }
-        // Pre-existing installer artifacts (`bin/` and `mcp-install-v1.json`)
-        // must not block migrating `workbench.sqlite`, `tools.json`, and
-        // `repository-trust-v1`.
-        if name_str == "bin" && entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        let is_dir = entry.file_type().is_ok_and(|ft| ft.is_dir());
+        let is_file = entry.file_type().is_ok_and(|ft| ft.is_file());
+        // Pre-existing installer / pre-GUI sidecar artifacts must not block
+        // migrating authoritative state (`workbench.sqlite`, `tools.json`,
+        // `repository-trust-v1`, etc.).
+        if is_dir && matches!(name_str.as_ref(), "bin" | "lease-bin" | "wayloded") {
             continue;
         }
-        if name_str == INSTALL_RECORD_FILE && entry.file_type().is_ok_and(|ft| ft.is_file()) {
+        if is_dir && name_str == "pty-host" && !pty_host_has_persisted_state(&entry.path()) {
+            continue;
+        }
+        if is_file
+            && (is_install_record_file(&name_str)
+                || matches!(
+                    name_str.as_ref(),
+                    "spawn-budget.v2" | "host-load.v1" | "host-load.v1.json" | "relief.v1.json"
+                ))
+        {
             continue;
         }
         return Ok(true);
     }
     Ok(false)
+}
+
+/// Exclusive cross-process lock serializing first-run profile migration before
+/// single-instance locks exist in `target_dir`.
+struct MigrationLock(File);
+
+impl MigrationLock {
+    fn acquire(parent: &Path, target_name: &str) -> Result<Self, String> {
+        let lock_path = parent.join(format!(".{target_name}.migrate.lock"));
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .map_err(|e| format!("cannot open {}: {e}", lock_path.display()))?;
+        let deadline = std::time::Instant::now() + WRITE_LOCK_WAIT;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "profile migration lock {} is busy: {e}",
+                        lock_path.display()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 fn copy_dir_preserving_existing(
@@ -2167,20 +2496,39 @@ fn copy_dir_preserving_existing(
                     "profile directory has too many files",
                 ));
             }
-            // Prefer files already placed in target_dir/bin over older legacy copies.
+            // Prefer files already placed in target_dir over older legacy copies.
             fs::copy(entry.path(), &target)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            {
+                *files += 1;
+                if *files > MAX_PROFILE_ENTRIES {
+                    return Err(std::io::Error::other(
+                        "profile directory has too many files",
+                    ));
+                }
+                let link_target = fs::read_link(entry.path())?;
+                if fs::symlink_metadata(&target).is_ok() {
+                    let _ = fs::remove_file(&target);
+                }
+                std::os::unix::fs::symlink(link_target, &target)?;
+            }
         }
     }
     Ok(())
 }
 
 /// Atomically and non-destructively copies `legacy_dir` (`GitPulse/` or
-/// `gitpulse/`) into `target_dir` (`Waylode/` or `waylode/`) via
-/// `<target>.migrating`, leaving `legacy_dir` intact for rollback.
+/// `gitpulse/`) into `target_dir` (`Waylode/` or `waylode/`) via a PID-unique
+/// `<target>.migrating.<pid>` staging directory, serialized under a cross-process
+/// lock in `target_dir`'s parent and leaving `legacy_dir` intact for rollback.
 ///
-/// If `target_dir` already exists with only a helper `bin/` directory (no
-/// `workbench.sqlite`, `tools.json`, `repository-trust-v1`, etc.), existing
-/// `target_dir/bin/` entries are preserved on top of the migrated profile.
+/// If `target_dir` already exists with only pre-GUI helper/sidecar artifacts
+/// (`bin/`, `mcp-install-v*.json`, `spawn-budget.v2`, etc.), existing `bin/`
+/// and `mcp-install-v*.json` entries are preserved on top of the migrated
+/// profile. If an earlier run crashed between moving `target_dir` aside to
+/// `<target>.pre-migrate-backup` and renaming staging into place, the backup is
+/// recovered first.
 pub fn migrate_profile_in(
     legacy_dir: &Path,
     target_dir: &Path,
@@ -2188,28 +2536,62 @@ pub fn migrate_profile_in(
     if legacy_dir == target_dir || !legacy_dir.is_dir() {
         return Ok(ProfileMigrationOutcome::NothingToMigrate);
     }
+    let parent = target_dir
+        .parent()
+        .ok_or_else(|| format!("profile path {} has no parent", target_dir.display()))?;
+    let target_name = target_dir
+        .file_name()
+        .ok_or_else(|| format!("profile path {} has no directory name", target_dir.display()))?
+        .to_string_lossy()
+        .into_owned();
+    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let _migration_lock = MigrationLock::acquire(parent, &target_name)?;
+
+    // Recover from an interrupted swap where `target_dir` was moved aside to
+    // `.pre-migrate-backup` before the process crashed.
+    let backup_path = parent.join(format!("{target_name}.pre-migrate-backup"));
+    if !target_dir.exists() && backup_path.is_dir() {
+        fs::rename(&backup_path, target_dir).map_err(|e| {
+            format!(
+                "cannot recover {} from {}: {e}",
+                target_dir.display(),
+                backup_path.display()
+            )
+        })?;
+    }
+
     if target_has_profile_state(target_dir)? {
         return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
+    }
+    // Defense in depth: never rename `target_dir` out from under a live Waylode
+    // single-instance owner, `wayloded`, or active `waylode-ptyd` daemon.
+    if let Some(holder) = check_target_locks(target_dir)? {
+        return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
     if let Some(holder) = check_legacy_locks(legacy_dir)? {
         return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
-    let parent = target_dir
-        .parent()
-        .ok_or_else(|| format!("profile path {} has no parent", target_dir.display()))?;
-    let target_name = target_dir.file_name().ok_or_else(|| {
-        format!(
-            "profile path {} has no directory name",
-            target_dir.display()
-        )
-    })?;
-    fs::create_dir_all(parent).map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
-    let staging = parent.join(format!("{}.migrating", target_name.to_string_lossy()));
-    match fs::remove_dir_all(&staging) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(format!("cannot clear {}: {err}", staging.display())),
+
+    // Clear leftover staging directories from earlier interrupted runs (both
+    // legacy fixed `.migrating` and PID-scoped `.migrating.<pid>`).
+    let legacy_staging = parent.join(format!("{target_name}.migrating"));
+    if legacy_staging.exists() {
+        let _ = fs::remove_dir_all(&legacy_staging);
     }
+    let staging_prefix = format!("{target_name}.migrating.");
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&staging_prefix)
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    let staging = parent.join(format!("{staging_prefix}{}", std::process::id()));
     let mut files = 0;
     if let Err(err) = copy_profile_tree(legacy_dir, &staging, 0, &mut files) {
         let _ = fs::remove_dir_all(&staging);
@@ -2219,39 +2601,46 @@ pub fn migrate_profile_in(
             staging.display()
         ));
     }
-    let existing_bin = target_dir.join("bin");
-    if existing_bin.is_dir() {
-        let mut preserved = 0;
-        if let Err(err) =
-            copy_dir_preserving_existing(&existing_bin, &staging.join("bin"), 0, &mut preserved)
-        {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "cannot preserve existing {} during migration: {err}",
-                existing_bin.display()
-            ));
+    for preserved_dir_name in ["bin", "lease-bin"] {
+        let existing_dir = target_dir.join(preserved_dir_name);
+        if existing_dir.is_dir() {
+            let mut preserved = 0;
+            if let Err(err) = copy_dir_preserving_existing(
+                &existing_dir,
+                &staging.join(preserved_dir_name),
+                0,
+                &mut preserved,
+            ) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(format!(
+                    "cannot preserve existing {} during migration: {err}",
+                    existing_dir.display()
+                ));
+            }
         }
     }
-    let existing_install_record = target_dir.join(INSTALL_RECORD_FILE);
-    if fs::symlink_metadata(&existing_install_record)
-        .is_ok_and(|meta| meta.file_type().is_file())
-    {
-        if let Err(err) = fs::copy(
-            &existing_install_record,
-            staging.join(INSTALL_RECORD_FILE),
-        ) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(format!(
-                "cannot preserve existing {} during migration: {err}",
-                existing_install_record.display()
-            ));
+    if let Ok(entries) = fs::read_dir(target_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if is_install_record_file(&name_str)
+                && fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.file_type().is_file())
+            {
+                if let Err(err) = fs::copy(entry.path(), staging.join(&name)) {
+                    let _ = fs::remove_dir_all(&staging);
+                    return Err(format!(
+                        "cannot preserve existing {} during migration: {err}",
+                        entry.path().display()
+                    ));
+                }
+            }
         }
+    }
+    if let Some(holder) = check_target_locks(target_dir)? {
+        let _ = fs::remove_dir_all(&staging);
+        return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
     }
     let backup = if target_dir.exists() {
-        let backup_path = parent.join(format!(
-            "{}.pre-migrate-backup",
-            target_name.to_string_lossy()
-        ));
         let _ = fs::remove_dir_all(&backup_path);
         if let Err(err) = fs::rename(target_dir, &backup_path) {
             let _ = fs::remove_dir_all(&staging);
@@ -2350,8 +2739,20 @@ pub fn config_path() -> Result<PathBuf, String> {
 }
 
 fn parse_config(text: &str) -> Result<ToolConfig, String> {
-    let cfg: ToolConfig =
+    let raw: serde_json::Value =
         serde_json::from_str(text).map_err(|e| format!("tools.json is not valid JSON: {e}"))?;
+    if let Some(version_val) = raw.get("version") {
+        let version = version_val
+            .as_u64()
+            .ok_or_else(|| "tools.json version must be a positive integer".to_string())?;
+        if version == 0 || version > u64::from(CONFIG_VERSION) {
+            return Err(format!(
+                "unsupported tools.json version {version} (this build speaks {CONFIG_VERSION})"
+            ));
+        }
+    }
+    let cfg: ToolConfig =
+        serde_json::from_value(raw).map_err(|e| format!("tools.json is not valid JSON: {e}"))?;
     if cfg.version == 0 || cfg.version > CONFIG_VERSION {
         return Err(format!(
             "unsupported tools.json version {} (this build speaks {CONFIG_VERSION})",
@@ -2865,16 +3266,16 @@ pub fn verify_status_enabled(common_dir: &str) -> Result<bool, String> {
 
 /// Opts one repository in or out of posting verification results.
 pub fn set_verify_status(common_dir: &str, enabled: bool) -> Result<(), String> {
-    let mut cfg = load()?;
-    if enabled {
-        cfg.verify_status
-            .repositories
-            .insert(common_dir.to_string());
-    } else {
-        cfg.verify_status.repositories.remove(common_dir);
-    }
-    save(&cfg)?;
-    Ok(())
+    update(|cfg| {
+        if enabled {
+            cfg.verify_status
+                .repositories
+                .insert(common_dir.to_string());
+        } else {
+            cfg.verify_status.repositories.remove(common_dir);
+        }
+        Ok(())
+    })
 }
 
 /// The stored host-load switch, or the default (on).
@@ -3011,18 +3412,18 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
     if let Some(problem) = next.leases.problem().or_else(|| next.idle.problem()) {
         return Err(problem);
     }
-    let mut cfg = load()?;
-    cfg.host_load_thresholds = next.thresholds.clone();
-    cfg.host_load_disk_guard = next.thresholds.disk_guard;
-    cfg.host_load_hook_mode = next.hook_mode;
-    cfg.host_load_profile = next.profile;
-    cfg.host_load_leases = next.leases.clone();
-    cfg.host_load_idle = next.idle.clone();
-    cfg.host_load_supervisor = next.supervisor;
-    cfg.host_load_supervisor_terminate = next.supervisor_terminate;
-    cfg.host_load = next;
-    save(&cfg)?;
-    Ok(())
+    update(|cfg| {
+        cfg.host_load_thresholds = next.thresholds.clone();
+        cfg.host_load_disk_guard = next.thresholds.disk_guard;
+        cfg.host_load_hook_mode = next.hook_mode;
+        cfg.host_load_profile = next.profile;
+        cfg.host_load_leases = next.leases.clone();
+        cfg.host_load_idle = next.idle.clone();
+        cfg.host_load_supervisor = next.supervisor;
+        cfg.host_load_supervisor_terminate = next.supervisor_terminate;
+        cfg.host_load = next;
+        Ok(())
+    })
 }
 
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
@@ -5443,6 +5844,285 @@ mod model_setting_tests {
             write_raw(path, "{ broken");
             assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Ask);
         });
+    }
+
+    #[test]
+    fn session_alerts_reads_leniently_and_future_tools_version_refuses_cleanly() {
+        with_temp_config(|path| {
+            // Unknown future field inside `session_alerts` must NOT break
+            // parsing of `tools.json` or drop valid sibling settings.
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/tmp/devmap"},"session_alerts":{"enabled":false,"sound":true,"shell_bell":false,"configure_agents":true,"hook_bridge":true,"quiet_start":null,"quiet_end":null,"future_flag":123}}"#,
+            );
+            let cfg = load().expect("unknown session_alerts field degrades leniently");
+            assert_eq!(cfg.devmap.binary.as_deref(), Some("/tmp/devmap"));
+            assert!(!cfg.session_alerts.enabled);
+            assert!(cfg.session_alerts.sound);
+
+            // Future top-level schema version reports version mismatch even if
+            // the payload contains unknown/incompatible nested blocks.
+            write_raw(
+                path,
+                r#"{"version":99,"devmap":"incompatible-future-shape"}"#,
+            );
+            let err = load().unwrap_err();
+            assert!(err.contains("unsupported tools.json version 99"), "{err}");
+        });
+    }
+
+    #[test]
+    fn profile_migration_ignores_pre_gui_sidecar_artifacts_skips_volatile_and_vacuums_wal_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("manvi-host")).unwrap();
+        fs::create_dir_all(legacy.join("lease-bin")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(
+            legacy.join("manvi-host/host.json"),
+            r#"{"socket":"/legacy/GitPulse/manvi-host/serve.sock"}"#,
+        )
+        .unwrap();
+        fs::write(legacy.join("host-load.v1.json"), "{}").unwrap();
+        fs::write(legacy.join("lease-bin/cargo"), "shim").unwrap();
+
+        // Create a real WAL-mode SQLite database with data written in WAL.
+        let src_db = legacy.join("workbench.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)", [])
+                .unwrap();
+            conn.execute("INSERT INTO items (id, title) VALUES (1, 'from-wal')", [])
+                .unwrap();
+            // Do not checkpoint; keep WAL frames live while closing/keeping handle.
+            assert!(legacy.join("workbench.sqlite-wal").exists());
+        }
+
+        // Pre-GUI sidecar/installer artifacts in Waylode/ must NOT block migration.
+        fs::create_dir_all(target.join("wayloded")).unwrap();
+        fs::create_dir_all(target.join("pty-host/receipts")).unwrap();
+        fs::create_dir_all(target.join("pty-host/transcripts")).unwrap();
+        fs::create_dir_all(target.join("lease-bin")).unwrap();
+        fs::write(target.join("spawn-budget.v2"), "budget").unwrap();
+        fs::write(target.join("host-load.v1.json"), "{}").unwrap();
+        fs::write(target.join("mcp-install-v2.json"), "{\"version\":2}").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::Copied { files } if files >= 2),
+            "expected migration over pre-GUI sidecar files, got {outcome:?}"
+        );
+        // SQLite DB migrated cleanly via VACUUM INTO with WAL data intact and no sidecars.
+        let dst_conn = rusqlite::Connection::open(target.join("workbench.sqlite")).unwrap();
+        let title: String = dst_conn
+            .query_row("SELECT title FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "from-wal");
+        assert!(!target.join("workbench.sqlite-wal").exists());
+        assert!(!target.join("workbench.sqlite-shm").exists());
+        // Path-bound/volatile files were skipped; mcp-install-v2.json preserved.
+        assert!(!target.join("manvi-host/host.json").exists());
+        assert!(!target.join("lease-bin/cargo").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("mcp-install-v2.json")).unwrap(),
+            "{\"version\":2}"
+        );
+    }
+
+    #[test]
+    fn profile_migration_recovers_pre_migrate_backup_after_interrupted_swap() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        let backup = root.path().join("Waylode.pre-migrate-backup");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        // Simulate crash between `rename(target, backup)` and `rename(staging, target)`:
+        // `target` is absent, while `backup` holds preserved `bin/` and `mcp-install-v1.json`.
+        fs::create_dir_all(backup.join("bin")).unwrap();
+        fs::write(backup.join("bin/devmap"), "fresh-devmap").unwrap();
+        fs::write(backup.join("mcp-install-v1.json"), "{\"fresh\":true}").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
+        assert!(!backup.exists());
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("bin/devmap")).unwrap(),
+            "fresh-devmap"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("mcp-install-v1.json")).unwrap(),
+            "{\"fresh\":true}"
+        );
+    }
+
+    #[test]
+    fn profile_migration_refuses_swap_when_target_instance_lock_is_held() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+        let _held = match crate::daemon_lock::acquire_named(&target, "instance.lock", "0.2.0-beta.1")
+        {
+            crate::daemon_lock::Acquire::Held(lock) => lock,
+            other => panic!("expected Held, got {other:?}"),
+        };
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(
+            matches!(outcome, ProfileMigrationOutcome::BlockedByLiveProcess(ref why) if why.contains("target instance.lock")),
+            "unexpected outcome: {outcome:?}"
+        );
+        assert!(!target.join("tools.json").exists());
+    }
+
+    #[test]
+    fn profile_migration_refuses_swap_when_target_wayloded_or_ptyd_lock_is_held() {
+        for (subdir, lock_file) in [
+            ("wayloded", crate::daemon_lock::LOCK_FILE),
+            ("pty-host", "ptyd-v5.lock"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let legacy = root.path().join("GitPulse");
+            let target = root.path().join("Waylode");
+            fs::create_dir_all(&legacy).unwrap();
+            fs::create_dir_all(target.join(subdir)).unwrap();
+            fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+            let _held = match crate::daemon_lock::acquire_named(
+                &target.join(subdir),
+                lock_file,
+                "0.2.0-beta.1",
+            ) {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("expected Held for {lock_file}, got {other:?}"),
+            };
+            let outcome = migrate_profile_in(&legacy, &target).unwrap();
+            assert!(
+                matches!(outcome, ProfileMigrationOutcome::BlockedByLiveProcess(ref why) if why.contains(lock_file)),
+                "expected block for {lock_file}, got {outcome:?}"
+            );
+            assert!(!target.join("tools.json").exists());
+        }
+    }
+
+    #[test]
+    fn profile_migration_preserves_target_lease_bin_and_skips_volatile_session_and_shell_files() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("shell-integration")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("agent-session-state.json"), "{\"stale\":true}").unwrap();
+        fs::write(legacy.join("shell-integration/init.zsh"), "# old").unwrap();
+
+        fs::create_dir_all(target.join("lease-bin")).unwrap();
+        fs::write(target.join("lease-bin/marker"), "keep-me").unwrap();
+        #[cfg(unix)]
+        {
+            let hook = root.path().join("waylode-hook");
+            fs::write(&hook, "hook").unwrap();
+            std::os::unix::fs::symlink(&hook, target.join("lease-bin/cargo")).unwrap();
+        }
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
+        assert!(target.join("tools.json").is_file());
+        assert!(!target.join("agent-session-state.json").exists());
+        assert!(!target.join("shell-integration").exists());
+        assert_eq!(
+            fs::read_to_string(target.join("lease-bin/marker")).unwrap(),
+            "keep-me"
+        );
+        #[cfg(unix)]
+        {
+            let link_meta = fs::symlink_metadata(target.join("lease-bin/cargo")).unwrap();
+            assert!(link_meta.file_type().is_symlink());
+            assert_eq!(
+                fs::read_link(target.join("lease-bin/cargo")).unwrap(),
+                root.path().join("waylode-hook")
+            );
+        }
+    }
+
+    #[test]
+    fn profile_migration_recovers_unrecovered_wal_and_falls_back_on_corrupt_backup_sqlite() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+
+        // Create a WAL DB with uncheckpointed data, then remove `-shm` (and set
+        // file read-only on Unix or simulate crash state) so read-only VACUUM INTO
+        // cannot build the WAL index without staging a writable copy.
+        let src_db = legacy.join("workbench.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&src_db).unwrap();
+            conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+            conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+            conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT)", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO items (id, title) VALUES (1, 'recovered-from-wal')",
+                [],
+            )
+            .unwrap();
+            // Simulate a crash by copying the raw db + -wal while the connection is
+            // still open (so WAL is not checkpointed on close) and dropping `-shm`.
+            let crash_db = legacy.join("crash.sqlite");
+            fs::copy(&src_db, &crash_db).unwrap();
+            fs::copy(
+                sqlite_sidecar_path(&src_db, "-wal"),
+                sqlite_sidecar_path(&crash_db, "-wal"),
+            )
+            .unwrap();
+            drop(conn);
+            let _ = fs::remove_file(&src_db);
+            let _ = fs::remove_file(sqlite_sidecar_path(&src_db, "-wal"));
+            let _ = fs::remove_file(sqlite_sidecar_path(&src_db, "-shm"));
+            fs::rename(&crash_db, &src_db).unwrap();
+            fs::rename(
+                sqlite_sidecar_path(&crash_db, "-wal"),
+                sqlite_sidecar_path(&src_db, "-wal"),
+            )
+            .unwrap();
+        }
+        assert!(sqlite_sidecar_path(&src_db, "-wal").is_file());
+        assert!(!sqlite_sidecar_path(&src_db, "-shm").exists());
+
+        // Add a corrupt `.pre-upgrade-` SQLite backup with valid SQLite magic header
+        // and truncated/garbage payload — must warn and fall back to raw copy, not abort.
+        let corrupt_backup = legacy.join("workbench.sqlite.pre-upgrade-v1.sqlite");
+        let mut corrupt_bytes = b"SQLite format 3\0".to_vec();
+        corrupt_bytes.extend_from_slice(&[0xFF; 512]);
+        fs::write(&corrupt_backup, &corrupt_bytes).unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert!(matches!(outcome, ProfileMigrationOutcome::Copied { .. }));
+
+        // Legacy directory was NOT mutated (still has no `-shm` created).
+        assert!(!sqlite_sidecar_path(&src_db, "-shm").exists());
+        // Migrated primary DB recovered the WAL row cleanly without sidecars.
+        let dst_conn = rusqlite::Connection::open(target.join("workbench.sqlite")).unwrap();
+        let title: String = dst_conn
+            .query_row("SELECT title FROM items WHERE id = 1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(title, "recovered-from-wal");
+        assert!(!target.join("workbench.sqlite-wal").exists());
+        assert!(!target.join("workbench.sqlite-shm").exists());
+        // Corrupt backup was preserved via raw copy without aborting migration.
+        assert_eq!(
+            fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
+            corrupt_bytes
+        );
     }
 }
 

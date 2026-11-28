@@ -51,6 +51,15 @@ pub fn has_compat(protocol: u32) -> bool {
     COMPAT_PROTOCOLS.contains(&protocol)
 }
 
+/// Whether [`LegacyHost`] can speak `Hello`/`List`/`Kill`/`Transcript` to a
+/// host of `protocol`: either a frozen predecessor dialect in
+/// [`COMPAT_PROTOCOLS`] or the current build's own [`super::proto::PROTOCOL`]
+/// (used when probing an unmigrated `GitPulse/pty-host/` directory whose
+/// `gitpulse-ptyd` speaks the same protocol version as Waylode).
+fn can_speak_legacy(protocol: u32) -> bool {
+    has_compat(protocol) || protocol == super::proto::PROTOCOL
+}
+
 /// Why a legacy host could not be used. Each says what went wrong; none of
 /// them means "the host holds nothing".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -217,6 +226,17 @@ pub struct LegacyScan {
 /// and, for each, reports what could be learned. A host whose protocol this
 /// build has no dialect for is reported as such, without being connected to.
 pub fn discover(dir: &Path, current: u32) -> LegacyScan {
+    discover_matching(dir, |protocol| protocol != current)
+}
+
+/// Looks at every host socket in a legacy profile's `pty-host` directory,
+/// including sockets that speak the current protocol (for example an active
+/// `gitpulse-ptyd` still serving sessions under `GitPulse/pty-host/`).
+pub fn discover_all(dir: &Path) -> LegacyScan {
+    discover_matching(dir, |_| true)
+}
+
+fn discover_matching(dir: &Path, include: impl Fn(u32) -> bool) -> LegacyScan {
     let mut sockets: Vec<(u32, PathBuf)> = match std::fs::read_dir(dir) {
         Ok(entries) => entries
             .flatten()
@@ -225,7 +245,7 @@ pub fn discover(dir: &Path, current: u32) -> LegacyScan {
                     .file_name()
                     .to_str()
                     .and_then(super::socket_protocol)?;
-                (protocol != current).then(|| (protocol, entry.path()))
+                include(protocol).then(|| (protocol, entry.path()))
             })
             .collect(),
         Err(_) => Vec::new(),
@@ -300,7 +320,7 @@ impl LegacyHost {
     }
 
     fn connect_with(dir: &Path, protocol: u32, deadline: Duration) -> Result<Self, LegacyError> {
-        if !has_compat(protocol) {
+        if !can_speak_legacy(protocol) {
             return Err(LegacyError::NoCompat(protocol));
         }
         let path = dir.join(super::socket_name(protocol));

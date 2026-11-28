@@ -386,6 +386,21 @@ fn the_snapshot_ref_goes_with_a_verified_done_or_a_cancellation_and_stays_for_bl
 }
 
 #[test]
+fn a_verified_result_is_stored_with_how_it_closed_and_what_was_checked() {
+    let fx = fixture();
+    handoff(&fx, json!({"handoff_id": "ho-closed-1"})).expect("offer");
+    let open = record(&fx, "ho-closed-1");
+    assert!(open.get("closed_by").is_none() && open.get("verified").is_none());
+    let head = commit_child(&fx);
+    result(&fx, "ho-closed-1", "done", Some(&head)).expect("verified done");
+    let stored = record(&fx, "ho-closed-1");
+    assert_eq!(stored["status"], "completed");
+    assert_eq!(stored["closed_by"], "agent_result");
+    assert_eq!(stored["verified"], true);
+    assert_eq!(stored["commits_ahead"], 1);
+}
+
+#[test]
 fn a_secret_like_or_ignored_file_is_refused_and_leaves_no_ref() {
     let fx = fixture();
     std::fs::write(fx.dir.path().join(".gitignore"), "build/\n").unwrap();
@@ -475,4 +490,365 @@ fn deadbranch_inventory_and_proposal_sweeper_leave_handoff_refs_alone() {
         before,
         "no scanner or sweeper touched the handoff ref"
     );
+}
+
+// ── one tool, one record, one result path ────────────────────────────────────────────
+
+fn act(fx: &Fixture, action: &str, id: &str, actor: &str, extra: Value) -> Result<Value, String> {
+    let mut args = json!({
+        "repo_path": fx.repo,
+        "action": action,
+        "handoff_id": id,
+        "actor_peer": actor,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        args[key] = value.clone();
+    }
+    handle_tool_call("waylode_agent_handoff", &args)
+}
+
+fn records(fx: &Fixture, extra: Value) -> Vec<Value> {
+    let mut args = json!({ "repo_path": fx.repo, "action": "list" });
+    for (key, value) in extra.as_object().unwrap() {
+        args[key] = value.clone();
+    }
+    handle_tool_call("waylode_agent_handoff", &args).expect("list")["handoffs"]
+        .as_array()
+        .expect("handoffs")
+        .clone()
+}
+
+fn record(fx: &Fixture, id: &str) -> Value {
+    records(fx, json!({}))
+        .into_iter()
+        .find(|r| r["handoff_id"] == id)
+        .unwrap_or_else(|| panic!("no record for {id}"))
+}
+
+fn thread_status(fx: &Fixture, id: &str) -> String {
+    crate::engine::agent_bus::list_inbox_threads(&fx.repo, None, None)
+        .expect("threads")
+        .into_iter()
+        .find(|t| t.thread_key == format!("handoff-{id}"))
+        .unwrap_or_else(|| panic!("no thread for {id}"))
+        .status
+}
+
+fn thread_kinds(fx: &Fixture, id: &str) -> Vec<String> {
+    crate::engine::agent_bus::read_thread_messages(
+        &fx.repo,
+        Some(&format!("handoff-{id}")),
+        None,
+        0,
+    )
+    .expect("thread")
+    .messages
+    .into_iter()
+    .map(|m| m.kind)
+    .collect()
+}
+
+#[test]
+fn one_tool_offers_lists_accepts_and_completes_one_record_over_one_envelope_thread() {
+    let fx = fixture();
+    std::fs::write(fx.dir.path().join("tracked.txt"), "one\nwip\n").unwrap();
+    let offered = handoff(
+        &fx,
+        json!({
+            "handoff_id": "ho-one-1", "include_uncommitted": true,
+            "steps": ["read the parser"], "notes": "mind the lexer",
+        }),
+    )
+    .expect("a missing action is an offer");
+    assert_eq!(offered["handoff"]["status"], "offered", "{offered}");
+    let stored = record(&fx, "ho-one-1");
+    assert_eq!(stored["work_ref"], offered["work_ref"], "{stored}");
+    assert_eq!(stored["work_oid"], offered["work_oid"], "{stored}");
+    assert!(stored["work_ref"].is_string(), "{stored}");
+    assert_eq!(
+        stored["acceptance"],
+        json!(["parser tests pass"]),
+        "{stored}"
+    );
+    assert_eq!(stored["steps"], json!(["read the parser"]), "{stored}");
+    assert_eq!(stored["notes"], "mind the lexer", "{stored}");
+    assert_eq!(
+        stored["to_peer"], WORKER,
+        "the record names the resolved addressee"
+    );
+    assert_eq!(
+        thread_kinds(&fx, "ho-one-1"),
+        ["handoff"],
+        "one envelope row, nothing else"
+    );
+    assert_eq!(
+        crate::engine::handoff::find_handoff_message(&fx.repo, "ho-one-1")
+            .unwrap()
+            .expect("the offer")
+            .msg_id
+            .as_deref(),
+        Some("ho-one-1")
+    );
+    assert!(records(&fx, json!({"status": "completed"})).is_empty());
+
+    let wrong = act(&fx, "accept", "ho-one-1", "agy:intruder", json!({})).unwrap_err();
+    assert!(wrong.contains("addressee"), "{wrong}");
+    act(&fx, "accept", "ho-one-1", WORKER, json!({})).expect("the addressee accepts");
+    assert_eq!(record(&fx, "ho-one-1")["status"], "accepted");
+    act(&fx, "progress", "ho-one-1", WORKER, json!({})).expect("progress");
+    assert_eq!(record(&fx, "ho-one-1")["status"], "in_progress");
+    assert_eq!(
+        crate::engine::handoff::find_handoff_message(&fx.repo, "ho-one-1")
+            .unwrap()
+            .expect("still the offer")
+            .kind,
+        "handoff",
+        "a transition never replaces the offer a result is verified against"
+    );
+    assert_eq!(thread_status(&fx, "ho-one-1"), "open");
+
+    std::fs::write(fx.dir.path().join("tracked.txt"), "child\n").unwrap();
+    git_in(fx.dir.path(), &["commit", "-q", "-am", "child"]);
+    let head = git(&fx, &["rev-parse", "HEAD"]);
+    let done = act(
+        &fx,
+        "complete",
+        "ho-one-1",
+        WORKER,
+        json!({"head_commit": head, "result_summary": "Parser done.", "evidence": ["cargo test"]}),
+    )
+    .expect("verified complete");
+    assert_eq!(done["verified"], true, "{done}");
+    assert_eq!(done["commits_ahead"], 1, "{done}");
+    assert_eq!(record(&fx, "ho-one-1")["status"], "completed");
+    assert_eq!(record(&fx, "ho-one-1")["result_summary"], "Parser done.");
+    assert!(
+        !ref_exists(&fx, "ho-one-1"),
+        "a verified done drops the snapshot"
+    );
+    assert_eq!(records(&fx, json!({"status": "completed"})).len(), 1);
+    assert_eq!(thread_status(&fx, "ho-one-1"), "answered");
+}
+
+#[test]
+fn a_blocked_handoff_stays_open_keeps_its_snapshot_and_can_resume() {
+    let fx = fixture();
+    std::fs::write(fx.dir.path().join("tracked.txt"), "one\nwip\n").unwrap();
+    handoff(
+        &fx,
+        json!({"handoff_id": "ho-blk-1", "include_uncommitted": true}),
+    )
+    .expect("offer");
+    let blocked = act(
+        &fx,
+        "block",
+        "ho-blk-1",
+        WORKER,
+        json!({"result_summary": "Waiting on the lexer owner."}),
+    )
+    .expect("a block is a result, even straight from offered");
+    assert_eq!(blocked["to_peer"], "claude:lead", "{blocked}");
+    assert_eq!(record(&fx, "ho-blk-1")["status"], "blocked");
+    assert!(
+        ref_exists(&fx, "ho-blk-1"),
+        "a blocked handoff keeps its snapshot"
+    );
+    assert_eq!(thread_status(&fx, "ho-blk-1"), "open", "blocked is open");
+    assert!(
+        crate::engine::handoff::open_handoffs(&fx.repo)
+            .unwrap()
+            .iter()
+            .any(|o| o.handoff_id() == "ho-blk-1"),
+        "a blocked handoff is still on the open list"
+    );
+    act(&fx, "progress", "ho-blk-1", WORKER, json!({})).expect("blocked -> in_progress");
+    assert_eq!(record(&fx, "ho-blk-1")["status"], "in_progress");
+    act(
+        &fx,
+        "fail",
+        "ho-blk-1",
+        WORKER,
+        json!({"result_summary": "Gave up."}),
+    )
+    .expect("fail");
+    assert_eq!(record(&fx, "ho-blk-1")["status"], "failed");
+}
+
+#[test]
+fn only_the_addressee_moves_a_handoff_and_the_offerer_cancels_only_while_it_is_open() {
+    let fx = fixture();
+    handoff(&fx, json!({"handoff_id": "ho-mv-1"})).expect("offer");
+    for action in ["accept", "decline", "progress"] {
+        for actor in ["claude:lead", "agy:intruder"] {
+            let err = act(&fx, action, "ho-mv-1", actor, json!({})).unwrap_err();
+            assert!(err.contains("addressee"), "{action} as {actor}: {err}");
+        }
+    }
+    assert_eq!(
+        record(&fx, "ho-mv-1")["status"],
+        "offered",
+        "refusals change nothing"
+    );
+    act(&fx, "decline", "ho-mv-1", WORKER, json!({})).expect("the addressee declines");
+    assert_eq!(record(&fx, "ho-mv-1")["status"], "declined");
+    assert_eq!(thread_status(&fx, "ho-mv-1"), "withdrawn");
+
+    handoff(&fx, json!({"handoff_id": "ho-mv-2"})).expect("offer");
+    let head = git(&fx, &["rev-parse", "HEAD"]);
+    act(
+        &fx,
+        "complete",
+        "ho-mv-2",
+        WORKER,
+        json!({"head_commit": head, "result_summary": "Nothing to change.",
+               "evidence": ["reviewed, no change needed"]}),
+    )
+    .expect("evidence-backed no-op");
+    let late = act(&fx, "cancel", "ho-mv-2", "claude:lead", json!({})).unwrap_err();
+    assert!(late.contains("open"), "{late}");
+    assert_eq!(record(&fx, "ho-mv-2")["status"], "completed");
+
+    handoff(&fx, json!({"handoff_id": "ho-mv-3"})).expect("offer");
+    let other = act(&fx, "cancel", "ho-mv-3", "agy:intruder", json!({})).unwrap_err();
+    assert!(other.contains("addressed"), "{other}");
+    let cancelled = act(&fx, "cancel", "ho-mv-3", "claude:lead", json!({})).expect("cancel");
+    assert_eq!(cancelled["to_peer"], WORKER, "{cancelled}");
+    assert_eq!(record(&fx, "ho-mv-3")["status"], "cancelled");
+}
+
+#[test]
+fn the_result_tool_and_the_closing_actions_are_one_verification_and_one_record_update() {
+    let fx = fixture();
+    let base = git(&fx, &["rev-parse", "HEAD"]);
+    std::fs::write(fx.dir.path().join("tracked.txt"), "one\nwip\n").unwrap();
+    handoff(
+        &fx,
+        json!({"handoff_id": "ho-eq-a", "include_uncommitted": true}),
+    )
+    .expect("a");
+    handoff(
+        &fx,
+        json!({"handoff_id": "ho-eq-b", "include_uncommitted": true}),
+    )
+    .expect("b");
+    let via_tool = result(&fx, "ho-eq-a", "done", Some(&base)).unwrap_err();
+    let via_action = act(
+        &fx,
+        "complete",
+        "ho-eq-b",
+        WORKER,
+        json!({"head_commit": base, "result_summary": "Worked on it.", "evidence": ["cargo test"]}),
+    )
+    .unwrap_err();
+    assert!(via_tool.contains("commits_ahead"), "{via_tool}");
+    assert_eq!(via_tool, via_action, "the same refusal, from the same code");
+    assert_eq!(record(&fx, "ho-eq-a")["status"], "offered");
+    assert_eq!(record(&fx, "ho-eq-b")["status"], "offered");
+
+    // A failure reported by either entry point lands on the record the same way.
+    result(&fx, "ho-eq-a", "failed", None).expect("tool fail");
+    act(
+        &fx,
+        "fail",
+        "ho-eq-b",
+        WORKER,
+        json!({"result_summary": "Worked on it."}),
+    )
+    .expect("action fail");
+    assert_eq!(record(&fx, "ho-eq-a")["status"], "failed");
+    assert_eq!(record(&fx, "ho-eq-b")["status"], "failed");
+}
+
+#[test]
+fn the_handoff_tool_requires_only_a_repo_and_names_its_actions() {
+    let tool = crate::mcp::tools()
+        .into_iter()
+        .find(|tool| tool["name"] == "waylode_agent_handoff")
+        .expect("advertised");
+    assert_eq!(tool["inputSchema"]["required"], json!(["repo_path"]));
+    let actions = tool["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .expect("action enum");
+    for action in [
+        "offer", "accept", "decline", "progress", "complete", "fail", "block", "cancel", "list",
+    ] {
+        assert!(
+            actions.iter().any(|a| a == action),
+            "{action} missing from {actions:?}"
+        );
+    }
+    assert_eq!(
+        crate::mcp::tools()
+            .iter()
+            .filter(|t| t["name"] == "waylode_agent_handoff")
+            .count(),
+        1,
+        "one tool under that name"
+    );
+    let fx = fixture();
+    let err = act(&fx, "explode", "ho-x", "claude:lead", json!({})).unwrap_err();
+    assert!(err.contains("action"), "{err}");
+    let missing = handle_tool_call(
+        "waylode_agent_handoff",
+        &json!({"repo_path": fx.repo, "action": "offer", "from_peer": "claude:lead"}),
+    )
+    .unwrap_err();
+    assert!(
+        missing.contains("to_peer") || missing.contains("title"),
+        "{missing}"
+    );
+    let no_id = handle_tool_call(
+        "waylode_agent_handoff",
+        &json!({"repo_path": fx.repo, "action": "accept"}),
+    )
+    .unwrap_err();
+    assert!(no_id.contains("handoff_id"), "{no_id}");
+}
+
+#[test]
+fn a_caller_bound_to_one_session_cannot_offer_or_move_a_handoff_as_another_peer() {
+    let fx = fixture();
+    // A handoff already offered to WORKER (bound to session 1111...), made before the env is bound.
+    handoff(&fx, json!({"handoff_id": "ho-spoof-1"})).expect("offer");
+    {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_SESSION_ID", "99999999-9999-4999-8999-999999999999")
+            .set(
+                "GITPULSE_SESSION_ID",
+                "99999999-9999-4999-8999-999999999999",
+            )
+            .remove("WAYLODE_TERMINAL_SESSION")
+            .remove("GITPULSE_TERMINAL_SESSION");
+        // The caller is session 9999...: it is not WORKER, so it cannot accept as WORKER ...
+        let accept = act(&fx, "accept", "ho-spoof-1", WORKER, json!({})).unwrap_err();
+        assert!(accept.contains("sender_spoof_refused"), "{accept}");
+        // ... nor report a result as WORKER, nor offer as WORKER.
+        let result = act(
+            &fx,
+            "block",
+            "ho-spoof-1",
+            WORKER,
+            json!({"result_summary": "pretending"}),
+        )
+        .unwrap_err();
+        assert!(result.contains("sender_spoof_refused"), "{result}");
+        let offer = handle_tool_call(
+            "waylode_agent_handoff",
+            &json!({
+                "repo_path": fx.repo, "from_peer": WORKER, "to_peer": "claude:lead",
+                "title": "Not mine to offer", "acceptance": ["x"],
+            }),
+        )
+        .unwrap_err();
+        assert!(offer.contains("sender_spoof_refused"), "{offer}");
+    }
+    assert_eq!(
+        record(&fx, "ho-spoof-1")["status"],
+        "offered",
+        "refusals change nothing"
+    );
+    // The owner itself (no foreign session in the environment) is not refused.
+    act(&fx, "accept", "ho-spoof-1", WORKER, json!({})).expect("the owner accepts");
+    assert_eq!(record(&fx, "ho-spoof-1")["status"], "accepted");
 }

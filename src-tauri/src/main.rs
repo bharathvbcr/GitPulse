@@ -48,6 +48,9 @@ fn main() {
         // wake that logs nothing leaves the app's log as it was; a raised
         // limit is routine, and only one that fell short is worth a line.
         waylode_lib::logging::init_for_headless_tick();
+        // Carry over legacy GitPulse/ -> Waylode/ profile data before any
+        // headless cleaner policy or store opens in Waylode/.
+        waylode_lib::tool_config::migrate_profile_dir();
         let _signals = waylode_lib::procguard::install_signal_handlers();
         let limits = waylode_lib::limits::raise_open_file_limit();
         if !limits.is_sufficient() {

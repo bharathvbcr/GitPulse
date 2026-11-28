@@ -256,4 +256,27 @@ describe("the tree as a view draws it", () => {
   it("names the child sessions in the headline", () => {
     expect(planeHeadline(plane, countAgentRows(plane.roots))).toContain("1 child session");
   });
+
+  it("nests Option A child terminals under parentSessionId without process lineage and resists cycles", () => {
+    const nested = project({
+      terminals: [
+        terminal({ key: "p1", sessionId: "sid-parent", cwd: ALPHA }),
+        terminal({ key: "c1", sessionId: "sid-child", parentSessionId: "sid-parent", cwd: ALPHA }),
+      ],
+    });
+    const parent = find(nested.rows, (row) => row.sessionId === "sid-parent");
+    const child = find(nested.rows, (row) => row.sessionId === "sid-child");
+    expect(child.parentId).toBe(parent.id);
+    expect(parent.children).toContain(child);
+    expect(nested.roots).not.toContain(child);
+
+    // A cycle of parentSessionId references never produces an infinite loop or drops rows.
+    const looped = project({
+      terminals: [
+        terminal({ key: "a1", sessionId: "sid-a", parentSessionId: "sid-b", cwd: ALPHA }),
+        terminal({ key: "b1", sessionId: "sid-b", parentSessionId: "sid-a", cwd: ALPHA }),
+      ],
+    });
+    expect(looped.rows.some((row) => row.parentId === null)).toBe(true);
+  });
 });

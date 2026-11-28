@@ -692,3 +692,24 @@ fn steward_critical_slowdown_gates_builds_even_when_leases_off_or_verdict_admits
     assert!(should_inject_lease_bin(LeaseMode::Off, true));
     assert!(should_inject_lease_bin(LeaseMode::On, false));
 }
+
+#[test]
+fn a_lease_names_the_session_above_it_by_the_one_ancestor_walk_never_a_recycled_pid_or_init() {
+    let links = |at: i32| match at {
+        20 => Some((10, 300)),
+        10 => Some((1, 100)),
+        70 => Some((2, 900)),
+        _ => None,
+    };
+    let sessions = [(10, 100), (70, 900)];
+    // 30 -> 20 (a shell) -> 10 (a session): the walk goes through the shell.
+    assert_eq!(
+        agent_ancestor_among(30, (20, 400), &links, &sessions),
+        Some((10, 100))
+    );
+    // 31's parent is session 70, which started after 31 did: the kernel gave 31's real parent's
+    // pid to a newer process, so it is not 31's session.
+    assert_eq!(agent_ancestor_among(31, (70, 200), &links, &sessions), None);
+    // Init is never a session, whatever the table says.
+    assert_eq!(agent_ancestor_among(32, (1, 500), &links, &[(1, 10)]), None);
+}

@@ -150,6 +150,54 @@ pub enum InstallRung {
     LocalCheckout,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevcouncilInstallPreset {
+    #[default]
+    Devmap,
+    Analysis,
+}
+
+#[derive(Debug)]
+struct AnalysisCrateSpec {
+    id: &'static str,
+    subdir: &'static str,
+    alt_subdir: Option<&'static str>,
+    package: &'static str,
+    bin: Option<&'static str>,
+}
+
+const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
+    AnalysisCrateSpec {
+        id: "devmap",
+        subdir: "rust/devmap-cli",
+        alt_subdir: Some("crates/devmap-cli"),
+        package: "devmap-cli",
+        bin: None,
+    },
+    AnalysisCrateSpec {
+        id: "dcstore",
+        subdir: "rust/dc-store",
+        alt_subdir: None,
+        package: "dc-store",
+        bin: Some("dcstore"),
+    },
+    AnalysisCrateSpec {
+        id: "dcverify",
+        subdir: "rust/dc-verify",
+        alt_subdir: None,
+        package: "dc-verify",
+        bin: Some("dcverify"),
+    },
+    AnalysisCrateSpec {
+        id: "dcgrep",
+        subdir: "rust/dc-grep",
+        alt_subdir: None,
+        package: "dc-grep",
+        bin: Some("dcgrep"),
+    },
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RungStatus {
     pub rung: InstallRung,
@@ -1108,8 +1156,16 @@ fn reason_kind_of(error: &CommandError) -> Option<IpcErrorKind> {
 }
 
 pub fn install_with_rung(tool: ExternalTool, preferred: Option<InstallRung>) -> InstallOutcome {
+    install_with_options(tool, preferred, DevcouncilInstallPreset::Devmap)
+}
+
+pub fn install_with_options(
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+) -> InstallOutcome {
     clear_cancel();
-    tool_capability::invalidate(tool);
+    tool_capability::invalidate_all();
     invalidate_ladder_cache();
 
     {
@@ -1124,7 +1180,13 @@ pub fn install_with_rung(tool: ExternalTool, preferred: Option<InstallRung>) -> 
                 lookup: None,
                 version: None,
                 source_used: None,
-                command: documented_command(tool, None),
+                command: if tool == ExternalTool::Devmap
+                    && preset == DevcouncilInstallPreset::Analysis
+                {
+                    "install devmap, dcstore, dcverify, dcgrep".into()
+                } else {
+                    documented_command(tool, None)
+                },
                 exit_code: None,
                 stdout: String::new(),
                 stderr: String::new(),
@@ -1138,18 +1200,34 @@ pub fn install_with_rung(tool: ExternalTool, preferred: Option<InstallRung>) -> 
         *guard = Some(tool);
     }
 
-    let outcome = install_inner(tool, preferred);
+    let outcome = install_inner(tool, preferred, preset);
 
     *install_guard()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     clear_cancel();
-    tool_capability::invalidate(tool);
+    tool_capability::invalidate_all();
     invalidate_ladder_cache();
     outcome
 }
 
-fn install_inner(tool: ExternalTool, preferred: Option<InstallRung>) -> InstallOutcome {
+fn first_installable_rung(assessment: &LadderAssessment) -> Option<InstallRung> {
+    assessment
+        .rungs
+        .iter()
+        .find(|r| r.available && !matches!(r.rung, InstallRung::AlreadyOnPath))
+        .map(|r| r.rung)
+}
+
+fn install_inner(
+    tool: ExternalTool,
+    preferred: Option<InstallRung>,
+    preset: DevcouncilInstallPreset,
+) -> InstallOutcome {
+    if tool == ExternalTool::Devmap && preset == DevcouncilInstallPreset::Analysis {
+        return install_analysis_suite(preferred);
+    }
+
     let assessment = assess_ladder(tool);
     if assessment.selected == Some(InstallRung::AlreadyOnPath) && preferred.is_none() {
         let status = resolve_status(tool);
@@ -1172,9 +1250,7 @@ fn install_inner(tool: ExternalTool, preferred: Option<InstallRung>) -> InstallO
         };
     }
 
-    let rung = preferred.or(assessment
-        .selected
-        .filter(|r| !matches!(r, InstallRung::AlreadyOnPath)));
+    let rung = preferred.or_else(|| first_installable_rung(&assessment));
 
     let Some(rung) = rung else {
         let blocks: Vec<_> = assessment
@@ -1250,6 +1326,411 @@ fn install_inner(tool: ExternalTool, preferred: Option<InstallRung>) -> InstallO
         InstallRung::ToolchainRemote => install_toolchain_remote(tool),
         InstallRung::LocalCheckout => install_from_checkout(tool),
     }
+}
+
+fn analysis_remote_args(spec: &AnalysisCrateSpec) -> Vec<&'static str> {
+    let mut args = vec![
+        "install",
+        "--git",
+        PUBLIC_DEVMAP_GIT,
+        "--rev",
+        PUBLIC_DEVMAP_REV,
+        "--locked",
+        "--force",
+    ];
+    if let Some(bin) = spec.bin {
+        args.push("--bin");
+        args.push(bin);
+    }
+    args.push(spec.package);
+    args
+}
+
+fn analysis_checkout_targets(root: &Path) -> Result<Vec<(&'static AnalysisCrateSpec, PathBuf)>, String> {
+    let mut targets = Vec::with_capacity(DEVCOUNCIL_ANALYSIS_CRATES.len());
+    for spec in &DEVCOUNCIL_ANALYSIS_CRATES {
+        let primary = root.join(spec.subdir);
+        if primary.join("Cargo.toml").is_file() {
+            targets.push((spec, primary));
+            continue;
+        }
+        if let Some(alt_sub) = spec.alt_subdir {
+            let alt = root.join(alt_sub);
+            if alt.join("Cargo.toml").is_file() {
+                targets.push((spec, alt));
+                continue;
+            }
+        }
+        return Err(format!(
+            "{} has no {} (looked under {})",
+            ExternalTool::Devmap.env_root(),
+            spec.subdir,
+            root.display()
+        ));
+    }
+    Ok(targets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analysis_outcome_error(
+    rung: Option<InstallRung>,
+    source_used: Option<String>,
+    command: String,
+    stdout: String,
+    stderr: String,
+    exit_code: Option<i32>,
+    timed_out: bool,
+    was_cancelled: bool,
+    reason_kind: Option<IpcErrorKind>,
+    reason: Option<String>,
+) -> InstallOutcome {
+    InstallOutcome {
+        tool: ExternalTool::Devmap,
+        ok: false,
+        binary: None,
+        lookup: None,
+        version: None,
+        source_used,
+        command,
+        exit_code,
+        stdout,
+        stderr,
+        timed_out,
+        cancelled: was_cancelled,
+        reason,
+        reason_kind,
+        rung,
+    }
+}
+
+fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
+    let assessment = assess_ladder(ExternalTool::Devmap);
+    let rung = preferred
+        .filter(|r| !matches!(r, InstallRung::AlreadyOnPath))
+        .or_else(|| first_installable_rung(&assessment));
+
+    let Some(rung) = rung else {
+        let blocks: Vec<_> = assessment
+            .rungs
+            .iter()
+            .filter_map(|r| r.block.clone())
+            .collect();
+        return analysis_outcome_error(
+            None,
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            false,
+            cancelled(),
+            None,
+            Some(format!("no install rung available: {}", blocks.join("; "))),
+        );
+    };
+
+    if let Some(rs) = assessment.rungs.iter().find(|r| r.rung == rung) {
+        if !rs.available {
+            return analysis_outcome_error(
+                Some(rung),
+                None,
+                rs.command.clone().unwrap_or_default(),
+                String::new(),
+                String::new(),
+                None,
+                false,
+                false,
+                None,
+                rs.block.clone(),
+            );
+        }
+    }
+
+    let mut commands = Vec::new();
+    let mut all_stdout = String::new();
+    let mut all_stderr = String::new();
+    let mut skip_devmap = false;
+    let mut build_rung = rung;
+    let mut source_used: Option<String> = None;
+
+    if rung == InstallRung::PrebuiltRelease {
+        emit_progress(
+            ExternalTool::Devmap,
+            "installing 1/4: devmap (prebuilt release)…",
+            Some(InstallRung::PrebuiltRelease),
+        );
+        let prebuilt = install_prebuilt_rung(ExternalTool::Devmap);
+        if !prebuilt.ok {
+            return prebuilt;
+        }
+        commands.push(prebuilt.command);
+        skip_devmap = true;
+        build_rung = assessment
+            .rungs
+            .iter()
+            .find(|r| {
+                r.available
+                    && matches!(
+                        r.rung,
+                        InstallRung::ToolchainRemote | InstallRung::LocalCheckout
+                    )
+            })
+            .map(|r| r.rung)
+            .unwrap_or(InstallRung::ToolchainRemote);
+    }
+
+    let cargo = match process::find_external_tool("cargo") {
+        Some(c) => c,
+        None => {
+            return analysis_outcome_error(
+                Some(build_rung),
+                None,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                false,
+                None,
+                Some(if skip_devmap {
+                    "devmap prebuilt installed, but cargo is required to build dcstore, dcverify, and dcgrep".into()
+                } else {
+                    "cargo is not installed".into()
+                }),
+            );
+        }
+    };
+
+    let checkout_targets = if build_rung == InstallRung::LocalCheckout {
+        let root = match resolve_source_root(ExternalTool::Devmap) {
+            Ok(r) => r,
+            Err(reason) => {
+                return analysis_outcome_error(
+                    Some(build_rung),
+                    None,
+                    commands.join(" && "),
+                    all_stdout,
+                    all_stderr,
+                    None,
+                    false,
+                    cancelled(),
+                    None,
+                    Some(reason),
+                );
+            }
+        };
+        source_used = Some(root.display().to_string());
+        match analysis_checkout_targets(&root) {
+            Ok(targets) => Some(targets),
+            Err(reason) => {
+                return analysis_outcome_error(
+                    Some(build_rung),
+                    source_used,
+                    commands.join(" && "),
+                    all_stdout,
+                    all_stderr,
+                    None,
+                    false,
+                    cancelled(),
+                    None,
+                    Some(reason),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let work_dir = if build_rung != InstallRung::LocalCheckout {
+        match release::install_work_dir() {
+            Ok(dir) => Some(dir),
+            Err(reason) => {
+                return analysis_outcome_error(
+                    Some(build_rung),
+                    source_used,
+                    commands.join(" && "),
+                    all_stdout,
+                    all_stderr,
+                    None,
+                    false,
+                    false,
+                    None,
+                    Some(reason),
+                );
+            }
+        }
+    } else {
+        None
+    };
+
+    let total = DEVCOUNCIL_ANALYSIS_CRATES.len();
+    for (idx, spec) in DEVCOUNCIL_ANALYSIS_CRATES.iter().enumerate() {
+        if skip_devmap && spec.id == "devmap" {
+            continue;
+        }
+        if cancelled() {
+            return analysis_outcome_error(
+                Some(build_rung),
+                source_used,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                true,
+                None,
+                Some(format!("cancelled before {}", spec.id)),
+            );
+        }
+        emit_progress(
+            ExternalTool::Devmap,
+            &format!("installing {}/{total}: {}…", idx + 1, spec.id),
+            Some(build_rung),
+        );
+
+        let mut cmd = Command::new(&cargo);
+        let cmd_text = if let Some(targets) = &checkout_targets {
+            let crate_dir = &targets[idx].1;
+            let crate_path = crate_dir.display().to_string();
+            cmd.args(["install", "--path"]);
+            cmd.arg(&crate_path);
+            if let Some(bin) = spec.bin {
+                cmd.args(["--bin", bin]);
+            }
+            cmd.args(["--locked", "--force"]);
+            cmd.current_dir(crate_dir);
+            if let Some(bin) = spec.bin {
+                format!("cargo install --path {crate_path} --bin {bin} --locked --force")
+            } else {
+                format!("cargo install --path {crate_path} --locked --force")
+            }
+        } else {
+            let args = analysis_remote_args(spec);
+            cmd.args(&args);
+            if let Some(dir) = &work_dir {
+                cmd.current_dir(dir);
+            }
+            format!("cargo {}", args.join(" "))
+        };
+        commands.push(cmd_text);
+
+        let label = format!("install {}", spec.id);
+        match run_cancellable_install(&mut cmd, &label, ExternalTool::Devmap, Some(build_rung)) {
+            InstallRun::Cancelled { stdout, stderr } => {
+                if !stdout.is_empty() {
+                    all_stdout.push_str(&format!("=== {} ===\n{stdout}\n", spec.id));
+                }
+                if !stderr.is_empty() {
+                    all_stderr.push_str(&format!("=== {} ===\n{stderr}\n", spec.id));
+                }
+                return analysis_outcome_error(
+                    Some(build_rung),
+                    source_used,
+                    commands.join(" && "),
+                    all_stdout,
+                    all_stderr,
+                    None,
+                    false,
+                    true,
+                    None,
+                    Some("cancelled".into()),
+                );
+            }
+            InstallRun::Failed(err) => {
+                let was_timeout = process::is_run_timeout(err.message());
+                let kind = reason_kind_of(&err);
+                let failed_source = if let Some(targets) = &checkout_targets {
+                    let crate_dir = &targets[idx].1;
+                    if crate::repository_trust::refused(err.message()) {
+                        Some(
+                            git_cli::find_git_root(crate_dir)
+                                .unwrap_or_else(|| crate_dir.clone())
+                                .display()
+                                .to_string(),
+                        )
+                    } else {
+                        source_used
+                    }
+                } else {
+                    source_used
+                };
+                if !err.message().is_empty() {
+                    all_stderr.push_str(&format!("=== {} ===\n{}\n", spec.id, err.message()));
+                }
+                return analysis_outcome_error(
+                    Some(build_rung),
+                    failed_source,
+                    commands.join(" && "),
+                    all_stdout,
+                    all_stderr,
+                    None,
+                    was_timeout,
+                    cancelled(),
+                    kind,
+                    Some(err.into_message()),
+                );
+            }
+            InstallRun::Finished(run) => {
+                let stdout = bytes_to_string(run.stdout);
+                let stderr = bytes_to_string(run.stderr);
+                if !stdout.is_empty() {
+                    all_stdout.push_str(&format!("=== {} ===\n{stdout}\n", spec.id));
+                }
+                if !stderr.is_empty() {
+                    all_stderr.push_str(&format!("=== {} ===\n{stderr}\n", spec.id));
+                }
+                if !run.success {
+                    return analysis_outcome_error(
+                        Some(build_rung),
+                        source_used,
+                        commands.join(" && "),
+                        all_stdout,
+                        all_stderr,
+                        Some(run.status_code),
+                        false,
+                        false,
+                        None,
+                        Some(format!("{} install exited {}", spec.id, run.status_code)),
+                    );
+                }
+            }
+        }
+    }
+
+    tool_capability::invalidate_all();
+    let mut outcome = finish_ok(
+        ExternalTool::Devmap,
+        if skip_devmap {
+            InstallRung::PrebuiltRelease
+        } else {
+            build_rung
+        },
+        commands.join(" && "),
+        source_used,
+        all_stdout,
+        all_stderr,
+        Some(0),
+    );
+    let suite = components::suite_status();
+    let missing_details: Vec<String> = suite
+        .components
+        .iter()
+        .filter(|c| matches!(c.id.as_str(), "dcstore" | "dcverify" | "dcgrep") && !c.installed)
+        .map(|c| {
+            c.reason
+                .clone()
+                .unwrap_or_else(|| format!("{} is not installed", c.id))
+        })
+        .collect();
+    if !missing_details.is_empty() {
+        outcome.ok = false;
+        let joined = missing_details.join("; ");
+        outcome.reason = Some(match outcome.reason.take() {
+            Some(prev) => format!("{prev}; {joined}"),
+            None => joined,
+        });
+    }
+    outcome
 }
 
 fn finish_ok(
@@ -2837,5 +3318,50 @@ esac"#,
     fn public_urls_are_constants() {
         assert!(PUBLIC_DEVMAP_REPO.contains("DevCouncil"));
         assert!(PUBLIC_MANVI_REPO.contains("Manvi"));
+    }
+
+    #[test]
+    fn analysis_remote_args_pin_rev_and_explicit_bins() {
+        let rendered: Vec<(String, String)> = DEVCOUNCIL_ANALYSIS_CRATES
+            .iter()
+            .map(|spec| (spec.id.to_string(), analysis_remote_args(spec).join(" ")))
+            .collect();
+        assert_eq!(rendered.len(), 4);
+        for (id, cmd) in &rendered {
+            assert!(cmd.contains("--rev"), "{id}: {cmd}");
+            assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
+            assert!(cmd.contains("--locked"), "{id}: {cmd}");
+            assert!(cmd.contains("--force"), "{id}: {cmd}");
+        }
+        assert!(rendered[1].1.contains("--bin dcstore dc-store"));
+        assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
+        assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
+    }
+
+    #[test]
+    fn analysis_checkout_targets_require_all_four_crates() {
+        let tmp = TempDir::new().unwrap();
+        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep"] {
+            let dir = tmp.path().join(sub);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        }
+        let err = analysis_checkout_targets(tmp.path()).unwrap_err();
+        assert!(err.contains("rust/dc-store"), "{err}");
+
+        let store = tmp.path().join("rust/dc-store");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(store.join("Cargo.toml"), "[package]\nname=\"dc-store\"\n").unwrap();
+        let targets = analysis_checkout_targets(tmp.path()).unwrap();
+        assert_eq!(targets.len(), 4);
+    }
+
+    #[test]
+    fn analysis_preset_serde_roundtrip() {
+        let devmap: DevcouncilInstallPreset = serde_json::from_str("\"devmap\"").unwrap();
+        let analysis: DevcouncilInstallPreset = serde_json::from_str("\"analysis\"").unwrap();
+        assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
+        assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
+        assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
     }
 }

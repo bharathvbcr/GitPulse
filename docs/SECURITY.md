@@ -1,6 +1,6 @@
 # Waylode Security Model & Policy
 
-Waylode is a **local-first, zero-telemetry** developer desktop application.
+Waylode is a **local-first** developer desktop application (no analytics dependency added — full network audit pending).
 Repository and task state stay in local stores. Git remotes, GitHub operations,
 optional tool installation and configured agent providers can use the network.
 
@@ -47,8 +47,8 @@ flowchart TD
 
 ## 1. Core Security Guarantees
 
-### Zero Telemetry & No Remote Phoning Home
-- Waylode has no centralized backend or analytics tracking.
+### Telemetry Posture & Network Behavior
+- Waylode is local-first with no centralized backend and no analytics dependency added (a full network audit is pending).
 - Network-capable features run through user actions or explicitly enabled settings,
   including scheduled release checks, automatic task suggestions, and the
   default-on GitHub alert scan (Dependabot and code scanning via the local `gh`
@@ -547,8 +547,8 @@ flowchart TD
   side, existing files are never overwritten, and what is copied is logged by
   path, never by content.
 
-### Zero-Copy Worktree Pointers, Agent Bus & Build Cache Boundaries
-- **Cross-repository pointer validation**: Zero-copy DevMap pointers (`base_store_ref.json`) are accepted only when `resolve_git_common_dir` proves the linked worktree and `anchor_repo_root` share the exact canonical Git common directory and contain no `..` traversal components (`codeintel/worktree_overlay.rs`, `codeintel/mod.rs`). Crafted pointers targeting unrelated repositories or arbitrary SQLite databases fail closed.
+### Stacked Worktree Leases, Agent Bus & Build Cache Boundaries
+- **Cross-repository lease & legacy pointer validation**: Canonical `StackedStore` leases (`stack_lease.json` referencing a sealed `0444` `base.sqlite` snapshot and lazy `delta.sqlite`) are accepted only when `resolve_git_common_dir` and `same_registered_repo` prove the linked worktree and `source_repo_root` share the exact canonical Git common directory and contain no `..` traversal components (`codeintel/worktree_overlay.rs`, `codeintel/mod.rs`). Retired `base_store_ref.json` pointers are actively refused fail-closed by `refuse_legacy_base_store_ref` without auto-upgrading, and crafted leases targeting unrelated repositories or arbitrary SQLite databases fail closed.
 - **Managed lane directory reservation**: `.gitpulse/worktrees/` is reserved for Waylode-managed task-attempt lanes; manual UI, CLI, and MCP worktree creation inside that directory is refused (`refuse_gitpulse_lane_target`).
 - **Bounded, lock-serialized agent coordination bus**: `<git-common-dir>/gitpulse/lanes/` serializes reads and writes under `flock(2)` on `.bus.lock`, rejects absolute paths, `..` traversal segments, and NUL bytes (`sanitize_claim_paths`), and enforces hard caps on active lanes (64), claimed paths/symbols per lane (128), retained messages (256), message body bytes (16 KiB), and `waylode_worktree_radar` wire size (64 KiB, reporting `truncated: true` when cut).
 - **MCP write & Git mutation gates**: Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state. Mutating `waylode_worktree_*` tools (and legacy `gitpulse_worktree_*` aliases) require explicit repository trust (`repository_trust::require`), canonical path containment within the repository's worktree family, and Manvi policy-harness checks (`harness::guard_command`) on Git mutations.

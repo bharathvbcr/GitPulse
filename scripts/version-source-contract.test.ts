@@ -3,7 +3,7 @@ import { join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { appVersion } from "./app-version.mjs";
-import { collectVersions, defaultSources } from "./check-release-version.mjs";
+import { collectVersions, defaultSources, runVersionCheck } from "./check-release-version.mjs";
 
 /**
  * The app version has exactly one source: package.json, read through
@@ -256,5 +256,12 @@ describe("every discovered manifest carries package.json's version", () => {
           `${entry.label} = ${entry.version ?? `<unreadable${entry.error ? `: ${entry.error}` : ""}>`}`,
       );
     expect(drifted, `every manifest must carry ${VERSION}`).toEqual([]);
+  });
+
+  it("passes the full release version check including MSI version, bundle targets, and internal crate locks", () => {
+    const result = runVersionCheck({ sources: defaultSources(REPO_ROOT) });
+    expect(result.violations, result.violations.join("\n")).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(result.version).toBe(VERSION);
   });
 });

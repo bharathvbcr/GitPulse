@@ -29,7 +29,7 @@ pub const LEGACY_SCHEME: &str = "gitpulse://";
 /// What a well-formed `gitpulse://` URI addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A fixed server document: `gitpulse://server/<name>`.
+    /// A fixed server document: `waylode://server/<name>`.
     Server(String),
     /// One facet of one repository.
     Repo { facet: String, path: String },

@@ -1,8 +1,10 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import {
     X,
     ArrowRight,
+    Bell,
+    Download,
     FolderOpen,
     Compass,
     Check,
@@ -15,7 +17,16 @@
     Keyboard,
     Search,
   } from "@lucide/svelte";
+  import { isTauri } from "../../platform";
   import { productTour, TOUR_STEPS, type ProductTourStore } from "../../tools/productTour";
+  import {
+    cancelInstall,
+    onboardingStore,
+    refreshSuiteStatus,
+    refreshToolsStatus,
+    runInstall,
+    runInstallStack,
+  } from "../../tools/onboardingStore";
   import {
     AGENT_TOOL_HIGHLIGHTS,
     powerTips,
@@ -38,7 +49,14 @@
   import { VIEW_REGISTRY } from "../../views/viewRegistry";
   import type { ViewTab } from "../../repos/persist";
   import { isImeComposition } from "../../keyboard/imeGuard";
+  import type {
+    PermissionBadge,
+    SigningGuidance,
+    SystemPermissionsSnapshot,
+    SystemSettingsPane,
+  } from "../../desktop/permissions";
   import Logo from "../Logo.svelte";
+  import BrandMark from "../BrandMark.svelte";
 
   let {
     tour = productTour,
@@ -96,6 +114,39 @@
   let workspaceVisited = $state(false);
   let tasksVisited = $state(false);
   let tipsVisited = $state(false);
+  let permissionsSnapshot = $state<SystemPermissionsSnapshot | null>(null);
+  let permissionsLoading = $state(false);
+  let permissionsLoaded = $state(false);
+  let permissionsError = $state<string | null>(null);
+  let requestingNotifications = $state(false);
+  let signingSummary = $state<SigningGuidance | null>(null);
+  let notificationBadge = $state<PermissionBadge | null>(null);
+  let wasSettingsOpen = false;
+  let wasWizardOpen = false;
+  let toolsLoaded = $state(false);
+
+  const toolStatus = onboardingStore.status;
+  const suiteReport = onboardingStore.suite;
+  const wizardState = onboardingStore.wizard;
+  const installingTool = onboardingStore.installing;
+  const installProgress = onboardingStore.progressLine;
+  const stackState = onboardingStore.stackInstall;
+
+  const analysisComponents = $derived(
+    $suiteReport?.suite.components.filter((c) => ["devmap", "dcstore", "dcverify", "dcgrep"].includes(c.id)) ?? [],
+  );
+  const analysisReadyCount = $derived(analysisComponents.filter((c) => c.installed).length);
+  const devcouncilReady = $derived(
+    $suiteReport
+      ? analysisComponents.length === 4 && analysisReadyCount === 4
+      : Boolean($toolStatus?.devmap?.installed),
+  );
+  const manviReady = $derived(Boolean($toolStatus?.manvi?.installed));
+  const stackReady = $derived(devcouncilReady && manviReady);
+  const anyInstallable = $derived(
+    (!devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)) ||
+      (!manviReady && ($toolStatus?.manvi?.install_ready ?? true)),
+  );
 
   const step = $derived(TOUR_STEPS[$tour.step] ?? "welcome");
   const chapter = $derived(TOUR_CHAPTERS[step]);
@@ -118,7 +169,7 @@
           : step === "tasks"
             ? tasksOpen
             : step === "agents-setup"
-              ? agentsOpen
+              ? agentsOpen || stackReady
               : step === "permissions"
                 ? settingsVisited
                 : step === "tips" && tipsVisited,
@@ -128,6 +179,22 @@
   const surfaces = $derived(workspaceSurfaces($hostPlatform.os));
   const privacyCards = $derived(privacyLayers($hostPlatform.os));
   const tipCards = $derived(powerTips($hostPlatform.os));
+  const notifEntry = $derived(
+    permissionsSnapshot?.permissions.find((entry) => entry.id === "notifications") ?? null,
+  );
+  const isTranslocated = $derived(permissionsSnapshot?.bundle.translocated === true);
+  const showAllowNotifications = $derived(
+    $hostPlatform.os === "macos" && isTauri() && notifEntry?.can_request_in_app === true,
+  );
+  const showOpenSystemSettings = $derived(
+    $hostPlatform.os === "macos" &&
+      isTauri() &&
+      notifEntry !== null &&
+      (notifEntry.status === "denied" ||
+        notifEntry.status === "stale" ||
+        notifEntry.status === "not_granted"),
+  );
+  const targetSystemPane = $derived<SystemSettingsPane>("notifications");
   const checklist = $derived([
     { id: "repository", label: "Repository", done: !!repositoryPath },
     { id: "views", label: "Views", done: viewsVisited || (!!repositoryPath && repositoryVisible && step === "views") },
@@ -138,12 +205,89 @@
 
   onMount(() => tour.initialize());
   $effect(() => {
-    if (!$tour.open) return;
+    if (!$tour.open) {
+      wasSettingsOpen = settingsOpen;
+      return;
+    }
     if (step === "views" && repositoryPath && repositoryVisible) viewsVisited = true;
     if (fleetOpen || agentsOpen || terminalOpen) workspaceVisited = true;
     if (tasksOpen) tasksVisited = true;
     if (step === "permissions" && settingsOpen) settingsVisited = true;
+
+    const returnedFromSettings = wasSettingsOpen && !settingsOpen;
+    wasSettingsOpen = settingsOpen;
+    const returnedFromWizard = wasWizardOpen && !$wizardState.open;
+    wasWizardOpen = $wizardState.open;
+
+    if (step === "agents-setup" || step === "ready") {
+      untrack(() => {
+        if (!toolsLoaded || returnedFromSettings || returnedFromWizard) {
+          toolsLoaded = true;
+          void refreshToolsStatus();
+          void refreshSuiteStatus(repositoryPath);
+        }
+      });
+    }
+
+    if (step === "permissions") {
+      untrack(() => {
+        if (!permissionsLoaded || returnedFromSettings) {
+          void loadPermissionsSnapshot(returnedFromSettings);
+        }
+      });
+      const onFocus = () => {
+        void loadPermissionsSnapshot(true);
+      };
+      window.addEventListener("focus", onFocus);
+      return () => window.removeEventListener("focus", onFocus);
+    }
   });
+
+  async function loadPermissionsSnapshot(force = false) {
+    if (permissionsLoading || (permissionsLoaded && !force)) return;
+    permissionsLoading = true;
+    permissionsError = null;
+    try {
+      const mod = await import("../../desktop/permissions");
+      const snapshot = await mod.readSystemPermissions();
+      permissionsSnapshot = snapshot;
+      signingSummary = mod.signingGuidance(snapshot.bundle);
+      const notif = snapshot.permissions.find((entry) => entry.id === "notifications");
+      notificationBadge = notif ? mod.permissionBadge(notif.status, notif.required) : null;
+      permissionsLoaded = true;
+    } catch {
+      permissionsError = "Couldn't read live system permission status.";
+    } finally {
+      permissionsLoading = false;
+    }
+  }
+
+  async function allowNotificationsAction() {
+    if (requestingNotifications) return;
+    requestingNotifications = true;
+    actionError = null;
+    try {
+      const { nativeNotificationStatus } = await import("../../workbench/client");
+      await nativeNotificationStatus(true);
+      await loadPermissionsSnapshot(true);
+    } catch (error) {
+      actionError =
+        error instanceof Error ? error.message : "Couldn't request notification access.";
+    } finally {
+      requestingNotifications = false;
+    }
+  }
+
+  async function openSystemSettingsAction() {
+    actionError = null;
+    try {
+      const mod = await import("../../desktop/permissions");
+      await mod.openSystemSettingsPane(targetSystemPane);
+    } catch (error) {
+      actionError =
+        error instanceof Error ? error.message : "Couldn't open System Settings.";
+    }
+  }
 
   function guide(node: HTMLElement) {
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -294,9 +438,11 @@
           {@const meta = TOUR_CHAPTERS[stepId]}
           <button
             type="button"
-            class="tour-pill"
-            class:tour-pill-done={index < $tour.step}
-            class:tour-pill-current={index === $tour.step}
+            class="h-1.5 flex-1 rounded-full cursor-pointer transition-colors {index === $tour.step
+              ? 'bg-accent'
+              : index < $tour.step
+                ? 'bg-accent/60 hover:bg-accent/80'
+                : 'bg-border hover:bg-textMuted/40'}"
             aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}
             aria-current={index === $tour.step ? "step" : undefined}
             title={`${index + 1}. ${meta.shortLabel}`}
@@ -454,7 +600,7 @@
           </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onTasks}>Open Tasks</button>
-            <button type="button" class="gp-btn" onclick={leaveForTools}>Set up optional tools</button>
+            <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
           </div>
           {#if tasksOpen}
             <p role="status" class="tour-success">
@@ -469,25 +615,151 @@
             Waylode works out of the box and pairs with bundled MCP tools plus optional native CLIs when you want
             deeper automation.
           </p>
+          <div class="tour-tile space-y-2" data-testid="tour-tools-install">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
+              <div class="flex items-center gap-1.5">
+                {#if $suiteReport}
+                  <span class="gp-chip text-[10px]" data-tone={devcouncilReady ? "ok" : "warn"}>
+                    DevCouncil {analysisReadyCount}/4
+                  </span>
+                {:else if $toolStatus}
+                  <span class="gp-chip text-[10px]" data-tone={devcouncilReady ? "ok" : "warn"}>
+                    devmap {devcouncilReady ? "Ready" : "Missing"}
+                  </span>
+                {/if}
+                {#if $toolStatus}
+                  <span class="gp-chip text-[10px]" data-tone={manviReady ? "ok" : "warn"}>
+                    manvi {manviReady ? "Ready" : "Missing"}
+                  </span>
+                {/if}
+              </div>
+            </div>
+            {#if $installingTool !== null}
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs text-textPrimary">
+                  {$stackState.currentLabel ?? `Installing ${$installingTool}…`}
+                </span>
+                <button type="button" class="gp-btn" onclick={() => void cancelInstall()}>Cancel</button>
+              </div>
+              {#if $installProgress}
+                <p class="font-mono text-[11px] text-textMuted truncate">{$installProgress}</p>
+              {/if}
+            {:else if stackReady}
+              <p role="status" class="tour-success text-xs">
+                <Check size={15} /> DevCouncil and Manvi are installed and ready.
+              </p>
+            {:else}
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="gp-btn gp-btn-primary"
+                  disabled={!anyInstallable}
+                  onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
+                >
+                  <Download size={14} /> Install DevCouncil &amp; Manvi
+                </button>
+                <button type="button" class="gp-btn" onclick={onTools}>Set up optional tools</button>
+              </div>
+            {/if}
+            {#if $stackState.failed}
+              <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
+            {/if}
+          </div>
           <div class="space-y-2">
             {#each AGENT_TOOL_HIGHLIGHTS as tool (tool.id)}
+              {@const isDevcouncil = tool.id === "devmap"}
+              {@const isManvi = tool.id === "manvi"}
+              {@const isReady = isDevcouncil ? devcouncilReady : isManvi ? manviReady : false}
+              {@const canInstallSingle = isDevcouncil
+                ? !devcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
+                : isManvi
+                  ? !manviReady && ($toolStatus?.manvi?.install_ready ?? true)
+                  : false}
+              {@const blockedSingle =
+                $toolStatus &&
+                ((isDevcouncil && !devcouncilReady && !$toolStatus.devmap.install_ready) ||
+                  (isManvi && !manviReady && !$toolStatus.manvi.install_ready))}
               <div class="tour-tile">
                 <div class="flex items-center justify-between gap-2">
-                  <span class="text-xs font-semibold text-textPrimary">{tool.name}</span>
-                  <span class="gp-chip">{tool.badge}</span>
+                  <span class="text-xs font-semibold text-textPrimary flex items-center gap-1.5">
+                    {#if isManvi}
+                      <BrandMark mark="manvi" size={13} class="shrink-0" />
+                    {/if}
+                    <span>{tool.name}</span>
+                  </span>
+                  <div class="flex items-center gap-1.5">
+                    <span class="gp-chip" data-tone={(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "ok" : "warn") : undefined}>
+                      {(isDevcouncil || isManvi) && $toolStatus ? (isReady ? "Ready" : "Not installed") : tool.badge}
+                    </span>
+                    {#if (isDevcouncil || isManvi) && !isReady}
+                      <button
+                        type="button"
+                        class="gp-btn"
+                        data-size="sm"
+                        disabled={$installingTool !== null || !canInstallSingle}
+                        onclick={() => void (isDevcouncil ? runInstall("devmap", null, "analysis") : runInstall("manvi"))}
+                      >
+                        Install
+                      </button>
+                    {/if}
+                  </div>
                 </div>
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
+                {#if blockedSingle}
+                  <p class="text-[11px] text-warn mt-1">
+                    {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
+                  </p>
+                {/if}
               </div>
             {/each}
           </div>
           <div class="flex flex-wrap gap-2">
-            <button type="button" class="gp-btn" onclick={leaveForTools}>Set up optional tools</button>
+            <button type="button" class="gp-btn" onclick={onTools}>Advanced setup…</button>
             <button type="button" class="gp-btn" onclick={openAgentSettingsPanel}>
               <Bot size={14} /> Open Agent Settings
             </button>
           </div>
         {:else if step === "permissions"}
           <p>{repositoryAccessGuidance($hostPlatform.os)}</p>
+          <div class="tour-tile space-y-2" data-testid="tour-live-permissions">
+            {#if permissionsLoading && !permissionsSnapshot}
+              <p class="text-xs text-textMuted">Checking live bundle signing and notification status…</p>
+            {:else if permissionsSnapshot}
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-xs font-semibold text-textPrimary">App signing &amp; location</span>
+                {#if signingSummary}
+                  <span class="gp-chip" data-tone={isTranslocated ? "warn" : signingSummary.tone === "muted" ? undefined : signingSummary.tone}>
+                    {isTranslocated ? "Translocated" : signingSummary.label}
+                  </span>
+                {/if}
+              </div>
+              {#if isTranslocated}
+                <p class="text-xs text-warn leading-snug">
+                  Running from a translocated DMG path — move Waylode.app to /Applications so system permissions persist.
+                </p>
+              {:else if permissionsSnapshot.bundle.signing_kind === "adhoc" || permissionsSnapshot.bundle.signing_kind === "unsigned"}
+                <p class="text-xs text-textMuted leading-snug">{signingSummary?.persistenceNote}</p>
+              {:else if permissionsSnapshot.bundle.is_bundled}
+                <p class="text-xs text-textMuted leading-snug">{signingSummary?.locationNote}</p>
+              {:else}
+                <p class="text-xs text-textMuted leading-snug">{permissionsSnapshot.bundle.signing_detail}</p>
+              {/if}
+              {#if notifEntry}
+                <div class="flex items-center justify-between gap-2 pt-1">
+                  <span class="text-xs font-semibold text-textPrimary">Notifications</span>
+                  {#if notificationBadge}
+                    <span class="gp-chip" data-tone={notificationBadge.tone === "muted" ? undefined : notificationBadge.tone}>
+                      {notificationBadge.label}
+                    </span>
+                  {/if}
+                </div>
+                <p class="text-xs text-textMuted leading-snug">{notifEntry.summary}</p>
+              {/if}
+            {:else if permissionsError}
+              <p class="text-xs text-textMuted">{permissionsError}</p>
+            {/if}
+          </div>
           <div class="space-y-2">
             {#each privacyCards as layer (layer.id)}
               <div class="tour-tile">
@@ -501,9 +773,15 @@
           </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="gp-btn" onclick={onSettings}>Open Settings</button>
-            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>
-              <ShieldCheck size={14} /> Open Privacy &amp; Permissions
-            </button>
+            <button type="button" class="gp-btn" onclick={openPermissionsPanel}>Open Privacy &amp; Permissions</button>
+            {#if showAllowNotifications}
+              <button type="button" class="gp-btn" disabled={requestingNotifications} onclick={() => void allowNotificationsAction()}>
+                <Bell size={14} /> {requestingNotifications ? "Requesting…" : "Allow Notifications"}
+              </button>
+            {/if}
+            {#if showOpenSystemSettings}
+              <button type="button" class="gp-btn" onclick={() => void openSystemSettingsAction()}>Open System Settings</button>
+            {/if}
           </div>
           {#if settingsVisited}
             <p role="status" class="tour-success">
@@ -591,7 +869,7 @@
         </div>
       {/if}
 
-      <footer class="flex items-center justify-between gap-3 pt-3 border-t border-border shrink-0">
+      <footer class="flex items-center justify-between gap-3 pt-3 shrink-0">
         <button type="button" class="gp-btn" onclick={() => tour.dismiss()}>Later</button>
         <div class="flex gap-2">
           <button type="button" class="gp-btn" disabled={$tour.step === 0} onclick={() => move(false)}>Back</button>
@@ -614,10 +892,6 @@
   .tour-card { width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 32px); overflow: hidden; padding: 24px; display: flex; flex-direction: column; gap: 14px; pointer-events: auto; }
   .tour-coach { position: absolute; width: min(400px, calc(100vw - 32px)); padding: 20px; }
   .tour-spotlight { position: fixed; border: 2px solid var(--color-accent); border-radius: var(--gp-r-md); box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-accent) 15%, transparent); pointer-events: none; }
-  .tour-pill { flex: 1; height: 6px; border-radius: 9999px; background: var(--color-border); transition: background-color var(--gp-dur-fast) var(--gp-ease-effect), opacity var(--gp-dur-fast) var(--gp-ease-effect); cursor: pointer; }
-  .tour-pill:hover { opacity: 0.85; }
-  .tour-pill-done { background: color-mix(in srgb, var(--color-accent) 60%, transparent); }
-  .tour-pill-current { background: var(--color-accent); }
   .tour-tile { border: 1px solid var(--color-edge); background: color-mix(in srgb, var(--color-surfaceHover) 45%, transparent); border-radius: var(--gp-r-md); padding: 10px 12px; }
   .tour-success { display: flex; align-items: flex-start; gap: 8px; color: var(--color-textPrimary); }
   .tour-success :global(svg) { flex-shrink: 0; margin-top: 3px; color: var(--color-accent); }

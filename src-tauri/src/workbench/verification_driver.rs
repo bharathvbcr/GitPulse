@@ -836,9 +836,9 @@ pub(crate) fn judge_candidate(
     if !super::is_record_id(task_id) {
         return Err("The wave did not name a task to verify.".into());
     }
-    let path = host.profile_path().map_err(|error| error.message)?;
-    let store = Store::open(&path)
-        .map_err(|error| format!("The task store could not be opened: {error}"))?;
+    let store = host
+        .open_writable_upgraded()
+        .map_err(|error| format!("The task store could not be opened: {}", error.message))?;
     let card = intake::get_item(&store, task_id).map_err(|error| error.message)?;
     if card.is_none() {
         return Err("The task does not exist.".into());
@@ -1126,7 +1126,20 @@ pub(crate) fn driver_store(
     }
     if held.is_none() {
         let identity = current?;
-        *held = Store::open(path?).ok().map(|store| (store, identity));
+        let path = path?;
+        match Store::open_existing(&path) {
+            Ok(mut store) => {
+                store.refuse_workbench_upgrades();
+                *held = Some((store, identity));
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "workbench",
+                    "verification driver could not open profile {}: {error}",
+                    path.display()
+                );
+            }
+        }
     }
     held.as_ref().map(|(store, _)| store)
 }
@@ -1141,10 +1154,26 @@ pub(crate) fn install(host: WorkbenchState) {
         // board's reads must not queue behind that.
         let mut own: Option<(Store, FileId)> = None;
         while host.check_open().is_ok() {
-            if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
-                let report = driver.sweep(open, &backend);
-                if report != Report::default() {
-                    log::info!(target: "workbench", "verification driver: {report:?}");
+            match host.ensure_existing_profile_upgraded() {
+                Ok(true) => {
+                    if let Some(open) = driver_store(host.profile_path().ok(), &mut own) {
+                        let report = driver.sweep(open, &backend);
+                        if report != Report::default() {
+                            log::info!(target: "workbench", "verification driver: {report:?}");
+                        }
+                    }
+                }
+                Ok(false) => {
+                    own = None;
+                }
+                Err(error) => {
+                    own = None;
+                    log::warn!(
+                        target: "workbench",
+                        "verification driver waiting on profile gate: {}: {}",
+                        error.code,
+                        error.message
+                    );
                 }
             }
             std::thread::sleep(SWEEP_PERIOD);

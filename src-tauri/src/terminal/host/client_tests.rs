@@ -198,6 +198,7 @@ fn serve(
                             ending: false,
                             parent_session_id: None,
                             title: None,
+                            name: None,
                             quiet_ms: None,
                             protected: false,
                         })
@@ -596,4 +597,124 @@ fn a_probe_from_a_later_protocol_records_what_the_older_host_still_holds() {
     // and the earlier record is replaced by the empty one.
     client.inner.probe_other_protocols_for(4);
     assert!(client.legacy_hosts().is_empty());
+}
+
+#[test]
+fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
+    use crate::terminal::host::legacy::LegacyStatus;
+
+    let legacy_dir = tempfile::Builder::new()
+        .prefix("lg")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let sock_path = legacy_dir.path().join(crate::terminal::host::socket_name(4));
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let saw_wrong_protocol = Arc::new(AtomicBool::new(false));
+    let stop_srv = stop.clone();
+    let wrong_srv = saw_wrong_protocol.clone();
+
+    let server = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            let _ = stream.set_nonblocking(false);
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            while let Ok(Some((header, _))) = read_frame(&mut reader) {
+                let Ok(Envelope { id, request }) = decode::<Envelope>(&header) else {
+                    break;
+                };
+                match request {
+                    Request::Hello { protocol, .. } => {
+                        if protocol != 4 {
+                            wrong_srv.store(true, Ordering::Release);
+                            let reply = HostFrame::Reply {
+                                id,
+                                ok: None,
+                                error: Some(format!(
+                                    "protocol mismatch: expected 4, got {protocol}"
+                                )),
+                            };
+                            let _ = write_frame(&mut stream, &reply, &[]);
+                            break;
+                        }
+                        let reply = HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(Hello {
+                                    protocol: 4,
+                                    build: "0.1.9-legacy".to_owned(),
+                                    pid: std::process::id(),
+                                    sessions: 1,
+                                })
+                                .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = write_frame(&mut stream, &reply, &[]);
+                    }
+                    Request::List => {
+                        let reply = HostFrame::Reply {
+                            id,
+                            ok: Some(
+                                serde_json::to_value(vec![TerminalListing {
+                                    id: "legacy-v4-term".to_owned(),
+                                    shell: "/bin/zsh".to_owned(),
+                                    cwd: "/tmp".to_owned(),
+                                    repo: "/tmp".to_owned(),
+                                    launcher: None,
+                                    run_id: None,
+                                    detached: false,
+                                    ending: false,
+                                    parent_session_id: None,
+                                    title: None,
+                                    name: None,
+                                    quiet_ms: None,
+                                    protected: false,
+                                }])
+                                .unwrap(),
+                            ),
+                            error: None,
+                        };
+                        let _ = write_frame(&mut stream, &reply, &[]);
+                    }
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let own_dir = tempfile::Builder::new()
+        .prefix("wn")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let cfg = HostConfig {
+        dir: own_dir.path().to_path_buf(),
+        binary: Some(PathBuf::from("/nonexistent/waylode-ptyd")),
+        idle_exit: None,
+        log_dir: None,
+    };
+    let client = HostClient::new(cfg);
+    let mut reports = Vec::new();
+    client
+        .inner
+        .probe_legacy_dir_for(legacy_dir.path(), PROTOCOL, &mut reports);
+
+    stop.store(true, Ordering::Release);
+    let _ = server.join();
+
+    assert!(
+        !saw_wrong_protocol.load(Ordering::Acquire),
+        "probe_legacy_dir_for must send socket protocol 4, not current PROTOCOL"
+    );
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    assert_eq!(reports[0].protocol, 4);
+    let LegacyStatus::Listed { sessions, .. } = &reports[0].status else {
+        panic!("expected Listed status, got {:?}", reports[0].status);
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].id, "legacy-v4-term");
 }

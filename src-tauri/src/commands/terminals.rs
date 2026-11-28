@@ -526,6 +526,26 @@ pub async fn cmd_terminal_run(
     off_thread(move || crate::terminal::run_terminal(&repo_path, &args, timeout_secs)).await
 }
 
+/// Reads repository stack, manifest scripts, live Git state, and code map
+/// status for the proactive dock Console.
+#[tauri::command(async)]
+pub async fn cmd_terminal_console_context(
+    repo_path: String,
+) -> Result<crate::terminal::console_context::ConsoleContext, IpcError> {
+    off_thread(move || crate::terminal::console_context::collect_console_context(&repo_path)).await
+}
+
+/// Evaluates the Manvi command policy for a candidate Console argv without
+/// writing any ledger row. Returns `None` for non-git commands.
+#[tauri::command(async)]
+pub async fn cmd_terminal_policy_preview(
+    repo_path: String,
+    args: Vec<String>,
+) -> Result<Option<crate::harness::PolicyVerdict>, IpcError> {
+    off_thread(move || crate::terminal::console_context::preview_terminal_policy(&repo_path, &args))
+        .await
+}
+
 /// Runs one model-authored health or coverage command through the app's
 /// purpose-specific allowlist and the MANVI command gate.
 ///
@@ -715,4 +735,33 @@ pub async fn cmd_terminal_set_title(
         Ok(changed)
     })
     .await
+}
+
+/// Grants an existing user-opened terminal session to a live parent session so
+/// the parent agent can inspect, wait on, or send follow-up tasks to it.
+#[tauri::command]
+pub async fn cmd_terminal_grant_to_parent(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: String,
+    session_id: String,
+    parent_session_id: String,
+    alias: Option<String>,
+) -> Result<(), String> {
+    let sessions = state.inner().clone();
+    tokio::task::spawn_blocking(move || {
+        crate::repository_trust::require(std::path::Path::new(&repo_path))
+            .map_err(|e| e.into_message())?;
+        let canonical_repo = std::fs::canonicalize(&repo_path)
+            .unwrap_or_else(|_| std::path::PathBuf::from(&repo_path))
+            .to_string_lossy()
+            .into_owned();
+        sessions.orchestration().grant_session_to_parent(
+            &session_id,
+            &parent_session_id,
+            &canonical_repo,
+            alias.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

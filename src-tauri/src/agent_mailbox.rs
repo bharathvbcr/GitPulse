@@ -79,11 +79,11 @@ const PAUSED_AT_HOP_LIMIT: &str =
 /// Hook processes waiting on one session.
 pub(crate) const MAX_WAITERS_PER_SESSION: usize = 2;
 /// Guaranteed minimum places reserved for GitPulse-hosted terminal sessions.
-pub(crate) const MAX_WAITERS_HOSTED: usize = 48;
+pub(crate) const MAX_WAITERS_HOSTED: usize = 96;
 /// Maximum places external sessions may occupy across the machine.
-pub(crate) const MAX_WAITERS_EXTERNAL: usize = 16;
+pub(crate) const MAX_WAITERS_EXTERNAL: usize = 32;
 /// Hook processes waiting on any session (`MAX_WAITERS_HOSTED + MAX_WAITERS_EXTERNAL`).
-pub(crate) const MAX_WAITERS_TOTAL: usize = 64;
+pub(crate) const MAX_WAITERS_TOTAL: usize = 128;
 /// Maximum consecutive Antigravity `PostInvocation` / `Stop` auto-continuations
 /// allowed within a single user turn.
 pub(crate) const MAX_CONTINUATIONS: u32 = 3;
@@ -362,6 +362,28 @@ pub(crate) enum EnvelopeProvenance {
         #[serde(default)]
         repo_root: String,
     },
+    /// Cross-teammate Cloud A2A envelope received over Waylode Labs relay.
+    /// Never promotable to `HumanConfirmed` or `SystemSteward`.
+    TeammatePeerAgent {
+        msg_id: String,
+        space_id: String,
+        from_member: String,
+        from_device: String,
+        from_peer: String,
+        provider: String,
+        #[serde(default)]
+        branch: String,
+        #[serde(default)]
+        thread_key: String,
+        hop: u32,
+        max_hops: u32,
+        #[serde(default)]
+        handoff_id: String,
+        #[serde(default)]
+        allow_auto_wake: bool,
+        #[serde(default)]
+        repo_root: String,
+    },
     SystemSteward {
         msg_id: String,
         model: String,
@@ -385,6 +407,12 @@ impl EnvelopeProvenance {
         match self {
             Self::HumanConfirmed => true,
             Self::PeerAgent { hop, max_hops, .. } => hop < max_hops,
+            Self::TeammatePeerAgent {
+                allow_auto_wake,
+                hop,
+                max_hops,
+                ..
+            } => *allow_auto_wake && hop < max_hops,
             Self::SystemSteward { .. } => false,
         }
     }
@@ -546,7 +574,11 @@ pub(crate) enum Wait {
 }
 
 /// The outcome of waiting for a message with provenance.
+///
+/// The envelope is large (the teammate variant carries a space, a member and a device), but this
+/// is returned once per hook run and never stored, so boxing it would only add a call-site `*`.
 #[derive(Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum EnvelopeWait {
     Message(ClaimedEnvelope),
     TimedOut,
@@ -1402,8 +1434,10 @@ impl Mailbox {
         }
         let mut pending = 0usize;
         let mut peer_pending = 0usize;
-        let counts_as_peer =
-            matches!(provenance, EnvelopeProvenance::PeerAgent { .. }) && !overflow_notice;
+        let counts_as_peer = matches!(
+            provenance,
+            EnvelopeProvenance::PeerAgent { .. } | EnvelopeProvenance::TeammatePeerAgent { .. }
+        ) && !overflow_notice;
         let steward_repo = match &provenance {
             EnvelopeProvenance::SystemSteward { repo_root, .. } => Some(repo_root.as_str()),
             _ => None,
@@ -1434,7 +1468,8 @@ impl Mailbox {
                 if let Some((_, _, id)) = parse_message_name(name) {
                     if matches!(
                         self.read_provenance(&key, id),
-                        Ok(ref held @ EnvelopeProvenance::PeerAgent { .. })
+                        Ok(ref held @ (EnvelopeProvenance::PeerAgent { .. }
+                            | EnvelopeProvenance::TeammatePeerAgent { .. }))
                             if !is_overflow_notice(id, held)
                     ) {
                         peer_pending += 1;
@@ -1497,6 +1532,11 @@ impl Mailbox {
                 repo_root,
                 max_hops,
                 ..
+            }
+            | EnvelopeProvenance::TeammatePeerAgent {
+                repo_root,
+                max_hops,
+                ..
             } => (repo_root.clone(), *max_hops),
             _ => {
                 return self
@@ -1510,8 +1550,8 @@ impl Mailbox {
         }
         let for_peer = session.to_ascii_lowercase();
         let notice_text = format!(
-            "More peer messages are waiting on the GitPulse agent bus for this session in {repo_root}. \
-             Call gitpulse_agent_inbox with repo_path={repo_root} and for_peer={for_peer} to read them; \
+            "More peer messages are waiting on the Waylode agent bus for this session in {repo_root}. \
+             Call waylode_agent_inbox with repo_path={repo_root} and for_peer={for_peer} to read them; \
              pass ack=true to mark what it reads as read, or page with next_since_seq (as since_seq) and mailbox_cursor_ms (as since_mailbox_ms)."
         );
         let notice_id = overflow_notice_id(&repo_root);
@@ -1849,6 +1889,60 @@ impl Mailbox {
         Ok(!self
             .peek_named(session, 1, now, EnvelopeProvenance::can_wake)?
             .is_empty())
+    }
+
+    /// Checks whether at least one unread pending envelope for `session` satisfies
+    /// `accept` after provenance authentication, without claiming any envelope. Production asks
+    /// [`Self::has_pending`], which is [`EnvelopeProvenance::can_wake`]; this is the same
+    /// question with the answer supplied, which the tests use to hold the two to one answer.
+    #[cfg(test)]
+    pub(crate) fn has_pending_matching<F>(
+        &self,
+        session: &str,
+        now: SystemTime,
+        accept: F,
+    ) -> Result<bool, MailboxError>
+    where
+        F: Fn(&EnvelopeProvenance) -> bool,
+    {
+        let key = session_key(session)?;
+        let dir = self.root.join(&key);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(_) => private_dir(&dir)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(io("could not look at the session's mailbox", &e)),
+        }
+        let _session_lock = self.lock_session(&key)?;
+        self.expire_session(&key, &dir, now);
+        let mut pending: Vec<String> = regular_files(&dir)
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("p-") && parse_message_name(name).is_some())
+            .collect();
+        pending.sort();
+        for name in pending {
+            let Some((_, _, id)) = parse_message_name(&name) else {
+                continue;
+            };
+            match (
+                read_message(&dir.join(&name)),
+                self.read_provenance(&key, id),
+            ) {
+                (Ok(text), Ok(provenance)) => {
+                    let (provenance, _) = self.authenticate_provenance(&key, id, &text, provenance);
+                    if accept(&provenance) {
+                        return Ok(true);
+                    }
+                }
+                (Err(error), _) | (_, Err(error)) => {
+                    log::warn!(
+                        target: "mailbox",
+                        "skipped an unreadable pending envelope during match check: {error}"
+                    );
+                }
+            }
+        }
+        Ok(false)
     }
 
     fn read_u64_counter(&self, subdir: &str, session_uuid: &str) -> Result<u64, MailboxError> {
