@@ -328,11 +328,18 @@ fn check_session_id(sid: &str) -> Result<(), RunnerRefusal> {
 
 /// The remote command of a session's first tab: attaches to the tmux session or
 /// creates it, running `start.sh`. Only `start` uses it: a command that can
-/// create a session can also run the agent again.
+/// create a session can also run the agent again. It is one tmux invocation on
+/// the runner's own socket that first starts the server and sets
+/// [`wire::TMUX_OPTIONS`], so they apply whether the server is new or not.
 pub fn attach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> {
     check_session_id(sid)?;
+    let mut prelude = String::new();
+    for word in wire::tmux_server_prelude() {
+        prelude.push_str(&if word == ";" { sh_quote(";")? } else { word });
+        prelude.push(' ');
+    }
     Ok(format!(
-        "{} -L {} new-session -A -s {} {} {}",
+        "{} -L {} {prelude}new-session -A -s {} {} {}",
         sh_quote(tmux)?,
         wire::TMUX_SOCKET,
         sh_quote(&wire::tmux_session(sid))?,
@@ -1056,7 +1063,10 @@ mod tests {
         let command = attach_command("/opt/homebrew/bin/tmux", "0123456789abcdef").unwrap();
         assert_eq!(
             command,
-            "'/opt/homebrew/bin/tmux' -L waylode new-session -A -s 'wl-0123456789abcdef' '/bin/sh' \
+            "'/opt/homebrew/bin/tmux' -L waylode start-server ';' \
+             set-option -sq extended-keys on ';' set-option -sq focus-events on ';' \
+             set-option -sq set-clipboard on ';' set-option -gq allow-passthrough on ';' \
+             new-session -A -s 'wl-0123456789abcdef' '/bin/sh' \
              '.waylode-runner/sessions/0123456789abcdef/start.sh'"
         );
         assert!(attach_command("/opt/tmux; rm -rf ~", "0123456789abcdef")

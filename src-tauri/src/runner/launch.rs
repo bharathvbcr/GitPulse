@@ -346,6 +346,38 @@ mod tests {
         assert!(start_script(&tools(), SID, "claude", &["a\0b".to_string()], false).is_err());
     }
 
+    /// T-39: every option goes to the runner's own tmux server (`-L waylode`),
+    /// in the same invocation that starts or finds that server, so it applies
+    /// whether the server is new or already running, and the person's default
+    /// tmux server is never addressed. Written with the literal text, not the
+    /// constants, so a changed spelling shows up here.
+    #[test]
+    fn runner_tmux_options_are_set_on_its_own_socket() {
+        let first = crate::runner::ssh::attach_command("/usr/bin/tmux", SID).unwrap();
+        assert_eq!(
+            first,
+            "'/usr/bin/tmux' -L waylode start-server ';' \
+             set-option -sq extended-keys on ';' \
+             set-option -sq focus-events on ';' \
+             set-option -sq set-clipboard on ';' \
+             set-option -gq allow-passthrough on ';' \
+             new-session -A -s 'wl-0123456789abcdef' '/bin/sh' \
+             '.waylode-runner/sessions/0123456789abcdef/start.sh'"
+        );
+        // One tmux invocation, and it names the runner's socket before any
+        // command: nothing in it can reach the default server.
+        let words: Vec<&str> = first.split(' ').collect();
+        assert_eq!(words.iter().filter(|w| w.contains("tmux")).count(), 1);
+        assert_eq!(words[1..3], ["-L", "waylode"]);
+        assert_eq!(words.iter().filter(|w| **w == "-L").count(), 1);
+        // The later tabs only attach: no option, no server start.
+        let later = crate::runner::ssh::reattach_command("/usr/bin/tmux", SID).unwrap();
+        assert_eq!(
+            later,
+            "'/usr/bin/tmux' -L waylode attach-session -t 'wl-0123456789abcdef'"
+        );
+    }
+
     #[test]
     fn the_stripped_env_names_the_session_token() {
         assert!(STRIPPED_ENV.contains(&"GITPULSE_SESSION_TOKEN"));

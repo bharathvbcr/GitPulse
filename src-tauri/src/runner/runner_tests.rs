@@ -1866,6 +1866,48 @@ fn the_tab_a_reconnect_opens_cannot_run_the_agent_again() {
     assert!(ran.exists(), "the first tab's command runs the agent");
 }
 
+/// T-39 through the fake ssh and tmux: the first tab's command sends the
+/// option commands to the runner's socket, and to no other.
+#[test]
+fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let sid = w.start(repo.path(), &runner, &Recorder::new()).unwrap();
+    let tools = w.registry().runners[0].tools.clone().unwrap();
+    let env = SshEnv {
+        ssh: w.root().join("ssh"),
+        config_file: None,
+        known_hosts_file: None,
+        control_dir: None,
+    };
+    let remote = super::ssh::attach_command(&tools.tmux, &sid).unwrap();
+    let argv = super::ssh::batch_argv(&env, "mini", &remote).unwrap();
+    let out = Command::new(&env.ssh).args(argv).output_locked().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let log = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "waylode\tstart-server",
+            "waylode\tset-option -sq extended-keys on",
+            "waylode\tset-option -sq focus-events on",
+            "waylode\tset-option -sq set-clipboard on",
+            "waylode\tset-option -gq allow-passthrough on",
+        ]
+    );
+    // Running it again, as a start does against a server that already runs,
+    // sets them again.
+    let again = Command::new(&env.ssh)
+        .args(super::ssh::batch_argv(&env, "mini", &remote).unwrap())
+        .output_locked()
+        .unwrap();
+    assert!(again.status.success());
+    let log = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap();
+    assert_eq!(log.lines().count(), 10, "{log}");
+}
+
 #[test]
 fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
     // A limit no bundle fits under, in place of building one over 64 MiB.

@@ -15,9 +15,23 @@ if [ "$1" = "-V" ]; then
   echo "tmux 3.4"
   exit 0
 fi
+sock=''
 if [ "$1" = "-L" ]; then
+  sock=$2
   shift 2
 fi
+# The leading commands of a list (`start-server ; set-option ... ; new-session`)
+# are logged with the socket they were sent to, one line each, and the list
+# goes on with its last command.
+while [ "$1" = start-server ] || [ "$1" = set-option ]; do
+  seg=''
+  while [ $# -gt 0 ] && [ "$1" != ";" ]; do
+    seg="$seg $1"
+    shift
+  done
+  printf '%s\t%s\n' "$sock" "${seg# }" >> "$state/commands.log"
+  [ "$1" = ";" ] && shift
+done
 cmd=$1
 shift
 

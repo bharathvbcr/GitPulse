@@ -54,6 +54,81 @@ pub const TMUX_SOCKET: &str = "waylode";
 /// A session's tmux name is `<prefix><sid>`.
 pub const TMUX_SESSION_PREFIX: &str = "wl-";
 
+/// One option set on the runner's own tmux server.
+pub struct TmuxOption {
+    /// `s` for a server option, `g` for a global window or pane option.
+    pub scope: char,
+    pub name: &'static str,
+    pub value: &'static str,
+    /// The first tmux release that knows the option, from tmux's `CHANGES`
+    /// file: `extended-keys` 3.2, `allow-passthrough` 3.3, `set-clipboard` as
+    /// a three-state option 2.6. `focus-events` is `None`: `CHANGES` never
+    /// mentions it, but the OpenBSD 5.6 and 6.0 manuals document it, both far
+    /// older than the probe's tmux 3.0 floor, so every runner that passes the
+    /// probe has it.
+    pub since: Option<(u32, u32)>,
+}
+
+/// What a remote Claude Code or `agy` needs from tmux to behave as it does
+/// locally: passthrough of its escape sequences, extended keys, focus events
+/// and the clipboard. Set on the runner's socket only (the first tab's command
+/// carries them), every time a session starts, so a server that already runs
+/// gets them too. Each is set with `-q`, so a tmux that does not know one goes
+/// on starting the session.
+pub const TMUX_OPTIONS: [TmuxOption; 4] = [
+    TmuxOption {
+        scope: 's',
+        name: "extended-keys",
+        value: "on",
+        since: Some((3, 2)),
+    },
+    TmuxOption {
+        scope: 's',
+        name: "focus-events",
+        value: "on",
+        since: None,
+    },
+    TmuxOption {
+        scope: 's',
+        name: "set-clipboard",
+        value: "on",
+        since: Some((2, 6)),
+    },
+    TmuxOption {
+        scope: 'g',
+        name: "allow-passthrough",
+        value: "on",
+        since: Some((3, 3)),
+    },
+];
+
+/// The words, in order, that make the runner's tmux server exist with
+/// [`TMUX_OPTIONS`] set, to be followed by the command that opens a session:
+/// `start-server ; set-option -sq <name> <value> ; ...`. Each `;` is its own
+/// word, so a caller quotes it for the remote shell.
+pub fn tmux_server_prelude() -> Vec<String> {
+    let mut words = vec!["start-server".to_string(), ";".to_string()];
+    for option in &TMUX_OPTIONS {
+        words.extend([
+            "set-option".to_string(),
+            format!("-{}q", option.scope),
+            option.name.to_string(),
+            option.value.to_string(),
+            ";".to_string(),
+        ]);
+    }
+    words
+}
+
+/// The names in [`TMUX_OPTIONS`] that a tmux of this `major.minor` does not know.
+pub fn tmux_options_unknown_to(version: (u32, u32)) -> Vec<&'static str> {
+    TMUX_OPTIONS
+        .iter()
+        .filter(|option| option.since.is_some_and(|since| version < since))
+        .map(|option| option.name)
+        .collect()
+}
+
 /// The first part of the temporary folder `collect` builds a snapshot in:
 /// `<prefix>.XXXXXX`.
 #[allow(dead_code)] // spelled by the scripts; pinned by `scripts_spell_the_wire_identifiers`
@@ -124,6 +199,25 @@ mod tests {
         assert_eq!(TMUX_SOCKET, "waylode");
         assert_eq!(TMUX_SESSION_PREFIX, "wl-");
         assert_eq!(COLLECT_TMP_PREFIX, "wl-collect");
+        let options: Vec<(char, &str, &str)> = TMUX_OPTIONS
+            .iter()
+            .map(|o| (o.scope, o.name, o.value))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ('s', "extended-keys", "on"),
+                ('s', "focus-events", "on"),
+                ('s', "set-clipboard", "on"),
+                ('g', "allow-passthrough", "on"),
+            ]
+        );
+        assert_eq!(
+            tmux_options_unknown_to((3, 1)),
+            ["extended-keys", "allow-passthrough"]
+        );
+        assert_eq!(tmux_options_unknown_to((3, 2)), ["allow-passthrough"]);
+        assert!(tmux_options_unknown_to((3, 3)).is_empty());
         assert_eq!(PROBE_BEGIN, "WAYLODE-PROBE-BEGIN v1");
         assert_eq!(PROBE_END, "WAYLODE-PROBE-END");
 

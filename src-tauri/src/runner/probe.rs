@@ -250,6 +250,44 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
         },
     });
 
+    // The options the launch sets on the runner's tmux. Not required: a tmux
+    // that does not know one still starts the session.
+    checks.push(match facts.get("tmux_version").and_then(version_of) {
+        None => not_reported(
+            "tmux_options",
+            false,
+            "a tmux version to check the options against",
+        ),
+        Some(found) => {
+            let unknown = super::wire::tmux_options_unknown_to(found);
+            if unknown.is_empty() {
+                check(
+                    "tmux_options",
+                    false,
+                    CheckStatus::Pass,
+                    "This tmux knows every option Waylode sets on the runner's own server.",
+                )
+            } else {
+                let notes: Vec<String> = unknown
+                    .iter()
+                    .map(|name| format!("could not set {name}"))
+                    .collect();
+                check(
+                    "tmux_options",
+                    false,
+                    CheckStatus::Fail,
+                    format!(
+                        "tmux {}.{} is too old: {}. The session still starts, but the agent's \
+                         keyboard or clipboard may differ from a local one.",
+                        found.0,
+                        found.1,
+                        notes.join(", ")
+                    ),
+                )
+            }
+        }
+    });
+
     // At least one agent CLI.
     let claude = facts.get("claude_path");
     let codex = facts.get("codex_path");
@@ -500,6 +538,69 @@ mod tests {
             assert!(!signin.required);
             assert!(signin.detail.starts_with("Not checked"));
         }
+    }
+
+    /// T-39: a tmux too old to know an option is reported, by option, and never
+    /// fails the probe: the launch sets each option with `-q` and goes on.
+    #[test]
+    fn a_tmux_too_old_for_an_option_is_reported_and_not_required() {
+        let with_tmux = |version: &'static str| -> Vec<(&'static str, &'static str)> {
+            good()
+                .into_iter()
+                .map(|(k, v)| {
+                    if k == "tmux_version" {
+                        (k, version)
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect()
+        };
+        let current = eval(&with_tmux("tmux 3.4"));
+        let check = |e: &Evaluated| {
+            e.probe
+                .checks
+                .iter()
+                .find(|c| c.id == "tmux_options")
+                .expect("the probe reports the tmux options")
+                .clone()
+        };
+        assert_eq!(check(&current).status, CheckStatus::Pass);
+        let old = eval(&with_tmux("tmux 3.0a"));
+        let found = check(&old);
+        assert!(!found.required);
+        assert_eq!(found.status, CheckStatus::Fail);
+        assert!(
+            found.detail.contains("could not set extended-keys"),
+            "{}",
+            found.detail
+        );
+        assert!(
+            found.detail.contains("could not set allow-passthrough"),
+            "{}",
+            found.detail
+        );
+        assert!(
+            !found.detail.contains("could not set set-clipboard"),
+            "{}",
+            found.detail
+        );
+        assert!(
+            old.probe.ready,
+            "an option is not a reason to refuse a runner"
+        );
+        let middle = check(&eval(&with_tmux("tmux 3.2a")));
+        assert!(middle.detail.contains("could not set allow-passthrough"));
+        assert!(
+            !middle.detail.contains("extended-keys"),
+            "{}",
+            middle.detail
+        );
+        // An unreadable version is not a pass.
+        assert_eq!(
+            check(&eval(&with_tmux("tmux next"))).status,
+            CheckStatus::NotRun
+        );
     }
 
     #[test]
