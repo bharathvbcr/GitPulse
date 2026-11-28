@@ -1,0 +1,125 @@
+//! `waylode-mcp trust`, at the real executable boundary.
+//!
+//! The grant logic and every refusal are unit-tested in `trust_cli` with
+//! injected terminals. These run the shipped binary, which is the only place
+//! that proves the build wires the command to the right behaviour: the desktop
+//! build points at the app, the headless build grants.
+
+// The hermetic test environment: a per-process home, git config and trust
+// store, rewritten before `main`. See `src/test_support/env.rs`.
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
+use std::process::{Command, Output, Stdio};
+use waylode_lib::procguard::LockedSpawn;
+
+fn mcp(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_waylode-mcp"));
+    command.args(args).stdin(Stdio::null());
+    // The agent session running these tests must not decide their outcome.
+    for name in waylode_lib::agent_env::CLAUDE_CODE_ENV {
+        command.env_remove(name);
+    }
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    command.output_locked().unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn the_version_line_lists_trust_among_the_commands() {
+    let out = mcp(&["--version"], &[]);
+    assert_eq!(out.status.code(), Some(0));
+    let commands = stdout(&out);
+    let commands = commands
+        .lines()
+        .find_map(|line| line.strip_prefix("commands: "))
+        .expect("a commands line");
+    assert!(commands.split(", ").any(|c| c == "trust"), "{commands}");
+}
+
+#[cfg(feature = "gui")]
+mod desktop_build {
+    use super::*;
+
+    #[test]
+    fn trust_points_at_the_app_and_exits_1_in_every_form() {
+        for args in [
+            &["trust", "--list"][..],
+            &["trust", "/some/repo"][..],
+            &["trust", "--yes", "/some/repo"][..],
+            &["trust"][..],
+        ] {
+            let out = mcp(args, &[]);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+            assert!(stderr(&out).contains("Waylode app on this Mac"), "{}", stderr(&out));
+            assert!(stdout(&out).is_empty());
+        }
+    }
+}
+
+#[cfg(not(feature = "gui"))]
+mod headless_build {
+    use super::*;
+
+    fn untrusted_repo() -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let path = dir.path().to_str().unwrap().to_owned();
+        (dir, path)
+    }
+
+    fn status_answer(repo: &str) -> String {
+        let out = mcp(&["call", "waylode_status", &format!("repo_path={repo}")], &[]);
+        format!("{}{}", stdout(&out), stderr(&out))
+    }
+
+    #[test]
+    fn the_refusal_names_the_command_and_yes_then_lets_the_server_answer() {
+        let (_keep, repo) = untrusted_repo();
+
+        let before = status_answer(&repo);
+        assert!(before.contains("REPOSITORY_TRUST_REQUIRED"), "{before}");
+        assert!(before.contains("waylode-mcp trust"), "{before}");
+        assert!(!before.contains("in Waylode and trust it"), "{before}");
+
+        // No terminal: the interactive form refuses and records nothing.
+        let refused = mcp(&["trust", &repo], &[]);
+        assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
+        assert!(stderr(&refused).contains("terminal"), "{}", stderr(&refused));
+        assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
+
+        // An agent marker is refused before the terminal question is asked.
+        let agent = mcp(&["trust", &repo], &[("CLAUDECODE", "1")]);
+        assert_eq!(agent.status.code(), Some(1));
+        assert!(stderr(&agent).contains("CLAUDECODE"), "{}", stderr(&agent));
+
+        let scripted = mcp(&["trust", "--yes", &repo], &[]);
+        assert_eq!(scripted.status.code(), Some(0), "{}", stderr(&scripted));
+        assert!(stderr(&scripted).contains("scripted"), "{}", stderr(&scripted));
+
+        let after = status_answer(&repo);
+        assert!(!after.contains("REPOSITORY_TRUST_REQUIRED"), "{after}");
+
+        let listed = mcp(&["trust", "--list"], &[]);
+        assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
+        assert!(stdout(&listed).contains("cli_scripted"), "{}", stdout(&listed));
+
+        let revoked = mcp(&["trust", "--revoke", &repo], &[]);
+        assert_eq!(revoked.status.code(), Some(0), "{}", stderr(&revoked));
+        assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
+    }
+}
