@@ -85,3 +85,18 @@ describe("TerminalPanel: notices and popovers float over the panes", () => {
     expect(panel.slice(notices, notices + 400)).toContain("*:pointer-events-auto");
   });
 });
+
+describe("overlays never trap content", () => {
+  it("lets the owner dismiss the capacity notice, which has no other end while the strip is full", () => {
+    const at = panel.indexOf("terminal-waiting-for-capacity");
+    const block = panel.slice(at, panel.indexOf("{#if protectionNotice}", at));
+    expect(block).toContain("capacityDismissedFor");
+    expect(block).toContain(`aria-label="Dismiss"`);
+  });
+
+  it("scrolls a find match out from under the find bar after every search", () => {
+    const body = session.slice(session.indexOf("function runFind("), session.indexOf("function handleFindKey"));
+    expect(body).toContain("clearMatchFromFindBar()");
+    expect(session).toContain("linesToClearOverlay(");
+  });
+});

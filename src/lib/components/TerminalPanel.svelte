@@ -2551,6 +2551,8 @@
 
   /** What the last batch close or Stop children left running because it is protected; dismissible. */
   let protectionNotice = $state<string | null>(null);
+  /** The waiting request whose capacity notice the owner dismissed (it floats over the grid). */
+  let capacityDismissedFor = $state<string | null>(null);
   /** Whether the tab's process is protected from batch closes (a restored tab not yet shown is read by its saved session id). */
   function isTabProtected(tabId: string): boolean {
     const backendId = backendSessionIdByTabId[tabId];
@@ -6908,13 +6910,16 @@
           </span>
         </div>
       {/if}
-      {#if waitingForCapacity && mode === "shell"}
-        <div class="gp-notice" data-tone="warn" role="status" data-testid="terminal-waiting-for-capacity">
+      {#if waitingForCapacity && mode === "shell" && capacityDismissedFor !== waitingForCapacity.title}
+        <div class="gp-notice flex items-start gap-1.5" data-tone="warn" role="status" data-testid="terminal-waiting-for-capacity">
+          <span class="flex-1">
           {#if stripFull}
             {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds {MAX_STRIP_TABS} tabs. Close ended ones and it opens.
           {:else}
             {waitingForCapacity.title} is waiting to open here: all {$terminalSessionLimit} terminal sessions are in use. Close one in Sessions, or raise the limit in Settings → Agents, and it opens.
           {/if}
+          </span>
+          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (capacityDismissedFor = waitingForCapacity?.title ?? null)}>✕</button>
         </div>
       {/if}
       {#if protectionNotice}

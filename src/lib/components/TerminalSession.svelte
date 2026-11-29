@@ -156,6 +156,7 @@
 </script>
 
 <script lang="ts">
+  import { linesToClearOverlay, overlayRowsFor } from "../terminal/findClearance";
   import { onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { isTauri } from "../platform";
@@ -2136,6 +2137,9 @@
     if (active) term?.focus();
   }
 
+  /** The find bar's height plus its gap from the top edge, in CSS px. */
+  const FIND_BAR_COVER_PX = 44;
+
   function runFind(backwards = false, incremental = false) {
     if (!searchAddon) return;
     const nextKey = JSON.stringify([query, caseSensitive]);
@@ -2163,6 +2167,18 @@
     } finally {
       suppressSelectToCopy = false;
     }
+    clearMatchFromFindBar();
+  }
+
+  /** The find bar floats over the top rows; scroll a match out from under it. */
+  function clearMatchFromFindBar() {
+    const t = term;
+    if (!t || !findOpen || t.rows <= 0) return;
+    const start = t.getSelectionPosition()?.start;
+    if (!start) return;
+    const rows = overlayRowsFor(FIND_BAR_COVER_PX, container.clientHeight / t.rows);
+    const lines = linesToClearOverlay(start.y - t.buffer.active.viewportY, rows, t.buffer.active.viewportY);
+    if (lines > 0) t.scrollLines(-lines);
   }
 
   function handleFindKey(event: KeyboardEvent) {
