@@ -9,6 +9,7 @@ import { TASK_TERMINAL_STARTING } from "./sessionMessages";
 import type { LauncherKind } from "./tabs";
 import { describeError } from "../ui/copy/describeFailure";
 import { protectedSkipOf, type KillOrigin } from "./killOrigin";
+import { terminalResizeLog, type ResizeCause, type ResizeLog } from "./resizeLog";
 
 type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
 
@@ -116,6 +117,10 @@ export function createSessionLifecycle(options: {
   keep?: (sessionId: string) => Promise<((slot: Slot) => void) | null>;
   /** The page's sense of time for every deadline here; absent, the real one. A test seam. */
   clock?: DeadlineClock;
+  /** Where each resize sent to the backend is recorded; absent, the app-wide log. */
+  resizeLog?: ResizeLog;
+  /** Which renderer draws this session now, for the resize log. */
+  renderer?: () => string;
 }) {
   const { bus, registry, transport, hooks } = options;
   let id: string | null = null;
@@ -126,7 +131,10 @@ export function createSessionLifecycle(options: {
   let subscription: (() => void) | null = null;
   let slot: ReturnType<typeof registry.reserve> | null = null;
   let input: ReturnType<typeof createTerminalInput> | null = null;
-  let pendingSize: { rows: number; cols: number } | null = null;
+  let pendingSize: { rows: number; cols: number; cause: ResizeCause } | null = null;
+  /** The size last sent to the backend, for the log's `from`. */
+  let sentSize: { rows: number; cols: number } | null = null;
+  const resizeLog = options.resizeLog ?? terminalResizeLog;
   let resizing = false;
   /** A resize failure was already reported and none has succeeded since. */
   let resizeWarned = false;
@@ -428,6 +436,14 @@ export function createSessionLifecycle(options: {
       while (pendingSize && id && !disposed) {
         const size = pendingSize, target = id;
         pendingSize = null;
+        resizeLog.resize({
+          sessionId: target,
+          cause: size.cause,
+          from: sentSize ? { cols: sentSize.cols, rows: sentSize.rows } : null,
+          to: { cols: size.cols, rows: size.rows },
+          renderer: options.renderer?.() ?? "unknown",
+        });
+        sentSize = { rows: size.rows, cols: size.cols };
         try {
           await terminalDeadline(transport.resize(target, size.rows, size.cols), INPUT_HARD_MS, "Terminal resize", { clock: options.clock, pauseWhileHidden: true });
           resizeWarned = false;
@@ -467,9 +483,9 @@ export function createSessionLifecycle(options: {
       return restarting;
     },
     write: (data: string, binary = false) => input?.write(data, binary) ?? false,
-    resize(rows: number, cols: number) {
+    resize(rows: number, cols: number, cause: ResizeCause = "unknown") {
       if (!Number.isFinite(rows) || !Number.isFinite(cols) || rows < 1 || cols < 1) return;
-      pendingSize = { rows: Math.min(1000, Math.round(rows)), cols: Math.min(1000, Math.round(cols)) };
+      pendingSize = { rows: Math.min(1000, Math.round(rows)), cols: Math.min(1000, Math.round(cols)), cause };
       void resizeLatest();
     },
     fail,

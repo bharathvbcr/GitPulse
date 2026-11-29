@@ -9,6 +9,7 @@ import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
 import { installLogForwarding } from "./lib/diagnostics/forward";
+import { installResizeLogForwarding } from "./lib/terminal/resizeLogDiagnostics";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
 import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
 import { get } from "svelte/store";
@@ -53,6 +54,10 @@ installGlobalDiagnostics(diagnostics);
 // days; inert outside the Tauri runtime (browser harness pages, unit tests).
 const stopLogForwarding = installLogForwarding(diagnostics);
 import.meta.hot?.dispose(stopLogForwarding);
+// One info line per terminal resize, renderer swap and context loss, so a flicker
+// can be matched to its cause in the same log.
+const stopResizeLogForwarding = installResizeLogForwarding();
+import.meta.hot?.dispose(stopResizeLogForwarding);
 // Late samples name the visible surface; a repository view also names its tab.
 const stopResponsivenessDiagnostics = installResponsivenessDiagnostics(diagnostics, {
   view: () => {

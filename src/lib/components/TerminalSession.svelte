@@ -239,6 +239,7 @@
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler } from "../terminal/fitSchedule";
+  import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
@@ -1174,7 +1175,7 @@
       return true;
     });
     created.onResize(({ cols, rows }) => {
-      lifecycle?.resize(rows, cols);
+      lifecycle?.resize(rows, cols, fitCause);
     });
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
@@ -1282,8 +1283,8 @@
    * only place the emulator is resized and so the only place that decides
    * whether it may be.
    */
-  function refitIfResized() {
-    fits.request();
+  function refitIfResized(cause?: ResizeCause) {
+    fits.request(cause);
   }
 
   /**
@@ -1296,8 +1297,11 @@
    * program inside repaint for a tab nobody is looking at. It is fitted once
    * when it is shown again (`reveal`, and the observer when the box returns).
    */
-  function fitNow() {
+  /** Why the fit that is running asked for a resize; read by the emulator's `onResize`. */
+  let fitCause: ResizeCause = "unknown";
+  function fitNow(cause: ResizeCause = "unknown") {
     if (disposed || !fitAddon || !term) return;
+    fitCause = cause;
     try {
       const rendered = hasRenderedBox(container);
       const proposal = rendered ? fitAddon.proposeDimensions() : undefined;
@@ -1308,14 +1312,16 @@
       } else fitAddon.fit();
     } catch {
       /* container collapsed; refit when it has size again */
+    } finally {
+      fitCause = "unknown";
     }
   }
 
   const fits = createFitScheduler(fitNow);
 
   /** The grid's cell size changed under an unchanged box: a new font size. */
-  function refitAfterMetricsChange() {
-    fits.settle();
+  function refitAfterMetricsChange(cause: ResizeCause = "font") {
+    fits.settle(undefined, cause);
   }
 
   function launcherConfig(kind: LauncherKind): { program?: string; args?: string[] } {
@@ -1480,6 +1486,7 @@
   function createLifecycle() {
     return createSessionLifecycle({
       key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
       reveal: revealSelf,
@@ -2072,11 +2079,11 @@
     // Measure immediately if the pane already has a layout box so the first
     // visible frame paints the real grid rather than a 1-frame stale size;
     // `fits.settle()` then confirms on the next animation frame.
-    fitNow();
+    fitNow("reveal");
     // After the layout that shows this pane (next frame, before it paints),
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
-    fits.settle();
+    fits.settle(undefined, "reveal");
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
@@ -2487,7 +2494,11 @@
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
           refresh: () => t.refresh(0, t.rows - 1),
-          onChange: (state) => (renderer = state),
+          onChange: (state, previous) => {
+            renderer = state;
+            terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
+          },
+          onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),
         });
         opened = true;
       }
@@ -2503,7 +2514,7 @@
       stopResize = observeResize(host, () => {
         if (!disposed) refitIfResized();
       });
-      refitIfResized();
+      refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
     // the actual class/style commit too, including accent and glass changes.
@@ -2845,7 +2856,7 @@
    */
   $effect(() => {
     // A session with no box has nothing to redraw; the atlas call full-refreshes.
-    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); }));
+    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); }, "dpr"));
     return () => {
       stop();
       fits.cancel();

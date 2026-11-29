@@ -1,4 +1,5 @@
 import { createFrameScheduler, type Caf, type Raf } from "../motion/frameScheduler";
+import type { ResizeCause } from "./resizeLog";
 
 /**
  * The fewest milliseconds between two fits that were asked for by layout.
@@ -41,7 +42,7 @@ export interface FitScheduler {
    * that run measures the box as it is then, so the last size of a drag is
    * always fitted.
    */
-  request(): void;
+  request(cause?: ResizeCause): void;
   /**
    * Marks whether a pointer drag (dock height handle or split sash) is in
    * flight. While true, layout requests use a trailing settle debounce so TUI
@@ -55,7 +56,7 @@ export interface FitScheduler {
    * visible, and drop the pending throttled run (this one measures the same
    * box). `after` runs once that fit is done.
    */
-  settle(after?: () => void): void;
+  settle(after?: () => void, cause?: ResizeCause): void;
   /** Teardown: nothing scheduled runs afterwards. */
   cancel(): void;
 }
@@ -65,7 +66,7 @@ export interface FitScheduler {
  * happens. It never decides whether the terminal may be resized: that is
  * `run`'s own check, so every path here is guarded the same way.
  */
-export function createFitScheduler(run: () => void, options: FitSchedulerOptions = {}): FitScheduler {
+export function createFitScheduler(run: (cause: ResizeCause) => void, options: FitSchedulerOptions = {}): FitScheduler {
   const minInterval = options.minIntervalMs ?? FIT_MIN_INTERVAL_MS;
   const dragSettle = options.dragSettleMs ?? FIT_DRAG_SETTLE_MS;
   const now = options.now ?? (() => performance.now());
@@ -78,9 +79,13 @@ export function createFitScheduler(run: () => void, options: FitSchedulerOptions
   let dragging = false;
   let dragDirty = false;
 
-  const runNow = () => {
+  /** The cause of the fit that is pending; the newest one that names itself wins. */
+  let pendingCause: ResizeCause | null = null;
+  const runNow = (fallback: ResizeCause) => {
+    const cause = pendingCause ?? fallback;
+    pendingCause = null;
     lastRun = now();
-    run();
+    run(cause);
   };
   const dropTimer = () => {
     if (timer === null) return;
@@ -88,47 +93,49 @@ export function createFitScheduler(run: () => void, options: FitSchedulerOptions
     timer = null;
   };
 
-  const settle: FitScheduler["settle"] = (after) => {
+  const settle: FitScheduler["settle"] = (after, cause) => {
     if (after) afterFit.add(after);
+    if (cause) pendingCause = cause;
     dragDirty = false;
     dropTimer();
     frames.schedule(() => {
       const done = [...afterFit];
       afterFit.clear();
       dropTimer();
-      runNow();
+      runNow("reveal");
       for (const callback of done) callback();
     });
   };
 
   return {
-    request() {
+    request(cause) {
+      if (cause) pendingCause = cause;
       if (dragging) {
         dragDirty = true;
         dropTimer();
         timer = setTimer(() => {
           timer = null;
           dragDirty = false;
-          runNow();
+          runNow("drag-settle");
         }, dragSettle);
         return;
       }
       if (timer !== null) return;
       const wait = lastRun + minInterval - now();
       if (wait <= 0) {
-        runNow();
+        runNow("observer");
         return;
       }
       timer = setTimer(() => {
         timer = null;
-        runNow();
+        runNow("observer");
       }, wait);
     },
     setDragging(next) {
       if (dragging === next) return;
       dragging = next;
       if (!next && (dragDirty || timer !== null)) {
-        settle();
+        settle(undefined, "drag-settle");
       }
     },
     settle,
@@ -136,6 +143,7 @@ export function createFitScheduler(run: () => void, options: FitSchedulerOptions
       dragging = false;
       dragDirty = false;
       dropTimer();
+      pendingCause = null;
       frames.cancel();
       afterFit.clear();
     },
