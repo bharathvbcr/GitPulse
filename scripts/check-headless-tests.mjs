@@ -6,7 +6,12 @@
  * exists solely in that build (`waylode-mcp trust`, the refusal that names it,
  * the stand-ins in `*_headless.rs`) is exercised by `mod headless_build` in
  * `src-tauri/tests/trust_cli_process.rs`, which is `#[cfg(not(feature = "gui"))]`
- * and so is compiled by no default-feature test run. A cfg flip that left the
+ * and so is compiled by no default-feature test run, and by
+ * `tests/headless_wiring_process.rs`, which pins what the real binaries tell a
+ * person on a host with no app. `mcp_stdio` rides along because the one-shot
+ * CLI is the same binary. The library's own test target does not compile
+ * without the `gui` feature, so these integration tests are the headless
+ * coverage there is. A cfg flip that left the
  * module empty would still print "test result: ok", so this reads the executed
  * list and requires at least one `headless_build::` test to appear in it.
  *
@@ -23,8 +28,15 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 /** A cold headless build plus the tests; bounded so a wedged toolchain reads as "could not run". */
 export const TIMEOUT_MS = 60 * 60 * 1000;
 
-/** The module that only exists without the `gui` feature. */
-export const HEADLESS_MODULE = "headless_build::";
+/**
+ * Tests that exist only without the `gui` feature: the `headless_build` module
+ * of `trust_cli_process`, and the kickoff in `headless_wiring_process`. Each
+ * must appear in the executed list, so neither can vanish into an empty pass.
+ */
+export const HEADLESS_ONLY = [
+  "headless_build::",
+  "a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host",
+];
 
 /** The one command, shared with the contract test that pins it against the workflow. */
 export const CARGO_ARGS = [
@@ -35,6 +47,10 @@ export const CARGO_ARGS = [
   "--no-default-features",
   "--test",
   "trust_cli_process",
+  "--test",
+  "headless_wiring_process",
+  "--test",
+  "mcp_stdio",
   "--",
   "--test-threads=2",
 ];
@@ -49,7 +65,7 @@ export function executedHeadlessTests(output) {
   const names = [];
   for (const line of output.split(/\r?\n/)) {
     const match = /^test (\S+) \.\.\. ok$/.exec(line.trim());
-    if (match && match[1].includes(HEADLESS_MODULE)) names.push(match[1]);
+    if (match && HEADLESS_ONLY.some((marker) => match[1].includes(marker))) names.push(match[1]);
   }
   return names;
 }
@@ -63,12 +79,13 @@ export function judge(run) {
     return { code: 1, message: `FAIL: the headless tests exited ${run.status ?? "by signal"}` };
   }
   const ran = executedHeadlessTests(run.output);
-  if (ran.length === 0) {
+  const missing = HEADLESS_ONLY.filter((marker) => !ran.some((name) => name.includes(marker)));
+  if (missing.length > 0) {
     return {
       code: 1,
       message:
-        `FAIL: the run passed but executed no ${HEADLESS_MODULE} test, so nothing exercised the headless build ` +
-        "(a cfg flip or a renamed module leaves an empty pass)",
+        `FAIL: the run passed but executed no test matching ${missing.join(", ")}, so part of the headless build ` +
+        "went unexercised (a cfg flip or a renamed test leaves an empty pass)",
     };
   }
   return { code: 0, message: `OK: ${ran.length} headless test(s) ran: ${ran.join(", ")}` };
