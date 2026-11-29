@@ -1653,10 +1653,9 @@ fn relay_tls_stack_is_rustls() {
             );
         }
         Err(e) => {
-            assert!(
-                !cfg!(any(target_os = "macos", windows)),
-                "the OS root store always has roots on macOS and Windows: {e}"
-            );
+            if cfg!(any(target_os = "macos", windows)) {
+                panic!("the OS root store always has roots on macOS and Windows: {e}");
+            }
             assert!(e.contains("OS trust store"), "unexpected error: {e}");
         }
     }
