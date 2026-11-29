@@ -1958,7 +1958,7 @@ pub(crate) fn list_live_lanes_at(
     repo_path: &str,
     now_ms: u64,
 ) -> Result<Vec<AgentLaneClaim>, CommandError> {
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let (lanes, peers) = with_bus_lock(&lanes_dir, false, || {
         let state: ClaimsState = read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
         let peers_state: PeersState =

@@ -884,7 +884,17 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     //
     // `waylode_agent_peers` reads, but it is agent-to-agent: A2A, like the
     // kickoff and the agent's own launch, needs an approval (spec 004 T-52).
-    const NEEDS_APPROVAL: &[&str] = &["waylode_agent_peers"];
+    // `waylode_agent_peek` and `waylode_agent_status` are the same A2A surface
+    // (one agent reading another's screen and run state) and `waylode_stack_info`
+    // validates the repository with the full approval; all three arrived on the
+    // train after this sweep was written and keep the approval they were
+    // merged with. Moving one to an inert-readable read is a separate decision.
+    const NEEDS_APPROVAL: &[&str] = &[
+        "waylode_agent_peek",
+        "waylode_agent_peers",
+        "waylode_agent_status",
+        "waylode_stack_info",
+    ];
 
     let inert = repo();
     let hostile = repo();
