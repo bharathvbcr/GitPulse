@@ -240,6 +240,7 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
+  import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
@@ -2075,7 +2076,19 @@
   }
 
   /** Called by the panel when this tab becomes visible again. */
+  /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
+  let revealingGpu = false;
+
   export function reveal() {
+    // Decide the renderer first, then measure: a pane shown after its GPU hold
+    // ran out would otherwise be fitted at DOM metrics and again, a frame later,
+    // at WebGL's, which is two PTY resizes and two repaints of a full-screen
+    // program for one show.
+    if (gpu && opened && hasRenderedBox(container)) {
+      const enabled = get(interfaceStore).terminalGpu;
+      revealingGpu = true;
+      try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
+    }
     // Measure immediately if the pane already has a layout box so the first
     // visible frame paints the real grid rather than a 1-frame stale size;
     // `fits.settle()` then confirms on the next animation frame.
@@ -2494,8 +2507,13 @@
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
           refresh: () => t.refresh(0, t.rows - 1),
-          onChange: (state, previous) => {
+          onChange: (state, previous, transient) => {
             renderer = state;
+            // The metrics of the renderer that just took over are valid in this
+            // same task (E4: proposeDimensions answers at once), so the grid is
+            // fitted to the renderer it will keep, or held through a transient one.
+            // `reveal` fits itself, after this decision, so it sends one resize.
+            if (!revealingGpu && fitActionForRendererChange(state, previous, transient) === "refit") fitNow("swap");
             terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
           },
           onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),

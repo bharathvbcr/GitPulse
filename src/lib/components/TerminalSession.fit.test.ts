@@ -115,3 +115,22 @@ describe("TerminalSession theme", () => {
     expect(source).not.toMatch(/term\.options\.theme = termTheme\(\)/);
   });
 });
+
+describe("TerminalSession fit: one show is one resize", () => {
+  const revealBody = () => source.slice(source.indexOf("export function reveal()"), source.indexOf("export async function openFind"));
+
+  it("decides the renderer before it measures, so a show after the GPU hold sends one resize", () => {
+    const body = revealBody();
+    expect(body).toContain("gpu.sync(");
+    expect(body.indexOf("gpu.sync(")).toBeLessThan(body.indexOf('fitNow("reveal")'));
+  });
+
+  it("does not fit inside the swap reveal causes; reveal fits once, after it", () => {
+    expect(source).toContain("if (!revealingGpu && fitActionForRendererChange(state, previous, transient) === \"refit\") fitNow(\"swap\")");
+    expect(revealBody()).toContain("revealingGpu = true");
+  });
+
+  it("holds the grid through a transient renderer instead of re-fitting it", () => {
+    expect(source).toContain("onChange: (state, previous, transient) =>");
+  });
+});

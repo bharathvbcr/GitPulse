@@ -628,8 +628,15 @@ export function createGpuRenderer(deps: {
   attach: () => GpuAddon;
   slots?: GpuSlots;
   policy?: GpuPolicy;
-  /** Every state change, after it happened, with the state it left. */
-  onChange?: (state: GpuState, previous: GpuState) => void;
+  /**
+   * Every state change, after it happened, with the state it left and whether
+   * the new one is a stop on the way to another renderer (`transient`): a
+   * context loss waiting out its recovery, or the DOM between an idle shed and
+   * the attach that follows it. The grid should not be re-fitted for a transient
+   * state, because the renderer that comes next has the metrics the grid was
+   * fitted for.
+   */
+  onChange?: (state: GpuState, previous: GpuState, transient: boolean) => void;
   /** A context this session held was lost (not released on purpose, and not a held-only eviction). */
   onContextLoss?: () => void;
   /**
@@ -663,7 +670,7 @@ export function createGpuRenderer(deps: {
     if (next === state) return;
     const previous = state;
     state = next;
-    deps.onChange?.(next, previous);
+    deps.onChange?.(next, previous, next === "reset" || (next === "dom" && wanted && !final && !closed));
   };
 
   const clearHold = () => {
