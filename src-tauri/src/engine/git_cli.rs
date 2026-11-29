@@ -41,8 +41,8 @@ pub use preflight::{
     MIN_GIT_VERSION, MIN_SUBMODULE_GIT_VERSION,
 };
 pub(crate) use preflight::{
-    git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, DIFF_MERGES_OPTION,
-    FORCE_IF_INCLUDES, HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER,
+    git_supports, parse_git_version, supports, COMMIT_GRAPH_CHANGED_PATHS, FORCE_IF_INCLUDES,
+    HOOK_LIST, MERGE_TREE_WRITE_TREE, SINCE_AS_FILTER,
 };
 
 #[cfg(test)]

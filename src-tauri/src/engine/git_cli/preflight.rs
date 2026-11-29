@@ -243,9 +243,8 @@ pub(crate) const PATHSPEC_FROM_FILE: (u32, u32, u32) = (2, 25, 0);
 /// background fetch silently defeats in a bare `--force-with-lease`.
 pub(crate) const FORCE_IF_INCLUDES: (u32, u32, u32) = (2, 30, 0);
 
-/// Oldest git that accepts `--diff-merges=<format>`. Read paths choose their
-/// spelling with it (below it, first-parent rendering is `-m --first-parent`),
-/// and it is still a hard row of the table.
+/// Oldest git that accepts `--diff-merges=<format>`, which every merge render
+/// passes with no fallback. A hard row of the table, below the floor.
 pub(crate) const DIFF_MERGES_OPTION: (u32, u32, u32) = (2, 31, 0);
 
 /// `git worktree list --porcelain -z`: the NUL-separated listing every

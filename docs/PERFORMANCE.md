@@ -2204,6 +2204,12 @@ with the git binary and the app's `-c` pairs, so the subcommand is matched as a
 whole word after argv[0]). With the warm-up removed the assertion fails and
 prints both argvs; with it restored the counter is 1.
 
+Update 2026-11-29: merge rendering no longer calls `git_supports`. The
+`-m --first-parent` spelling for git < 2.31 was removed once the git floor
+(`MIN_GIT_VERSION`) reached 2.36, so commit details and patch reads no longer reach
+the `git version` probe. The bench's warm-up stays, because other rows still
+ask `git_supports`.
+
 **New rows.** `graph_spawns` and `churn_spawns` are seeded into the baseline
 with `scripts/bench-compare.mjs --write-baseline` run over a directory holding
 only their two reports, and those two benches spliced into the committed file
