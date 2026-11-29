@@ -3184,8 +3184,10 @@
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
       {#if warning}
-        <div role="status" class="gp-card flex gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg max-w-full">
-          <span class="flex-1 min-w-0 truncate" title={warning}>{warning}</span>
+        <!-- Compact like the find bar: capped at max-w-md and anchored to the corner, a long
+             message wraps to three lines rather than running the grid's whole width. -->
+        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-md">
+          <span class="flex-1 min-w-0 line-clamp-3 break-words" title={warning}>{warning}</span>
           <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
         </div>
       {/if}
