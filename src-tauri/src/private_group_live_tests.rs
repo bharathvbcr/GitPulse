@@ -7,18 +7,26 @@
 //! root. A lookup bug of that kind refuses every terminal and agent session on
 //! a `umask 002` Linux host again, which is the defect the rule exists to end.
 //!
-//! These build a 775 directory in this user's own primary group, work out
-//! independently (a minimal `/etc/passwd` and `/etc/group` read, not the code
-//! under test) whether that group can hold anyone else, and require the real
-//! walk to agree. When the host cannot decide, the test says so on stderr and
-//! returns; set `WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1` (the Linux container
-//! recipe's non-root user has a private group) to turn that into a failure, so
-//! a run that was supposed to exercise the rule cannot pass without doing so.
+//! The live test builds a 775 directory in this user's own primary group, works
+//! out independently (a minimal `/etc/passwd` and `/etc/group` read, not the
+//! code under test) whether that group can hold anyone else, and requires the
+//! real walk to agree. It exists on Linux only, because the group-of-one rule
+//! is applied there only: on any other host it is not compiled, so it cannot
+//! be counted as passed without having run. The oracle's own tests are
+//! unix-wide. On Linux, when the host cannot decide (root, a shared scratch
+//! directory, an unreadable group database) the test says so on stderr and
+//! returns; set `WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1` to turn that into a
+//! failure, so a run that was supposed to exercise the rule cannot pass without
+//! doing so. `scripts/linux-podman.mjs` sets it whenever the container's user is
+//! not root (the image's default user is root, which cannot exercise the rule).
 
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::path::Path;
 
 /// Set to make "this host cannot exercise the rule" a failure, not a skip.
+#[cfg(target_os = "linux")]
 const REQUIRE_ENV: &str = "WAYLODE_REQUIRE_PRIVATE_GROUP_TEST";
 
 /// What the host's own files say about one group.
@@ -84,6 +92,7 @@ fn oracle(passwd: &str, group: &str, uid: u32) -> (Option<u32>, Oracle) {
 }
 
 /// Say why a test did not exercise the rule, loudly, or fail if it had to.
+#[cfg(target_os = "linux")]
 fn skip(reason: &str) {
     eprintln!("SKIPPED (private-group live lookup not exercised): {reason}");
     assert!(
@@ -135,11 +144,9 @@ fn the_oracle_admits_it_cannot_decide_instead_of_guessing() {
     ));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_775_directory_in_this_users_own_group_is_admitted_exactly_when_the_host_says_it_is_private() {
-    if !cfg!(target_os = "linux") {
-        return skip("the group-of-one rule is applied on Linux only");
-    }
     // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
     let uid = unsafe { libc::geteuid() };
     if uid == 0 {

@@ -109,10 +109,25 @@ export async function main(argv = process.argv.slice(2)) {
     return 2;
   }
   return await new Promise((resolve) => {
-    const child = spawn("cargo", CARGO_ARGS, { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "inherit"] });
+    // Its own process group, so the timeout can reach the test binaries cargo
+    // started: a binary left running keeps the stdout pipe open and `close`
+    // would never fire.
+    const grouped = process.platform !== "win32";
+    const child = spawn("cargo", CARGO_ARGS, {
+      cwd: REPO_ROOT,
+      stdio: ["ignore", "pipe", "inherit"],
+      detached: grouped,
+    });
     let output = "";
+    let timedOut = false;
     const timer = setTimeout(() => {
-      child.kill("SIGKILL");
+      timedOut = true;
+      try {
+        if (grouped) process.kill(-child.pid, "SIGKILL");
+        else child.kill("SIGKILL");
+      } catch {
+        child.kill("SIGKILL");
+      }
     }, TIMEOUT_MS);
     child.stdout.on("data", (chunk) => {
       output += chunk;
@@ -125,8 +140,13 @@ export async function main(argv = process.argv.slice(2)) {
     });
     child.on("close", (status, signal) => {
       clearTimeout(timer);
-      if (signal === "SIGKILL") {
+      if (timedOut) {
         console.error(`check-headless-tests: could not finish: killed after ${TIMEOUT_MS / 60000} minutes`);
+        resolve(2);
+        return;
+      }
+      if (signal) {
+        console.error(`check-headless-tests: could not finish: cargo was ended by ${signal}, not by the timeout`);
         resolve(2);
         return;
       }

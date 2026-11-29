@@ -113,6 +113,7 @@ fn the_mcp_refusal_names_this_builds_trust_route() {
     #[cfg(not(feature = "gui"))]
     {
         assert!(shown.contains("waylode-mcp trust"), "{shown}");
+        assert!(!shown.contains("--yes"), "{shown}");
         assert!(!shown.contains("in Waylode and trust it"), "{shown}");
     }
     #[cfg(feature = "gui")]
@@ -153,6 +154,7 @@ fn the_worktree_hook_note_names_this_builds_trust_route() {
     #[cfg(not(feature = "gui"))]
     {
         assert!(shown.contains("waylode-mcp trust"), "{shown}");
+        assert!(!shown.contains("--yes"), "{shown}");
         assert!(!shown.contains("in Waylode and trust it"), "{shown}");
     }
     #[cfg(feature = "gui")]
@@ -205,4 +207,63 @@ fn a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert_eq!(answer["spawn_outcome"], "no_desktop_on_host", "{answer}");
     assert_eq!(answer["started"], false, "{answer}");
+}
+
+/// The file-tool hook's unscoped note is built by `announce_unscoped`, a
+/// different caller of `repository_trust::HEADLESS` than the worktree hook's
+/// `untrusted()`: a write into a checkout Waylode does not trust is judged
+/// without a task scope and says how to trust it. Neither the harness nor a
+/// bound task is needed to reach it, so the real binary answers it here.
+#[test]
+fn the_write_hook_unscoped_note_names_this_builds_trust_route() {
+    let repo = hostile_repository();
+    let log = tempfile::tempdir().expect("log dir");
+    let target = repo.path().join("probe.txt");
+    let mut command = clean(Command::new(env!("CARGO_BIN_EXE_waylode-hook")), log.path());
+    command
+        .arg("collision-guard")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn_locked().expect("spawn waylode-hook");
+    // A session id no other run shares: the note is told once per session.
+    let session = format!("wiring-{}-{}", std::process::id(), path_of(&repo).len());
+    let payload = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": session,
+        "cwd": path_of(&repo),
+        "tool_name": "Write",
+        "tool_input": { "file_path": target, "content": "x" },
+    });
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(payload.to_string().as_bytes())
+        .expect("write the payload");
+    let output = child.wait_with_output().expect("wait for waylode-hook");
+    let shown = text(&output);
+
+    assert_eq!(output.status.code(), Some(0), "{shown}");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("not JSON ({error}): {shown}"));
+    let message = answer["systemMessage"].as_str().unwrap_or_default();
+    assert!(message.contains("repository not trusted"), "{shown}");
+    #[cfg(not(feature = "gui"))]
+    {
+        assert!(message.contains("waylode-mcp trust"), "{shown}");
+        assert!(!message.contains("--yes"), "{shown}");
+        assert!(
+            !message.contains("Trust the repository in Waylode"),
+            "{shown}"
+        );
+    }
+    #[cfg(feature = "gui")]
+    {
+        assert!(
+            message.contains("Trust the repository in Waylode"),
+            "{shown}"
+        );
+        assert!(!message.contains("waylode-mcp trust"), "{shown}");
+    }
 }

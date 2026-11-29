@@ -12,9 +12,6 @@ mod adv_w3gb2_tests;
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-// Unix only: it builds a mode-775 directory and reads /etc/passwd and /etc/group.
-#[cfg(all(test, unix))]
-mod private_group_live_tests;
 mod agent_connect;
 mod agent_mailbox;
 pub mod ai;
@@ -76,6 +73,10 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+// Linux only: the group-of-one rule it exercises is applied there only, and it
+// reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
+#[cfg(all(test, unix))]
+mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;

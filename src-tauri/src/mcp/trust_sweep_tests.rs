@@ -136,11 +136,17 @@ fn advertised(read_only: bool) -> Vec<Value> {
     tools
 }
 
-/// The task board lives in a profile database the tests must not share.
+/// The task board lives in a profile database the tests must not share. The
+/// board is created: on a machine with no board the task reads answer before
+/// they are asked about the repository (`open_task_profile_readonly` is `None`),
+/// which would make them look repository-independent when they are not.
 fn board_profile() -> tempfile::TempDir {
     let profile = tempfile::tempdir().expect("profile dir");
     super::PROFILE_OVERRIDE
         .with(|cell| *cell.borrow_mut() = Some(profile.path().join("workbench.sqlite")));
+    super::open_task_profile(true)
+        .expect("create the fixture board")
+        .expect("the fixture board exists");
     profile
 }
 
@@ -153,16 +159,8 @@ const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
         "a stub in this build: it never opens the repository and says the parse frontend is absent",
     ),
     (
-        "waylode_get_task",
-        "reads the task profile database, which is not the repository (see reads_of_a_machine_with_no_board_create_nothing)",
-    ),
-    (
         "waylode_host_load",
         "reports this host's load; nothing about any repository",
-    ),
-    (
-        "waylode_list_tasks",
-        "reads the task profile database, which is not the repository",
     ),
 ];
 
