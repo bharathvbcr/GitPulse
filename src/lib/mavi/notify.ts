@@ -15,6 +15,7 @@
  */
 import type { ChildCard } from "./childTabs.svelte";
 import type { ThreadStatus } from "./threads";
+import type { Attendance } from "../terminal/attendance";
 
 export type MaviNoticeKind = "needs_you" | "failed";
 
@@ -51,6 +52,26 @@ export function maviNotices(
   }
   for (const key of [...seen.keys()]) if (!present.has(key)) seen.delete(key);
   return out;
+}
+
+/**
+ * Moves the "on screen" mark from the thread last reported to the one now
+ * shown, so the native notifier (`crate::alerts`, which hears a thread under
+ * its agent session id) stays quiet about the thread the person is reading
+ * and speaks up again once they look away. A thread no longer shown is
+ * forgotten rather than reported off screen: the off-screen list is the
+ * terminal host's output throttle, which a thread has nothing to do with.
+ * Returns what to pass as `previous` next time.
+ */
+export function moveMaviAttendance(
+  attendance: Pick<Attendance, "report" | "forget">,
+  previous: string | null,
+  next: string | null,
+): string | null {
+  if (previous === next) return next;
+  if (previous) attendance.forget(previous);
+  if (next) attendance.report(next, true);
+  return next;
 }
 
 /**

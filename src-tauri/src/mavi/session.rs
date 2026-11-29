@@ -115,6 +115,10 @@ pub struct MaviSummary {
 pub struct MaviEntry {
     pub seq: u64,
     pub line: String,
+    /// When this host received the line (Unix ms). The agent's own lines
+    /// carry no time, and the page needs one that survives a reload to say
+    /// how long a subagent or a background task has been running.
+    pub at_ms: u64,
 }
 
 /// The channel a mode switch's caller waits on for its summary.
@@ -164,6 +168,10 @@ struct Core {
     /// none of its edits are counted in the turn that just ended.
     finishing: bool,
     last_turn: Option<String>,
+    /// Every `result` this process has sent, including turns Claude Code
+    /// started itself (a background task reporting back), which never pass
+    /// through `Working`. The notifier counts them (`super::alerts::step`).
+    turn_ends: u64,
 }
 
 pub(crate) struct Session {
@@ -186,6 +194,10 @@ pub(crate) struct Session {
     events: Mutex<Option<mpsc::Sender<Msg>>>,
     stdin: Mutex<Option<mpsc::Sender<String>>>,
     core: Mutex<Core>,
+    /// What this thread last told the notification hub it stands asking for
+    /// (`super::alerts`). Its own lock, taken before `core` and held while
+    /// offering, so the hub hears status changes in the order they happened.
+    alert: Mutex<super::alerts::Tracker>,
     emit: Emit,
 }
 
@@ -267,7 +279,9 @@ impl Session {
                 interrupting: false,
                 finishing: false,
                 last_turn: None,
+                turn_ends: 0,
             }),
+            alert: Mutex::new(super::alerts::Tracker::default()),
             emit,
         });
         // Earlier turns of a resumed conversation go first in the ring, so a
@@ -404,6 +418,7 @@ impl Session {
         let entry = MaviEntry {
             seq: core.next_seq,
             line,
+            at_ms: now_ms(),
         };
         core.next_seq += 1;
         if keep {
@@ -426,9 +441,26 @@ impl Session {
     }
 
     fn emit_status(&self) {
+        let summary = {
+            let mut told = self.alert.lock().unwrap_or_else(|p| p.into_inner());
+            let (summary, questions_only, turn_ends) = {
+                let core = self.core.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    self.summary_of(&core),
+                    core.pending.questions_only(),
+                    core.turn_ends,
+                )
+            };
+            let (next, event) = super::alerts::step(*told, &summary, questions_only, turn_ends);
+            *told = next;
+            if let Some(event) = event {
+                super::alerts::offer(&summary, event);
+            }
+            summary
+        };
         (self.emit)(
             STATUS_EVENT,
-            serde_json::to_value(self.summary()).unwrap_or(Value::Null),
+            serde_json::to_value(summary).unwrap_or(Value::Null),
         );
     }
 
@@ -932,6 +964,7 @@ impl Session {
                 dirty = true;
             }
             Signal::TurnEnded => {
+                core.turn_ends += 1;
                 if core.phase != MaviPhase::Ended {
                     core.phase = MaviPhase::Idle;
                 }

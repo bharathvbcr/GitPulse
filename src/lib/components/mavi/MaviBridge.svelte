@@ -12,7 +12,7 @@
    */
   import { onMount, untrack } from "svelte";
   import { maviStore } from "../../mavi/store.svelte";
-  import { childTabNotice, maviNotices } from "../../mavi/notify";
+  import { childTabNotice, maviNotices, moveMaviAttendance } from "../../mavi/notify";
   import { childTabs } from "../../mavi/childTabs.svelte";
   import { showMaviThread } from "../../mavi/navigate";
   import type { ThreadStatus } from "../../mavi/threads";
@@ -20,6 +20,7 @@
   import { repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
   import { agentEvents } from "../../terminal/agentEvents";
+  import { terminalAttendance } from "../../stores/sessionAlertsStore";
 
   let ready = $state(false);
   const seen = new Map<string, ThreadStatus>();
@@ -74,6 +75,24 @@
       maviStore.openKey === key
     );
   }
+
+  // The native notifier (`crate::alerts`) hears a thread under its agent
+  // session id and stays quiet about the one on screen. Which thread that is
+  // only the page knows; window focus the host reads itself. Reported through
+  // the one attendance list terminals use, since the host keeps one.
+  let attended: string | null = null;
+  $effect(() => {
+    const record = maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined;
+    const shown =
+      $interfaceStore.globalSurface === "repository" && $repoStore.activeTab === "mavi" && maviStore.viewing;
+    const id = shown && record?.sessionId ? record.sessionId : null;
+    untrack(() => {
+      attended = moveMaviAttendance(terminalAttendance, attended, id);
+    });
+  });
+  onMount(() => () => {
+    attended = moveMaviAttendance(terminalAttendance, attended, null);
+  });
 
   $effect(() => {
     if (!ready) return;

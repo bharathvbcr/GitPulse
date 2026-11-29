@@ -197,6 +197,7 @@
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
+  import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { quitRisks } from "./lib/terminal/quitGuard";
   import { maviQuitRisks } from "./lib/mavi/quit";
@@ -957,6 +958,8 @@
     async function focusAgentRequest(id: string) {
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
+        // A Mavi thread asking for the reader is listed by its agent session.
+        if (await showMaviSession(sessionId)) return;
         const record = sessionByNativeId(get(terminalSessions), sessionId);
         if (record) {
           const outcome = await focusTerminalSession(record);

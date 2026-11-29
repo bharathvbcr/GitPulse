@@ -18,6 +18,7 @@
 import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
+  BackgroundTask,
   MaviAttachmentInfo,
   MaviAttachmentKind,
   MaviHunk,
@@ -45,6 +46,7 @@ export function emptyThread(): ThreadState {
     activity: null,
     costUsd: 0,
     backgroundTasks: [],
+    lineAt: null,
     turnFiles: {},
     stderr: [],
     ended: null,
@@ -144,6 +146,8 @@ export function continueInNewSession(state: ThreadState): void {
   s.summary = null;
   state.lastSeq = 0;
   state.ended = null;
+  // The old process's background tasks went with it.
+  state.backgroundTasks = [];
 }
 
 function find<T extends TimelineItem["kind"]>(
@@ -176,9 +180,31 @@ function newTool(state: ThreadState, id: string, name: string, input: Json, pare
     parentId,
     approval: null,
     background: false,
+    startedAt: state.lineAt,
   };
   push(state, tool);
   return tool;
+}
+
+/**
+ * The background list Claude Code now reports. A task already listed keeps
+ * the time it was first seen; a new one is dated by the line that lists it.
+ */
+function backgroundTasks(state: ThreadState, raw: unknown): BackgroundTask[] {
+  const before = new Map(state.backgroundTasks.map((task) => [task.id, task]));
+  const out: BackgroundTask[] = [];
+  for (const entry of arr(raw)) {
+    const task = obj(entry);
+    const id = str(task?.task_id) ?? str(task?.description);
+    if (!task || !id) continue;
+    out.push({
+      id,
+      description: str(task.description) ?? id,
+      type: str(task.task_type) ?? "",
+      since: before.get(id)?.since ?? state.lineAt,
+    });
+  }
+  return out;
 }
 
 function resultText(content: unknown): string {
@@ -450,9 +476,7 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
       break;
     }
     case "background_tasks_changed":
-      state.backgroundTasks = arr(line.tasks)
-        .map((t) => str(obj(t)?.description) ?? str(obj(t)?.task_id) ?? "")
-        .filter(Boolean);
+      state.backgroundTasks = backgroundTasks(state, line.tasks);
       break;
     case "hook_response":
       if (line.outcome && line.outcome !== "success") {
@@ -578,6 +602,9 @@ function onMavi(state: ThreadState, line: Json): void {
     case "mavi_exit": {
       state.ended = str(line.exit) ?? "ended";
       state.activity = null;
+      // A background task is a child of the agent's process group, which the
+      // exit took down with it: none of them is still running.
+      state.backgroundTasks = [];
       for (const item of state.items) {
         if (item.kind === "tool" && item.approval?.state === "open") item.approval.state = "void";
         if (item.kind === "tool" && item.status === "running" && !item.background) item.status = "interrupted";
@@ -633,10 +660,15 @@ function onMavi(state: ThreadState, line: Json): void {
   }
 }
 
-/** Applies one line. Lines at or below `lastSeq` are skipped (replay overlap). */
-export function applyLine(state: ThreadState, line: string, seq = 0): void {
+/**
+ * Applies one line. Lines at or below `lastSeq` are skipped (replay overlap).
+ * `at` is when the host received it (`MaviEntry.at_ms`), which dates the
+ * tool calls and background tasks the line starts.
+ */
+export function applyLine(state: ThreadState, line: string, seq = 0, at: number | null = null): void {
   if (seq && seq <= state.lastSeq) return;
   if (seq) state.lastSeq = seq;
+  state.lineAt = at !== null && Number.isFinite(at) && at > 0 ? at : null;
   let value: unknown;
   try {
     value = JSON.parse(line);
@@ -680,10 +712,13 @@ export function applyLine(state: ThreadState, line: string, seq = 0): void {
   }
 }
 
-export function applyAll(state: ThreadState, lines: Iterable<{ seq: number; line: string } | string>): ThreadState {
+export function applyAll(
+  state: ThreadState,
+  lines: Iterable<{ seq: number; line: string; at_ms?: number } | string>,
+): ThreadState {
   for (const entry of lines) {
     if (typeof entry === "string") applyLine(state, entry);
-    else applyLine(state, entry.line, entry.seq);
+    else applyLine(state, entry.line, entry.seq, entry.at_ms ?? null);
   }
   return state;
 }
