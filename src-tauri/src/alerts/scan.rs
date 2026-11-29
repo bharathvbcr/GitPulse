@@ -994,6 +994,9 @@ fn host_names_from(own: Option<String>) -> Vec<String> {
     }
     let short = own.split('.').next().unwrap_or(&own).to_owned();
     let mut names = vec![format!("{short}.local"), short, own];
+    // Empty and `localhost` are local whatever the machine is called; a host
+    // literally named so adds nothing.
+    names.retain(|name| !name.is_empty() && name != "localhost");
     names.sort();
     names.dedup();
     names
@@ -1561,6 +1564,11 @@ mod tests {
             assert!(osc7_host_is_local(name), "{name} is in the list but the scanner calls it foreign");
         }
         assert!(!names.iter().any(|n| n.is_empty() || n == "localhost"));
+        // A machine named "localhost" adds only its `.local` form.
+        assert_eq!(
+            host_names_from(Some("LocalHost".into())),
+            vec!["localhost.local".to_string()]
+        );
     }
 
     #[test]

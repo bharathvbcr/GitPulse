@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  CONTEXT_UNKNOWN, closeQuestion, contextReadOf, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
+  CONTEXT_UNKNOWN, closeQuestion, contextReadOf, foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, startDirFrom,
   type ContextRead, type SessionVantage, type TerminalContext,
 } from "./sessionContext";
 import { terminalDeadline } from "./inputQueue";
@@ -203,5 +203,23 @@ describe("reading a session's context", () => {
     expect(await readSessionContext({ ...live, exited: true }, read)).toEqual(NONE);
     expect(await readSessionContext({ ...live, sessionId: "" }, read)).toEqual(NONE);
     expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe("foregroundName (spec 004 T-04/T-41)", () => {
+  const base = { process: "2.1.332", busy: true, jobs: true, cwd: "/repo", repo_dir: "" };
+  it("trusts the backend's classification when it sent one, null included", () => {
+    expect(foregroundName(parseTerminalContext({ ...base, agent: "claude" }))).toBe("claude");
+    // A host that classified the program and found no agent: its process name is not consulted.
+    expect(foregroundName(parseTerminalContext({ ...base, process: "claude", agent: null }))).toBeNull();
+  });
+
+  it("falls back to the process name only for a host that predates the field", () => {
+    expect(foregroundName(parseTerminalContext({ ...base, process: "agy" }))).toBe("agy");
+    expect(foregroundName(null)).toBeNull();
+  });
+
+  it("refuses a malformed agent field", () => {
+    expect(parseTerminalContext({ ...base, agent: 7 })).toBeNull();
   });
 });

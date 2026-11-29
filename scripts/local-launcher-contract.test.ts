@@ -39,6 +39,11 @@ describe("local launcher contract", () => {
     expect(agentKindNames().filter((name) => !set.has(name))).toEqual([]);
   });
 
+  it("counts nothing the backend's classifier does not know (agy is the antigravity CLI's own name)", () => {
+    const kinds = new Set([...agentKindNames(), "agy"]);
+    expect(localLauncherSet().filter((name) => !kinds.has(name))).toEqual([]);
+  });
+
   it("says 'not a local agent' in the same words on both sides", () => {
     expect(read("../src-tauri/src/terminal/mod.rs")).toContain(
       'pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";',

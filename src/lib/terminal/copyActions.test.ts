@@ -178,7 +178,9 @@ describe("Markdown and agent formatting", () => {
 
 describe("osc52WriteDecision", () => {
   it("allows a write from a known local launcher without asking or remembering anything", () => {
-    for (const fg of ["claude", "codex", "grok", "agy", "manvi", "/opt/homebrew/bin/Claude"]) {
+    // Not grok: the backend's classifier does not know it, so its notices are
+    // labelled not local and its clipboard writes ask (spec 004 T-41 review).
+    for (const fg of ["claude", "codex", "agy", "manvi", "/opt/homebrew/bin/Claude"]) {
       const out = osc52WriteDecision(newOsc52TabState(), fg);
       expect(out.decision).toBe("allow");
       expect(out.state).toEqual(newOsc52TabState());
@@ -229,7 +231,7 @@ describe("isLocalLauncher", () => {
 
   it("is false for shells, ssh, a version number and an unknown foreground", () => {
     // Claude Code's own process name is its version; the backend's `agent` says it is Claude.
-    for (const fg of ["zsh", "ssh", "2.1.332", "node", "", "   ", null, undefined]) {
+    for (const fg of ["zsh", "ssh", "2.1.332", "node", "grok", "", "   ", null, undefined]) {
       expect(isLocalLauncher(fg)).toBe(false);
     }
   });
@@ -352,5 +354,26 @@ describe("createOsc52Gate", () => {
     g.answer("allow");
     expect(copied).toEqual([]);
     expect(asks).toEqual([]);
+  });
+});
+
+describe("createOsc52Gate across a restart", () => {
+  it("drops a held write without answering, and keeps an answer already given", async () => {
+    const copied: string[] = [];
+    const asks: boolean[] = [];
+    const g = createOsc52Gate({ readForeground: async () => "ssh", copy: (t) => copied.push(t), onAskChange: (a) => asks.push(a), isLive: () => true });
+    await g.write("from the old process");
+    expect(g.asking).toBe(true);
+    g.discardHeld();
+    expect(g.asking).toBe(false);
+    expect(asks).toEqual([true, false]);
+    g.answer("allow");
+    expect(copied).toEqual([]);
+    await g.write("new");
+    g.answer("deny");
+    g.discardHeld();
+    await g.write("after restart");
+    expect(copied).toEqual([]);
+    expect(g.asking).toBe(false);
   });
 });

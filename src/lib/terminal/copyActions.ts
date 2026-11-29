@@ -115,9 +115,11 @@ const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set([
   "devcouncil",
   "manvi",
   "cursor",
-  // ... and process names seen when a host predates that field.
+  // ... and the CLI's own process name, seen when a host predates that field.
+  // Nothing the backend cannot classify belongs here: a launcher it does not
+  // know (grok) is labelled not local in its notices, and must be treated the
+  // same here (pinned both ways by the contract test).
   "agy",
-  "grok",
 ]);
 
 /**
@@ -195,6 +197,12 @@ export interface Osc52Gate {
   answer(answer: Osc52Answer): void;
   /** Whether a question is open. */
   readonly asking: boolean;
+  /**
+   * Drops a held write and closes the question without answering it: the
+   * process that wrote it is gone (the tab restarted). The tab's answer, if
+   * one was given, stands.
+   */
+  discardHeld(): void;
 }
 
 /**
@@ -251,6 +259,12 @@ export function createOsc52Gate(deps: Osc52GateDeps): Osc52Gate {
       const opening = held === null;
       held = newest;
       if (opening) deps.onAskChange(true);
+    },
+    discardHeld(): void {
+      latest = null;
+      if (held === null) return;
+      held = null;
+      deps.onAskChange(false);
     },
     answer(answer: Osc52Answer): void {
       if (held === null) return;

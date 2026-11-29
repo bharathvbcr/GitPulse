@@ -139,7 +139,7 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { askConfirm } from "../stores/modalStore";
@@ -411,7 +411,7 @@
     );
     // A restart while the read ran: the answer describes another process.
     if (activePtyId !== sessionId) return null;
-    return context?.agent ?? context?.process ?? null;
+    return foregroundName(context);
   }
   const osc52Gate = createOsc52Gate({
     readForeground: readForegroundName,
@@ -1554,6 +1554,7 @@
           if (spawning) {
             withdrawOffer();
             osc7501Origin.onStatus(null);
+            osc52Gate.discardHeld();
             devServerUrl = null;
             dismissedDevServerUrl = null;
             agentArtifactDir = null;

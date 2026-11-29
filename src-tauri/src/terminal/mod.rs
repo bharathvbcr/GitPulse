@@ -2251,10 +2251,13 @@ fn foreground_agent_now(
     if closing.load(Ordering::SeqCst) > 0 {
         return None;
     }
-    let child = child.try_lock().ok()?;
+    // Briefly, never for long: `engine_session_context` holds the child lock
+    // across its own process reads, and the frontend asks for that on the
+    // very event this labels. A lock still busy after the budget is "could not
+    // tell". A poisoned one is recovered, as everywhere else here.
+    let child = lock_within(child, FOREGROUND_LOCK_BUDGET).ok()?;
     let root = child.process_id().and_then(|p| i32::try_from(p).ok())?;
-    let group = master
-        .try_lock()
+    let group = lock_within(master, FOREGROUND_LOCK_BUDGET)
         .ok()?
         .as_ref()
         .and_then(|open| open.process_group_leader());
@@ -2283,6 +2286,16 @@ type ForegroundProbeFn = Box<dyn FnMut() -> Option<Option<&'static str>> + Send>
 /// alternating statuses reads the process table at most this often.
 const FOREGROUND_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
+/// How long a reading that could not tell (a lock held elsewhere) stands
+/// before the next notice asks again: short, so a real agent is not labelled
+/// "not a local agent" for long because a context read was running.
+const FOREGROUND_UNKNOWN_RETRY: Duration = Duration::from_millis(25);
+
+/// The most the reader thread waits for the session's child or master lock to
+/// read the foreground, per lock.
+#[cfg(unix)]
+const FOREGROUND_LOCK_BUDGET: Duration = Duration::from_millis(10);
+
 /// The label of an `OSC 7501` notice whose sender is not a local agent CLI:
 /// a shell that has `ssh`ed to another host, or a local program that is not
 /// an agent. Both are told apart from a local agent, never from each other.
@@ -2305,8 +2318,9 @@ struct SessionWatcher {
     /// Reads the foreground for the `OSC 7501` label (spec 004 [T-41]). With
     /// none wired, no sender is verified as a local agent.
     foreground_probe: Option<ForegroundProbeFn>,
-    /// The last foreground reading (the agent CLI there, if any) and when.
-    foreground_seen: Option<(Instant, Option<&'static str>)>,
+    /// The last foreground reading and when: `Some(agent)` when it was read
+    /// (`agent` is the CLI there, if any), `None` when it could not be.
+    foreground_seen: Option<(Instant, Option<Option<&'static str>>)>,
     /// A dialog notice has gone out and not been resolved.
     prompt_announced: bool,
     /// The label that dialog notice went out under, so its resolution says the same.
@@ -2356,6 +2370,9 @@ impl SessionWatcher {
         self
     }
 
+    // Wired only where the foreground can be read (unix); Windows has no
+    // probe, so no notice there is labelled as a local agent's.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn with_foreground_probe(
         mut self,
         probe: impl FnMut() -> Option<Option<&'static str>> + Send + 'static,
@@ -2368,18 +2385,19 @@ impl SessionWatcher {
     /// most once per [`FOREGROUND_PROBE_MIN_INTERVAL`]. No probe, or one that
     /// could not tell, is no agent: a notice is then not labelled as one.
     fn foreground_agent(&mut self) -> Option<&'static str> {
-        if let Some((at, agent)) = self.foreground_seen {
-            if at.elapsed() < FOREGROUND_PROBE_MIN_INTERVAL {
-                return agent;
+        if let Some((at, reading)) = self.foreground_seen {
+            let stands = if reading.is_some() {
+                FOREGROUND_PROBE_MIN_INTERVAL
+            } else {
+                FOREGROUND_UNKNOWN_RETRY
+            };
+            if at.elapsed() < stands {
+                return reading.flatten();
             }
         }
-        let agent = self
-            .foreground_probe
-            .as_mut()
-            .and_then(|probe| probe())
-            .flatten();
-        self.foreground_seen = Some((Instant::now(), agent));
-        agent
+        let reading = self.foreground_probe.as_mut().and_then(|probe| probe());
+        self.foreground_seen = Some((Instant::now(), reading));
+        reading.flatten()
     }
 
     /// The label for a notice read from this session's output that speaks for
@@ -11348,6 +11366,53 @@ mod tests {
         assert_eq!(run(Some(Some(Some("claude")))), "Claude Code");
     }
 
+    /// The probe the reader thread is wired with, against a real PTY: a
+    /// program that is not an agent reads as such, a close under way and a
+    /// lock held elsewhere read as "could not tell", and the held lock costs at
+    /// most its budget, never a wait.
+    #[cfg(unix)]
+    #[test]
+    fn the_foreground_probe_reads_a_real_pty_and_never_waits_on_a_held_lock() {
+        use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut command = CommandBuilder::new("/bin/sleep");
+        command.arg("30");
+        let child: Mutex<Box<dyn Child + Send + Sync>> =
+            Mutex::new(pair.slave.spawn_command(command).expect("spawn sleep"));
+        let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
+        let closing = AtomicUsize::new(0);
+
+        assert_eq!(
+            foreground_agent_now(&child, &master, &closing),
+            Some(None),
+            "sleep holds the foreground and is not an agent"
+        );
+
+        let held = child.lock().unwrap();
+        let started = Instant::now();
+        assert_eq!(foreground_agent_now(&child, &master, &closing), None);
+        assert!(
+            started.elapsed() < FOREGROUND_LOCK_BUDGET * 20,
+            "waited {:?} on a held lock",
+            started.elapsed()
+        );
+        drop(held);
+
+        closing.store(1, Ordering::SeqCst);
+        assert_eq!(foreground_agent_now(&child, &master, &closing), None);
+
+        let mut child = child.into_inner().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     #[test]
     fn osc7501_labels_read_the_foreground_at_most_once_per_interval() {
         let calls = Arc::new(AtomicUsize::new(0));
@@ -11363,6 +11428,7 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             Some(None)
         });
+        let started = Instant::now();
         for i in 0..50 {
             watcher.observe(if i % 2 == 0 {
                 b"\x1b]7501;blocked;A\x07".as_slice()
@@ -11370,10 +11436,14 @@ mod tests {
                 b"\x1b]7501;working;B\x07".as_slice()
             });
         }
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "a flood re-read the foreground"
+        // One read per interval at most, however slow a loaded host makes the
+        // loop: never one per status.
+        let windows = 1 + started.elapsed().as_millis() / FOREGROUND_PROBE_MIN_INTERVAL.as_millis();
+        let reads = calls.load(Ordering::SeqCst);
+        assert!(reads >= 1, "the foreground was never read");
+        assert!(
+            reads as u128 <= windows && reads < 50,
+            "a flood re-read the foreground: {reads} reads in {windows} intervals"
         );
         let notices = events.notices.lock().unwrap();
         assert_eq!(notices.len(), 50);
