@@ -960,15 +960,11 @@ fn host_is_local_with(
     if host.is_empty() || host == "localhost" {
         return true;
     }
-    if cached
-        .get_or_insert_with(&read)
-        .iter()
-        .any(|name| *name == host)
-    {
+    if cached.get_or_insert_with(&read).contains(&host) {
         return true;
     }
     let fresh = read();
-    let matched = fresh.iter().any(|name| *name == host);
+    let matched = fresh.contains(&host);
     *cached = Some(fresh);
     matched
 }
@@ -1582,35 +1578,35 @@ mod tests {
             host_names_from(current.borrow().clone())
         };
         let mut cached = None;
-        assert!(host_is_local_with("OLD-MAC", &mut cached, &read));
+        assert!(host_is_local_with("OLD-MAC", &mut cached, read));
         assert_eq!(reads.get(), 1, "the first look fills the cache");
-        assert!(host_is_local_with("old-mac.local", &mut cached, &read));
+        assert!(host_is_local_with("old-mac.local", &mut cached, read));
         assert_eq!(reads.get(), 1, "a cached name is not read again");
 
         *current.borrow_mut() = Some("new-mac.example".to_owned());
         assert!(
-            host_is_local_with("new-mac", &mut cached, &read),
+            host_is_local_with("new-mac", &mut cached, read),
             "a shell started after the rename reports the new name, which is still this machine"
         );
         assert_eq!(reads.get(), 2, "a miss reads the hostname once more");
-        assert!(host_is_local_with("new-mac.example", &mut cached, &read));
+        assert!(host_is_local_with("new-mac.example", &mut cached, read));
         assert_eq!(reads.get(), 2, "the refreshed names are cached");
         assert!(
-            !host_is_local_with("old-mac", &mut cached, &read),
+            !host_is_local_with("old-mac", &mut cached, read),
             "the old name is no longer this machine"
         );
         assert!(!host_is_local_with(
             "build-box.example.com",
             &mut cached,
-            &read
+            read
         ));
         // Still local whatever the reader says.
-        assert!(host_is_local_with("", &mut cached, &read));
-        assert!(host_is_local_with("LocalHost", &mut cached, &read));
+        assert!(host_is_local_with("", &mut cached, read));
+        assert!(host_is_local_with("LocalHost", &mut cached, read));
         // An unreadable hostname leaves only empty and localhost local.
         *current.borrow_mut() = None;
         let mut empty = None;
-        assert!(!host_is_local_with("new-mac", &mut empty, &read));
+        assert!(!host_is_local_with("new-mac", &mut empty, read));
     }
 
     #[test]
