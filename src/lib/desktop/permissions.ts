@@ -201,7 +201,7 @@ function browserPreviewPermissionsSnapshot(): SystemPermissionsSnapshot {
         title: "Automation",
         required: false,
         status: "on_demand",
-        summary: "Browser preview — requested by macOS only if external scripts or agents send Apple Events to Waylode.",
+        summary: "Browser preview — requested by the system only if external scripts or agents send Apple Events to Waylode.",
         why_needed: "Applies only if external scripts or agents send Apple Events (for example, via osascript) to Waylode; normal Git and agent workflows do not use Apple Events.",
         settings_path: "Privacy & Security → Automation",
         settings_pane: "automation",
