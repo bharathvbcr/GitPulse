@@ -379,12 +379,14 @@ describe("annotated but unregistered commands", () => {
     // and cmd_claim_transfer, without its Labs cloud commands. 376 after
     // merging main-dirty-snapshot-3, which adds cmd_mavi_set_mode,
     // cmd_terminal_grant_to_parent and the terminal console/pool commands.
-    // 377 with cmd_terminal_local_hostnames (this machine's names for the
+    // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
+    // 382 after merging feat/transparent-logs, which adds
+    // cmd_diagnostic_log_files, cmd_diagnostic_log_forward,
+    // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs.
+    // 383 with cmd_terminal_local_hostnames (this machine's names for the
     // terminal's OSC 7 host check, spec 004 T-04).
     // This is the annotated-command count `bun run check:ipc` reports.
-    // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
-    // 379 with both that and cmd_terminal_local_hostnames above.
-    expect(found.size).toBe(379);
+    expect(found.size).toBe(383);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }
