@@ -2004,6 +2004,18 @@ fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String>
     Ok(std::fs::canonicalize(&validated).unwrap_or(validated))
 }
 
+/// [`canonical_trusted_repo`] for the three terminal reads (`list`, `read`,
+/// `wait`), which only look at the registry: an inert repository is admitted
+/// too. Every call that starts, writes to, closes or opens something stays on
+/// [`canonical_trusted_repo`].
+pub(crate) fn canonical_readable_repo(repo_path: &str) -> Result<std::path::PathBuf, String> {
+    crate::repository_trust::require_git_safe(Path::new(repo_path))
+        .map_err(|e| e.into_message())?;
+    let validated =
+        crate::engine::git_cli::validate_repo_git_safe(repo_path).map_err(|e| e.into_message())?;
+    Ok(std::fs::canonicalize(&validated).unwrap_or(validated))
+}
+
 #[derive(Debug, Clone)]
 enum CallerIdentity {
     Session(String),
@@ -3313,7 +3325,7 @@ pub(crate) fn execute_with_shell_reads(
             external_caller_id,
             include_repo_shells,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let repo_buf = canonical_readable_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -3398,7 +3410,7 @@ pub(crate) fn execute_with_shell_reads(
             wait_for_idle,
             since_seq,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let repo_buf = canonical_readable_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -3448,7 +3460,7 @@ pub(crate) fn execute_with_shell_reads(
             grep,
             last_command_only,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let repo_buf = canonical_readable_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,

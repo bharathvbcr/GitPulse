@@ -877,22 +877,9 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // Read-only tools that still need a person's approval, and why. A tool added
     // here is a decision someone took on purpose.
     //
-    // `waylode_terminal_list` reads, but it goes through the same context
-    // resolver as terminal spawn, exec and send (`resolve_orchestrate_context`),
-    // and a terminal is the one thing an inert repository never covers.
-    //
     // `waylode_agent_peers` reads, but it is agent-to-agent: A2A, like the
     // kickoff and the agent's own launch, needs an approval (spec 004 T-52).
-    //
-    // `waylode_terminal_read` and `waylode_terminal_wait` address a terminal
-    // session through the same resolver, so they are on the same side as
-    // `waylode_terminal_list`.
-    const NEEDS_APPROVAL: &[&str] = &[
-        "waylode_agent_peers",
-        "waylode_terminal_list",
-        "waylode_terminal_read",
-        "waylode_terminal_wait",
-    ];
+    const NEEDS_APPROVAL: &[&str] = &["waylode_agent_peers"];
 
     let inert = repo();
     let hostile = repo();
@@ -911,7 +898,11 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
             // Every required argument, so the call reaches the tool: one that
             // stops at argument validation was never asked about trust, and a
             // sweep that counts that as "not refused" proves nothing.
-            for required in tool["inputSchema"]["required"].as_array().into_iter().flatten() {
+            for required in tool["inputSchema"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
                 let key = required.as_str().unwrap();
                 if arguments.get(key).is_some() {
                     continue;
@@ -1048,4 +1039,49 @@ fn a_ledger_write_needs_an_approval_an_inert_repository_does_not_give() {
 
     crate::ledger::bindings::repository_address_readonly(&path)
         .expect("the read-only address needs no approval");
+}
+
+/// The three terminal reads look at the registry and start nothing, so an inert
+/// repository is admitted for them; what starts, writes to, closes or opens a
+/// terminal is not, in the same repository.
+#[test]
+fn the_terminal_reads_are_admitted_in_an_inert_repository_and_the_writes_are_not() {
+    let inert = repo();
+    let path = text(inert.path());
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+    crate::terminal::orchestrate::canonical_readable_repo(&path)
+        .expect("a read of the terminal registry needs no approval");
+
+    let hostile = repo();
+    name_a_program(hostile.path());
+    let message =
+        crate::terminal::orchestrate::canonical_readable_repo(&text(hostile.path())).unwrap_err();
+    assert!(refused(&message), "{message}");
+
+    for (tool, arguments) in [
+        (
+            "waylode_terminal_spawn",
+            serde_json::json!({ "repo_path": path }),
+        ),
+        (
+            "waylode_terminal_exec",
+            serde_json::json!({ "repo_path": path, "command": "true" }),
+        ),
+        (
+            "waylode_terminal_send",
+            serde_json::json!({ "repo_path": path, "child_session_id": "x", "input": "x" }),
+        ),
+        (
+            "waylode_terminal_close",
+            serde_json::json!({ "repo_path": path, "child_session_id": "x" }),
+        ),
+        (
+            "waylode_terminal_open_file",
+            serde_json::json!({ "repo_path": path, "path": "a.rs" }),
+        ),
+    ] {
+        let message = crate::mcp::handle_tool_call(tool, &arguments)
+            .expect_err(&format!("{tool} was admitted in an inert repository"));
+        assert!(refused(&message), "{tool}: {message}");
+    }
 }
