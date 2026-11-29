@@ -62,7 +62,7 @@ fn show_latency_ms() -> u128 {
 /// The defect: `set_background_sessions` only stores a flag, and a reader
 /// parked in its hidden hold was not woken by it, so a tab shown 90 ms into
 /// the hold waited the remaining ~160 ms for its tail. With the hold waited
-/// out in 16 ms slices that is one slice and a poll. Timing under host load is
+/// out in 40 ms slices that is at most one slice and a poll. Timing under host load is
 /// a spread, so the median of several runs is what is asserted, against a
 /// bound the old behaviour (~160 ms) is well past.
 #[test]
@@ -106,8 +106,20 @@ fn a_hidden_session_holding_a_burst_wakes_a_bounded_number_of_times_and_counts_e
         None,
     )
     .unwrap();
+    let hidden = |id: &str| {
+        state
+            .test_engine
+            .lock_sessions()
+            .get(id)
+            .unwrap()
+            .hidden
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     set_background_sessions(&state, std::slice::from_ref(&spawned.id));
-    std::thread::sleep(Duration::from_millis(300));
+    // The flag reaches the host by a send nobody waits on: wait for it, or a
+    // burst written before it lands is sent at once with no hidden laps.
+    assert!(wait_until(Duration::from_secs(2), || hidden(&spawned.id)));
+    std::thread::sleep(Duration::from_millis(100));
     let before = reader_wakeups(&state, &spawned.id).unwrap();
     std::fs::write(&go, b"").unwrap();
     // Past the 250 ms hold and the send that ends it.
