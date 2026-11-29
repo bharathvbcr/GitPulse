@@ -28,9 +28,11 @@ pub struct DevmapBuildProgress {
     pub total_stages: u8,
 }
 
+#[cfg(feature = "gui")]
 static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
 /// Wired once at startup, beside the other emitters.
+#[cfg(feature = "gui")]
 pub fn set_app_handle(handle: tauri::AppHandle) {
     let _ = APP.set(handle);
 }
@@ -114,6 +116,7 @@ impl CommandLog {
 
     /// Publish one stage to the UI. Bounded by the same `PROGRESS_LINES` cap as
     /// the log, and silent when no app handle exists (tests, the MCP binary).
+#[cfg(feature = "gui")]
     fn emit_stage(&self, stage: u8) {
         let Some(repository) = self.repository.as_ref() else {
             return;
@@ -130,6 +133,9 @@ impl CommandLog {
             );
         }
     }
+
+    #[cfg(not(feature = "gui"))]
+    fn emit_stage(&self, _stage: u8) {}
 
     pub(super) fn finish(
         mut self,

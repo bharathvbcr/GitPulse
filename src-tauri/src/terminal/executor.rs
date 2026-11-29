@@ -139,7 +139,7 @@ impl Executor {
     {
         // A one-slot channel used once: the worker sends without blocking, the
         // future awaits. `None` from `recv` means the job was dropped unrun.
-        let (reply, mut answer) = tauri::async_runtime::channel::<Result<T, String>>(1);
+        let (reply, mut answer) = crate::rt::channel::<Result<T, String>>(1);
         let mut timing = CommandTiming::queue(operation);
         self.submit(Box::new(move || {
             if reply.is_closed() {
@@ -323,7 +323,7 @@ mod tests {
     use std::time::Instant;
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
-        tauri::async_runtime::block_on(future)
+        crate::rt::block_on(future)
     }
 
     fn wait_until(within: Duration, mut done: impl FnMut() -> bool) -> bool {

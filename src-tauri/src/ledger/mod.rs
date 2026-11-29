@@ -990,6 +990,7 @@ fn dropped_scope_this_process() -> String {
 /// would be a large change for a notification. Storing it here keeps the write
 /// path unchanged; when it is absent — in tests, and before setup runs — the
 /// append still happens and only the announcement is skipped.
+#[cfg(feature = "gui")]
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 
 /// What `ledger-appended` carries. The cursor is enough: a listener asks
@@ -1002,10 +1003,12 @@ pub struct LedgerAppended {
 }
 
 /// Installs the handle used to announce appends. Called once, from setup.
+#[cfg(feature = "gui")]
 pub fn set_app_handle(handle: tauri::AppHandle) {
     let _ = APP.set(handle);
 }
 
+#[cfg(feature = "gui")]
 fn announce(repo_path: &str, cursor: i64) {
     use tauri::Emitter;
     if let Some(app) = APP.get() {
@@ -1022,6 +1025,9 @@ fn announce(repo_path: &str, cursor: i64) {
         }
     }
 }
+
+#[cfg(not(feature = "gui"))]
+fn announce(_repo_path: &str, _cursor: i64) {}
 
 /// One segment of an event action name: lowercase ASCII letters and digits,
 /// every other character folded to `_`.

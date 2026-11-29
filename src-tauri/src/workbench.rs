@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
+#[cfg(feature = "gui")]
 use tauri::{Emitter, State};
 
 pub(crate) mod agent_models;
@@ -21,12 +22,20 @@ pub(crate) mod ci_watch;
 pub(crate) mod claude_hook;
 pub mod conversation;
 #[doc(hidden)]
+#[cfg(feature = "gui")]
+pub mod external_changes;
+#[cfg(not(feature = "gui"))]
+#[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
 mod lineage;
 pub(crate) mod managed_run;
+#[cfg(feature = "gui")]
+pub(crate) mod notifications;
+#[cfg(not(feature = "gui"))]
+#[path = "workbench/notifications_headless.rs"]
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
@@ -40,6 +49,7 @@ pub(crate) mod store_probe;
 mod suggest;
 pub mod terminal_command;
 mod terminal_launch;
+#[cfg(feature = "gui")]
 pub(crate) mod terminal_run;
 pub(crate) mod verification_driver;
 pub(crate) mod verification_gate;
@@ -527,6 +537,7 @@ impl WorkbenchState {
 
     /// [`Self::reserve_within`] off the async runtime: a queued request holds
     /// a blocking-pool thread, never an async worker.
+    #[cfg(feature = "gui")]
     async fn admit(&self) -> Result<Reservation, WorkbenchError> {
         // A free slot, or a closed host, is answered here: only a request that
         // must wait costs a blocking-pool thread.
@@ -1444,6 +1455,7 @@ pub(super) fn query(store: &Store, method: &str, input: &str) -> Result<Value, W
         .map_err(|e| WorkbenchError::new("protocol_error", e.to_string()))
 }
 
+#[cfg(feature = "gui")]
 fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     if let Some(sequence) = response["sequence"].as_u64() {
         // The durable event is already committed. A lost wake-up is repaired by
@@ -1454,6 +1466,7 @@ fn announce<R: tauri::Runtime>(app: &tauri::AppHandle<R>, response: &Value) {
     }
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_launch_terminal(
     state: State<'_, WorkbenchState>,
@@ -1475,6 +1488,7 @@ pub async fn cmd_workbench_launch_terminal(
     .map_err(|e| WorkbenchError::new("worker_error", e.to_string()))?
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_request(
     state: State<'_, WorkbenchState>,
@@ -1494,6 +1508,7 @@ pub async fn cmd_workbench_request(
     Ok(response.to_string())
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_register_repository(
     state: State<'_, WorkbenchState>,
@@ -1523,6 +1538,7 @@ pub async fn cmd_workbench_register_repository(
 /// Point a registered repository at the checkout it now lives in, after a
 /// move or a re-clone. The host resolves `repo_path` to its git identity; the
 /// store keeps the repository's id, so its tasks and their history stay put.
+#[cfg(feature = "gui")]
 #[tauri::command]
 pub async fn cmd_workbench_relink_repository(
     state: State<'_, WorkbenchState>,
@@ -1572,6 +1588,7 @@ pub struct InboxDecomposeReceipt {
     pub inbox_message: crate::engine::agent_bus::AgentBusMessage,
 }
 
+#[cfg(feature = "gui")]
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn cmd_inbox_decompose_task(

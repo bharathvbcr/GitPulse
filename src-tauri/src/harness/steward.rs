@@ -846,6 +846,7 @@ pub fn note_cloud_key_answer(model: &str, answer: Option<bool>) {
 
 /// Installs and starts the periodic Manvi steward background loop in the
 /// GitPulse desktop app process. Idempotent.
+#[cfg(feature = "gui")]
 pub fn install<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     workbench: WorkbenchState,

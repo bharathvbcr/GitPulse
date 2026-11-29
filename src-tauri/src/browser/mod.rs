@@ -53,14 +53,15 @@
 //! macOS only for now: elsewhere the commands answer [`UNSUPPORTED`] and the
 //! session type is not offered.
 
+#[cfg(feature = "gui")]
 pub mod commands;
 pub mod local_servers;
 pub mod policy;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 mod pane;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "gui"))]
 pub use pane::{
     close, close_all, inspect_point, is_open, open, open_count, set_bounds, set_visible,
     snapshot_png, with_webview, EventSink,

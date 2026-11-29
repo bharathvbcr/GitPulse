@@ -443,6 +443,7 @@ pub fn run(own_identifier: Option<&str>, shipped_identifier: &str) {
 /// and Linux, debug builds (`cargo run` / `tauri dev`) also skip inheriting
 /// production WebView data; release builds resolve directly from
 /// `config_identifier`.
+#[cfg(feature = "gui")]
 pub fn run_pre_webview(config_identifier: &str) {
     #[cfg(target_os = "macos")]
     let own = {

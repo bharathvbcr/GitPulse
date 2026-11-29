@@ -2898,9 +2898,9 @@ fn post_message_locked(
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
     .inspect(|persisted| {
-        #[cfg(not(test))]
+        #[cfg(all(not(test), feature = "gui"))]
         crate::workbench::notifications::sync_graft_inbox_message(persisted);
-        #[cfg(test)]
+        #[cfg(any(test, not(feature = "gui")))]
         let _ = persisted;
     })
 }

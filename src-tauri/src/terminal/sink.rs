@@ -15,14 +15,20 @@
 //!
 //! The sink is replaceable (a page that was reloaded, or a task terminal taken
 //! over by the next view) and the reader always sends to the current one.
+#[cfg(feature = "gui")]
 use super::TerminalOutputPayload;
+#[cfg(feature = "gui")]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(feature = "gui")]
 use base64::Engine;
 use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(feature = "gui")]
 use tauri::ipc::{Channel, InvokeResponseBody};
+#[cfg(feature = "gui")]
 use tauri::{AppHandle, Emitter};
 
 /// A view's channel for one session's output: raw bytes, then one marker.
+#[cfg(feature = "gui")]
 pub type OutputChannel = Channel<InvokeResponseBody>;
 
 /// The message a channel carries after a session's last byte, before its exit
@@ -46,6 +52,7 @@ pub struct OutputSink {
 
 impl OutputSink {
     /// The page's channel, which is how a view receives output.
+    #[cfg(feature = "gui")]
     pub fn channel(channel: OutputChannel) -> Self {
         Self {
             send: Arc::new(move |_, frame| {
@@ -63,6 +70,7 @@ impl OutputSink {
     /// benches that count what a session sends. No view is attached through
     /// this; the end marker is not an event.
     #[doc(hidden)]
+    #[cfg(feature = "gui")]
     pub fn events<R: tauri::Runtime>(app: &AppHandle<R>) -> Self {
         let app = app.clone();
         Self {

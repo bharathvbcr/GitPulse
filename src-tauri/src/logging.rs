@@ -1210,7 +1210,7 @@ fn record_poll_skip_into(logger: &RingLogger, line: &str) {
 
 /// Off the GUI thread: the diagnostics view polls this, and a tail read that
 /// waits on a slow disk must not freeze the window.
-#[tauri::command(async)]
+#[cfg_attr(feature = "gui", tauri::command(async))]
 pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
     record_poll_skip();
     diagnostic_tail(max_lines.unwrap_or(DEFAULT_TAIL_LINES))
@@ -1219,6 +1219,7 @@ pub fn cmd_diagnostic_log_tail(max_lines: Option<usize>) -> Vec<String> {
 /// On the blocking pool, not the GUI thread a plain `#[tauri::command]` runs
 /// on: the read can wait up to [`GENERATION_LOCK_WAIT`] for the cross-process
 /// lock, then reads and redacts two generations of the durable log.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_persisted_log(max_lines: Option<usize>) -> PersistedLog {
     let max_lines = max_lines.unwrap_or(DEFAULT_TAIL_LINES);
@@ -1252,6 +1253,7 @@ pub(crate) fn sink_degraded() -> Option<String> {
 
 /// Runs `work` on the blocking pool. Every log-file command below reads or
 /// writes a disk another process may hold a lock on.
+#[cfg(feature = "gui")]
 async fn on_blocking_pool<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
@@ -1262,6 +1264,7 @@ async fn on_blocking_pool<T: Send + 'static>(
 
 /// The log directory's own account of itself: what is kept, how long, and what
 /// the last prune did.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_log_files() -> LogFilesReport {
     on_blocking_pool(retention::log_files_report)
@@ -1273,6 +1276,7 @@ pub async fn cmd_diagnostic_log_files() -> LogFilesReport {
 
 /// The frontend's route into the durable log. Redaction, the ring and the disk
 /// all apply because the lines go through the same logger as the backend's own.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_log_forward(entries: Vec<FrontendLogEntry>) -> ForwardOutcome {
     let offered = entries.len() as u64;
@@ -1285,6 +1289,7 @@ pub async fn cmd_diagnostic_log_forward(entries: Vec<FrontendLogEntry>) -> Forwa
 }
 
 /// Debug-level recording on or off, until the app restarts.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_set_detailed(enabled: bool) -> bool {
     on_blocking_pool(move || set_detailed_logging(enabled))
@@ -1293,6 +1298,7 @@ pub async fn cmd_diagnostic_set_detailed(enabled: bool) -> bool {
 }
 
 /// Opens the log directory in the platform file manager.
+#[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_diagnostic_reveal_logs(app: tauri::AppHandle) -> Result<(), String> {
     let (dir, _) = sink_location().ok_or_else(|| {
