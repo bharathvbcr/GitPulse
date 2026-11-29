@@ -1634,29 +1634,76 @@ fn relay_tls_stack_is_rustls() {
         lock.contains("name = \"rustls\"\n"),
         "Cargo.lock does not resolve rustls"
     );
+}
 
-    // Whenever a config is built, on any platform, it must be ring's. Only a host
-    // with no CA bundle may refuse, and it must say so rather than build an
-    // empty trust store; macOS and Windows always have roots.
-    match super::tunnel::relay_tls_client_config() {
-        Ok(config) => {
-            let ring = rustls::crypto::ring::default_provider();
-            assert_eq!(
-                config.crypto_provider().cipher_suites,
-                ring.cipher_suites,
-                "relay client must use the ring crypto provider"
-            );
-            assert_eq!(
-                config.crypto_provider().kx_groups.len(),
-                ring.kx_groups.len(),
-                "relay client must use ring's key exchange groups"
-            );
-        }
-        Err(e) => {
-            if cfg!(any(target_os = "macos", windows)) {
-                panic!("the OS root store always has roots on macOS and Windows: {e}");
-            }
-            assert!(e.contains("OS trust store"), "unexpected error: {e}");
-        }
-    }
+/// The config the relay builds from the OS roots is ring's. A host with no CA bundle (a bare
+/// Linux image without `ca-certificates`) fails here, loudly, rather than passing without
+/// having checked the provider: macOS, Windows and CI images always have roots.
+#[test]
+fn relay_tls_client_config_uses_ring_and_the_os_roots() {
+    let config = super::tunnel::relay_tls_client_config()
+        .unwrap_or_else(|e| panic!("this host has no OS root certificates to test with: {e}"));
+    let ring = rustls::crypto::ring::default_provider();
+    assert_eq!(
+        config.crypto_provider().cipher_suites,
+        ring.cipher_suites,
+        "relay client must use the ring crypto provider"
+    );
+    assert_eq!(
+        config.crypto_provider().kx_groups.len(),
+        ring.kx_groups.len(),
+        "relay client must use ring's key exchange groups"
+    );
+}
+
+/// An empty or unparsable root set is a refusal, never an empty trust store that would fail
+/// every handshake later. Host-independent: the roots are supplied.
+#[test]
+fn relay_tls_refuses_when_there_are_no_usable_roots() {
+    let none = super::tunnel::relay_tls_config_from_roots(Vec::new(), "[]")
+        .expect_err("no roots must be refused");
+    assert!(none.contains("OS trust store"), "{none}");
+    let garbage = vec![rustls::pki_types::CertificateDer::from(vec![
+        0x30, 0x03, 0x01, 0x02, 0x03,
+    ])];
+    let bad = super::tunnel::relay_tls_config_from_roots(garbage, "[]")
+        .expect_err("an unparsable root must be refused");
+    assert!(bad.contains("OS trust store"), "{bad}");
+}
+
+/// The relay connects through the verified config and nothing weakens it. Reverting the
+/// connect to plain `connect_async` or adding a custom verifier changes this file's text.
+#[test]
+fn relay_connect_passes_the_verified_connector_and_never_disables_verification() {
+    let src = include_str!("tunnel.rs");
+    let code: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !code.contains(".dangerous()"),
+        "tunnel.rs disables certificate verification"
+    );
+    assert!(
+        !code.contains("danger_accept"),
+        "tunnel.rs disables certificate verification"
+    );
+    assert!(
+        !code.contains("connect_async("),
+        "tunnel.rs connects without the relay's TLS config"
+    );
+    assert!(
+        code.contains("tokio_tungstenite::Connector::Rustls(cfg)"),
+        "the relay connector is not built from relay_tls_client_config()"
+    );
+    let connect = code
+        .split("connect_async_tls_with_config(")
+        .nth(1)
+        .and_then(|rest| rest.split(".await").next())
+        .expect("the relay connect call");
+    assert!(
+        connect.contains("Some(connector)"),
+        "the connect call does not pass the connector: {connect}"
+    );
 }
