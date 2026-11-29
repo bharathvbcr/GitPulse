@@ -275,6 +275,7 @@
   import { observeResize } from "../dom/observeResize";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
+  import { createMoveCoalescer } from "../terminal/fitSchedule";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
 
   /** The shared wire shape; aliased for this panel's existing call sites. */
@@ -673,6 +674,22 @@
   );
   const splitRoot = $derived<SplitNode | null>(activeGroup?.tree ?? null);
   const visibleIds = $derived(visiblePaneIds(splitRoot, activeId, zoomedPaneId));
+  /**
+   * Unzooming brings every hidden sibling back into the layout at once, and each
+   * pane's own observer then fits it as the layout settles: a burst of PTY
+   * resizes, some at an intermediate size. Every session is told first, so its
+   * fits are held and it fits once after the layout is quiet.
+   */
+  let lastZoomedPaneId: string | null = null;
+  $effect(() => {
+    const zoomed = zoomedPaneId;
+    untrack(() => {
+      const unzoomed = lastZoomedPaneId !== null && zoomed === null;
+      lastZoomedPaneId = zoomed;
+      if (!unzoomed) return;
+      for (const session of Object.values(sessions)) session?.holdFits("unzoom");
+    });
+  });
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
@@ -4414,10 +4431,18 @@
     event.stopPropagation();
     const handle = event.currentTarget as HTMLElement | null;
     const pointerId = event.pointerId;
-    handle?.setPointerCapture?.(pointerId);
+    try {
+      handle?.setPointerCapture?.(pointerId);
+    } catch {
+      // The pointer is already gone (a touch that ended, a synthetic event): the drag
+      // follows window-level moves without capture, and release ends it.
+    }
     sashDragging = true;
 
-    const onMove = (moveEvent: PointerEvent) => {
+    // One measurement and one re-normalisation per frame, from the newest pointer
+    // position: pointer events outrun frames, and each forced layout the screen
+    // never shows is wasted. Release applies the last position before it ends.
+    const moves = createMoveCoalescer<{ clientX: number; clientY: number }>((moveEvent) => {
       if (!panesContainerEl || !splitRoot) return;
       const rect = panesContainerEl.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
@@ -4430,10 +4455,16 @@
         const localRatio = sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       }
-    };
+    });
+    const onMove = (moveEvent: PointerEvent) => moves.push({ clientX: moveEvent.clientX, clientY: moveEvent.clientY });
 
     const finish = () => {
-      handle?.releasePointerCapture?.(pointerId);
+      moves.flush();
+      try {
+        handle?.releasePointerCapture?.(pointerId);
+      } catch {
+        // Capture was never taken, or is already released.
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);

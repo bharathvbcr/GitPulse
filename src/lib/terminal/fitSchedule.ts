@@ -25,6 +25,17 @@ export const FIT_MIN_INTERVAL_MS = 32;
  */
 export const FIT_DRAG_SETTLE_MS = 96;
 
+/**
+ * Quiet interval (ms) that ends a native window live-resize. The window's
+ * `resize` events are a gesture like a sash drag: the PTY hears of the final
+ * size once, this long after the last event, not at the throttle's rate.
+ */
+export const FIT_WINDOW_SETTLE_MS = 100;
+/** The same for a font-size slider: each step changes the cell size, only the last one the PTY. */
+export const FIT_FONT_SETTLE_MS = 120;
+/** And for a layout change that moves many panes at once (unzoom). */
+export const FIT_UNZOOM_SETTLE_MS = 100;
+
 export interface FitSchedulerOptions {
   minIntervalMs?: number;
   dragSettleMs?: number;
@@ -50,6 +61,13 @@ export interface FitScheduler {
    * false settles on the next animation frame if any request arrived.
    */
   setDragging(dragging: boolean): void;
+  /**
+   * A gesture that is not a pointer drag (window live-resize, a font slider, an
+   * unzoom that moves every pane) is under way: layout requests are held, and
+   * once `quietMs` pass with no further call one fit runs on the next frame
+   * with `cause`. Each call extends the hold.
+   */
+  hold(cause: ResizeCause, quietMs?: number): void;
   /**
    * The terminal is being shown, or the metrics under its grid changed: fit
    * once on the next animation frame, which is after the layout that made it
@@ -78,6 +96,9 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
   let timer: unknown = null;
   let dragging = false;
   let dragDirty = false;
+  let held = false;
+  let holdTimer: unknown = null;
+  let holdCause: ResizeCause = "unknown";
 
   /** The cause of the fit that is pending; the newest one that names itself wins. */
   let pendingCause: ResizeCause | null = null;
@@ -91,6 +112,11 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
     if (timer === null) return;
     clearTimer(timer);
     timer = null;
+  };
+  const dropHold = () => {
+    if (holdTimer !== null) clearTimer(holdTimer);
+    holdTimer = null;
+    held = false;
   };
 
   const settle: FitScheduler["settle"] = (after, cause) => {
@@ -110,6 +136,12 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
   return {
     request(cause) {
       if (cause) pendingCause = cause;
+      // A hold ends in its own fit, so a layout request inside one only marks the
+      // fit as owed; arming the drag's shorter timer as well would fit twice.
+      if (held) {
+        dragDirty = true;
+        return;
+      }
       if (dragging) {
         dragDirty = true;
         dropTimer();
@@ -134,18 +166,67 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
     setDragging(next) {
       if (dragging === next) return;
       dragging = next;
-      if (!next && (dragDirty || timer !== null)) {
+      if (!next && !held && (dragDirty || timer !== null)) {
         settle(undefined, "drag-settle");
       }
+    },
+    hold(cause, quietMs = FIT_WINDOW_SETTLE_MS) {
+      holdCause = cause;
+      pendingCause = cause;
+      held = true;
+      dropTimer();
+      if (holdTimer !== null) clearTimer(holdTimer);
+      holdTimer = setTimer(() => {
+        holdTimer = null;
+        held = false;
+        if (!dragging) settle(undefined, holdCause);
+      }, quietMs);
     },
     settle,
     cancel() {
       dragging = false;
       dragDirty = false;
+      dropHold();
       dropTimer();
       pendingCause = null;
       frames.cancel();
       afterFit.clear();
+    },
+  };
+}
+
+/**
+ * Applies only the newest of a stream of values, once per animation frame.
+ * A pointer drag delivers events faster than frames; measuring and relaying
+ * out for each one is forced layout the screen never shows. `flush` applies
+ * the pending value now (the release of the gesture), `cancel` drops it.
+ */
+export interface MoveCoalescer<T> {
+  push(value: T): void;
+  flush(): void;
+  cancel(): void;
+}
+
+export function createMoveCoalescer<T>(apply: (latest: T) => void, raf?: Raf, caf?: Caf): MoveCoalescer<T> {
+  const frames = createFrameScheduler(raf, caf);
+  let latest: { value: T } | null = null;
+  const run = () => {
+    const pending = latest;
+    latest = null;
+    if (pending) apply(pending.value);
+  };
+  return {
+    push(value) {
+      latest = { value };
+      frames.schedule(run);
+    },
+    flush() {
+      frames.cancel();
+      run();
+    },
+    cancel() {
+      frames.cancel();
+      latest = null;
     },
   };
 }

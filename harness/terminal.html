@@ -1985,32 +1985,32 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         // Rows and popovers that used to sit above the grid change its height,
         // and every height change is a PTY resize. They float over its top edge now.
         await section(async (check) => {
-          tabs()[0].click(); await wait(400);
+          tabs()[0].click(); await wait(250);
           const { addToTray, clearTray, trayFor } = await import("../src/lib/terminal/contextTray");
           const repoKey = "/fixture/GitPulse";
           const panel = () => shownPanels()[0];
           const snap = () => { const box = boxOf(panel()); return { rows: rowsOf(panel()), h: box.clientHeight, w: box.clientWidth, top: Math.round(box.getBoundingClientRect().top) }; };
           const base = snap();
           let mark = resizeLog.length;
-          button("Find in terminal").click(); await wait(500);
+          button("Find in terminal").click(); await wait(300);
           const bar = visible('[role="search"][aria-label="Find in terminal"]')[0];
           check("the find bar floats over the grid's top edge", () => Boolean(bar) && bar.closest("[data-terminal-overlays]") !== null && bar.getBoundingClientRect().bottom > boxOf(panel()).getBoundingClientRect().top);
           check(`opening Find leaves the grid and the PTY alone (${JSON.stringify(snap())} vs ${JSON.stringify(base)}, resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
-          label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await wait(500);
+          label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await wait(300);
           check(`closing Find leaves the grid and the PTY alone (resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
           addToTray(repoKey, { checkout: repoKey, path: "a.ts", startLine: 1, endLine: 3 });
           const chip = () => document.querySelector('[data-testid="terminal-context-tray"]');
-          for (let waited = 0; !chip() && waited < 3000; waited += 50) await wait(50);
-          await wait(300);
+          for (let waited = 0; !chip() && waited < 3000; waited += 50) await wait(250);
+          await wait(250);
           check("the context tray floats over the panes, not above them", () => Boolean(chip()) && chip().closest("[data-terminal-overlay]") !== null);
           check(`showing the context tray leaves the grid and the PTY alone (${JSON.stringify(snap())} vs ${JSON.stringify(base)}, resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
-          clearTray(repoKey); await wait(400);
+          clearTray(repoKey); await wait(250);
           check(`clearing the context tray leaves the grid and the PTY alone (resizes ${JSON.stringify(since(mark))})`, () => trayFor(repoKey).length === 0 && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
           // Tab options and the session finder are strip popovers.
           await dockMenu("dock-menu-tab-options");
           const form = visible('input[aria-label="Terminal tab name"]')[0];
           check(`opening tab options leaves the grid and the PTY alone (${form ? "opened" : "not opened"}; resizes ${JSON.stringify(since(mark))})`, () => Boolean(form) && form.closest("[data-terminal-overlay]") !== null && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
-          await dockMenu("dock-menu-tab-options"); await wait(300);
+          await dockMenu("dock-menu-tab-options"); await wait(250);
         });
 
         await section(async (check) => {
@@ -2150,6 +2150,86 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the drag is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(500);
+        });
+
+        // Trailing-edge discipline: a gesture's PTY resize comes once, after it settles.
+        await section(async (check) => {
+          // The native window's live-resize: `resize` events with the box changing under them.
+          // (This page cannot drag a native window, so the same two things are driven: the
+          // box and the events a real drag delivers beside it.)
+          tabs()[0].click(); await wait(250);
+          root.style.maxWidth = "1300px"; await wait(360);
+          let mark = resizeLog.length;
+          const started = performance.now();
+          let frames = 0;
+          for (let x = 1300; x >= 700; x -= 12) {
+            root.style.maxWidth = `${x}px`;
+            window.dispatchEvent(new Event("resize"));
+            await frame(); frames++;
+          }
+          const during = since(mark).length;
+          await wait(300);
+          const told = since(mark);
+          check(`a window live-resize tells no PTY while it is moving (${during} resizes in ${frames} frames, ${Math.round(performance.now() - started)} ms)`, () => during === 0);
+          check(`and tells the visible session once, after it settles (${JSON.stringify(told)})`, () => told.length === 1 && told[0].cols < 100);
+          const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
+          check(`the last width of the live-resize is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
+          restoreRoot(); await wait(360);
+
+          // The font-size slider: one input event per step, each a new cell size.
+          mark = resizeLog.length;
+          for (let size = 12; size <= 20; size++) { interfaceStore.setTerminalFontSize(size); await wait(30); }
+          const duringFont = since(mark).length;
+          await wait(300);
+          check(`a font slider tells no PTY per step (${duringFont} resizes during nine steps)`, () => duringFont === 0);
+          check(`and tells the visible session once at the end (${JSON.stringify(since(mark))})`, () => since(mark).length === 1);
+          interfaceStore.setTerminalFontSize(12); await wait(360);
+        });
+
+        await section(async (check) => {
+          // Unzoom brings every pane back at once: each is told once, after the layout settles.
+          tabs()[0].click(); await wait(250);
+          button("Split terminal right").click(); await wait(300);
+          await wait(250);
+          check("split view shows two panes before the zoom", () => shownPanels().length === 2);
+          button("Zoom active pane").click(); await wait(420);
+          check("zoom shows one pane", () => shownPanels().length === 1);
+          const mark = resizeLog.length;
+          button("Restore split panes").click(); await wait(480);
+          const told = since(mark);
+          const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
+          check(`unzoom shows both panes again`, () => shownPanels().length === 2);
+          check(`unzoom tells each pane at most once (${JSON.stringify(perPane)})`, () => Object.values(perPane).every((count) => count <= 1));
+          check("and both fill their boxes", () => shownPanels().every(fitsHeight));
+          button("Close split view").click(); await wait(250);
+        });
+
+        await section(async (check) => {
+          // Sash drag: pointermove events outrun frames; the canvas is measured once per frame.
+          tabs()[0].click(); await wait(250);
+          button("Split terminal right").click(); await wait(360);
+          const sash = visible(".terminal-split-sash")[0];
+          check("a split has a sash to drag", () => Boolean(sash));
+          if (sash) {
+            const canvas = document.querySelector(".terminal-panes-canvas");
+            const original = Element.prototype.getBoundingClientRect;
+            let measured = 0;
+            Element.prototype.getBoundingClientRect = function (...args) { if (this === canvas) measured++; return original.apply(this, args); };
+            try {
+              const box = sash.getBoundingClientRect();
+              sash.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 41, clientX: box.left + 2, clientY: box.top + 20 }));
+              measured = 0;
+              for (let i = 0; i < 60; i++) window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 41, clientX: box.left + 2 - i, clientY: box.top + 20 }));
+              const inBurst = measured;
+              await frame(); await frame();
+              const afterFrames = measured;
+              window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 41 }));
+              check(`60 pointermoves in one task measure the canvas ${inBurst} times before a frame, then ${afterFrames - inBurst} within frames`, () => inBurst === 0 && afterFrames - inBurst >= 1 && afterFrames - inBurst <= 2);
+            } finally {
+              Element.prototype.getBoundingClientRect = original;
+            }
+          }
+          button("Close split view").click(); await wait(250);
         });
 
         await section(async (check) => { check("no runtime errors", () => report.errors.length === 0); });

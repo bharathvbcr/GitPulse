@@ -238,7 +238,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler } from "../terminal/fitSchedule";
+  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -1320,9 +1320,15 @@
 
   const fits = createFitScheduler(fitNow);
 
+  function onWindowResize() {
+    if (!disposed) fits.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+  }
+
   /** The grid's cell size changed under an unchanged box: a new font size. */
   function refitAfterMetricsChange(cause: ResizeCause = "font") {
-    fits.settle(undefined, cause);
+    // Trailing: a slider sends a step per input event, each a new cell size, and a
+    // PTY told each of them repaints a full-screen program once per step.
+    fits.hold(cause, FIT_FONT_SETTLE_MS);
   }
 
   function launcherConfig(kind: LauncherKind): { program?: string; args?: string[] } {
@@ -2033,6 +2039,14 @@
     }
   }
 
+  /**
+   * The panel is about to move this pane's box along with many others (unzoom): hold
+   * the fits that follow and fit once after the layout is quiet.
+   */
+  export function holdFits(cause: ResizeCause) {
+    fits.hold(cause, FIT_UNZOOM_SETTLE_MS);
+  }
+
   /** Suppresses intermediate SIGWINCH storms while a dock or split sash is actively dragged. */
   export function setDragging(dragging: boolean) {
     fits.setDragging(dragging);
@@ -2499,6 +2513,9 @@
       host.addEventListener("pointerdown", onHostPointerDown, true);
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
+      // The native window's live-resize is a drag of its own: the PTY hears the
+      // final size once, after the gesture settles, not at the fit throttle's rate.
+      window.addEventListener("resize", onWindowResize);
       host.addEventListener("contextmenu", onViewportContextMenu);
       const t = ensureTerm();
       t?.open(host);
@@ -2595,6 +2612,7 @@
         host.removeEventListener("pointerdown", onHostPointerDown, true);
         window.removeEventListener("pointerup", onWindowPointerUp);
         window.removeEventListener("pointercancel", onWindowPointerUp);
+        window.removeEventListener("resize", onWindowResize);
         host.removeEventListener("contextmenu", onViewportContextMenu);
       }
       observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
