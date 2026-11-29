@@ -1,5 +1,6 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
-import { blockChipLabel, renderBlockChip, type BlockChipAction } from "./blockChip";
+import { blockChipAriaLabel, blockChipLabel, renderBlockChip, type BlockChipAction } from "./blockChip";
 
 /**
  * Just enough DOM for the chip builder (the suite runs in `node`, with no DOM
@@ -12,8 +13,10 @@ class FakeEl {
   classes = new Set<string>();
   classList = {
     add: (...names: string[]) => names.forEach((n) => this.classes.add(n)),
-    toggle: (name: string, on: boolean) => (on ? this.classes.add(name) : this.classes.delete(name)),
   };
+  set className(value: string) {
+    this.classes = new Set(value.split(/\s+/).filter(Boolean));
+  }
   children: FakeEl[] = [];
   listeners: Record<string, ((ev: unknown) => void)[]> = {};
   textContent = "";
@@ -35,6 +38,9 @@ class FakeEl {
   }
 }
 
+const chipOf = (el: FakeEl) => el.children[0];
+const buttonsOf = (el: FakeEl) => chipOf(el).children[0].children;
+const badgeOf = (el: FakeEl) => chipOf(el).children.at(-1)!;
 const asEl = (el: FakeEl) => el as unknown as HTMLElement;
 
 /** What xterm's BufferDecorationRenderer does to the element before every onRender. */
@@ -66,7 +72,7 @@ describe("OSC 133 block chip", () => {
       expect(el.style.width).toBe("auto");
       expect(el.style.flexWrap).toBe("nowrap");
       expect(el.style.whiteSpace).toBe("nowrap");
-      expect(el.style.display).toBe("inline-flex");
+      expect(el.style.display).toBe("flex");
     }
   });
 
@@ -77,8 +83,9 @@ describe("OSC 133 block chip", () => {
       xtermRender(el);
       renderBlockChip(asEl(el), detail, [action("copy"), action("ask", vi.fn(), true)]);
     }
-    expect(el.children).toHaveLength(3);
-    expect(el.children[0].textContent).toBe("✕ exit 1 120ms");
+    expect(el.children).toHaveLength(1);
+    expect(badgeOf(el).textContent).toBe("✕ 1 · 120ms");
+    expect(buttonsOf(el)).toHaveLength(2);
   });
 
   it("respects display:none when the marker row is out of view", () => {
@@ -91,14 +98,14 @@ describe("OSC 133 block chip", () => {
     expect(el.style.display).toBe("none");
     xtermRender(el, true);
     renderBlockChip(asEl(el), detail, []);
-    expect(el.style.display).toBe("inline-flex");
+    expect(el.style.display).toBe("flex");
   });
 
   it("keeps button behaviour: mousedown never reaches the terminal, click presses once", () => {
     const el = new FakeEl();
     const press = vi.fn();
     renderBlockChip(asEl(el), { exitCode: 0, durationMs: 5 }, [action("terminal-osc133-copy-block", press)]);
-    const btn = el.children[1];
+    const btn = buttonsOf(el)[0];
     expect(btn.attrs["data-testid"]).toBe("terminal-osc133-copy-block");
     const stop = vi.fn();
     btn.fire("mousedown", { stopPropagation: stop });
@@ -109,9 +116,39 @@ describe("OSC 133 block chip", () => {
     expect(press.mock.calls[0][0]).toMatchObject({ shiftKey: true });
   });
 
-  it("labels success, failure, and missing durations", () => {
+  it("labels success, failure, and missing or very quick durations", () => {
     expect(blockChipLabel({ exitCode: 0, durationMs: 3900 })).toBe("✓ 3.9s");
-    expect(blockChipLabel({ exitCode: null, durationMs: null })).toBe("✓ ok");
-    expect(blockChipLabel({ exitCode: 2, durationMs: null })).toBe("✕ exit 2");
+    expect(blockChipLabel({ exitCode: 0, durationMs: 42 })).toBe("✓");
+    expect(blockChipLabel({ exitCode: null, durationMs: null })).toBe("✓");
+    expect(blockChipLabel({ exitCode: 1, durationMs: 3900 })).toBe("✕ 1 · 3.9s");
+    expect(blockChipLabel({ exitCode: 2, durationMs: null })).toBe("✕ 2");
+    expect(blockChipLabel({ exitCode: 2, durationMs: 40 })).toBe("✕ 2 · 40ms");
+  });
+
+  it("names the chip and every button for assistive tech, and tones failure apart", () => {
+    const ok = new FakeEl();
+    renderBlockChip(asEl(ok), { exitCode: 0, durationMs: 3900 }, [action("copy")]);
+    expect(chipOf(ok).attrs["aria-label"]).toBe("Command succeeded in 3.9s");
+    expect(chipOf(ok).classes.has("gp-block-chip--ok")).toBe(true);
+    const bad = new FakeEl();
+    renderBlockChip(asEl(bad), { exitCode: 1, durationMs: 3900 }, [{ ...action("ask"), ariaLabel: "Ask the agent" }, action("copy")]);
+    expect(chipOf(bad).attrs["aria-label"]).toBe("Command failed with exit code 1 after 3.9s");
+    expect(chipOf(bad).classes.has("gp-block-chip--fail")).toBe(true);
+    expect(buttonsOf(bad)[0].attrs["aria-label"]).toBe("Ask the agent");
+    expect(buttonsOf(bad)[1].attrs["aria-label"]).toBe("copy"); // falls back to the title
+    expect(blockChipAriaLabel({ exitCode: null, durationMs: null })).toBe("Command succeeded");
+  });
+
+  it("hides actions inside a tray the stylesheet reveals on hover and focus-within", () => {
+    const el = new FakeEl();
+    renderBlockChip(asEl(el), { exitCode: 0, durationMs: 900 }, [action("copy")]);
+    expect(el.classes.has("gp-block-deco")).toBe(true);
+    expect(el.style.pointerEvents).toBe("none"); // only the chip takes the pointer
+    expect(chipOf(el).children[0].classes.has("gp-block-chip__actions")).toBe(true);
+    expect(chipOf(el).children.at(-1)!.classes.has("gp-block-chip__badge")).toBe(true);
+    const css = readFileSync(new URL("../../app.css", import.meta.url), "utf8");
+    expect(css).toMatch(/\.gp-block-chip:hover \.gp-block-chip__actions,\s*\.gp-block-chip:focus-within \.gp-block-chip__actions/);
+    expect(css).toMatch(/@media \(prefers-reduced-motion: no-preference\) \{\s*\.gp-block-chip__actions \{\s*transition/);
+    expect(css).toMatch(/\.gp-block-chip__btn:focus-visible/);
   });
 });

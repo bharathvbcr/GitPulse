@@ -8,6 +8,10 @@
  * right-anchored element to the left edge). So the DOM is built once, but the
  * position is re-asserted on each render; nothing here relies on xterm leaving
  * a style alone.
+ *
+ * Looks live in the `.gp-block-*` rules of `src/app.css`. At rest the chip is a
+ * status badge only; the actions sit to its left and open on hover or keyboard
+ * focus, so the chip covers as little terminal text as it can.
  */
 
 import { formatCommandDuration } from "./commandBlocks";
@@ -21,6 +25,8 @@ export interface BlockChipAction {
   testId: string;
   label: string;
   title: string;
+  /** Full meaning for assistive tech; the visible label is terse. Defaults to `title`. */
+  ariaLabel?: string;
   onPress: (ev: MouseEvent) => void;
   danger?: boolean;
 }
@@ -30,25 +36,46 @@ const BUILT = "gpOsc133";
 /** Gap between the chip and the right edge of the terminal, in CSS pixels. */
 const RIGHT_INSET = "6px";
 
+/** Commands faster than this show a bare check mark; a duration there is noise. */
+const QUICK_MS = 500;
+
+export function isBlockFailed(detail: BlockChipDetail): boolean {
+  return detail.exitCode !== null && detail.exitCode !== 0;
+}
+
 /**
  * Pins the element to the right edge at its content width. Leaves xterm's
- * `display: none` alone, and otherwise lays the chip out as one non-wrapping row.
+ * `display: none` alone, and otherwise lays the row out as a single
+ * non-wrapping flex line whose only hit target is the chip inside it.
  */
 export function anchorBlockChip(el: HTMLElement): void {
-  if (el.style.display !== "none") el.style.display = "inline-flex";
+  if (el.style.display !== "none") el.style.display = "flex";
   el.style.width = "auto";
   el.style.left = "auto";
   el.style.right = RIGHT_INSET;
   el.style.flexWrap = "nowrap";
   el.style.whiteSpace = "nowrap";
   el.style.zIndex = "6";
-  el.style.pointerEvents = "auto";
+  el.style.pointerEvents = "none";
 }
 
+/** "✓ 3.9s", "✓" for a very quick command, "✕ 1 · 3.9s" for a failure. */
 export function blockChipLabel(detail: BlockChipDetail): string {
-  const failed = detail.exitCode !== null && detail.exitCode !== 0;
-  const dur = detail.durationMs !== null ? ` ${formatCommandDuration(detail.durationMs)}` : "";
-  return failed ? `✕ exit ${detail.exitCode}${dur}` : `✓${dur || " ok"}`;
+  const dur =
+    detail.durationMs !== null && (isBlockFailed(detail) || detail.durationMs >= QUICK_MS)
+      ? formatCommandDuration(detail.durationMs)
+      : null;
+  if (isBlockFailed(detail)) return dur ? `✕ ${detail.exitCode} · ${dur}` : `✕ ${detail.exitCode}`;
+  return dur ? `✓ ${dur}` : "✓";
+}
+
+/** What a screen reader hears for the chip: the whole sentence, not the glyphs. */
+export function blockChipAriaLabel(detail: BlockChipDetail): string {
+  const dur = detail.durationMs !== null ? formatCommandDuration(detail.durationMs) : null;
+  if (isBlockFailed(detail)) {
+    return `Command failed with exit code ${detail.exitCode}${dur ? ` after ${dur}` : ""}`;
+  }
+  return `Command succeeded${dur ? ` in ${dur}` : ""}`;
 }
 
 /** Builds the chip's children once, then re-anchors it on every call. */
@@ -56,40 +83,42 @@ export function renderBlockChip(el: HTMLElement, detail: BlockChipDetail, action
   anchorBlockChip(el);
   if (el.dataset[BUILT] === "1") return;
   el.dataset[BUILT] = "1";
-  const failed = detail.exitCode !== null && detail.exitCode !== 0;
-  el.style.alignItems = "center";
-  el.style.gap = "4px";
-  el.style.padding = "0 5px";
-  el.style.borderRadius = "4px";
-  el.style.fontSize = "10px";
-  el.style.lineHeight = "16px";
-  el.classList.add("font-mono");
-  el.style.background = failed ? "rgba(244, 63, 94, 0.16)" : "rgba(16, 185, 129, 0.14)";
-  el.style.border = failed ? "1px solid rgba(244, 63, 94, 0.35)" : "1px solid rgba(16, 185, 129, 0.3)";
-  el.style.color = failed ? "#fda4af" : "#6ee7b7";
+  const doc = el.ownerDocument;
+  el.classList.add("gp-block-deco");
 
-  const badge = el.ownerDocument.createElement("span");
-  badge.textContent = blockChipLabel(detail);
-  el.appendChild(badge);
+  const chip = doc.createElement("div");
+  chip.className = `gp-block-chip ${isBlockFailed(detail) ? "gp-block-chip--fail" : "gp-block-chip--ok"}`;
+  chip.setAttribute("role", "group");
+  chip.setAttribute("aria-label", blockChipAriaLabel(detail));
+  chip.setAttribute("data-testid", "terminal-osc133-chip");
 
-  for (const action of actions) {
-    const btn = el.ownerDocument.createElement("button");
-    btn.type = "button";
-    btn.setAttribute("data-testid", action.testId);
-    btn.textContent = action.label;
-    btn.title = action.title;
-    btn.style.marginLeft = "2px";
-    btn.style.padding = "0 4px";
-    btn.style.borderRadius = "3px";
-    btn.style.background = action.danger ? "rgba(244, 63, 94, 0.22)" : "rgba(148, 163, 184, 0.16)";
-    btn.style.color = action.danger ? "#ffe4e6" : "inherit";
-    btn.style.cursor = "pointer";
-    btn.addEventListener("mousedown", (ev) => ev.stopPropagation());
-    btn.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      action.onPress(ev);
-    });
-    el.appendChild(btn);
+  if (actions.length > 0) {
+    const tray = doc.createElement("span");
+    tray.className = "gp-block-chip__actions";
+    for (const action of actions) {
+      const btn = doc.createElement("button");
+      btn.type = "button";
+      btn.className = `gp-block-chip__btn${action.danger ? " gp-block-chip__btn--danger" : ""}`;
+      btn.setAttribute("data-testid", action.testId);
+      btn.setAttribute("aria-label", action.ariaLabel ?? action.title);
+      btn.textContent = action.label;
+      btn.title = action.title;
+      // The terminal must not see the press (focus, selection start); the
+      // chip's own click is the whole interaction.
+      btn.addEventListener("mousedown", (ev) => ev.stopPropagation());
+      btn.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        action.onPress(ev);
+      });
+      tray.appendChild(btn);
+    }
+    chip.appendChild(tray);
   }
+
+  const badge = doc.createElement("span");
+  badge.className = "gp-block-chip__badge";
+  badge.textContent = blockChipLabel(detail);
+  chip.appendChild(badge);
+  el.appendChild(chip);
 }

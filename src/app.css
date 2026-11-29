@@ -3300,3 +3300,105 @@ html.dark {
 [data-waylode-protected="true"].contents {
   background-color: transparent;
 }
+
+/* OSC 133 command chip (src/lib/terminal/blockChip.ts). The decoration element
+   is xterm's own row-high box, pinned right by inline style on every render; it
+   is transparent and click-through, and only the chip inside takes the pointer.
+   At rest the chip is the status badge; the actions open to its left on hover
+   or keyboard focus. Tones are the theme's ok/danger laid over the surface, so
+   light, dark and reduced transparency all follow the palette. */
+.gp-block-deco {
+  align-items: center;
+  justify-content: flex-end;
+  background: none;
+  user-select: none;
+}
+
+.gp-block-chip {
+  --gp-chip-tone: var(--c-ok);
+  pointer-events: auto;
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  box-sizing: border-box;
+  height: calc(100% - 2px);
+  max-height: 20px;
+  padding: 0 6px;
+  border: 1px solid rgb(var(--gp-chip-tone) / 0.4);
+  border-radius: 4px;
+  background: color-mix(in srgb, rgb(var(--gp-chip-tone)) 12%, rgb(var(--c-surface)) 88%);
+  color: rgb(var(--gp-chip-tone));
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+  opacity: 0.85;
+}
+
+.gp-block-chip--fail {
+  --gp-chip-tone: var(--c-danger);
+}
+
+.gp-block-chip:hover,
+.gp-block-chip:focus-within {
+  opacity: 1;
+}
+
+.gp-block-chip__badge {
+  flex: none;
+}
+
+.gp-block-chip__actions {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  gap: 3px;
+  max-width: 0;
+  margin-right: 0;
+  overflow: hidden;
+  opacity: 0;
+}
+
+.gp-block-chip:hover .gp-block-chip__actions,
+.gp-block-chip:focus-within .gp-block-chip__actions {
+  max-width: 28em;
+  margin-right: 6px;
+  opacity: 1;
+}
+
+.gp-block-chip__btn {
+  flex: none;
+  padding: 1px 5px;
+  border: 0;
+  border-radius: 3px;
+  background: rgb(var(--c-text-muted) / 0.16);
+  color: rgb(var(--c-text));
+  font: inherit;
+  cursor: pointer;
+}
+
+.gp-block-chip__btn:hover {
+  background: rgb(var(--c-text-muted) / 0.28);
+}
+
+.gp-block-chip__btn--danger {
+  background: rgb(var(--c-danger) / 0.18);
+  color: rgb(var(--c-danger));
+}
+
+.gp-block-chip__btn:focus-visible {
+  outline: 2px solid rgb(var(--c-accent));
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .gp-block-chip__actions {
+    transition: max-width 120ms ease-out, margin-right 120ms ease-out, opacity 100ms ease-out;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
+  .gp-block-chip {
+    background: rgb(var(--c-surface));
+    opacity: 1;
+  }
+}

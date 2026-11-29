@@ -1037,6 +1037,7 @@
                       testId: "terminal-osc133-copy-block",
                       label: "Copy",
                       title: "Copy command output (Shift+Click to include $ command)",
+                      ariaLabel: "Copy command output; hold Shift to include the command",
                       onPress: (ev) => {
                         const blk = readDetailBlock();
                         if (!blk) return;
@@ -1060,6 +1061,7 @@
                       testId: "terminal-osc133-rerun-shell",
                       label: "↻ Shell",
                       title: "Run this command in a new split shell",
+                      ariaLabel: "Re-run this command in a new split shell",
                       onPress: () => {
                         const blk = readDetailBlock();
                         if (!blk?.cmd) {
@@ -1075,6 +1077,7 @@
                       testId: "terminal-osc133-ask-agent",
                       label: "Ask agent",
                       title: "Send failing command and output to active agent terminal",
+                      ariaLabel: "Ask the agent about this failed command by sending the command and its output",
                       danger: true,
                       onPress: () => {
                         const blk = readDetailBlock();
