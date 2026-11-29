@@ -449,11 +449,18 @@ pub(crate) fn is_timed_out(err: &str) -> bool {
 /// ...`), a cancellation and a spawn failure. A child that never ran is not a
 /// run that timed out.
 pub(super) fn is_own_run_timeout(program: &str, err: &str) -> bool {
-    let Some(seconds) = err
-        .strip_prefix(program)
+    err.strip_prefix(program)
         .and_then(|rest| rest.strip_prefix(TIMEOUT_MARKER))
-        .and_then(|rest| rest.strip_suffix('s'))
-    else {
+        .is_some_and(is_runner_seconds)
+}
+
+/// The tail the runner writes after [`TIMEOUT_MARKER`]: the deadline in
+/// seconds as a plain decimal (`30`, `0.2`), then `s`, and nothing after it.
+/// Every other text that carries the marker goes on past the seconds: a
+/// slot-wait refusal, the rejection of a zero or oversized deadline, a path
+/// that spells the phrase inside some other failure.
+fn is_runner_seconds(tail: &str) -> bool {
+    let Some(seconds) = tail.strip_suffix('s') else {
         return false;
     };
     seconds.bytes().any(|b| b.is_ascii_digit())
@@ -491,7 +498,10 @@ pub(crate) enum RunError {
 impl RunError {
     /// Classify a runner failure message. Spawn failures are recognised before
     /// timeouts so a program path that spells the timeout phrase cannot turn a
-    /// spawn failure into a hang.
+    /// spawn failure into a hang. The deadline shape is anchored at the end and
+    /// a slot-wait refusal never ends in seconds, so it is asked before the
+    /// slot-wait check, which only looks for the phrase: a child at a path that
+    /// spells that phrase and really ran out of time is still a timeout.
     pub(crate) fn classify(err: &str) -> Self {
         let body = strip_code_prefix(err);
         if is_deferred_under_load(err) {
@@ -500,10 +510,10 @@ impl RunError {
             Self::SpawnNotFound
         } else if body.starts_with("Failed to spawn ") {
             Self::SpawnFailed
-        } else if is_slot_wait_timeout(err) {
-            Self::SlotWaitTimeout
         } else if is_runner_timeout_shape(body) {
             Self::Timeout
+        } else if is_slot_wait_timeout(err) {
+            Self::SlotWaitTimeout
         } else {
             Self::Other
         }
@@ -511,23 +521,29 @@ impl RunError {
 }
 
 /// The runner's own deadline text, `<label> timed out after <n>s`, anchored at
-/// the start: a label of plain words (program and subcommand, or a program
-/// path), the marker, then the seconds. Text a child printed and a caller
-/// relayed (`... Operation timed out after 30001 milliseconds`) has a label
-/// full of punctuation and a unit that is not `s`, and is not this.
+/// both ends: the whole text is a label, the marker, then the seconds and
+/// nothing after them ([`is_runner_seconds`]).
+///
+/// The label is a program and subcommand or the path a program was resolved
+/// to, in whatever characters that path holds: `node@20`, `g++`, a home
+/// directory that is not ASCII, `Tools (beta)`, `C:\Program Files (x86)`.
+/// It is split at the LAST marker, so a path that spells the phrase is still
+/// read as the label. Text a child printed and a caller relayed
+/// (`git fetch failed: ssh: ... Operation timed out after 30s`) is refused by
+/// the label: a caller writes `: ` before the child's words and the child
+/// before its own, and a label is never more than one line. A program path
+/// that itself holds `: ` reads as `Other`, the answer it always got. A label
+/// that still opens with a `[code] ` is a second code prefix, which no
+/// anchored check strips ([`strip_code_prefix`] takes one).
 fn is_runner_timeout_shape(body: &str) -> bool {
-    let Some((label, after)) = body.split_once(TIMEOUT_MARKER) else {
+    let Some((label, tail)) = body.rsplit_once(TIMEOUT_MARKER) else {
         return false;
     };
-    let plain_label = !label.is_empty()
-        && label
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '/'));
-    let digits = after
-        .bytes()
-        .take_while(|b| b.is_ascii_digit() || *b == b'.')
-        .count();
-    plain_label && digits > 0 && after[digits..].starts_with('s')
+    let runner_label = !label.trim().is_empty()
+        && strip_code_prefix(label) == label
+        && !label.contains(": ")
+        && !label.chars().any(char::is_control);
+    runner_label && is_runner_seconds(tail)
 }
 
 /// What [`time_exec_probe`] saw.
