@@ -1230,20 +1230,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const beforeClear = report.spawned;
           await dockMenu("dock-menu-clear-scrollback");
           check("clear keeps the prompt and running session", () => visible('[role="tabpanel"]')[0].textContent.includes("/fixture/GitPulse $") && report.spawned === beforeClear && report.killed === 0);
+          // A popover floats over the grid's top edge (an in-flow row would change the grid's
+          // height, which is a PTY resize); its layer is the overlay anchor under the strip.
           const aboveGrid = (el) => {
             const chrome = el.getBoundingClientRect();
             const grid = visible("[data-terminal-session]")[0].getBoundingClientRect();
-            return chrome.bottom <= grid.top + 1;
+            return el.closest("[data-terminal-overlay]") !== null && chrome.top >= grid.top - 1 && chrome.top < grid.bottom;
           };
           check("the dock toolbar has no separate terminal shortcuts button", () => !label("Terminal shortcuts"));
           const beforeOptions = report.spawned;
           await dockMenu("dock-menu-tab-options");
-          check("tab options sit above the grid instead of overlapping it", () => aboveGrid(label("Terminal tab name").closest("form")));
+          check("tab options float over the grid's top edge instead of pushing it down", () => aboveGrid(label("Terminal tab name").closest("form")));
           const name = label("Terminal tab name"); name.value = "Build logs"; name.dispatchEvent(new Event("input", { bubbles: true }));
           button("Rename").click(); await wait();
           check("custom tab names survive program titles", () => visible('[role="tab"][aria-selected="true"]')[0].textContent.includes("Build logs"));
           await dockMenu("dock-menu-find-session");
-          check("session search sits above the grid instead of overlapping it", () => aboveGrid(label("Search this repository's terminals")));
+          check("session search floats over the grid's top edge instead of pushing it down", () => aboveGrid(label("Search this repository's terminals")));
           const sessionSearch = label("Search this repository's terminals");
           sessionSearch.value = "Build"; sessionSearch.dispatchEvent(new Event("input", { bubbles: true })); await wait();
           check("session search filters to the renamed tab", () => visible('[aria-label="Matching terminals"] [role="option"]').length === 1 && visible('[aria-label="Matching terminals"] [role="option"]')[0].textContent.includes("Build logs"));
@@ -1298,7 +1300,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Close split view").click(); await wait();
           check("closing split preserves both sessions", () => visible('[role="tabpanel"]').length === 1 && report.killed === 0);
           await dockMenu("terminal-session-count");
-          check("session list sits above the grid instead of overlapping it", () => aboveGrid(label("Sessions across repositories")));
+          // A dropdown from the header: it floats over the strip and panes (its layer is the header overlay anchor), so opening it never changes a grid.
+          check("session list floats over the dock instead of pushing the grid down", () => label("Sessions across repositories").closest("[data-terminal-overlay]") !== null);
           check("session manager includes both repositories", () => label("Sessions across repositories").textContent.includes("Other") && label("Sessions across repositories").textContent.includes("GitPulse"));
           {
             const list = () => label("Sessions across repositories");
@@ -1977,6 +1980,37 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`a tab that missed the font change is fitted once when shown (saw ${JSON.stringify(since(mark))})`, () => since(mark).length === 1);
           check("and it fills the box at the new size", () => shownPanels().every(fitsHeight));
           interfaceStore.setTerminalFontSize(12); await wait(500);
+        });
+
+        // Rows and popovers that used to sit above the grid change its height,
+        // and every height change is a PTY resize. They float over its top edge now.
+        await section(async (check) => {
+          tabs()[0].click(); await wait(400);
+          const { addToTray, clearTray, trayFor } = await import("../src/lib/terminal/contextTray");
+          const repoKey = "/fixture/GitPulse";
+          const panel = () => shownPanels()[0];
+          const snap = () => { const box = boxOf(panel()); return { rows: rowsOf(panel()), h: box.clientHeight, w: box.clientWidth, top: Math.round(box.getBoundingClientRect().top) }; };
+          const base = snap();
+          let mark = resizeLog.length;
+          button("Find in terminal").click(); await wait(500);
+          const bar = visible('[role="search"][aria-label="Find in terminal"]')[0];
+          check("the find bar floats over the grid's top edge", () => Boolean(bar) && bar.closest("[data-terminal-overlays]") !== null && bar.getBoundingClientRect().bottom > boxOf(panel()).getBoundingClientRect().top);
+          check(`opening Find leaves the grid and the PTY alone (${JSON.stringify(snap())} vs ${JSON.stringify(base)}, resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await wait(500);
+          check(`closing Find leaves the grid and the PTY alone (resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          addToTray(repoKey, { checkout: repoKey, path: "a.ts", startLine: 1, endLine: 3 });
+          const chip = () => document.querySelector('[data-testid="terminal-context-tray"]');
+          for (let waited = 0; !chip() && waited < 3000; waited += 50) await wait(50);
+          await wait(300);
+          check("the context tray floats over the panes, not above them", () => Boolean(chip()) && chip().closest("[data-terminal-overlay]") !== null);
+          check(`showing the context tray leaves the grid and the PTY alone (${JSON.stringify(snap())} vs ${JSON.stringify(base)}, resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          clearTray(repoKey); await wait(400);
+          check(`clearing the context tray leaves the grid and the PTY alone (resizes ${JSON.stringify(since(mark))})`, () => trayFor(repoKey).length === 0 && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          // Tab options and the session finder are strip popovers.
+          await dockMenu("dock-menu-tab-options");
+          const form = visible('input[aria-label="Terminal tab name"]')[0];
+          check(`opening tab options leaves the grid and the PTY alone (${form ? "opened" : "not opened"}; resizes ${JSON.stringify(since(mark))})`, () => Boolean(form) && form.closest("[data-terminal-overlay]") !== null && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          await dockMenu("dock-menu-tab-options"); await wait(300);
         });
 
         await section(async (check) => {

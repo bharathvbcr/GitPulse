@@ -3154,28 +3154,6 @@
        a status inserted together with its words is mostly left unread. The
        visible row below is hidden from assistive technology to match. -->
   <span class="sr-only" role="status" aria-live="polite" data-terminal-announcer>{statusAnnouncement}</span>
-  {#if warning}
-    <div role="status" class="shrink-0 flex gap-2 items-center text-meta text-warn px-3 py-1">
-      <span class="flex-1 min-w-0 truncate" title={warning}>{warning}</span>
-      <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
-    </div>
-  {/if}
-  {#if slowInput}
-    <div role="status" class="shrink-0 text-meta text-warn px-3 py-1 truncate" title={slowInput}>{slowInput}</div>
-  {/if}
-  {#if findOpen}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
-    <div class="flex items-center gap-1.5 px-3 h-9 shrink-0 bg-surface" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
-      <Search size={13} class="text-textMuted shrink-0" />
-      <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
-      <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
-      <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
-      <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
-      <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
-      <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
-    </div>
-  {/if}
   <div class="flex-1 min-h-0 relative p-2">
     <!-- `isolate`: xterm stacks its own layers with z-indexes (WebGL's
          full-size link canvas is z-index 2). Contained here, none of them can
@@ -3187,6 +3165,38 @@
       data-terminal-session
       data-renderer={renderer}
     ></div>
+    <!-- Rows that used to sit above the grid (a warning, the stalled-input note, Find) float over its
+         top edge instead. A row in the column changes the grid's height, and every height change is a
+         PTY resize (SIGWINCH), so a program that repaints on one would repaint when a note appeared or
+         retracted. The layer takes no pointer events itself, so the terminal below stays interactive. -->
+    <div
+      data-terminal-overlays
+      style="z-index: {LAYERS.SCROLL_CUE}"
+      class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
+    >
+      {#if warning}
+        <div role="status" class="gp-card flex gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg max-w-full">
+          <span class="flex-1 min-w-0 truncate" title={warning}>{warning}</span>
+          <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
+        </div>
+      {/if}
+      {#if slowInput}
+        <div role="status" class="gp-card text-meta text-warn px-3 py-1 truncate bg-surface shadow-lg max-w-full" title={slowInput}>{slowInput}</div>
+      {/if}
+      {#if findOpen}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
+        <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
+          <Search size={13} class="text-textMuted shrink-0" />
+          <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
+          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
+          <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
+          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
+        </div>
+      {/if}
+    </div>
     {#if scrolledBack}
       <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
     {/if}
