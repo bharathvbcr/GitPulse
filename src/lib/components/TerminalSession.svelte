@@ -185,7 +185,7 @@
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
-  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES } from "../terminal/rafWriteQueue";
+  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -1244,10 +1244,12 @@
    */
   /** When the reader last typed (performance.now()); output soon after it is an echo. */
   let lastKeystrokeAt = -Infinity;
+  /** When the PTY was last started (performance.now()): its first output is never held back. */
+  let startedAt = performance.now();
   const rafWrites = createRafWriteQueue({
     leadingBytes: LEADING_WRITE_MAX_BYTES,
     leadingWhen: () => performance.now() - lastKeystrokeAt < ECHO_WINDOW_MS,
-    slow: () => !onscreen,
+    slow: () => !onscreen && performance.now() - startedAt > SLOW_LANE_GRACE_MS,
     write(bytes, written) {
       if (!term || disposed) throw new Error("the terminal is closed");
       term.write(bytes, written);
@@ -1611,6 +1613,7 @@
             onAgentStatus?.(null);
             devServerUrl = null;
             portGate.reset();
+            startedAt = performance.now();
             dismissedDevServerUrl = null;
             agentArtifactDir = null;
             stopAgentMeta?.();

@@ -31,6 +31,14 @@ export const LEADING_WRITE_MAX_BYTES = 4096;
 export const SLOW_LANE_INTERVAL_MS = 200;
 
 /**
+ * A session's first output is never held, whether or not its pane is on
+ * screen yet: the title, working directory and prompt marks it sets there are
+ * what its tab shows, and a tab that relabels itself a moment after it was
+ * scrolled into view slips out of view again.
+ */
+export const SLOW_LANE_GRACE_MS = 5_000;
+
+/**
  * Accumulated bytes that end a slow-lane wait early. Half the PTY credit
  * window: the host stops sending when 512 KiB are unacknowledged, so waiting
  * longer than this would throttle a chatty hidden program to the timer rate.
