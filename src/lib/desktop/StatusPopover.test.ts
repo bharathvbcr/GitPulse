@@ -329,3 +329,115 @@ describe("status popover logo and agent requests overhaul", () => {
     expect(body).not.toContain('class="request-detail"');
   });
 });
+
+describe("status popover Keep Awake card", () => {
+  it("never calls cmd_awake_* directly and uses awake:* status actions", () => {
+    expect(source).not.toContain("cmd_awake_");
+    for (const action of [
+      "awake:start:1800",
+      "awake:start:3600",
+      "awake:start:7200",
+      "awake:start:14400",
+      "awake:start-auto",
+      "awake:extend:1800",
+      "awake:end",
+      "awake:open-settings",
+    ]) {
+      expect(source).toContain(action);
+    }
+  });
+
+  it("hides the Keep Awake card when awake is absent or unsupported", () => {
+    const absent = render(StatusPopover, {
+      props: { snapshot: statusFixture("changes"), onaction: () => {} },
+    }).body;
+    expect(absent).not.toContain('data-testid="status-awake-card"');
+
+    const unsupported = render(StatusPopover, {
+      props: {
+        snapshot: {
+          ...statusFixture("changes"),
+          awake: {
+            supported: false,
+            active: false,
+            tier: "unprivilegedAssertion",
+            mode: null,
+            remainingSecs: null,
+            expiresAtUnixMs: null,
+            screenAwake: false,
+            lidClosedArmed: false,
+            batteryPct: null,
+            thermalState: null,
+            warning: null,
+            trayCountdown: null,
+          },
+        },
+        onaction: () => {},
+      },
+    }).body;
+    expect(unsupported).not.toContain('data-testid="status-awake-card"');
+  });
+
+  it("renders quick-start durations when inactive and extend/end controls when active on macOS", () => {
+    const inactive = render(StatusPopover, {
+      props: {
+        snapshot: {
+          ...statusFixture("changes"),
+          awake: {
+            supported: true,
+            active: false,
+            tier: "lidClosedPmset",
+            mode: null,
+            remainingSecs: null,
+            expiresAtUnixMs: null,
+            screenAwake: false,
+            lidClosedArmed: true,
+            batteryPct: 82,
+            thermalState: "nominal",
+            warning: null,
+            trayCountdown: null,
+          },
+        },
+        onaction: () => {},
+      },
+    }).body;
+    expect(inactive).toContain('data-testid="status-awake-card"');
+    expect(inactive).toContain("Lid-closed ready");
+    expect(inactive).toContain('data-testid="awake-start-1800"');
+    expect(inactive).toContain('data-testid="awake-start-3600"');
+    expect(inactive).toContain('data-testid="awake-start-7200"');
+    expect(inactive).toContain('data-testid="awake-start-14400"');
+    expect(inactive).toContain('data-testid="awake-start-auto"');
+    expect(inactive).toContain('data-testid="awake-open-settings"');
+
+    const active = render(StatusPopover, {
+      props: {
+        snapshot: {
+          ...statusFixture("changes"),
+          awake: {
+            supported: true,
+            active: true,
+            tier: "lidClosedPmset",
+            mode: { kind: "timed" },
+            remainingSecs: 2700,
+            expiresAtUnixMs: Date.now() + 2_700_000,
+            screenAwake: false,
+            lidClosedArmed: true,
+            batteryPct: 65,
+            thermalState: "fair",
+            warning: "Thermal state fair",
+            trayCountdown: "45m",
+          },
+        },
+        onaction: () => {},
+      },
+    }).body;
+    expect(active).toContain('data-testid="status-awake-card"');
+    expect(active).toContain("45m");
+    expect(active).toContain("Lid-closed armed");
+    expect(active).toContain("65%");
+    expect(active).toContain("Thermal state fair");
+    expect(active).toContain('data-testid="awake-extend-1800"');
+    expect(active).toContain('data-testid="awake-end"');
+  });
+});

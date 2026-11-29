@@ -149,6 +149,7 @@ describe("buildClientTranscript", () => {
         parentId: null,
         approval: null,
         background: false,
+        startedAt: null,
       },
       {
         kind: "turn_end",

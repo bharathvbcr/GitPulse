@@ -1,0 +1,745 @@
+//! Step 2: OS-level sandbox wrapper ONLY for sandbox-less providers (`grok`) and raw shells.
+//!
+//! - macOS: fixed `/usr/bin/sandbox-exec` with generated SBPL profile.
+//! - Linux: fixed `/usr/bin/bwrap` (bubblewrap) with `--unshare-pid --unshare-ipc`.
+//! - Windows or missing OS binary: fails closed (never degrades silently to unsandboxed).
+//! - Provider-owned sandboxes (`ProviderCodex`, `ProviderClaude`, `ProviderAgy`): REFUSED
+//!   to guarantee zero Seatbelt/bwrap nesting over provider sandboxes.
+
+use crate::isolation::policy::{
+    expand_protected_git_paths, resolve_git_toplevel, EgressMode, IsolationSpawnSpec, SandboxOwner,
+};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Fixed trusted OS sandbox binary paths (never resolved from mutable `PATH`).
+pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
+
+/// Environment variables carrying host socket paths that MUST be stripped in OS sandboxes.
+pub const SANDBOX_STRIPPED_ENV_VARS: &[&str] = &["SSH_AUTH_SOCK", "DOCKER_HOST"];
+
+/// Strips ambient socket environment variables (`SSH_AUTH_SOCK`, `DOCKER_HOST`)
+/// for OS-sandboxed launches regardless of egress mode (`Open`, `Allowlist`, `DenyAll`).
+pub fn sanitized_os_sandbox_env(
+    env: &[(String, String)],
+    _egress_mode: EgressMode,
+) -> Vec<(String, String)> {
+    env.iter()
+        .filter(|(k, _)| !SANDBOX_STRIPPED_ENV_VARS.contains(&k.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if spec.egress.mode == EgressMode::Allowlist {
+        if let Some(proxy_addr) = &spec.egress_proxy_addr {
+            let proxy_url =
+                if proxy_addr.starts_with("http://") || proxy_addr.starts_with("https://") {
+                    proxy_addr.clone()
+                } else {
+                    format!("http://{proxy_addr}")
+                };
+            for key in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                env.push((key.to_owned(), proxy_url.clone()));
+            }
+        }
+    }
+    env
+}
+
+/// Wrapped command ready to hand to `portable_pty::CommandBuilder` or `std::process::Command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsSandboxCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub owner: SandboxOwner,
+    /// Generated profile or diagnostic summary (never secrets).
+    pub profile_summary: String,
+    /// Environment variables to inject into the sandboxed child (e.g., `HTTP_PROXY`/`ALL_PROXY`).
+    pub env: Vec<(String, String)>,
+    /// Host socket environment variables to strip from the sandboxed child (`SSH_AUTH_SOCK`, `DOCKER_HOST`).
+    pub env_remove: Vec<&'static str>,
+}
+
+/// Canonicalizes a path for OS sandbox rules even if the leaf does not exist yet
+/// (by canonicalizing the deepest existing ancestor and re-appending remaining components).
+pub fn canonicalize_for_sandbox(path: &Path) -> PathBuf {
+    if let Ok(c) = path.canonicalize() {
+        return c;
+    }
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        match existing.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !existing.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    let mut base = existing.canonicalize().unwrap_or(existing);
+    for comp in tail.into_iter().rev() {
+        base.push(comp);
+    }
+    base
+}
+
+fn escape_sbpl_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\0' => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = spec.deny_write.iter().map(PathBuf::from).collect();
+    if let Some(repo) = &spec.repo_root {
+        let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
+        let common = spec.git_common_dir.as_deref().map(Path::new);
+        out.extend(expand_protected_git_paths(&toplevel, common));
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|p| seen.insert(canonicalize_for_sandbox(p)));
+    out
+}
+
+fn extract_proxy_port(proxy_addr: &str) -> Option<u16> {
+    let trimmed = proxy_addr
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    trimmed
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+}
+
+/// Builds a macOS Seatbelt SBPL profile from an [`IsolationSpawnSpec`].
+///
+/// Note on Threat Model: uses `(allow default)` with explicit `(deny file-write*)`
+/// outside `repo_root` / `allow_write` / temp dirs, explicit `(deny file-write*
+/// file-write-unlink file-link file-clone ...)` over `.git` pointer files, `.git/hooks`,
+/// `.git/config`, `<git-common-dir>`, and `core.hooksPath`, `(deny file-read* ...)` over
+/// protected credential paths, and `(deny network*)` (covering both IP and AF_UNIX
+/// sockets) under `DenyAll`.
+pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, String> {
+    let mut sbpl = String::new();
+    sbpl.push_str("(version 1)\n");
+    sbpl.push_str("(allow default)\n");
+    sbpl.push_str("(deny file-write*)\n");
+    sbpl.push_str("(allow file-write*\n");
+    sbpl.push_str("  (literal \"/dev/null\")\n");
+    sbpl.push_str("  (literal \"/dev/zero\")\n");
+    sbpl.push_str("  (literal \"/dev/tty\")\n");
+    sbpl.push_str("  (literal \"/dev/dtracehelper\")\n");
+    sbpl.push_str("  (subpath \"/dev/fd\")\n");
+    sbpl.push_str("  (subpath \"/private/tmp\")\n");
+    sbpl.push_str("  (subpath \"/private/var/folders\")\n");
+
+    let mut allow_paths = Vec::new();
+    if let Some(repo) = &spec.repo_root {
+        let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
+        allow_paths.push(canonicalize_for_sandbox(&toplevel));
+        let repo_p = canonicalize_for_sandbox(Path::new(repo));
+        if !allow_paths.contains(&repo_p) {
+            allow_paths.push(repo_p);
+        }
+    }
+    for extra in &spec.allow_write {
+        allow_paths.push(canonicalize_for_sandbox(Path::new(extra)));
+    }
+    for path in &allow_paths {
+        let escaped = escape_sbpl_string(&path.to_string_lossy());
+        sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
+    }
+    sbpl.push_str(")\n");
+
+    let deny_write_paths = collect_effective_deny_write(spec);
+    if !deny_write_paths.is_empty() {
+        sbpl.push_str("(deny file-write* file-write-unlink file-link file-clone\n");
+        for path in &deny_write_paths {
+            let canon = canonicalize_for_sandbox(path);
+            let escaped = escape_sbpl_string(&canon.to_string_lossy());
+            sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
+            sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
+        }
+        sbpl.push_str(")\n");
+    }
+
+    // Protect parent `.git` (when a dir) and `<git-common-dir>` from rename/unlink/clone
+    // so `mv .git .git.bak` cannot bypass git-admin write protection.
+    let mut protected_parents: Vec<PathBuf> = Vec::new();
+    if let Some(repo) = &spec.repo_root {
+        let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
+        let dot_git = canonicalize_for_sandbox(&toplevel.join(".git"));
+        protected_parents.push(dot_git);
+    }
+    if let Some(common) = &spec.git_common_dir {
+        let common_canon = canonicalize_for_sandbox(Path::new(common));
+        if !protected_parents.contains(&common_canon) {
+            protected_parents.push(common_canon);
+        }
+    }
+    if !protected_parents.is_empty() {
+        sbpl.push_str("(deny file-write-unlink file-clone\n");
+        for parent in &protected_parents {
+            let escaped = escape_sbpl_string(&parent.to_string_lossy());
+            sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
+        }
+        sbpl.push_str(")\n");
+    }
+
+    if !spec.deny_read.is_empty() {
+        sbpl.push_str("(deny file-read* file-write* file-link file-clone\n");
+        for path in &spec.deny_read {
+            let canon = canonicalize_for_sandbox(Path::new(path));
+            let escaped = escape_sbpl_string(&canon.to_string_lossy());
+            sbpl.push_str(&format!("  (subpath \"{escaped}\")\n"));
+            sbpl.push_str(&format!("  (literal \"{escaped}\")\n"));
+        }
+        sbpl.push_str(")\n");
+    }
+
+    match spec.egress.mode {
+        EgressMode::DenyAll => {
+            // Blocks both remote IP traffic and Unix domain sockets (`docker.sock`, `SSH_AUTH_SOCK`).
+            sbpl.push_str("(deny network*)\n");
+        }
+        EgressMode::Allowlist => {
+            if let Some(proxy_addr) = &spec.egress_proxy_addr {
+                if let Some(port) = extract_proxy_port(proxy_addr) {
+                    // Deny both remote IP and AF_UNIX sockets (`docker.sock`, `SSH_AUTH_SOCK`)
+                    // under Allowlist, permitting only the localhost proxy port.
+                    sbpl.push_str("(deny network*)\n");
+                    sbpl.push_str(&format!(
+                        "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+                    ));
+                }
+            }
+        }
+        EgressMode::Open => {}
+    }
+
+    Ok(sbpl)
+}
+
+/// Builds `/usr/bin/bwrap` argv for Linux Contained mode (`--unshare-pid --unshare-ipc`).
+pub fn build_linux_bwrap_args(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+) -> Result<Vec<String>, String> {
+    let mut bwrap = vec![
+        "--die-with-parent".to_owned(),
+        "--new-session".to_owned(),
+        "--unshare-pid".to_owned(),
+        "--unshare-ipc".to_owned(),
+        "--ro-bind".to_owned(),
+        "/".to_owned(),
+        "/".to_owned(),
+        "--dev".to_owned(),
+        "/dev".to_owned(),
+        "--proc".to_owned(),
+        "/proc".to_owned(),
+        "--tmpfs".to_owned(),
+        "/tmp".to_owned(),
+    ];
+
+    if let Some(repo) = &spec.repo_root {
+        let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
+        let canon = canonicalize_for_sandbox(&toplevel);
+        if canon.exists() {
+            let s = canon.to_string_lossy().into_owned();
+            bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+        }
+    }
+    for extra in &spec.allow_write {
+        let canon = canonicalize_for_sandbox(Path::new(extra));
+        if canon.exists() {
+            let s = canon.to_string_lossy().into_owned();
+            bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+        }
+    }
+
+    for path in collect_effective_deny_write(spec) {
+        let canon = canonicalize_for_sandbox(&path);
+        if canon.exists() {
+            let s = canon.to_string_lossy().into_owned();
+            bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
+        }
+    }
+
+    // Mask protected home directories (`~/.ssh`, `~/.aws`, ...) and regular secret files,
+    // skipping nonexistent paths so bwrap never aborts on absent optional dotfiles.
+    for path in &spec.deny_read {
+        let canon = canonicalize_for_sandbox(Path::new(path));
+        if canon.is_dir() {
+            let s = canon.to_string_lossy().into_owned();
+            bwrap.extend(["--tmpfs".to_owned(), s]);
+        } else if canon.is_file() {
+            let s = canon.to_string_lossy().into_owned();
+            bwrap.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+        }
+    }
+
+    if spec.egress.mode == EgressMode::DenyAll {
+        bwrap.push("--unshare-net".to_owned());
+    }
+
+    bwrap.push("--".to_owned());
+    bwrap.push(program.to_owned());
+    bwrap.extend(args.iter().cloned());
+    Ok(bwrap)
+}
+
+/// Wraps `program` + `args` in Waylode's OS sandbox if and only if `spec.owner` is
+/// Waylode OS-owned (`WaylodeSeatbelt` or `WaylodeBwrap`).
+///
+/// Refuses provider-owned specs (`ProviderCodex`, `ProviderClaude`, `ProviderAgy`) and
+/// fails closed when the OS sandbox binary is missing or the host OS is unsupported.
+pub fn wrap_command(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+) -> Result<OsSandboxCommand, String> {
+    wrap_command_with_binary_check(program, args, spec, |bin| Path::new(bin).is_file())
+}
+
+pub(crate) fn wrap_command_with_binary_check<F>(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    binary_exists: F,
+) -> Result<OsSandboxCommand, String>
+where
+    F: Fn(&str) -> bool,
+{
+    if spec.owner.is_provider_owned() {
+        return Err(format!(
+            "Refusing OS sandbox wrap: provider '{}' owns containment ({}); never nest Seatbelt/bwrap.",
+            spec.provider.as_deref().unwrap_or("unknown"),
+            spec.owner.as_str()
+        ));
+    }
+    if !spec.owner.is_waylode_os_sandbox() {
+        return Err(format!(
+            "OS sandbox wrapper called with non-OS owner '{}'",
+            spec.owner.as_str()
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if spec.owner != SandboxOwner::WaylodeSeatbelt {
+            return Err(format!(
+                "Invalid sandbox owner '{}' on macOS",
+                spec.owner.as_str()
+            ));
+        }
+        if !binary_exists(MACOS_SANDBOX_EXEC) {
+            return Err(format!(
+                "Fail-closed: required macOS sandbox binary '{MACOS_SANDBOX_EXEC}' is missing"
+            ));
+        }
+        let profile = build_macos_sbpl_profile(spec)?;
+        let mut wrapped_args = Vec::with_capacity(3 + args.len());
+        wrapped_args.push("-p".to_owned());
+        wrapped_args.push(profile.clone());
+        wrapped_args.push(program.to_owned());
+        wrapped_args.extend(args.iter().cloned());
+        Ok(OsSandboxCommand {
+            program: MACOS_SANDBOX_EXEC.to_owned(),
+            args: wrapped_args,
+            owner: SandboxOwner::WaylodeSeatbelt,
+            profile_summary: profile,
+            env: build_os_sandbox_env(spec),
+            env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if spec.owner != SandboxOwner::WaylodeBwrap {
+            return Err(format!(
+                "Invalid sandbox owner '{}' on Linux",
+                spec.owner.as_str()
+            ));
+        }
+        if !binary_exists(LINUX_BWRAP) {
+            return Err(format!(
+                "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing"
+            ));
+        }
+        let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
+        Ok(OsSandboxCommand {
+            program: LINUX_BWRAP.to_owned(),
+            args: wrapped_args,
+            owner: SandboxOwner::WaylodeBwrap,
+            profile_summary: "bwrap".to_owned(),
+            env: build_os_sandbox_env(spec),
+            env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+        })
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (program, args, binary_exists);
+        Err("Fail-closed: OS-level sandbox is unsupported on this platform".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
+    use crate::procguard::LockedSpawn as _;
+
+    fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {
+        IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: if cfg!(target_os = "macos") {
+                SandboxOwner::WaylodeSeatbelt
+            } else {
+                SandboxOwner::WaylodeBwrap
+            },
+            runtime: Default::default(),
+            egress: EgressPolicy::default(),
+            limits: ResourceLimits::default(),
+            repo_root: Some(repo.to_string_lossy().into_owned()),
+            git_common_dir: Some(common.to_string_lossy().into_owned()),
+            deny_read: vec![ssh_dir.to_string_lossy().into_owned()],
+            deny_write: vec![
+                repo.join(".git/hooks").to_string_lossy().into_owned(),
+                repo.join(".git/config").to_string_lossy().into_owned(),
+                common.join("hooks").to_string_lossy().into_owned(),
+                common.join("config").to_string_lossy().into_owned(),
+            ],
+            allow_write: Vec::new(),
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("grok".into()),
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        }
+    }
+
+    #[test]
+    fn refuses_nesting_over_provider_owned_sandboxes() {
+        for owner in [
+            SandboxOwner::ProviderCodex,
+            SandboxOwner::ProviderClaude,
+            SandboxOwner::ProviderAgy,
+        ] {
+            let spec = IsolationSpawnSpec {
+                posture: IsolationPosture::Contained,
+                owner,
+                runtime: Default::default(),
+                egress: EgressPolicy::default(),
+                limits: ResourceLimits::default(),
+                repo_root: Some("/tmp/repo".into()),
+                git_common_dir: None,
+                deny_read: vec![],
+                deny_write: vec![],
+                allow_write: vec![],
+                claude_settings_json: None,
+                devcontainer_path: None,
+                lane_id: None,
+                provider: Some("claude".into()),
+                egress_proxy_addr: None,
+                degraded_reason: None,
+            };
+            let err = wrap_command("/bin/sh", &[], &spec).unwrap_err();
+            assert!(err.contains("never nest"));
+        }
+    }
+
+    #[test]
+    fn fails_closed_when_sandbox_binary_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = sample_spec(
+            dir.path(),
+            &dir.path().join(".git"),
+            &dir.path().join(".ssh"),
+        );
+        let err = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| false).unwrap_err();
+        assert!(err.contains("Fail-closed"));
+    }
+
+    #[test]
+    fn os_sandbox_strips_socket_env_vars_across_all_egress_modes_and_propagates_proxy_env() {
+        let env = vec![
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
+            (
+                "DOCKER_HOST".to_owned(),
+                "unix:///var/run/docker.sock".to_owned(),
+            ),
+        ];
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            let stripped = sanitized_os_sandbox_env(&env, mode);
+            assert_eq!(stripped, vec![("PATH".to_owned(), "/usr/bin".to_owned())]);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
+        assert_eq!(wrapped.env_remove, vec!["SSH_AUTH_SOCK", "DOCKER_HOST"]);
+        assert!(wrapped
+            .env
+            .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn live_macos_seatbelt_blocks_hooks_rename_pointer_overwrite_core_hookspath_and_network() {
+        if !Path::new(MACOS_SANDBOX_EXEC).is_file() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let subdir = repo.join("packages/app");
+        let common = tmp.path().join("common-git");
+        let ssh = tmp.path().join("fake-ssh");
+        let custom_hooks = repo.join(".git/gitpulse/hooks");
+        std::fs::create_dir_all(repo.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(&custom_hooks).unwrap();
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\thooksPath = .git/gitpulse/hooks\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+        std::fs::write(common.join("config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "SECRET_KEY").unwrap();
+
+        // Start from a subdirectory to prove toplevel resolution still protects repo/.git.
+        let spec = sample_spec(&subdir, &common, &ssh);
+
+        let allowed_file = subdir.join("hello.txt");
+        let cmd_allow = wrap_command(
+            "/bin/sh",
+            &["-c".into(), format!("echo ok > {}", allowed_file.display())],
+            &spec,
+        )
+        .unwrap();
+        let out_allow = std::process::Command::new(&cmd_allow.program)
+            .args(&cmd_allow.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            out_allow.status.success(),
+            "repo subdir write should succeed: stderr={}",
+            String::from_utf8_lossy(&out_allow.stderr)
+        );
+
+        for forbidden in [
+            repo.join(".git/hooks/pre-commit"),
+            repo.join(".git/config"),
+            custom_hooks.join("pre-commit"),
+            common.join("hooks/post-checkout"),
+            common.join("config"),
+        ] {
+            let cmd_deny = wrap_command(
+                "/bin/sh",
+                &["-c".into(), format!("echo pwn >> {}", forbidden.display())],
+                &spec,
+            )
+            .unwrap();
+            let out_deny = std::process::Command::new(&cmd_deny.program)
+                .args(&cmd_deny.args)
+                .output_locked()
+                .unwrap();
+            assert!(
+                !out_deny.status.success(),
+                "write to {} must be denied by Seatbelt",
+                forbidden.display()
+            );
+        }
+
+        // In-place `.git` pointer-file overwrite must fail when `.git` is a regular file.
+        let wt = tmp.path().join("linked-wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", common.join("worktrees/wt1").display()),
+        )
+        .unwrap();
+        let wt_spec = sample_spec(&wt, &common, &ssh);
+        let cmd_ptr = wrap_command(
+            "/bin/sh",
+            &[
+                "-c".into(),
+                format!("echo 'gitdir: /tmp/evil' > {}", wt.join(".git").display()),
+            ],
+            &wt_spec,
+        )
+        .unwrap();
+        let out_ptr = std::process::Command::new(&cmd_ptr.program)
+            .args(&cmd_ptr.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_ptr.status.success(),
+            "in-place .git pointer overwrite must be denied by Seatbelt"
+        );
+
+        // Attempting to rename `.git` or `.git/hooks` to bypass denyWrite must fail.
+        for mv_cmd in [
+            format!(
+                "mv {} {}",
+                repo.join(".git/hooks").display(),
+                repo.join("hooks.bak").display()
+            ),
+            format!(
+                "mv {} {}",
+                repo.join(".git").display(),
+                repo.join(".git.bak").display()
+            ),
+        ] {
+            let cmd_mv = wrap_command("/bin/sh", &["-c".into(), mv_cmd.clone()], &spec).unwrap();
+            let out_mv = std::process::Command::new(&cmd_mv.program)
+                .args(&cmd_mv.args)
+                .output_locked()
+                .unwrap();
+            assert!(
+                !out_mv.status.success(),
+                "rename bypass `{mv_cmd}` must be denied by Seatbelt"
+            );
+        }
+
+        // Read of protected ~/.ssh path fails.
+        let cmd_read_deny = wrap_command(
+            "/bin/cat",
+            &[ssh.join("id_ed25519").to_string_lossy().into_owned()],
+            &spec,
+        )
+        .unwrap();
+        let out_read = std::process::Command::new(&cmd_read_deny.program)
+            .args(&cmd_read_deny.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_read.status.success(),
+            "read of protected ssh key must be denied by Seatbelt"
+        );
+
+        // Allowlist proxy rule `(deny network*)` + `(allow network-outbound (remote ip "localhost:<PORT>"))`
+        // must parse cleanly AND block Unix domain sockets under Allowlist too.
+        let mut proxy_spec = spec.clone();
+        proxy_spec.egress.mode = EgressMode::Allowlist;
+        proxy_spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        let cmd_proxy = wrap_command("/bin/echo", &["ok".into()], &proxy_spec).unwrap();
+        let out_proxy = std::process::Command::new(&cmd_proxy.program)
+            .args(&cmd_proxy.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            out_proxy.status.success(),
+            "SBPL with localhost:<port> must parse cleanly: {}",
+            String::from_utf8_lossy(&out_proxy.stderr)
+        );
+        let cmd_allowlist_unix = wrap_command(
+            "/usr/bin/python3",
+            &[
+                "-c".into(),
+                "import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind('/tmp/allowlist_unix_fail.sock')".into(),
+            ],
+            &proxy_spec,
+        )
+        .unwrap();
+        let out_allowlist_unix = std::process::Command::new(&cmd_allowlist_unix.program)
+            .args(&cmd_allowlist_unix.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_allowlist_unix.status.success(),
+            "Allowlist `(deny network*)` must block Unix domain sockets too"
+        );
+
+        // DenyAll `(deny network*)` blocks creating/connecting Unix sockets too.
+        let mut deny_net_spec = spec;
+        deny_net_spec.egress.mode = EgressMode::DenyAll;
+        let cmd_net = wrap_command(
+            "/usr/bin/python3",
+            &[
+                "-c".into(),
+                "import socket; s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.bind('/tmp/should_fail.sock')".into(),
+            ],
+            &deny_net_spec,
+        )
+        .unwrap();
+        let out_net = std::process::Command::new(&cmd_net.program)
+            .args(&cmd_net.args)
+            .output_locked()
+            .unwrap();
+        assert!(
+            !out_net.status.success(),
+            "DenyAll `(deny network*)` must block Unix domain sockets"
+        );
+    }
+
+    #[test]
+    fn bwrap_includes_unshare_pid_ipc_and_skips_missing_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh_dir = tmp.path().join("ssh");
+        let secret_file = tmp.path().join("netrc");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh_dir).unwrap();
+        std::fs::write(&secret_file, "password=123").unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
+        spec.deny_read
+            .push(secret_file.to_string_lossy().into_owned());
+        spec.deny_read.push(
+            tmp.path()
+                .join("missing-dotfile")
+                .to_string_lossy()
+                .into_owned(),
+        );
+
+        let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        assert!(args.contains(&"--unshare-pid".to_owned()));
+        assert!(args.contains(&"--unshare-ipc".to_owned()));
+        let ssh_canon = canonicalize_for_sandbox(&ssh_dir)
+            .to_string_lossy()
+            .into_owned();
+        let file_canon = canonicalize_for_sandbox(&secret_file)
+            .to_string_lossy()
+            .into_owned();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", ssh_canon.as_str()]));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
+        assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+}

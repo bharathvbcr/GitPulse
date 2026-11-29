@@ -1,6 +1,6 @@
 # MCP and Agents
 
-`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools and the `waylode_worktree_*` lifecycle and lane-coordination tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 72 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
+`waylode-mcp` (legacy alias `gitpulse-mcp`) is Waylode's control plane for coding agents. Its read tools (`readOnlyHint: true`) never mutate git or task state: they never check out a branch, write a repository file, or take a task lease. Its writes are strictly restricted to the task-board tools and the `waylode_worktree_*` lifecycle and lane-coordination tools below, all gated behind explicit repository trust (`repository_trust::require`) and the Manvi policy harness (`harness::guard_command` for git mutations). Legacy `gitpulse_*` tool calls canonicalize to `waylode_*` before schema validation, and setting `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the 74 deprecated `gitpulse_*` aliases in `tools/list` when a host requires explicit listing.
 
 It exposes Waylode-owned surfaces (worktrees, ledger, collisions) and selected **DevCouncil** modules (in-process DevMap code graph, task/lease reads). Policy and agent hosting go through **Manvi**, not this server.
 
@@ -119,7 +119,7 @@ One canonical package: [`plugins/waylode/`](https://github.com/bharathvbcr/GitPu
 
 ## Tools
 
-Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **83 tools** on `main` (`72 waylode_*` + `11 devmap_*`, or 72 with `WAYLODE_MCP_NO_DEVMAP=1`); all 72 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
+Pass an **absolute** `repo_path` on every call. `waylode-mcp` exposes **85 tools** on `main` (`74 waylode_*` + `11 devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`); all 74 `waylode_*` tools also accept legacy `gitpulse_*` names (and `WAYLODE_MCP_EXPOSE_LEGACY=1` advertises the deprecated aliases in `tools/list`).
 
 | Tool | When |
 | --- | --- |

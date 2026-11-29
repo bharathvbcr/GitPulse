@@ -384,8 +384,24 @@ describe("annotated but unregistered commands", () => {
     // cmd_diagnostic_log_files, cmd_diagnostic_log_forward,
     // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs.
     // 390 with cmd_mods_* (6) and cmd_config_{export,import} (2).
+    // 391 with cmd_terminal_local_hostnames (this machine's names for the
+    // terminal's OSC 7 host check, spec 004 T-04).
+    // 398 with the seven cmd_isolation_* runtime isolation commands
+    // (feat/isolation-tiers).
+    // 410 with the twelve cmd_awake_* Keep Awake commands (feat/mac-lid-closed).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(390);
+    expect(found.size).toBe(410);
+    for (const isoCmd of [
+      "cmd_isolation_probe_backends",
+      "cmd_isolation_audit_devcontainer",
+      "cmd_isolation_get_policy",
+      "cmd_isolation_set_policy",
+      "cmd_isolation_enforce_floor",
+      "cmd_isolation_reconcile_lanes",
+      "cmd_isolation_egress_log",
+    ]) {
+      expect(found.has(isoCmd)).toBe(true);
+    }
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

@@ -22,6 +22,7 @@
   import { retryListing } from "../terminal/retryListing";
   import { repoStore } from "../stores/repoStore";
   import { focusTerminalSession } from "../terminal/sessionFocus";
+  import { showMaviSession } from "../mavi/navigate";
   import { bindAttention, sessionActivity } from "../terminal/sessionActivity";
   import { standingAttention } from "../stores/sessionAlertsStore";
   import { LAYERS } from "../ui/layers";
@@ -41,14 +42,19 @@
    */
   async function open(sessionId: unknown) {
     if (typeof sessionId !== "string" || !sessionId) return;
+    // A Mavi thread's banner names its agent session (`mavi-…`), not a tab.
+    if (await showMaviSession(sessionId)) {
+      clear();
+      return;
+    }
+    if (sessionId.startsWith("mavi-")) {
+      say("That Mavi thread has ended.", 6000);
+      return;
+    }
     const record = sessionByNativeId($terminalSessions, sessionId);
     const outcome = await focusTerminalSession(record);
     if (outcome.ok) {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      missed = null;
+      clear();
       return;
     }
     say(
@@ -57,6 +63,14 @@
         : "That session is no longer on screen. Open its terminal from the Sessions list.",
       6000,
     );
+  }
+
+  function clear() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    missed = null;
   }
 
   function say(message: string, ms: number) {

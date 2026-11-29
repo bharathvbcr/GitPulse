@@ -238,6 +238,12 @@ export interface TerminalListing {
  */
 export interface TerminalContext {
   process: string | null;
+  /**
+   * Which agent CLI holds the foreground ("claude", "codex", "antigravity", ...),
+   * classified by the backend from its executable, or absent/null for anything
+   * else. `process` cannot say this: Claude Code runs as a version-named binary.
+   */
+  agent?: string | null;
   /** A job other than the session's own process holds the foreground. */
   busy: boolean | null;
   /** The shell has a job left under it, foreground or not (`cmd &`, a `^Z`'d editor). */

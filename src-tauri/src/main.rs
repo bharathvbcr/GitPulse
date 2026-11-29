@@ -62,6 +62,24 @@ fn main() {
         }
         waylode_lib::procguard::exit(if outcome.is_ok() { 0 } else { 1 });
     }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--awake-backstop")
+    {
+        waylode_lib::logging::init_for_headless_tick();
+        let _signals = waylode_lib::procguard::install_signal_handlers();
+        let force = std::env::args_os().skip(2).any(|a| a == "--force");
+        let code = waylode_lib::desktop::awake::backstop::run_backstop_cli(force);
+        waylode_lib::procguard::exit(code);
+    }
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--session")
+    {
+        let rest: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        let code = waylode_lib::desktop::awake::run_session_cli(&rest);
+        waylode_lib::procguard::exit(code);
+    }
     if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
         waylode_lib::mods::set_safe_mode(true, Some(reason));
     }

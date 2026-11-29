@@ -276,6 +276,18 @@ pub struct HostSample {
     pub total_disk: Reading<u64>,
     /// SoC die temperature in degrees Celsius (`IOHIDEventSystemClient`), when readable.
     pub thermal_temp_c: Reading<f64>,
+    /// Internal battery state-of-charge percentage (`0..=100`), when present and readable.
+    #[serde(default)]
+    pub battery_pct: Reading<u8>,
+    /// Whether the internal battery is actively charging.
+    #[serde(default)]
+    pub battery_charging: Reading<bool>,
+    /// Whether an internal battery is installed on this host.
+    #[serde(default)]
+    pub battery_present: Reading<bool>,
+    /// Instantaneous battery pack power in watts (negative discharging, positive charging).
+    #[serde(default)]
+    pub instant_watts: Reading<f64>,
 }
 
 impl HostSample {
@@ -301,6 +313,10 @@ impl HostSample {
             memory: Reading::Unavailable(why),
             total_disk: Reading::Unavailable(why),
             thermal_temp_c: Reading::Unavailable(why),
+            battery_pct: Reading::Unavailable(why),
+            battery_charging: Reading::Unavailable(why),
+            battery_present: Reading::Unavailable(why),
+            instant_watts: Reading::Unavailable(why),
         }
     }
 }

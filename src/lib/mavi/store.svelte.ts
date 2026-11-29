@@ -509,7 +509,7 @@ class MaviStore {
     }
     const timeline = this.timelines[record.key];
     if (!timeline) return;
-    for (const entry of entries) applyLine(timeline, entry.line, entry.seq);
+    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
   }
 
   /**
@@ -556,7 +556,7 @@ class MaviStore {
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
-      for (const entry of replay.entries) applyLine(live, entry.line, entry.seq);
+      for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
@@ -567,7 +567,7 @@ class MaviStore {
       const buffered = this.#buffer.get(record.key) ?? [];
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
-      if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq);
+      if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
     }
   }
 

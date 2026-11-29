@@ -42,6 +42,7 @@ mod disk;
 mod diskrate;
 mod exec_probe;
 mod governor;
+pub mod isolation;
 pub mod lease;
 mod probe;
 pub(crate) mod procscan;
@@ -57,6 +58,9 @@ pub(crate) mod webcontent;
 pub(crate) mod winproc;
 
 pub use exec_probe::ExecLatency;
+pub use isolation::container_lane_memory_budget;
+#[cfg(target_os = "macos")]
+pub(crate) use probe::boot_session_uuid;
 pub(crate) use thresholds::format_latency;
 pub use thresholds::{
     auto_disk_floors, DiskFill, DiskGuard, HeadroomRule, HorizonRule, InputMode, ModeRule,

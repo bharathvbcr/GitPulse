@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 152 contracts over
- * 403 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 159 contracts over
+ * 422 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -342,6 +342,7 @@ export const CONTRACTS = Object.freeze([
   // Events are a second wire surface: emitted payloads, not command returns.
   { label: "repo-events", rustPath: rust("watcher", "mod.rs"), tsPath: ts("repos", "events.ts"), structs: ["RepoChangedPayload", "RepoChange"] },
   { label: "native-menu-state", rustPath: rust("desktop", "state.rs"), tsPath: ts("desktop", "menuState.ts"), structs: ["MenuState", "MenuLabel", "MenuRepository", "StatusCard", "MenuAgentRequest"] },
+  { label: "awake", rustPath: rust("desktop", "awake", "model.rs"), tsPath: ts("awake", "types.ts"), structs: ["AwakeConfig", "WaitingAudioDevice", "RunningAppInfo", "ThrottledBrowserInfo", "SudoersSetupInfo", "AwakeSummary", "AwakeSnapshot"] },
   { label: "accessibility-display", rustPath: rust("desktop", "accessibility.rs"), tsPath: ts("ui", "transparencyPreference.ts"), structs: ["AccessibilityDisplay"] },
   { label: "native-events", rustPath: rust("desktop", "mod.rs"), tsPath: ts("desktop", "nativeActions.ts"), structs: ["NativeEvent"] },
   { label: "codeintel", rustPath: rust("codeintel", "mod.rs"), tsPath: ts("codeintel", "types.ts"), structs: ["CodeintelSymbolHit", "CodeintelEdge", "CodeintelDeadSymbol", "CodeintelResponse", "CodeintelStatus"] },
@@ -396,6 +397,12 @@ export const CONTRACTS = Object.freeze([
   { label: "non-standard-ref-inventory", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["NonStandardRefSample", "NonStandardRefNamespaceSummary", "NonStandardRefInventory"] },
   { label: "system-permissions", rustPath: rust("desktop", "permissions.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["AppBundleTrustInfo", "SystemPermissionEntry", "NeverRequestedPermission", "SystemPermissionsSnapshot"] },
   { label: "trusted-repositories", rustPath: rust("repository_trust.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["TrustedRepositoryEntry"] },
+  { label: "isolation-commands", rustPath: rust("commands", "isolation.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EnforcedIsolationPolicy"] },
+  { label: "isolation-policy", rustPath: rust("isolation", "policy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["CredentialBinding", "EgressPolicy", "ResourceLimits", "IsolationPolicy", "EnterprisePostureFloor", "FloorViolation"] },
+  { label: "isolation-backend", rustPath: rust("isolation", "backend.rs"), tsPath: ts("isolation", "types.ts"), structs: ["BackendProbe"] },
+  { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
+  { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
+  { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
 ]);
 
 /**

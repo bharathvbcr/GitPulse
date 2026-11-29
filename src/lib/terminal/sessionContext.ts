@@ -90,6 +90,19 @@ function optionalString(value: unknown): string | null | undefined {
   return value;
 }
 
+/**
+ * The foreground program's name for the local-launcher check: the backend's
+ * classified `agent` (`null`: not an agent, or not classified). The app
+ * always sends the field, `null` included, so the process-name fallback is
+ * only for a payload without it (test fixtures, a frontend talking to an app
+ * that predates it). A terminal host older than the app leaves `agent` unset,
+ * which reaches here as `null`: such a tab asks until its host restarts.
+ */
+export function foregroundName(context: TerminalContext | null): string | null {
+  if (!context) return null;
+  return context.agent !== undefined ? context.agent : context.process;
+}
+
 /** Validates the payload at the boundary. A malformed answer is no answer. */
 export function parseTerminalContext(raw: unknown): TerminalContext | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
@@ -102,7 +115,12 @@ export function parseTerminalContext(raw: unknown): TerminalContext | null {
   if (busy !== null && typeof busy !== "boolean") return null;
   const jobs = record.jobs === null || record.jobs === undefined ? null : record.jobs;
   if (jobs !== null && typeof jobs !== "boolean") return null;
-  return { process, busy, ...(jobs === null ? {} : { jobs }), cwd, repo_dir: repoDir };
+  // Kept when sent, `null` included: `null` is the backend's answer, and only
+  // a payload without the field falls back to the process name (see
+  // `foregroundName`).
+  const agent = "agent" in record ? optionalString(record.agent) : null;
+  if (agent === undefined) return null;
+  return { process, busy, ...(jobs === null ? {} : { jobs }), ...("agent" in record ? { agent } : {}), cwd, repo_dir: repoDir };
 }
 
 /**

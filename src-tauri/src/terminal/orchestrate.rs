@@ -21,8 +21,8 @@ use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
 use crate::terminal::{
     bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
-    is_session_id, spawn_at, write_input, write_input_with_origin, InputOrigin, OutputSink, Place,
-    SessionEvents, SharedSessionTelemetry, TerminalSessions,
+    is_session_id, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
+    OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
 #[cfg(unix)]
@@ -304,7 +304,7 @@ pub const CHILD_PERMISSION_MODES: [&str; 5] =
 /// Allowed child launchers for `Spawn`.
 pub const ALLOWED_CHILD_LAUNCHERS: [&str; 6] = ["shell", "claude", "agy", "codex", "manvi", "grok"];
 
-/// Metadata attached when [`spawn_at`] spawns an orchestrated child.
+/// Metadata attached when [`spawn_at_with_isolation`] spawns an orchestrated child.
 #[derive(Debug, Clone)]
 pub(crate) struct ChildSpawnMeta {
     pub parent_session_id: String,
@@ -899,6 +899,7 @@ struct OrchestratedRecord {
     host_scanner: Option<crate::alerts::scan::Scanner>,
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
+    isolation_posture: crate::isolation::policy::IsolationPosture,
 }
 
 /// The app's telemetry scanner over the output it mirrors from the terminal
@@ -1230,6 +1231,7 @@ impl OrchestrationRegistry {
                 host_scanner,
                 blocks,
                 telemetry,
+                isolation_posture: crate::isolation::policy::IsolationPosture::Native,
             },
         );
         if track_screen {
@@ -1243,6 +1245,28 @@ impl OrchestrationRegistry {
         }
         self.changed.notify_all();
         Ok(())
+    }
+
+    pub(crate) fn set_session_isolation_posture(
+        &self,
+        session_id: &str,
+        posture: crate::isolation::policy::IsolationPosture,
+    ) {
+        let mut inner = self.lock();
+        if let Some(rec) = inner.sessions.get_mut(session_id) {
+            rec.isolation_posture = posture;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_isolation_posture(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::isolation::policy::IsolationPosture> {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .map(|rec| rec.isolation_posture)
     }
 
     pub(crate) fn notify_changed(&self) {
@@ -1304,6 +1328,7 @@ impl OrchestrationRegistry {
                 if existing.parent_session_id.is_none() {
                     existing.parent_session_id = snap.parent_session_id.clone();
                 }
+                existing.isolation_posture = snap.isolation_posture;
                 let mut tel = existing
                     .telemetry
                     .0
@@ -1365,6 +1390,7 @@ impl OrchestrationRegistry {
                     host_scanner,
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
+                    isolation_posture: snap.isolation_posture,
                 },
             );
         }
@@ -2873,20 +2899,57 @@ fn resolve_repo_family_cwd(
 
 #[derive(Debug, Clone)]
 enum CallerIdentity {
-    Session(String),
+    Session {
+        id: String,
+        posture: crate::isolation::policy::IsolationPosture,
+    },
     External(String),
 }
 
 impl CallerIdentity {
     fn parent_key(&self) -> &str {
         match self {
-            Self::Session(id) | Self::External(id) => id.as_str(),
+            Self::Session { id, .. } | Self::External(id) => id.as_str(),
         }
     }
 
     fn is_external(&self) -> bool {
         matches!(self, Self::External(_))
     }
+
+    fn isolation_posture(&self) -> crate::isolation::policy::IsolationPosture {
+        match self {
+            Self::Session { posture, .. } => *posture,
+            Self::External(_) => crate::isolation::policy::IsolationPosture::Native,
+        }
+    }
+}
+
+pub(crate) fn enforce_child_spawn_posture(
+    parent: crate::isolation::policy::IsolationPosture,
+    child: crate::isolation::policy::IsolationPosture,
+) -> Result<(), String> {
+    if !crate::isolation::policy::can_spawn_child(parent, child) {
+        return Err(format!(
+            "monotonic isolation violation: session at '{}' posture cannot spawn a '{}' child",
+            parent.as_str(),
+            child.as_str()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_host_mutation(
+    posture: crate::isolation::policy::IsolationPosture,
+    operation: &str,
+) -> Result<(), String> {
+    if !crate::isolation::policy::can_execute_host_mutation(posture) {
+        return Err(format!(
+            "isolation violation: session at '{}' posture cannot execute unsandboxed host operation '{operation}'",
+            posture.as_str()
+        ));
+    }
+    Ok(())
 }
 
 fn authorize_caller(
@@ -2917,7 +2980,10 @@ fn authorize_caller(
         if !ct_eq_32(stored, &provided) {
             return Err(CREDENTIAL_REFUSAL.to_string());
         }
-        return Ok(CallerIdentity::Session(sid.to_owned()));
+        return Ok(CallerIdentity::Session {
+            id: sid.to_owned(),
+            posture: record.isolation_posture,
+        });
     }
 
     let Some(ext) = external_caller_id else {
@@ -3568,6 +3634,18 @@ fn spawn_child_internal(
         }
     }
 
+    // Posture checks run before anything that records or creates state for the
+    // child (the pool hash, a lane worktree and its branch), so a refused spawn
+    // leaves the host as it found it.
+    let parent_posture = caller.isolation_posture();
+    let effective_policy = crate::commands::effective_isolation_policy()?;
+    enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
+    let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
+    if want_isolate {
+        // A lane worktree is a host Git mutation outside any sandbox.
+        authorize_host_mutation(parent_posture, "create_worktree")?;
+    }
+
     let labels = params.labels.unwrap_or_default();
     let outlive_parent = params.outlive_parent.unwrap_or(false);
     let clean_pool_id = params
@@ -3591,7 +3669,6 @@ fn spawn_child_internal(
         (None, None)
     };
 
-    let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
     let base_wt_buf = if want_isolate {
         let branch = match params
             .worktree_branch
@@ -3667,6 +3744,7 @@ fn spawn_child_internal(
         None
     };
 
+    let agent_mode = params.agent.as_ref().and_then(|a| a.mode.clone());
     let (program, args, initial_shell_cmd, gate_checked, gate_notice) = if launcher == "shell" {
         if params.prompt.is_some() {
             return Err("prompt applies only to agent launchers; pass command for shell".into());
@@ -3720,6 +3798,28 @@ fn spawn_child_internal(
         (Some(launcher.clone()), agent_args, None, true, None)
     };
 
+    let resolved_agent_mode = agent_mode.or_else(|| {
+        matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok").then(|| "ask".to_owned())
+    });
+    let (args, child_isolation) =
+        if effective_policy.posture != crate::isolation::policy::IsolationPosture::Native {
+            crate::workbench::terminal_command::apply_isolation_posture(
+                program.as_deref(),
+                resolved_agent_mode.as_deref(),
+                &resolved_cwd,
+                &effective_policy,
+                args,
+            )?
+        } else {
+            (args, None)
+        };
+    if child_isolation
+        .as_ref()
+        .is_none_or(|spec| spec.owner == crate::isolation::policy::SandboxOwner::None)
+    {
+        authorize_host_mutation(parent_posture, "spawn_unsandboxed_child")?;
+    }
+
     let clean_title = params
         .title
         .map(|t| t.trim().to_owned())
@@ -3729,7 +3829,7 @@ fn spawn_child_internal(
     let pty_cols = params.cols.unwrap_or(100);
     let events = ui.session_events(state);
 
-    let spawned = spawn_at(
+    let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
             repo_path: spawn_repo_str,
@@ -3753,6 +3853,8 @@ fn spawn_child_internal(
             pool_id: clean_pool_id.clone(),
             pool_token_hash,
         }),
+        crate::terminal::session_ledger::SpawnHints::default(),
+        child_isolation,
     )
     .map_err(|e| e.into_message())?;
 
@@ -5493,6 +5595,29 @@ pub(crate) fn execute_with_shell_reads(
                         break;
                     }
                 }
+                // Adopting a child makes the caller its parent, so the same
+                // monotonic rule as a spawn applies: a contained caller may not
+                // take over a less contained child. Checked for the whole pool
+                // before anything is reparented.
+                let caller_posture = caller.isolation_posture();
+                if let Some((cid, rec)) = inner.sessions.iter().find(|(_, rec)| {
+                    rec.pool_id.as_deref() == Some(pool_id.as_str())
+                        && same_repo_family(&rec.repo_path, &canonical_repo)
+                        && rec
+                            .pool_token_hash
+                            .as_ref()
+                            .is_some_and(|h| ct_eq_32(h, &presented_hash))
+                        && !crate::isolation::policy::can_spawn_child(
+                            caller_posture,
+                            rec.isolation_posture,
+                        )
+                }) {
+                    return Err(format!(
+                        "monotonic isolation violation: session at '{}' posture cannot adopt pool child {cid} at '{}' posture",
+                        caller_posture.as_str(),
+                        rec.isolation_posture.as_str()
+                    ));
+                }
                 for (cid, rec) in inner.sessions.iter_mut() {
                     if rec.pool_id.as_deref() == Some(pool_id.as_str())
                         && same_repo_family(&rec.repo_path, &canonical_repo)
@@ -5674,7 +5799,7 @@ pub(crate) mod tests {
         let ui = TestUiSink::default();
 
         // Spawn a genuine user-opened shell (`orchestrated = None`).
-        let user_shell = spawn_at(
+        let user_shell = spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -5688,6 +5813,8 @@ pub(crate) mod tests {
             discard_sink(),
             Arc::new(RecordingEvents),
             None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
             None,
         )
         .expect("user shell");
@@ -6644,6 +6771,7 @@ pub(crate) mod tests {
                 child_launcher: None,
                 child_title: None,
                 agent_meta: None,
+                isolation_posture: crate::isolation::policy::IsolationPosture::Native,
                 telemetry: crate::terminal::SessionTelemetry::default(),
             },
             crate::terminal::HostedSessionMeta {
@@ -6658,6 +6786,7 @@ pub(crate) mod tests {
                 child_launcher: Some("shell".into()),
                 child_title: Some("adopted-child".into()),
                 agent_meta: None,
+                isolation_posture: crate::isolation::policy::IsolationPosture::Native,
                 telemetry: crate::terminal::SessionTelemetry::default(),
             },
         ]);
@@ -6688,7 +6817,7 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
 
-        let user_shell = spawn_at(
+        let user_shell = spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -6702,6 +6831,8 @@ pub(crate) mod tests {
             discard_sink(),
             Arc::new(RecordingEvents),
             None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
             None,
         )
         .expect("user shell");
@@ -6902,7 +7033,7 @@ pub(crate) mod tests {
         let fake = bin.path().join("claude");
         std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let child = crate::terminal::spawn_at(
+        let child = crate::terminal::spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -6926,6 +7057,8 @@ pub(crate) mod tests {
                 pool_id: None,
                 pool_token_hash: None,
             }),
+            crate::terminal::session_ledger::SpawnHints::default(),
+            None,
         )
         .expect("agent child");
         assert!(ledger.row_id_for_terminal(&child.id).is_some());
@@ -7749,7 +7882,7 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
 
-        let user_shell = spawn_at(
+        let user_shell = spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -7763,6 +7896,8 @@ pub(crate) mod tests {
             discard_sink(),
             Arc::new(RecordingEvents),
             None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
             None,
         )
         .expect("user shell");
@@ -8733,6 +8868,283 @@ pub(crate) mod tests {
         assert_eq!(
             flag_values(&args, "--resume"),
             vec!["0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b"]
+        );
+    }
+
+    #[test]
+    fn session_token_tracks_isolation_posture_and_enforces_monotonic_containment() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        let state = TerminalSessions::default();
+
+        let token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                "term-100-1",
+                &token,
+                &repo,
+                &repo,
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+        state
+            .orchestration
+            .set_session_isolation_posture("term-100-1", IsolationPosture::Contained);
+
+        assert_eq!(
+            state.orchestration.session_isolation_posture("term-100-1"),
+            Some(IsolationPosture::Contained)
+        );
+        let caller = authorize_caller(
+            &state.orchestration,
+            Some("term-100-1"),
+            Some(&token),
+            None,
+            &repo_str,
+        )
+        .unwrap();
+        assert_eq!(caller.isolation_posture(), IsolationPosture::Contained);
+
+        // Monotonic containment: Contained cannot spawn Native; Container cannot spawn Contained/Native.
+        assert!(
+            enforce_child_spawn_posture(IsolationPosture::Contained, IsolationPosture::Native)
+                .is_err()
+        );
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Contained,
+            IsolationPosture::Contained
+        )
+        .is_ok());
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Contained,
+            IsolationPosture::Container
+        )
+        .is_ok());
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Container,
+            IsolationPosture::Contained
+        )
+        .is_err());
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Container,
+            IsolationPosture::Container
+        )
+        .is_ok());
+
+        // Contained / Container sessions cannot run unsandboxed host-mutating ops.
+        assert!(
+            authorize_host_mutation(IsolationPosture::Native, "spawn_unsandboxed_child").is_ok()
+        );
+        assert!(
+            authorize_host_mutation(IsolationPosture::Contained, "spawn_unsandboxed_child")
+                .is_err()
+        );
+        assert!(
+            authorize_host_mutation(IsolationPosture::Container, "spawn_unsandboxed_child")
+                .is_err()
+        );
+
+        // Hosted adoption preserves isolation_posture.
+        let adopted_tok = mint_session_token().unwrap();
+        let adopted_hash = token_hash_hex(&adopted_tok).unwrap();
+        state
+            .orchestration
+            .adopt_hosted_sessions(&[crate::terminal::HostedSessionMeta {
+                session_id: "term-100-2".into(),
+                repo: repo_str.clone(),
+                cwd: repo_str,
+                rows: 24,
+                cols: 80,
+                launcher: "codex".into(),
+                token_hash_hex: Some(adopted_hash),
+                parent_session_id: None,
+                child_launcher: None,
+                child_title: None,
+                agent_meta: None,
+                isolation_posture: IsolationPosture::Container,
+                telemetry: crate::terminal::SessionTelemetry::default(),
+            }]);
+        assert_eq!(
+            state.orchestration.session_isolation_posture("term-100-2"),
+            Some(IsolationPosture::Container)
+        );
+    }
+
+    #[test]
+    fn contained_caller_is_refused_before_a_lane_worktree_is_created() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91100-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+        state
+            .orchestration
+            .set_session_isolation_posture(parent, IsolationPosture::Contained);
+        let branch = "agent/contained-refused";
+        let wt_path = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
+            &repo,
+            branch,
+            crate::engine::worktree::WorktreeLayout::Lane,
+        )
+        .map_err(|e| e.into_message())
+        .unwrap();
+
+        let err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: Some(true),
+                worktree_branch: Some(branch.into()),
+                pool_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("isolation violation"), "{err}");
+        assert!(
+            !wt_path.exists(),
+            "a refused spawn must not create {}",
+            wt_path.display()
+        );
+    }
+
+    #[test]
+    fn contained_caller_cannot_adopt_a_less_contained_pool_child() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let owner = "term-91101-1";
+        let _ = state.orchestration.register_test_parent(owner, repo_path);
+        let pool_token = mint_session_token().unwrap();
+        let pool_hash = hash_token(&pool_token).unwrap();
+        let child_token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                "term-91101-2",
+                &child_token,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: owner.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: true,
+                    pool_id: Some("workers".into()),
+                    pool_token_hash: Some(pool_hash),
+                }),
+            )
+            .unwrap();
+        let adopter = "term-91101-3";
+        let adopter_token = state.orchestration.register_test_parent(adopter, repo_path);
+        state
+            .orchestration
+            .set_session_isolation_posture(adopter, IsolationPosture::Contained);
+
+        let err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::AdoptPool {
+                repo_path: repo.clone(),
+                caller_session_id: Some(adopter.into()),
+                caller_token: Some(adopter_token),
+                external_caller_id: None,
+                pool_id: "workers".into(),
+                pool_token,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("monotonic isolation violation"), "{err}");
+        assert_eq!(
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get("term-91101-2")
+                .unwrap()
+                .parent_session_id
+                .as_deref(),
+            Some(owner)
+        );
+    }
+
+    #[test]
+    fn corrupt_isolation_policy_and_codex_default_mode_do_not_degrade_or_duplicate_sandbox() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
+
+        // B3: corrupt isolation-policy.json MUST fail closed rather than defaulting to Native.
+        let cfg_dir = tempfile::tempdir().unwrap();
+        std::fs::write(cfg_dir.path().join("isolation-policy.json"), "{not-json").unwrap();
+        assert!(
+            crate::commands::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
+        );
+
+        // #29: Codex child spawn with `mode: None` defaults to `"ask"` (`--sandbox read-only`)
+        // and MUST NOT receive a duplicate `--sandbox workspace-write`.
+        let repo_dir = tempfile::tempdir().unwrap();
+        let initial = build_agent_child_args(
+            "codex",
+            Some("check status"),
+            &AgentLaunchOptions::default(),
+            None,
+            repo_dir.path(),
+        )
+        .unwrap();
+        let contained = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let (final_args, _) = crate::workbench::terminal_command::apply_isolation_posture(
+            Some("codex"),
+            Some("ask"),
+            repo_dir.path(),
+            &contained,
+            initial,
+        )
+        .unwrap();
+        let final_args = final_args.unwrap();
+        let sandbox_flags = final_args
+            .iter()
+            .filter(|a| a.as_str() == "--sandbox")
+            .count();
+        assert_eq!(
+            sandbox_flags, 1,
+            "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
     }
 }

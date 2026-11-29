@@ -172,6 +172,86 @@ fn request_exit_confirmation<R: Runtime>(app: &AppHandle<R>) -> bool {
     }
 }
 
+static AWAKE_QUIT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+fn complete_quit_decision<R: Runtime>(
+    app: &AppHandle<R>,
+    origin: Origin,
+    approve: bool,
+    awake_refused: bool,
+) {
+    if !approve {
+        crate::harness::hosted::reset_exit_choice();
+        if awake_refused {
+            let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
+        }
+    }
+    match origin {
+        Origin::Internal => {
+            if approve {
+                app.exit(0);
+            }
+        }
+        Origin::AppKit => reply_to_appkit(app, approve),
+    }
+}
+
+fn spawn_awake_quit_cleanup<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> Result<(), String> {
+    if AWAKE_QUIT_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("awake quit cleanup already running".into());
+    }
+    let app_clone = app.clone();
+    let spawned = crate::supervisor::spawn_once(
+        "awake-quit-cleanup",
+        "awake quit cleanup",
+        move || {
+            let approved = super::awake::prepare_for_quit();
+            AWAKE_QUIT_IN_FLIGHT.store(false, Ordering::Release);
+            if !approved {
+                log::warn!(
+                    target: "awake",
+                    "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
+                );
+            }
+            complete_quit_decision(&app_clone, origin, approved, !approved);
+        },
+    );
+    if let Err(err) = spawned {
+        AWAKE_QUIT_IN_FLIGHT.store(false, Ordering::Release);
+        return Err(err.to_string());
+    }
+    Ok(())
+}
+
+fn finalize_with_awake_gate<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> Begin {
+    if !super::awake::needs_quit_cleanup() {
+        return Begin::Proceed;
+    }
+    if AWAKE_QUIT_IN_FLIGHT.load(Ordering::Acquire) {
+        return Begin::AlreadyPending;
+    }
+    match spawn_awake_quit_cleanup(app, origin) {
+        Ok(()) => Begin::Deferred,
+        Err(_) => {
+            // If we cannot spawn a cleanup worker, fall back synchronously.
+            if super::awake::prepare_for_quit() {
+                Begin::Proceed
+            } else {
+                log::warn!(
+                    target: "awake",
+                    "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
+                );
+                crate::harness::hosted::reset_exit_choice();
+                let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
+                Begin::AlreadyPending
+            }
+        }
+    }
+}
+
 /// Routes a quit request. See [`Begin`] for what the caller does next.
 pub fn begin<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> Begin {
     let gate = &app.state::<DesktopState>().exit;
@@ -182,12 +262,13 @@ pub fn begin<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> Begin {
             if let Err(error) = reveal_main(app) {
                 log::warn!(target: "desktop", "Could not reveal quit confirmation: {error}");
             }
+            return Begin::AlreadyPending;
         }
-        return outcome;
+        return finalize_with_awake_gate(app, origin);
     };
     if !request_exit_confirmation(app) {
         gate.take();
-        return Begin::Proceed;
+        return finalize_with_awake_gate(app, origin);
     }
     let deadline = app.clone();
     let spawned = crate::supervisor::spawn_once("exit-ack-deadline", "exit deadline", move || {
@@ -206,25 +287,28 @@ pub fn begin<R: Runtime>(app: &AppHandle<R>, origin: Origin) -> Begin {
         // Without a deadline an unanswered request could hold the app forever.
         log::warn!(target: "desktop", "exit deadline did not start ({error}); quitting");
         gate.take();
-        return Begin::Proceed;
+        return finalize_with_awake_gate(app, origin);
     }
     outcome
 }
 
 /// Gives a taken request its final answer.
 pub fn settle<R: Runtime>(app: &AppHandle<R>, pending: Pending, approve: bool) {
-    if !approve {
-        // The quit the choices were given for is not happening.
-        crate::harness::hosted::reset_exit_choice();
-    }
-    match pending.origin {
-        Origin::Internal => {
-            if approve {
-                app.exit(0);
-            }
+    if approve && super::awake::needs_quit_cleanup() {
+        if spawn_awake_quit_cleanup(app, pending.origin).is_ok() {
+            return;
         }
-        Origin::AppKit => reply_to_appkit(app, approve),
+        let ok = super::awake::prepare_for_quit();
+        if !ok {
+            log::warn!(
+                target: "awake",
+                "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
+            );
+        }
+        complete_quit_decision(app, pending.origin, ok, !ok);
+        return;
     }
+    complete_quit_decision(app, pending.origin, approve, false);
 }
 
 #[cfg(target_os = "macos")]
@@ -272,7 +356,24 @@ pub fn approve<R: Runtime>(app: &AppHandle<R>, apply: impl FnOnce()) {
         Some(pending) => settle(app, pending, true),
         // No request is open: the frontend chose to quit on its own. An exit
         // code distinguishes this from an OS/user quit request.
-        None => app.exit(0),
+        None => {
+            if super::awake::needs_quit_cleanup() {
+                if spawn_awake_quit_cleanup(app, Origin::Internal).is_err() {
+                    if super::awake::prepare_for_quit() {
+                        app.exit(0);
+                    } else {
+                        log::warn!(
+                            target: "awake",
+                            "Refusing quit because Keep Awake cleanup is incomplete or a privileged command is still running"
+                        );
+                        crate::harness::hosted::reset_exit_choice();
+                        let _ = super::deliver_to_main(app, "awake-open-settings", "awake", true);
+                    }
+                }
+                return;
+            }
+            app.exit(0);
+        }
     }
 }
 

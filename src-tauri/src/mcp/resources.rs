@@ -978,7 +978,8 @@ mod tests {
                 "waylode_land_proposals",
                 "waylode_stack_restack",
                 "waylode_checkpoint_restore",
-                "waylode_worktree_commit"
+                "waylode_worktree_commit",
+                "waylode_awake_session"
             ])
         );
         assert_eq!(

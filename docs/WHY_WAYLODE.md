@@ -8,7 +8,7 @@
 
 Waylode (also called "Whale") is built for the agentic era. It gives the same information and the same tools to the people and to the agents doing the work.
 
-Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (83 tools: 72 `waylode_*` and 11 `devmap_*`, or 72 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Reads work in any MCP client for repositories you have trusted once in the desktop app; the MCP binary ships inside the app.
+Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll to find out what happened. Waylode is organised around the work itself: repositories, worktrees, tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents through the same facts over MCP (85 tools: 74 `waylode_*` and 11 `devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document; beta.1 ships 66 tools under `gitpulse_*` names). Reads work in any MCP client for repositories you have trusted once in the desktop app; the MCP binary ships inside the app.
 
 | Chat-centred agent apps | Waylode |
 |---|---|
@@ -78,7 +78,7 @@ Legend: ✅ stated by the official source · ◐ partial (the limit is named) ·
 | Full Git GUI | ✅ graph, blame, conflicts, reflog, `git replay` stacks, Land Queue (CLI on `main`) | ◐ Desktop diff view with line comments, PR + CI status | ◐ diff, commit, PR | ◐ source control graph (full via GitLens) | ? (VS Code fork; its source-control graph not checked) | ◐ diff, PR | ◐ diffs, PR review |
 | GitHub PRs / Actions | ✅ PRs + Actions | ◐ | ◐ PRs + CI checks | ◐ via extensions | ◐ Cloud Agent PRs | ◐ | ◐ |
 | Persistent PTY across quit | ✅ `waylode-ptyd` (Unix) | ◐ | ◐ persistent scrollback + background service | ◐ shell reconnect | ? (VS Code fork; terminal reconnect not checked) | ◐ | ◐ |
-| MCP server exposed | ✅ 83 tools (`72 waylode_*` + `11 devmap_*`) | ✅ `claude mcp serve` | ✅ `/mcp` endpoint | ? no server mode found | ? no server mode found | ✅ Conductor MCP (v0.82.0) | ❌ client only (`codex mcp-server` removed) |
+| MCP server exposed | ✅ 85 tools (`74 waylode_*` + `11 devmap_*`) | ✅ `claude mcp serve` | ✅ `/mcp` endpoint | ? no server mode found | ? no server mode found | ✅ Conductor MCP (v0.82.0) | ❌ client only (`codex mcp-server` removed) |
 | Telemetry posture | Local-first (no analytics dependency added; network audit pending) | ◐ opt-out (`DISABLE_TELEMETRY=1`) | ◐ Axiom/analytics opt-out | ◐ opt-out + OTel opt-in | ◐ Privacy Mode / OTLP | ◐ PostHog | ◐ OTel configurable |
 | Cloud / remote execution | beta.1: none. On `main`, Mavi (Claude Code conversations) can run on your own SSH hosts, and an off-by-default, CLI-only (`wayloded --relay`) remote-approval relay exists for paid tiers; no cloud agents, no BYOK runners | ✅ Managed Agents / remote | ✅ T3 Connect / LAN / Tailscale | ◐ SSH, Dev Tunnels, GH agent | ✅ Cloud VMs | ✅ Conductor Cloud (v0.78.0; v0.94.2 says it is not shutting down) | ✅ Cloud tasks + SSH |
 
@@ -92,7 +92,7 @@ Legend: ✅ stated by the official source · ◐ partial (the limit is named) ·
 | Collision radar / A2A / Agent board | ✅ / ✅ / ✅ | ❌ / ❌ / ❌ | ❌ / ✅ (parent and child messaging, incl. third-party agents; 2026.11.19) / ❌ | ◐ (branch/worktree names only) / ❌ / ◐ (Launchpad) | ❌ / ❌ / ❌ |
 | Command guard / Code graph / Load sched. | ◐ (Claude Code) / ✅ / ✅ | ✅ (`tool_permissions`) / ❌ / ❌ | ◐ (profiles with allow and deny lists, plus an admin denylist) / ◐ (context index) / ❌ | ◐ (Allow/Deny) / ❌ / ❌ | ❌ / ❌ / ❌ |
 | Full Git GUI / PRs & Actions | ✅ / ✅ both | ◐ (has a Git Graph since 1.28.1) / ◐ links | ◐ (Code Review panel; no commit graph found) / ◐ Oz PRs | ✅ / ✅ both | ✅ / ✅ PRs (Actions ❌) |
-| MCP server exposed | ✅ 83 tools | ❌ client only | ❌ client only | ✅ 22 tools (official reference) | ❌ (`gittower` CLI + skill) |
+| MCP server exposed | ✅ 85 tools | ❌ client only | ❌ client only | ✅ 22 tools (official reference) | ❌ (`gittower` CLI + skill) |
 
 ### Additional 2026 ADEs & Specialists Checked (`2026-11-27`)
 

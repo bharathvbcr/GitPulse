@@ -29,9 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The protocols this build can speak to as a previous host. Every entry has a
-/// dialect module (`compat_v4`); a protocol bump that keeps sessions alive
-/// adds its predecessor here.
-pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL];
+/// dialect module (`compat_v4`); protocol 5 shares the exact stage-1 frame subset
+/// (`Hello`, `List`, `Kill`, `Transcript`, `Retire`) with v4.
+pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, 5];
 
 /// How long `Hello` and a read (`List`, `Transcript`) may take; `Kill` gets
 /// half as long again, because the host waits for the process to go.

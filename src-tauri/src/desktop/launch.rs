@@ -184,6 +184,22 @@ pub fn attach(app: &tauri::AppHandle) {
         primary.attach_agent_deliver(std::sync::Arc::new(move |request| {
             super::serve_agent_deliver(&deliver_app, request)
         }));
+        primary.attach_awake_status(std::sync::Arc::new(super::awake::mailbox_status_json));
+        primary.attach_awake_session(std::sync::Arc::new(|request| match request {
+            super::instance::Request::AwakeSession {
+                action,
+                duration_secs,
+                auto_agents,
+                screen_awake,
+                ..
+            } => super::awake::mailbox_session_action(
+                action,
+                *duration_secs,
+                *auto_agents,
+                *screen_awake,
+            ),
+            _ => Err("not an awake session request".into()),
+        }));
     }
 }
 
