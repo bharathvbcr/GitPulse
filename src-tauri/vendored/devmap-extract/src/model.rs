@@ -515,6 +515,10 @@ pub struct TextRange {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DiscoverySkipReason {
     NonSource,
+    /// Excluded by index policy (`PathPolicy`), naming the active rule.
+    ExcludedByPolicy {
+        rule: String,
+    },
     Oversized {
         bytes: u64,
         limit: u64,
@@ -548,6 +552,9 @@ impl std::fmt::Display for DiscoverySkipReason {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             DiscoverySkipReason::NonSource => write!(f, "not an indexable source path"),
+            DiscoverySkipReason::ExcludedByPolicy { rule } => {
+                write!(f, "excluded by policy ({rule})")
+            }
             DiscoverySkipReason::Oversized { bytes, limit } => write!(
                 f,
                 "{bytes} bytes exceeds the {limit} byte source ceiling, so extraction \
@@ -595,7 +602,9 @@ impl DiscoverySkipReason {
             // and charged to the dead-code pass only where the file could have
             // held calls. Folding it back into "an ordinary skip" is how a
             // 1.7 MB generated caller vanished with `status` reporting fresh.
-            DiscoverySkipReason::NonSource | DiscoverySkipReason::Oversized { .. } => false,
+            DiscoverySkipReason::NonSource
+            | DiscoverySkipReason::ExcludedByPolicy { .. }
+            | DiscoverySkipReason::Oversized { .. } => false,
             DiscoverySkipReason::NonUtf8Path | DiscoverySkipReason::Unreadable { .. } => true,
             // A refusal, not an ordinary pass-over: unlike a symlink to a file
             // inside the tree — which the walk reaches under its real name
@@ -616,6 +625,14 @@ impl DiscoverySkipReason {
     pub fn over_limit(&self) -> Option<(u64, u64)> {
         match self {
             DiscoverySkipReason::Oversized { bytes, limit } => Some((*bytes, *limit)),
+            _ => None,
+        }
+    }
+
+    /// The policy rule name when discovery skipped this path by policy.
+    pub fn excluded_by_policy(&self) -> Option<&str> {
+        match self {
+            DiscoverySkipReason::ExcludedByPolicy { rule } => Some(rule.as_str()),
             _ => None,
         }
     }
@@ -678,6 +695,14 @@ impl DiscoveryReport {
                 .over_limit()
                 .map(|(bytes, limit)| (path, bytes, limit))
         })
+    }
+
+    /// Paths skipped by index policy, with the active rule name, in discovery
+    /// order.
+    pub fn excluded_by_policy(&self) -> impl Iterator<Item = (&String, &str)> {
+        self.skipped_paths
+            .iter()
+            .filter_map(|(path, reason)| reason.excluded_by_policy().map(|rule| (path, rule)))
     }
 }
 

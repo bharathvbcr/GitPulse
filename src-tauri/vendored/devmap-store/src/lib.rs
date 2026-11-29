@@ -19,10 +19,10 @@ pub use delta::{
 };
 
 pub use coverage::{
-    add_manifest_refusals, discovery_refusals, over_limit_inventory, refusal_inventory,
-    CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryInventory, DiscoveryRefusal,
-    PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED, GAP_OVER_LIMIT,
-    GAP_RESOLUTION_BUDGET,
+    add_manifest_refusals, discovery_refusals, excluded_by_policy_inventory, over_limit_inventory,
+    refusal_inventory, CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryInventory,
+    DiscoveryRefusal, PartialParseGap, COVERAGE_GAP_SAMPLE, GAP_DISCOVERY_REFUSED,
+    GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
 };
 pub use csr::{
     AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord,

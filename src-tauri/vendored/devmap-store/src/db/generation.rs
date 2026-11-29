@@ -1388,7 +1388,64 @@ impl Store {
         self.status_inner(db_path, Some(cancel))
     }
 
+    fn is_build_cancelled(error: &rusqlite::Error) -> bool {
+        matches!(
+            error,
+            rusqlite::Error::ToSqlConversionFailure(inner)
+                if inner.is::<devmap_extract::BuildCancelled>()
+        )
+    }
+
     fn status_inner(
+        &self,
+        db_path: &str,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<StoreStatus> {
+        let Some(cancel) = cancel else {
+            return self.status_body(db_path, None);
+        };
+        let relay = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            cancel.load(std::sync::atomic::Ordering::SeqCst),
+        ));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        struct FinishRelay<'a> {
+            done: &'a std::sync::atomic::AtomicBool,
+            handle: Option<std::thread::ScopedJoinHandle<'a, ()>>,
+        }
+        impl Drop for FinishRelay<'_> {
+            fn drop(&mut self) {
+                self.done.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(handle) = self.handle.take() {
+                    handle.thread().unpark();
+                    let _ = handle.join();
+                }
+            }
+        }
+        std::thread::scope(|scope| {
+            let relay_flag = std::sync::Arc::clone(&relay);
+            let done_ref = &done;
+            let handle = std::thread::Builder::new()
+                .name("devmap-status-cancel-relay".to_string())
+                .spawn_scoped(scope, move || {
+                    while !done_ref.load(std::sync::atomic::Ordering::Acquire) {
+                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                            relay_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::park_timeout(std::time::Duration::from_millis(1));
+                    }
+                })
+                .ok();
+            let _finish = FinishRelay {
+                done: &done,
+                handle,
+            };
+            let _waits = crate::db::WalkCancelScope::enter(relay);
+            self.status_body(db_path, Some(cancel))
+        })
+    }
+
+    fn status_body(
         &self,
         db_path: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
@@ -1399,9 +1456,13 @@ impl Store {
                 // The resolver stamp is the one the snapshot read, the same one
                 // every status surface names; only the extraction question is
                 // asked here, so the stamp is read once per status.
-                let extraction = lock_conn(&self.conn)
+                let extraction = match lock_conn(&self.conn)
                     .and_then(|conn| Self::extraction_is_current_on(&conn))
-                    .map_err(|error| error.to_string());
+                {
+                    Ok(current) => Ok(current),
+                    Err(error) if Self::is_build_cancelled(&error) => return Err(error),
+                    Err(error) => Err(error.to_string()),
+                };
                 let (analyzer_freshness, analyzer_reason) =
                     match (extraction, status.resolver_stamp.clone()) {
                         (Ok(true), Ok(ResolverStamp::Current)) => (Some(true), None),
@@ -1479,6 +1540,18 @@ impl Store {
     pub fn enable_lazy_source_verification(&self) {
         self.lazy_source_verification
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Like [`Self::enable_lazy_source_verification`], with an explicit walk
+    /// budget instead of [`crate::db::SOURCE_FRESHNESS_WALK_BUDGET`].
+    ///
+    /// Used by one-shot CLI queries so small repositories verify freshness
+    /// inline while larger trees cancel cleanly at the CLI latency bound.
+    pub fn enable_lazy_source_verification_with_budget(&self, budget: std::time::Duration) {
+        if let Ok(mut gate) = self.lazy_walk.lock() {
+            gate.budget = Some(budget);
+        }
+        self.enable_lazy_source_verification();
     }
 
     /// Whether [`Self::enable_lazy_source_verification`] has been called.
@@ -1721,7 +1794,8 @@ generation {latest}; run `devmap status` to re-verify",
         );
         #[cfg(not(test))]
         let (budget, max_source_bytes) = (
-            crate::db::SOURCE_FRESHNESS_WALK_BUDGET,
+            gate.budget
+                .unwrap_or(crate::db::SOURCE_FRESHNESS_WALK_BUDGET),
             crate::db::SOURCE_FRESHNESS_WALK_MAX_SOURCE_BYTES,
         );
         drop(gate);
@@ -1929,8 +2003,6 @@ generation {latest}; run `devmap status` to re-verify",
         if let Some(error) = stopped() {
             return Err(error);
         }
-        let hashes = self.latest_file_hashes_shared()?;
-        let stored = self.latest_discovery_inventory()?;
         let scan = match (cancel, max_source_bytes) {
             (Some(flag), Some(limit)) => {
                 devmap_extract::scan_tree_bounded(Path::new(&root), flag, limit)
@@ -1956,6 +2028,14 @@ generation {latest}; run `devmap status` to re-verify",
                 ));
             }
         };
+        if let Some(error) = stopped() {
+            return Err(error);
+        }
+        let hashes = self.latest_file_hashes_shared()?;
+        if let Some(error) = stopped() {
+            return Err(error);
+        }
+        let stored = self.latest_discovery_inventory()?;
         if let Some(error) = stopped() {
             return Err(error);
         }
@@ -2078,7 +2158,12 @@ generation {latest}; run `devmap status` to re-verify",
     /// 16 MiB page cache, and three snapshots per `status`). Those describe the
     /// store, not whether it moved during the walk, and the first snapshot has
     /// already reported them.
-    fn generation_and_pending(&self) -> Result<(Option<u32>, usize)> {
+    ///
+    /// Public for callers that open many stores only to query them — a
+    /// workspace search over every registered repository — and need to know a
+    /// store holds a generation and whether edits are queued, without the
+    /// counts, payload scan and tree walk [`Self::status`] does.
+    pub fn generation_and_pending(&self) -> Result<(Option<u32>, usize)> {
         let conn = lock_conn(&self.conn)?;
         let snapshot = conn.unchecked_transaction()?;
         let latest = Self::latest_generation_id_locked(&snapshot)?;
@@ -2227,6 +2312,20 @@ generation {latest}; run `devmap status` to re-verify",
             )
         });
         let resolver_stamp = Self::resolver_stamp_on(&snapshot).map_err(|error| error.to_string());
+        let policy_rule_set: Option<String> = match latest {
+            Some(gen_id) => snapshot
+                .query_row(
+                    "SELECT policy_rule_set FROM generations WHERE id = ?1",
+                    params![gen_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+            None => None,
+        };
+        let policy_stamp_current = policy_rule_set
+            .as_deref()
+            .map(|stamp| stamp == devmap_extract::PathPolicy::from_env().rule_set_stamp());
         Ok(StoreStatus {
             db_path: db_path.to_string(),
             latest_generation: latest,
@@ -2250,6 +2349,8 @@ generation {latest}; run `devmap status` to re-verify",
             repo_root,
             provenance_error,
             resolver_stamp,
+            policy_rule_set,
+            policy_stamp_current,
         })
     }
 
@@ -2492,6 +2593,48 @@ generation {latest}; run `devmap status` to re-verify",
         drop(stmt);
         drop(snapshot);
         Ok(inventory)
+    }
+
+    /// The latest generation's paths excluded by [`devmap_extract::PathPolicy`].
+    pub fn latest_excluded_by_policy(&self) -> Result<Vec<DiscoveryRefusal>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT path, reason FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap = ?2
+             ORDER BY path ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, crate::GAP_EXCLUDED_BY_POLICY], |row| {
+                Ok(DiscoveryRefusal {
+                    path: row.get(0)?,
+                    reason: row.get(1)?,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(snapshot);
+        Ok(rows)
+    }
+
+    /// The latest generation's recorded corpus-policy rule-set stamp, if any.
+    pub fn latest_policy_rule_set(&self) -> Result<Option<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        let stamp: Option<String> = snapshot
+            .query_row(
+                "SELECT policy_rule_set FROM generations WHERE id = ?1",
+                params![generation],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        drop(snapshot);
+        Ok(stamp)
     }
 
     /// The partial-parse rows of the latest generation whose reason contains
@@ -4622,5 +4765,64 @@ mod status_provenance_reads {
             Some("counted-head"),
             "the head was read outside the snapshot that counted generation 1"
         );
+    }
+}
+
+#[cfg(test)]
+mod status_cancellable_lock_cancel {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn status_cancellable_returns_build_cancelled_promptly_when_connection_lock_is_held() {
+        let store = Arc::new(Store::open_in_memory().expect("store"));
+        let locked = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let (result, elapsed) = std::thread::scope(|scope| {
+            let writer_store = Arc::clone(&store);
+            let writer_locked = Arc::clone(&locked);
+            let writer_release = Arc::clone(&release);
+            let writer = scope.spawn(move || {
+                let _conn = lock_conn(&writer_store.conn).expect("writer lock");
+                writer_locked.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while !writer_release.load(Ordering::SeqCst) && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            });
+
+            while !locked.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+
+            let cancel_trigger = Arc::clone(&cancel);
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                cancel_trigger.store(true, Ordering::SeqCst);
+            });
+
+            let started = std::time::Instant::now();
+            let result = store.status_cancellable("test", &cancel);
+            let elapsed = started.elapsed();
+            release.store(true, Ordering::SeqCst);
+            writer.join().expect("writer");
+            (result, elapsed)
+        });
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "status_cancellable waited {elapsed:?} behind the connection lock past cancel"
+        );
+        let error = result.expect_err("cancelled status_cancellable must return BuildCancelled");
+        let is_cancelled = matches!(
+            &error,
+            rusqlite::Error::ToSqlConversionFailure(inner)
+                if inner.is::<devmap_extract::BuildCancelled>()
+        );
+        assert!(is_cancelled, "expected BuildCancelled, got: {error:?}");
     }
 }

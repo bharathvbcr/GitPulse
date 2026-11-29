@@ -80,10 +80,10 @@ pub(super) fn affected_test_tokens(test: &AffectedTest) -> u32 {
 /// recognised test affix. Recorded in `DIVERGENCES.md`: the affected-test list
 /// gets shorter and the entries that leave were never tests.
 ///
-/// The rule itself is `dc_glob::is_test_path`, the one implementation held to
-/// `protocols/test-paths/v1.json`.
+/// The rule itself is `devmap_extract::languages::is_test_path`, which delegates
+/// directory and affix matching to `dc_glob::is_test_path`.
 pub fn is_test_path(path: &str) -> bool {
-    dc_glob::is_test_path(path)
+    devmap_extract::languages::is_test_path(path)
 }
 
 /// Fold one reached symbol into the nearest-test table.

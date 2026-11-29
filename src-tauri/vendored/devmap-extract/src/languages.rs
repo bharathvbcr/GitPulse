@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1037,53 +1038,418 @@ pub fn declared_language_ids() -> Vec<&'static str> {
     ids
 }
 
-/// Whether a relative path is inside a VCS, build, environment, or devmap-owned
-/// namespace. This is the shared admission boundary for cold walks and live
-/// watcher events.
+/// Exact VCS and state directory names that are never source code (always
+/// excluded, regardless of git tracking).
 ///
-/// Also applies [`is_default_index_excluded`] — fixtures under `testdata/` and
-/// vendored grammar C under `vendor/grammars/` are not program text this index
-/// should charge as coverage loss. Override or extend via
-/// [`INDEX_EXCLUDES_ENV`].
-pub fn is_ignored_path(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/");
-    if norm.is_empty() {
+/// Arbitrary root dot-directories (`.github`, `.agents`, `.claude`, …) are
+/// deliberately *not* excluded by a wildcard dot rule.
+pub const STATE_AND_VCS_DIR_NAMES: &[&str] = &[".git", ".jj", ".hg", ".svn"];
+
+/// Directory names excluded when the tree is not a git repository or the path
+/// / directory is untracked.
+pub const UNTRACKED_EXCLUDED_DIR_NAMES: &[&str] = &[
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "__pycache__",
+    "venv",
+    "coverage",
+    ".venv",
+    ".tox",
+    ".idea",
+    ".vscode",
+    ".cache",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".gradle",
+    ".eggs",
+    ".sass-cache",
+    ".svelte-kit",
+    ".astro",
+    ".output",
+];
+
+/// Outcome of evaluating a repo-relative path against [`PathPolicy`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathVerdict {
+    Indexable,
+    NotSource,
+    ExcludedByPolicy { rule: String },
+}
+
+impl PathVerdict {
+    pub fn is_indexable(&self) -> bool {
+        matches!(self, Self::Indexable)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct GitTracked {
+    files_lower: BTreeSet<String>,
+    dirs_lower: BTreeSet<String>,
+}
+
+fn has_safe_git_repo(root: &Path) -> bool {
+    if std::env::var_os("GIT_DIR").is_some() {
         return true;
     }
-    if norm.starts_with('.') && !norm.starts_with("./") {
-        // Skip VCS / tooling dirs at root of walk (`.git`, `.devcouncil`, …)
-        let first = norm.split('/').next().unwrap_or("");
-        if first.starts_with('.') && first != "." {
-            return true;
+    for dir in root.ancestors() {
+        let dot_git = dir.join(".git");
+        match std::fs::symlink_metadata(&dot_git) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+            Ok(_) => {}
+        }
+        let Ok(kind) = std::fs::metadata(&dot_git) else {
+            return false;
+        };
+        let git_dir = if kind.is_dir() {
+            dot_git
+        } else if kind.is_file() && kind.len() <= 8192 {
+            let Ok(bytes) = std::fs::read(&dot_git) else {
+                return false;
+            };
+            let Ok(text) = std::str::from_utf8(&bytes) else {
+                return false;
+            };
+            let Some(target) = text
+                .trim()
+                .strip_prefix("gitdir:")
+                .map(str::trim)
+                .filter(|target| !target.is_empty() && !target.contains('\0'))
+            else {
+                return false;
+            };
+            dir.join(target)
+        } else {
+            return false;
+        };
+        let head = git_dir.join("HEAD");
+        return std::fs::metadata(&head).is_ok_and(|meta| meta.is_file());
+    }
+    false
+}
+
+impl GitTracked {
+    fn for_root(root: &Path) -> Option<Self> {
+        use crate::subprocess::{git, run_bounded, Bounds, GIT_HEAD_DEADLINE};
+
+        if !has_safe_git_repo(root) {
+            return None;
+        }
+        let mut cmd = git(root, ["ls-files", "-z"]).ok()?;
+        let captured = run_bounded(
+            &mut cmd,
+            Bounds {
+                deadline: GIT_HEAD_DEADLINE,
+                stdout_cap: 32 * 1024 * 1024,
+                stderr_cap: 64 * 1024,
+            },
+        )
+        .ok()?;
+        if !captured.status.success() || captured.stdout_truncated {
+            return None;
+        }
+        let mut tracked = Self::default();
+        for raw in captured.stdout.split(|b| *b == 0) {
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(path) = std::str::from_utf8(raw) else {
+                continue;
+            };
+            let lower = path.replace('\\', "/").to_ascii_lowercase();
+            let trimmed = lower.trim_start_matches("./").trim_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            tracked.files_lower.insert(trimmed.to_string());
+            let mut prefix = String::new();
+            let mut parts = trimmed.split('/').peekable();
+            while let Some(part) = parts.next() {
+                if parts.peek().is_none() {
+                    break;
+                }
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(part);
+                tracked.dirs_lower.insert(prefix.clone());
+            }
+        }
+        Some(tracked)
+    }
+}
+
+/// Single owner for path indexability, policy exclusions, and the active
+/// rule-set stamp.
+///
+/// Constructed once per build / scan so `DEVMAP_INDEX_EXCLUDES` and `git
+/// ls-files` are read once per build rather than on every path test.
+#[derive(Debug, Clone, Default)]
+pub struct PathPolicy {
+    env_excludes: Vec<String>,
+    tracked: Option<GitTracked>,
+}
+
+impl PathPolicy {
+    /// Build a policy from `DEVMAP_INDEX_EXCLUDES` without a repository root
+    /// (treats the tree as untracked).
+    pub fn from_env() -> Self {
+        Self::with_env_excludes(read_env_exclude_prefixes())
+    }
+
+    /// Build a policy for `root`, reading `DEVMAP_INDEX_EXCLUDES` and git
+    /// tracked paths once.
+    pub fn for_root(root: &Path) -> Self {
+        Self {
+            env_excludes: read_env_exclude_prefixes(),
+            tracked: GitTracked::for_root(root),
         }
     }
-    let lower = norm.to_lowercase();
-    for part in lower.split('/') {
-        // Both state directory names, always — a repository mid-migration has
-        // `.devmap/` and `.devcouncil/` on disk at once, and indexing either
-        // would put a sqlite store and a 20 MB graph into the graph.
-        if crate::paths::is_state_dir_name(part) {
-            return true;
-        }
-        if matches!(
-            part,
-            "target"
-                | "node_modules"
-                | ".git"
-                | "dist"
-                | "build"
-                | "__pycache__"
-                | ".venv"
-                | "venv"
-                | ".tox"
-                | "coverage"
-                | ".idea"
-                | ".vscode"
-        ) {
-            return true;
+
+    /// Build a policy with explicit `DEVMAP_INDEX_EXCLUDES` prefixes (for tests
+    /// that must not mutate process-global environment variables).
+    pub fn with_env_excludes(prefixes: Vec<String>) -> Self {
+        Self {
+            env_excludes: normalize_exclude_prefixes(prefixes),
+            tracked: None,
         }
     }
-    is_default_index_excluded(&norm)
+
+    /// Attach git-tracked state from `root` to an explicit-env policy (for tests).
+    pub fn with_root_tracking(mut self, root: &Path) -> Self {
+        self.tracked = GitTracked::for_root(root);
+        self
+    }
+
+    /// Canonical stamp of the active exclusion rule set for persisting on a
+    /// generation.
+    pub fn rule_set_stamp(&self) -> String {
+        serde_json::json!({
+            "version": 1,
+            "defaults": DEFAULT_INDEX_EXCLUDE_PREFIXES,
+            "env_excludes": self.env_excludes,
+        })
+        .to_string()
+    }
+
+    /// Evaluate a repo-relative file path.
+    pub fn evaluate(&self, rel_path: &str) -> PathVerdict {
+        let Some(norm) = normalize_rel_for_policy(rel_path) else {
+            return PathVerdict::NotSource;
+        };
+        let lower = norm.to_ascii_lowercase();
+        let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return PathVerdict::NotSource;
+        }
+        if segments.iter().any(|seg| is_state_or_vcs_dir(seg)) {
+            return PathVerdict::NotSource;
+        }
+        if let Some(rule) = self.policy_rule_for_file(&lower, &segments) {
+            return PathVerdict::ExcludedByPolicy { rule };
+        }
+        let lang = detect_language(Path::new(&norm));
+        if matches!(lang, "generic") {
+            PathVerdict::NotSource
+        } else {
+            PathVerdict::Indexable
+        }
+    }
+
+    /// Evaluate a repo-relative directory during discovery.
+    ///
+    /// Returns `Some(DiscoverySkipReason)` when the entire subtree should be
+    /// pruned, or `None` when the walk should descend into it.
+    pub fn evaluate_dir(&self, rel_dir: &str) -> Option<crate::model::DiscoverySkipReason> {
+        let norm = normalize_rel_for_policy(rel_dir)?;
+        let lower = norm.to_ascii_lowercase();
+        let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return None;
+        }
+        if segments.iter().any(|seg| is_state_or_vcs_dir(seg)) {
+            return Some(crate::model::DiscoverySkipReason::NonSource);
+        }
+        self.policy_rule_for_dir(&lower, &segments)
+            .map(|rule| crate::model::DiscoverySkipReason::ExcludedByPolicy { rule })
+    }
+
+    /// Whether `rel_path` is excluded by state/VCS rules or index policy.
+    pub fn is_excluded(&self, rel_path: &str) -> bool {
+        let Some(norm) = normalize_rel_for_policy(rel_path) else {
+            return rel_path.replace('\\', "/").is_empty();
+        };
+        let lower = norm.to_ascii_lowercase();
+        let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+        if segments.is_empty() {
+            return false;
+        }
+        if segments.iter().any(|seg| is_state_or_vcs_dir(seg)) {
+            return true;
+        }
+        self.policy_rule_for_file(&lower, &segments).is_some()
+    }
+
+    /// Whether `rel_path` matches the built-in default or `DEVMAP_INDEX_EXCLUDES`
+    /// exclusions (`testdata/`, `vendor/grammars`, or env-configured prefixes).
+    pub fn matches_default_or_env_exclude(&self, rel_path: &str) -> bool {
+        let Some(norm) = normalize_rel_for_policy(rel_path) else {
+            return false;
+        };
+        let lower = norm.to_ascii_lowercase();
+        let segments: Vec<&str> = lower.split('/').filter(|s| !s.is_empty()).collect();
+        self.default_or_env_rule(&lower, &segments, false).is_some()
+    }
+
+    fn policy_rule_for_file(&self, lower: &str, segments: &[&str]) -> Option<String> {
+        let is_file_tracked = self
+            .tracked
+            .as_ref()
+            .is_some_and(|tracked| tracked.files_lower.contains(lower));
+        if !is_file_tracked {
+            for seg in segments {
+                if UNTRACKED_EXCLUDED_DIR_NAMES.contains(seg) {
+                    return Some(format!("dir:{seg}"));
+                }
+            }
+        }
+        self.default_or_env_rule(lower, segments, false)
+    }
+
+    fn policy_rule_for_dir(&self, lower: &str, segments: &[&str]) -> Option<String> {
+        let mut prefix = String::new();
+        for seg in segments {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            let dir_tracked = self
+                .tracked
+                .as_ref()
+                .is_some_and(|tracked| tracked.dirs_lower.contains(&prefix));
+            if !dir_tracked && UNTRACKED_EXCLUDED_DIR_NAMES.contains(seg) {
+                return Some(format!("dir:{seg}"));
+            }
+        }
+        self.default_or_env_rule(lower, segments, true)
+    }
+
+    fn default_or_env_rule(&self, lower: &str, segments: &[&str], is_dir: bool) -> Option<String> {
+        let dir_segments = if is_dir {
+            segments
+        } else {
+            &segments[..segments.len().saturating_sub(1)]
+        };
+        if dir_segments.contains(&"testdata") {
+            return Some("dir:testdata".to_string());
+        }
+        for prefix in DEFAULT_INDEX_EXCLUDE_PREFIXES {
+            if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+                return Some(format!("default_prefix:{prefix}"));
+            }
+        }
+        for prefix in &self.env_excludes {
+            if lower == *prefix || lower.starts_with(&format!("{prefix}/")) {
+                return Some(format!("env_exclude:{prefix}"));
+            }
+        }
+        None
+    }
+}
+
+fn is_state_or_vcs_dir(segment_lower: &str) -> bool {
+    crate::paths::is_state_dir_name(segment_lower)
+        || STATE_AND_VCS_DIR_NAMES.contains(&segment_lower)
+}
+
+fn normalize_rel_for_policy(rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    if norm.is_empty() {
+        return None;
+    }
+    let trimmed = norm.strip_prefix("./").unwrap_or(&norm);
+    if trimmed == "." || trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn read_env_exclude_prefixes() -> Vec<String> {
+    let Ok(extra) = std::env::var(INDEX_EXCLUDES_ENV) else {
+        return Vec::new();
+    };
+    normalize_exclude_prefixes(extra.split(',').map(str::to_string))
+}
+
+fn normalize_exclude_prefixes<I: IntoIterator<Item = String>>(raw: I) -> Vec<String> {
+    let mut prefixes: Vec<String> = raw
+        .into_iter()
+        .map(|item| item.trim().trim_matches('/').to_ascii_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect();
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+/// Canonical test-path predicate for DevMap.
+///
+/// Delegates directory and affix matching to `dc_glob::is_test_path` (never a
+/// substring match on `test_`) and adds ecosystem rules (`conftest.py`,
+/// `androidTest`, and the dotfile guard).
+pub fn is_test_path(path: &str) -> bool {
+    is_test_path_with_fixtures(path, true)
+}
+
+/// Same as [`is_test_path`], optionally excluding `testdata/` directories when
+/// fixture exemptions are tracked separately (such as liveness `is_fixture_path`).
+pub fn is_test_path_with_fixtures(path: &str, include_testdata: bool) -> bool {
+    let norm = path.replace('\\', "/");
+    let name = norm.rsplit('/').next().unwrap_or(&norm);
+    let bare_name = !name.contains('.')
+        && matches!(
+            name.to_lowercase().as_str(),
+            "test" | "tests" | "spec" | "specs" | "androidtest"
+        );
+    if (!bare_name && dc_glob::is_test_file_name(name)) || name.eq_ignore_ascii_case("conftest.py")
+    {
+        return true;
+    }
+    if name.starts_with('.') {
+        return false;
+    }
+    let directories: Vec<&str> = norm.split('/').collect();
+    let directories = &directories[..directories.len().saturating_sub(1)];
+    let in_test_dir = if include_testdata {
+        dc_glob::in_test_directory(&norm)
+    } else {
+        let outside_fixtures = directories
+            .iter()
+            .filter(|segment| !segment.eq_ignore_ascii_case("testdata"))
+            .fold(String::new(), |acc, segment| acc + segment + "/");
+        dc_glob::in_test_directory(&(outside_fixtures + name))
+    };
+    in_test_dir
+        || directories
+            .iter()
+            .any(|segment| segment.eq_ignore_ascii_case("androidtest"))
+}
+
+/// Whether a relative path is inside a VCS, build, environment, or devmap-owned
+/// namespace without repository tracking context.
+///
+/// Prefer [`PathPolicy::for_root`] when a repository root is available so
+/// tracked files under directory names such as `src/build/x.rs` stay admitted.
+pub fn is_ignored_path(rel_path: &str) -> bool {
+    PathPolicy::from_env().is_excluded(rel_path)
 }
 
 /// The runes Svelte 5 compiles, without the `$`: `$state`, `$derived`,
@@ -1124,28 +1490,7 @@ pub const DEFAULT_INDEX_EXCLUDE_PREFIXES: &[&str] = &["vendor/grammars"];
 /// coverage. A file *named* `testdata` at the leaves is not, matching the
 /// fixture-path rule elsewhere.
 pub fn is_default_index_excluded(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/").to_lowercase();
-    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.len() >= 2 && segments[..segments.len() - 1].contains(&"testdata") {
-        return true;
-    }
-    for prefix in DEFAULT_INDEX_EXCLUDE_PREFIXES {
-        if norm == *prefix || norm.starts_with(&format!("{prefix}/")) {
-            return true;
-        }
-    }
-    if let Ok(extra) = std::env::var(INDEX_EXCLUDES_ENV) {
-        for raw in extra.split(',') {
-            let prefix = raw.trim().trim_matches('/').to_lowercase();
-            if prefix.is_empty() {
-                continue;
-            }
-            if norm == prefix || norm.starts_with(&format!("{prefix}/")) {
-                return true;
-            }
-        }
-    }
-    false
+    PathPolicy::from_env().matches_default_or_env_exclude(rel_path)
 }
 
 /// The Swift *module* a file belongs to, derived from its path.
@@ -1220,13 +1565,7 @@ fn is_swift_generic_container(segment: &str) -> bool {
 
 /// Whether a relative path should be indexed as source (not binary / build noise).
 pub fn is_indexable_source(rel_path: &str) -> bool {
-    let norm = rel_path.replace('\\', "/");
-    if is_ignored_path(&norm) {
-        return false;
-    }
-
-    let lang = detect_language(Path::new(&norm));
-    !matches!(lang, "generic")
+    PathPolicy::from_env().evaluate(rel_path).is_indexable()
 }
 
 /// The grammar identity a parsing build stamps on each language's payloads,

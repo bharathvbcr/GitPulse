@@ -138,13 +138,14 @@ use rayon::prelude::*;
 
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
-    git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name,
+    git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
     parse_cargo_crate_names, parse_go_mod, GoModule, GradleSettings, ProjectManifests,
-    RustCrateManifest, RustDependency,
+    RustCrateManifest, RustDependency, RustDependencyPath,
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
-    is_indexable_source, DEFAULT_INDEX_EXCLUDE_PREFIXES, INDEX_EXCLUDES_ENV,
+    is_indexable_source, is_test_path, PathPolicy, PathVerdict, DEFAULT_INDEX_EXCLUDE_PREFIXES,
+    INDEX_EXCLUDES_ENV,
 };
 pub use model::*;
 pub use paths::{
@@ -520,7 +521,7 @@ pub fn source_identity(source: &str) -> u64 {
 /// inside a git repository, as git itself applies them. A directory a rule
 /// excludes takes everything under it along. `.rgignore` and other
 /// tool-specific files are honoured by no one.
-pub fn walk_builder(root: &Path) -> ignore::WalkBuilder {
+fn base_walk_builder(root: &Path) -> ignore::WalkBuilder {
     let mut builder = ignore::WalkBuilder::new(root);
     builder
         .hidden(false)
@@ -529,7 +530,29 @@ pub fn walk_builder(root: &Path) -> ignore::WalkBuilder {
         .git_ignore(WALK_RULES.git_ignore)
         .git_exclude(WALK_RULES.git_exclude)
         .git_global(WALK_RULES.git_global)
-        .require_git(WALK_RULES.require_git);
+        .require_git(WALK_RULES.require_git)
+        .current_dir(root);
+    builder
+}
+
+pub fn walk_builder(root: &Path) -> ignore::WalkBuilder {
+    let mut builder = base_walk_builder(root);
+    let gitfile = GitfileExcludeFilter::new(None);
+    builder.filter_entry(move |entry| gitfile.admits(entry));
+    builder
+}
+
+pub(crate) fn walk_builder_with_filter<F>(
+    root: &Path,
+    problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    filter: F,
+) -> ignore::WalkBuilder
+where
+    F: Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+{
+    let mut builder = base_walk_builder(root);
+    let gitfile = GitfileExcludeFilter::new(problems);
+    builder.filter_entry(move |entry| gitfile.admits(entry) && filter(entry));
     builder
 }
 
@@ -553,25 +576,148 @@ const WALK_RULES: WalkRules = WalkRules {
     require_git: true,
 };
 
+#[derive(Clone)]
+struct GitfileExcludeFilter {
+    cache:
+        std::sync::Arc<std::sync::Mutex<BTreeMap<PathBuf, Option<ignore::gitignore::Gitignore>>>>,
+    problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl GitfileExcludeFilter {
+    fn new(problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>) -> Self {
+        Self {
+            cache: std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            problems,
+        }
+    }
+
+    fn admits(&self, entry: &ignore::DirEntry) -> bool {
+        if !WALK_RULES.git_exclude || entry.depth() == 0 {
+            return true;
+        }
+        let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+        let path = entry.path();
+        let Some(parent) = path.parent() else {
+            return true;
+        };
+        let Some(boundary) = nearest_vcs_boundary(parent, WALK_RULES.require_git) else {
+            return true;
+        };
+        // Only `.git` pointer files need supplementing: `ignore` handles
+        // `.git/` directories natively and `.jj` has no `info/exclude`.
+        let git_marker = boundary.join(".git");
+        if !fs::symlink_metadata(&git_marker).is_ok_and(|meta| meta.is_file()) {
+            return true;
+        }
+        let matcher = {
+            let mut cache = recover_lock(&self.cache);
+            if let Some(cached) = cache.get(boundary) {
+                cached.clone()
+            } else {
+                let compiled = self.compile_gitfile_exclude(boundary);
+                cache.insert(boundary.to_path_buf(), compiled.clone());
+                compiled
+            }
+        };
+        let Some(matcher) = matcher else {
+            return true;
+        };
+        match matcher.matched(path, is_dir) {
+            ignore::Match::Ignore(_) => has_higher_precedence_whitelist(path, is_dir, boundary),
+            ignore::Match::None | ignore::Match::Whitelist(_) => true,
+        }
+    }
+
+    fn compile_gitfile_exclude(&self, boundary: &Path) -> Option<ignore::gitignore::Gitignore> {
+        let meta = match crate::git_metadata(boundary) {
+            Ok(Some(meta)) => meta,
+            Ok(None) | Err(_) => return None,
+        };
+        let exclude = meta.common_dir.join("info/exclude");
+        if !exclude.is_file() {
+            return None;
+        }
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(boundary);
+        if let Some(err) = builder.add(&exclude) {
+            if let Some(problems) = &self.problems {
+                push_ignore_error(&mut recover_lock(problems), &err, Some(&exclude));
+            }
+        }
+        match builder.build() {
+            Ok(matcher) => Some(matcher),
+            Err(err) => {
+                if let Some(problems) = &self.problems {
+                    push_ignore_error(&mut recover_lock(problems), &err, Some(&exclude));
+                }
+                None
+            }
+        }
+    }
+}
+
+fn dir_has_vcs_boundary(dir: &Path, require_git: bool) -> bool {
+    if require_git {
+        fs::symlink_metadata(dir.join(".git")).is_ok() || dir.join(".jj").exists()
+    } else {
+        fs::symlink_metadata(dir.join(".git")).is_ok()
+    }
+}
+
+fn nearest_vcs_boundary(start_dir: &Path, require_git: bool) -> Option<&Path> {
+    start_dir
+        .ancestors()
+        .find(|dir| dir_has_vcs_boundary(dir, require_git))
+}
+
+fn has_higher_precedence_whitelist(path: &Path, is_dir: bool, boundary: &Path) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if WALK_RULES.ignore {
+        for dir in parent.ancestors() {
+            let ignore_file = dir.join(".ignore");
+            if ignore_file.is_file() {
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+                let _ = builder.add(&ignore_file);
+                if let Ok(matcher) = builder.build() {
+                    match matcher.matched(path, is_dir) {
+                        ignore::Match::Whitelist(_) => return true,
+                        ignore::Match::Ignore(_) => return false,
+                        ignore::Match::None => {}
+                    }
+                }
+            }
+        }
+    }
+    if WALK_RULES.git_ignore {
+        for dir in parent.ancestors() {
+            let gitignore_file = dir.join(".gitignore");
+            if gitignore_file.is_file() {
+                let mut builder = ignore::gitignore::GitignoreBuilder::new(dir);
+                let _ = builder.add(&gitignore_file);
+                if let Ok(matcher) = builder.build() {
+                    match matcher.matched(path, is_dir) {
+                        ignore::Match::Whitelist(_) => return true,
+                        ignore::Match::Ignore(_) => return false,
+                        ignore::Match::None => {}
+                    }
+                }
+            }
+            if dir == boundary {
+                break;
+            }
+        }
+    }
+    false
+}
+
 /// Evaluate the ignore rules the same way [`walk_builder`]'s walk does.
 ///
-/// The watcher must use this same stack or incremental generations admit files
-/// the next cold build drops — which is not hypothetical: it read only
-/// `info/exclude` and the `.gitignore` chain while the walk also read `.ignore`
-/// and the global excludes file, and a `.ignore`d `skipme.ts` flapped in and
-/// out of the graph on every edit.
-///
-/// "The same way" includes **tolerating the same broken files**. A rule file
-/// is not all-or-nothing: `GitignoreBuilder::add` compiles every line it can
-/// and reports the rest as a *partial* error (`ignore-0.4.33`,
-/// `src/gitignore.rs:405-434` — the loop never breaks for a bad glob), which is
-/// how `WalkBuilder` walks a tree whose `.gitignore` contains a typo like
-/// `[z-a]` without raising anything. Treating that return as fatal made every
-/// verdict under such a tree an `Err`, the watcher read the `Err` as
-/// "ignored", and the incremental index froze while `status` went on reporting
-/// `is_fresh: true` — the divergence this comment claims to prevent, in the
-/// opposite direction and silent. The unusable lines are reported through
-/// [`is_gitignored_reporting`] instead of being thrown away.
+/// Uses [`walk_builder`] itself (restricted via `filter_entry` to the path's
+/// ancestor chain), so the cold walk and the watcher share one owner —
+/// including `.ignore`, `.gitignore`, `<gitdir>/info/exclude` behind relative
+/// `gitdir:` pointers, global excludes, nested `.git`/`.jj` boundaries, and
+/// partial-error tolerance.
 pub fn is_gitignored(root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<bool> {
     Ok(is_gitignored_reporting(root, path, is_dir)?.0)
 }
@@ -581,238 +727,249 @@ pub fn is_gitignored(root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<b
 ///
 /// The verdict is computed from the lines that *did* compile, exactly as the
 /// cold walker does. The diagnostics exist so a watcher can say which line of
-/// which file it is not applying: a rule the developer wrote and the kernel
-/// silently drops is precisely the kind of divergence that is invisible from
-/// either side. Empty for a well-formed tree, so a caller pays nothing to
-/// carry it.
+/// which file it is not applying. Empty for a well-formed tree, so a caller
+/// pays nothing to carry it.
 pub fn is_gitignored_reporting(
     root: &Path,
     path: &Path,
-    is_dir: bool,
+    _is_dir: bool,
 ) -> anyhow::Result<(bool, Vec<String>)> {
-    let path_abs = path_under_root(root, path)?;
-    let mut problems = Vec::new();
-    let mut compiled = BTreeMap::new();
-    let mut boundaries = BTreeMap::new();
-    for (candidate, candidate_is_dir) in entries_on_the_way(root, &path_abs, is_dir) {
-        for rule in entry_rule_sources(&candidate, &mut boundaries) {
-            let key = (rule.base.clone(), rule.path.clone());
-            let matcher = compiled
-                .entry(key)
-                .or_insert_with(|| compile_ignore_rules(&mut problems, &rule));
-            let Some(matcher) = matcher else { continue };
-            match matcher.matched(&candidate, candidate_is_dir) {
-                ignore::Match::None => {}
-                // The first rule file with any match decides, whitelist or
-                // ignore — and an ignored directory takes its contents along.
-                ignore::Match::Ignore(_) => return Ok((true, problems)),
-                ignore::Match::Whitelist(_) => break,
+    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target_abs = resolve_target_under_root(root, &root_abs, path)?;
+    if target_abs == root_abs {
+        return Ok((false, Vec::new()));
+    }
+
+    if fs::symlink_metadata(&target_abs).is_ok() {
+        let (admitted, problems) = walk_target_chain(&root_abs, &target_abs)?;
+        return Ok((!admitted, problems));
+    }
+
+    // Deleted / absent path: `WalkBuilder` only visits entries that exist on
+    // disk, so check the deepest existing ancestor through `walk_builder`
+    // first. If an existing ancestor directory is ignored, the deleted path
+    // under it is ignored; otherwise fail open so deletion reconciliation can
+    // reconcile any previously indexed row.
+    let deepest_existing = target_abs
+        .ancestors()
+        .find(|ancestor| ancestor.starts_with(&root_abs) && fs::symlink_metadata(ancestor).is_ok())
+        .unwrap_or(&root_abs);
+    if deepest_existing != root_abs {
+        let (admitted, problems) = walk_target_chain(&root_abs, deepest_existing)?;
+        return Ok((!admitted, problems));
+    }
+    Ok((false, Vec::new()))
+}
+
+fn walk_target_chain(root_abs: &Path, target_abs: &Path) -> anyhow::Result<(bool, Vec<String>)> {
+    let problems = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let walk_root = root_abs.to_path_buf();
+    let walk_target = target_abs.to_path_buf();
+    let walker = walk_builder_with_filter(
+        root_abs,
+        Some(std::sync::Arc::clone(&problems)),
+        move |entry| {
+            let p = entry.path();
+            p == walk_root
+                || p == walk_target
+                || (walk_target.starts_with(p)
+                    && entry.file_type().is_some_and(|kind| kind.is_dir()))
+        },
+    )
+    .build();
+
+    let mut admitted = false;
+    for result in walker {
+        match result {
+            Ok(entry) => {
+                if let Some(err) = entry.error() {
+                    push_ignore_error(&mut recover_lock(&problems), err, None);
+                }
+                if entry.path() == target_abs {
+                    admitted = true;
+                    break;
+                }
+            }
+            Err(err) => {
+                if err.is_io() && walk_error_path(&err).is_none_or(|path| path == root_abs) {
+                    return Err(err.into());
+                }
+                push_ignore_error(&mut recover_lock(&problems), &err, None);
             }
         }
     }
-    Ok((false, problems))
+    let mut deduped = Vec::new();
+    for msg in recover_lock(&problems).iter() {
+        if !deduped.contains(msg) {
+            deduped.push(msg.clone());
+        }
+    }
+    Ok((admitted, deduped))
 }
 
-/// The entries the walk tests on its way to `path`, shallowest first: every
-/// directory between the root and it (the walk never tests its root, and
-/// prunes every directory under it that a rule excludes), then `path` itself.
-fn entries_on_the_way(root: &Path, path_abs: &Path, is_dir: bool) -> Vec<(PathBuf, bool)> {
-    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut candidates: Vec<(PathBuf, bool)> = path_abs
-        .ancestors()
-        .skip(1)
-        .take_while(|ancestor| ancestor.starts_with(&root_abs) && *ancestor != root_abs)
-        .map(|ancestor| (ancestor.to_path_buf(), true))
-        .collect();
-    candidates.reverse();
-    candidates.push((path_abs.to_path_buf(), is_dir));
-    candidates
+fn push_ignore_error(
+    problems: &mut Vec<String>,
+    err: &ignore::Error,
+    fallback_path: Option<&Path>,
+) {
+    match err {
+        ignore::Error::Partial(errors) => {
+            for inner in errors {
+                push_ignore_error(problems, inner, fallback_path);
+            }
+        }
+        other => {
+            if other.is_io() {
+                return;
+            }
+            let path = walk_error_path(other).or(fallback_path);
+            let msg = match path {
+                Some(path) => format!(
+                    "ignore rules {:?} are partly unusable and those lines are not \
+                     being applied: {other}",
+                    path
+                ),
+                None => format!(
+                    "ignore rules are partly unusable and those lines are not \
+                     being applied: {other}"
+                ),
+            };
+            problems.push(msg);
+        }
+    }
 }
 
 /// Every rule file [`is_gitignored`] reads for `path`, existing or not.
 ///
 /// Watcher cache stamps use this list, so an edit to any of them — a parent
-/// `.gitignore`, a `.ignore`, `info/exclude`, the global excludes file that
-/// lives outside the watched tree — invalidates the verdicts it backed. It is
-/// the union over every entry the verdict tests, because an ancestor
-/// directory's repository boundary can sit above the one `path`'s does.
-pub fn ignore_rule_files(root: &Path, path: &Path, is_dir: bool) -> anyhow::Result<Vec<PathBuf>> {
-    let path_abs = path_under_root(root, path)?;
-    let mut boundaries = BTreeMap::new();
+/// `.gitignore`, a `.ignore`, `info/exclude`, `.git`/`.jj` boundary markers,
+/// or the global excludes file — invalidates the verdicts it backed.
+pub fn ignore_rule_files(root: &Path, path: &Path, _is_dir: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let target_abs = resolve_target_under_root(root, &root_abs, path)?;
+    let directories: Vec<&Path> = target_abs
+        .parent()
+        .map(|parent| parent.ancestors().collect())
+        .unwrap_or_default();
+    let nearest_boundary = if WALK_RULES.require_git {
+        directories
+            .iter()
+            .position(|dir| dir_has_vcs_boundary(dir, true))
+    } else {
+        directories
+            .iter()
+            .position(|dir| dir_has_vcs_boundary(dir, false))
+    };
+    let in_repository = nearest_boundary.is_some() || !WALK_RULES.require_git;
+    let repository_scope = &directories[..nearest_boundary.map_or(directories.len(), |at| at + 1)];
+
     let mut files: Vec<PathBuf> = Vec::new();
-    for (candidate, _) in entries_on_the_way(root, &path_abs, is_dir) {
-        for rule in entry_rule_sources(&candidate, &mut boundaries) {
-            if !files.contains(&rule.path) {
-                files.push(rule.path);
+    let mut push = |candidate: PathBuf| {
+        if !files.contains(&candidate) {
+            files.push(candidate);
+        }
+    };
+    if WALK_RULES.ignore {
+        for dir in &directories {
+            push(dir.join(".ignore"));
+        }
+    }
+    if WALK_RULES.git_ignore || WALK_RULES.git_exclude || WALK_RULES.git_global {
+        for dir in repository_scope {
+            push(dir.join(".git"));
+            push(dir.join(".jj"));
+        }
+    }
+    if WALK_RULES.git_ignore && in_repository {
+        for dir in repository_scope {
+            push(dir.join(".gitignore"));
+        }
+    }
+    if WALK_RULES.git_exclude && in_repository {
+        for dir in repository_scope {
+            let git_marker = dir.join(".git");
+            if fs::symlink_metadata(&git_marker).is_ok_and(|meta| meta.is_file()) {
+                if let Ok(Some(meta)) = crate::git_metadata(dir) {
+                    push(meta.common_dir.join("info/exclude"));
+                }
+            } else {
+                push(git_marker.join("info/exclude"));
             }
+        }
+    }
+    if WALK_RULES.git_global && in_repository {
+        if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
+            push(global);
         }
     }
     Ok(files)
 }
 
-/// Whether `path` names a rule file [`walk_builder`]'s walk reads: a
-/// `.gitignore` or `.ignore` anywhere, a repository's `info/exclude`, or the
-/// global excludes file. What the watcher clears its verdict cache on.
+/// Whether `path` names a rule or boundary file [`walk_builder`]'s walk reads:
+/// a `.gitignore`, `.ignore`, `.git`, `.jj`, `info/exclude`, or the global
+/// excludes file. What the watcher clears its verdict cache on.
 pub fn is_ignore_rule_file(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == ".gitignore" || name == ".ignore")
-        || path.ends_with("info/exclude")
+    path.file_name().is_some_and(|name| {
+        name == ".gitignore" || name == ".ignore" || name == ".git" || name == ".jj"
+    }) || path.ends_with("info/exclude")
         || ignore::gitignore::gitconfig_excludes_path().is_some_and(|global| global == path)
 }
 
-fn path_under_root(root: &Path, path: &Path) -> anyhow::Result<PathBuf> {
-    let root_abs = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let path_abs = if path.is_absolute() {
-        path.to_path_buf()
+fn resolve_target_under_root(root: &Path, root_abs: &Path, path: &Path) -> anyhow::Result<PathBuf> {
+    let candidate = if path.is_absolute() {
+        if let Ok(rel) = path.strip_prefix(root_abs) {
+            root_abs.join(rel)
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            root_abs.join(rel)
+        } else {
+            canonicalize_preserving_tail(path)
+        }
     } else {
-        root.join(path)
+        root_abs.join(path)
     };
-    let path_abs = path_abs.canonicalize().unwrap_or(path_abs);
-    path_abs
-        .strip_prefix(&root_abs)
-        .map_err(|_| anyhow::anyhow!("watch path {path_abs:?} is outside root {root_abs:?}"))?;
-    Ok(path_abs)
+    let clean = clean_lexical_path(&candidate);
+    clean
+        .strip_prefix(root_abs)
+        .map_err(|_| anyhow::anyhow!("watch path {clean:?} is outside root {root_abs:?}"))?;
+    Ok(clean)
 }
 
-/// One rule file and the directory its patterns are relative to.
-#[derive(Debug, Clone)]
-struct RuleSource {
-    base: PathBuf,
-    path: PathBuf,
-}
-
-/// Whether `dir` is a repository boundary to the walk: it holds `.git` (a
-/// directory, or a pointer file whether or not it resolves) or `.jj`. This is
-/// the test `ignore::dir` applies (`has_git`, `ignore-0.4.33`
-/// `src/dir.rs:340-357`), and the one place the watcher asks it. A boundary
-/// ends the reach of every ancestor's `.gitignore` and `info/exclude`; it
-/// does not end `.ignore`, which the walk reads whatever the repository.
-fn is_repository_boundary(dir: &Path, cache: &mut BTreeMap<PathBuf, bool>) -> bool {
-    *cache
-        .entry(dir.to_path_buf())
-        .or_insert_with(|| dir.join(".git").metadata().is_ok() || dir.join(".jj").exists())
-}
-
-/// The `info/exclude` file the walk reads for the repository at `dir`:
-/// `.git/info/exclude`, or, behind a `.git` pointer file, the common
-/// directory's. A pointer that does not resolve names no exclude file — the
-/// walk reads none either, and carries on (`resolve_git_commondir`,
-/// `src/dir.rs:1061-1105`). Its relative `gitdir:` target is opened as the
-/// crate opens it, relative to the process, so both sides fail alike.
-fn repository_exclude_file(dir: &Path) -> Option<PathBuf> {
-    let marker = dir.join(".git");
-    let metadata = marker.metadata().ok()?;
-    if !metadata.is_file() {
-        return Some(marker.join("info/exclude"));
-    }
-    let first_line = |path: &Path| -> Option<String> {
-        let file = std::fs::File::open(path).ok()?;
-        std::io::BufRead::lines(std::io::BufReader::new(file))
-            .next()?
-            .ok()
-    };
-    let pointer = first_line(&marker)?;
-    let real_git_dir = PathBuf::from(pointer.strip_prefix("gitdir: ")?);
-    let common = first_line(&real_git_dir.join("commondir"))?;
-    let common_dir = if common.starts_with('.') {
-        real_git_dir.join(common)
-    } else {
-        PathBuf::from(common)
-    };
-    Some(common_dir.join("info/exclude"))
-}
-
-/// The rule files that decide one entry, in the order the walk consults them:
-/// the first with any match for the entry decides.
-///
-/// This is `ignore::dir::Ignore::matched_ignore` (not public), read from the
-/// entry's *parent* directory upward — a directory's own rule files govern
-/// what is inside it, never itself. Per kind, deepest directory first; across
-/// kinds `.ignore`, `.gitignore`, `info/exclude`, then the global excludes
-/// file. `.gitignore` and `info/exclude` count only from the entry's
-/// directory up to and including the nearest repository boundary
-/// ([`is_repository_boundary`]); the global file only when some ancestor is
-/// one. Which kinds are read at all is [`WALK_RULES`], the walk's own
-/// configuration.
-fn entry_rule_sources(entry: &Path, boundaries: &mut BTreeMap<PathBuf, bool>) -> Vec<RuleSource> {
-    let directories: Vec<&Path> = entry
-        .parent()
-        .map(|parent| parent.ancestors().collect())
-        .unwrap_or_default();
-    let nearest_boundary = directories
-        .iter()
-        .position(|dir| is_repository_boundary(dir, boundaries));
-    let in_repository = nearest_boundary.is_some() || !WALK_RULES.require_git;
-    let repository_scope = &directories[..nearest_boundary.map_or(directories.len(), |at| at + 1)];
-
-    let mut rules = Vec::new();
-    if WALK_RULES.ignore {
-        rules.extend(directories.iter().map(|dir| RuleSource {
-            base: dir.to_path_buf(),
-            path: dir.join(".ignore"),
-        }));
-    }
-    if WALK_RULES.git_ignore && in_repository {
-        rules.extend(repository_scope.iter().map(|dir| RuleSource {
-            base: dir.to_path_buf(),
-            path: dir.join(".gitignore"),
-        }));
-    }
-    if WALK_RULES.git_exclude && in_repository {
-        rules.extend(repository_scope.iter().filter_map(|dir| {
-            repository_exclude_file(dir).map(|path| RuleSource {
-                base: dir.to_path_buf(),
-                path,
-            })
-        }));
-    }
-    if WALK_RULES.git_global && in_repository {
-        if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
-            let base = nearest_boundary
-                .and_then(|at| directories.get(at))
-                .or(directories.last())
-                .map(|dir| dir.to_path_buf())
-                .unwrap_or_default();
-            rules.push(RuleSource { base, path: global });
+fn canonicalize_preserving_tail(path: &Path) -> PathBuf {
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(canon) = cur.canonicalize() {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        let Some(name) = cur.file_name().map(std::ffi::OsStr::to_os_string) else {
+            return path.to_path_buf();
+        };
+        tail.push(name);
+        if !cur.pop() {
+            return path.to_path_buf();
         }
     }
-    rules
 }
 
-/// Compile one rule file into a matcher, keeping every line that is valid.
-///
-/// The `Option<Error>` from `GitignoreBuilder::add` is a *partial* result, not
-/// a verdict on the file: it holds one entry per line that failed to compile
-/// while the builder retains all the others. It is also how "the file could not
-/// be opened at all" is reported — in which case the builder is simply empty
-/// and no rule applies, which is again what the cold walker does. Neither case
-/// may abort the evaluation: an ignore verdict that fails is a verdict the
-/// watcher reads as "ignored", so one typo would freeze the whole index.
-fn compile_ignore_rules(
-    problems: &mut Vec<String>,
-    rule: &RuleSource,
-) -> Option<ignore::gitignore::Gitignore> {
-    if !rule.path.is_file() {
-        return None;
-    }
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(&rule.base);
-    if let Some(error) = builder.add(&rule.path) {
-        problems.push(format!(
-            "ignore rules {:?} are partly unusable and those lines are not \
-             being applied: {error}",
-            rule.path
-        ));
-    }
-    match builder.build() {
-        Ok(matcher) => Some(matcher),
-        Err(error) => {
-            problems.push(format!(
-                "ignore rules {:?} could not be compiled and are not being applied: {error}",
-                rule.path
-            ));
-            None
+fn clean_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
         }
     }
+    out
 }
 
 /// Extracts one file, with the values of a secret file withheld.
@@ -1844,41 +2001,55 @@ fn walk_candidates(
     // skipped wholesale. `Arc<Mutex<_>>` because `filter_entry` takes a
     // `Fn + Send + Sync + 'static`, and this is the honest way to get an answer
     // back out of it.
-    let pruned: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+    let policy = std::sync::Arc::new(PathPolicy::for_root(root));
+    let policy_filter = std::sync::Arc::clone(&policy);
+    let pruned: std::sync::Arc<std::sync::Mutex<BTreeMap<String, DiscoverySkipReason>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let unreadable = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
     let unreadable_writer = std::sync::Arc::clone(&unreadable);
     let walk_root = root.to_path_buf();
     let pruned_writer = std::sync::Arc::clone(&pruned);
-    let walker = walk_builder(root)
-        .filter_entry(move |entry| {
-            if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                return true;
-            }
-            // Never prune the root the caller asked for: pointing devmap at a
-            // tagged directory is a request, not an accident.
-            if entry.path() == walk_root {
-                return true;
-            }
-            match is_cache_directory(entry.path()) {
-                Ok(false) => return true,
-                Ok(true) => {}
-                Err(error) => {
-                    if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                        recover_lock(&unreadable_writer).insert(
-                            relative.to_string_lossy().replace('\\', "/"),
-                            error.to_string(),
-                        );
+    let walker = walk_builder_with_filter(root, None, move |entry| {
+        if !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        // Never prune the root the caller asked for: pointing devmap at a
+        // tagged directory is a request, not an accident.
+        if entry.path() == walk_root {
+            return true;
+        }
+        if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+            if let Some(rel_str) = relative.to_str() {
+                if let Ok(rel_key) = repo_relative_key(rel_str) {
+                    if let Some(reason) = policy_filter.evaluate_dir(&rel_key) {
+                        recover_lock(&pruned_writer).insert(rel_key, reason);
+                        return false;
                     }
-                    return false;
                 }
             }
-            if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                recover_lock(&pruned_writer).insert(relative.to_string_lossy().replace('\\', "/"));
+        }
+        match is_cache_directory(entry.path()) {
+            Ok(false) => return true,
+            Ok(true) => {}
+            Err(error) => {
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    recover_lock(&unreadable_writer).insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        error.to_string(),
+                    );
+                }
+                return false;
             }
-            false
-        })
-        .build();
+        }
+        if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+            recover_lock(&pruned_writer).insert(
+                relative.to_string_lossy().replace('\\', "/"),
+                DiscoverySkipReason::NonSource,
+            );
+        }
+        false
+    })
+    .build();
 
     for result in walker {
         if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -1967,35 +2138,38 @@ fn walk_candidates(
             // passed over like any other non-source name, or every repository
             // holding one would read as permanently degraded.
             Err(reason) => {
-                let reason = if is_indexable_source(rel_str) {
-                    reason
-                } else {
-                    DiscoverySkipReason::NonSource
+                let reason = match policy.evaluate(rel_str) {
+                    PathVerdict::Indexable => reason,
+                    PathVerdict::NotSource => DiscoverySkipReason::NonSource,
+                    PathVerdict::ExcludedByPolicy { rule } => {
+                        DiscoverySkipReason::ExcludedByPolicy { rule }
+                    }
                 };
                 report.skipped_paths.push((rel_str.to_string(), reason));
                 continue;
             }
         };
-        // A symlinked *directory* that leaves the repository is refused before
-        // the source gate, not after it. The gate asks whether a path's name is
-        // a source file's, and `crates/dc-verify` is not — so a link to a whole
-        // crate outside the tree was filed `NonSource`, the ordinary skip, and
-        // every symbol under it was absent with `discovery_refused: 0` and
-        // `search` answering "Available, 0" for a function that exists. The
-        // walk never descends a link, so nothing else accounts for those
-        // files. A directory the index never walks anyway — `node_modules`,
-        // a build output — is still the ordinary case, by `is_ignored_path`.
         if let Err(reason @ DiscoverySkipReason::EscapesRoot { .. }) = &candidate {
-            if !is_ignored_path(&rel_str) && fs::metadata(p).is_ok_and(|target| target.is_dir()) {
+            if !policy.is_excluded(&rel_str) && fs::metadata(p).is_ok_and(|target| target.is_dir())
+            {
                 report.skipped_paths.push((rel_str, reason.clone()));
                 continue;
             }
         }
-        if !is_indexable_source(&rel_str) {
-            report
-                .skipped_paths
-                .push((rel_str, DiscoverySkipReason::NonSource));
-            continue;
+        match policy.evaluate(&rel_str) {
+            PathVerdict::Indexable => {}
+            PathVerdict::NotSource => {
+                report
+                    .skipped_paths
+                    .push((rel_str, DiscoverySkipReason::NonSource));
+                continue;
+            }
+            PathVerdict::ExcludedByPolicy { rule } => {
+                report
+                    .skipped_paths
+                    .push((rel_str, DiscoverySkipReason::ExcludedByPolicy { rule }));
+                continue;
+            }
         }
         // Containment, from the verdict already taken above.
         //
@@ -2040,10 +2214,10 @@ fn walk_candidates(
     // the ordinary case, like a README beside the code, not a gap in coverage.
     // Recording it at all is what keeps the report honest about the subtree it
     // did not walk.
-    for directory in recover_lock(&pruned).iter() {
+    for (directory, reason) in recover_lock(&pruned).iter() {
         report
             .skipped_paths
-            .push((directory.clone(), DiscoverySkipReason::NonSource));
+            .push((directory.clone(), reason.clone()));
     }
 
     for (directory, reason) in recover_lock(&unreadable).iter() {

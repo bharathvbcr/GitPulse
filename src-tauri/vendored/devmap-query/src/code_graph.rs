@@ -1470,7 +1470,38 @@ pub fn generate_code_graph_encodings(
     repo_root: Option<&str>,
     want_compact: bool,
 ) -> anyhow::Result<(String, Option<String>)> {
-    let payload = build_code_graph_value(extractions, analysis, edges, freshness, repo_root)?;
+    generate_code_graph_encodings_with_inventory_cap(
+        extractions,
+        analysis,
+        edges,
+        freshness,
+        repo_root,
+        want_compact,
+        None,
+    )
+}
+
+/// Like [`generate_code_graph_encodings`], optionally stamping
+/// `meta.devmap_rust.inventory_capped_from` when a capped inventory produced
+/// the freshness digests.
+pub fn generate_code_graph_encodings_with_inventory_cap(
+    extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    edges: &[ResolvedEdge],
+    freshness: &FreshnessInfo,
+    repo_root: Option<&str>,
+    want_compact: bool,
+    inventory_capped_from: Option<usize>,
+) -> anyhow::Result<(String, Option<String>)> {
+    let mut payload = build_code_graph_value(extractions, analysis, edges, freshness, repo_root)?;
+    if let Some(capped_from) = inventory_capped_from {
+        if let Some(rust_meta) = payload
+            .pointer_mut("/meta/devmap_rust")
+            .and_then(Value::as_object_mut)
+        {
+            rust_meta.insert("inventory_capped_from".to_string(), json!(capped_from));
+        }
+    }
     let verbose = bound_code_graph_json(
         serde_json::to_string(&payload)?,
         freshness,
