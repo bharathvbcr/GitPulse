@@ -922,6 +922,18 @@ fn version_text() -> String {
     )
 }
 
+/// The command line as text, or the 1-based position and bytes of the first argument that is
+/// not Unicode. Repositories are named by string end to end (the trust store, the tools'
+/// `repo_path`), so a path that is not valid UTF-8 is unsupported and refused as a usage
+/// error; nothing is granted or run.
+fn utf8_arguments(
+    raw: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Vec<String>, (usize, std::ffi::OsString)> {
+    raw.enumerate()
+        .map(|(index, arg)| arg.into_string().map_err(|arg| (index + 1, arg)))
+        .collect()
+}
+
 /// Answers a command line that is not a host's. Returns `None` to serve, or
 /// the arguments of a one-shot command for [`run_command`], which runs only
 /// after the process is set up as the server would be: logging, descriptor
@@ -929,7 +941,18 @@ fn version_text() -> String {
 /// with it when the caller's own timeout kills this process.
 fn answer_command_line() -> Option<Vec<String>> {
     use std::io::Write;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Not `std::env::args()`, which panics on a non-Unicode argument (a Latin-1 directory
+    // name on a Linux host) with status 101, outside the documented exit codes.
+    let args = match utf8_arguments(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err((position, raw)) => {
+            eprintln!(
+                "waylode-mcp: argument {position} is not valid UTF-8: {:?} (see --help)",
+                raw.to_string_lossy()
+            );
+            std::process::exit(2);
+        }
+    };
     let text = match invocation(&args) {
         Invocation::Serve => return None,
         Invocation::Command(args) => return Some(args),
@@ -1118,13 +1141,22 @@ fn run_one_shot(args: &[String]) -> i32 {
 /// reading as an unknown command.
 #[cfg(feature = "gui")]
 fn desktop_trust_notice() -> CliOutput {
+    desktop_trust_notice_for(cfg!(target_os = "macos"))
+}
+
+/// [`desktop_trust_notice`] for a given platform: a Linux or Windows desktop build names
+/// "this computer", not "this Mac".
+#[cfg(feature = "gui")]
+fn desktop_trust_notice_for(is_macos: bool) -> CliOutput {
+    let place = if is_macos { "Mac" } else { "computer" };
     CliOutput {
         code: exit_status::TOOL_ERROR,
         stdout: String::new(),
-        stderr: "waylode-mcp: grant trust in the Waylode app on this Mac: open the repository and \
-                 choose Trust and Open. `waylode-mcp trust` exists only in the headless Linux \
-                 build, which has no app to open.\n"
-            .to_owned(),
+        stderr: format!(
+            "waylode-mcp: grant trust in the Waylode app on this {place}: open the repository \
+             and choose Trust and Open. `waylode-mcp trust` exists only in the headless Linux \
+             build, which has no app to open.\n"
+        ),
     }
 }
 
@@ -3033,7 +3065,14 @@ mod cli_tests {
         assert_eq!(notice.code, 1);
         assert!(notice.stdout.is_empty());
         assert!(
-            notice.stderr.contains("Waylode app on this Mac"),
+            notice.stderr.contains(&format!(
+                "Waylode app on this {}",
+                if cfg!(target_os = "macos") {
+                    "Mac"
+                } else {
+                    "computer"
+                }
+            )),
             "{}",
             notice.stderr
         );
@@ -3043,6 +3082,38 @@ mod cli_tests {
             notice.stderr
         );
         assert!(!notice.stderr.contains("unexpected argument"));
+    }
+
+    /// The wording follows the platform, not the one the notice was first written on.
+    #[cfg(feature = "gui")]
+    #[test]
+    fn the_desktop_trust_notice_names_the_computer_off_macos() {
+        let mac = desktop_trust_notice_for(true).stderr;
+        let other = desktop_trust_notice_for(false).stderr;
+        assert!(mac.contains("Waylode app on this Mac:"), "{mac}");
+        assert!(other.contains("Waylode app on this computer:"), "{other}");
+        assert!(!other.contains("Mac"), "{other}");
+        for text in [&mac, &other] {
+            assert!(text.contains("Trust and Open"), "{text}");
+            assert!(text.contains("headless Linux build"), "{text}");
+        }
+        assert_eq!(desktop_trust_notice_for(false).code, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_unicode_argument_is_a_usage_error_with_its_position_not_a_panic() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad = OsString::from_vec(b"/srv/repos/caf\xe9".to_vec());
+        let refused =
+            utf8_arguments([OsString::from("trust"), bad.clone(), OsString::from("x")].into_iter());
+        assert_eq!(refused, Err((2, bad)));
+        assert_eq!(
+            utf8_arguments(["trust", "--list"].map(OsString::from).into_iter()),
+            Ok(vec!["trust".to_string(), "--list".to_string()])
+        );
+        assert_eq!(utf8_arguments(std::iter::empty()), Ok(Vec::new()));
     }
 
     #[test]
