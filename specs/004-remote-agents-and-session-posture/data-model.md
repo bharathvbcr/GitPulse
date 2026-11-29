@@ -81,14 +81,48 @@ waylode_sessions rows: remote?          // state "unknown", state_source "none"
 
 | What | Where it lives |
 | --- | --- |
-| tmux socket (`-L gitpulse`) | remote host |
-| session name `gp-<sid>` | remote host |
-| `~/.gitpulse-runner/{mirrors,worktrees,sessions}` | remote host |
-| `refs/heads/gitpulse/<sid>`, `refs/gitpulse/{in,out}/<sid>` | remote mirror |
+| tmux socket `-L waylode` (was `-L gitpulse`) | remote host |
+| session name `wl-<sid>` (was `gp-<sid>`) | remote host |
+| `~/.waylode-runner/{mirrors,worktrees,sessions}` (was `~/.gitpulse-runner`) | remote host |
+| `refs/heads/waylode/<sid>`, `refs/waylode/{in,out}/<sid>` (were `gitpulse`) | remote mirror |
 | snapshot commit identity | remote mirror |
-| `gp-collect.XXXXXX` | remote host |
-| `GITPULSE-PROBE-BEGIN v1` | probe output |
+| `wl-collect.XXXXXX` (was `gp-collect`) | remote host |
+| `WAYLODE-PROBE-BEGIN v1` / `WAYLODE-PROBE-END` (were `GITPULSE-…`) | probe output |
 | `~/.gitpulse-ssh` | local |
 | `refs/gitpulse/{runner,quarantine,known}/…` | local |
 
 The module carries a wire version integer and a contract test. The rename guard lists these as frozen.
+
+`[T-11]` renames the remote rows (the owner confirmed on 2026-11-28 that no host has live runner sessions). The two local rows (`~/.gitpulse-ssh` and local `refs/gitpulse/…`) and the `GITPULSE_*` environment variables wait for the repo-wide rename's alias and migration phases, because local state may already exist.
+
+## Task runs and placement (US7)
+
+A run's place is one value, chosen once at preparation and never changed:
+
+| Placement | `work_runs` row (DevCouncil-owned, unchanged schema) | Waylode-side record | Lanes allowed | Modes allowed |
+| --- | --- | --- | --- | --- |
+| `local` (This Mac) | As today: `kind` `external_terminal` or `managed`, `cwd` is the repository or its lane worktree | none beyond `SessionIdentity` | terminal, managed | the full table, with bypass acknowledged per launch |
+| `ssh` (Approved host) | `kind` `external_terminal`; `cwd`/`git_dir`/`git_common_dir` are the **local lane worktree**, which is always created | `RemoteTaskRun` keyed by run id | terminal only (tmux) | `inspect`, `ask`, `edit` |
+
+`RemoteTaskRun` lives in Waylode's own profile and never in `work_runs`. It is written once at preparation, plus a collect outcome at the end:
+
+| Field | Meaning |
+| --- | --- |
+| `run_id` | The `work_runs` id it describes |
+| `runner_id`, `host_alias`, `resolved_target_hash`, `host_key_set` | The approved host, bound like `RemoteApproval` |
+| `workspace` | Always `snapshot` in v1 |
+| `snapshot_oid` | The lane commit shipped through `refs/waylode/in/<sid>` |
+| `runner_session_id`, `tmux_session` | The remote session (names from `runner::wire`) |
+| `collect` | Absent, `{ ok, out_oid, exit_code }`, or `{ error }` (the run stays `unresolved` and the remote workspace is kept) |
+
+**Owner form.** A remote run records the owner `runner-{runner_id}-{runner_session_id}`, and never records the local ssh client's pid as `process_id`. Reconcile judges this owner by runner evidence only:
+
+| Evidence | Verdict |
+| --- | --- |
+| A verified tmux "no such session" or "no server running" | Release |
+| A collected exit status | Release |
+| Listed, could not check, or ssh unreachable | Keep |
+
+**Limits.** Because the row exists, the store's live-run ceiling (`max_live_runs`) and per-attempt exclusivity cover remote runs unchanged.
+
+**SessionIdentity.** It is minted for every task run, managed runs included; a managed run does not pass through `SpawnHints`. Task linkage (task and run id) stays out of `SessionIdentity`, which is the contract shared with the isolation lane. It lives in the ledger row and `RemoteTaskRun`.
