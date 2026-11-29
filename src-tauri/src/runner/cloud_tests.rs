@@ -662,7 +662,7 @@ fn unified_cloud_vms_config_accepts_both_schemas_and_reconciles_instance_type_wi
         "max_lifetime_s": 7200
     });
     std::fs::write(
-        &config_path(&fx.state),
+        config_path(&fx.state),
         serde_json::to_vec(&ui_json).unwrap(),
     )
     .unwrap();
@@ -685,4 +685,46 @@ fn unified_cloud_vms_config_accepts_both_schemas_and_reconciles_instance_type_wi
     assert_eq!(sent[0]["params"]["instance_type"], "t3.large");
     assert_eq!(sent[0]["params"]["arch"], "x86_64");
     assert_eq!(sent[0]["params"]["max_lifetime_s"], 7200);
+}
+
+/// The hourly figure the budget counts comes from the instance type the
+/// request resolves to, not from what the caller typed.
+#[test]
+fn the_hourly_estimate_comes_from_the_resolved_instance_type() {
+    let fx = Fx::new();
+    let mut config = fx.config();
+    config.instance_type = None;
+    save_config(&config_path(&fx.state), &config).unwrap();
+    for (size, cents) in [("small", 2), ("medium", 7), ("large", 14)] {
+        let mut asked = req();
+        asked.size = size.into();
+        asked.estimated_hourly_cents = 1;
+        assert_eq!(fx.prov().hourly_cents(&asked), Ok(cents), "{size}");
+    }
+    // An explicit instance type in the table is priced from it, whatever the size or estimate.
+    config.instance_type = Some("t3.large".into());
+    config.arch = Some("x86_64".into());
+    save_config(&config_path(&fx.state), &config).unwrap();
+    let mut asked = req();
+    asked.estimated_hourly_cents = 1;
+    assert_eq!(fx.prov().hourly_cents(&asked), Ok(9));
+}
+
+/// An instance type outside the table is refused unless the caller supplies an
+/// estimate: it is never priced at a default.
+#[test]
+fn an_unpriced_instance_type_needs_the_callers_estimate() {
+    let fx = Fx::new();
+    let mut config = fx.config();
+    config.instance_type = Some("m7i.4xlarge".into());
+    save_config(&config_path(&fx.state), &config).unwrap();
+    let mut asked = req();
+    asked.estimated_hourly_cents = 0;
+    let refused = fx.prov().hourly_cents(&asked).unwrap_err();
+    assert!(
+        refused.contains("m7i.4xlarge") && refused.contains("no price"),
+        "{refused}"
+    );
+    asked.estimated_hourly_cents = 81;
+    assert_eq!(fx.prov().hourly_cents(&asked), Ok(81));
 }

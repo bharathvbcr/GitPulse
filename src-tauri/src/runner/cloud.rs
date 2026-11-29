@@ -14,8 +14,9 @@
 //!   request.
 //! - **Cost.** The monthly cap in `runners.json` is enforced by the service
 //!   before the call and passed to the helper, which refuses a request without
-//!   it. The hourly price is an estimate the caller supplies; nothing here reads
-//!   AWS pricing.
+//!   it. The hourly price is an estimate: from a small table for the
+//!   instance types Waylode knows ([`HOURLY_CENTS`]), else the caller's own.
+//!   Nothing here reads AWS pricing, and nothing accrues while a VM runs.
 //! - **Host keys.** The instance generates its own; the helper reads its public
 //!   half back through the EC2 API and the registry pins that (no
 //!   trust-on-first-use). Nothing private is placed in user-data.
@@ -392,6 +393,30 @@ pub(crate) fn configured(
     Some(Arc::new(CloudProvisioner::new(helper, state_path)))
 }
 
+/// What Waylode counts one hour of an instance type as, in whole cents rounded
+/// up. Linux on-demand, taken from instances.vantage.sh on 2026-11-29 at its
+/// "starting at" price (the lowest region's), in dollars per hour: t4g.small
+/// 0.0168, t4g.large 0.0672, t4g.xlarge 0.1344, t3.small 0.0208, t3.large
+/// 0.0832, t3.xlarge 0.1664. Another region can cost more, so this is an
+/// estimate that counts against the cap, not AWS billing. No live pricing
+/// call is made; a type missing here needs the caller's own estimate.
+const HOURLY_CENTS: [(&str, u64); 6] = [
+    ("t4g.small", 2),
+    ("t4g.large", 7),
+    ("t4g.xlarge", 14),
+    ("t3.small", 3),
+    ("t3.large", 9),
+    ("t3.xlarge", 17),
+];
+
+/// The table price of `instance_type`, when it has one.
+pub(crate) fn priced_hourly_cents(instance_type: &str) -> Option<u64> {
+    HOURLY_CENTS
+        .iter()
+        .find(|(name, _)| *name == instance_type)
+        .map(|(_, cents)| *cents)
+}
+
 /// Maps the abstract `size` to an instance type: a small allowlist, never a
 /// string passed through.
 pub(crate) fn instance_type(size: &str, arch: &str) -> Result<&'static str, String> {
@@ -649,6 +674,24 @@ impl Provisioner for CloudProvisioner {
         KIND
     }
 
+    /// From the instance type the request resolves to (the configured one when
+    /// there is one, else the size), through [`HOURLY_CENTS`]. A type outside
+    /// the table needs the caller's estimate and is refused without one, never
+    /// priced at a default.
+    fn hourly_cents(&self, req: &ProvisionRequest) -> Result<u64, String> {
+        let cfg = self.config()?;
+        let (instance, _) = cfg.resolved_instance_type_and_arch(&req.size)?;
+        match priced_hourly_cents(&instance) {
+            Some(cents) => Ok(cents),
+            None if req.estimated_hourly_cents > 0 => Ok(req.estimated_hourly_cents),
+            None => Err(format!(
+                "Waylode has no price for instance type '{}'. Enter an estimated hourly cost in \
+                 cents, or remove the configured instance type to use small, medium or large.",
+                plain(&instance, 40)
+            )),
+        }
+    }
+
     fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
         let cfg = self.config()?;
         if req.region.trim() != cfg.region {
@@ -671,6 +714,7 @@ impl Provisioner for CloudProvisioner {
             );
         };
         let (instance_type, effective_arch) = cfg.resolved_instance_type_and_arch(&req.size)?;
+        let hourly_cents = self.hourly_cents(req)?;
 
         // The cap the service checked, passed on so the helper can refuse
         // without it. A missing one is a refusal here, not a zero.
@@ -707,7 +751,7 @@ impl Provisioner for CloudProvisioner {
             "idle_destroy_after_s": req.idle_destroy_after_s,
             "owner_tag": cfg.owner_tag,
             "client_token": client_token()?,
-            "estimated_hourly_cents": req.estimated_hourly_cents,
+            "estimated_hourly_cents": hourly_cents,
             "monthly_cap_cents": budget.monthly_cap_cents,
             "current_spend_cents": budget.current_spend_cents,
         });
@@ -760,7 +804,7 @@ impl Provisioner for CloudProvisioner {
             hourly_cost_cents: result
                 .get("hourly_cost_cents")
                 .and_then(Value::as_u64)
-                .unwrap_or(req.estimated_hourly_cents),
+                .unwrap_or(hourly_cents),
         })
     }
 

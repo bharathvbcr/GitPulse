@@ -173,6 +173,15 @@ pub enum Teardown {
 pub trait Provisioner: Send + Sync {
     /// The provider kind recorded in `runners.json`.
     fn kind(&self) -> &'static str;
+    /// What one hour of the VM `req` asks for is counted as, in cents, for the
+    /// budget check. The default is the caller's own estimate and refuses a
+    /// missing one; an adapter that knows the prices overrides it.
+    fn hourly_cents(&self, req: &ProvisionRequest) -> Result<u64, String> {
+        if req.estimated_hourly_cents == 0 {
+            return Err("Enter an estimated hourly cost in cents (at least 1).".to_string());
+        }
+        Ok(req.estimated_hourly_cents)
+    }
     /// Provisions a new VM for `req` and returns its out-of-band pinned [`Registration`].
     fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
         let _ = req;

@@ -1196,6 +1196,12 @@ impl RunnerService {
         provision::validate_provision_request(&req)
             .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
 
+        // What the budget counts for one hour of this VM: the adapter's table
+        // price for the resolved instance type, never a default.
+        let hourly_cents = self
+            .provisioner()
+            .hourly_cents(&req)
+            .map_err(|msg| refuse(Code::InvalidConfig, msg))?;
         {
             let file = self.load()?;
             if file.runners.iter().any(|r| r.alias == req.alias) {
@@ -1214,7 +1220,7 @@ impl RunnerService {
             }
             if let Err(msg) = provision::validate_budget_before_provision(
                 file.provision_budget.as_ref(),
-                req.estimated_hourly_cents,
+                hourly_cents,
             ) {
                 let code = if file
                     .provision_budget
