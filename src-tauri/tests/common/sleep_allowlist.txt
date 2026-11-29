@@ -108,6 +108,8 @@ site | src/devmap/cli.rs | wait_test_status_delay | 0 | bounded-poll
 site | src/devmap/live.rs | LockHolder::hold | 0 | bounded-poll
 site | src/devmap/live.rs | LockHolder::release_and_reap | 0 | bounded-poll
 site | src/devmap/live.rs | ReleaseStub::drop | 0 | bounded-poll
+site | src/devmap/live.rs | a_build_running_when_live_refresh_is_turned_off_is_still_collected | 0 | bounded-poll
+site | src/devmap/live.rs | activation_still_builds_a_stale_index_when_live_refresh_is_off | 0 | bounded-poll
 site | src/devmap/live.rs | RemovalFixture::release_and_wait | 0 | bounded-poll
 site | src/devmap/live.rs | concurrency_stress_multiple_distinct_repositories | 0 | hold
 site | src/devmap/live.rs | removal_waits_for_the_seeded_refresh_and_leaves_no_directory | 1 | bounded-poll
