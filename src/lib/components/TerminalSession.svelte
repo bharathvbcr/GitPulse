@@ -184,6 +184,7 @@
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
+  import { createPortRadarGate } from "../terminal/portRadarGate";
   import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
@@ -281,6 +282,8 @@
     extractBlockCommand,
     extractBlockOutput,
     scanChunkForServerUrl,
+    chunkMayHoldUrlScheme,
+    SERVER_URL_SCAN_MAX_BYTES,
     formatCommandDuration,
     formatFailedCommandForAgent,
     parseOsc133,
@@ -513,6 +516,7 @@
     if (!on) copiedLabel = null;
   }, 1500);
   const commandBlocks = createCommandBlockTracker();
+  const portGate = createPortRadarGate();
   const commandDecorations = createCommandDecorationRing(64);
   const outputTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -997,6 +1001,7 @@
       const mark = parseOsc133(payload);
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
+        portGate.mark(mark.kind, Date.now());
         if (mark.kind === "command_finished") {
           lastExitCode = mark.exitCode;
           hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
@@ -1605,6 +1610,7 @@
             withdrawOffer();
             onAgentStatus?.(null);
             devServerUrl = null;
+            portGate.reset();
             dismissedDevServerUrl = null;
             agentArtifactDir = null;
             stopAgentMeta?.();
@@ -1688,6 +1694,10 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
+            if (
+              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
+              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
+            ) portGate.hint(Date.now());
             const readyUrl = scanChunkForServerUrl(
               bytes,
               { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
@@ -2828,7 +2838,10 @@
       let inFlight = false;
       const stopTimer = createAdaptiveTimer(() => {
         if (cancelled || disposed || exited || devServerUrl || inFlight || nativeSessionId !== sessionId) return;
+        // A shell idle at its prompt has no server to find: see portRadarGate.
+        if (!portGate.due(Date.now())) return;
         inFlight = true;
+        portGate.probed(Date.now());
         void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
           .then((ports) => {
             if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
