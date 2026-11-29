@@ -1,4 +1,4 @@
-import { PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
+import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
 
 /**
  * The Settings modal's category rail.
@@ -107,8 +107,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   {
     id: "awake",
     label: "Keep Awake",
-    summary:
-      "Keep your Mac awake while agents run, including safely managing lid-closed power, thermal and audio state on macOS.",
+    summary: KEEP_AWAKE_SUMMARY,
   },
   {
     id: "updates",

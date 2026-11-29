@@ -158,14 +158,14 @@
 <div class="flex flex-col gap-3">
   <div class="flex items-start justify-between gap-2">
     <div>
-      <h3 class="gp-label mb-1">Runtime isolation posture</h3>
+      <h3 class="gp-label mb-1">Runtime isolation level</h3>
       <p class="text-textMuted text-micro leading-snug">
         Controls how new agent and terminal sessions are sandboxed on this host. Provider sandboxes are never double-wrapped.
       </p>
     </div>
     {#if view.floor && view.trustLevel === "enterprise_enforced"}
       <span
-        class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium bg-accent/15 text-accent border border-accent/30 shrink-0"
+        class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-meta font-medium bg-accent/15 text-accent border border-accent/35 shrink-0"
         data-testid="enterprise-floor-badge"
         title="Enforced by root-owned managed Enterprise isolation bundle"
       >
@@ -177,7 +177,7 @@
       </span>
     {:else if view.floor && view.trustLevel === "local_advisory"}
       <span
-        class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium bg-warn/15 text-warn border border-warn/30 shrink-0"
+        class="inline-flex items-center gap-1 rounded px-2 py-0.5 text-meta font-medium bg-warn/15 text-warn border border-warn/35 shrink-0"
         data-testid="local-floor-badge"
         title="Loaded from user-writable config directory (not admin-enforced)"
       >
@@ -196,15 +196,15 @@
 
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-col">
-      <span class="text-xs text-textMain">Default posture</span>
+      <span class="text-xs text-textMain">Default isolation level</span>
       {#if view.savedPolicy.posture !== view.policy.posture}
-        <span class="text-[11px] text-textMuted">
+        <span class="text-meta text-textMuted">
           Saved preference: {view.savedPolicy.posture} (effective: {view.policy.posture})
         </span>
       {/if}
     </div>
     <SettingSegment
-      ariaLabel="Runtime isolation posture"
+      ariaLabel="Runtime isolation level"
       options={POSTURE_OPTIONS}
       value={view.policy.posture}
       disabled={view.saving}
@@ -213,7 +213,7 @@
   </div>
 
   {#if pendingWeakening}
-    <div class="rounded border border-warn/40 bg-warn/10 px-2.5 py-2 text-micro flex items-center justify-between gap-2">
+    <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro flex items-center justify-between gap-2">
       <span class="text-textMain">
         Confirm weakening isolation policy:
         <span class="font-mono">{pendingWeakening.reasons.join("; ")}</span>?
@@ -242,7 +242,7 @@
   {/if}
 
   {#if view.violations.length > 0}
-    <div class="rounded border border-warn/40 bg-warn/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1">
+    <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1">
       <div class="flex items-center gap-1.5 font-medium text-warn">
         <ShieldAlert size={12} />
         <span>
@@ -260,7 +260,7 @@
   {/if}
 
   {#if view.policy.posture !== "native"}
-    <div class="flex flex-col gap-2 pt-1 border-t border-borderSubtle/60">
+    <div class="flex flex-col gap-2 pt-2">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <span class="text-xs text-textMain">Outbound network</span>
         <SettingSegment
@@ -278,7 +278,7 @@
           <span class="text-micro text-textMuted">Allowed egress domains (comma-separated)</span>
           <input
             type="text"
-            class="gp-input text-xs"
+            class="gp-field text-xs"
             value={view.policy.egress.allowed_domains.join(", ")}
             placeholder="api.anthropic.com, api.openai.com, github.com"
             onchange={(e) => void updateDomains((e.currentTarget as HTMLInputElement).value)}
@@ -289,7 +289,7 @@
   {/if}
 
   {#if view.policy.posture === "container"}
-    <div class="flex flex-col gap-2 pt-1 border-t border-borderSubtle/60">
+    <div class="flex flex-col gap-2 pt-2">
       <div class="flex items-center justify-between gap-2">
         <label class="flex items-center gap-2 text-xs text-textMain" for="isolation-runtime-select">
           <span>Container engine</span>
@@ -297,7 +297,7 @@
         <div class="flex items-center gap-1.5">
           <select
             id="isolation-runtime-select"
-            class="gp-input text-xs"
+            class="gp-select text-xs"
             value={view.policy.runtime}
             disabled={view.saving}
             onchange={(e) =>
@@ -341,7 +341,7 @@
   {/if}
 
   {#if repoPath}
-    <div class="flex flex-col gap-1.5 pt-1 border-t border-borderSubtle/60">
+    <div class="flex flex-col gap-1.5 pt-2">
       <div class="flex items-center justify-between gap-2">
         <span class="text-micro text-textMuted">
           Devcontainer audit:
@@ -399,7 +399,7 @@
         <span class="text-textMuted">No egress proxy decisions recorded in this session.</span>
       {:else}
         {#each view.egressLog as entry, idx (`${entry.timestamp_secs}-${idx}`)}
-          <div class="flex items-center justify-between gap-2 font-mono text-[11px]">
+          <div class="flex items-center justify-between gap-2 font-mono text-meta">
             <span class="truncate">{entry.method} {entry.target_host}</span>
             <span class={entry.decision === "allowed" ? "text-success" : "text-danger"}>
               {entry.decision}

@@ -28,6 +28,14 @@
   import { copyText } from "../desktop/clipboard";
   import { askConfirm } from "../stores/modalStore";
   import { formatError } from "../ui/formatError";
+  import {
+    KEEP_AWAKE_COPY,
+    keepAwakeBackstopLabel,
+    keepAwakeBrightnessRestoreRefused,
+    keepAwakeRelaunchBrowserMessage,
+    keepAwakeUnavailableNotice,
+    osDisplayName,
+  } from "../ui/platformCopy";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
     VENTILATION_SAFETY_NOTICE,
@@ -282,7 +290,7 @@
     if (busy || !isTauri()) return;
     const confirmed = await askConfirm({
       title: `Relaunch ${name} with unthrottled flags?`,
-      message: `${name} (${bundleId}, PID ${pid}) was started without Chromium's occlusion-throttling override flags, so macOS will throttle background tabs when the lid is closed. Relaunching quits the browser and reopens it with --disable-backgrounding-occluded-windows and --disable-renderer-backgrounding while preserving your other flags.`,
+      message: keepAwakeRelaunchBrowserMessage(name, bundleId, pid),
       confirmLabel: "Relaunch unthrottled",
     });
     if (!confirmed) return;
@@ -360,7 +368,7 @@
       return;
     }
     if (!hotspotPasswordDraft) {
-      error = "Enter a password to store in the macOS Keychain.";
+      error = KEEP_AWAKE_COPY.hotspotPasswordMissing;
       return;
     }
     if (!isTauri()) return;
@@ -441,7 +449,7 @@
   {#if !isMac && !filtering}
     <div class="gp-notice" data-tone="info" role="status" data-awake-unsupported>
       <div class="min-w-0 flex-1">
-        Keep Awake is only available on macOS.
+        {keepAwakeUnavailableNotice()}
       </div>
     </div>
   {/if}
@@ -636,7 +644,7 @@
 
     <div data-setting="awake-setup" hidden={!shown("awake-setup")} class="flex flex-col gap-2.5">
       <p class="text-micro text-textMuted">
-        macOS requires root <code>pmset</code> privileges to stay awake with the lid closed when no external display is connected. Waylode never runs an interactive privilege prompt and never stores an admin password — instead you can install a narrow 4-command sudoers rule at <code>{effectiveSetup?.sudoersPath ?? "/etc/sudoers.d/waylode-awake"}</code>.
+        {osDisplayName("macos")} requires root <code>pmset</code> privileges to stay awake with the lid closed when no external display is connected. Waylode never runs an interactive privilege prompt and never stores an admin password — instead you can install a narrow 4-command sudoers rule at <code>{effectiveSetup?.sudoersPath ?? "/etc/sudoers.d/waylode-awake"}</code>.
       </p>
 
       <div class="flex flex-wrap items-center gap-2 text-micro">
@@ -652,11 +660,7 @@
           data-tone={effectiveSetup?.backstopInstalled && effectiveSetup?.backstopCurrent ? "ok" : "neutral"}
           data-kind="label"
         >
-          {#if effectiveSetup?.backstopInstalled}
-            {effectiveSetup.backstopCurrent ? "LaunchAgent backstop current" : "LaunchAgent backstop outdated"}
-          {:else}
-            LaunchAgent backstop not installed
-          {/if}
+          {keepAwakeBackstopLabel(effectiveSetup?.backstopInstalled ?? false, effectiveSetup?.backstopCurrent ?? false)}
         </span>
         {#if snapshot?.backstopArmed}
           <span class="gp-chip" data-tone="info" data-kind="label">Backstop armed</span>
@@ -847,13 +851,7 @@
         <div class="gp-notice" data-tone="warn" role="status">
           <AlertTriangle size={13} class="shrink-0 mt-0.5" />
           <div class="min-w-0 flex-1">
-            {#if snapshot.displayRestoreRefused && snapshot.keyboardRestoreRefused}
-              macOS refused to restore both built-in display and keyboard brightness via private framework gates; restore them from Control Center or System Settings.
-            {:else if snapshot.displayRestoreRefused}
-              macOS refused to restore built-in display brightness; adjust brightness in Control Center or System Settings.
-            {:else}
-              macOS refused to restore keyboard backlight brightness; adjust keyboard brightness in Control Center or System Settings.
-            {/if}
+            {keepAwakeBrightnessRestoreRefused(snapshot.displayRestoreRefused, snapshot.keyboardRestoreRefused)}
           </div>
         </div>
       {/if}
@@ -862,7 +860,7 @@
     <div data-setting="awake-lock-screen" hidden={!shown("awake-lock-screen")}>
       <SettingToggle
         label="Lock screen on lid close"
-        description="Locks the macOS session immediately when the lid closes without an external display (opt-in)."
+        description={KEEP_AWAKE_COPY.lockScreenDescription}
         ariaLabel="Lock screen on lid close"
         checked={config.lock_screen_on_lid_close}
         disabled={busy}
@@ -906,7 +904,7 @@
     <div data-setting="awake-low-power" hidden={!shown("awake-low-power")}>
       <SettingToggle
         label="Low Power Mode on lid close"
-        description="Enables macOS battery Low Power Mode while the lid is closed (requires sudoers setup) and restores it when the lid opens."
+        description={KEEP_AWAKE_COPY.lowPowerDescription}
         ariaLabel="Enable Low Power Mode on lid close"
         checked={config.low_power_on_lid_close}
         disabled={busy}
@@ -1089,7 +1087,7 @@
     <h3 class="gp-label flex items-center gap-1.5"><Globe size={13} /> Browser Occlusion Throttling</h3>
     <div data-setting="awake-browser-throttling" hidden={!shown("awake-browser-throttling")} class="flex flex-col gap-2">
       <p class="text-micro text-textMuted">
-        Detects Chromium-based browsers (Chrome, Arc, Brave, Edge, Vivaldi, Comet) launched without <code>--disable-backgrounding-occluded-windows</code> and <code>--disable-renderer-backgrounding</code>, which macOS throttles when the lid is closed.
+        Detects Chromium-based browsers (Chrome, Arc, Brave, Edge, Vivaldi, Comet) launched without <code>--disable-backgrounding-occluded-windows</code> and <code>--disable-renderer-backgrounding</code>, which {osDisplayName("macos")} throttles when the lid is closed.
       </p>
       {#if snapshot && snapshot.throttledBrowsers.length > 0}
         <div class="flex flex-col gap-2" data-testid="awake-throttled-browsers">
@@ -1165,7 +1163,7 @@
           <input
             type="password"
             class="gp-field min-w-0 flex-1"
-            placeholder="Stored in macOS Keychain (never shown)"
+            placeholder={KEEP_AWAKE_COPY.hotspotPasswordPlaceholder}
             autocomplete="new-password"
             aria-label="iPhone Hotspot Keychain password"
             bind:value={hotspotPasswordDraft}
@@ -1207,7 +1205,7 @@
       {/if}
 
       <p class="text-micro text-textMuted">
-        Passwords are stored directly in the macOS Keychain and never echoed back to the UI or written to disk config. Open networks are refused. macOS CoreWLAN requires opt-in Location Services permission to verify the active Wi-Fi SSID; no location coordinates are read or sent.
+        {KEEP_AWAKE_COPY.hotspotPrivacyNote}
       </p>
     </div>
   </section>

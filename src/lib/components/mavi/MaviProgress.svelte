@@ -11,6 +11,7 @@
   import { Bot, LoaderCircle, SquareTerminal } from "@lucide/svelte";
   import type { ThreadState } from "../../mavi/types";
   import { elapsed, progressHeadline, PROGRESS_ROWS, threadProgress } from "../../mavi/progress";
+  import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
 
   let { thread }: { thread: ThreadState } = $props();
 
@@ -21,10 +22,9 @@
   $effect(() => {
     if (progress.items.length === 0) return;
     now = Date.now();
-    const timer = setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") now = Date.now();
+    return createAdaptiveTimer(() => {
+      now = Date.now();
     }, 1000);
-    return () => clearInterval(timer);
   });
 
   let shown = $derived(expanded ? progress.items : progress.items.slice(0, PROGRESS_ROWS));

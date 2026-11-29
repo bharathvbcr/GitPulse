@@ -72,7 +72,7 @@ flowchart TD
   execution decision, not an OS sandbox or a claim that the project is safe:
   opening a checkout in `Native` posture (or creating a linked worktree) does
   not sandbox subprocesses. OS and container isolation are opted into separately
-  under **Settings → Agents → Runtime isolation posture** (`Contained` or
+  under **Settings → Agents → Runtime isolation level** (`Contained` or
   `Container`).
 - Waylode stores remembered grants in its application configuration directory,
   outside repository policy and task files. A grant binds the repository — the
@@ -291,7 +291,7 @@ flowchart TD
   Manvi configuration/decision protocol. Under `Native` posture, repository trust and Git worktrees
   are not an OS sandbox, and native launch validation alone does not prove the provider's effective policy.
   See [Tasks and workspaces](TASKS_AND_WORKSPACES.md) for the verification limits.
-- **Opt-In Runtime Isolation Postures (`src-tauri/src/isolation/`):** Waylode supports three monotonic postures under **Settings → Agents → Runtime isolation posture**:
+- **Opt-In Runtime Isolation Postures (`src-tauri/src/isolation/`):** Waylode supports three monotonic postures under **Settings → Agents → Runtime isolation level**:
   - `Native`: existing Waylode trust, command, and hook gates only (not an OS sandbox).
   - `Contained`: provider-first containment — delegates to each provider's native controls without outer OS double-sandboxing where supported, and wraps sandbox-less launchers (`grok` and raw shells) in `/usr/bin/sandbox-exec` (macOS SBPL) or `/usr/bin/bwrap` (Linux), failing closed if unavailable:
     - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read(//...)` / `Edit(//...)` / `WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens.

@@ -565,7 +565,7 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   {
     id: "agent-isolation",
     section: "agents",
-    label: "Runtime isolation posture",
+    label: "Runtime isolation level",
     keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
   },
   // macOS-only: on every other host the framework cannot exist, so the row

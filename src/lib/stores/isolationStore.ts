@@ -106,7 +106,7 @@ export function describePolicyWeakenings(
 ): string[] {
   const reasons: string[] = [];
   if (POSTURE_RANK[next.posture] < POSTURE_RANK[current.posture]) {
-    reasons.push(`posture ${current.posture} -> ${next.posture}`);
+    reasons.push(`isolation level ${current.posture} -> ${next.posture}`);
   }
   if (EGRESS_MODE_RANK[next.egress.mode] < EGRESS_MODE_RANK[current.egress.mode]) {
     reasons.push(`egress ${current.egress.mode} -> ${next.egress.mode}`);
@@ -114,15 +114,15 @@ export function describePolicyWeakenings(
   const nextDenyRead = new Set(next.deny_read);
   const removedRead = current.deny_read.filter((p) => !nextDenyRead.has(p));
   if (removedRead.length > 0) {
-    reasons.push(`remove deny_read (${removedRead.join(", ")})`);
+    reasons.push(`stop blocking reads of ${removedRead.join(", ")}`);
   }
   const nextDenyWrite = new Set(next.deny_write);
   const removedWrite = current.deny_write.filter((p) => !nextDenyWrite.has(p));
   if (removedWrite.length > 0) {
-    reasons.push(`remove deny_write (${removedWrite.join(", ")})`);
+    reasons.push(`stop blocking writes to ${removedWrite.join(", ")}`);
   }
   if (!current.break_glass_devcontainer && next.break_glass_devcontainer) {
-    reasons.push("enable break_glass_devcontainer");
+    reasons.push("allow the devcontainer break-glass override");
   }
   return reasons;
 }
