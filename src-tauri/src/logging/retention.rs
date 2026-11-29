@@ -214,11 +214,16 @@ pub(super) fn archive_path(dir: &Path, stem: &str, epoch_secs: u64) -> Result<Pa
 }
 
 /// The newest rotated file of `stem`, for the tail to read before the live one.
+///
+/// Whatever holds the newest archive name is returned, regular file or not.
+/// The reader opens it with `O_NOFOLLOW | O_NONBLOCK` and refuses anything but
+/// an unaliased regular file, so a FIFO or a link there makes the tail report
+/// itself incomplete. Skipping it here would hand the reader an older archive
+/// and present a record with a hole in it as whole.
 pub(super) fn newest_archive(dir: &Path, stem: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(dir).ok()?;
     entries
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
             match classify_for(stem, &name)? {
@@ -738,6 +743,25 @@ mod tests {
             "waylode.2026-11-27T010101Z.log.1"
         );
         assert_eq!(newest_archive(dir.path(), "wayloded"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn newest_archive_returns_a_link_in_the_newest_slot_rather_than_an_older_file() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("waylode.2026-11-27T010101Z.log"), "older").unwrap();
+        let foreign = dir.path().join("foreign");
+        fs::write(&foreign, "private sentinel").unwrap();
+        symlink(&foreign, dir.path().join("waylode.2026-11-28T010101Z.log")).unwrap();
+        assert_eq!(
+            newest_archive(dir.path(), "waylode")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "waylode.2026-11-28T010101Z.log",
+            "the reader must be handed the link to refuse, not the older archive"
+        );
     }
 
     #[test]
