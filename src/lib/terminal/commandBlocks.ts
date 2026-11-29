@@ -30,6 +30,12 @@ export type HerdrAgentState = HerdrState;
 export interface AgentOscStatus {
   state: HerdrAgentState | "clear";
   detail: string | null;
+  /**
+   * Whether a local agent CLI held the tab's foreground when the status was
+   * read (spec 004 [T-41]). `false`: anything else could have written it (a
+   * shell that has `ssh`ed away, a local script). Absent: not yet decided.
+   */
+  local?: boolean;
 }
 
 export interface CommandBlockSnapshot {
@@ -75,7 +81,8 @@ function windowsDriveOf(path: string): string | null {
  * Waylode's own shell integration reports `file://$HOST/...`, so refusing every
  * named host there would stop local tabs following their folder; the host is
  * not checked, and `resolveOsc7Subdir` still confines the result to the tab's
- * repository. The terminal wires the names in with spec 004 [T-04].
+ * repository. The terminal passes the names from `localHostnames` once the
+ * backend has answered, and asks again when a named host misses.
  */
 export function parseOsc7Path(payload: string, localHostnames: readonly string[] | null = null): string | null {
   if (!payload || payload.length > 4096) return null;

@@ -336,6 +336,12 @@ describe("TerminalSession surface colour", () => {
     expect(source).toContain("onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)");
     expect(source).toContain("hintArtifactDir:");
     expect(source).toContain('parsed.state === "clear" ? null : parsed');
+    // Spec 004 T-41: a status reaches the tab only through the origin check,
+    // and every clear goes through it too, so a late read cannot revive one.
+    expect(source).toContain('if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);');
+    expect(source).not.toContain("onAgentStatus?.(parsed");
+    expect(source).not.toContain("onAgentStatus?.(null)");
+    expect(source).toContain("emit: (status) => onAgentStatus?.(status),");
   });
 });
 
@@ -560,6 +566,15 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("created.onSelectionChange(");
     expect(source).toContain("created.parser.registerOscHandler(52,");
     expect(source).toContain("parseOsc52(payload)");
+    // Spec 004 T-04: the handler routes every write through the tab's consent
+    // gate; nothing in it copies directly.
+    expect(source).toContain("if (decoded !== null) void osc52Gate.write(decoded);");
+    expect(source).not.toContain('void copyAndFlash(decoded, "Copied via OSC 52"');
+    expect(source).toContain('data-testid="terminal-osc52-ask"');
+    expect(source).toContain('onclick={() => osc52Gate.answer("allow")}');
+    expect(source).toContain('onclick={() => osc52Gate.answer("deny")}');
+    expect(source).toContain("return foregroundName(context);");
+    expect(source).toContain("osc7Tracker.onPayload(payload);");
     expect(source).toContain('host.addEventListener("copy", onCopyCapture, true)');
     expect(source).toContain("normalizeSelectedText(term.getSelection())");
     expect(source).toContain("mouseTrackingMode");

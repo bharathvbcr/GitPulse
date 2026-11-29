@@ -1,5 +1,6 @@
 import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
+import type { AgentOscStatus } from "./commandBlocks";
 
 export interface DockAgentStatus {
   label: string;
@@ -271,4 +272,42 @@ export function groupDockAgentsByRepo(
       if (byName !== 0) return byName;
       return a.key.localeCompare(b.key);
     });
+}
+
+/** The words added to an OSC 7501 status no local agent CLI was seen to send (spec 004 [T-41]). */
+export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";
+
+/**
+ * A tab's OSC 7501 status as its badge. A status no local agent CLI was seen
+ * to send (`local === false`) says so: a shell that has `ssh`ed to another
+ * host, or a local script, could have written it.
+ */
+export function oscStatusBadge(status: AgentOscStatus | null | undefined): DockAgentStatus | null {
+  if (!status) return null;
+  const badge = ((): DockAgentStatus | null => {
+    switch (status.state) {
+      case "working":
+        return { label: "Working", cls: "text-accent" };
+      case "blocked":
+        return { label: "Input", cls: "text-warn" };
+      case "done":
+        return { label: "Done", cls: "text-ok" };
+      case "error":
+        return { label: "Failed", cls: "text-danger" };
+      case "idle":
+        return { label: "Idle", cls: "text-textMuted" };
+      default:
+        return null;
+    }
+  })();
+  if (!badge || status.local !== false) return badge;
+  return { ...badge, label: `${badge.label} (${NOT_LOCAL_AGENT_SUFFIX})` };
+}
+
+/** The attention a tab's OSC 7501 status asks for, marked when no local agent CLI was seen to send it. */
+export function oscAttentionLabel(status: AgentOscStatus | null | undefined): string | null {
+  if (!status) return null;
+  const label = status.state === "blocked" ? "Needs input" : status.state === "error" ? "Failed" : null;
+  if (!label || status.local !== false) return label;
+  return `${label} (${NOT_LOCAL_AGENT_SUFFIX})`;
 }

@@ -183,6 +183,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             showReport();
             return { id: args.sessionId, cwd: "/fixture/GitPulse", shell: "/bin/zsh" };
           }
+          // This machine's names for the OSC 7 host check.
+          case "cmd_terminal_local_hostnames":
+            return ["fixture-mac", "fixture-mac.local"];
           case "cmd_terminal_context": {
             if (args.sessionId === "fixture-claude-root") {
               return {
@@ -647,6 +650,25 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             void output("fixture-1", "\u001b[?1049l");
             await wait();
             check("leaving the alternate screen restores the main one", () => visible(".xterm-rows > div").some((row) => row.textContent.includes("needle end")));
+          }
+
+          // ---- OSC 52 consent (spec 004 T-04). fixture-1's foreground is the
+          // shell (the context mock answers "zsh"), not a local agent launcher,
+          // so a clipboard write from its output asks before it reaches the
+          // clipboard, and the answer holds for the tab.
+          {
+            const osc52 = (text) => `\u001b]52;c;${btoa(text)}\u0007`;
+            const asked = () => visible('[data-testid="terminal-osc52-ask"]').length === 1;
+            void output("fixture-1", osc52("from a remote shell"));
+            const askDeadline = performance.now() + 3000;
+            while (!asked() && performance.now() < askDeadline) await wait(20);
+            check("an OSC 52 write from a shell asks before it reaches the clipboard", asked);
+            visible('[data-testid="terminal-osc52-deny"]')[0]?.click();
+            await wait();
+            check("Block closes the OSC 52 question", () => !asked());
+            void output("fixture-1", osc52("again"));
+            await wait(400);
+            check("after Block, later OSC 52 writes from the tab are dropped without asking", () => !asked());
           }
 
           // ---- Tabs, layout and session management.

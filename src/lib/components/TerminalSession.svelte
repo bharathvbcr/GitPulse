@@ -178,7 +178,7 @@
   import { createSessionLifecycle } from "../terminal/sessionLifecycle";
   import { settleKill, type KillOutcome } from "../terminal/killOrigin";
   import { CONTEXT_READ_MS, terminalDeadline } from "../terminal/inputQueue";
-  import { isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
+  import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { askConfirm } from "../stores/modalStore";
@@ -193,9 +193,12 @@
     createSelectToCopyController,
     formatSelectionForAgent,
     formatTerminalMarkdownBlock,
+    createOsc52Gate,
     normalizeSelectedText,
     parseOsc52,
   } from "../terminal/copyActions";
+  import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
+  import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
@@ -282,7 +285,6 @@
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
-    parseOsc7Path,
     resolveOsc7Subdir,
     type AgentOscStatus,
   } from "../terminal/commandBlocks";
@@ -434,6 +436,46 @@
   let activePtyId = $state("");
   let peerAutoWake = $state(untrack(() => Boolean(initialAutoWake)));
   let peerInboxPending = $state(false);
+  /** An OSC 52 clipboard write from a program that is not a local launcher awaits the person's answer. */
+  let osc52Asking = $state(false);
+  /**
+   * The program in this tab's foreground now, as the classifier reads it: the
+   * context's `agent`, else its process name. Bounded; `null` when unknown.
+   */
+  async function readForegroundName(): Promise<string | null> {
+    const sessionId = activePtyId;
+    if (!sessionId) return null;
+    const context = parseTerminalContext(
+      await terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId }), CONTEXT_READ_MS, "Reading terminal context"),
+    );
+    // A restart while the read ran: the answer describes another process.
+    if (activePtyId !== sessionId) return null;
+    return foregroundName(context);
+  }
+  const osc52Gate = createOsc52Gate({
+    readForeground: readForegroundName,
+    copy: (text) => {
+      void copyAndFlash(text, "Copied via OSC 52", "Couldn't copy terminal OSC 52 payload.");
+    },
+    onAskChange: (asking) => {
+      osc52Asking = asking;
+    },
+    isLive: () => !disposed,
+  });
+  /** OSC 7501 statuses name the tab's agent only when a local agent holds the foreground (spec 004 [T-41]). */
+  const osc7501Origin = createOsc7501Origin({
+    readForeground: readForegroundName,
+    emit: (status) => onAgentStatus?.(status),
+    isLive: () => !disposed,
+  });
+  /** OSC 7 cwds are applied only from this machine's own `file://` host. */
+  const osc7Tracker = createOsc7Tracker(
+    localHostnames,
+    (oscPath) => {
+      activeCwdSubdir = resolveOsc7Subdir(workPath, oscPath);
+    },
+    () => !disposed,
+  );
   let peerInboxSender = $state<string | null>(null);
   let peerInboxGeneration = $state(0);
   let peerInboxArrivedAt = $state(0);
@@ -983,10 +1025,7 @@
       return true;
     });
     created.parser.registerOscHandler(7, (payload) => {
-      const oscPath = parseOsc7Path(payload);
-      if (oscPath) {
-        activeCwdSubdir = resolveOsc7Subdir(workPath, oscPath);
-      }
+      osc7Tracker.onPayload(payload);
       return true;
     });
     created.parser.registerOscHandler(133, (payload) => {
@@ -1170,7 +1209,7 @@
     });
     created.parser.registerOscHandler(7501, (payload) => {
       const parsed = parseOsc7501(payload);
-      if (parsed) onAgentStatus?.(parsed.state === "clear" ? null : parsed);
+      if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
       return true;
     });
     created.onResize(({ cols, rows }) => {
@@ -1194,11 +1233,12 @@
       hasActiveSelection = created.hasSelection();
       selectToCopy.onSelectionChange();
     });
+    // Every OSC 52 write goes through the tab's consent gate: a local agent
+    // launcher's is copied, anything else (a shell that has `ssh`ed away, `cat`
+    // of a hostile file) asks once for this tab (spec 004 [T-04]).
     created.parser.registerOscHandler(52, (payload) => {
       const decoded = parseOsc52(payload);
-      if (decoded !== null) {
-        void copyAndFlash(decoded, "Copied via OSC 52", "Couldn't copy terminal OSC 52 payload.");
-      }
+      if (decoded !== null) void osc52Gate.write(decoded);
       return true;
     });
     term = created;
@@ -1574,7 +1614,8 @@
           spawning = status === "starting";
           if (spawning) {
             withdrawOffer();
-            onAgentStatus?.(null);
+            osc7501Origin.onStatus(null);
+            osc52Gate.discardHeld();
             devServerUrl = null;
             dismissedDevServerUrl = null;
             agentArtifactDir = null;
@@ -1582,7 +1623,7 @@
             stopAgentMeta = null;
           }
           exited = status === "exited";
-          if (exited) onAgentStatus?.(null);
+          if (exited) osc7501Origin.onStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
@@ -3133,6 +3174,18 @@
   {/if}
   {#if slowInput}
     <div role="status" class="shrink-0 text-meta text-warn px-3 py-1 truncate" title={slowInput}>{slowInput}</div>
+  {/if}
+  {#if osc52Asking}
+    <div
+      role="group"
+      aria-label="Clipboard write request"
+      data-testid="terminal-osc52-ask"
+      class="shrink-0 flex gap-2 items-center text-meta text-warn px-3 py-1"
+    >
+      <span class="flex-1 min-w-0 truncate">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
+      <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
+      <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
+    </div>
   {/if}
   {#if findOpen}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

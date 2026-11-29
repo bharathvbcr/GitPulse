@@ -778,6 +778,7 @@ pub fn run() {
             cmd_terminal_backend,
             cmd_terminal_context,
             cmd_terminal_listening_ports,
+            cmd_terminal_local_hostnames,
             cmd_terminal_sessions,
             cmd_terminal_transcript,
             cmd_terminal_attach,

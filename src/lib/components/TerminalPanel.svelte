@@ -144,6 +144,7 @@
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
+  import { oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -1342,7 +1343,8 @@
       nextKeys.every(
         (key) =>
           prevEffectiveAgentStatuses[key]?.state === next[key]?.state &&
-          prevEffectiveAgentStatuses[key]?.detail === next[key]?.detail,
+          prevEffectiveAgentStatuses[key]?.detail === next[key]?.detail &&
+          prevEffectiveAgentStatuses[key]?.local === next[key]?.local,
       )
     ) {
       return prevEffectiveAgentStatuses;
@@ -1590,30 +1592,6 @@
     };
   });
 
-  function oscStatusBadge(status: AgentOscStatus | null | undefined): { label: string; cls: string } | null {
-    if (!status) return null;
-    switch (status.state) {
-      case "working":
-        return { label: "Working", cls: "text-accent" };
-      case "blocked":
-        return { label: "Input", cls: "text-warn" };
-      case "done":
-        return { label: "Done", cls: "text-ok" };
-      case "error":
-        return { label: "Failed", cls: "text-danger" };
-      case "idle":
-        return { label: "Idle", cls: "text-textMuted" };
-      default:
-        return null;
-    }
-  }
-
-  function oscAttentionLabel(status: AgentOscStatus | null | undefined): string | null {
-    if (!status) return null;
-    if (status.state === "blocked") return "Needs input";
-    if (status.state === "error") return "Failed";
-    return null;
-  }
   // Reads the live limit, so raising it in Settings lets a waiting task
   // terminal open at once rather than when a session next closes.
   // Two bounds, each saying itself: live sessions (the user's limit, across
