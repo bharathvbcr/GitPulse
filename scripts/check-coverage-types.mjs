@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 152 contracts over
- * 403 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 153 contracts over
+ * 405 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -257,6 +257,10 @@ export const CONTRACTS = Object.freeze([
   { label: "word-diff", rustPath: rust("diff", "word_diff.rs"), tsPath: ts("diff", "wordDiff.ts"), structs: ["IntraLineDiff"] },
   { label: "conflict", rustPath: rust("diff", "conflict.rs"), tsPath: ts("diff", "conflict.ts"), structs: ["ConflictDocument", "ConflictChunk"] },
   { label: "conflict-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictSnapshot", "ConflictStage", "ConflictSaveRequest", "ConflictSaveOutcome"] },
+  // The trusted-folder settings pane. `refused` and `live` are what keep a
+  // folder that cannot be trusted, or one that was replaced, from reading as
+  // approved; a rename on either side would read as `undefined`.
+  { label: "trusted-folder", rustPath: rust("repository_trust", "folder.rs"), tsPath: ts("repos", "trustedFolders.ts"), structs: ["FolderPreview", "FolderListing"] },
   { label: "storage", rustPath: rust("storage", "mod.rs"), tsPath: ts("storage", "types.ts"), structs: ["StorageReport", "ScanStats"] },
   // The commit-graph census inside StorageReport. `unknown` and the nullable
   // facts are what keep "could not check" from rendering as "missing".
@@ -524,6 +528,9 @@ function normalizeRustType(type) {
   const map = /^(?:BTreeMap|HashMap|IndexMap)<String,(.*)>$/.exec(stripTypePath(compact));
   if (map) return `Record<string,${normalizeRustType(map[1])}>`;
   if (compact === "String" || compact === "&str" || compact === "str") return "string";
+  // serde writes a path as a JSON string (and refuses one that is not UTF-8),
+  // so `PathBuf` meets TypeScript's `string`.
+  if (stripTypePath(compact) === "PathBuf") return "string";
   if (compact === "bool") return "boolean";
   if (/^(?:u|i)(?:8|16|32|64|128|size)$/.test(compact) || /^(?:f32|f64)$/.test(compact)) {
     return "number";

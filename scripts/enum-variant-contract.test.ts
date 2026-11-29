@@ -48,10 +48,6 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   ["CoverageFormat", "the frontend renders `format` as an opaque label and never branches on it"],
   [
-    "GrantSource",
-    "which surface recorded a repository-trust grant, read only by `waylode-mcp trust --list`; it is a label in the trust store and no IPC command or frontend field carries it",
-  ],
-  [
     "ResumeReason",
     "why a pressure-relief freeze ended; it is written into the relief's last-action text, which the published status carries as a sentence, and no IPC command or file field carries the variant",
   ],

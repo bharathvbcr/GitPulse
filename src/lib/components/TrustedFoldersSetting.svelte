@@ -12,20 +12,20 @@
   import {
     TRUSTED_FOLDER_TRADE,
     folderSource,
-    type TrustedFolder,
-    type TrustedFolderPreview,
+    type FolderListing,
+    type FolderPreview,
   } from "../repos/trustedFolders";
 
   let { active = false }: { active?: boolean } = $props();
 
-  let folders = $state<TrustedFolder[]>([]);
+  let folders = $state<FolderListing[]>([]);
   let message = $state<string | null>(null);
   let failed = $state(false);
   let busy = $state(false);
 
   async function refresh() {
     try {
-      folders = await invoke<TrustedFolder[]>("cmd_list_trusted_folders");
+      folders = await invoke<FolderListing[]>("cmd_list_trusted_folders");
     } catch (cause) {
       failed = true;
       message = describeError(cause, "trusted folders");
@@ -44,7 +44,7 @@
     try {
       const picked = await invoke<string | null>("cmd_pick_folder");
       if (!picked) return;
-      const preview = await invoke<TrustedFolderPreview>("cmd_inspect_trusted_folder", { path: picked });
+      const preview = await invoke<FolderPreview>("cmd_inspect_trusted_folder", { path: picked });
       if (preview.refused) {
         failed = true;
         message = `${preview.path} cannot be a trusted folder: ${preview.refused}.`;
@@ -65,7 +65,7 @@
     }
   }
 
-  async function remove(folder: TrustedFolder) {
+  async function remove(folder: FolderListing) {
     if (busy) return;
     busy = true;
     failed = false;

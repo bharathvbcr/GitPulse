@@ -2,7 +2,7 @@
 // Mirrors `repository_trust::folder`.
 
 /** A folder as the backend would trust it, read before the person is asked. */
-export interface TrustedFolderPreview {
+export interface FolderPreview {
   /** The canonical folder. */
   path: string;
   /** Opaque snapshot returned to the grant unchanged. */
@@ -13,11 +13,13 @@ export interface TrustedFolderPreview {
   trusted: boolean;
 }
 
+/** How a folder was trusted: the desktop dialog, a terminal, or `--yes`. */
+export type GrantSource = "desktop" | "cli" | "cli_scripted";
+
 /** One trusted folder in the store. */
-export interface TrustedFolder {
+export interface FolderListing {
   folder: string;
-  /** `GrantSource`: "desktop", "cli" or "cli_scripted". */
-  granted_by: string;
+  granted_by: GrantSource;
   /** False when the directory at that path is no longer the one that was approved. */
   live: boolean;
 }

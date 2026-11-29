@@ -388,6 +388,17 @@ describe("wire-shape normalization", () => {
     expect(wrong?.get("c")?.type).not.toBe(rust?.get("c")?.type);
   });
 
+  it("reads a PathBuf as the string serde writes, qualified or not", () => {
+    const rust = structOf(
+      `pub struct P { pub a: PathBuf, pub b: std::path::PathBuf, pub c: Option<PathBuf>, pub d: Vec<PathBuf> }`,
+      "P",
+    );
+    expect(rust?.get("a")?.type).toBe("string");
+    expect(rust?.get("b")?.type).toBe("string");
+    expect(rust?.get("c")?.type).toBe("null|string");
+    expect(rust?.get("d")?.type).toBe("string[]");
+  });
+
   it("reads a string-keyed map as the Record its TypeScript twin declares, value type included", () => {
     const rust = structOf(
       `pub struct V {
