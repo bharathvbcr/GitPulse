@@ -312,6 +312,15 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     command
 }
 
+/// The command that runs a remote agent: [`command_for`], then the
+/// environment cleared to what ssh needs ([`ssh::confine_env`]), last, so no
+/// variable set or kept before it reaches the host through `SendEnv`.
+fn ssh_command(program: &str, path: Option<std::ffi::OsString>) -> Command {
+    let mut command = command_for(program, path);
+    ssh::confine_env(&mut command);
+    command
+}
+
 fn worktree_root(repo_path: &str) -> Result<PathBuf, String> {
     let dir =
         std::fs::canonicalize(repo_path).map_err(|_| "That folder does not exist.".to_string())?;
@@ -364,12 +373,11 @@ fn start(
                 ));
             }
             let (program, path) = resolve("ssh")?;
-            let mut command = command_for(&program, path);
+            let mut command = ssh_command(&program, path);
             command.args(ssh::ssh_args(
                 host,
                 &ssh::remote_command(&dir, "claude", &args),
             ));
-            ssh::confine_env(&mut command);
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
@@ -905,6 +913,29 @@ mod tests {
         assert!(claude_args(&request("   ", false)).is_err());
         let trimmed = claude_args(&request(" ask ", false)).unwrap();
         assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
+    }
+
+    #[test]
+    fn a_remote_agent_command_carries_only_the_kept_environment() {
+        let command = ssh_command("ssh", Some("/usr/bin:/bin".into()));
+        let envs: Vec<_> = command.get_envs().collect();
+        // Cleared last: no removal from command_for survives as an entry, and
+        // every value left is one ssh needs.
+        for (name, value) in &envs {
+            assert!(
+                value.is_some(),
+                "{name:?} is a leftover removal, so the clear did not run last"
+            );
+            let name = name.to_string_lossy();
+            assert!(
+                ssh::kept_env_names().any(|kept| kept == name),
+                "{name} reaches the ssh child"
+            );
+        }
+        assert!(envs
+            .iter()
+            .any(|(name, value)| *name == "PATH"
+                && value.map(|v| v == "/usr/bin:/bin") == Some(true)));
     }
 
     #[test]

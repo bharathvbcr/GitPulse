@@ -429,7 +429,38 @@ pub(crate) const SSH_ENV_KEEP: [&str; 10] = [
     "LC_CTYPE",
 ];
 
-/// Clears `command`'s environment down to [`SSH_ENV_KEEP`]. A value the
+/// What Windows' own `ssh.exe` needs besides [`SSH_ENV_KEEP`]: Winsock does
+/// not start without `SystemRoot`, the system `ssh_config` lives under
+/// `ProgramData`, the user's `.ssh` under `USERPROFILE`, and a `ProxyCommand`
+/// runs through `ComSpec`. None of them carries a secret.
+#[cfg(windows)]
+const PLATFORM_ENV_KEEP: &[&str] = &[
+    "SystemRoot",
+    "SystemDrive",
+    "windir",
+    "ComSpec",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "USERNAME",
+    "USERDOMAIN",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "ProgramFiles",
+];
+#[cfg(not(windows))]
+const PLATFORM_ENV_KEEP: &[&str] = &[];
+
+/// Every name an ssh child keeps on this platform.
+pub(crate) fn kept_env_names() -> impl Iterator<Item = &'static str> {
+    SSH_ENV_KEEP.iter().chain(PLATFORM_ENV_KEEP.iter()).copied()
+}
+
+/// Clears `command`'s environment down to [`kept_env_names`]. A value the
 /// command sets explicitly (the extended `PATH`) wins over the inherited one.
 /// Every Mavi ssh spawn calls this last, so nothing set before it survives.
 pub(crate) fn confine_env(command: &mut std::process::Command) {
@@ -438,7 +469,7 @@ pub(crate) fn confine_env(command: &mut std::process::Command) {
         .filter_map(|(name, value)| value.map(|v| (name.to_os_string(), v.to_os_string())))
         .collect();
     command.env_clear();
-    for name in SSH_ENV_KEEP {
+    for name in kept_env_names() {
         let value = explicit
             .get(std::ffi::OsStr::new(name))
             .cloned()
@@ -660,7 +691,10 @@ mod tests {
         assert!(text.lines().any(|l| l == "PATH=/usr/bin:/bin"), "{text}");
         assert!(!text.contains("do-not-send"), "{text}");
         for name in &names {
-            assert!(SSH_ENV_KEEP.contains(name), "{name} reached the ssh child");
+            assert!(
+                kept_env_names().any(|kept| kept == *name),
+                "{name} reached the ssh child"
+            );
         }
     }
 }
