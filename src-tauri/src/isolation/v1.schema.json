@@ -1,0 +1,355 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.local/protocols/isolation/v1.schema.json",
+  "title": "DevCouncil Isolation Tiers Contract v1",
+  "description": "Canonical wire contract for execution isolation postures, sandbox ownership, container runtimes, egress policy, enterprise posture floors, and hardened devcontainer evaluation. Owned by DevCouncil (backend/go_orchestrator/policy/isolation.go); consumed by Manvi (Go) and Waylode (Rust). Additive-only within v1.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "policy": {
+      "$ref": "#/$defs/isolationPolicy"
+    },
+    "effective": {
+      "$ref": "#/$defs/effectiveIsolation"
+    },
+    "enterprise_floor": {
+      "$ref": "#/$defs/enterprisePostureFloor"
+    },
+    "devcontainer_spec": {
+      "$ref": "#/$defs/devcontainerSpec"
+    },
+    "devcontainer_audit": {
+      "$ref": "#/$defs/devcontainerAudit"
+    }
+  },
+  "$defs": {
+    "isolationPosture": {
+      "type": "string",
+      "description": "Containment tier ordered strictly: native < contained < container.",
+      "enum": ["native", "contained", "container"]
+    },
+    "sandboxOwner": {
+      "type": "string",
+      "description": "Single active sandbox owner for a session/command. Outer OS sandboxes must never nest over provider-owned sandboxes.",
+      "enum": [
+        "none",
+        "provider_codex",
+        "provider_claude",
+        "provider_agy",
+        "waylode_seatbelt",
+        "waylode_bwrap",
+        "oci_container",
+        "apple_microvm",
+        "remote_container"
+      ]
+    },
+    "containerRuntimeKind": {
+      "type": "string",
+      "description": "Container runtime backend used when posture is container.",
+      "enum": [
+        "auto",
+        "docker",
+        "podman",
+        "kiri",
+        "orbstack",
+        "colima",
+        "rancher",
+        "apple_container",
+        "remote_ssh"
+      ]
+    },
+    "egressMode": {
+      "type": "string",
+      "description": "Network egress enforcement mode.",
+      "enum": ["open", "allowlist", "deny_all"]
+    },
+    "egressPolicy": {
+      "type": "object",
+      "required": ["mode", "deny_raw_ips"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/egressMode"
+        },
+        "allowed_domains": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Permitted hostnames or wildcard subdomains (e.g. *.github.com) when mode is allowlist."
+        },
+        "deny_raw_ips": {
+          "type": "boolean",
+          "description": "When true, raw IP literals and cloud metadata endpoints (e.g. 169.254.169.254) are blocked."
+        },
+        "inject_credential_origins": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Exact HTTPS origins where the host egress proxy may substitute placeholder tokens with real credentials."
+        }
+      }
+    },
+    "resourceLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memory_mib": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Memory ceiling in MiB (0 or absent means runtime default)."
+        },
+        "cpus": {
+          "type": "number",
+          "minimum": 0,
+          "description": "CPU quota in fractional cores (0 or absent means runtime default)."
+        },
+        "pids_limit": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum number of processes/threads (0 or absent means runtime default)."
+        }
+      }
+    },
+    "isolationPolicy": {
+      "type": "object",
+      "required": ["posture", "egress"],
+      "additionalProperties": false,
+      "properties": {
+        "posture": {
+          "$ref": "#/$defs/isolationPosture"
+        },
+        "runtime": {
+          "$ref": "#/$defs/containerRuntimeKind"
+        },
+        "egress": {
+          "$ref": "#/$defs/egressPolicy"
+        },
+        "limits": {
+          "$ref": "#/$defs/resourceLimits"
+        },
+        "deny_read": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "deny_write": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "writable_roots": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allow_devcontainer": {
+          "type": "boolean"
+        },
+        "break_glass_devcontainer": {
+          "type": "boolean"
+        }
+      }
+    },
+    "effectiveIsolation": {
+      "type": "object",
+      "required": ["owner", "posture", "egress_mode"],
+      "additionalProperties": false,
+      "properties": {
+        "owner": {
+          "$ref": "#/$defs/sandboxOwner"
+        },
+        "posture": {
+          "$ref": "#/$defs/isolationPosture"
+        },
+        "runtime": {
+          "$ref": "#/$defs/containerRuntimeKind"
+        },
+        "egress_mode": {
+          "$ref": "#/$defs/egressMode"
+        },
+        "limits": {
+          "$ref": "#/$defs/resourceLimits"
+        },
+        "degraded_reason": {
+          "type": "string",
+          "description": "Non-empty when effective isolation could not achieve the requested posture or fell back."
+        }
+      }
+    },
+    "enterprisePostureFloor": {
+      "type": "object",
+      "required": ["min_posture", "allow_break_glass_devcontainer"],
+      "additionalProperties": false,
+      "properties": {
+        "min_posture": {
+          "$ref": "#/$defs/isolationPosture"
+        },
+        "mandatory_deny_read": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allowed_domains_cap": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "allow_break_glass_devcontainer": {
+          "type": "boolean"
+        }
+      }
+    },
+    "floorViolation": {
+      "type": "object",
+      "required": ["field", "rule", "message"],
+      "additionalProperties": false,
+      "properties": {
+        "field": { "type": "string" },
+        "rule": { "type": "string" },
+        "message": { "type": "string" }
+      }
+    },
+    "devcontainerCommand": {
+      "description": "A devcontainer lifecycle command: shell string, argv array, or named parallel command map.",
+      "oneOf": [
+        { "type": "string" },
+        { "type": "array", "items": { "type": "string" } },
+        {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "array", "items": { "type": "string" } }
+            ]
+          }
+        }
+      ]
+    },
+    "devcontainerBuild": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dockerfile": { "type": "string" },
+        "context": { "type": "string" },
+        "args": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "target": { "type": "string" },
+        "options": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "devcontainerMount": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": { "type": "string" },
+            "source": { "type": "string" },
+            "target": { "type": "string" },
+            "readonly": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "devcontainerSpec": {
+      "type": "object",
+      "description": "Parsed .devcontainer/devcontainer.json subset evaluated by EvaluateDevcontainer.",
+      "properties": {
+        "name": { "type": "string" },
+        "image": { "type": "string" },
+        "build": { "$ref": "#/$defs/devcontainerBuild" },
+        "dockerFile": { "type": "string" },
+        "context": { "type": "string" },
+        "features": { "type": "object" },
+        "remoteEnv": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "containerEnv": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "remoteUser": { "type": "string" },
+        "containerUser": { "type": "string" },
+        "workspaceFolder": { "type": "string" },
+        "workspaceMount": { "type": "string" },
+        "forwardPorts": { "type": "array" },
+        "postCreateCommand": { "$ref": "#/$defs/devcontainerCommand" },
+        "initializeCommand": { "$ref": "#/$defs/devcontainerCommand" },
+        "onCreateCommand": { "$ref": "#/$defs/devcontainerCommand" },
+        "updateContentCommand": { "$ref": "#/$defs/devcontainerCommand" },
+        "postStartCommand": { "$ref": "#/$defs/devcontainerCommand" },
+        "postAttachCommand": { "$ref": "#/$defs/devcontainerCommand" },
+        "privileged": { "type": "boolean" },
+        "capAdd": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "securityOpt": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "runArgs": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "mounts": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/devcontainerMount" }
+        },
+        "dockerComposeFile": {
+          "oneOf": [
+            { "type": "string" },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        },
+        "service": { "type": "string" },
+        "customizations": { "type": "object" }
+      }
+    },
+    "devcontainerVerdict": {
+      "type": "string",
+      "enum": ["allow", "warn", "block"]
+    },
+    "devcontainerFinding": {
+      "type": "object",
+      "required": ["rule", "severity", "field", "detail"],
+      "additionalProperties": false,
+      "properties": {
+        "rule": { "type": "string" },
+        "severity": { "type": "string", "enum": ["hard", "soft", "warn"] },
+        "field": { "type": "string" },
+        "detail": { "type": "string" }
+      }
+    },
+    "devcontainerAudit": {
+      "type": "object",
+      "required": ["allowed", "verdict", "strict"],
+      "additionalProperties": false,
+      "properties": {
+        "allowed": { "type": "boolean" },
+        "verdict": { "$ref": "#/$defs/devcontainerVerdict" },
+        "strict": { "type": "boolean" },
+        "admitted_fields": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "blocked_reasons": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "warnings": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "findings": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/devcontainerFinding" }
+        }
+      }
+    }
+  }
+}

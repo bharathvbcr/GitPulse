@@ -210,6 +210,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "ScanDepth",
     "argument to `cmd_list_worktrees`; callers pass `\"listing\"`, `\"dirty\"` or `\"full\"` inline with no named type",
   ],
+  [
+    "MountSpec",
+    "internal untagged JSONC parser enum in `isolation/devcontainer.rs` (`Str` / `Obj`); never crosses IPC",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

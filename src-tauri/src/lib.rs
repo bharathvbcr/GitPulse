@@ -39,6 +39,7 @@ pub mod idle_trim;
 pub mod ingest;
 pub mod insights;
 pub mod ipc_error;
+pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
@@ -924,6 +925,13 @@ pub fn run() {
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            cmd_isolation_probe_backends,
+            cmd_isolation_audit_devcontainer,
+            cmd_isolation_get_policy,
+            cmd_isolation_set_policy,
+            cmd_isolation_enforce_floor,
+            cmd_isolation_reconcile_lanes,
+            cmd_isolation_egress_log,
         ])
         .build(context())
         .expect("error while building Waylode")

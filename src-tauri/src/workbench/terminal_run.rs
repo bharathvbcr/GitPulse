@@ -391,6 +391,17 @@ fn start<R: tauri::Runtime>(
             launch: options,
         },
     )?;
+    let isolation_policy = crate::commands::effective_isolation_policy()
+        .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    let (args, isolation) = terminal_command::apply_isolation_posture(
+        Some(&source.provider),
+        Some(&source.permission_mode),
+        std::path::Path::new(&source.cwd),
+        &isolation_policy,
+        Some(args),
+    )
+    .map_err(|message| WorkbenchError::new("isolation_error", message))?;
+    let args = args.unwrap_or_default();
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| WorkbenchError::new("clock_error", e.to_string()))?
@@ -415,7 +426,7 @@ fn start<R: tauri::Runtime>(
         owner,
         _brief: Some(brief),
     });
-    terminal::spawn_tracked_session(
+    terminal::spawn_tracked_session_isolated(
         app,
         terminals,
         &source.cwd,
@@ -425,6 +436,7 @@ fn start<R: tauri::Runtime>(
         args,
         output,
         observer,
+        isolation,
     )
     .map_err(|e| WorkbenchError::new("launch_error", e.into_message()))
 }

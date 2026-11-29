@@ -101,6 +101,16 @@ pub async fn cmd_terminal_spawn(
                 return Err(CommandError::plain(message));
             }
         };
+        let isolation_policy = crate::commands::effective_isolation_policy()
+            .map_err(CommandError::plain)?;
+        let (args, isolation) = crate::workbench::terminal_command::apply_isolation_posture(
+            program.as_deref(),
+            permission_mode.as_deref(),
+            &checkout_for_resume,
+            &isolation_policy,
+            args,
+        )
+        .map_err(CommandError::plain)?;
         let native_id = if is_fork {
             session_id
         } else {
@@ -108,7 +118,7 @@ pub async fn cmd_terminal_spawn(
         };
         // The spawn owner records the session in the ledger; these are the
         // facts only this command knows.
-        let spawned = match crate::terminal::spawn_session_recorded(
+        let spawned = match crate::terminal::spawn_session_recorded_isolated(
             &app,
             &state,
             &repo_path,
@@ -124,6 +134,7 @@ pub async fn cmd_terminal_spawn(
                 mode: permission_mode,
                 reopen_row_id: reopen_row_id.clone(),
             },
+            isolation,
         ) {
             Ok(spawned) => spawned,
             Err(error) => {
