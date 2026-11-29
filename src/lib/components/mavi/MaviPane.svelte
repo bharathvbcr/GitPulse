@@ -791,6 +791,7 @@
             onDropPaths={(paths) => attachPathsToThread(record.key, paths)}
             onDropFiles={(files) => attachBrowserFilesToThread(record.key, files)}
             mode={record.mode as MaviModeId}
+            remote={record.target.kind === "ssh"}
             onChangeMode={(next, ack) => maviStore.setMode(record.key, next, ack)}
             sendKey={maviPrefs.sendKey}
             textSize={maviPrefs.textSize}
@@ -817,6 +818,7 @@
                   mode={record.mode as MaviModeId}
                   place="above"
                   requireBypassAck={false}
+                  remote={record.target.kind === "ssh"}
                   disabled={moving || resuming}
                   testId="mavi-moved-mode-pill"
                   onSelect={(next) => {
@@ -828,7 +830,7 @@
                   }}
                 />
                 <button class="gp-btn" onclick={showTerminalTab}><SquareTerminal size={12} aria-hidden="true" /> Show the tab</button>
-                {#if record.mode === "bypass"}
+                {#if record.mode === "bypass" && record.target.kind !== "ssh"}
                   <Checkbox label="Bypass: run everything without asking" checked={resumeAck} onchange={(next) => (resumeAck = next)} />
                 {/if}
                 <button class="gp-btn" data-variant="primary" disabled={moving || (record.mode === "bypass" && !resumeAck)} onclick={bringBack}>
@@ -849,6 +851,7 @@
                   mode={record.mode as MaviModeId}
                   place="above"
                   requireBypassAck={false}
+                  remote={record.target.kind === "ssh"}
                   disabled={moving || resuming}
                   testId="mavi-resume-mode-pill"
                   onSelect={(next) => {
@@ -859,7 +862,7 @@
                     });
                   }}
                 />
-                {#if record.mode === "bypass"}
+                {#if record.mode === "bypass" && record.target.kind !== "ssh"}
                   <Checkbox
                     label="Bypass: run everything without asking"
                     checked={resumeAck}

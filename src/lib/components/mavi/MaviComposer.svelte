@@ -51,6 +51,7 @@
     onDropPaths,
     onDropFiles,
     mode = "ask",
+    remote = false,
     onChangeMode,
     placeholder = "Ask for a change… / commands · @ files · & agents",
     sendKey = "enter",
@@ -82,6 +83,8 @@
     onDropPaths?: (paths: readonly string[]) => Promise<void>;
     onDropFiles?: (files: FileList | readonly File[]) => Promise<void>;
     mode?: MaviModeId;
+    /** The thread runs over ssh, so the mode pill offers only the remote modes. */
+    remote?: boolean;
     onChangeMode?: (mode: MaviModeId, acknowledged: boolean) => Promise<void>;
     placeholder?: string;
     sendKey?: "enter" | "mod_enter";
@@ -643,6 +646,7 @@
               {mode}
               place="above"
               requireBypassAck={true}
+              {remote}
               {disabled}
               busy={changingMode}
               testId="mavi-composer-mode-pill"
