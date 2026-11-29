@@ -65,7 +65,7 @@ So that Waylode does not poll GitHub, re-index or sweep on my behalf.
 - **Scenario 2: DevMap live refresh is skipped with a reason**
   - **Given** `bg:devmap-live-refresh` is disabled
   - **When** the watcher asks `cmd_devmap_maybe_refresh`
-  - **Then** the answer is the `skip_disabled` decision and no build starts. Manual builds and worktree seeding are unaffected (this id covers only the watcher-driven path).
+  - **Then** the answer is the `skip_disabled` decision and no build starts. Two answers come first because they start nothing: a build that finished is still handed back, and one still running answers `skip_building`, so a build running when the switch flips is not stranded. Manual builds, activation and worktree seeding are unaffected (this id covers only the watcher-driven path).
 - **Scenario 3: Agents can see what is off**
   - **Given** any disabled ids
   - **When** an agent calls `waylode_status`

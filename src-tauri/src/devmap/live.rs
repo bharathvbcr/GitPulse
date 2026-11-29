@@ -2013,7 +2013,8 @@ mod tests {
     }
 
     /// A watcher tick with the feature off answers `skip_disabled` before any
-    /// probe, claim or build, and says why.
+    /// probe or build (after the build-claim check, which finds this path
+    /// idle), and says why.
     #[test]
     fn a_disabled_live_refresh_refuses_a_watcher_tick_without_probing() {
         let path = "/gitpulse-test/live-refresh-disabled";

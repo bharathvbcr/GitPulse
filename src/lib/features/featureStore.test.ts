@@ -101,6 +101,25 @@ describe("featureStore", () => {
     expect(get(store).disabled).toEqual(["view:mavi"]);
   });
 
+  it("keeps both of two quick toggles made before the first answer", async () => {
+    let finishFirst!: (view: FeaturesView) => void;
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(answer({ disabled: [] }))
+      .mockImplementationOnce(() => new Promise<FeaturesView>((resolve) => (finishFirst = resolve)))
+      .mockImplementationOnce(async (_cmd: string, args: { disabled: string[] }) => answer({ disabled: args.disabled }));
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+    await store.load();
+    const first = store.setFeature("view:mavi", false);
+    const second = store.setFeature("bg:ci-watch", false);
+    await Promise.resolve();
+    finishFirst(answer({ disabled: ["view:mavi"] }));
+    expect(await first).toBe(true);
+    expect(await second).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi", "bg:ci-watch"] });
+    expect(get(store).disabled).toEqual(["view:mavi", "bg:ci-watch"]);
+  });
+
   it("surfaces a refused save and keeps the old set", async () => {
     const invoke = vi
       .fn()

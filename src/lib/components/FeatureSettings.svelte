@@ -7,7 +7,7 @@
     PINNED_SURFACES,
     type FeatureKind,
   } from "../features/catalog";
-  import { isFeatureDisabled, withFeatureState } from "../features/clamp";
+  import { isFeatureDisabled } from "../features/clamp";
 
   /**
    * One group of Settings → Features. Turning a feature off closes every door
@@ -53,7 +53,7 @@
     if (saving) return;
     saving = true;
     try {
-      await featureStore.save(withFeatureState(features.disabled, id, on));
+      await featureStore.setFeature(id, on);
     } finally {
       saving = false;
     }
@@ -65,7 +65,7 @@
 
 {#if features.unreadable}
   <p class="text-micro text-warning" role="alert">
-    The features block in tools.json could not be read, so everything is on and changes are
+    The features block in tools.json couldn't be read, so everything is on and changes are
     refused until it is fixed or removed.{features.error ? ` ${features.error}` : ""}
   </p>
 {:else if features.error}

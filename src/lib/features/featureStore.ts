@@ -1,7 +1,7 @@
 import { writable, get, type Readable } from "svelte/store";
 import { invoke as defaultInvoke } from "../ipc/invoke";
 import { browserStorage, type StorageLike } from "../repos/persist";
-import { reconcileDisabled, unknownDisabled } from "./clamp";
+import { reconcileDisabled, unknownDisabled, withFeatureState } from "./clamp";
 
 /** Last-known copy for the first synchronous render; Rust stays the owner. */
 export const FEATURES_CACHE_KEY = "waylode_features_cache_v1";
@@ -53,6 +53,11 @@ export interface FeatureStore extends Readable<FeatureState> {
   load(): Promise<void>;
   /** Writes the user's disabled set; resolves false when it was refused. */
   save(disabled: readonly string[]): Promise<boolean>;
+  /**
+   * Turns one feature on or off against the set as it stands when the write
+   * runs, so quick toggles in different panes never drop one another.
+   */
+  setFeature(id: string, on: boolean): Promise<boolean>;
 }
 
 export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
@@ -105,7 +110,12 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
           state.update((current) => ({ ...current, error: message(error) }));
         }
       }),
-    save: (disabled) => serial(async () => {
+    save: (disabled) => serial(() => saveNow(() => disabled)),
+    setFeature: (id, on) =>
+      serial(() => saveNow((current) => withFeatureState(current, id, on))),
+  };
+
+  async function saveNow(pick: (current: readonly string[]) => readonly string[]): Promise<boolean> {
       const current = get(state);
       if (!current.loaded) {
         // The state is only the cached copy, which lacks the ids this build
@@ -123,7 +133,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
         }));
         return false;
       }
-      const next = [...reconcileDisabled(disabled), ...current.unknown];
+      const next = [...reconcileDisabled(pick(current.disabled)), ...current.unknown];
       try {
         adopt(await invoke<FeaturesView>("cmd_features_save", { disabled: next }));
         return true;
@@ -131,8 +141,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
         state.update((s) => ({ ...s, error: message(error) }));
         return false;
       }
-    }),
-  };
+  }
 }
 
 export const featureStore: FeatureStore = createFeatureStore();

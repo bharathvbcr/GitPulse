@@ -85,14 +85,6 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     return false;
   }
 
-  /** History → Diff is off. Asks only; telling the user is the caller's choice. */
-  function diffDoorOff(): boolean {
-    const off = disabledNow();
-    if (viewDisabled("history", off)) return true;
-    const diff = resolveSection("history", "diff");
-    return diff !== null && sectionOff("history", diff, off);
-  }
-
   const diffSelection = createDiffSelection({
     invoke: invokeFn,
     activeSession: deps.activeSession,
@@ -101,6 +93,10 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   });
 
   function selectFileDiff(filePath: string, isStaged: boolean = false): Promise<void> {
+    // Every caller (the sidebar's file list, the diff pane itself, the refetch
+    // after a mutation, which runs only while History → Diff is on screen)
+    // shows the diff in History; with that door closed a click would show nothing.
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath, ignoreWhitespace) =>
         invoke<DiffPayload>("cmd_get_file_diff", {
@@ -113,9 +109,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       commitId: null,
       isStaged,
       kind: "file",
-      // A file diff also feeds the panes it was picked from, so it is read
-      // either way; only the jump to History waits for the door.
-      history: diffDoorOff() ? "never" : "unlessNavigated",
+      history: "unlessNavigated",
       worktree: true,
     });
   }

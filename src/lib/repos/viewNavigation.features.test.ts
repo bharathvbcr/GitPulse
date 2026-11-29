@@ -80,12 +80,13 @@ describe("view navigation refuses closed doors", () => {
     expect(refuse).toHaveBeenCalledWith("History → Diff");
   });
 
-  it("still reads a file diff where it is, without switching, when History → Diff is off", async () => {
-    const { nav, refuse, invoke, patches } = setup(["section:history:diff"]);
+  it("refuses a file diff (the sidebar's file list) with the notice when History → Diff is off", async () => {
+    const { nav, refuse, invoke, applied } = setup(["section:history:diff"]);
     await nav.selectFileDiff("a.ts");
-    expect(invoke.mock.calls.some(([cmd, args]) => cmd === "cmd_get_file_diff" && (args as { filePath?: string }).filePath === "a.ts")).toBe(true);
-    expect(patches().some((patch) => patch.activeTab === "history")).toBe(false);
-    expect(refuse).not.toHaveBeenCalled();
+    // Every caller shows the diff in History, so reading it would show nothing.
+    expect(invoke).not.toHaveBeenCalled();
+    expect(applied).toEqual([]);
+    expect(refuse).toHaveBeenCalledWith("History → Diff");
   });
 
   it("still switches to History for a file diff when it is on", async () => {
