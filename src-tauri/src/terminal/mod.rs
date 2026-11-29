@@ -4665,7 +4665,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let mut deliver = |data: &[u8], failure: &mut Option<String>| {
                 let n = data.len();
                 thread_message_stats.record(n);
-                let stall = if hidden.load(Ordering::Relaxed) {
+                let is_hidden = hidden.load(Ordering::Relaxed);
+                let stall = if is_hidden {
                     Duration::from_millis(
                         output_stall_ms
                             .load(Ordering::Acquire)
@@ -4682,7 +4683,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 kept.push(data);
-                let delivery = output_flow.reserve(n, stall).map(|route| {
+                // A hidden session's allowance is its own: a past stall does
+                // not cut it to `RELAPSE_STALL`, which is the visible view's.
+                let reserved = if is_hidden {
+                    output_flow.reserve_unclamped(n, stall)
+                } else {
+                    output_flow.reserve(n, stall)
+                };
+                let delivery = reserved.map(|route| {
                     let resumed = match route {
                         // Detached: the page that would paint this is gone.
                         // The process keeps running; the bytes are kept in

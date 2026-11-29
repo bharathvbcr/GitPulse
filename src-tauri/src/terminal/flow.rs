@@ -28,6 +28,10 @@ const RESUME_AT: usize = OUTPUT_WINDOW / 2;
 /// throttled window acknowledges in bursts; giving it the full stall timeout
 /// on every window would block the process that long, over and over.
 pub(super) const RELAPSE_STALL: Duration = Duration::from_secs(2);
+/// How long a view that lagged must go without stalling again before it is
+/// waited for the full stall timeout once more. A view that has since repaid a
+/// whole window of what it was sent is forgiven sooner (see `acknowledge`).
+pub(super) const LAGGED_COOLDOWN: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct State {
     pending: usize,
@@ -35,8 +39,13 @@ struct State {
     detached: bool,
     /// The view stopped acknowledging; chunks are dropped until it catches up.
     shedding: bool,
-    /// This view has shed before; it is waited for `RELAPSE_STALL` at most.
+    /// This view has shed before; it is waited for `RELAPSE_STALL` at most,
+    /// until it has been healthy for a while (see [`State::recover`]).
     lagged: bool,
+    /// When the view last stalled, while `lagged`.
+    lagged_at: Option<Instant>,
+    /// Credit the view repaid while delivering normally since it last stalled.
+    repaid_since_lag: usize,
     /// Credit for chunks whose emit failed. A view may or may not have got
     /// one, so an acknowledgement for it is accepted if it ever comes, but it
     /// is not counted as outstanding: a view that never got it would never
@@ -48,6 +57,23 @@ struct State {
     /// accepted, never counted against the new window, and one that never
     /// comes costs nothing. Bounded by the window, like `uncertain`.
     stale: usize,
+}
+
+impl State {
+    /// The view stalled just now.
+    fn lag(&mut self) {
+        self.lagged = true;
+        self.lagged_at = Some(Instant::now());
+        self.repaid_since_lag = 0;
+    }
+
+    /// The view is waited for the full stall timeout again: a new view, or one
+    /// that has been healthy since it lagged.
+    fn recover(&mut self) {
+        self.lagged = false;
+        self.lagged_at = None;
+        self.repaid_since_lag = 0;
+    }
 }
 
 /// What the reader does with a chunk it has read.
@@ -64,10 +90,21 @@ pub(super) enum Route {
     /// have the program repaint what was dropped.
     Resume,
 }
-#[derive(Default)]
 pub(super) struct OutputFlow {
     state: Mutex<State>,
     changed: Condvar,
+    /// `LAGGED_COOLDOWN`, a field so a test need not wait ten seconds.
+    cooldown: Duration,
+}
+
+impl Default for OutputFlow {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            changed: Condvar::default(),
+            cooldown: LAGGED_COOLDOWN,
+        }
+    }
 }
 impl OutputFlow {
     /// The counters, as a panic under the lock left them. Every update is a
@@ -79,12 +116,37 @@ impl OutputFlow {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
+    /// Reserves for a view that is being watched: one that has lagged is
+    /// waited for `RELAPSE_STALL` at most.
     pub(super) fn reserve(&self, bytes: usize, timeout: Duration) -> Result<Route, String> {
+        self.reserve_with(bytes, timeout, true)
+    }
+
+    /// Reserves for a view nobody is looking at, whose `timeout` is already
+    /// its own, longer allowance: a past stall does not shorten it. Waiting
+    /// less for a hidden tab only drops its output and repaints it sooner.
+    pub(super) fn reserve_unclamped(
+        &self,
+        bytes: usize,
+        timeout: Duration,
+    ) -> Result<Route, String> {
+        self.reserve_with(bytes, timeout, false)
+    }
+
+    fn reserve_with(&self, bytes: usize, timeout: Duration, clamp: bool) -> Result<Route, String> {
         if bytes > OUTPUT_WINDOW {
             return Err("Terminal output chunk exceeds window".into());
         }
         let mut state = self.lock();
-        let timeout = if state.lagged {
+        if state.lagged
+            && !state.shedding
+            && state
+                .lagged_at
+                .is_some_and(|at| at.elapsed() >= self.cooldown)
+        {
+            state.recover();
+        }
+        let timeout = if state.lagged && clamp {
             timeout.min(RELAPSE_STALL)
         } else {
             timeout
@@ -102,7 +164,7 @@ impl OutputFlow {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 state.shedding = true;
-                state.lagged = true;
+                state.lag();
                 return Ok(Route::Shed { began: true });
             }
             state = self
@@ -126,7 +188,7 @@ impl OutputFlow {
         let mut state = self.lock();
         state.detached = true;
         state.shedding = false;
-        state.lagged = false;
+        state.recover();
         state.pending = 0;
         state.uncertain = 0;
         state.stale = 0;
@@ -143,7 +205,7 @@ impl OutputFlow {
         state.stale = (state.stale + state.pending + state.uncertain).min(OUTPUT_WINDOW);
         state.detached = true;
         state.shedding = false;
-        state.lagged = false;
+        state.recover();
         state.pending = 0;
         state.uncertain = 0;
         self.changed.notify_all();
@@ -156,7 +218,7 @@ impl OutputFlow {
         if was {
             state.detached = false;
             state.shedding = false;
-            state.lagged = false;
+            state.recover();
             state.pending = 0;
             state.uncertain = 0;
             self.changed.notify_all();
@@ -187,7 +249,7 @@ impl OutputFlow {
             return false;
         }
         state.shedding = true;
-        state.lagged = true;
+        state.lag();
         true
     }
     #[cfg(test)]
@@ -207,6 +269,14 @@ impl OutputFlow {
         let from_pending = (bytes - from_uncertain).min(state.pending);
         state.pending -= from_pending;
         state.stale -= bytes - from_uncertain - from_pending;
+        // A view that has repaid a whole window while being delivered to
+        // normally is keeping up: it is no longer held to `RELAPSE_STALL`.
+        if state.lagged && !state.shedding {
+            state.repaid_since_lag = state.repaid_since_lag.saturating_add(from_pending);
+            if state.repaid_since_lag >= OUTPUT_WINDOW {
+                state.recover();
+            }
+        }
         self.changed.notify_all();
         Ok(())
     }
@@ -467,6 +537,114 @@ mod tests {
         assert_eq!(
             flow.reserve(1, Duration::from_millis(50)).unwrap(),
             Route::Shed { began: true }
+        );
+    }
+
+    fn lagged(flow: &OutputFlow) -> bool {
+        flow.state.lock().unwrap().lagged
+    }
+
+    /// A view that shed once and then resumed, with its window full again:
+    /// the state a relapse test needs.
+    fn lagged_and_resumed(flow: &OutputFlow) {
+        flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap();
+        assert_eq!(
+            flow.reserve(1, Duration::ZERO).unwrap(),
+            Route::Shed { began: true }
+        );
+        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        assert_eq!(
+            flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap(),
+            Route::Resume
+        );
+        assert!(lagged(flow));
+    }
+
+    /// The defect: `lagged` was cleared only by detach, abandon or attach, so
+    /// one shed held a view to a 2 s stall tolerance for as long as it lived,
+    /// however healthy it had been since. Repaying a whole window while being
+    /// delivered to normally is that health; half a window is not.
+    #[test]
+    fn a_view_that_repays_a_whole_window_after_lagging_is_forgiven() {
+        let flow = OutputFlow::default();
+        lagged_and_resumed(&flow);
+        let chunk = OUTPUT_WINDOW / 8;
+        // The resumed window's own credit (a full window) is repaid first, in
+        // chunks; the view is healthy from the first, but not yet for a window.
+        for _ in 0..4 {
+            flow.acknowledge(chunk).unwrap();
+        }
+        assert!(lagged(&flow), "half a window is not enough");
+        for _ in 0..3 {
+            flow.acknowledge(chunk).unwrap();
+        }
+        assert!(lagged(&flow), "one chunk short");
+        flow.acknowledge(chunk).unwrap();
+        assert!(!lagged(&flow), "a whole window repaid");
+        // Forgiven: the next stall begins from the full allowance.
+        assert_eq!(
+            flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap(),
+            Route::Deliver
+        );
+    }
+
+    /// Credit repaid while the view was still shedding is the catch-up, not
+    /// health: it must not forgive a view that has not yet resumed.
+    #[test]
+    fn repaying_while_shedding_does_not_forgive() {
+        let flow = OutputFlow::default();
+        flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap();
+        flow.reserve(1, Duration::ZERO).unwrap();
+        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        assert!(flow.is_shedding() && lagged(&flow));
+    }
+
+    /// Ten seconds without a stall (here, a short cooldown) forgives too, for
+    /// a view that stays idle and so repays little. Not while shedding.
+    #[test]
+    fn a_view_that_has_not_stalled_for_the_cooldown_is_forgiven() {
+        let flow = OutputFlow {
+            cooldown: Duration::from_millis(40),
+            ..OutputFlow::default()
+        };
+        flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap();
+        flow.reserve(1, Duration::ZERO).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        // Still shedding: nothing was repaid, so nothing is forgiven.
+        assert_eq!(
+            flow.reserve(1, Duration::ZERO).unwrap(),
+            Route::Shed { began: false }
+        );
+        assert!(lagged(&flow));
+        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        assert_eq!(flow.reserve(100, Duration::ZERO).unwrap(), Route::Resume);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(flow.reserve(100, Duration::ZERO).unwrap(), Route::Deliver);
+        assert!(!lagged(&flow));
+    }
+
+    /// The defect: the clamp was applied to a hidden session too, so a hidden
+    /// tab that had once shed was waited 2 s, not its own (minutes-long)
+    /// allowance, and shed and repainted again on every throttled window. The
+    /// credit comes back at 2.4 s, after the clamp would have given up.
+    #[test]
+    fn a_hidden_session_that_lagged_keeps_its_own_allowance() {
+        let flow = Arc::new(OutputFlow::default());
+        lagged_and_resumed(&flow);
+        let worker = flow.clone();
+        let started = std::time::Instant::now();
+        let reader = std::thread::spawn(move || {
+            worker
+                .reserve_unclamped(1, Duration::from_secs(30))
+                .unwrap()
+        });
+        std::thread::sleep(super::RELAPSE_STALL + Duration::from_millis(400));
+        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        assert_eq!(
+            reader.join().unwrap(),
+            Route::Deliver,
+            "shed after {:?}",
+            started.elapsed()
         );
     }
 
