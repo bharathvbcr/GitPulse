@@ -192,6 +192,8 @@ export interface Osc52Gate {
  * - A local launcher's write is copied; a denied tab's is dropped.
  * - Otherwise the write is held and the question opens. While it is open only
  *   the latest held write is kept, so a burst never queues clipboard writes.
+ * - At most one foreground read is in flight; writes that arrive meanwhile
+ *   replace the waiting one.
  * - The answer is remembered for this tab (a restart in the same tab keeps it)
  *   and an "allow" copies the held write.
  *
@@ -202,27 +204,40 @@ export interface Osc52Gate {
 export function createOsc52Gate(deps: Osc52GateDeps): Osc52Gate {
   let state = newOsc52TabState();
   let held: string | null = null;
+  /** The newest write waiting for the foreground read in flight. */
+  let latest: string | null = null;
+  let reading = false;
   return {
     get asking() {
       return held !== null;
     },
     async write(text: string): Promise<void> {
+      // One foreground read at a time: a burst (`cat` of a file full of OSC 52)
+      // replaces the waiting write instead of starting a read per sequence,
+      // and the newest write is the one decided.
+      latest = text;
+      if (reading) return;
+      reading = true;
       let foreground: string | null = null;
       try {
         foreground = await deps.readForeground();
       } catch {
         foreground = null;
+      } finally {
+        reading = false;
       }
-      if (!deps.isLive()) return;
+      const newest = latest;
+      latest = null;
+      if (newest === null || !deps.isLive()) return;
       const out = osc52WriteDecision(state, foreground);
       state = out.state;
       if (out.decision === "allow") {
-        deps.copy(text);
+        deps.copy(newest);
         return;
       }
       if (out.decision === "deny") return;
       const opening = held === null;
-      held = text;
+      held = newest;
       if (opening) deps.onAskChange(true);
     },
     answer(answer: Osc52Answer): void {

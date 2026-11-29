@@ -326,6 +326,27 @@ describe("createOsc52Gate", () => {
     expect(copied).toEqual(["from claude"]);
   });
 
+  it("reads the foreground once for a burst of writes and decides the newest", async () => {
+    let release: (fg: string | null) => void = () => {};
+    const reads = vi.fn(() => new Promise<string | null>((resolve) => (release = resolve)));
+    const copied: string[] = [];
+    const asks: boolean[] = [];
+    const g = createOsc52Gate({ readForeground: reads, copy: (t) => copied.push(t), onAskChange: (a) => asks.push(a), isLive: () => true });
+    const writes = ["one", "two", "three", "four", "five"].map((t) => g.write(t));
+    expect(reads).toHaveBeenCalledTimes(1);
+    release("ssh");
+    await Promise.all(writes);
+    expect(asks).toEqual([true]);
+    g.answer("allow");
+    expect(copied).toEqual(["five"]);
+    // The next write after the burst starts a fresh read.
+    const next = g.write("six");
+    expect(reads).toHaveBeenCalledTimes(2);
+    release("ssh");
+    await next;
+    expect(copied).toEqual(["five", "six"]);
+  });
+
   it("ignores an answer when no question is open", () => {
     const { g, copied, asks } = gate(["ssh"]);
     g.answer("allow");
