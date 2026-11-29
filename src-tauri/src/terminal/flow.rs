@@ -118,24 +118,11 @@ impl OutputFlow {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    /// Reserves for a view that is being watched: one that has lagged is
-    /// waited for `RELAPSE_STALL` at most.
+    /// Reserves credit for a chunk. A view that has lagged is waited for
+    /// `RELAPSE_STALL` at most, hidden or not: a hidden session's own
+    /// allowance is already minutes long, and waiting that long on every
+    /// window blocks the program on a full tty.
     pub(super) fn reserve(&self, bytes: usize, timeout: Duration) -> Result<Route, String> {
-        self.reserve_with(bytes, timeout, true)
-    }
-
-    /// Reserves for a view nobody is looking at, whose `timeout` is already
-    /// its own, longer allowance: a past stall does not shorten it. Waiting
-    /// less for a hidden tab only drops its output and repaints it sooner.
-    pub(super) fn reserve_unclamped(
-        &self,
-        bytes: usize,
-        timeout: Duration,
-    ) -> Result<Route, String> {
-        self.reserve_with(bytes, timeout, false)
-    }
-
-    fn reserve_with(&self, bytes: usize, timeout: Duration, clamp: bool) -> Result<Route, String> {
         if bytes > OUTPUT_WINDOW {
             return Err("Terminal output chunk exceeds window".into());
         }
@@ -148,7 +135,7 @@ impl OutputFlow {
         {
             state.recover();
         }
-        let timeout = if state.lagged && clamp {
+        let timeout = if state.lagged {
             timeout.min(RELAPSE_STALL)
         } else {
             timeout
@@ -669,28 +656,24 @@ mod tests {
         );
     }
 
-    /// The defect: the clamp was applied to a hidden session too, so a hidden
-    /// tab that had once shed was waited 2 s, not its own (minutes-long)
-    /// allowance, and shed and repainted again on every throttled window. The
-    /// credit comes back at 2.4 s, after the clamp would have given up.
+    /// The hidden allowance (120 s) is its own, but after a lag it is clamped
+    /// like any view's: unclamped, a hidden session on a full tty blocks the
+    /// program for the whole allowance on every window the web view fails to
+    /// acknowledge.
     #[test]
-    fn a_hidden_session_that_lagged_keeps_its_own_allowance() {
-        let flow = Arc::new(OutputFlow::default());
+    fn a_hidden_session_that_lagged_is_clamped_to_the_relapse_stall() {
+        let flow = OutputFlow::default();
         lagged_and_resumed(&flow);
-        let worker = flow.clone();
         let started = std::time::Instant::now();
-        let reader = std::thread::spawn(move || {
-            worker
-                .reserve_unclamped(1, Duration::from_secs(30))
-                .unwrap()
-        });
-        std::thread::sleep(super::RELAPSE_STALL + Duration::from_millis(400));
-        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        // The hidden allowance the reader passes: far above the clamp.
         assert_eq!(
-            reader.join().unwrap(),
-            Route::Deliver,
-            "shed after {:?}",
-            started.elapsed()
+            flow.reserve(1, Duration::from_secs(30)).unwrap(),
+            Route::Shed { began: true }
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= super::RELAPSE_STALL && waited < super::RELAPSE_STALL * 2,
+            "{waited:?}"
         );
     }
 
