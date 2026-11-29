@@ -1557,7 +1557,10 @@ mod tests {
         assert_eq!(names.is_empty(), local_hostname().is_none());
         for name in &names {
             assert_eq!(name, &name.to_ascii_lowercase());
-            assert!(osc7_host_is_local(name), "{name} is in the list but the scanner calls it foreign");
+            assert!(
+                osc7_host_is_local(name),
+                "{name} is in the list but the scanner calls it foreign"
+            );
         }
         assert!(!names.iter().any(|n| n.is_empty() || n == "localhost"));
         // A machine named "localhost" adds only its `.local` form.
