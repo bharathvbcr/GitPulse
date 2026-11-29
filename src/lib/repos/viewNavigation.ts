@@ -94,8 +94,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
 
   function selectFileDiff(filePath: string, isStaged: boolean = false): Promise<void> {
     // Every caller (the sidebar's file list, the diff pane itself, the refetch
-    // after a mutation, which runs only while History → Diff is on screen)
-    // shows the diff in History; with that door closed a click would show nothing.
+    // after a mutation, which asks only while History → Diff is shown through
+    // the feature clamp) shows the diff in History; with that door closed a
+    // click would show nothing.
     if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath, ignoreWhitespace) =>

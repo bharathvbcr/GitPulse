@@ -292,6 +292,10 @@ pub(crate) struct Watcher {
     dropped_seen: u64,
     /// Whether the watch set was cut off by the page bound, as of the last sweep.
     watch_capped: bool,
+    /// What Diagnostics was last told (`None` until the first report), so a
+    /// health that has not changed is not re-recorded on every wake: each
+    /// `note_degraded` logs an error and counts one more failure.
+    reported: Option<Option<String>>,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
@@ -339,12 +343,17 @@ impl Watcher {
         }
     }
 
-    /// Hands [`Self::health`] to Diagnostics.
-    fn report_health(&self, enabled: bool) {
-        match self.health(enabled) {
-            Some(reason) => crate::supervisor::note_degraded(SUBSYSTEM, &reason),
+    /// Hands [`Self::health`] to Diagnostics when it changed since the last report.
+    fn report_health(&mut self, enabled: bool) {
+        let health = self.health(enabled);
+        if self.reported.as_ref() == Some(&health) {
+            return;
+        }
+        match &health {
+            Some(reason) => crate::supervisor::note_degraded(SUBSYSTEM, reason),
             None => crate::supervisor::note_recovered(SUBSYSTEM),
         }
+        self.reported = Some(health);
     }
 
     /// One wake of the loop, without the sleep: a sweep when the watcher is on

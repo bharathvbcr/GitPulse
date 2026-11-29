@@ -1412,9 +1412,9 @@ where
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
 
 /// Ids that can never be turned off: Work and each view's landing section, so
-/// an enabled view always has a pane. A hand-edited file may still list them;
-/// they are kept on write like any id, and left out of what is reported as off,
-/// because no door honours them. Mirrored by the frontend's `PINNED_FEATURES`
+/// an enabled view always has a pane. A hand-edited file may still list them:
+/// they are left out of what is reported as off, because no door honours them,
+/// and the next save from Settings → Features drops them. Mirrored by the frontend's `PINNED_FEATURES`
 /// (a parity test pins both).
 pub const PINNED_FEATURES: &[&str] = &[
     "view:work",

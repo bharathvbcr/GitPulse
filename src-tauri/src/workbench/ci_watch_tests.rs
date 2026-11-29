@@ -1098,7 +1098,16 @@ fn turning_the_watcher_back_on_clears_turned_off_even_with_no_profile_open() {
             .any(|entry| entry.subsystem == SUBSYSTEM)
     };
     assert!(watcher.tick(false, None, &fake).is_none());
-    assert!(listed(), "off is listed in Diagnostics");
+    assert!(watcher.tick(false, None, &fake).is_none());
+    let off: Vec<_> = crate::supervisor::degraded()
+        .into_iter()
+        .filter(|entry| entry.subsystem == SUBSYSTEM)
+        .collect();
+    assert_eq!(off.len(), 1, "off is listed in Diagnostics");
+    assert_eq!(
+        off[0].panics, 1,
+        "an unchanged health is recorded once, not once per wake"
+    );
     assert!(watcher.tick(true, None, &fake).is_none());
     assert!(
         !listed(),

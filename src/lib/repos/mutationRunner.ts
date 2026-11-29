@@ -2,8 +2,25 @@ import { writable } from "svelte/store";
 import { harnessStore, type PolicyVerdict } from "../stores/harnessStore";
 import { describeError } from "../ui/copy/describeFailure";
 import { isSectionOnScreen } from "../views/viewRegistry";
+import { clampSession } from "../features/clamp";
+import { disabledFeatures } from "../features/featureStore";
+import type { ViewTab } from "./persist";
 import type { HydrationFacet } from "./hydration";
 import type { MutationOutcome, MutationTarget, RepoSession } from "./storeTypes";
+
+/**
+ * Whether History → Diff is what the person sees. The stored session keeps a
+ * turned-off view or section (so turning it back on restores it), so it is
+ * read through the same clamp the published state goes through.
+ */
+export function diffPaneShown(
+  activeTab: ViewTab,
+  viewSections: Readonly<Record<string, string>>,
+  disabled: readonly string[],
+): boolean {
+  const shown = clampSession(activeTab, viewSections, disabled);
+  return isSectionOnScreen(shown.activeTab, shown.viewSections, "history", "diff");
+}
 
 /** The refusal a mutation returns when its captured target no longer names the repository. */
 export const REPOSITORY_CHANGED =
@@ -196,7 +213,7 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
           still.selectionKind === "file" &&
           still.selectedFilePath &&
           !still.selectedCommitId &&
-          isSectionOnScreen(still.activeTab, still.viewSections, "history", "diff")
+          diffPaneShown(still.activeTab, still.viewSections, disabledFeatures())
         ) {
           void deps.selectFileDiff(still.selectedFilePath, still.selectedIsStaged);
         }
