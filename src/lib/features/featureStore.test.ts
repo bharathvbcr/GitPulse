@@ -67,6 +67,40 @@ describe("featureStore", () => {
     expect(get(store)).toMatchObject({ unreadable: true, error: "not an object" });
   });
 
+  it("refuses to save before Rust has answered, without calling Rust", async () => {
+    const storage = memoryStorage({ [FEATURES_CACHE_KEY]: JSON.stringify(["view:mavi"]) });
+    const invoke = vi.fn().mockRejectedValueOnce(new Error("boom"));
+    const store = createFeatureStore({ invoke: invoke as never, storage });
+    await store.load();
+    expect(await store.save(["view:code"])).toBe(false);
+    // Only the failed load reached Rust: the cached copy never overwrites its list.
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalledWith("cmd_features_save", expect.anything());
+    expect(get(store)).toMatchObject({ disabled: ["view:mavi"], loaded: false });
+    expect(get(store).error).toMatch(/not been read yet/);
+  });
+
+  it("adopts answers in the order they were asked, so a slow load never undoes a save", async () => {
+    let finishLoad!: (view: FeaturesView) => void;
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce(answer({ disabled: [] }))
+      .mockImplementationOnce(() => new Promise<FeaturesView>((resolve) => (finishLoad = resolve)))
+      .mockResolvedValueOnce(answer({ disabled: ["view:mavi"] }));
+    const store = createFeatureStore({ invoke: invoke as never, storage: memoryStorage() });
+    await store.load();
+    const reload = store.load();
+    const saved = store.save(["view:mavi"]);
+    await Promise.resolve();
+    // The save waits for the load issued before it.
+    expect(invoke).toHaveBeenCalledTimes(2);
+    finishLoad(answer({ disabled: [] }));
+    await reload;
+    expect(await saved).toBe(true);
+    expect(invoke).toHaveBeenLastCalledWith("cmd_features_save", { disabled: ["view:mavi"] });
+    expect(get(store).disabled).toEqual(["view:mavi"]);
+  });
+
   it("surfaces a refused save and keeps the old set", async () => {
     const invoke = vi
       .fn()

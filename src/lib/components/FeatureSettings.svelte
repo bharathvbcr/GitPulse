@@ -71,6 +71,17 @@
 {:else if features.error}
   <p class="text-micro text-warning" role="alert">{features.error}</p>
 {/if}
+{#if !features.loaded && features.error}
+  <button
+    type="button"
+    class="gp-btn self-start"
+    data-variant="secondary"
+    data-size="sm"
+    onclick={() => void featureStore.load()}
+  >
+    Read feature settings again
+  </button>
+{/if}
 
 <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1">
   {#each pinned as entry (entry.id)}
@@ -89,7 +100,7 @@
         label={entry.label}
         description={entry.summary}
         checked={!isFeatureDisabled(entry.id, features.disabled)}
-        disabled={features.unreadable || saving}
+        disabled={!features.loaded || features.unreadable || saving}
         onchange={(picked) => void toggle(entry.id, picked)}
       />
     </div>

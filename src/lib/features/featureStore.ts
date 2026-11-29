@@ -83,17 +83,39 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
     }
   }
 
+  /**
+   * Loads and saves run one at a time, in the order they were asked: two
+   * answers in flight could otherwise land out of order, and an older read
+   * would undo a newer save until the next load.
+   */
+  let queue: Promise<unknown> = Promise.resolve();
+  function serial<T>(run: () => Promise<T>): Promise<T> {
+    const next = queue.then(run, run);
+    queue = next.catch(() => undefined);
+    return next;
+  }
+
   return {
     subscribe: state.subscribe,
-    async load() {
-      try {
-        adopt(await invoke<FeaturesView>("cmd_features"));
-      } catch (error) {
-        state.update((current) => ({ ...current, error: message(error) }));
-      }
-    },
-    async save(disabled) {
+    load: () =>
+      serial(async () => {
+        try {
+          adopt(await invoke<FeaturesView>("cmd_features"));
+        } catch (error) {
+          state.update((current) => ({ ...current, error: message(error) }));
+        }
+      }),
+    save: (disabled) => serial(async () => {
       const current = get(state);
+      if (!current.loaded) {
+        // The state is only the cached copy, which lacks the ids this build
+        // does not know: saving it would overwrite Rust's list with less.
+        state.update((s) => ({
+          ...s,
+          error: "Feature settings have not been read yet. Try again once they load.",
+        }));
+        return false;
+      }
       if (current.unreadable) {
         state.update((s) => ({
           ...s,
@@ -109,7 +131,7 @@ export function createFeatureStore(deps: FeatureStoreDeps = {}): FeatureStore {
         state.update((s) => ({ ...s, error: message(error) }));
         return false;
       }
-    },
+    }),
   };
 }
 

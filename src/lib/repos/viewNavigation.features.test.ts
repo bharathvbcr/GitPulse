@@ -4,6 +4,7 @@ import type { RepoSession } from "./storeTypes";
 
 function setup(disabled: string[]) {
   const applied: unknown[] = [];
+  const invoke = vi.fn().mockResolvedValue({ text: "", truncated: false });
   const refuse = vi.fn();
   const flush = vi.fn();
   const session = {
@@ -14,7 +15,7 @@ function setup(disabled: string[]) {
     activeTab: "work",
   } as unknown as RepoSession;
   const nav = createViewNavigation({
-    invoke: vi.fn() as never,
+    invoke: invoke as never,
     options: { caseInsensitive: false },
     activeSession: () => session,
     applyToSession: (_id, _gen, patch) => {
@@ -28,7 +29,10 @@ function setup(disabled: string[]) {
     disabledFeatures: () => disabled,
     refuseDoor: refuse,
   } satisfies ViewNavigationDeps);
-  return { nav, applied, refuse, flush };
+  /** Every patch applied so far, function patches read against the session. */
+  const patches = () =>
+    applied.map((patch) => (typeof patch === "function" ? patch(session) : patch) as Partial<RepoSession>);
+  return { nav, applied, refuse, flush, invoke, patches };
 }
 
 describe("view navigation refuses closed doors", () => {
@@ -56,6 +60,38 @@ describe("view navigation refuses closed doors", () => {
     void nav.previewUncommitted("/tmp/r");
     expect(applied).toEqual([]);
     expect(refuse).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses the diff links that would jump into History, before reading anything", async () => {
+    const { nav, applied, refuse, invoke } = setup(["view:history"]);
+    await nav.selectCommitFileDiff("abc", "a.ts");
+    await nav.selectRangeDiff("a", "b");
+    await nav.selectCompareFileDiff("a", "b", "a.ts");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(applied).toEqual([]);
+    expect(refuse).toHaveBeenCalledTimes(3);
+    expect(refuse).toHaveBeenCalledWith("History");
+  });
+
+  it("refuses them when only History → Diff is off, naming the section", async () => {
+    const { nav, refuse, invoke } = setup(["section:history:diff"]);
+    await nav.selectCommitFileDiff("abc", "a.ts");
+    expect(invoke).not.toHaveBeenCalled();
+    expect(refuse).toHaveBeenCalledWith("History → Diff");
+  });
+
+  it("still reads a file diff where it is, without switching, when History → Diff is off", async () => {
+    const { nav, refuse, invoke, patches } = setup(["section:history:diff"]);
+    await nav.selectFileDiff("a.ts");
+    expect(invoke.mock.calls.some(([cmd, args]) => cmd === "cmd_get_file_diff" && (args as { filePath?: string }).filePath === "a.ts")).toBe(true);
+    expect(patches().some((patch) => patch.activeTab === "history")).toBe(false);
+    expect(refuse).not.toHaveBeenCalled();
+  });
+
+  it("still switches to History for a file diff when it is on", async () => {
+    const { nav, patches } = setup([]);
+    await nav.selectFileDiff("a.ts");
+    expect(patches().some((patch) => patch.activeTab === "history")).toBe(true);
   });
 
   it("still opens what is on", () => {

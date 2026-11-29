@@ -85,6 +85,14 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     return false;
   }
 
+  /** History → Diff is off. Asks only; telling the user is the caller's choice. */
+  function diffDoorOff(): boolean {
+    const off = disabledNow();
+    if (viewDisabled("history", off)) return true;
+    const diff = resolveSection("history", "diff");
+    return diff !== null && sectionOff("history", diff, off);
+  }
+
   const diffSelection = createDiffSelection({
     invoke: invokeFn,
     activeSession: deps.activeSession,
@@ -105,7 +113,9 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
       commitId: null,
       isStaged,
       kind: "file",
-      history: "unlessNavigated",
+      // A file diff also feeds the panes it was picked from, so it is read
+      // either way; only the jump to History waits for the door.
+      history: diffDoorOff() ? "never" : "unlessNavigated",
       worktree: true,
     });
   }
@@ -123,6 +133,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   }
 
   function selectCommitFileDiff(commitId: string, filePath: string): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_commit_file_diff", {
@@ -139,6 +150,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
   }
 
   function selectRangeDiff(from: string, to: string): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_range_diff", { repoPath, from, to }),
@@ -155,6 +167,7 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     target: string,
     filePath: string | null,
   ): Promise<void> {
+    if (doorClosed("history", "diff")) return Promise.resolve();
     return diffSelection.select({
       read: (invoke, repoPath) =>
         invoke<DiffPayload>("cmd_get_compare_diff", {
