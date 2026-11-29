@@ -56,7 +56,14 @@ impl SyncScan {
                 self.matched = 0;
                 match byte {
                     b'h' => {
-                        if !self.open || self.gave_up {
+                        // A new block, waited for from its own start: the
+                        // last one closed, was given up on, or ran out its
+                        // bound without `holding` being asked (a hidden
+                        // session's reader does not ask).
+                        if !self.open
+                            || self.gave_up
+                            || now.saturating_duration_since(self.opened_at) >= SYNC_MAX_HOLD
+                        {
                             self.opened_at = now;
                             self.gave_up = false;
                         }
@@ -181,6 +188,20 @@ mod tests {
         scan.feed(b"\x1b[?2026h", 17, ms(t0, 100));
         assert!(scan.holding(ms(t0, 120)));
         assert!(!scan.holding(ms(t0, 150)));
+    }
+
+    /// The defect: `opened_at` was reset only when the scan was closed or had
+    /// given up, so a block whose bound ran out with nobody asking `holding`
+    /// left the next opener inheriting the stale start and not waited for.
+    #[test]
+    fn an_opener_after_an_unasked_expiry_gets_its_own_bound() {
+        let t0 = Instant::now();
+        let mut scan = SyncScan::new(t0);
+        scan.feed(b"\x1b[?2026hstuck", 0, t0);
+        // 100 ms on, no `holding` call in between; the program opens again.
+        scan.feed(b"\x1b[?2026h", 13, ms(t0, 100));
+        assert!(scan.holding(ms(t0, 120)), "the new block is waited for");
+        assert!(!scan.holding(ms(t0, 150)), "and only for its own 50 ms");
     }
 
     #[test]
