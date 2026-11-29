@@ -4,14 +4,18 @@ import {
   dockRowSecondary,
   filterDockAgents,
   filterDockAgentsByStatus,
+  gatePostureBadge,
   groupDockAgentsByRepo,
   isDockAgentRunning,
   NOT_LOCAL_AGENT_SUFFIX,
   oscAttentionLabel,
+  NO_GATE_LABEL,
   oscStatusBadge,
+  sessionGatePosture,
   sortDockTriageRows,
   type DockAgentRow,
 } from "./dockAgents";
+import { SESSION_TYPES } from "./tabs";
 
 const baseHere: DockAgentRow = {
   id: "tab-1",
@@ -261,5 +265,32 @@ describe("OSC 7501 badge and attention (spec 004 T-41)", () => {
     expect(oscStatusBadge(null)).toBeNull();
     expect(oscAttentionLabel({ state: "working", detail: null, local: false })).toBeNull();
     expect(oscAttentionLabel(undefined)).toBeNull();
+  });
+});
+
+describe("gate posture (spec 004 T-05)", () => {
+  it("labels local Antigravity No gate and gives local Claude no new badge", () => {
+    expect(sessionGatePosture("agy")).toBe("none");
+    expect(gatePostureBadge("agy")?.label).toBe(NO_GATE_LABEL);
+    expect(NO_GATE_LABEL).toBe("No gate");
+    expect(sessionGatePosture("claude")).toBe("advisory");
+    expect(gatePostureBadge("claude")).toBeNull();
+  });
+
+  it("badges only the launchers whose posture is none, and guesses for no other", () => {
+    const kinds = [...SESSION_TYPES.map((s) => s.kind), "file" as const];
+    expect(kinds).toContain("agy");
+    for (const kind of kinds) {
+      const badge = gatePostureBadge(kind);
+      if (sessionGatePosture(kind) === "none") expect(badge?.label, kind).toBe(NO_GATE_LABEL);
+      else expect(badge, kind).toBeNull();
+    }
+    expect(kinds.filter((kind) => gatePostureBadge(kind) !== null)).toEqual(["agy"]);
+  });
+
+  it("explains the badge without claiming the agent is checked", () => {
+    const title = gatePostureBadge("agy")?.title ?? "";
+    expect(title).toMatch(/command gate does not run/);
+    expect(title).not.toMatch(/\bagy\b|PreToolUse/);
   });
 });
