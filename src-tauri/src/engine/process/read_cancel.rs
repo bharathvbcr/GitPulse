@@ -117,22 +117,68 @@ pub(crate) fn enter(cancel: Option<&ReadCancel>) -> ScopeGuard {
 pub(crate) struct CallerScope {
     class: super::Admission,
     cancel: Option<ReadCancel>,
+    reuse: bool,
 }
 
 impl CallerScope {
-    /// The class and cancel flag in force on the calling thread.
+    /// The class, cancel flag and reuse consent in force on the calling thread.
     pub(crate) fn capture() -> Self {
         Self {
             class: super::current_admission(),
             cancel: current(),
+            reuse: reuse_unchanged(),
         }
     }
 
     /// Runs `body` on the current (worker) thread under what was captured.
     pub(crate) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
         let _cancellable = enter(self.cancel.as_ref());
+        let _reuse = ReuseGuard::install(self.reuse);
         super::with_admission(self.class, body)
     }
+}
+
+thread_local! {
+    static REUSE_UNCHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the caller on this thread accepts a kept worktree status that a live
+/// watch vouches for in place of a new read (see
+/// `engine::worktree::status_cell` and `watcher::vouch`). Off unless
+/// [`with_reuse_unchanged`] put it on.
+pub(crate) fn reuse_unchanged() -> bool {
+    REUSE_UNCHANGED.with(std::cell::Cell::get)
+}
+
+struct ReuseGuard(bool);
+
+impl ReuseGuard {
+    fn install(on: bool) -> Self {
+        Self(REUSE_UNCHANGED.with(|cell| cell.replace(on)))
+    }
+}
+
+impl Drop for ReuseGuard {
+    fn drop(&mut self) {
+        REUSE_UNCHANGED.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Runs `body` with reuse consent on this thread (and on every worker it fans
+/// out to through [`CallerScope`]). For scans that already accept a bounded
+/// staleness and re-read anything they report as a positive: the app's answers
+/// to agents' insights and to the edit hook's collision check. A read after a
+/// write, a user's refresh and every other caller stay off.
+pub(crate) fn with_reuse_unchanged<T>(body: impl FnOnce() -> T) -> T {
+    let _reuse = ReuseGuard::install(true);
+    body()
+}
+
+/// Runs `body` with reuse consent off, inside a scan that has it on: the
+/// re-read of a positive must be a real read.
+pub(crate) fn without_reuse<T>(body: impl FnOnce() -> T) -> T {
+    let _reuse = ReuseGuard::install(false);
+    body()
 }
 
 fn registry() -> &'static Mutex<HashMap<String, ReadCancel>> {

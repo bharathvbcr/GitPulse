@@ -1618,24 +1618,16 @@ impl GitReader {
     /// The argv words that make `git show` render a merge as ordinary changes
     /// against its first parent: the one owner of "how a merge is rendered".
     /// The default (`--cc`) draws the patch as @@@ hunks the frontend cannot
-    /// number and a clean merge as nothing at all. `--diff-merges=first-parent`
-    /// needs git >= 2.31; an older git gets `-m --first-parent`, which says the
-    /// same but follows `log.diffMerges`, so it is only the fallback.
-    fn merge_render_args(modern: bool) -> &'static [&'static str] {
-        if modern {
-            &["--diff-merges=first-parent"]
-        } else {
-            &["-m", "--first-parent"]
-        }
-    }
-
+    /// number and a clean merge as nothing at all. `--diff-merges` (git 2.31)
+    /// is below the app's git floor ([`git_cli::MIN_GIT_VERSION`], 2.36), so
+    /// there is one spelling and no capability probe on this path.
     fn merge_render_args_here() -> &'static [&'static str] {
-        Self::merge_render_args(git_cli::git_supports(git_cli::DIFF_MERGES_OPTION))
+        &["--diff-merges=first-parent"]
     }
 
     /// The one argv for a patch from `source`, whole or narrowed to
     /// `pathspecs`. A commit's file list and details take their merge
-    /// rendering from [`Self::merge_render_args`] too, so the list, the counts
+    /// rendering from [`Self::merge_render_args_here`] too, so the list, the counts
     /// and the hunks cannot disagree about a merge. A narrowed read must carry
     /// every path a rename or copy pairs (see [`Self::paired_sources`]).
     fn patch_args<'a>(
@@ -13031,18 +13023,18 @@ diff --git a/mode.sh b/mode.sh\nold mode 100644\nnew mode 100755\n";
         assert!(parse_log_fields("").is_empty());
     }
 
-    /// Without `--diff-merges` (git < 2.31) the same first-parent rendering is
-    /// spelled `-m --first-parent`; the modern spelling must not leak into it.
+    /// The `-m --first-parent` spelling for git < 2.31 was removed once the
+    /// floor reached 2.36: every supported git takes `--diff-merges`, and the
+    /// floor must stay at or above the version that spelling needs.
     #[test]
-    fn merge_rendering_has_a_spelling_for_git_before_diff_merges() {
+    fn merge_rendering_has_one_spelling_the_git_floor_supports() {
         assert_eq!(
-            GitReader::merge_render_args(true),
+            GitReader::merge_render_args_here(),
             ["--diff-merges=first-parent"]
         );
-        assert_eq!(
-            GitReader::merge_render_args(false),
-            ["-m", "--first-parent"]
-        );
+        // 2.31 is the `--diff-merges` row of the capability table, which
+        // preflight's own tests pin.
+        assert!(git_cli::MIN_GIT_VERSION >= (2, 31, 0));
     }
 
     /// Per-file sections of a patch, keyed by the `b/` path (fixtures use
@@ -14151,8 +14143,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         git_in(dir.path(), &["add", "code.rs"]);
         git_in(dir.path(), &["commit", "-m", "feat: add main"]);
 
-        let report =
-            GitReader::knowledge_report(path, Some(10)).expect("knowledge_report should succeed");
+        let report = unhurried(|| GitReader::knowledge_report(path, Some(10)))
+            .expect("knowledge_report should succeed");
         assert!(report.scanned_files >= 1);
         assert!(report.scanned_lines >= 3);
         assert!(report.bus_factor >= 1);
@@ -14203,12 +14195,14 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
     }
 
     /// S4-09: the sample was the first 128 paths in path order, so the files
-    /// that change most could be left out entirely.
+    /// that change most could be left out entirely. 128 blames run past the
+    /// shipped 10 s bound on a loaded host, which cut the sample short and
+    /// failed the line count, so the claim here is made with the bound lifted.
     #[test]
     fn the_ownership_sample_includes_the_highest_churn_files_that_sort_last() {
         let dir = churn_fixture(290, 10);
         let path = dir.path().to_str().unwrap();
-        let report = GitReader::knowledge_report(path, None).expect("report");
+        let report = unhurried(|| GitReader::knowledge_report(path, None)).expect("report");
         assert_eq!(report.candidate_files, 300);
         assert!(report.truncated, "128 of 300 is a sample");
         // Each hot file carries 60 lines and each cold one a single line, so
@@ -14232,7 +14226,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         git_in(dir.path(), &["add", "-A"]);
         git_in(dir.path(), &["commit", "-m", "docs: more areas"]);
 
-        let whole = GitReader::knowledge_report(path, None).expect("whole");
+        let whole = unhurried(|| GitReader::knowledge_report(path, None)).expect("whole");
         assert_eq!(whole.areas_total, 5);
         assert!(
             whole
@@ -14245,7 +14239,7 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
 
         // Two slots for five areas: the busiest areas are sampled, and the
         // rest are named with zero files sampled rather than left out.
-        let cut = GitReader::knowledge_report(path, Some(2)).expect("cut");
+        let cut = unhurried(|| GitReader::knowledge_report(path, Some(2))).expect("cut");
         assert!(cut.truncated);
         assert_eq!(cut.areas_total, 5);
         assert_eq!(cut.areas.len(), 5, "no area is silently missing");
@@ -14328,7 +14322,8 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
                 "--author=Old Name <old@example.com>",
             ],
         );
-        let own = GitReader::knowledge_report(dir.path().to_str().unwrap(), None).expect("report");
+        let own = unhurried(|| GitReader::knowledge_report(dir.path().to_str().unwrap(), None))
+            .expect("report");
         assert_eq!(own.scanned_files, 2, "{own:?}");
         assert!(
             own.primary_authors
@@ -14407,10 +14402,11 @@ __GP_PULSE__\0def456\0abc123\x001700000100\0second\0Ada\0ada@example.com\0\0\
         git_in(dir.path(), &["add", "code.rs"]);
         git_in(dir.path(), &["commit", "-m", "feat: many lines"]);
 
-        let whole = GitReader::knowledge_report(path, Some(10)).expect("whole");
+        let whole = unhurried(|| GitReader::knowledge_report(path, Some(10))).expect("whole");
         assert!(!whole.truncated, "the control must be a whole scan");
 
-        let cut = GitReader::knowledge_report_with(path, Some(10), 8192).expect("cut");
+        let cut =
+            unhurried(|| GitReader::knowledge_report_with(path, Some(10), 8192)).expect("cut");
         assert!(
             cut.truncated,
             "a blame cut at its cap reported as a whole scan: {cut:?}"

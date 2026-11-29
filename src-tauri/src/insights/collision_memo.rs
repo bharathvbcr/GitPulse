@@ -342,13 +342,16 @@ impl CollisionMemo {
             // No deadline: a shared read must not end at one caller's clock.
             // A worktree named in `refresh` is read for this call, whatever the
             // cell holds.
+            // Any other worktree may be answered from a kept read its live
+            // watch vouches for (no event since it was read); a named one is
+            // always a real read.
             let now = Instant::now();
-            let not_before = if refresh.iter().any(|named| named == path) {
-                now
+            let read = if refresh.iter().any(|named| named == path) {
+                read_cancel::without_reuse(|| changed_paths_since(path, None, now))?
             } else {
-                now.checked_sub(ttl).unwrap_or(now)
+                let not_before = now.checked_sub(ttl).unwrap_or(now);
+                read_cancel::with_reuse_unchanged(|| changed_paths_since(path, None, not_before))?
             };
-            let read = changed_paths_since(path, None, not_before)?;
             oldest.fetch_max(read.age.as_millis() as u64, Ordering::Relaxed);
             let mut paths = read.paths;
             crate::engine::worktree::fold_status_paths_for_focus(

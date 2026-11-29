@@ -427,6 +427,10 @@ pub fn run() {
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                     app.state::<watcher::WatcherState>().inner().clone(),
                 );
+                // The tab watches, and watches the app keeps on the worktrees
+                // its insights and collision answers read, may vouch that a
+                // worktree is unchanged so its status is not read again.
+                watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
