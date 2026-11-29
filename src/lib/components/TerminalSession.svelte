@@ -1629,7 +1629,7 @@
           // search box. The shell can wait for focus; their word cannot.
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
         },
-        output(bytes, sessionId) {
+        output(bytes, sessionId, replay) {
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
@@ -1653,8 +1653,11 @@
               outputTextDecoder,
             );
             if (readyUrl) devServerUrl = readyUrl;
-            sessionActivity.output(sessionId);
-            if (!active) onActivity();
+            // What a taken-over session printed before this view arrived is history.
+            if (!replay) {
+              sessionActivity.output(sessionId);
+              if (!active) onActivity();
+            }
           }
         },
         exit(event) {

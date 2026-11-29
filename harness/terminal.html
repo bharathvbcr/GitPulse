@@ -3907,6 +3907,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`some deferred tabs were warmed, and at most PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX, () => JSON.stringify(deferredAttaches()));
           check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
           check("warming told no PTY a new size, counting the host's own attach nudges", () => attachNudges.length === 0 && told().length === 0, () => JSON.stringify({ attachNudges, told: told() }));
+          check("replayed output marks no warmed tab unread", () => visible('[aria-label="Unread output"]').length === 0);
           check("a warmed pane is hidden again once its session has started", () => [...document.querySelectorAll("[data-pane-id]")].every((pane) => !pane.classList.contains("invisible")));
           const warmedId = deferredAttaches()[0]?.sessionId;
           const warmedIndex = ids.indexOf(warmedId);
