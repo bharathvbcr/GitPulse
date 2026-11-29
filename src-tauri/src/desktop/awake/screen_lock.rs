@@ -241,10 +241,10 @@ mod tests {
     #[test]
     fn lock_if_enabled_is_strictly_opt_in() {
         let locker = FakeLocker::ok();
-        assert_eq!(lock_if_enabled(false, &locker).unwrap(), false);
+        assert!(!lock_if_enabled(false, &locker).unwrap());
         assert_eq!(locker.calls.load(Ordering::SeqCst), 0);
 
-        assert_eq!(lock_if_enabled(true, &locker).unwrap(), true);
+        assert!(lock_if_enabled(true, &locker).unwrap());
         assert_eq!(locker.calls.load(Ordering::SeqCst), 1);
 
         let failing = FakeLocker::err("missing symbol");

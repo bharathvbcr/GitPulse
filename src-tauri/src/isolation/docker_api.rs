@@ -168,7 +168,7 @@ impl OciCliBackend {
 
     fn run_cli(&self, args: &[String], timeout: Duration) -> Result<String, String> {
         let out = run_command_with_timeout(&self.binary, args, timeout)?;
-        if !out.status.success() {
+        if !out.success {
             return Err(format!(
                 "'{} {}' failed: {}",
                 self.binary,
@@ -197,8 +197,11 @@ impl ContainerBackend for OciCliBackend {
             };
         }
 
-        let version_out =
-            run_command_with_timeout(&self.binary, &["--version".to_owned()], PROBE_COMMAND_TIMEOUT);
+        let version_out = run_command_with_timeout(
+            &self.binary,
+            &["--version".to_owned()],
+            PROBE_COMMAND_TIMEOUT,
+        );
         let Ok(out) = version_out else {
             return BackendProbe {
                 kind: self.kind,
@@ -207,7 +210,7 @@ impl ContainerBackend for OciCliBackend {
                 detail: format!("'{}' unavailable or timed out", self.binary),
             };
         };
-        if !out.status.success() {
+        if !out.success {
             return BackendProbe {
                 kind: self.kind,
                 available: false,
@@ -230,8 +233,12 @@ impl ContainerBackend for OciCliBackend {
             );
             let active_ctx = ctx
                 .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_ascii_lowercase())
+                .filter(|o| o.success)
+                .map(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .to_ascii_lowercase()
+                })
                 .unwrap_or_default();
             let expected = self.kind.as_str();
             if !active_ctx.contains(expected) {
@@ -255,7 +262,7 @@ impl ContainerBackend for OciCliBackend {
                 PROBE_COMMAND_TIMEOUT,
             );
             match info {
-                Ok(o) if o.status.success() => {}
+                Ok(o) if o.success => {}
                 Ok(o) => {
                     return BackendProbe {
                         kind: self.kind,
@@ -376,7 +383,10 @@ impl ContainerBackend for OciCliBackend {
     }
 
     fn remove_container(&self, id_or_name: &str) -> Result<(), String> {
-        let _ = self.run_cli(&["rm".into(), "-f".into(), id_or_name.to_owned()], CONTAINER_OP_TIMEOUT)?;
+        let _ = self.run_cli(
+            &["rm".into(), "-f".into(), id_or_name.to_owned()],
+            CONTAINER_OP_TIMEOUT,
+        )?;
         Ok(())
     }
 }

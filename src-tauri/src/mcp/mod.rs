@@ -5093,7 +5093,7 @@ fn build_tools() -> Vec<Value> {
         mutating_tool(
             "waylode_awake_session",
             "Control macOS Keep Awake session",
-            "Start, extend, or end the running Waylode (macOS) Keep Awake session via its single-instance mailbox. Refused off macOS or when the Waylode desktop app is not running.",
+            "Start, extend, or end the running Waylode (macOS) Keep Awake session via its single-instance mailbox. Refused off macOS, when the Waylode desktop app is not running, or while the awake tool family is off: it starts off, and the person enables it with \"mcp\": {\"awake\": true} in tools.json.",
             AwakeSessionArgs::properties(),
             &AwakeSessionArgs::required(),
             awake_snapshot_output_schema(),
@@ -5123,7 +5123,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (85 canonical tools by default: 74 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (85 canonical tools by default: 74 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -11166,11 +11166,15 @@ mod tests {
                 serde_json::to_value(crate::desktop::awake::status_from_disk())
                     .map_err(|e| e.to_string())
             }));
-            call_writer(
-                "waylode_awake_session",
-                json!({ "action": "end" }),
-                &mut validated,
-            );
+            // The `awake` family starts off; this probe validates the answer
+            // the tool gives once it is on.
+            with_awake_family_on(|| {
+                call_writer(
+                    "waylode_awake_session",
+                    json!({ "action": "end" }),
+                    &mut validated,
+                )
+            });
             drop(owner);
             crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
         }
@@ -11668,7 +11672,9 @@ mod tests {
         );
         if !cfg!(target_os = "macos") {
             for (name, arguments) in &macos_only {
-                let answer = handle_tool_call(name, arguments);
+                // `waylode_awake_session` sits behind the `awake` family, which
+                // starts off: switched on, it must refuse for the platform.
+                let answer = with_awake_family_on(|| handle_tool_call(name, arguments));
                 assert!(
                     answer
                         .as_ref()
@@ -11805,12 +11811,86 @@ mod tests {
             "waylode_checkpoint_restore",
             "waylode_stack_restack",
             "waylode_claim_transfer",
+            "waylode_awake_session",
         ] {
             assert!(matches!(
                 crate::tool_config::mcp_tool_gate(name),
                 Some(crate::tool_config::McpGate::Families(_))
             ));
         }
+    }
+
+    /// Runs `body` with a `tools.json` whose `mcp` block turns the `awake`
+    /// family on, bound only for `body`: the family starts off, and a call that
+    /// exercises `waylode_awake_session` past its gate has to say so.
+    fn with_awake_family_on<T>(body: impl FnOnce() -> T) -> T {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tools_json = dir.path().join("tools.json");
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
+            .expect("write tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+        body()
+    }
+
+    /// `waylode_awake_session` can hold the Mac awake for a day, so it answers
+    /// only once the person turns the `awake` family on. Checked through the
+    /// dispatcher an MCP client reaches, not only the pure gate.
+    #[test]
+    fn awake_session_is_refused_until_the_awake_family_is_enabled() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tools_json = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let call = || handle_tool_call("waylode_awake_session", &json!({ "action": "end" }));
+        let refused_by_family = |answer: &Result<Value, String>| {
+            answer
+                .as_ref()
+                .is_err_and(|e| e.contains("'awake' tool family") && e.contains("tools.json"))
+        };
+
+        // No tools.json at all, one saved before the family existed, and one
+        // that says false: each refuses.
+        for config in [
+            None,
+            Some(r#"{"version":1,"mcp":{"devmap":true}}"#),
+            Some(r#"{"version":1,"mcp":{"awake":false}}"#),
+        ] {
+            if let Some(text) = config {
+                std::fs::write(&tools_json, text).expect("write tools.json");
+            }
+            crate::tool_config::invalidate_cache();
+            let answer = call();
+            assert!(refused_by_family(&answer), "{config:?}: {answer:?}");
+        }
+
+        // Enabled, the call passes the gate and reaches the tool itself, which
+        // answers from the desktop session (none runs here) or the platform.
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
+            .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        let answer = call();
+        assert!(!refused_by_family(&answer), "{answer:?}");
+        assert!(
+            answer.is_ok()
+                || answer
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Keep Awake") || e.contains("profile directory")),
+            "the admitted call should be answered by the tool itself: {answer:?}"
+        );
+
+        // Read-only status never asks the family.
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":false}}"#)
+            .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        assert_eq!(
+            crate::tool_config::mcp_tool_refusal("waylode_awake_status"),
+            None
+        );
     }
 
     #[test]

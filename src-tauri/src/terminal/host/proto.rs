@@ -37,8 +37,14 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// App → host. Every request gets exactly one reply.
+///
+/// `Spawn` is large (its request carries the isolation spec), but a request is
+/// built once per call, serialized onto the socket and consumed, never stored,
+/// so boxing it would only add an allocation per spawn and a deref at every
+/// constructor and match arm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Frozen. Answered with [`Hello`].
     Hello {
@@ -744,10 +750,7 @@ mod tests {
         .unwrap();
         assert!(wire_none["request"].get("isolation").is_none());
         let back_none: Envelope = serde_json::from_value(wire_none).unwrap();
-        assert_eq!(
-            back_none.request,
-            Request::Spawn { request: req_none }
-        );
+        assert_eq!(back_none.request, Request::Spawn { request: req_none });
 
         let req_iso = SpawnRequest {
             session_id: "term-1-b".into(),

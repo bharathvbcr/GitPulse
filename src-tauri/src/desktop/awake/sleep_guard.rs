@@ -397,7 +397,7 @@ impl SleepGuarding for PmsetSleepGuard {
         // descriptor while `lock` retains the parent's original descriptor.
         drop(child_lock_fd);
 
-        let result = wait_privileged_child(child, self.command_timeout, self.sigterm_grace)?;
+        wait_privileged_child(child, self.command_timeout, self.sigterm_grace)?;
         if pmset_cmd == PmsetCommand::DisableSleep {
             if !self.verify_delay.is_zero() {
                 std::thread::sleep(self.verify_delay);
@@ -410,7 +410,7 @@ impl SleepGuarding for PmsetSleepGuard {
                 )));
             }
         }
-        Ok(result)
+        Ok(())
     }
 }
 

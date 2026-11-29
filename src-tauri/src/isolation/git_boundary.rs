@@ -10,8 +10,11 @@
 //!    (`fetch_lane_back_to_host`) with `-c core.hooksPath=/dev/null` and
 //!    `GIT_CONFIG_NOSYSTEM=1` (preserving `clone_dir` if fetch fails so work is never lost).
 
+use crate::engine::git_cli;
+use crate::engine::process::{BoundedRun, DEFAULT_TIMEOUT, NETWORK_TIMEOUT};
+use crate::ipc_error::CommandError;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IsolatedGitLane {
@@ -153,10 +156,60 @@ pub fn is_safe_lane_branch(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
-    if matches!(lower.as_str(), "main" | "master" | "head") {
-        return false;
+    !matches!(lower.as_str(), "main" | "master" | "head")
+}
+
+/// Environment every boundary git command runs with, on top of what the git seam
+/// pins (`GIT_TERMINAL_PROMPT=0` among it): no system-wide config is read.
+const BOUNDARY_ENV: &[(&str, &str)] = &[("GIT_CONFIG_NOSYSTEM", "1")];
+
+/// One finished boundary git command as text, or why it is not an answer: a
+/// spawn the seam refused, output cut at a cap, a cancel, or a non-zero exit.
+/// `failed` words the non-zero exit from git's stderr.
+fn finished(
+    run: Result<BoundedRun, CommandError>,
+    what: &str,
+    failed: impl FnOnce(&str) -> String,
+) -> Result<String, String> {
+    let run = run.map_err(|e| format!("failed to run {what}: {}", e.message()))?;
+    if run.cancelled {
+        return Err(format!("{what} was cancelled"));
     }
-    true
+    let run = run
+        .require_complete(what)
+        .map_err(|e| e.message().to_owned())?;
+    if !run.success {
+        return Err(failed(String::from_utf8_lossy(&run.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+/// A path git is handed as an argument: absolute, because the repository-less
+/// seam runs git from a neutral directory, and UTF-8, because the seam takes
+/// `&str` arguments.
+fn path_arg(path: &Path) -> Result<String, String> {
+    let absolute =
+        std::path::absolute(path).map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+    absolute
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("path is not valid UTF-8: {}", absolute.display()))
+}
+
+/// Git inside an isolated clone, through the repository-less seam with
+/// `-C <clone>`. The clone is container-written and never joins the trust
+/// store, so it is not run as a trusted repository: hooks are pointed at
+/// `/dev/null`, system config is skipped, and the seam's pinned config
+/// (`core.fsmonitor=false` among it) still applies.
+fn git_in_clone(
+    clone_dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<BoundedRun, CommandError> {
+    let clone = path_arg(clone_dir)?;
+    let mut argv = vec!["-c", "core.hooksPath=/dev/null", "-C", clone.as_str()];
+    argv.extend_from_slice(args);
+    git_cli::git_global_observed_with_env(&argv, timeout, &mut (), BOUNDARY_ENV)
 }
 
 /// Creates a 1-commit shallow standalone clone of `host_repo_root` inside `clone_dir`
@@ -181,56 +234,53 @@ pub fn prepare_isolated_shallow_clone(
         .canonicalize()
         .map_err(|e| format!("failed to canonicalize host repo: {e}"))?;
 
-    let head_out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(&host_canon)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .map_err(|e| format!("failed to run git rev-parse HEAD: {e}"))?;
-    if !head_out.status.success() {
-        return Err(format!(
-            "git rev-parse HEAD failed: {}",
-            String::from_utf8_lossy(&head_out.stderr).trim()
-        ));
-    }
-    let base_commit = String::from_utf8_lossy(&head_out.stdout).trim().to_owned();
+    let base_commit = finished(
+        git_cli::git_captured_with_env(
+            &host_canon,
+            &["rev-parse", "HEAD"],
+            DEFAULT_TIMEOUT,
+            BOUNDARY_ENV,
+        ),
+        "git rev-parse HEAD",
+        |err| format!("git rev-parse HEAD failed: {err}"),
+    )?
+    .trim()
+    .to_owned();
 
     let file_url = format!("file://{}", host_canon.display());
-    let clone_out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["clone", "--depth", "1", "--no-hardlinks", &file_url])
-        .arg(clone_dir)
-        .output()
-        .map_err(|e| format!("failed to run git clone --depth 1: {e}"))?;
-    if !clone_out.status.success() {
-        return Err(format!(
-            "isolated shallow clone failed: {}",
-            String::from_utf8_lossy(&clone_out.stderr).trim()
-        ));
-    }
+    let clone_arg = path_arg(clone_dir)?;
+    finished(
+        git_cli::git_global_observed_with_env(
+            &[
+                "clone",
+                "--depth",
+                "1",
+                "--no-hardlinks",
+                &file_url,
+                &clone_arg,
+            ],
+            NETWORK_TIMEOUT,
+            &mut (),
+            BOUNDARY_ENV,
+        ),
+        "git clone --depth 1",
+        |err| format!("isolated shallow clone failed: {err}"),
+    )?;
 
     if !clone_dir.join(".git").is_dir() {
         return Err("isolated clone did not produce a standalone .git directory".into());
     }
 
     // Honor resolved `base_commit` explicitly when creating the lane branch.
-    let checkout_out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-C")
-        .arg(clone_dir)
-        .args(["checkout", "-B", lane_branch, &base_commit])
-        .output()
-        .map_err(|e| format!("failed to checkout lane branch: {e}"))?;
-    if !checkout_out.status.success() {
-        return Err(format!(
-            "failed to create lane branch '{lane_branch}': {}",
-            String::from_utf8_lossy(&checkout_out.stderr).trim()
-        ));
-    }
+    finished(
+        git_in_clone(
+            clone_dir,
+            &["checkout", "-B", lane_branch, &base_commit],
+            NETWORK_TIMEOUT,
+        ),
+        "git checkout -B",
+        |err| format!("failed to create lane branch '{lane_branch}': {err}"),
+    )?;
 
     Ok(IsolatedGitLane {
         host_repo_root: host_canon,
@@ -253,38 +303,42 @@ pub fn fetch_lane_back_to_host(lane: &IsolatedGitLane) -> Result<String, String>
         "+refs/heads/{}:refs/heads/{}",
         lane.lane_branch, lane.lane_branch
     );
-    let fetch_out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .arg("-c")
-        .arg("core.hooksPath=/dev/null")
-        .arg("-C")
-        .arg(&lane.host_repo_root)
-        .arg("fetch")
-        .arg("--no-tags")
-        .arg(&lane.clone_dir)
-        .arg(&refspec)
-        .output()
-        .map_err(|e| format!("host git fetch failed: {e}"))?;
-    if !fetch_out.status.success() {
-        return Err(format!(
-            "host git fetch failed (preserving {}): {}",
-            lane.clone_dir.display(),
-            String::from_utf8_lossy(&fetch_out.stderr).trim()
-        ));
-    }
+    let clone_arg = path_arg(&lane.clone_dir)?;
+    finished(
+        git_cli::git_captured_with_env(
+            &lane.host_repo_root,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "fetch",
+                "--no-tags",
+                &clone_arg,
+                &refspec,
+            ],
+            NETWORK_TIMEOUT,
+            BOUNDARY_ENV,
+        ),
+        "host git fetch",
+        |err| {
+            format!(
+                "host git fetch failed (preserving {}): {err}",
+                lane.clone_dir.display()
+            )
+        },
+    )?;
 
-    let rev_out = Command::new("git")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .arg("-C")
-        .arg(&lane.host_repo_root)
-        .args(["rev-parse", &format!("refs/heads/{}", lane.lane_branch)])
-        .output()
-        .map_err(|e| format!("git rev-parse lane branch failed: {e}"))?;
-    if !rev_out.status.success() {
-        return Err("failed to resolve fetched lane branch SHA".into());
-    }
-    Ok(String::from_utf8_lossy(&rev_out.stdout).trim().to_owned())
+    let lane_ref = format!("refs/heads/{}", lane.lane_branch);
+    let sha = finished(
+        git_cli::git_captured_with_env(
+            &lane.host_repo_root,
+            &["rev-parse", &lane_ref],
+            DEFAULT_TIMEOUT,
+            BOUNDARY_ENV,
+        ),
+        "git rev-parse lane branch",
+        |_| "failed to resolve fetched lane branch SHA".to_owned(),
+    )?;
+    Ok(sha.trim().to_owned())
 }
 
 /// Report produced by [`verify_lane_clone_clean`] before deleting a container lane checkout.
@@ -308,24 +362,12 @@ pub fn verify_lane_clone_clean(
     }
 
     let git_ro = |args: &[&str]| -> Result<String, String> {
-        let out = Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .arg("-c")
-            .arg("core.hooksPath=/dev/null")
-            .arg("-C")
-            .arg(clone_dir)
-            .args(args)
-            .output()
-            .map_err(|e| format!("git {:?} failed: {e}", args))?;
-        if !out.status.success() {
-            return Err(format!(
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        let what = format!("git {args:?}");
+        finished(
+            git_in_clone(clone_dir, args, DEFAULT_TIMEOUT),
+            &what,
+            |err| format!("{what} failed: {err}"),
+        )
     };
 
     let status_out = git_ro(&["status", "--porcelain"])?;
@@ -345,7 +387,11 @@ pub fn verify_lane_clone_clean(
     let branches_out = git_ro(&["for-each-ref", "--format=%(refname:short)", "refs/heads"])?;
     let mut extra_branches = Vec::new();
     let target_ref = format!("refs/heads/{lane_branch}");
-    for branch in branches_out.lines().map(str::trim).filter(|b| !b.is_empty()) {
+    for branch in branches_out
+        .lines()
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+    {
         if branch == lane_branch {
             continue;
         }
@@ -376,6 +422,7 @@ pub fn verify_lane_clone_clean(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::git_in;
 
     #[test]
     fn refuses_rw_bind_mount_of_git_common_dir() {
@@ -428,37 +475,18 @@ mod tests {
         let host_repo = tmp.path().join("host-repo");
         std::fs::create_dir_all(&host_repo).unwrap();
 
-        let run_git = |dir: &Path, args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&host_repo, &["init"]);
+        git_in(&host_repo, &["init"]);
         std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
-        run_git(&host_repo, &["add", "README.md"]);
-        run_git(&host_repo, &["commit", "-m", "initial"]);
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
 
         let clone_dir = tmp.path().join("lane-clone");
         let lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/test-1").unwrap();
         assert!(clone_dir.join(".git").is_dir());
 
         std::fs::write(clone_dir.join("work.txt"), "isolated work\n").unwrap();
-        run_git(&clone_dir, &["add", "work.txt"]);
-        run_git(&clone_dir, &["commit", "-m", "lane work"]);
+        git_in(&clone_dir, &["add", "work.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "lane work"]);
 
         let fetched_sha = fetch_lane_back_to_host(&lane).unwrap();
         assert!(!fetched_sha.is_empty());
@@ -477,35 +505,18 @@ mod tests {
         let host_repo = tmp.path().join("host-repo");
         std::fs::create_dir_all(&host_repo).unwrap();
 
-        let run_git = |dir: &Path, args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&host_repo, &["init"]);
+        git_in(&host_repo, &["init"]);
         std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
-        run_git(&host_repo, &["add", "README.md"]);
-        run_git(&host_repo, &["commit", "-m", "initial"]);
+        git_in(&host_repo, &["add", "README.md"]);
+        git_in(&host_repo, &["commit", "-m", "initial"]);
 
         let clone_dir = tmp.path().join("lane-clone");
         let lane = prepare_isolated_shallow_clone(&host_repo, &clone_dir, "lane/clean-1").unwrap();
-        assert!(verify_lane_clone_clean(&clone_dir, &lane.lane_branch)
-            .unwrap()
-            .clean);
+        assert!(
+            verify_lane_clone_clean(&clone_dir, &lane.lane_branch)
+                .unwrap()
+                .clean
+        );
 
         // 1. Untracked file -> unclean.
         std::fs::write(clone_dir.join("untracked.txt"), "wip\n").unwrap();
@@ -516,18 +527,18 @@ mod tests {
 
         // 2. Stashed change -> unclean.
         std::fs::write(clone_dir.join("README.md"), "stashed\n").unwrap();
-        run_git(&clone_dir, &["stash", "push", "-m", "wip-stash"]);
+        git_in(&clone_dir, &["stash", "push", "-m", "wip-stash"]);
         let rep_stash = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
         assert!(!rep_stash.clean);
         assert!(!rep_stash.stash_entries.is_empty());
-        run_git(&clone_dir, &["stash", "drop"]);
+        git_in(&clone_dir, &["stash", "drop"]);
 
         // 3. Extra local branch with unmerged commit -> unclean.
-        run_git(&clone_dir, &["checkout", "-b", "lane/extra-side"]);
+        git_in(&clone_dir, &["checkout", "-b", "lane/extra-side"]);
         std::fs::write(clone_dir.join("side.txt"), "side\n").unwrap();
-        run_git(&clone_dir, &["add", "side.txt"]);
-        run_git(&clone_dir, &["commit", "-m", "side commit"]);
-        run_git(&clone_dir, &["checkout", &lane.lane_branch]);
+        git_in(&clone_dir, &["add", "side.txt"]);
+        git_in(&clone_dir, &["commit", "-m", "side commit"]);
+        git_in(&clone_dir, &["checkout", &lane.lane_branch]);
         let rep_branch = verify_lane_clone_clean(&clone_dir, &lane.lane_branch).unwrap();
         assert!(!rep_branch.clean);
         assert!(!rep_branch.extra_branches.is_empty());

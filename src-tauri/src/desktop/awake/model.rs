@@ -67,7 +67,7 @@ impl LidReading {
 }
 
 /// Identity of a process frozen (`SIGSTOP`) by the Keep Awake freezer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FrozenProcess {
     pub pid: i32,
@@ -76,19 +76,8 @@ pub struct FrozenProcess {
     pub bundle_id: Option<String>,
 }
 
-impl Default for FrozenProcess {
-    fn default() -> Self {
-        Self {
-            pid: 0,
-            started_at_us: 0,
-            boot_session: String::new(),
-            bundle_id: None,
-        }
-    }
-}
-
 /// Prior volume/mute state of a CoreAudio output device muted on lid close.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedAudioOutput {
     pub device_uid: String,
@@ -98,33 +87,12 @@ pub struct SavedAudioOutput {
     pub save_id: u64,
 }
 
-impl Default for SavedAudioOutput {
-    fn default() -> Self {
-        Self {
-            device_uid: String::new(),
-            name: String::new(),
-            volume: None,
-            muted: None,
-            save_id: 0,
-        }
-    }
-}
-
 /// Prior `NSAppSleepDisabled` CFPreferences state recorded before overriding.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppNapOverride {
     pub bundle_id: String,
     pub prior_value: Option<bool>,
-}
-
-impl Default for AppNapOverride {
-    fn default() -> Self {
-        Self {
-            bundle_id: String::new(),
-            prior_value: None,
-        }
-    }
 }
 
 /// Mutable runtime side-effects currently armed by Waylode's Keep Awake session.
@@ -164,7 +132,7 @@ impl AwakeRuntimeState {
 }
 
 /// Record of an in-flight or timed-out privileged command (`sudo -n pmset`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UnfinishedCommandRecord {
     pub action: String,
@@ -173,19 +141,6 @@ pub struct UnfinishedCommandRecord {
     pub pid: u32,
     pub started_at_unix_ms: u64,
     pub boot_session: String,
-}
-
-impl Default for UnfinishedCommandRecord {
-    fn default() -> Self {
-        Self {
-            action: String::new(),
-            command: String::new(),
-            args: Vec::new(),
-            pid: 0,
-            started_at_unix_ms: 0,
-            boot_session: String::new(),
-        }
-    }
 }
 
 /// Persisted Keep Awake session journal (`session.json`).
@@ -717,17 +672,23 @@ mod tests {
         let parsed: AwakeConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(parsed, AwakeConfig::default());
 
-        let mut bad = AwakeConfig::default();
-        bad.battery_low_power_floor = 5;
-        bad.battery_end_floor = 10;
+        let bad = AwakeConfig {
+            battery_low_power_floor: 5,
+            battery_end_floor: 10,
+            ..AwakeConfig::default()
+        };
         assert!(bad.validate().is_err());
 
-        let mut bad_duration = AwakeConfig::default();
-        bad_duration.default_duration_secs = 10;
+        let bad_duration = AwakeConfig {
+            default_duration_secs: 10,
+            ..AwakeConfig::default()
+        };
         assert!(bad_duration.validate().is_err());
 
-        let mut bad_ssid = AwakeConfig::default();
-        bad_ssid.hotspot_ssid = "bad\nssid".to_string();
+        let bad_ssid = AwakeConfig {
+            hotspot_ssid: "bad\nssid".to_string(),
+            ..AwakeConfig::default()
+        };
         assert!(bad_ssid.validate().is_err());
     }
 

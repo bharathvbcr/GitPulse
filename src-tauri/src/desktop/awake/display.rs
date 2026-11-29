@@ -603,8 +603,14 @@ mod imp {
 
         // SAFETY: Verified signatures `int DisplayServicesGetBrightness(CGDirectDisplayID, float*)`
         // and `int DisplayServicesSetBrightness(CGDirectDisplayID, float)`.
-        let get = unsafe { std::mem::transmute(get_sym) };
-        let set = unsafe { std::mem::transmute(set_sym) };
+        let get = unsafe {
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(u32, *mut f32) -> i32>(
+                get_sym,
+            )
+        };
+        let set = unsafe {
+            std::mem::transmute::<*mut libc::c_void, unsafe extern "C" fn(u32, f32) -> i32>(set_sym)
+        };
         Ok(DisplayServicesFns { get, set })
     }
 

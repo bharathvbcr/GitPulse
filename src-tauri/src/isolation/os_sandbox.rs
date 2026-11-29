@@ -35,12 +35,12 @@ fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
     let mut env = Vec::new();
     if spec.egress.mode == EgressMode::Allowlist {
         if let Some(proxy_addr) = &spec.egress_proxy_addr {
-            let proxy_url = if proxy_addr.starts_with("http://") || proxy_addr.starts_with("https://")
-            {
-                proxy_addr.clone()
-            } else {
-                format!("http://{proxy_addr}")
-            };
+            let proxy_url =
+                if proxy_addr.starts_with("http://") || proxy_addr.starts_with("https://") {
+                    proxy_addr.clone()
+                } else {
+                    format!("http://{proxy_addr}")
+                };
             for key in [
                 "HTTP_PROXY",
                 "HTTPS_PROXY",
@@ -410,6 +410,7 @@ where
 mod tests {
     use super::*;
     use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
+    use crate::procguard::LockedSpawn as _;
 
     fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {
         IsolationSpawnSpec {
@@ -474,7 +475,11 @@ mod tests {
     #[test]
     fn fails_closed_when_sandbox_binary_is_missing() {
         let dir = tempfile::tempdir().unwrap();
-        let spec = sample_spec(dir.path(), &dir.path().join(".git"), &dir.path().join(".ssh"));
+        let spec = sample_spec(
+            dir.path(),
+            &dir.path().join(".git"),
+            &dir.path().join(".ssh"),
+        );
         let err = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| false).unwrap_err();
         assert!(err.contains("Fail-closed"));
     }
@@ -484,7 +489,10 @@ mod tests {
         let env = vec![
             ("PATH".to_owned(), "/usr/bin".to_owned()),
             ("SSH_AUTH_SOCK".to_owned(), "/tmp/agent.sock".to_owned()),
-            ("DOCKER_HOST".to_owned(), "unix:///var/run/docker.sock".to_owned()),
+            (
+                "DOCKER_HOST".to_owned(),
+                "unix:///var/run/docker.sock".to_owned(),
+            ),
         ];
         for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
             let stripped = sanitized_os_sandbox_env(&env, mode);
@@ -492,7 +500,11 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let mut spec = sample_spec(tmp.path(), &tmp.path().join(".git"), &tmp.path().join(".ssh"));
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
         spec.egress.mode = EgressMode::Allowlist;
         spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
         let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
@@ -539,7 +551,7 @@ mod tests {
         .unwrap();
         let out_allow = std::process::Command::new(&cmd_allow.program)
             .args(&cmd_allow.args)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             out_allow.status.success(),
@@ -562,7 +574,7 @@ mod tests {
             .unwrap();
             let out_deny = std::process::Command::new(&cmd_deny.program)
                 .args(&cmd_deny.args)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(
                 !out_deny.status.success(),
@@ -591,7 +603,7 @@ mod tests {
         .unwrap();
         let out_ptr = std::process::Command::new(&cmd_ptr.program)
             .args(&cmd_ptr.args)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             !out_ptr.status.success(),
@@ -614,7 +626,7 @@ mod tests {
             let cmd_mv = wrap_command("/bin/sh", &["-c".into(), mv_cmd.clone()], &spec).unwrap();
             let out_mv = std::process::Command::new(&cmd_mv.program)
                 .args(&cmd_mv.args)
-                .output()
+                .output_locked()
                 .unwrap();
             assert!(
                 !out_mv.status.success(),
@@ -631,7 +643,7 @@ mod tests {
         .unwrap();
         let out_read = std::process::Command::new(&cmd_read_deny.program)
             .args(&cmd_read_deny.args)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             !out_read.status.success(),
@@ -646,7 +658,7 @@ mod tests {
         let cmd_proxy = wrap_command("/bin/echo", &["ok".into()], &proxy_spec).unwrap();
         let out_proxy = std::process::Command::new(&cmd_proxy.program)
             .args(&cmd_proxy.args)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             out_proxy.status.success(),
@@ -664,7 +676,7 @@ mod tests {
         .unwrap();
         let out_allowlist_unix = std::process::Command::new(&cmd_allowlist_unix.program)
             .args(&cmd_allowlist_unix.args)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             !out_allowlist_unix.status.success(),
@@ -685,7 +697,7 @@ mod tests {
         .unwrap();
         let out_net = std::process::Command::new(&cmd_net.program)
             .args(&cmd_net.args)
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             !out_net.status.success(),
@@ -704,15 +716,27 @@ mod tests {
         std::fs::write(&secret_file, "password=123").unwrap();
 
         let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh_dir);
-        spec.deny_read.push(secret_file.to_string_lossy().into_owned());
-        spec.deny_read.push(tmp.path().join("missing-dotfile").to_string_lossy().into_owned());
+        spec.deny_read
+            .push(secret_file.to_string_lossy().into_owned());
+        spec.deny_read.push(
+            tmp.path()
+                .join("missing-dotfile")
+                .to_string_lossy()
+                .into_owned(),
+        );
 
         let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
         assert!(args.contains(&"--unshare-pid".to_owned()));
         assert!(args.contains(&"--unshare-ipc".to_owned()));
-        let ssh_canon = canonicalize_for_sandbox(&ssh_dir).to_string_lossy().into_owned();
-        let file_canon = canonicalize_for_sandbox(&secret_file).to_string_lossy().into_owned();
-        assert!(args.windows(2).any(|w| w == ["--tmpfs", ssh_canon.as_str()]));
+        let ssh_canon = canonicalize_for_sandbox(&ssh_dir)
+            .to_string_lossy()
+            .into_owned();
+        let file_canon = canonicalize_for_sandbox(&secret_file)
+            .to_string_lossy()
+            .into_owned();
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--tmpfs", ssh_canon.as_str()]));
         assert!(args
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));

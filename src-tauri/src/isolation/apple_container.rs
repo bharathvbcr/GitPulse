@@ -45,7 +45,10 @@ impl AppleContainerBackend {
         validate_container_image(&cfg.image)?;
 
         let workspace_mount = format!("{}:/workspace", cfg.workspace_host_path.display());
-        let mut all_mounts = vec![format!("{}:/workspace:rw", cfg.workspace_host_path.display())];
+        let mut all_mounts = vec![format!(
+            "{}:/workspace:rw",
+            cfg.workspace_host_path.display()
+        )];
         all_mounts.extend(cfg.extra_ro_mounts.iter().cloned());
         validate_container_mounts(&all_mounts, cfg.git_common_dir.as_deref())?;
 
@@ -126,7 +129,7 @@ impl AppleContainerBackend {
 
     fn run_cli(&self, args: &[String], timeout: Duration) -> Result<String, String> {
         let out = run_command_with_timeout(&self.binary, args, timeout)?;
-        if !out.status.success() {
+        if !out.success {
             return Err(format!(
                 "'{}' failed: {}",
                 self.binary,
@@ -163,7 +166,7 @@ impl ContainerBackend for AppleContainerBackend {
                 detail: "'container' CLI not installed or timed out".into(),
             };
         };
-        if !out.status.success() {
+        if !out.success {
             return BackendProbe {
                 kind: ContainerRuntimeKind::AppleContainer,
                 available: false,
@@ -215,10 +218,16 @@ impl ContainerBackend for AppleContainerBackend {
 
     fn list_managed(&self) -> Result<Vec<ManagedContainerInfo>, String> {
         let out = self.run_cli(
-            &["list".into(), "--all".into(), "--format".into(), "json".into()],
+            &[
+                "list".into(),
+                "--all".into(),
+                "--format".into(),
+                "json".into(),
+            ],
             PROBE_COMMAND_TIMEOUT,
         )?;
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or(serde_json::Value::Null);
         let mut items = Vec::new();
         if let Some(arr) = parsed.as_array() {
             for entry in arr {
@@ -262,7 +271,10 @@ impl ContainerBackend for AppleContainerBackend {
     }
 
     fn remove_container(&self, id_or_name: &str) -> Result<(), String> {
-        let _ = self.run_cli(&["rm".into(), "--force".into(), id_or_name.to_owned()], CONTAINER_OP_TIMEOUT)?;
+        let _ = self.run_cli(
+            &["rm".into(), "--force".into(), id_or_name.to_owned()],
+            CONTAINER_OP_TIMEOUT,
+        )?;
         Ok(())
     }
 }

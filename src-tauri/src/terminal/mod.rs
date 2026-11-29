@@ -783,7 +783,11 @@ fn resolve_container_image(
     let detected_provider = provider
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .or_else(|| (!is_default_shell).then(|| launcher_kind(resolved_shell)).flatten());
+        .or_else(|| {
+            (!is_default_shell)
+                .then(|| launcher_kind(resolved_shell))
+                .flatten()
+        });
     if let Some(cli) = detected_provider {
         return Err(format!(
             "Cannot launch provider CLI '{cli}' in Container posture without a `.devcontainer/devcontainer.json` image containing '{cli}'. Provide an admitted `.devcontainer/devcontainer.json` with a pre-built image instead of falling back to bare ubuntu:24.04."
@@ -1359,20 +1363,23 @@ impl TerminalSessions {
         // with no app would be delivered live instead of kept as a receipt.
         let sessions = self.downgrade();
         let app_handle = app.clone();
-        self.orchestration.set_parent_exit_closer(Arc::new(move |parent_id, child_ids| {
-            let parent = parent_id.to_owned();
-            let Some(state) = sessions.upgrade() else {
-                return;
-            };
-            let ui = orchestrate::AppOrchestrateUiSink::new(app_handle.clone());
-            let _ = crate::supervisor::spawn_once(
-                "terminal-parent-exit-close",
-                "close orchestrated children after parent exit",
-                move || {
-                    orchestrate::close_children_on_parent_exit(&state, &ui, &parent, &child_ids);
-                },
-            );
-        }));
+        self.orchestration
+            .set_parent_exit_closer(Arc::new(move |parent_id, child_ids| {
+                let parent = parent_id.to_owned();
+                let Some(state) = sessions.upgrade() else {
+                    return;
+                };
+                let ui = orchestrate::AppOrchestrateUiSink::new(app_handle.clone());
+                let _ = crate::supervisor::spawn_once(
+                    "terminal-parent-exit-close",
+                    "close orchestrated children after parent exit",
+                    move || {
+                        orchestrate::close_children_on_parent_exit(
+                            &state, &ui, &parent, &child_ids,
+                        );
+                    },
+                );
+            }));
     }
 
     pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
@@ -3218,9 +3225,8 @@ pub fn spawn_session_in<R: tauri::Runtime>(
 
 /// [`spawn_session_in`] for a caller that knows what the session resumes, in
 /// which mode it runs and which offer it reopens ([`session_ledger::SpawnHints`]).
-/// Every session is recorded in the ledger by the spawn owner ([`spawn_at`]),
+/// Every session is recorded in the ledger by the spawn owner ([`spawn_at_with_isolation`]),
 /// whichever route started it; this only carries what the owner cannot see.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_session_recorded<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -4439,37 +4445,8 @@ fn spawn_session_with_isolation<R: tauri::Runtime>(
 /// that need this process (the load governor's override is held here), the
 /// session id, the per-session capability token (`GITPULSE_SESSION_TOKEN`) and
 /// Option A lineage registration, and the ledger record once the session exists.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn spawn_at(
-    state: &TerminalSessions,
-    place: Place,
-    rows: u16,
-    cols: u16,
-    program: Option<String>,
-    args: Option<Vec<String>>,
-    env: Option<HashMap<String, String>>,
-    output: OutputSink,
-    events: Arc<dyn SessionEvents>,
-    observer: Option<Arc<dyn SessionObserver>>,
-    orchestrated: Option<orchestrate::ChildSpawnMeta>,
-) -> Result<TerminalSpawned, CommandError> {
-    spawn_at_with_isolation(
-        state,
-        place,
-        rows,
-        cols,
-        program,
-        args,
-        env,
-        output,
-        events,
-        observer,
-        orchestrated,
-        session_ledger::SpawnHints::default(),
-        None,
-    )
-}
-
+/// `isolation` carries the posture the session runs under, `None` for a native
+/// spawn.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_at_with_isolation(
     state: &TerminalSessions,
@@ -4744,18 +4721,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     || !effective_spec.egress.credential_bindings.is_empty())
             {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
-                let proxy_auth_token =
-                    crate::terminal::orchestrate::mint_session_token()?;
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
                 let proxy = spawn_egress_proxy_thread(
                     effective_spec.egress.clone(),
                     secrets,
                     proxy_auth_token.clone(),
                 )
                 .map_err(CommandError::plain)?;
-                proxy_url_override = Some(format!(
-                    "http://waylode:{proxy_auth_token}@{}",
-                    proxy.addr
-                ));
+                proxy_url_override =
+                    Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
                 effective_spec.egress_proxy_addr = Some(proxy.addr);
                 os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
@@ -4770,9 +4744,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             )
             .map_err(CommandError::plain)?
         } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
-            let audit =
-                crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
-                    .map_err(CommandError::plain)?;
+            let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
+                .map_err(CommandError::plain)?;
             if audit.found && !audit.admitted {
                 return Err(CommandError::plain(
                     "devcontainer configuration rejected by hardened isolation policy",
@@ -4787,10 +4760,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             .map_err(CommandError::plain)?;
             let backend = crate::isolation::backend::select_backend(spec.runtime)
                 .map_err(CommandError::plain)?;
-            let lane_id = spec
-                .lane_id
-                .clone()
-                .unwrap_or_else(|| session_id.clone());
+            let lane_id = spec.lane_id.clone().unwrap_or_else(|| session_id.clone());
             let active_containers = engine
                 .lock_sessions()
                 .values()
@@ -4798,8 +4768,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 .count();
             let limits =
                 crate::sysload::container_lane_memory_budget(&spec.limits, active_containers + 1);
-            let repo_hash =
-                crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
+            let repo_hash = crate::isolation::backend::short_repo_hash(&repo.to_string_lossy());
 
             // Option A container git boundary (#27): validate lane branch BEFORE touching
             // directories and place clones outside sandboxed `$TMPDIR`.
@@ -4848,10 +4817,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     || !spec.egress.credential_bindings.is_empty())
             {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
-                let proxy_auth_token =
-                    crate::terminal::orchestrate::mint_session_token().map_err(|e| {
+                let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
+                    .inspect_err(|_| {
                         let _ = std::fs::remove_dir_all(&lane_root);
-                        e
                     })?;
                 let proxy = match spawn_egress_proxy_thread(
                     spec.egress.clone(),
@@ -4878,21 +4846,23 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 proxy_shutdown = Some(proxy.shutdown);
             }
 
-            if let Err(err) = backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
-                lane_id: lane_id.clone(),
-                boot_id: crate::isolation::reconcile::current_boot_id().to_owned(),
-                repo_hash,
-                image,
-                workspace_host_path: isolated_git.clone_dir.clone(),
-                git_common_dir,
-                limits,
-                egress: spec.egress.clone(),
-                egress_proxy_addr,
-                env: container_env,
-                command: vec!["sleep".to_owned(), "infinity".to_owned()],
-                extra_ro_mounts: Vec::new(),
-                use_linux_named_caches: true,
-            }) {
+            if let Err(err) =
+                backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
+                    lane_id: lane_id.clone(),
+                    boot_id: crate::isolation::reconcile::current_boot_id().to_owned(),
+                    repo_hash,
+                    image,
+                    workspace_host_path: isolated_git.clone_dir.clone(),
+                    git_common_dir,
+                    limits,
+                    egress: spec.egress.clone(),
+                    egress_proxy_addr,
+                    env: container_env,
+                    command: vec!["sleep".to_owned(), "infinity".to_owned()],
+                    extra_ro_mounts: Vec::new(),
+                    use_linux_named_caches: true,
+                })
+            {
                 if let Some(tx) = proxy_shutdown {
                     let _ = tx.send(());
                 }
@@ -13427,7 +13397,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut caller_env = HashMap::new();
         caller_env.insert("SSH_AUTH_SOCK".to_owned(), "/tmp/fake-ssh.sock".to_owned());
-        caller_env.insert("DOCKER_HOST".to_owned(), "unix:///var/run/docker.sock".to_owned());
+        caller_env.insert(
+            "DOCKER_HOST".to_owned(),
+            "unix:///var/run/docker.sock".to_owned(),
+        );
         caller_env.insert("ANTHROPIC_API_KEY".to_owned(), "sk-real-secret".to_owned());
 
         for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
@@ -13461,8 +13434,8 @@ mod tests {
                 degraded_reason: None,
             };
 
-            let proxy_override = (mode == EgressMode::Allowlist)
-                .then_some("http://waylode:tok@127.0.0.1:4555");
+            let proxy_override =
+                (mode == EgressMode::Allowlist).then_some("http://waylode:tok@127.0.0.1:4555");
             let cmd = super::prepare_os_sandbox_pty_command(
                 "/bin/sh",
                 false,
@@ -13512,11 +13485,15 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    unauthenticated.get_env("HTTP_PROXY").and_then(|v| v.to_str()),
+                    unauthenticated
+                        .get_env("HTTP_PROXY")
+                        .and_then(|v| v.to_str()),
                     Some("http://127.0.0.1:4555")
                 );
                 assert_eq!(
-                    unauthenticated.get_env("ALL_PROXY").and_then(|v| v.to_str()),
+                    unauthenticated
+                        .get_env("ALL_PROXY")
+                        .and_then(|v| v.to_str()),
                     Some("http://127.0.0.1:4555")
                 );
             }
@@ -13541,7 +13518,9 @@ mod tests {
         // Provider CLIs without a configured devcontainer image must refuse with an actionable error.
         for cli in ["claude", "codex", "agy", "grok"] {
             let err = super::resolve_container_image(&empty_audit, false, Some(cli), cli)
-                .expect_err(&format!("{cli} without devcontainer image must fail closed"));
+                .expect_err(&format!(
+                    "{cli} without devcontainer image must fail closed"
+                ));
             assert!(
                 err.contains(cli) && err.contains("devcontainer"),
                 "unexpected error for {cli}: {err}"
@@ -13579,29 +13558,10 @@ mod tests {
         let host_repo = tmp.path().join("host");
         std::fs::create_dir_all(&host_repo).unwrap();
 
-        let git = |dir: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "Test")
-                .env("GIT_AUTHOR_EMAIL", "test@example.com")
-                .env("GIT_COMMITTER_NAME", "Test")
-                .env("GIT_COMMITTER_EMAIL", "test@example.com")
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        git(&host_repo, &["init"]);
+        crate::test_support::git_in(&host_repo, &["init"]);
         std::fs::write(host_repo.join("README.md"), "base\n").unwrap();
-        git(&host_repo, &["add", "README.md"]);
-        git(&host_repo, &["commit", "-m", "initial"]);
+        crate::test_support::git_in(&host_repo, &["add", "README.md"]);
+        crate::test_support::git_in(&host_repo, &["commit", "-m", "initial"]);
 
         // 1. Dirty workspace must set preserve_on_drop = true even after fetch succeeds.
         let dirty_lane_root = tmp.path().join("lane-dirty");

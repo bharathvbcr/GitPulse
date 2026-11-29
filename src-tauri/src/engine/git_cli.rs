@@ -1324,6 +1324,27 @@ pub(crate) fn git_global_observed_with_env(
     run_observed(&mut cmd, &label, timeout, None, MAX_OUTPUT_BYTES, observer)
 }
 
+/// [`git_captured`] with a caller-chosen timeout and extra child environment,
+/// set after the scrub like the other pins (an inherited `GIT_*` name is never
+/// trusted, but one the caller asks for here is): for a caller whose contract
+/// names a variable the seam does not pin, such as the container git
+/// boundary's `GIT_CONFIG_NOSYSTEM=1`. Same trust check, spawn gate and output
+/// caps; the finished run comes back whatever its exit status.
+pub(crate) fn git_captured_with_env(
+    repo: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&str, &str)],
+) -> Result<BoundedRun, CommandError> {
+    crate::repository_trust::require(repo)?;
+    let label = format!("git {}", subcommand(args));
+    let mut cmd = git_command(Some(repo), args);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
+    run_bounded_capped(cmd, &label, timeout, None, MAX_OUTPUT_BYTES)
+}
+
 pub fn git_global(args: &[&str]) -> Result<Vec<u8>, CommandError> {
     git_timeout(None, args, DEFAULT_TIMEOUT, None)
 }

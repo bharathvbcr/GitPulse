@@ -21,8 +21,8 @@ use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
 use crate::terminal::{
     bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
-    is_session_id, spawn_at, spawn_at_with_isolation, write_input, write_input_with_origin,
-    InputOrigin, OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
+    is_session_id, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
+    OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
 #[cfg(unix)]
@@ -304,7 +304,7 @@ pub const CHILD_PERMISSION_MODES: [&str; 5] =
 /// Allowed child launchers for `Spawn`.
 pub const ALLOWED_CHILD_LAUNCHERS: [&str; 6] = ["shell", "claude", "agy", "codex", "manvi", "grok"];
 
-/// Metadata attached when [`spawn_at`] spawns an orchestrated child.
+/// Metadata attached when [`spawn_at_with_isolation`] spawns an orchestrated child.
 #[derive(Debug, Clone)]
 pub(crate) struct ChildSpawnMeta {
     pub parent_session_id: String,
@@ -5799,7 +5799,7 @@ pub(crate) mod tests {
         let ui = TestUiSink::default();
 
         // Spawn a genuine user-opened shell (`orchestrated = None`).
-        let user_shell = spawn_at(
+        let user_shell = spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -5813,6 +5813,8 @@ pub(crate) mod tests {
             discard_sink(),
             Arc::new(RecordingEvents),
             None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
             None,
         )
         .expect("user shell");
@@ -6815,7 +6817,7 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
 
-        let user_shell = spawn_at(
+        let user_shell = spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -6829,6 +6831,8 @@ pub(crate) mod tests {
             discard_sink(),
             Arc::new(RecordingEvents),
             None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
             None,
         )
         .expect("user shell");
@@ -7029,7 +7033,7 @@ pub(crate) mod tests {
         let fake = bin.path().join("claude");
         std::fs::write(&fake, "#!/bin/sh\nsleep 30\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let child = crate::terminal::spawn_at(
+        let child = crate::terminal::spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -7053,6 +7057,8 @@ pub(crate) mod tests {
                 pool_id: None,
                 pool_token_hash: None,
             }),
+            crate::terminal::session_ledger::SpawnHints::default(),
+            None,
         )
         .expect("agent child");
         assert!(ledger.row_id_for_terminal(&child.id).is_some());
@@ -7876,7 +7882,7 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let ui = TestUiSink::default();
 
-        let user_shell = spawn_at(
+        let user_shell = spawn_at_with_isolation(
             &state,
             Place::Repo {
                 repo_path: repo.clone(),
@@ -7890,6 +7896,8 @@ pub(crate) mod tests {
             discard_sink(),
             Arc::new(RecordingEvents),
             None,
+            None,
+            crate::terminal::session_ledger::SpawnHints::default(),
             None,
         )
         .expect("user shell");

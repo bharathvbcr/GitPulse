@@ -40,18 +40,13 @@ fn compute_boot_id() -> String {
             }
         }
     }
+    // Read in-process: a subprocess that failed transiently would cache the
+    // `pid-` fallback below for this process's life, and reconcile reaps every
+    // managed container whose boot label differs from it.
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "kern.bootsessionuuid"])
-            .output()
-        {
-            if out.status.success() {
-                let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-                if !trimmed.is_empty() {
-                    return trimmed;
-                }
-            }
+        if let Some(id) = crate::sysload::boot_session_uuid() {
+            return id;
         }
     }
     format!("pid-{}", std::process::id())
@@ -94,7 +89,9 @@ pub fn reconcile_managed_lanes(
         let containers = match backend.list_managed() {
             Ok(c) => c,
             Err(e) => {
-                report.errors.push(format!("{}: {e}", backend.kind().as_str()));
+                report
+                    .errors
+                    .push(format!("{}: {e}", backend.kind().as_str()));
                 continue;
             }
         };

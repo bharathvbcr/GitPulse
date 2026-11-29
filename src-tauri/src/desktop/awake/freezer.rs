@@ -755,7 +755,7 @@ mod imp {
                     in_freeze_list,
                 });
             }
-            out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+            out.sort_by_key(|a| a.name.to_lowercase());
             Ok(out)
         }
 
@@ -949,17 +949,19 @@ mod tests {
 
     #[test]
     fn hard_denylist_spares_apple_waylode_docker_suite_and_host_tree() {
-        let mut cfg = AwakeConfig::default();
         // Even if the user put protected/hard-denylisted apps into freeze_list:
-        cfg.freeze_list = vec![
-            "com.apple.Finder".into(),
-            "dev.vbcr.waylode".into(),
-            "com.docker.docker".into(),
-            "com.tinyspeck.slackmacgap".into(),
-            "com.custom.Agent".into(),
-            "manvi".into(),
-        ];
-        cfg.agent_list = vec!["com.custom.Agent".into()];
+        let cfg = AwakeConfig {
+            freeze_list: vec![
+                "com.apple.Finder".into(),
+                "dev.vbcr.waylode".into(),
+                "com.docker.docker".into(),
+                "com.tinyspeck.slackmacgap".into(),
+                "com.custom.Agent".into(),
+                "manvi".into(),
+            ],
+            agent_list: vec!["com.custom.Agent".into()],
+            ..AwakeConfig::default()
+        };
 
         let list = vec![
             cand(10, Some("com.apple.Finder"), "Finder"),

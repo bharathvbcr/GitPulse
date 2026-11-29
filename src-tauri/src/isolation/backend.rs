@@ -5,19 +5,19 @@
 //! - Cgroup v2 / microVM resource limits (`--memory`, `--memory-swap`, `--cpus`, `--pids-limit`)
 //! - Zero `--privileged`, zero `--net=host`/`--network=host`, zero `--pid=host`
 //! - Zero RW bind mounts of `<git-common-dir>` (enforced via `git_boundary::validate_container_mounts`)
-//! - Bounded subprocess timeouts (no unbounded `Command::output()`)
+//! - Bounded subprocess timeouts through the process seam (`run_command_with_timeout`)
 
+use crate::engine::process::{capture_command, CapturedOutput};
 use crate::isolation::apple_container::AppleContainerBackend;
 use crate::isolation::docker_api::OciCliBackend;
 use crate::isolation::policy::{ContainerRuntimeKind, EgressPolicy, ResourceLimits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 static ENV_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -47,7 +47,11 @@ impl EphemeralEnvFile {
         let dir = std::env::temp_dir();
         let path = dir.join(format!(
             "waylode-env-{}-{}-{seq}.env",
-            if clean_lane.is_empty() { "lane" } else { clean_lane.as_str() },
+            if clean_lane.is_empty() {
+                "lane"
+            } else {
+                clean_lane.as_str()
+            },
             std::process::id()
         ));
 
@@ -131,70 +135,23 @@ pub(crate) fn collect_container_env(
 pub const PROBE_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 pub const CONTAINER_OP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Runs a subprocess with bounded wall-clock timeout and concurrent stdout/stderr draining
-/// so a wedged container daemon can never hang Waylode indefinitely.
+/// Runs a container CLI through the process seam (`engine::process::capture_command`):
+/// the spawn gate, the inheritance lock, a hard wall-clock timeout and bounded
+/// stdout/stderr, so a wedged container daemon can never hang Waylode
+/// indefinitely. A non-zero exit is returned, not raised; a spawn failure, a
+/// timeout or output past the cap is an error.
 pub(crate) fn run_command_with_timeout(
     binary: &str,
     args: &[String],
     timeout: Duration,
-) -> Result<Output, String> {
-    let mut child = Command::new(binary)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to invoke '{binary}': {e}"))?;
-
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stdout_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut s) = stderr_pipe {
-            let _ = s.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_thread.join();
-                    let _ = err_thread.join();
-                    return Err(format!(
-                        "'{binary} {}' timed out after {}s",
-                        args.first().map(String::as_str).unwrap_or(""),
-                        timeout.as_secs()
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = out_thread.join();
-                let _ = err_thread.join();
-                return Err(format!("wait error on '{binary}': {e}"));
-            }
-        }
-    };
-
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
+) -> Result<CapturedOutput, String> {
+    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+    capture_command(binary, &argv, None, timeout, &[]).map_err(|e| {
+        format!(
+            "'{binary} {}' failed to run: {}",
+            argv.first().copied().unwrap_or(""),
+            e.message()
+        )
     })
 }
 
@@ -308,7 +265,10 @@ pub fn named_cache_volumes_for_lane(lane_id: &str) -> Vec<(String, &'static str)
     };
     vec![
         (format!("waylode-cargo-{suffix}"), "/home/waylode/.cargo"),
-        (format!("waylode-gomod-{suffix}"), "/home/waylode/go/pkg/mod"),
+        (
+            format!("waylode-gomod-{suffix}"),
+            "/home/waylode/go/pkg/mod",
+        ),
         (format!("waylode-npm-{suffix}"), "/home/waylode/.npm"),
     ]
 }
@@ -416,9 +376,9 @@ pub fn select_backend(kind: ContainerRuntimeKind) -> Result<Box<dyn ContainerBac
             Err("No local container runtime is available (install Apple Container, Docker, OrbStack, Podman, Colima, Rancher Desktop, or Kiri).".into())
         }
         ContainerRuntimeKind::AppleContainer => Ok(Box::new(AppleContainerBackend::new())),
-        ContainerRuntimeKind::RemoteSsh => Err(
-            "RemoteSsh transport is owned by the remote runner (runner::ssh).".into(),
-        ),
+        ContainerRuntimeKind::RemoteSsh => {
+            Err("RemoteSsh transport is owned by the remote runner (runner::ssh).".into())
+        }
         other => Ok(Box::new(OciCliBackend::new(other))),
     }
 }

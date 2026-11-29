@@ -165,18 +165,13 @@ pub fn is_raw_ip_or_local_host(host: &str) -> bool {
         }
     }
     let parts: Vec<&str> = lower.split('.').collect();
-    if parts.len() >= 2
-        && parts.len() <= 4
+    (2..=4).contains(&parts.len())
         && parts.iter().all(|p| {
             !p.is_empty()
                 && (p.bytes().all(|b| b.is_ascii_digit())
                     || p.strip_prefix("0x")
                         .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
         })
-    {
-        return true;
-    }
-    false
 }
 
 /// Matches a hostname against an allowlist pattern (`api.anthropic.com` or `*.github.com`),
@@ -615,7 +610,8 @@ fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>
                     .strip_prefix("Basic ")
                     .or_else(|| v.strip_prefix("basic "))
                 {
-                    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
+                    if let Ok(decoded) =
+                        base64::engine::general_purpose::STANDARD.decode(b64.trim())
                     {
                         if let Ok(creds) = std::str::from_utf8(&decoded) {
                             let pass = creds.split_once(':').map(|(_, p)| p).unwrap_or(creds);
@@ -668,13 +664,15 @@ async fn handle_client(
         Ok(Ok(false)) => return Ok(()),
         Ok(Err(_)) => {
             let mut s = reader.into_inner();
-            let _ = write_error_response(&mut s, 431, "Request Header Fields Too Large", "too large")
-                .await;
+            let _ =
+                write_error_response(&mut s, 431, "Request Header Fields Too Large", "too large")
+                    .await;
             return Ok(());
         }
         Err(_) => {
             let mut s = reader.into_inner();
-            let _ = write_error_response(&mut s, 408, "Request Timeout", "header read timeout").await;
+            let _ =
+                write_error_response(&mut s, 408, "Request Timeout", "header read timeout").await;
             return Ok(());
         }
     }
@@ -791,7 +789,8 @@ async fn handle_client(
                 credential_injected: false,
                 detail: "invalid absolute proxy URL".into(),
             });
-            let _ = write_error_response(&mut client, 400, "Bad Request", "Invalid proxy URL").await;
+            let _ =
+                write_error_response(&mut client, 400, "Bad Request", "Invalid proxy URL").await;
             return Ok(());
         }
     };
@@ -1131,9 +1130,11 @@ mod tests {
 
         // 0. Unauthenticated request receives 407 Proxy Authentication Required.
         let mut c0 = TcpStream::connect(proxy.addr).await.unwrap();
-        c0.write_all(b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n")
-            .await
-            .unwrap();
+        c0.write_all(
+            b"CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n",
+        )
+        .await
+        .unwrap();
         let mut resp0 = String::new();
         c0.read_to_string(&mut resp0).await.unwrap();
         assert!(resp0.starts_with("HTTP/1.1 407"), "resp0={resp0}");
@@ -1146,7 +1147,10 @@ mod tests {
         c1.write_all(req1.as_bytes()).await.unwrap();
         let mut resp1 = String::new();
         c1.read_to_string(&mut resp1).await.unwrap();
-        assert!(resp1.contains("x-api-key: real-top-secret"), "resp1={resp1}");
+        assert!(
+            resp1.contains("x-api-key: real-top-secret"),
+            "resp1={resp1}"
+        );
         assert!(!resp1.contains("waylode-proxy-placeholder"));
         assert!(!resp1.contains("ses-tok"));
 
@@ -1167,7 +1171,9 @@ mod tests {
         let mut c3 = TcpStream::connect(proxy.addr).await.unwrap();
         let huge = "X-Big: ".to_owned() + &"a".repeat(70 * 1024) + "\r\n";
         let _ = c3
-            .write_all(format!("GET http://127.0.0.1:{other_port}/ HTTP/1.1\r\n{huge}\r\n").as_bytes())
+            .write_all(
+                format!("GET http://127.0.0.1:{other_port}/ HTTP/1.1\r\n{huge}\r\n").as_bytes(),
+            )
             .await;
         let mut resp3 = String::new();
         let _ = c3.read_to_string(&mut resp3).await;

@@ -395,6 +395,8 @@ fn hash_boot_id(text: &str) -> u64 {
     hash.max(1)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use imp::boot_session_uuid;
 pub(super) use imp::{boot_id, shared_monotonic_ns, thread_cpu_ns, Activity, HostProbe};
 
 /// Puts the calling thread in the user-initiated QoS class (macOS), so the
@@ -490,6 +492,12 @@ mod imp {
         *ID.get_or_init(|| {
             sysctl_string(c"kern.bootsessionuuid").map_or(0, |id| super::hash_boot_id(&id))
         })
+    }
+
+    /// This boot's identity (`kern.bootsessionuuid`) as text, read in-process:
+    /// no child to spawn, so no gate, deadline or load deferral can fail it.
+    pub(crate) fn boot_session_uuid() -> Option<String> {
+        sysctl_string(c"kern.bootsessionuuid").filter(|id| !id.is_empty())
     }
 
     pub(super) fn set_user_initiated_qos() -> Result<(), String> {

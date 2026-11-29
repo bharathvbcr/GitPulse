@@ -23,6 +23,10 @@
   import { terminalAttendance } from "../../stores/sessionAlertsStore";
 
   let ready = $state(false);
+  // The whole store publishes on every poll; a derived of the one field read
+  // here compares by value, so the attendance effect below re-runs on a tab
+  // switch, not on every status refresh.
+  const maviTabActive = $derived($repoStore.activeTab === "mavi");
   const seen = new Map<string, ThreadStatus>();
   const announced = new Map<string, number>();
 
@@ -69,7 +73,7 @@
       document.visibilityState === "visible" &&
       document.hasFocus() &&
       $interfaceStore.globalSurface === "repository" &&
-      $repoStore.activeTab === "mavi" &&
+      maviTabActive &&
       // False while an expanded terminal dock covers the view.
       maviStore.viewing &&
       maviStore.openKey === key
@@ -84,7 +88,7 @@
   $effect(() => {
     const record = maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined;
     const shown =
-      $interfaceStore.globalSurface === "repository" && $repoStore.activeTab === "mavi" && maviStore.viewing;
+      $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
     const id = shown && record?.sessionId ? record.sessionId : null;
     untrack(() => {
       attended = moveMaviAttendance(terminalAttendance, attended, id);
