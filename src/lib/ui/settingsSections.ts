@@ -15,6 +15,7 @@ export const SETTINGS_SECTION_IDS = [
   "analysis",
   "agents",
   "hygiene",
+  "awake",
   "updates",
 ] as const;
 
@@ -70,6 +71,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Repository hygiene",
     summary:
       "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
+  },
+  {
+    id: "awake",
+    label: "Keep Awake",
+    summary:
+      "Keep your Mac awake while agents run, including safely managing lid-closed power, thermal and audio state on macOS.",
   },
   {
     id: "updates",

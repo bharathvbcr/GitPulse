@@ -134,6 +134,8 @@ pub struct MenuState {
     /// from the previous state when the renderer sends a new one.
     #[serde(skip)]
     pub pressure: super::pressure::HostPressure,
+    #[serde(default)]
+    pub awake: Option<super::awake::model::AwakeSummary>,
     pub status: StatusCard,
 }
 
@@ -184,6 +186,7 @@ impl Default for MenuState {
             agents_running: 0,
             agents_informational: 0,
             pressure: super::pressure::HostPressure::default(),
+            awake: None,
             status: StatusCard::default(),
         }
     }

@@ -62,12 +62,12 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_EXPOSE_LEGACY_ENV);
 
     let names = listed();
-    assert_eq!(names.len(), 66, "expected 55 waylode_* + 11 devmap_*");
+    assert_eq!(names.len(), 68, "expected 57 waylode_* + 11 devmap_*");
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 55, "expected 55 waylode_* tools");
+    assert_eq!(own.len(), 57, "expected 57 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -81,13 +81,13 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 }
 
 #[test]
-fn expose_legacy_lists_all_55_deprecated_aliases_beside_canonical_66() {
+fn expose_legacy_lists_all_57_deprecated_aliases_beside_canonical_68() {
     let serial = crate::test_support::env::env_serial();
     let guard = crate::test_support::env::bind_env(&serial);
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    assert_eq!(names.len(), 121, "expected 66 canonical + 55 legacy tools");
+    assert_eq!(names.len(), 125, "expected 68 canonical + 57 legacy tools");
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
     assert!(names.contains(&"devmap_search".to_string()));

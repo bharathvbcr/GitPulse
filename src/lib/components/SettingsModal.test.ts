@@ -24,6 +24,11 @@ const appearanceSource = readFileSync(
   "utf8",
 );
 
+const awakeSource = readFileSync(
+  join(dirname(fileURLToPath(import.meta.url)), "AwakeSettings.svelte"),
+  "utf8",
+);
+
 const appCss = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "..", "..", "app.css"),
   "utf8",
@@ -364,7 +369,7 @@ describe("SettingsModal restore defaults", () => {
 
 describe("SettingsModal is wired to the search catalog", () => {
   /** Every `data-setting` id the template stamps on a control row. */
-  const stamped = [...(source + appearanceSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stamped = [...(source + appearanceSource + awakeSource).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
 
   it("stamps each id exactly once, so a filter cannot half-hide a row", () => {
     expect(new Set(stamped).size).toBe(stamped.length);
@@ -377,6 +382,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     // external-tools.
     expect(nestedSettings(source)).toEqual([]);
     expect(nestedSettings(appearanceSource)).toEqual([]);
+    expect(nestedSettings(awakeSource)).toEqual([]);
     expect(nestedSettings('<div data-setting="a"><div data-setting="b"></div></div>')).toEqual(["b in a"]);
     expect(nestedSettings('<div data-setting="a"></div><div data-setting="b"><div></div></div>')).toEqual([]);
   });
@@ -422,7 +428,7 @@ describe("SettingsModal is wired to the search catalog", () => {
     for (const id of stamped) {
       if (soleControl.has(id)) continue;
       expect(
-        prose(source + appearanceSource),
+        prose(source + appearanceSource + awakeSource),
         `data-setting="${id}" is not gated on the filter`,
       ).toContain(`data-setting="${id}" hidden={!shown("${id}")}`);
     }
@@ -738,5 +744,32 @@ describe("SettingsModal native rendering switches", () => {
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeGreaterThan(-1);
     expect(rows.indexOf("{#if asked && answer !== null && !answer.active}")).toBeLessThan(rows.indexOf("{:else if restartNote !== null}"));
     expect(rows).toContain("{#if answer === null}");
+  });
+});
+
+describe("SettingsModal Keep Awake panel", () => {
+  it("mounts AwakeSettings under the awake section and gates all entries on macos", () => {
+    expect(source).toContain('entry.id === "awake"');
+    expect(source).toContain("<AwakeSettings");
+    const awakeEntries = SETTINGS_CATALOG.filter((entry) => entry.section === "awake");
+    expect(awakeEntries.length).toBeGreaterThanOrEqual(10);
+    for (const entry of awakeEntries) {
+      expect(entry.requires, entry.id).toBe("macos");
+    }
+
+    resetHostPlatformForTests({
+      os: "macos",
+      dock_hiding: true,
+      browser_sessions: true,
+      native_material: true,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const awakePanel = panel(open(), "awake");
+    expect(awakePanel).toContain("Use on a stable, well-ventilated surface");
+    for (const entry of awakeEntries) {
+      expect(awakePanel).toContain(`data-setting="${entry.id}"`);
+    }
+    resetHostPlatformForTests();
   });
 });

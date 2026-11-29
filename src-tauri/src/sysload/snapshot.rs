@@ -969,6 +969,7 @@ fn decode_as(buf: &[u8], min_version: u32, known_len: usize) -> Result<Snapshot,
         memory,
         total_disk,
         thermal_temp_c,
+        ..HostSample::default()
     };
     let count = |b: &[u8], at: usize| {
         Some(SessionCount {
@@ -1462,6 +1463,7 @@ mod tests {
             }),
             total_disk: Reading::Value(926 << 30),
             thermal_temp_c: Reading::Value(64.5),
+            ..HostSample::default()
         };
         s.compressor_delta = Reading::Value(CompressorDelta {
             thrashing_detected: 1,

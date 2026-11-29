@@ -1657,6 +1657,19 @@ where
     Ok(ManviStewardSettings::from_stored(raw))
 }
 
+fn lenient_awake<'de, D>(
+    deserializer: D,
+) -> Result<crate::desktop::awake::model::AwakeConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<crate::desktop::awake::model::AwakeConfig>(raw)
+        .ok()
+        .filter(|cfg| cfg.validate().is_ok())
+        .unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -1820,6 +1833,14 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    /// Lid-closed Keep Awake preferences. Absent or invalid entries fall back
+    /// cleanly to safe defaults.
+    #[serde(
+        default,
+        deserialize_with = "lenient_awake",
+        skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
+    )]
+    pub awake: crate::desktop::awake::model::AwakeConfig,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -1853,6 +1874,7 @@ impl Default for ToolConfig {
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            awake: crate::desktop::awake::model::AwakeConfig::default(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -2942,6 +2964,30 @@ pub fn save_idle_memory_settings(next: IdleMemorySettings) -> Result<IdleMemoryS
 /// Saves idle memory efficiency mode atomically to `tools.json`.
 pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, String> {
     Ok(save_idle_memory_settings(IdleMemorySettings { mode })?.mode)
+}
+
+/// Stored lid-closed Keep Awake settings, or safe defaults.
+pub fn awake_settings() -> crate::desktop::awake::model::AwakeConfig {
+    load().map(|cfg| cfg.awake).unwrap_or_default()
+}
+
+/// [`awake_settings`] read from `tools.json` in `dir`, for tests and hooks.
+pub fn awake_settings_in(dir: &Path) -> crate::desktop::awake::model::AwakeConfig {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.awake)
+        .unwrap_or_default()
+}
+
+/// Validates and atomically saves [`crate::desktop::awake::model::AwakeConfig`] to `tools.json`.
+pub fn save_awake_settings(
+    next: crate::desktop::awake::model::AwakeConfig,
+) -> Result<crate::desktop::awake::model::AwakeConfig, String> {
+    next.validate()?;
+    update(|cfg| {
+        cfg.awake = next;
+        Ok(())
+    })?;
+    Ok(awake_settings())
 }
 
 /// Host-wide and per-repository Manvi system steward settings, or defaults.

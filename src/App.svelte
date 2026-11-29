@@ -202,10 +202,12 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
+  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
+  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
   let isBranchCleanupOpen = $state(false);
@@ -1069,6 +1071,14 @@
       (err) => diagnostics.warn("boot:ledger-appended", err),
     );
 
+    const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
+      requestedSettingsSection = isSettingsSectionId(event.payload) ? event.payload : "awake";
+      isSettingsModalOpen = true;
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:awake-open-settings", err),
+    );
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1080,6 +1090,7 @@
         devmapListenReady,
         repoGoneListenReady,
         ledgerListenReady,
+        awakeOpenSettingsListenReady,
         tick(),
       ])
         .then(() => {
@@ -1627,7 +1638,16 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, onClose: () => (isSettingsModalOpen = false) }} />
+      <LazyMount
+        load={loadSettingsModal}
+        name="Settings"
+        props={{
+          isOpen: isSettingsModalOpen,
+          requestedSection: requestedSettingsSection,
+          onSectionHandled: () => (requestedSettingsSection = null),
+          onClose: () => (isSettingsModalOpen = false),
+        }}
+      />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />

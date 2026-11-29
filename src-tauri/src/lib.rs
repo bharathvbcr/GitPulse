@@ -399,6 +399,11 @@ pub fn run() {
             }
             {
                 use tauri::Manager as _;
+                let awake = desktop::awake::init_and_start(app.handle());
+                app.manage(awake);
+            }
+            {
+                use tauri::Manager as _;
                 harness::steward::install(
                     app.handle(),
                     app.state::<workbench::WorkbenchState>().inner().clone(),
@@ -879,6 +884,18 @@ pub fn run() {
             cmd_check_app_update,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            desktop::awake::commands::cmd_awake_status,
+            desktop::awake::commands::cmd_awake_start,
+            desktop::awake::commands::cmd_awake_extend,
+            desktop::awake::commands::cmd_awake_end,
+            desktop::awake::commands::cmd_awake_settings_get,
+            desktop::awake::commands::cmd_awake_settings_save,
+            desktop::awake::commands::cmd_awake_setup_commands,
+            desktop::awake::commands::cmd_awake_relaunch_browser,
+            desktop::awake::commands::cmd_awake_dismiss_audio_device,
+            desktop::awake::commands::cmd_awake_hotspot_secret_save,
+            desktop::awake::commands::cmd_awake_hotspot_secret_delete,
+            desktop::awake::commands::cmd_awake_running_apps,
         ])
         .build(context())
         .expect("error while building Waylode")

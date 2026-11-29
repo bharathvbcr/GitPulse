@@ -30,6 +30,7 @@
     RotateCcw,
     Search,
     X,
+    Moon,
   } from "@lucide/svelte";
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
@@ -107,12 +108,17 @@
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
+  import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
     isOpen = false,
+    requestedSection = null,
+    onSectionHandled,
     onClose,
   }: {
     isOpen?: boolean;
+    requestedSection?: SettingsSectionId | null;
+    onSectionHandled?: () => void;
     onClose?: () => void;
   } = $props();
 
@@ -326,6 +332,13 @@
   });
 
   $effect(() => {
+    if (!isOpen || !requestedSection) return;
+    query = "";
+    activeSection = requestedSection;
+    onSectionHandled?.();
+  });
+
+  $effect(() => {
     if (!isOpen) {
       clearFlash();
       clearRealign();
@@ -494,6 +507,7 @@
     analysis: FlaskConical,
     agents: Plug,
     hygiene: ShieldCheck,
+    awake: Moon,
     updates: RefreshCw,
   };
 
@@ -1432,6 +1446,12 @@
                   </div>
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
                 </div>
+              {:else if entry.id === "awake"}
+                <AwakeSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "awake"}
+                />
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"

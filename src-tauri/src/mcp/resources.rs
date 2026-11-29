@@ -877,7 +877,8 @@ mod tests {
                 "waylode_agent_send",
                 "waylode_agent_inbox",
                 "waylode_agent_wait",
-                "waylode_worktree_overlay_sync"
+                "waylode_worktree_overlay_sync",
+                "waylode_awake_session"
             ])
         );
         assert_eq!(

@@ -1706,6 +1706,154 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct AwakeStatusArgs {
+        repo_path: Option<String> = Spec::bytes(
+            "Optional repository path (ignored; Keep Awake is host-wide)",
+            1,
+            4096,
+        ),
+    }
+}
+
+tool_args! {
+    struct AwakeSessionArgs {
+        action: String = Spec::one_of(
+            "Keep Awake session action: 'start', 'extend', or 'end'",
+            &["start", "extend", "end"],
+        ),
+        duration_secs: Option<u64> = Spec::int(
+            "Session or extension duration in seconds (60..=86400)",
+            crate::desktop::awake::model::MIN_DURATION_SECS as i64,
+            crate::desktop::awake::model::MAX_DURATION_SECS,
+        ),
+        auto_agents: Option<bool> = Spec::flag(
+            "Use Auto-Agents mode for 'start' (ends when agents go idle after grace window)",
+        ),
+        screen_awake: Option<bool> = Spec::flag(
+            "Also prevent display sleep while open during 'start'",
+        ),
+        repo_path: Option<String> = Spec::bytes(
+            "Optional repository path (ignored; Keep Awake is host-wide)",
+            1,
+            4096,
+        ),
+    }
+}
+
+fn awake_sudoers_output_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    for (k, v) in [
+        ("supported", json!({ "type": "boolean" })),
+        ("installed", json!({ "type": "boolean" })),
+        ("username", json!({ "type": "string" })),
+        ("sudoersPath", json!({ "type": "string" })),
+        ("installCommand", json!({ "type": "string" })),
+        ("uninstallCommand", json!({ "type": "string" })),
+        ("uninstallBlockedReason", json!({ "type": ["string", "null"] })),
+        ("probeError", json!({ "type": ["string", "null"] })),
+        ("backstopInstalled", json!({ "type": "boolean" })),
+        ("backstopCurrent", json!({ "type": "boolean" })),
+        ("foreignSleepDisabled", json!({ "type": "boolean" })),
+    ] {
+        props.insert(k.into(), v);
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": [
+            "supported", "installed", "username", "sudoersPath",
+            "installCommand", "uninstallCommand", "uninstallBlockedReason",
+            "probeError", "backstopInstalled", "backstopCurrent", "foreignSleepDisabled"
+        ]
+    })
+}
+
+fn awake_snapshot_output_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    let mut put = |k: &str, v: Value| {
+        props.insert(k.to_string(), v);
+    };
+    put("supported", json!({ "type": "boolean" }));
+    put("active", json!({ "type": "boolean" }));
+    put("tier", json!({ "type": "string" }));
+    put("sessionId", json!({ "type": ["string", "null"] }));
+    put("mode", json!({ "type": ["object", "null"] }));
+    put("startedAtUnixMs", json!({ "type": ["integer", "null"] }));
+    put("expiresAtUnixMs", json!({ "type": ["integer", "null"] }));
+    put("remainingSecs", json!({ "type": ["integer", "null"] }));
+    put("screenAwake", json!({ "type": "boolean" }));
+    put("lidState", json!({ "type": ["string", "null"] }));
+    put("batteryPct", json!({ "type": ["integer", "null"] }));
+    put("batteryCharging", json!({ "type": ["boolean", "null"] }));
+    put("batteryPresent", json!({ "type": ["boolean", "null"] }));
+    put("instantWatts", json!({ "type": ["number", "null"] }));
+    put("thermalState", json!({ "type": ["string", "null"] }));
+    put("lowPowerMode", json!({ "type": ["boolean", "null"] }));
+    put("sleepDisabled", json!({ "type": ["boolean", "null"] }));
+    put("foreignSleepDisabled", json!({ "type": "boolean" }));
+    put("displayDarkened", json!({ "type": "boolean" }));
+    put("displayRestoreRefused", json!({ "type": "boolean" }));
+    put("keyboardRestoreRefused", json!({ "type": "boolean" }));
+    put("frozenCount", json!({ "type": "integer", "minimum": 0 }));
+    put("dockerFrozen", json!({ "type": "boolean" }));
+    put(
+        "waitingAudioDevices",
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "saveId": { "type": "integer", "minimum": 0 },
+                    "deviceUid": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["saveId", "deviceUid", "name"]
+            }
+        }),
+    );
+    put(
+        "throttledBrowsers",
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "bundleId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "pid": { "type": "integer" },
+                    "flags": { "type": "array", "items": { "type": "string" } },
+                    "startedAtUs": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["bundleId", "name", "pid", "flags", "startedAtUs"]
+            }
+        }),
+    );
+    put("sudoers", awake_sudoers_output_schema());
+    put("backstopArmed", json!({ "type": "boolean" }));
+    put("hotspotActive", json!({ "type": "boolean" }));
+    put("hotspotLastError", json!({ "type": ["string", "null"] }));
+    put("lastEndReason", json!({ "type": ["string", "null"] }));
+    put("lastEndOutcome", json!({ "type": ["object", "null"] }));
+    put("lastError", json!({ "type": ["string", "null"] }));
+    put("warnings", json!({ "type": "array", "items": { "type": "string" } }));
+
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": [
+            "supported", "active", "tier", "sessionId", "mode", "startedAtUnixMs",
+            "expiresAtUnixMs", "remainingSecs", "screenAwake", "lidState",
+            "batteryPct", "batteryCharging", "batteryPresent", "instantWatts",
+            "thermalState", "lowPowerMode", "sleepDisabled", "foreignSleepDisabled",
+            "displayDarkened", "displayRestoreRefused", "keyboardRestoreRefused",
+            "frozenCount", "dockerFrozen", "waitingAudioDevices", "throttledBrowsers",
+            "sudoers", "backstopArmed", "hotspotActive", "hotspotLastError",
+            "lastEndReason", "lastEndOutcome", "lastError", "warnings"
+        ]
+    })
+}
+
 /// Read a tool's arguments, which [`validate_arguments`] has already accepted.
 ///
 /// Extraction repeats none of the bounds; it refuses what a schema cannot say
@@ -3644,6 +3792,23 @@ fn build_tools() -> Vec<Value> {
                 ]
             }),
         ),
+        tool(
+            "waylode_awake_status",
+            "Read macOS Keep Awake status",
+            "Inspect the host Keep Awake session state, lid/battery/thermal readings, sudoers & LaunchAgent backstop readiness, waiting audio outputs, and throttled Chromium browsers. Queries the running Waylode app over its mailbox on macOS when available, or reads persisted session state otherwise.",
+            AwakeStatusArgs::properties(),
+            &AwakeStatusArgs::required(),
+            awake_snapshot_output_schema(),
+        ),
+        mutating_tool(
+            "waylode_awake_session",
+            "Control macOS Keep Awake session",
+            "Start, extend, or end the running Waylode (macOS) Keep Awake session via its single-instance mailbox. Refused off macOS or when the Waylode desktop app is not running.",
+            AwakeSessionArgs::properties(),
+            &AwakeSessionArgs::required(),
+            awake_snapshot_output_schema(),
+            false,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5437,6 +5602,56 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
                 a.base.as_deref()
             )))
         }
+        "waylode_awake_status" => {
+            let a: AwakeStatusArgs = parse(name, arguments)?;
+            let _ = a.repo_path;
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(dir) = crate::browser::profile_dir() {
+                    if let Some(owner) = crate::desktop::instance::reach_owner(
+                        &dir,
+                        std::time::Duration::from_secs(1),
+                    ) {
+                        let req = crate::desktop::instance::Request::AwakeStatus {
+                            id: format!("mcp-awake-status-{}", std::process::id()),
+                        };
+                        if let Ok(snap) = owner.awake_status(&req, std::time::Duration::from_secs(5))
+                        {
+                            return Ok(snap);
+                        }
+                    }
+                }
+            }
+            serde_json::to_value(crate::desktop::awake::status_from_disk())
+                .map_err(|e| format!("Failed to serialize Keep Awake status: {e}"))
+        }
+        "waylode_awake_session" => {
+            let a: AwakeSessionArgs = parse(name, arguments)?;
+            let _ = a.repo_path;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (a.action, a.duration_secs, a.auto_agents, a.screen_awake);
+                Err("Keep Awake session control is available on macOS only for now".to_string())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let dir = crate::browser::profile_dir()
+                    .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+                let owner = crate::desktop::instance::reach_owner(
+                    &dir,
+                    std::time::Duration::from_secs(2),
+                )
+                .ok_or("Waylode is not running, so there is no Keep Awake session host")?;
+                let req = crate::desktop::instance::Request::AwakeSession {
+                    id: format!("mcp-awake-session-{}", std::process::id()),
+                    action: a.action,
+                    duration_secs: a.duration_secs,
+                    auto_agents: a.auto_agents,
+                    screen_awake: a.screen_awake,
+                };
+                owner.awake_session(&req, std::time::Duration::from_secs(25))
+            }
+        }
         _ => Err(format!("Unknown tool: {requested}")),
     }
 }
@@ -6516,6 +6731,7 @@ mod tests {
                             | "waylode_agent_send"
                             | "waylode_agent_inbox"
                             | "waylode_agent_wait"
+                            | "waylode_awake_session"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -7409,7 +7625,7 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 9] {
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 10] {
         [
             (
                 "waylode_browser_open",
@@ -7440,6 +7656,10 @@ mod tests {
             (
                 "waylode_terminal_close",
                 json!({ "repo_path": repo, "child_session_id": "term-1-1" }),
+            ),
+            (
+                "waylode_awake_session",
+                json!({ "action": "end" }),
             ),
         ]
     }
@@ -7507,6 +7727,14 @@ mod tests {
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "waylode_awake_status",
+            "no waiting audio devices, throttled browsers, or warnings in headless fixture",
+        ),
+        (
+            "waylode_awake_session",
+            "no waiting audio devices, throttled browsers, or warnings in headless fixture",
+        ),
     ];
 
     fn is_object_only_exempt(name: &str) -> bool {
@@ -8067,6 +8295,19 @@ mod tests {
                 &term_state,
                 &child_id,
                 crate::terminal::KillOrigin::Unspecified,
+            );
+            owner.attach_awake_status(std::sync::Arc::new(|| {
+                serde_json::to_value(crate::desktop::awake::status_from_disk())
+                    .map_err(|e| e.to_string())
+            }));
+            owner.attach_awake_session(std::sync::Arc::new(|_| {
+                serde_json::to_value(crate::desktop::awake::status_from_disk())
+                    .map_err(|e| e.to_string())
+            }));
+            call_writer(
+                "waylode_awake_session",
+                json!({ "action": "end" }),
+                &mut validated,
             );
             drop(owner);
             crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
@@ -11833,6 +12074,8 @@ mod tests {
             ("waylode_codeintel_suspects", SuspectsArgs),
             ("waylode_provenance", ProvenanceArgs),
             ("waylode_landed", LandedArgs),
+            ("waylode_awake_status", AwakeStatusArgs),
+            ("waylode_awake_session", AwakeSessionArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -11967,6 +12210,8 @@ mod tests {
                 ("waylode_codeintel_suspects", SuspectsArgs),
                 ("waylode_provenance", ProvenanceArgs),
                 ("waylode_landed", LandedArgs),
+                ("waylode_awake_status", AwakeStatusArgs),
+                ("waylode_awake_session", AwakeSessionArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
