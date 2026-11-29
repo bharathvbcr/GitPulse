@@ -229,6 +229,10 @@ describe("repository trust approval", () => {
       expect(plainReason(hostile).endsWith("\u2026")).toBe(true);
     });
 
+    it("also drops zero-width characters and the Arabic letter mark, which draw nothing", () => {
+      expect(plainReason("core.hooks\u200bPath\u200c is\u200d set\u061c")).toBe("core.hooks Path is set");
+    });
+
     it("adds nothing for a repository that has no reason on record", async () => {
       expect(await messageFor(main)).not.toContain("Not allowed automatically");
       expect(await messageFor({ ...inert, not_inert: "ignored" })).not.toContain("Not allowed automatically");
@@ -244,6 +248,13 @@ describe("repository trust approval", () => {
       expect(parentOf({ ...main, path: "/code/repo", common_dir: "/code/repo/.git", git_dir: "/code/repo/.git" })).toBe("/code");
       expect(parentOf({ ...main, path: "/code/repo/wt", common_dir: "/code/repo/.git", git_dir: "/code/repo/.git/worktrees/wt" })).toBe("/code");
       expect(parentOf({ ...main, common_dir: "/srv/git/project.git" })).toBe("/srv/git");
+    });
+
+    it("offers nothing for a bare drive or a folder inside a Git directory", () => {
+      expect(parentOf({ ...main, path: "C:\\repo", common_dir: "C:\\repo\\.git", git_dir: "C:\\repo\\.git" })).toBeNull();
+      expect(parentOf({ ...main, path: "D:\\code\\repo", common_dir: "D:\\code\\repo\\.git", git_dir: "D:\\code\\repo\\.git" })).toBe("D:\\code");
+      // A submodule's Git directory lives inside its superproject's.
+      expect(parentOf({ ...main, path: "/code/super/sub", common_dir: "/code/super/.git/modules/sub", git_dir: "/code/super/.git/modules/sub" })).toBeNull();
     });
 
     const nested: TrustPreview = { ...main, path: "/code/repo", git_dir: "/code/repo/.git", common_dir: "/code/repo/.git" };
@@ -315,4 +326,45 @@ describe("repository trust approval", () => {
       expect(calls.map(call => call.command)).toContain("cmd_grant_repository_trust");
     });
   });
+describe("announcing a grant", () => {
+  beforeEach(() => {
+    vi.mocked(askConfirm).mockReset();
+    vi.mocked(askChoice).mockReset();
+  });
+
+  it("is announced for every approval recorded, so the sidebar notice can re-read, and not for a decline or an early pass", async () => {
+    const { trustGranted } = await import("./trustExtension");
+    const { get } = await import("svelte/store");
+    const before = get(trustGranted)?.count ?? 0;
+    vi.mocked(askConfirm).mockResolvedValue(true);
+    await requestRepositoryTrust(inert.path, "Trust Repository", invoker(inert).invokeFn);
+    expect(get(trustGranted)).toEqual({ path: inert.path, count: before + 1 });
+    vi.mocked(askConfirm).mockResolvedValue(false);
+    await requestRepositoryTrust(inert.path, "Trust Repository", invoker(inert).invokeFn);
+    await requestRepositoryTrust(main.path, "Trust Repository", invoker({ ...main, scope: "repository" }).invokeFn);
+    expect(get(trustGranted)?.count).toBe(before + 1);
+  });
+});
+
+describe("a launch that only starts a session", () => {
+  beforeEach(() => {
+    vi.mocked(askConfirm).mockReset();
+    vi.mocked(askChoice).mockReset();
+  });
+
+  it("passes on an older approval without offering the worktree extension", async () => {
+    const { calls, invokeFn } = invoker(legacy);
+    await expect(requestRepositoryTrust(legacy.path, "Trust Repository", invokeFn, { offerExtension: false })).resolves.toBe(legacy.path);
+    expect(askConfirm).not.toHaveBeenCalled();
+    expect(askChoice).not.toHaveBeenCalled();
+    expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+  });
+
+  it("still asks for an inert repository, which has no approval", async () => {
+    vi.mocked(askConfirm).mockResolvedValue(false);
+    const { invokeFn } = invoker(inert);
+    await expect(requestRepositoryTrust(inert.path, "Trust Repository", invokeFn, { offerExtension: false })).resolves.toBeNull();
+    expect(askConfirm).toHaveBeenCalledTimes(1);
+  });
+});
 });

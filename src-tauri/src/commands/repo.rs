@@ -92,8 +92,8 @@ pub async fn cmd_watch_repo(
     let scope = crate::watcher::WatchScope::parse(scope.as_deref())
         .map(Some)
         .map_err(IpcError::from)?;
-    // start_watch shells out to git (validate_repo, resolve_git_dir/common
-    // dir) and installs OS watches — the same blocking profile as every other
+    // start_watch shells out to git (the Git-read admission, resolve_git_dir/
+    // common dir) and installs OS watches — the same blocking profile as every other
     // reader command, so it belongs on the blocking pool rather than an async
     // worker thread. WatcherState is an Arc-backed Clone; snapshot it so the
     // 'static closure does not borrow the request-scoped State.

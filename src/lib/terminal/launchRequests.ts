@@ -120,8 +120,10 @@ export interface LaunchRequestDeps {
   /**
    * Makes sure a person's approval covers `repoPath` before a session that runs
    * its code is started there: resolves to the canonical path once it does, and
-   * null when it does not and the person declined. A fully trusted checkout
-   * answers at once, so this is one read for a launch that was already trusted.
+   * null when it does not and the person declined. A checkout with any person's
+   * approval (including an older one that does not yet reach its sibling
+   * worktrees) answers at once, so this is one read for a launch that was
+   * already trusted; the extension is never offered here.
    *
    * Absent means the channel asks nothing, which is for tests of the channel
    * itself; the app's own channel always passes it.
@@ -205,7 +207,8 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
         }
       }
       // The one place every session start passes (palette, shortcuts, the pill,
-      // Mavi, task attempts, an agent's kickoff), so it is the one place that
+      // Mavi, an agent's kickoff; task attempts spawn through the workbench
+      // and are covered in taskTerminal), so it is the one place that
       // asks. A terminal, an agent or a script runs the repository's own code,
       // which an inert repository (Git and read tools only) does not allow
       // without an approval. Asking here, before a panel is handed anything,
@@ -309,7 +312,7 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
 }
 
 export const terminalLaunchRequests = createTerminalLaunchRequests({
-  ensureTrusted: (repoPath) => requestRepositoryTrust(repoPath, "Trust Repository"),
+  ensureTrusted: (repoPath) => requestRepositoryTrust(repoPath, "Trust Repository", undefined, { offerExtension: false }),
 });
 
 /** How a claimed file request is to be opened in the panel that claimed it. */

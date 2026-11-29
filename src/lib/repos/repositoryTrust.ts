@@ -2,6 +2,7 @@ import { invoke } from "../ipc/invoke";
 import { askChoice, askConfirm } from "../stores/modalStore";
 import type { InvokeFn } from "../stores/graphStore";
 import type { FolderPreview } from "./trustedFolders";
+import { announceTrustGranted } from "./trustExtension";
 
 // How far the stored approval reaches. Mirrors `repository_trust::TrustScope`.
 //
@@ -154,8 +155,10 @@ export function plainReason(text: string): string {
   for (const ch of text) {
     const code = ch.codePointAt(0) ?? 0;
     const control = code < 0x20 || (code >= 0x7f && code <= 0x9f);
-    const bidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0x200e || code === 0x200f;
-    out += control || bidi ? " " : ch;
+    const bidi = (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069) || code === 0x200e || code === 0x200f || code === 0x061c;
+    // Zero-width characters draw nothing, so they can hide a difference in a path or reason.
+    const invisible = code >= 0x200b && code <= 0x200d;
+    out += control || bidi || invisible ? " " : ch;
   }
   const clean = out.replace(/\s+/g, " ").trim().replace(/\.+$/, "");
   const chars = Array.from(clean);
@@ -196,7 +199,12 @@ export function parentFolderOf(preview: TrustPreview): string | null {
   if (typeof preview.common_dir !== "string" || !preview.common_dir) return null;
   const common = preview.common_dir.replace(/[\\/]+$/, "");
   const repoDir = basename(common) === ".git" ? dirname(common) : common;
-  return repoDir ? dirname(repoDir) : null;
+  const parent = repoDir ? dirname(repoDir) : null;
+  // Not a folder a person keeps repositories in: a bare drive ("C:" is
+  // drive-relative), or somewhere inside a Git directory (a submodule's
+  // `<super>/.git/modules/<name>` would offer `<super>/.git/modules`).
+  if (!parent || /^[A-Za-z]:$/.test(parent) || parent.split(/[\\/]/).includes(".git")) return null;
+  return parent;
 }
 
 /**
@@ -228,12 +236,20 @@ async function folderOffer(preview: TrustPreview, invokeFn: InvokeFn): Promise<F
  * the backend allows that folder: the person then answers once for every
  * repository in it. The grant itself stays the backend's native confirmation.
  */
-export async function requestRepositoryTrust(path: string, confirmLabel: string, invokeFn: InvokeFn = invoke): Promise<string | null> {
+export async function requestRepositoryTrust(
+  path: string,
+  confirmLabel: string,
+  invokeFn: InvokeFn = invoke,
+  mode: { offerExtension?: boolean } = {},
+): Promise<string | null> {
   const preview = await invokeFn<TrustPreview>("cmd_repository_trust", { repoPath: path });
   // Every caller asks because something that runs the repository's own code was
   // refused, so an inert repository, which Git already reads, still gets the
-  // question. Only an approval ends it.
-  if (isFullyTrusted(preview) && !needsExtension(preview)) return preview.path;
+  // question. Only an approval ends it. A caller that is only starting a
+  // session (`offerExtension: false`) is satisfied by any approval that covers
+  // this checkout: the extension to sibling worktrees is a separate decision
+  // the sidebar banner offers, and a launch must not wait on it.
+  if (isFullyTrusted(preview) && (mode.offerExtension === false || !needsExtension(preview))) return preview.path;
 
   const extending = needsExtension(preview);
   const folder = extending || preview.always_ask ? null : await folderOffer(preview, invokeFn);
@@ -256,11 +272,14 @@ export async function requestRepositoryTrust(path: string, confirmLabel: string,
       // back rather than assumed: only an approval that now covers this checkout
       // lets the caller go on.
       const after = await invokeFn<TrustPreview>("cmd_repository_trust", { repoPath: path });
-      return isFullyTrusted(after) ? after.path : null;
+      if (!isFullyTrusted(after)) return null;
+      announceTrustGranted(after.path);
+      return after.path;
     }
   } else if (!(await askConfirm(options))) {
     return extending ? preview.path : null;
   }
   await invokeFn("cmd_grant_repository_trust", { repoPath: preview.path, expectedIdentity: preview.identity });
+  announceTrustGranted(preview.path);
   return preview.path;
 }

@@ -20,7 +20,8 @@
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import type { TrustPreview } from "../repos/repositoryTrust";
-  import { announceTrustExtended } from "../repos/trustExtension";
+  import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
+  import { announceTrustExtended, trustGranted } from "../repos/trustExtension";
   import { INERT_BANNER_TEXT, trustInertRepository, trustNoticeKind, type TrustNoticeKind } from "../repos/trustNotice";
 
   /**
@@ -38,6 +39,25 @@
       if (repo) void loadTrustScope(repo);
     });
     return () => inflight?.cancel();
+  });
+
+  // A grant made anywhere else (a launch, a retried mutation, a terminal's
+  // Trust button) is not this component's own button, so it re-reads the notice
+  // and brings back what the refusals had left out (the stash list, the
+  // operation probe, the last fetch). Only when it was offering something: a
+  // repository that was never gapped has nothing to fill in.
+  let seenGrant = 0;
+  $effect(() => {
+    const granted = $trustGranted;
+    untrack(() => {
+      if (!granted || granted.count === seenGrant) return;
+      seenGrant = granted.count;
+      const repo = $currentRepoPath;
+      if (!repo || identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !== identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+      const wasOffering = notice !== "none";
+      void loadTrustScope(repo);
+      if (wasOffering) void repoStore.hydrateFacet(repo, "all");
+    });
   });
 
   /**

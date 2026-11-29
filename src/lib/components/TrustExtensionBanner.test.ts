@@ -22,15 +22,15 @@ describe("TrustExtensionBanner", () => {
     // Gated on the backend's own scope answer, never on a row count or an
     // error string: an offer to fix a condition nobody established is a guess
     // wearing a button.
-    expect(source).toContain("needsExtension(preview)");
-    expect(source).toContain("{#if trustExtendable}");
+    expect(source).toContain("trustNoticeKind(preview)");
+    expect(source).toContain('{:else if notice === "extend"}');
     const fn = source.slice(
       source.indexOf("async function loadTrustScope"),
       source.indexOf("async function extendTrust"),
     );
     expect(fn).toContain('invoke<TrustPreview>("cmd_repository_trust"');
     // A failed inspection hides the offer rather than showing it.
-    expect(fn).toMatch(/catch[\s\S]*?trustExtendable = false/);
+    expect(fn).toMatch(/catch[\s\S]*?notice = "none"/);
   });
 
   it("drops a stale inspection", () => {
@@ -53,7 +53,7 @@ describe("TrustExtensionBanner", () => {
   });
 
   it("says what is currently unreadable, not just that trust is old", () => {
-    const banner = source.slice(source.indexOf("{#if trustExtendable}"));
+    const banner = source.slice(source.indexOf('{:else if notice === "extend"}'));
     expect(banner).toMatch(/before Waylode covered worktrees/i);
     expect(banner).toMatch(/left out of comparisons and collision checks/i);
     expect(banner).toContain("Extend trust to every worktree");
@@ -84,5 +84,10 @@ describe("where the banner sits", () => {
 
   it("is mounted once", () => {
     expect(sidebar.match(/<TrustExtensionBanner\b/g)?.length).toBe(1);
+  });
+
+  it("re-reads its notice and rehydrates when a grant is made anywhere else", () => {
+    expect(source).toContain("$trustGranted");
+    expect(source).toContain("hydrateFacet(repo, \"all\")");
   });
 });
