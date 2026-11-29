@@ -9303,6 +9303,7 @@ mod tests {
             updated_at_ms: 0,
             expires_at_ms: None,
             owner_pid: None,
+            owner_proc_identity: None,
             owner_proc_start_ns: None,
             session_id: None,
         }

@@ -142,7 +142,10 @@ pub(crate) fn agy_workspaces_dir(waylode_config: &Path) -> PathBuf {
 
 /// Canonical path `<waylode_config>/agy-workspaces/<uuid>.json` for
 /// `session_id`, or `None` when `session_id` is not a canonical UUID.
-pub(crate) fn agy_workspace_mapping_path(waylode_config: &Path, session_id: &str) -> Option<PathBuf> {
+pub(crate) fn agy_workspace_mapping_path(
+    waylode_config: &Path,
+    session_id: &str,
+) -> Option<PathBuf> {
     let trimmed = session_id.trim();
     if !is_canonical_uuid(trimmed) {
         return None;
@@ -164,6 +167,9 @@ pub(crate) struct AgyWorkspaceMapping {
     pub pid: Option<u32>,
     #[serde(default)]
     pub proc_start_ns: Option<u64>,
+    /// Creation identity of `pid`, recorded with `proc_start_ns` from one observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_identity: Option<String>,
     #[serde(default)]
     pub surface: Option<String>,
     #[serde(default)]
@@ -186,6 +192,7 @@ pub(crate) struct DiscoveredAntigravitySession {
     pub cwd: Option<String>,
     pub pid: Option<u32>,
     pub proc_start_ns: Option<u64>,
+    pub proc_identity: Option<String>,
     pub surface: Option<String>,
     pub lock_mtime_ms: Option<u64>,
     pub updated_at_ms: Option<u64>,
@@ -382,6 +389,7 @@ pub(crate) fn discover_antigravity_sessions_in(
                             cwd,
                             pid: mapping.pid.filter(|&p| p > 0),
                             proc_start_ns: mapping.proc_start_ns.filter(|&ns| ns > 0),
+                            proc_identity: mapping.proc_identity.filter(|id| !id.is_empty()),
                             surface,
                             lock_mtime_ms: None,
                             updated_at_ms: mapping.updated_at_ms.or(mtime_ms),
@@ -434,23 +442,25 @@ pub(crate) fn discover_antigravity_sessions_in(
                         .ok()
                         .and_then(|m| m.modified().ok())
                         .and_then(system_time_ms);
-                    let entry = by_sid
-                        .entry(sid.clone())
-                        .or_insert_with(|| DiscoveredAntigravitySession {
-                            session_id: sid,
-                            agy_home: Some(home.clone()),
-                            presence_locked: false,
-                            has_brain_dir: false,
-                            has_transcript: false,
-                            is_cli_home: cli_home,
-                            workspace_paths: Vec::new(),
-                            cwd: None,
-                            pid: None,
-                            proc_start_ns: None,
-                            surface: None,
-                            lock_mtime_ms: None,
-                            updated_at_ms: None,
-                        });
+                    let entry =
+                        by_sid
+                            .entry(sid.clone())
+                            .or_insert_with(|| DiscoveredAntigravitySession {
+                                session_id: sid,
+                                agy_home: Some(home.clone()),
+                                presence_locked: false,
+                                has_brain_dir: false,
+                                has_transcript: false,
+                                is_cli_home: cli_home,
+                                workspace_paths: Vec::new(),
+                                cwd: None,
+                                pid: None,
+                                proc_start_ns: None,
+                                proc_identity: None,
+                                surface: None,
+                                lock_mtime_ms: None,
+                                updated_at_ms: None,
+                            });
                     if entry.agy_home.is_none() || (locked && !entry.presence_locked) {
                         entry.agy_home = Some(home.clone());
                         entry.is_cli_home = cli_home;
@@ -521,7 +531,10 @@ pub(crate) fn discover_antigravity_sessions_in(
             if !session.has_brain_dir && home.join("brain").join(&session.session_id).is_dir() {
                 session.has_brain_dir = true;
             }
-            if matches!(search_antigravity(home, &session.session_id), Transcript::Found) {
+            if matches!(
+                search_antigravity(home, &session.session_id),
+                Transcript::Found
+            ) {
                 session.has_transcript = true;
             }
         } else {
@@ -531,7 +544,10 @@ pub(crate) fn discover_antigravity_sessions_in(
                     session.agy_home = Some(home.clone());
                     session.is_cli_home = is_agy_cli_home(home);
                 }
-                if matches!(search_antigravity(home, &session.session_id), Transcript::Found) {
+                if matches!(
+                    search_antigravity(home, &session.session_id),
+                    Transcript::Found
+                ) {
                     session.has_transcript = true;
                     if session.agy_home.is_none() {
                         session.agy_home = Some(home.clone());
@@ -1830,6 +1846,7 @@ mod tests {
                 "cwd": repo_a.to_string_lossy(),
                 "pid": 55123,
                 "proc_start_ns": 123_456_789_000u64,
+                "proc_identity": "linux:b:55123:9",
                 "surface": "ide",
                 "updated_at_ms": 9_000_000
             })
@@ -1858,6 +1875,7 @@ mod tests {
         assert!(!ide_sess.is_cli_home);
         assert_eq!(ide_sess.pid, Some(55123));
         assert_eq!(ide_sess.proc_start_ns, Some(123_456_789_000));
+        assert_eq!(ide_sess.proc_identity.as_deref(), Some("linux:b:55123:9"));
         assert_eq!(
             ide_sess.workspace_paths,
             vec![
@@ -1877,10 +1895,7 @@ mod tests {
             assert!(cli_sess.is_cli_home);
         }
         assert!(
-            !snap
-                .sessions
-                .iter()
-                .any(|s| s.session_id == unlocked_stale),
+            !snap.sessions.iter().any(|s| s.session_id == unlocked_stale),
             "unlocked stale lock without mapping must not be listed as active"
         );
         assert!(snap

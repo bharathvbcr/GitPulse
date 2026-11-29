@@ -42,6 +42,7 @@ export interface ReconciledPeer {
   auto_wake: boolean;
   pid?: number;
   proc_start_ns?: number;
+  proc_identity?: string;
   transcript_path?: string;
   updated_at_ms: number;
   capabilities?: PeerCapabilities;
@@ -101,6 +102,7 @@ export interface AgentLaneClaim {
   expires_at_ms?: number;
   owner_pid?: number;
   owner_proc_start_ns?: number;
+  owner_proc_identity?: string;
   session_id?: string;
 }
 
