@@ -280,7 +280,7 @@
     createCommandDecorationRing,
     extractBlockCommand,
     extractBlockOutput,
-    extractLoopbackServerUrl,
+    scanChunkForServerUrl,
     formatCommandDuration,
     formatFailedCommandForAgent,
     parseOsc133,
@@ -1674,13 +1674,12 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
-            if ($hostPlatform.browser_sessions && bytes.length > 0 && bytes.length <= 16_384) {
-              const decoded = outputTextDecoder.decode(bytes, { stream: true });
-              const readyUrl = extractLoopbackServerUrl(decoded);
-              if (readyUrl && readyUrl !== devServerUrl) {
-                devServerUrl = readyUrl;
-              }
-            }
+            const readyUrl = scanChunkForServerUrl(
+              bytes,
+              { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
+              outputTextDecoder,
+            );
+            if (readyUrl) devServerUrl = readyUrl;
             sessionActivity.output(sessionId);
             if (!active) onActivity();
           }
