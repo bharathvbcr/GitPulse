@@ -23,6 +23,14 @@ const findConversation = vi.fn();
 vi.mock("./client", async (importOriginal) => ({ ...(await importOriginal<typeof import("./client")>()), findConversation: (...args: unknown[]) => findConversation(...args), explainError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)), launchManagedRun: vi.fn() }));
 const resolveGitRoot = vi.fn();
 vi.mock("../desktop/nativeShell", () => ({ resolveGitRoot: (...args: unknown[]) => resolveGitRoot(...args) }));
+// The approval read an attempt's start makes (`cmd_repository_trust`): what a
+// person's approval covers, by checkout. Fully trusted unless a test says otherwise.
+const trustScope = vi.fn((_path: string): string => "repository");
+const invokeIpc = vi.fn(async (command: string, args?: { repoPath?: string }) => {
+  if (command !== "cmd_repository_trust") throw new Error(`unexpected command ${command}`);
+  return { path: args?.repoPath ?? "", git_dir: "/g", common_dir: "/g", identity: "i", scope: trustScope(args?.repoPath ?? ""), worktrees: 1 };
+});
+vi.mock("../ipc/invoke", async (importOriginal) => ({ ...(await importOriginal<typeof import("../ipc/invoke")>()), invoke: (...args: [string, { repoPath?: string }?]) => invokeIpc(...args) }));
 const focusTerminalSession = vi.fn();
 vi.mock("../terminal/sessionFocus", () => ({ focusTerminalSession: (...args: unknown[]) => focusTerminalSession(...args) }));
 
@@ -49,6 +57,7 @@ beforeEach(() => {
   // A checkout root resolves to itself.
   resolveGitRoot.mockReset(); resolveGitRoot.mockImplementation(async (path: string) => path);
   familyOf.mockReset(); familyOf.mockResolvedValue(null);
+  trustScope.mockReset(); trustScope.mockReturnValue("repository");
 });
 afterEach(() => {
   for (const request of get(taskTerminalRequests)) consumeTaskTerminalRequest(request);
@@ -441,6 +450,60 @@ describe("a checkout that opened waiting to be trusted", () => {
     repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: true }] });
     openRepo.mockResolvedValue(true);
     expect(await showAttemptTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+  });
+});
+
+// An inert checkout is admitted, so its tab is not blocked, but a terminal in it
+// is refused by the backend (an agent runs the repository's own code). The
+// attempt's start used to queue it anyway: the dock hosted it, the spawn was
+// refused with a bare code and message, and the row showed the raw sentence.
+describe("a checkout that is admitted but not approved (inert)", () => {
+  it("waits as 'Needs trust' and no panel may take its request", async () => {
+    const { requestFor } = await import("../terminal/taskLaunches");
+    trustScope.mockReturnValue("inert");
+    repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
+    openRepo.mockResolvedValue(true);
+    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "a", trustPending: true }]);
+    expect(requestFor(get(taskTerminalRequests), "/work/a", { caseInsensitive: false })).toBeUndefined();
+  });
+
+  it("is the same answer when the reader asks to see the terminal", async () => {
+    trustScope.mockReturnValue("inert");
+    repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
+    openRepo.mockResolvedValue(true);
+    expect(await showAttemptTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+  });
+
+  it("waits for a worktree hosted by another open checkout of an approved repository's inert sibling too", async () => {
+    trustScope.mockImplementation((path) => (path === "/work/a/.wt/x" ? "inert" : "repository"));
+    repoState.set({ currentPath: "/work/a", openTabs: [{ id: "main", path: "/work/a", family: "/work/a/.git", familyRoot: "/work/a" }] });
+    familyOf.mockResolvedValue("/work/a/.git");
+    resolveGitRoot.mockImplementation(async (path: string) => path);
+    expect(await startTaskTerminal(run("w", "/work/a/.wt/x"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a/.wt/x" });
+    expect(openRepo).not.toHaveBeenCalled();
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "w", trustPending: true }]);
+  });
+
+  it("treats a read that failed as not approved, never as approved", async () => {
+    invokeIpc.mockRejectedValueOnce(new Error("boom"));
+    repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
+    openRepo.mockResolvedValue(true);
+    expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
+  });
+
+  it("starts once the grant is confirmed, and not when the prompt was declined", async () => {
+    trustScope.mockReturnValue("inert");
+    repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
+    openRepo.mockResolvedValue(true);
+    await startTaskTerminal(run("a", "/work/a"));
+    // Declined: still inert, the request keeps waiting.
+    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "a", trustPending: true }]);
+    // Granted: the approval now covers the checkout.
+    trustScope.mockReturnValue("repository");
+    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    expect(get(taskTerminalRequests)[0]).not.toHaveProperty("trustPending");
   });
 });
 

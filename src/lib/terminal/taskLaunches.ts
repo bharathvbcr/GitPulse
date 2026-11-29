@@ -46,6 +46,15 @@ export interface TaskTerminalRequest {
    * (see `hostTabFor`).
    */
   family?: string;
+  /**
+   * The checkout has no person's approval yet (an inert or refused repository
+   * runs Git and read tools only), so no panel may start this request: the
+   * spawn would be refused by the backend with a sentence the person cannot
+   * act on. It stands, as "Needs trust", until `clearTrustPending` after a
+   * grant. Distinct from a tab's `trustRequired`, which only a blocked open
+   * sets; an inert checkout opens unblocked.
+   */
+  trustPending?: boolean;
 }
 
 /** What hosting needs to know about an open repository tab. */
@@ -313,6 +322,7 @@ export function awaitedTabIds(
 ): Set<string> {
   const wanted = new Set<string>();
   for (const request of requests) {
+    if (request.trustPending) continue;
     const host = hostTabFor(request, tabs, options);
     if (host && !host.trustRequired) wanted.add(host.id);
   }
@@ -333,7 +343,25 @@ export function requestFor(
 ): TaskTerminalRequest | undefined {
   const key = repoPath ? identityKey(repoPath, options) : "";
   if (!key) return undefined;
-  return requests.find((request) => identityKey(hostTabFor(request, tabs, options)?.path ?? request.repoPath, options) === key);
+  return requests.find((request) => !request.trustPending && identityKey(hostTabFor(request, tabs, options)?.path ?? request.repoPath, options) === key);
+}
+
+/**
+ * Lets the requests that were waiting for a person's approval of `repoPath`
+ * start: called once the approval is confirmed to cover it. The requests stay
+ * in the queue (same keys, same holds); only the wait is lifted.
+ */
+export function clearTrustPending(repoPath: string, options: PathIdentityOptions): void {
+  const key = identityKey(repoPath, options);
+  if (!key) return;
+  pending.update((items) => {
+    if (!items.some((item) => item.trustPending && identityKey(item.repoPath, options) === key)) return items;
+    return items.map((item) => {
+      if (!item.trustPending || identityKey(item.repoPath, options) !== key) return item;
+      const { trustPending: _lifted, ...rest } = item;
+      return rest;
+    });
+  });
 }
 
 /**

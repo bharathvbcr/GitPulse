@@ -4,10 +4,12 @@ import {
   attemptNotices,
   awaitedTabIds,
   clearAttemptNotice,
+  clearTrustPending,
   consumeTaskTerminalRequest,
   enqueueTaskTerminal,
   noteAttempt,
   pruneTaskTerminals,
+  requestFor,
   taskTerminalRequests,
 } from "./taskLaunches";
 import { MAX_LIVE_RUNS } from "../workbench/vocabulary";
@@ -79,5 +81,25 @@ describe("awaitedTabIds and trust", () => {
     const options = { caseInsensitive: false };
     expect([...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: true }], requests, options)]).toEqual([]);
     expect([...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: false }], requests, options)]).toEqual(["t"]);
+  });
+});
+
+describe("a request waiting for a person's approval", () => {
+  const options = { caseInsensitive: false };
+  const waiting = { runId: "a", repoPath: "/work/a", provider: "claude" as const, title: "a", trustPending: true };
+
+  it("is hosted by no panel and taken by none, even for an open unblocked tab", () => {
+    expect([...awaitedTabIds([{ id: "t", path: "/work/a", trustRequired: false }], [waiting], options)]).toEqual([]);
+    expect(requestFor([waiting], "/work/a", options)).toBeUndefined();
+  });
+
+  it("is served once the wait is lifted, and only for that checkout", () => {
+    enqueueTaskTerminal(waiting);
+    enqueueTaskTerminal({ ...waiting, runId: "b", repoPath: "/work/b" });
+    clearTrustPending("/work/a", options);
+    const [a, b] = get(taskTerminalRequests);
+    expect(a).not.toHaveProperty("trustPending");
+    expect(b).toHaveProperty("trustPending", true);
+    expect([...awaitedTabIds([{ id: "t", path: "/work/a" }], [a], options)]).toEqual(["t"]);
   });
 });

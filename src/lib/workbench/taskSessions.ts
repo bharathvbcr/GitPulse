@@ -97,7 +97,7 @@ export function attemptTerminalView(
     const served = sessions.some((session) => session.role === role);
     if (served) continue;
     // Trust first: no free slot serves a checkout the dock will not host.
-    const reason = trustPending(request.repoPath) ? "trust" : capacityFull ? "capacity" : "checkout";
+    const reason = request.trustPending || trustPending(request.repoPath) ? "trust" : capacityFull ? "capacity" : "checkout";
     waiting = { role, reason, checkout: request.repoPath };
     if (role === "attempt") break;
   }
