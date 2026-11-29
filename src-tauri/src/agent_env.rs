@@ -3,8 +3,10 @@
 //! One owner for the names, so the places that strip them from a child and the
 //! places that ask "is this process an agent's?" read the same list. Only
 //! markers this repository already depends on are here: Claude Code's own
-//! recursion markers, the one Antigravity editor variable the hook reads, and
-//! the identity Waylode itself sets on the sessions it launches. A marker
+//! recursion markers, the one Antigravity editor variable the hook reads, the
+//! two variables Codex sets in the commands its sandbox starts (a Codex run
+//! with no sandbox sets neither, so that case is not detected),
+//! and the identity Waylode itself sets on the sessions it launches. A marker
 //! that is absent proves nothing (an agent can clear its environment), so
 //! [`running_under`] is a speed bump for a person at a shell, not a boundary.
 
@@ -21,16 +23,30 @@ pub const CLAUDE_CODE_SSE_PORT: &str = "CLAUDE_CODE_SSE_PORT";
 /// Set by the Antigravity editor in the processes it starts.
 pub const ANTIGRAVITY_EDITOR_APP_ROOT: &str = "ANTIGRAVITY_EDITOR_APP_ROOT";
 
+/// Set by Codex in sandboxed commands to the sandbox in use (`seatbelt` on macOS).
+pub const CODEX_SANDBOX: &str = "CODEX_SANDBOX";
+/// Set to `1` by Codex in the commands it starts when its sandbox has the
+/// network switched off.
+pub const CODEX_SANDBOX_NETWORK_DISABLED: &str = "CODEX_SANDBOX_NETWORK_DISABLED";
+/// Exported by the remote runner's launch script for the agent it starts, a
+/// constant of Waylode's own so a launcher with no marker of its own is still
+/// recognised. Not [`AGENT_KIND_ENV`]: hooks read that to choose behaviour and
+/// the runner strips it on purpose.
+pub const RUNNER_AGENT_ENV: &str = "WAYLODE_RUNNER_AGENT";
+
 /// What a child must not inherit from a Claude Code parent, or it believes it
 /// is nested in that session.
 pub const CLAUDE_CODE_ENV: [&str; 3] = [CLAUDE_CODE, CLAUDE_CODE_ENTRYPOINT, CLAUDE_CODE_SSE_PORT];
 
 /// Every marker [`running_under`] looks for.
-const AGENT_MARKERS: [&str; 10] = [
+pub const AGENT_MARKERS: [&str; 13] = [
     CLAUDE_CODE,
     CLAUDE_CODE_ENTRYPOINT,
     CLAUDE_CODE_SSE_PORT,
     ANTIGRAVITY_EDITOR_APP_ROOT,
+    CODEX_SANDBOX,
+    CODEX_SANDBOX_NETWORK_DISABLED,
+    RUNNER_AGENT_ENV,
     AGENT_KIND_ENV,
     LEGACY_AGENT_KIND_ENV,
     TERMINAL_SESSION_ENV,
@@ -75,6 +91,9 @@ mod tests {
     fn waylode_launched_sessions_and_antigravity_are_agents() {
         for name in [
             ANTIGRAVITY_EDITOR_APP_ROOT,
+            CODEX_SANDBOX,
+            CODEX_SANDBOX_NETWORK_DISABLED,
+            RUNNER_AGENT_ENV,
             AGENT_KIND_ENV,
             TERMINAL_SESSION_ENV,
             SESSION_TOKEN_ENV,
