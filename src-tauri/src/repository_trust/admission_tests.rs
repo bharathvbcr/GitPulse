@@ -709,7 +709,8 @@ fn a_declined_or_changed_folder_grant_records_nothing() {
             false
         },
     );
-    assert!(declined.unwrap_err().message().contains("not confirmed"));
+    // The desktop command maps exactly this refusal to "not confirmed", not an error.
+    assert!(declined.unwrap_err() == folder::NOT_CONFIRMED);
     // The confirmation names the trade, in the words the owner chose.
     let shown = shown.borrow().to_lowercase();
     assert!(

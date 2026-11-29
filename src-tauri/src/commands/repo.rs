@@ -51,14 +51,19 @@ pub async fn cmd_inspect_trusted_folder(
 pub async fn cmd_grant_trusted_folder(
     path: String,
     expected_identity: String,
-) -> Result<(), IpcError> {
+) -> Result<bool, IpcError> {
     off_thread(move || {
-        crate::repository_trust::folder::grant_confirmed_as(
+        match crate::repository_trust::folder::grant_confirmed_as(
             &path,
             &expected_identity,
             crate::repository_trust::GrantSource::Desktop,
             &crate::desktop::confirm::native,
-        )
+        ) {
+            Ok(()) => Ok(true),
+            // Closing the dialog is an answer, not a failure: false, and nothing is recorded.
+            Err(e) if e == crate::repository_trust::folder::NOT_CONFIRMED => Ok(false),
+            Err(e) => Err(e),
+        }
     })
     .await
 }

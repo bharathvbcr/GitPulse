@@ -375,6 +375,11 @@ pub(crate) fn inspect_in(
 }
 
 /// Records a trusted folder after `confirm` says yes, naming the trade.
+/// The refusal a declined confirmation produces. The desktop command maps exactly
+/// this to "not confirmed" instead of an error, since a person closing the dialog
+/// is an answer, not a failure.
+pub const NOT_CONFIRMED: &str = "Folder was not trusted: the approval was not confirmed";
+
 pub fn grant_confirmed_as(
     path: &str,
     expected_identity: &str,
@@ -427,7 +432,7 @@ pub(crate) fn grant_confirmed_in(
         preview.path
     );
     if !confirm("Trust this folder?", &message) {
-        return Err("Folder was not trusted: the approval was not confirmed".into());
+        return Err(NOT_CONFIRMED.into());
     }
     let identity = snapshot(path)?;
     if serde_json::to_string(&identity).map_err(|e| e.to_string())? != expected_identity {

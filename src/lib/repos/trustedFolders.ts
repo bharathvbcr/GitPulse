@@ -33,6 +33,15 @@ export interface FolderListing {
 export const TRUSTED_FOLDER_TRADE =
   "Every repository inside a trusted folder, including ones added later, can run its hooks, scripts and tools, and agents are allowed to start in it. Trust a folder only if you trust everyone who can put a repository there.";
 
+/**
+ * What removing a folder does, as the backend defines it: repositories inside
+ * fall back to whatever else admits them, and an "always ask" recorded for one
+ * of them still holds.
+ */
+export function removedFolderMessage(folder: string): string {
+  return `Stopped trusting ${folder}. Repositories inside it fall back to whatever else admits them, and may ask for approval again.`;
+}
+
 export function folderSource(grantedBy: string): string {
   switch (grantedBy) {
     case "cli":
