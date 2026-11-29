@@ -8784,21 +8784,25 @@ fn merge_worktree_pipeline_with_gate(
                         .unwrap_or(false);
                     if still_clean {
                         let remove_argv = remove_worktree_argv(wt_path, true);
-                        let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
+                        let remove_refs: Vec<&str> =
+                            remove_argv.iter().map(String::as_str).collect();
                         match crate::harness::guard_command(anchor_str, &remove_refs) {
                             Ok(_) => {
                                 // The merge is done and stays done. Whatever is
                                 // still working in the lane keeps its worktree
                                 // and its branch; nothing is signalled before an
                                 // agent attributed to the lane has been ruled out.
-                                let hold = agent_hold(anchor_str, wt_path, Some(source_branch), false)
-                                    .or_else(|| match reap_then_hold(Path::new(wt_path), false) {
-                                        Ok(reaped) => reaped.hold,
-                                        Err(e) => Some(format!(
-                                            "could not check or reap its processes: {}",
-                                            e.message()
-                                        )),
-                                    });
+                                let hold =
+                                    agent_hold(anchor_str, wt_path, Some(source_branch), false)
+                                        .or_else(|| {
+                                            match reap_then_hold(Path::new(wt_path), false) {
+                                                Ok(reaped) => reaped.hold,
+                                                Err(e) => Some(format!(
+                                                    "could not check or reap its processes: {}",
+                                                    e.message()
+                                                )),
+                                            }
+                                        });
                                 match hold {
                                     Some(reason) => {
                                         kept_reason = Some(reason);
@@ -8823,7 +8827,8 @@ fn merge_worktree_pipeline_with_gate(
                         }
                     } else {
                         kept_reason = Some(
-                            "it has uncommitted changes, or its status could not be read".to_string(),
+                            "it has uncommitted changes, or its status could not be read"
+                                .to_string(),
                         );
                         safe_to_delete_branch = false;
                     }
