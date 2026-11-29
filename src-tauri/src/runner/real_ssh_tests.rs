@@ -748,4 +748,48 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
         0,
         "the pipe was removed once it was read"
     );
+
+    // A Mac that never writes: the same script, on the host's own /bin/sh,
+    // must leave by itself within its bound (30 s), closed, and never start
+    // the agent. A second session's folder, so the first one's state is not reused.
+    const SID2: &str = "fedcba9876543210";
+    assert_eq!(
+        sh(&format!(
+            "rm -f '{home}/p7-test/report' && umask 077 && mkdir -p '{session_home}/.waylode-runner/sessions/{SID2}' '{session_home}/.waylode-runner/worktrees/{SID2}'"
+        ))
+        .status,
+        0
+    );
+    let silent = start_script(&tools, SID2, "claude", &[], false, SignIn::MacToken).unwrap();
+    assert_eq!(
+        ssh(
+            &format!(
+                "/bin/sh -c 'cat > {session_home}/.waylode-runner/sessions/{SID2}/start.sh && mkfifo -m 600 {session_home}/.waylode-runner/sessions/{SID2}/token.pipe'"
+            ),
+            Some(silent.as_bytes())
+        )
+        .status,
+        0
+    );
+    let began = std::time::Instant::now();
+    let ended = ssh(
+        &format!("HOME='{session_home}' /bin/sh '{session_home}/.waylode-runner/sessions/{SID2}/start.sh' 2>&1"),
+        None,
+    );
+    let waited = began.elapsed();
+    assert_eq!(ended.status, 1, "it fails closed: {}", ended.stderr);
+    assert!(
+        String::from_utf8_lossy(&ended.stdout).contains("did not hand over the sign-in"),
+        "{:?}",
+        String::from_utf8_lossy(&ended.stdout)
+    );
+    assert!(
+        waited >= Duration::from_secs(25) && waited < Duration::from_secs(55),
+        "it waited the bound, not forever and not at once: {waited:?}"
+    );
+    assert_ne!(
+        sh(&format!("[ -e '{home}/p7-test/report' ]")).status,
+        0,
+        "the agent never started"
+    );
 }

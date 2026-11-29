@@ -2354,8 +2354,9 @@ impl RunnerService {
         let sent = ssh::run(&env, &argv, Some(&line), MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT)
             .and_then(|run| run.check("Handing over the Mac's sign-in"));
         if sent.is_err() {
-            // An empty write: `start.sh` reads nothing and exits.
-            if let Ok(abort) = Self::token_pipe_command(sid, ":")
+            // An empty line: `start.sh` reads nothing and exits now, rather
+            // than at its own wait bound.
+            if let Ok(abort) = Self::token_pipe_command(sid, "echo")
                 .and_then(|remote| ssh::batch_argv(&env, &runner.alias, &remote))
             {
                 let _ = ssh::run(&env, &abort, None, MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT);

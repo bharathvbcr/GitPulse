@@ -118,6 +118,10 @@ pub fn agent_flags(
     Ok(flags.unwrap_or_default())
 }
 
+/// How long `start.sh` waits for the Mac's sign-in before it gives up. Longer
+/// than the Mac's own delivery bound (20 s), so a delivery in progress wins.
+pub const MAC_SIGNIN_WAIT_SECS: u32 = 30;
+
 /// How the agent signs in, which `start.sh` is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
@@ -199,10 +203,23 @@ pub fn start_script(
         }
         script.push_str(&format!("unset {}\n", super::mac_signin::TOKEN_ENV));
         script.push_str("echo 'Waiting for your Mac sign-in from Waylode...' >&2\n");
+        // POSIX sh (dash on Debian/Ubuntu) has neither `read -t` nor `read -u`,
+        // and `read < pipe` blocks in open() until a writer appears, so the wait
+        // cannot be bounded that way. Instead the pipe is opened read-write on
+        // fd 3 (`<>` does not block on Linux), and a watchdog writes one empty
+        // line into it after the bound: the read then returns empty and the
+        // script fails closed. The Mac's real write wins whenever it is first.
         script.push_str(&format!(
-            "IFS= read -r {env} < \"{pipe}\" || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
+            "exec 3<>\"{pipe}\" || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n"
+        ));
+        script.push_str(&format!(
+            "( sleep {MAC_SIGNIN_WAIT_SECS}; echo >&3 ) &\nWL_WATCHDOG=$!\n"
+        ));
+        script.push_str(&format!(
+            "IFS= read -r {env} <&3 || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
             env = super::mac_signin::TOKEN_ENV
         ));
+        script.push_str("kill $WL_WATCHDOG 2>/dev/null\nexec 3<&-\n");
         script.push_str(&format!("rm -f \"{pipe}\"\n"));
         script.push_str(&format!(
             "[ -n \"${env}\" ] || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
@@ -240,6 +257,7 @@ pub fn start_script(
 mod tests {
     use super::*;
     use crate::procguard::LockedSpawn as _;
+    use std::process::{Command, Stdio};
 
     fn tools() -> Tools {
         Tools {
@@ -570,17 +588,73 @@ mod tests {
         let mac = start_script(&signed_out, SID, "claude", &[], false, SignIn::MacToken).unwrap();
         assert!(!mac.contains("auth login") && !mac.contains("auth status"), "{mac}");
         let pipe = "$HOME/.waylode-runner/sessions/0123456789abcdef/token.pipe";
-        let read = format!("IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < \"{pipe}\"");
+        let open = format!("exec 3<>\"{pipe}\"");
+        let read = "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN <&3".to_string();
         let at = |needle: &str| mac.find(needle).unwrap_or_else(|| panic!("{needle} missing: {mac}"));
-        assert!(at(&read) < at("rm -f"), "the pipe is removed once it is read");
+        // Bounded: the pipe is opened read-write (so the open never blocks), and a
+        // watchdog ends the wait; the descriptor is closed before the pipe goes.
+        assert!(at(&open) < at("sleep 30"), "{mac}");
+        assert!(at("sleep 30") < at(&read), "the watchdog is armed before the read");
+        assert!(at(&read) < at("exec 3<&-") && at("exec 3<&-") < at("rm -f"));
+        assert!(!mac.contains("< \""), "no blocking redirect-open of the pipe: {mac}");
         assert!(at("rm -f") < at("export CLAUDE_CODE_OAUTH_TOKEN"));
-        assert!(at("export CLAUDE_CODE_OAUTH_TOKEN") < at("exec "), "the agent is exec'd with it");
+        assert!(
+            at("export CLAUDE_CODE_OAUTH_TOKEN") < mac.rfind("exec ").unwrap(),
+            "the agent is exec'd with it"
+        );
         // Nothing prints it, traces it or passes it to another program.
         for banned in ["set -x", "echo \"$", "printf", "env CLAUDE", "CLAUDE_CODE_OAUTH_TOKEN="] {
             assert!(!mac.contains(banned), "{banned}: {mac}");
         }
         // Only Claude has a token to take.
         assert!(start_script(&tools(), SID, "codex", &[], false, SignIn::MacToken).is_err());
+    }
+
+    /// Runs the real script under `/bin/sh` (dash on the Linux hosts) with a
+    /// pipe nobody writes to, and the wait shortened to one second: it must
+    /// leave by itself, closed, with the message, and never start the agent. On
+    /// the unbounded script this test never finishes, so it polls a deadline.
+    #[test]
+    fn a_mac_that_never_writes_ends_the_wait_and_never_starts_the_agent() {
+        let mut t = tools();
+        t.login_path = "/bin:/usr/bin".into();
+        let script = start_script(&t, SID, "claude", &[], false, SignIn::MacToken)
+            .unwrap()
+            .replace(&format!("sleep {MAC_SIGNIN_WAIT_SECS}"), "sleep 1");
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join(".waylode-runner/sessions").join(SID);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(home.path().join(".waylode-runner/worktrees").join(SID)).unwrap();
+        let made = Command::new("/usr/bin/mkfifo")
+            .arg(session.join(wire::TOKEN_PIPE))
+            .status()
+            .unwrap();
+        assert!(made.success());
+        std::fs::write(home.path().join("start.sh"), &script).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg(home.path().join("start.sh"))
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn_locked()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("start.sh is still waiting on the pipe after 15 s");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(1));
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+        assert!(said.contains("did not hand over the sign-in"), "{said}");
     }
 
     /// With a prompt, no program other than the agent runs once the token is in
@@ -593,7 +667,7 @@ mod tests {
         assert!(!mac[exported..].contains("$("), "a substitution runs after export: {mac}");
         assert!(mac.contains("WL_PROMPT=$(cat"), "{mac}");
         let unset = mac.find("unset CLAUDE_CODE_OAUTH_TOKEN").expect("unset first");
-        assert!(unset < mac.find("IFS= read").unwrap());
+        assert!(unset < mac.find("exec 3<>").unwrap() && unset < mac.find("IFS= read").unwrap());
         assert!(mac.find("WL_PROMPT=").unwrap() < unset);
     }
 }
