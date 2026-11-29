@@ -4,7 +4,7 @@ Waylode brings Git, code exploration, tasks, and repository insights into one
 local-first desktop workspace with 11 specialized sections across 5 views. This is the index for maintained documentation.
 
 [Download the 0.2.0 beta](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) ·
-[Website](https://gitpulse.vbcr.dev/) · [Project overview](../README.md) ·
+[Website](https://waylode.vbcr.dev/) · [Project overview](../README.md) ·
 [Release notes](../CHANGELOG.md) · [0.2.0 notes](RELEASE_NOTES_v0.2.0.md)
 
 ## Start here
