@@ -11,15 +11,14 @@ Before opening your first repository:
    Translocation (which breaks permission persistence and blocks CLI agent linking).
    For ad-hoc beta builds you choose to trust, clear quarantine with
    `xattr -dr com.apple.quarantine /Applications/Waylode.app`.
-2. **Take the 9-step interactive walkthrough:** It opens automatically on first launch
-   and covers repository trust, all 5 views, **Fleet**, **Agents**, the **Terminal Dock**,
-   the shared task board, connecting agents, privacy & permissions, and `⌘K` power tips.
-   Replay or jump to any chapter anytime via **Help → Guided Walkthrough…** or
-   **Settings → Appearance → Guided walkthrough**.
-3. **Review Privacy & Permissions:** Open **Help → Privacy & Permissions…** (or
-   **Settings → Privacy & Permissions**) to check live macOS permission status, System
-   Settings deep links, trusted repositories, and capabilities Waylode does not request
-   (asks for no macOS permissions at launch; no camera, mic, screen recording, or accessibility entitlements; local-first with no telemetry or analytics SDK; traced network paths are listed in [PRIVACY.md](../PRIVACY.md)).
+2. **Take the 6-step interactive walkthrough:** It opens automatically on first launch
+   and covers opening a repository and trust, the 5 views, the task board, permissions,
+   and readiness. Replay anytime via **Settings → Appearance → Guided walkthrough → Replay Tour**.
+3. **Understand OS permissions and trust:** Waylode asks for no macOS permissions at
+   launch (no camera, mic, screen recording, or accessibility entitlements; local-first
+   with no telemetry or analytics SDK; traced network paths are listed in [PRIVACY.md](../PRIVACY.md)).
+   macOS prompts for Desktop, Documents, or Downloads access only when you pick a
+   repository inside one of those directories.
 
 See [Onboarding and permissions](ONBOARDING.md) for the full chapter guide and
 macOS TCC / signing details.

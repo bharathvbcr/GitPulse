@@ -1,7 +1,7 @@
 # Installation
 
 The maintained installation guide lives in
-[docs/INSTALLATION.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/INSTALLATION.md) (and see [docs/ONBOARDING.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md) for the 9-step walkthrough and Privacy & Permissions panel).
+[docs/INSTALLATION.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/INSTALLATION.md) (and see [docs/ONBOARDING.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md) for the 6-step walkthrough and OS permissions).
 It covers platform packages, signing and quarantine, App Translocation, optional tools, updates,
 and building from source.
 
@@ -11,7 +11,7 @@ GitHub pre-release with macOS installers only. Betas are tagged `vX.Y.Z-beta.N` 
 Use the selected release's assets and notes for availability and signing status.
 A version in a repository checkout is not proof of a published release.
 
-On macOS, drag `Waylode.app` into `/Applications` before launching so macOS does not run it from temporary App Translocation (which breaks TCC permission persistence and blocks CLI agent linking); for ad-hoc signed beta builds you choose to trust, run `xattr -dr com.apple.quarantine /Applications/Waylode.app`. After launching, complete the 9-step walkthrough (**Help → Guided Walkthrough…**), inspect permissions (**Help → Privacy & Permissions…**), and connect Claude Code or Codex from **Settings → Agents → Connect your agent**; see [[MCP and Agents]]. `bun run mcp:install` is only for a source checkout. DevMap (code map) currently builds from source and needs a Rust toolchain; Manvi builds from source with Go.
+On macOS, drag `Waylode.app` into `/Applications` before launching so macOS does not run it from temporary App Translocation (which breaks TCC permission persistence and blocks CLI agent linking); for ad-hoc signed beta builds you choose to trust, run `xattr -dr com.apple.quarantine /Applications/Waylode.app`. After launching, complete the 6-step walkthrough (**Settings → Appearance → Guided walkthrough**), and connect Claude Code or Codex from **Settings → Agents → Connect your agent**; see [[MCP and Agents]]. `bun run mcp:install` is only for a source checkout. DevMap (code map) currently builds from source and needs a Rust toolchain; Manvi builds from source with Go.
 
 After installation, continue with [[Getting Started]]. For developer prerequisites,
 see [[Development]].

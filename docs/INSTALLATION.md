@@ -76,13 +76,13 @@ from a source checkout.
   startup. Folder access (Desktop, Documents, Downloads) is requested by macOS only
   when you pick a repository inside one of those directories; Notifications, Full Disk
   Access (optional), Automation, and Login Items remain opt-in or on-demand.
-- **Inspect and fix grants in one panel.** Open **Settings → Privacy & Permissions**
-  (or **Help → Privacy & Permissions…**) to check live bundle location/App Translocation
-  status, see your signing identity, inspect live macOS permission states with System
-  Settings deep-link actions, manage/revoke Trusted Repositories, and review the
-  capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording,
-  Accessibility/keylogging, or Contacts/Calendar/Photos; local-first with no telemetry or analytics SDK,
-  and the traced network paths are listed in [PRIVACY.md](../PRIVACY.md)).
+- **macOS permissions & Repository Trust:** Waylode asks for no macOS permissions at launch
+  and never requests Camera, Microphone, Screen Recording, Accessibility, or
+  Contacts/Calendar/Photos (`src-tauri/Info.plist`). Folder access (Desktop, Documents,
+  Downloads) is requested by macOS on demand when you pick a repository inside one of
+  those directories. Repository trust is managed per repository via **Trust and Open** and
+  the repository tab's **Revoke repository trust** action; traced network paths are listed
+  in [PRIVACY.md](../PRIVACY.md).
 - **Signing identity behavior:** Developer ID / Apple Development signed builds keep a
   stable team + bundle identity so macOS TCC permissions and LaunchAgent pins persist
   across upgrades. Ad-hoc signed beta builds (`signingIdentity: "-"`) bind TCC and

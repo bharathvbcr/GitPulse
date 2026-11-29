@@ -9,7 +9,7 @@ release CI but have not been tested, so some features below may behave different
 
 Waylode has 5 views and 11 sections: **Work** (Overview, Remote, Tasks), **Mavi** (a single pane: agent conversations and their changes), **Code** (Explorer, Map),
 **History** (Graph, Diff) and **Insights** (Pulse, Coverage, Health, Storage). Fleet, the Agents plane and
-the terminal dock sit beside them. The native layer exposes 330+ commands to the frontend.
+the terminal dock sit beside them. The native layer exposes 376 commands to the frontend.
 
 Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent control plane](#2-agent-control-plane) ·
 [3. Agent guards](#3-agent-guards-with-manvi) · [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence) ·
@@ -20,13 +20,13 @@ Contents: [1. One workspace](#1-one-workspace-for-every-project) · [2. Agent co
 
 ## Signature Differentiators
 
-Jump straight to the six capabilities that, combined, distinguish Waylode from the ADEs, editors, terminals, Git clients and agent tools checked on `2026-11-27` and `2026-11-28` (see [Why Waylode](WHY_WAYLODE.md)). The merge train is upcoming in 0.2.0, not yet on `main`:
+Jump straight to the six capabilities that, combined, distinguish Waylode from the ADEs, editors, terminals, Git clients and agent tools checked on `2026-11-27` and `2026-11-28` (see [Why Waylode](WHY_WAYLODE.md)). The Land Queue engine and `waylode-worktree land-batch` CLI are on `main`; dedicated UI/MCP batch controls come in a later release:
 
 | Differentiator | Core Shipped Mechanisms | Section |
 | --- | --- | --- |
-| **Code Index Integration (*Whale Sonic*)** | `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite`), layered blast radius + `unattributed` honesty, regression suspects, `0.9`/`0.4` dead symbols, affected tests + scoped `CI:local` | [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) |
-| **Cross-Vendor A2A & 3-Layer Radar (*Whale Song* / *Whale Pod*)** | Unlaunched live session discovery, cross-vendor peer mailbox for Claude Code, Antigravity, Codex and Manvi (`waylode_agent_*`), structured asks (`waylode_inbox_*`), lane bus, **Send to agent**, 3-layer CSR/ODB collision radar + `PreToolUse` guard | [2. Agent control plane](#2-agent-control-plane) |
-| **Pure-ODB Merge Train & `git replay` Stacks** | AIMD batched Land Queue (`merge-tree --stdin`; branches verified before submit, the combined batch is not re-tested; upcoming 0.2.0, not yet on `main`), pure-ODB Conflict Proposals (`refs/gitpulse/proposals/`, created by the `waylode-worktree` CLI; the app opens them), `git replay` stack restacking with disjoint-dirty fast path | [7. Git client](#7-git-client) |
+| **Code Index Integration (*Whale Sonic*)** | `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite`), layered blast radius + `unattributed`-call honesty, regression suspects, `0.9`/`0.4` dead symbols, affected tests + scoped `CI:local` | [4. Code intelligence](#4-devcouncil-and-devmap-code-intelligence-whale-sonic) |
+| **Cross-Vendor A2A & 3-Layer Radar (*Whale Song* / *Whale Pod*)** | Unlaunched live session discovery, cross-vendor peer mailbox for Claude Code, Antigravity, Codex and Manvi (`waylode_agent_*`), structured asks (`waylode_inbox_*`), lane bus, **Send to agent**, 3-layer CSR/ODB collision radar + Claude Code `PreToolUse` guard | [2. Agent control plane](#2-agent-control-plane) |
+| **Pure-ODB Merge Train & `git replay` Stacks** | AIMD batched Land Queue (`cmd_worktree_merge_batch` / `waylode-worktree land-batch` via `merge-tree --stdin`; the combined batch is not re-tested; no dedicated batch UI button or MCP tool yet), pure-ODB Conflict Proposals (`refs/gitpulse/proposals/`: `waylode-worktree proposals` lists/sweeps them and the app opens/resolves them), `git replay` stack restacking with disjoint-dirty fast path | [7. Git client](#7-git-client) |
 | **Load & Agent Scheduler** | Agent launches refused under memory pressure (or any input you set to refuse), with a human-only **Admit anyway**; heavy cargo/go builds queue for build slots, one-click idle session parking, macOS QoS isolation + shared git spawn gate, live host-load strip + APFS CoW caches | [10. Load scheduler](#10-load-scheduler) |
 | **Verification-Gated Task Board** | Five-column cross-repo Kanban (up to 2,000 cards per fill), launch-from-card tracking, `waylode_add_task` dup-gated + `expected_revision`, `Done` gated on passed `HEAD` verification | [5. Task board](#5-task-board) |
 | **Manvi Guards, Provenance & Native Git GUI** | 8-status command gate, `HostScope` fences, desktop-only `.git` inode-bound trust, `dc-redact`, CAS pre-op undo, Turn Checkpoints, WAL provenance, persistent `waylode-ptyd` + Browser pane, `~41 ms` 100k-commit lane solve | [3. Agent guards](#3-agent-guards-with-manvi) · [7. Git client](#7-git-client)
@@ -53,7 +53,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
   DevCouncil and Manvi; off macOS, unobservable kinds are disclosed via `UNOBSERVABLE_KINDS` rather than implied empty), over MCP as `waylode_sessions`. The Agents plane (`⌘⇧A`) draws the checkouts,
   terminals and task attempts your repositories hold.
 - **Agent tree**: parent and child sessions nested, collapsible and filterable.
-- **A worktree per agent**: APFS `clonefile` copy-on-write `node_modules` and `target` caches (measured once on Waylode's own repo, 2026-11-14: one cloned `target` held 1.8 MB private bytes out of 66 GB logical vs 26.7 GB cold build), `.worktreeinclude`, and the
+- **A worktree per agent**: APFS `clonefile` copy-on-write `node_modules`, `.turbo`, `target`, and `.venv`/`venv` caches (measured once on Waylode's own repo, 2026-11-14: one cloned `target` held 1.8 MB private bytes out of 66 GB logical vs 26.7 GB cold build), `.worktreeinclude`, and the
   DevMap `StackedStore` (`stack_lease.json` + sealed `0444` `base.sqlite` + lazy Tree-sitter `delta.sqlite` overlays) for worktrees Waylode creates for agents, seeded from the main checkout (worktrees made in the Worktrees panel or by `waylode_worktree_create` get their own copy unless zero-copy is turned on) (`waylode_worktree_overlay_sync`; legacy `base_store_ref.json` / `overlay.json` formats are retired and refused). The `claude --worktree` flow goes through Waylode's hooks.
 - **Agent-to-agent communication (*Whale Song* · A2A Peer Bus)**: cross-vendor peer registry and mailbox for Claude Code, Antigravity, Codex and Manvi (`waylode_agent_register`, `_peers`, `_send` with 16 KiB cap and hop limits, `_inbox`, `_wait` with bounded kqueue waits up to 45s), structured asks (`waylode_inbox_post`, `_read`, `_withdraw`), worktree lane messages (`waylode_worktree_send_message`, `waylode_worktree_inbox`), and **Send to agent** (`0600` flock atomic mailbox + `waylode-hook deliver`).
 - **3-layer collision radar, file claims and the collision guard hook**: Layer 1 declared/observed file and symbol claims (`waylode_worktree_claim` / `_release`), Layer 2 1-hop CSR call-graph semantic conflicts, and Layer 3 ODB `git merge-tree` check of committed work, which agents run on demand (`waylode_worktree_radar`). Separately, the `PreToolUse` collision hook asks before an edit to a file another worktree has uncommitted changes to; claims held in other worktrees are notices unless `shared_checkout_guard` is set to enforce in a shared checkout.
@@ -84,7 +84,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 
 - **Stacked worktree code graph (`StackedStore`):** `stack_lease.json` + sealed (`0444`) `base.sqlite` snapshot + lazy per-worktree Tree-sitter `delta.sqlite` overlays (zero write-on-read; `8 MiB` per-file / `10,000` dirty-file overlay bounds).
 - **Map**: navigator, files, symbols, subsystems, docs, doc graph and links (Code → Map).
-- **Blast radius** with a rung filter and `unattributed`-line disclosure (`impact_layered` / `devmap_impact` / `devmap_explore`; History → Diff).
+- **Blast radius** with a rung filter and `unattributed`-call disclosure (`impact_layered` / `devmap_impact` / `devmap_explore`; History → Diff).
 - **Affected tests**, and **CI:local** scoped to them, failing closed to the full suite when index freshness degrades and saying so.
 - **Regression suspects** via backward outbound call walk and line-level blame (`waylode_codeintel_suspects`; History → Graph → Suspects).
 - **Confidence-tiered dead symbols** (`0.9` act-on vs `0.4` unconfirmed, with exemptions), **clones** (`signed_symbols` / `unsigned_symbols` coverage honesty), **trace**, and workspace-wide symbol search through the palette (`:` active repo, `::` all workspace repos, `~` TF-IDF name ranking).
@@ -121,8 +121,8 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - **Commit graph** with a lane solver, avatars and hover cards. A synthetic 100,000-row history takes about
   41 ms to lane-solve and about 58 ms to assemble (minimum timings; [performance notes](PERFORMANCE.md)).
 - **Branch stack tree**: stacked branches as a tree, with `git replay` ODB stack restacking (parent-before-child with disjoint-dirty fast path and rollback).
-- **AIMD batched Land Queue / Merge Train**: `cmd_worktree_merge_batch` / `waylode-worktree land-batch` using `ObjectQuarantine` `git merge-tree --stdin`, SQLite WAL FIFO tickets and green-ref hooks. Each branch is verified before it is submitted; the combined batch is not re-tested (the scratch step, `verify_in_scratch`, is off by default and runs no tests). Upcoming 0.2.0; the app's batch-landing UI is not yet on `main`.
-- **Pure Git ODB Conflict Proposals**: persists conflict resolutions under `refs/gitpulse/proposals/` with `ProposalSweeper` and `decide_land` safety gating (`cmd_load_conflict_proposal` / `cmd_build_resolved_proposal_tree` / `waylode-worktree proposals`).
+- **AIMD batched Land Queue / Merge Train**: `cmd_worktree_merge_batch` / `waylode-worktree land-batch` using `ObjectQuarantine` `git merge-tree --stdin`, SQLite WAL FIFO tickets and green-ref hooks (the scratch step, `verify_in_scratch`, is off by default and runs a no-op verifier, and the combined batch is not re-tested). The engine and CLI are on `main`; a dedicated batch-landing UI button and MCP tool are not yet wired.
+- **Pure Git ODB Conflict Proposals**: reads and resolves conflict proposals under `refs/gitpulse/proposals/` with `ProposalSweeper` and `decide_land` safety gating (`cmd_load_conflict_proposal` / `cmd_build_resolved_proposal_tree` / `waylode-worktree proposals` list & sweep; no shipped UI or CLI path creates proposals yet).
 - **Diff**: split or unified, word diff, image diff, a History rail, and Shift-click range compare.
 - **Hunk and line staging**, a commit composer, and Apple Intelligence commit drafting on macOS.
 - **3-way conflict editor**, which leads Overview while a merge is parked.
@@ -180,7 +180,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
 - 11 macOS wallpapers plus your own image, glass appearance, and opt-in wallpaper motion.
 - **Command palette** with 8 modes (`>` `/` `%` `#` `@` `:` `::` `?`) opened with `⌘K`.
 - 9 settings sections with search, and a status bar that is full, minimal or hidden.
-- **9-step Interactive Walkthrough** (**Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**): opens on first launch with clickable chapter pills (*Welcome*, *Repository & Trust*, *Five Views & 11 Lenses*, *Workspace — Fleet/Agents/Terminal Dock*, *Shared Task Board*, *Connect Agents & Optional Tools*, *Privacy & Permissions*, *Command Palette & Power Tips*, *Ready Checklist*), live spotlight targets, `gitpulse.product-tour.v1` persistence, and **Help → Set Up Optional Tools**. See [Onboarding & permissions](ONBOARDING.md).
+- **6-step Interactive Walkthrough** (**Settings → Appearance → Guided walkthrough**): opens on first launch with six steps (*Welcome*, *Repository*, *Views*, *Tasks*, *Permissions*, *Ready*), live spotlight targets, `gitpulse.product-tour.v1` persistence, and a shortcut to **Help → Set Up Optional Tools…**. See [Onboarding & permissions](ONBOARDING.md).
 
 ## 13. Platform
 
@@ -189,7 +189,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
   not notarized, and Windows builds are unsigned.
 - On Windows, without a process scan, some live agent sessions show as unknown rather than zero.
 - Five core binaries: `waylode`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd` and `wayloded` (plus standalone `waylode-worktree` and `waylode-rustc`, with legacy `gitpulse*` compatibility links).
-- **Privacy & Permissions panel** (**Help → Privacy & Permissions…** or **Settings → Privacy & Permissions**): live App Bundle & App Translocation diagnostic, Developer ID vs. ad-hoc TCC persistence guidance, macOS permissions table with System Settings deep links (asks for no macOS permissions at launch), Trusted Repositories management & revocation (`.git` path, inode, and birth-time bound), and Capabilities Waylode does not request (never requests Camera, Microphone, Screen Recording, Accessibility, or Contacts/Calendar/Photos). See [Onboarding & permissions](ONBOARDING.md).
+- **macOS permissions & Repository Trust**: Waylode asks for no macOS permissions at launch (macOS prompts on demand for Desktop, Documents, or Downloads only when you open a repository there, and never requests Camera, Microphone, Screen Recording, Accessibility, or Contacts/Calendar/Photos). Repository trust is per repository (`.git` path, inode, and birth-time bound) and revocable from the repository tab context menu. See [Onboarding & permissions](ONBOARDING.md).
 - Local-first: repository and task state stay on your machine, with no telemetry or analytics SDK. Git remotes, GitHub (including the default-on alert scan and author pictures), dependency audits in Health, release checks you opt
   into and configured agent providers use the network; see [Privacy](../PRIVACY.md) and [Security](SECURITY.md).
 
@@ -205,4 +205,4 @@ These are not in the app today.
 - "Ask Manvi to organise the board".
 - Posting `devcouncil verify` results to GitHub.
 - Windows and Linux test passes, so each can move from "built" to "tested". Notarized macOS builds.
-- **Waylode Primary (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`):** All local ADE features, local DevCouncil (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi (harness, policy enforcement, JSON audit export, solo AI spend limits), local MarkDev/Graft, and **BYOK** compute (SSH runners, `cloud_vms`, user model keys) are 100% free with zero sign-in required.
+- **Waylode Primary (`MIT OR Apache-2.0`, public `bharathvbcr/GitPulse`):** All local ADE features, local DevCouncil (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, public OSS PR Gate), local Manvi (harness, policy enforcement, solo AI spend limits), local MarkDev/Graft, and **BYOK** compute (Mavi SSH hosts, user model keys) are 100% free with zero sign-in required.

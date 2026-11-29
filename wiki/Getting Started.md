@@ -15,6 +15,6 @@ and configure optional integrations.
 | Understand trust and network boundaries | [[Security]] |
 | Resolve an error | [[Troubleshooting]] |
 
-**Help → Guided Walkthrough…** (or **Settings → Appearance → Guided walkthrough → Replay Tour**) opens or replays the 9-step interactive walkthrough, and **Help → Privacy & Permissions…** (or **Settings → Privacy & Permissions**) shows bundle/App Translocation status, macOS System Settings links, trusted repositories, and capabilities Waylode does not request.
+**Settings → Appearance → Guided walkthrough → Replay Tour** opens or replays the 6-step interactive walkthrough, and Waylode asks for no macOS permissions at launch; see [Onboarding & permissions](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md) for OS permissions and repository trust.
 The [documentation index](https://github.com/bharathvbcr/GitPulse/blob/main/docs/README.md)
 links all maintained guides and separates them from historical audit evidence.
