@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { BACKGROUND_FEATURES } from "./catalog";
+import { BACKGROUND_FEATURES, PINNED_FEATURES } from "./catalog";
 
 /**
  * SC-005: Rust owns the background ids (`KNOWN_BACKGROUND_FEATURES` in
@@ -29,5 +29,13 @@ describe("background feature parity with Rust", () => {
   it("lists no TS id Rust does not know", () => {
     expect(rust).toEqual(expect.arrayContaining(ts));
     expect(new Set(ts).size).toBe(ts.length);
+  });
+
+  // Rust leaves pinned ids out of what cmd_features and waylode_status report.
+  const pinned = /pub const PINNED_FEATURES:\s*&\[&str\]\s*=\s*&\[([^\]]*)\]/.exec(source);
+  it("pins the same ids on both sides", () => {
+    expect(pinned, "PINNED_FEATURES is not in tool_config.rs").not.toBeNull();
+    const rustPinned = [...(pinned?.[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    expect([...rustPinned].sort()).toEqual(PINNED_FEATURES.map((entry) => entry.id).sort());
   });
 });

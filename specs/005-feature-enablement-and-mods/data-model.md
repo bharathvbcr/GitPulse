@@ -19,7 +19,7 @@ Rust-side state, never serialized:
 
 | Kind | Ids | Enforced by |
 | --- | --- | --- |
-| View | `view:mavi`, `view:code`, `view:history`, `view:insights` | Frontend (clamp and doors). Rust checks shape only. |
+| View | `view:mavi`, `view:code`, `view:history`, `view:insights` | Frontend (clamp and doors). Rust checks shape, and leaves pinned ids (`PINNED_FEATURES`) out of what it reports as off. |
 | Section | `section:<view>:<section>` for every non-landing section in `VIEW_REGISTRY`: `work:remote`, `work:tasks`, `code:map`, `history:diff`, `insights:coverage`, `insights:health`, `insights:storage` | Frontend. The ids are the native menu's own ids. |
 | Background | `bg:ci-watch`, `bg:devmap-live-refresh` (`bg:verification-sweep` deferred: cards awaiting verification cannot yet say the sweep is off) | Rust (`KNOWN_BACKGROUND_FEATURES`). The TS catalog mirrors it under a parity test. |
 

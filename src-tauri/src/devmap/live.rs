@@ -1186,14 +1186,12 @@ const LIVE_REFRESH_FEATURE: &str = "bg:devmap-live-refresh";
 /// Only a watcher tick (`repo_changed`) is refused when it is off: activation
 /// and worktree seeding pass `false` and still build a stale index.
 fn start_refresh_if(repo_path: &str, repo_changed: bool, enabled: bool) -> LiveRefreshOutcome {
-    if repo_changed && !enabled {
-        return skip_disabled_outcome();
-    }
-    live_refresh(
+    live_refresh_gated(
         repo_path,
         repo_changed,
         Instant::now(),
         LiveBuildRun::Detached,
+        enabled,
     )
 }
 
@@ -1446,6 +1444,22 @@ pub(crate) fn live_refresh(
     now: Instant,
     run: LiveBuildRun,
 ) -> LiveRefreshOutcome {
+    live_refresh_gated(repo_path, repo_changed, now, run, true)
+}
+
+/// [`live_refresh`] with watcher-driven refresh (`bg:devmap-live-refresh`)
+/// on or off. Off refuses only a watcher tick, and only after the two answers
+/// that do not start anything: a finished build is still handed back, and a
+/// running one still answers `skip_building`. Refusing first would strand the
+/// outcome of a build that was running when the switch flipped, and end the
+/// frontend's wait for it with a plain "skipped".
+fn live_refresh_gated(
+    repo_path: &str,
+    repo_changed: bool,
+    now: Instant,
+    run: LiveBuildRun,
+    edits_refresh: bool,
+) -> LiveRefreshOutcome {
     // A build an earlier ask started has finished: its outcome is the answer,
     // whatever this ask was for. It is stored before the writer slot is
     // released, so no ask can find the repository idle with it still pending.
@@ -1488,6 +1502,9 @@ pub(crate) fn live_refresh(
             index_too_slow: false,
             probe_pending: false,
         };
+    }
+    if repo_changed && !edits_refresh {
+        return skip_disabled_outcome();
     }
 
     let wait = live_wait(repo_path, now);
@@ -2016,6 +2033,112 @@ mod tests {
         assert_eq!(
             serde_json::to_value(LiveRefreshDecision::SkipDisabled).unwrap(),
             "skip_disabled"
+        );
+    }
+
+    /// Turning live refresh off while a build runs neither strands the build
+    /// nor hides it: the ask while it runs is `skip_building`, the next one
+    /// collects it, and only then does a tick find the switch off.
+    #[test]
+    #[cfg(unix)]
+    fn a_build_running_when_live_refresh_is_turned_off_is_still_collected() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(
+            r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  i=0; while [ ! -f release ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#,
+        );
+        bound.set_status(cli::available_status(
+            r#"{"is_fresh":false,"schema_outdated":false}"#,
+        ));
+        let path = repo.path().to_string_lossy().into_owned();
+        let _release = ReleaseStub(repo.path().to_path_buf());
+
+        let started = start_refresh_if(&path, true, true);
+        assert_eq!(
+            started.decision,
+            LiveRefreshDecision::Started,
+            "{started:?}"
+        );
+        let busy = start_refresh_if(&path, true, false);
+        assert_eq!(
+            busy.decision,
+            LiveRefreshDecision::SkipBuilding,
+            "a running build is reported as running, not as turned off: {busy:?}"
+        );
+
+        std::fs::write(repo.path().join("release"), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let collected = loop {
+            let answer = start_refresh_if(&path, true, false);
+            if answer.decision != LiveRefreshDecision::SkipBuilding {
+                break answer;
+            }
+            assert!(Instant::now() < deadline, "the build never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            collected.decision,
+            LiveRefreshDecision::Refresh,
+            "the finished build is handed back while the switch is off: {collected:?}"
+        );
+        assert!(collected.build.as_ref().is_some_and(|build| build.ok));
+        let next = start_refresh_if(&path, true, false);
+        assert_eq!(next.decision, LiveRefreshDecision::SkipDisabled, "{next:?}");
+    }
+
+    /// Off covers edits only: opening a repository whose index is stale still
+    /// builds it.
+    #[test]
+    #[cfg(unix)]
+    fn activation_still_builds_a_stale_index_when_live_refresh_is_off() {
+        let _lock = crate::harness::sidecar::test_serial();
+        clear_all_live_echo_cooldowns();
+        let _reset = std::mem::DropGuard::new((), |()| {
+            clear_all_live_echo_cooldowns();
+        });
+        let (repo, bound) = stub_repository(
+            r#"#!/bin/sh
+if [ "$1" = "build" ]; then
+  printf '%s\n' '{"ok":true,"unchanged":false}'
+  exit 0
+fi
+exit 2
+"#,
+        );
+        bound.set_status(cli::available_status(
+            r#"{"is_fresh":false,"schema_outdated":false}"#,
+        ));
+        let path = repo.path().to_string_lossy().into_owned();
+
+        let started = start_refresh_if(&path, false, false);
+        assert_eq!(
+            started.decision,
+            LiveRefreshDecision::Started,
+            "{started:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let collected = loop {
+            let answer = start_refresh_if(&path, false, false);
+            if answer.decision != LiveRefreshDecision::SkipBuilding {
+                break answer;
+            }
+            assert!(Instant::now() < deadline, "the build never finished");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            collected.decision,
+            LiveRefreshDecision::Refresh,
+            "{collected:?}"
         );
     }
 

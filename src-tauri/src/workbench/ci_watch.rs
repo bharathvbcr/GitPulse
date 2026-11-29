@@ -347,6 +347,21 @@ impl Watcher {
         }
     }
 
+    /// One wake of the loop, without the sleep: a sweep when the watcher is on
+    /// and a profile is open, and a health report either way. Reporting only
+    /// beside an open profile left "turned off" listed in Diagnostics after
+    /// the watcher was turned back on while no profile could be opened.
+    pub(crate) fn tick(
+        &mut self,
+        enabled: bool,
+        store: Option<&Store>,
+        backend: &dyn Backend,
+    ) -> Option<Report> {
+        let report = store.and_then(|open| self.sweep_if_enabled(enabled, open, backend));
+        self.report_health(enabled);
+        report
+    }
+
     /// [`Self::sweep`] unless the person turned the watcher off, in which
     /// case no repository is asked and `gh` is never run.
     pub(crate) fn sweep_if_enabled(
@@ -1036,14 +1051,10 @@ pub(crate) fn install(host: WorkbenchState) {
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
             let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
-            if let Some(open) = watcher_store(&host, &mut held) {
-                let report = watcher.sweep_if_enabled(enabled, open, &backend);
-                watcher.report_health(enabled);
-                if let Some(report) = report.filter(|report| *report != Report::default()) {
-                    log::info!(target: "workbench", "ci watch: {report:?}");
-                }
-            } else if !enabled {
-                watcher.report_health(false);
+            let open = watcher_store(&host, &mut held);
+            let report = watcher.tick(enabled, open, &backend);
+            if let Some(report) = report.filter(|report| *report != Report::default()) {
+                log::info!(target: "workbench", "ci watch: {report:?}");
             }
             std::thread::sleep(SWEEP_PERIOD);
         }

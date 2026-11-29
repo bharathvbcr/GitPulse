@@ -1088,6 +1088,30 @@ fn a_turned_off_watcher_asks_nobody_and_says_it_is_off() {
 }
 
 #[test]
+fn turning_the_watcher_back_on_clears_turned_off_even_with_no_profile_open() {
+    let _serial = crate::harness::sidecar::test_serial();
+    let fake = Fake::new();
+    let mut watcher = Watcher::default();
+    let listed = || {
+        crate::supervisor::degraded()
+            .into_iter()
+            .any(|entry| entry.subsystem == SUBSYSTEM)
+    };
+    assert!(watcher.tick(false, None, &fake).is_none());
+    assert!(listed(), "off is listed in Diagnostics");
+    assert!(watcher.tick(true, None, &fake).is_none());
+    assert!(
+        !listed(),
+        "back on, the turned-off entry is cleared though no profile is open"
+    );
+    assert_eq!(
+        (fake.asked.get(), fake.remote_asked.get(), fake.wakes.get()),
+        (0, 0, 0),
+        "with no profile open nothing is asked"
+    );
+}
+
+#[test]
 fn an_enabled_watcher_still_sweeps() {
     let world = world();
     let fake = Fake::new();

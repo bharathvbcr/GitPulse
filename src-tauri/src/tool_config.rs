@@ -1411,6 +1411,19 @@ where
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
 
+/// Ids that can never be turned off: Work and each view's landing section, so
+/// an enabled view always has a pane. A hand-edited file may still list them;
+/// they are kept on write like any id, and left out of what is reported as off,
+/// because no door honours them. Mirrored by the frontend's `PINNED_FEATURES`
+/// (a parity test pins both).
+pub const PINNED_FEATURES: &[&str] = &[
+    "view:work",
+    "section:work:overview",
+    "section:code:explorer",
+    "section:history:graph",
+    "section:insights:pulse",
+];
+
 /// Most ids one `features.disabled` list may hold, and the longest id.
 const MAX_FEATURE_IDS: usize = 64;
 const MAX_FEATURE_ID_BYTES: usize = 64;
@@ -3409,7 +3422,12 @@ pub fn features_view() -> FeaturesView {
             known_background,
         },
         Ok(cfg) => FeaturesView {
-            disabled: cfg.features.disabled,
+            disabled: cfg
+                .features
+                .disabled
+                .into_iter()
+                .filter(|id| !PINNED_FEATURES.contains(&id.as_str()))
+                .collect(),
             unreadable: false,
             error: None,
             known_background,
@@ -3918,6 +3936,24 @@ mod tests {
             assert!(
                 stored.get("features").is_none(),
                 "an empty list is the default and is not written"
+            );
+        });
+    }
+
+    #[test]
+    fn features_pinned_ids_are_kept_but_never_reported_as_off() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"features":{"disabled":["view:work","view:mavi","section:insights:pulse"]}}"#,
+            );
+            assert_eq!(features_view().disabled, ["view:mavi"]);
+            set_features(vec!["view:work".into(), "bg:ci-watch".into()]).unwrap();
+            assert_eq!(features_view().disabled, ["bg:ci-watch"]);
+            assert_eq!(
+                features_of(path),
+                serde_json::json!({"disabled": ["view:work", "bg:ci-watch"]}),
+                "the file keeps what was written"
             );
         });
     }
