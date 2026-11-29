@@ -39,6 +39,7 @@ const AGENT_TEXT = [
   "plugins/waylode/skills/insights/SKILL.md",
   "plugins/waylode/skills/a2a/SKILL.md",
   "plugins/waylode/skills/collisions/SKILL.md",
+  "docs/CLOUD_SESSIONS.md",
   "scripts/cloud/session-start.sh",
   "scripts/cloud/setup.sh",
 ];
@@ -55,9 +56,12 @@ describe("who can grant trust", () => {
     }
   });
 
-  it("AGENTS.md and CLAUDE.md are the same file and name every way in", () => {
+  it("AGENTS.md and CLAUDE.md carry the same trust sentence and name every way in", () => {
+    // Not whole-file equality: either file may carry unrelated edits of its own.
+    const sentence = (text: string) => /`waylode-mcp` refuses a repository[\s\S]*?Never run `waylode-mcp trust` yourself\./.exec(text)?.[0];
     const agents = read("AGENTS.md");
-    expect(read("CLAUDE.md")).toBe(agents);
+    expect(sentence(agents), "AGENTS.md trust sentence").toBeDefined();
+    expect(sentence(read("CLAUDE.md"))).toBe(sentence(agents));
     expect(agents).toMatch(/inside a trusted folder/);
     expect(agents).toMatch(/inert/);
     expect(agents).toMatch(/`waylode-mcp trust <path>`/);
@@ -114,6 +118,23 @@ describe("what an inert repository admits", () => {
     expect(inert).toMatch(/\.gitmodules/);
   });
 
+  it("names every read tool the code's own sweep says an inert repository still refuses", () => {
+    // `admission_tests.rs` owns the list (`NEEDS_APPROVAL`) and a sweep over every advertised read
+    // tool keeps it true; the document must name each entry, so a tool added to that list is a
+    // documentation change too. Skipped only when the Rust file is absent (an older base).
+    const file = "src-tauri/src/repository_trust/admission_tests.rs";
+    if (!existsSync(path.join(root, file))) return;
+    const listed = /const NEEDS_APPROVAL: &\[&str\] = &\[([^\]]*)\]/.exec(raw(file))?.[1];
+    expect(listed, "NEEDS_APPROVAL not found").toBeDefined();
+    const names = [...listed!.matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) expect(inert, name).toContain(name);
+  });
+
+  it("says the task reads answer 'no board' before the trust check on a host with no board", () => {
+    expect(inert).toMatch(/no board/);
+  });
+
   it("no doc says the task board's reads answer on an inert repository", () => {
     for (const file of ["docs/AGENTS_GUIDE.md", "docs/FEATURES.md"]) {
       expect(read(file), file).toMatch(/not the task board|task board, reads included/);
@@ -142,6 +163,19 @@ describe("trusted folders and the private-group rule", () => {
 });
 
 describe("the kickoff outcome list", () => {
+  it("covers every value the spawn_outcome description in the MCP schema names", () => {
+    const schema = raw("src-tauri/src/mcp/mod.rs");
+    const start = schema.indexOf("What the Waylode app answered to the spawn request");
+    expect(start).toBeGreaterThan(0);
+    const description = schema.slice(start, schema.indexOf("None of these proves a process is running", start));
+    const outcomes = [...new Set(description.match(/\b[a-z]+(?:_[a-z]+)+\b/g) ?? [])];
+    expect(outcomes).toContain("no_desktop_on_host");
+    expect(outcomes.length).toBeGreaterThanOrEqual(5);
+    for (const file of ["docs/AGENTS_GUIDE.md", "plugins/waylode/skills/a2a/SKILL.md"]) {
+      for (const outcome of outcomes) expect(read(file), `${file}: ${outcome}`).toContain(outcome);
+    }
+  });
+
   it("names no_desktop_on_host as a spawn that will never start", () => {
     for (const file of ["docs/AGENTS_GUIDE.md", "plugins/waylode/skills/a2a/SKILL.md"]) {
       expect(read(file), file).toMatch(/no_desktop_on_host/);
@@ -183,13 +217,16 @@ describe("specification 004", () => {
   const research = read("specs/004-remote-agents-and-session-posture/research.md");
   const line = (id: string) => tasks.split("\n").find((l) => l.includes(`[${id}]`)) ?? "";
 
-  it("T-25 to T-57 that are in the integrated tree are not described as unmerged", () => {
+  it("tasks in the integrated tree say where they are, and are not ticked until they are on main", () => {
     for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) {
-      expect(line(id), id).toMatch(/^- \[x\]/);
+      expect(line(id), id).toMatch(/^- \[ \]/);
       expect(line(id), id).not.toMatch(/not merged/);
-      expect(line(id), id).toMatch(/integrate\/remote-1129/);
+      expect(line(id), id).toMatch(/integrated on `integrate\/remote-1129` at cce033718, not on `main`/);
     }
     expect(line("T-25")).toContain("waylode-ptyd");
+    // What is still on a lane branch says so, rather than borrowing the integration tip's name.
+    expect(line("T-25")).toMatch(/`fix\/l3-headless-ci`/);
+    for (const id of ["T-52", "T-53"]) expect(line(id), id).toMatch(/`fix\/l2-trust-core`/);
   });
 
   it("T-54 says a named pipe, not that the token never touches the host", () => {

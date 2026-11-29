@@ -16,7 +16,7 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **Allowed automatically: repositories whose Git setup runs nothing.** A
   repository whose own Git files name no program to run (no hooks but samples,
   no `include`, no program-naming key, no submodule or embedded repository)
-  opens with no prompt on macOS and Linux, and Git and the repository read
+  opens with no prompt on Unix hosts (not Windows), and Git and the repository read
   tools work in it, including over MCP and the file watch. Everything that
   runs the repository's own code still asks: staging, committing, stashing,
   scripts, installs, agents, terminals, the task board and the agent-to-agent
@@ -40,7 +40,9 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 - **`waylode-mcp trust` for hosts with no desktop.** In the headless build
   (from source; no Linux build is published) the person who owns the host
   grants trust in a terminal with `waylode-mcp trust <path>`, `--folder <dir>`,
-  `--list` and `--revoke`; it refuses inside an agent session (`--yes` for a
+  `--list` (which shows when and by which surface each grant was made) and
+  `--revoke`, each change written to the durable log; it refuses inside an
+  agent session (`--yes` for a
   setup script included), which on a host where the agent runs as the same
   user is a speed bump, not a gate. The MCP server still never grants trust,
   the refusal names the command and the parent folder when it may be trusted,
@@ -162,20 +164,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
-- **Linux: `REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory
-  under a `umask 002` home.** A group-write bit counts as private when the
-  group is one only you can be in (your own primary group, no other member, no
-  other local account), which Ubuntu's default 775 directories are. Other
-  write never counts, and every lookup that fails, every directory-service
-  account and every platform other than Linux still answers "shared".
-- **`waylode-mcp` reports a non-UTF-8 argument as a usage error** instead of
-  panicking, and its trust notice in the desktop build names this computer, not
-  this Mac.
-- **The relay's TLS roots can only come from the operating system's store**,
-  so no caller can supply different ones, and a config or cache directory taken
-  from the environment is used only when it is absolute and non-empty.
-- **Process liveness survives a clock step on Linux**: a live agent no longer
-  reads as gone after one.
+- **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
+  `umask 002` home on Linux** (the headless source build; no Linux build is
+  published). A group-write bit counts as private when the group is one only
+  you can be in (your own primary group, no other member, no other local
+  account), which Ubuntu's default 775 directories are. Other write never
+  counts, and every lookup that fails, every directory-service account and
+  every platform other than Linux still answers "shared".
+- **`waylode-mcp` reports a non-UTF-8 argument as a usage error** (exit 2,
+  naming its position) instead of panicking with status 101.
+- **A config, cache, state or home directory taken from the environment is
+  used only when it is absolute and non-empty**, so the trust store and the
+  durable log no longer move with the working directory.
+- **Linux: a live agent no longer reads as gone, and loses its lane claim, after
+  the system clock is stepped.** Peers and claims record the process's creation
+  identity beside its start stamp.
 
 - File claims are no longer lost when several hooks compact or repair the claim
   store at once. A compaction recognised the file it had read by its device and

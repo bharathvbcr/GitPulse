@@ -55,7 +55,9 @@ those and the agent will find it on PATH
     reports the bounded `--version` and the real outcome of one bounded
     read-only probe of this repository (`waylode_status`): it answered, it
     refused with `REPOSITORY_TRUST_REQUIRED`, it timed out, or it failed. An
-    answer is not a claim that the repository is trusted: a repository whose
+    answer that says part of itself is incomplete (exit 3, which the real
+    server gives while the code graph is not built yet) still counts as an
+    answer. An answer is not a claim that the repository is trusted: a repository whose
     own Git setup runs nothing answers reads without approval. A probe that
     could not run is never reported as available. The hook never runs `trust`.
   - Compares the installed build's stamp with the pin in the repo's own `ci.yml`

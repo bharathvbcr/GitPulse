@@ -189,7 +189,9 @@ flowchart TD
     screen and run state) and `waylode_stack_info`. Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
-    read-only. Every tool that is not read-only is refused too: the task-board
+    read-only. On a machine with no task board at all, those two answer "no
+    board" before the repository is looked at, so that answer says nothing
+    about trust. Every tool that is not read-only is refused too: the task-board
     writes, the worktree, claim, merge and landing tools, the inbox and agent
     writes, `waylode_kickoff_agent`, terminal spawn, exec, send and close,
     `waylode_browser_open`, teardown and checkpoint restore. Two sweeps over
@@ -246,7 +248,10 @@ flowchart TD
   an accident; `--yes` and `--yes --folder` can be run by a same-user agent
   that gets past the marker check, and a grant there records how it was made
   (`--list` shows "scripted"), not who made it. `--yes --folder` also covers
-  repositories cloned into the folder later. Security impact: this adds no
+  repositories cloned into the folder later. `--list` also shows when each
+  grant, folder and always-ask record was made, and every grant, folder grant,
+  revoke and ended always-ask writes one line to the durable log, so a host's
+  owner can see afterwards what changed. Security impact: this adds no
   capability a same-user process lacked, and the command never runs from a
   hook or the MCP server.
 - **Group write and the user private group (Linux).** Ubuntu and most

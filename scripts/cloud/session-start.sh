@@ -82,8 +82,13 @@ else
     NOTE="$mcp_label refuses this repository (REPOSITORY_TRUST_REQUIRED), so the waylode_* tools that need trust will not answer. Trusting it is the person's step, in their own terminal on this host: \`waylode-mcp trust <path>\`. You must never run \`waylode-mcp trust\` yourself; ask the person, and do not retry."
   elif [ "$probe_rc" -eq 4 ]; then
     NOTE="$mcp_label did not answer a read-only probe within its own 15s deadline: treat the waylode_* tools as UNAVAILABLE and say so."
-  elif [ "$probe_rc" -eq 0 ]; then
-    NOTE="$mcp_label answered a read-only probe (waylode_status) for $root. That is not a claim the repository is trusted: a repository whose own Git setup runs nothing answers reads without approval, and anything that runs code or writes still needs the person's trust (never run \`waylode-mcp trust\` yourself)."
+  elif [ "$probe_rc" -eq 0 ] || [ "$probe_rc" -eq 3 ]; then
+    # Exit 3 is the CLI's "answered, and said part of the answer is incomplete":
+    # the real binary exits 3 on waylode_status whenever one facet (the code
+    # graph, say) is not built yet, so a server that works must not read as down.
+    partial=""
+    [ "$probe_rc" -eq 3 ] && partial=" (exit 3: it reported part of its answer as incomplete, as it does when a facet such as the code graph is not built yet)"
+    NOTE="$mcp_label answered a read-only probe (waylode_status) for $root$partial. That is not a claim the repository is trusted: a repository whose own Git setup runs nothing answers reads without approval, and anything that runs code or writes still needs the person's trust (never run \`waylode-mcp trust\` yourself)."
   else
     probe_tail="$(printf '%s' "$probe_out" | tail -n 3 | tr '\n' '|' | cut -c1-300)"
     NOTE="$mcp_label probe failed (exit $probe_rc: ${probe_tail:-no output}): treat the waylode_* tools as UNAVAILABLE and say so."

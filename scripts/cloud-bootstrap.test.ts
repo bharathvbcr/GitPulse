@@ -245,6 +245,30 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     expect(text).not.toMatch(/answered a read-only probe/);
   });
 
+  it("reads exit 3 (an answer that says part of it is incomplete) as an answer, not as a dead server", () => {
+    // The real waylode-mcp exits 3 on waylode_status for a repository whose code graph is not built
+    // yet, which is the state this hook runs in: it must not call a working server UNAVAILABLE.
+    const { text } = withMcp("waylode-mcp", `echo '{"codeintel":{"available":false}}'; exit 3`);
+    expect(text).toMatch(/answered a read-only probe/);
+    expect(text).toMatch(/exit 3: it reported part of its answer as incomplete/);
+    expect(text).not.toMatch(/UNAVAILABLE|probe failed/);
+  });
+
+  it("still reports a trust refusal that arrives with exit 3 as a refusal", () => {
+    const { text } = withMcp("waylode-mcp", `echo "REPOSITORY_TRUST_REQUIRED: not yet"; exit 3`);
+    expect(text).toMatch(/refuses this repository/);
+    expect(text).not.toMatch(/answered a read-only probe/);
+  });
+
+  it("names `waylode-mcp trust` in the agent files and the cloud doc once the trust CLI exists in the tree", () => {
+    if (!existsSync(path.join(root, "src-tauri/src/trust_cli.rs"))) return;
+    for (const file of ["AGENTS.md", "CLAUDE.md", "docs/CLOUD_SESSIONS.md"]) {
+      const text = readFileSync(path.join(root, file), "utf8");
+      expect(text, file).toMatch(/waylode-mcp trust/);
+      expect(text, file).not.toMatch(/made in the desktop app on the machine that holds it|desktop-only trust grant/);
+    }
+  });
+
   it("falls back to the legacy name and says which one it found", () => {
     const { text, calls } = withMcp("gitpulse-mcp", `echo '{"ok":true}'`);
     expect(text).toMatch(/gitpulse-mcp 9\.9\.9|waylode-mcp 9\.9\.9/);
