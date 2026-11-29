@@ -7,7 +7,7 @@
 # uncommitted.
 
 if [ "$1" = "--version" ]; then
-  echo "2.1.0 (Claude Code)"
+  echo "2.1.251 (Claude Code)"
   exit 0
 fi
 

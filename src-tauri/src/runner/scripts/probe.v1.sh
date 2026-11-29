@@ -25,9 +25,23 @@ main() {
   # way the person's own terminal finds them. Resolved once, here.
   login_shell="${SHELL:-/bin/sh}"
   [ -x "$login_shell" ] || login_shell=/bin/sh
-  login_path=$("$login_shell" -lc 'printf %s "$PATH"' 2>/dev/null </dev/null | one_line)
+  # The PATH is printed on its own marked line and that line is selected, so a
+  # banner or profile output before it (even one with no trailing newline), or
+  # output from a logout file after it, is never taken for the PATH.
+  login_path=$("$login_shell" -lc 'printf "\n__WL_PATH__%s\n" "$PATH"' 2>/dev/null </dev/null | tr -d '\r' | sed -n 's/^__WL_PATH__//p' | tail -n 1)
   [ -n "$login_path" ] || login_path="$PATH"
   emit login_path "$login_path"
+  # What start.sh will actually have: PATH set to the login PATH ALONE must
+  # still find the helpers it runs (cat, sleep, rm).
+  helpers_missing=''
+  for helper in cat sleep rm; do
+    (PATH="$login_path"; command -v "$helper" >/dev/null 2>&1) || helpers_missing="$helpers_missing${helpers_missing:+,}$helper"
+  done
+  if [ -z "$helpers_missing" ]; then
+    emit login_path_helpers ok
+  else
+    emit login_path_helpers "missing:$helpers_missing"
+  fi
   PATH="$login_path:$PATH"
   export PATH
 

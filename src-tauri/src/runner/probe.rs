@@ -17,8 +17,8 @@ use super::ssh::{is_remote_text, MAX_OUTPUT};
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use super::wire::{
     PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
-    PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION, PROBE_WAYLODE_MCP_PATH,
-    PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+    PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
+    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
@@ -364,6 +364,47 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
         ),
     });
 
+    // The PATH `start.sh` runs with is exactly the recorded login PATH, so it
+    // must be a real one (at least one absolute folder) and, alone, must find
+    // the helpers `start.sh` runs. A banner taken for a PATH, or a PATH that
+    // lacks `cat`, fails here by name instead of at the first session.
+    checks.push(match (facts.get("login_path"), facts.get(PROBE_LOGIN_PATH_HELPERS)) {
+        (None, _) => not_reported("login_path", true, "the login PATH"),
+        (_, None) => not_reported("login_path", true, "whether the login PATH finds cat, sleep and rm"),
+        (Some(path), Some(helpers)) => {
+            if !path.split(':').any(|part| part.starts_with('/')) {
+                check(
+                    "login_path",
+                    true,
+                    CheckStatus::Fail,
+                    format!(
+                        "The login shell's PATH has no absolute folder ('{}'). Its startup files \
+                         probably print text; sessions would start with a broken PATH.",
+                        clip(path)
+                    ),
+                )
+            } else if helpers == "ok" {
+                check(
+                    "login_path",
+                    true,
+                    CheckStatus::Pass,
+                    "The login PATH finds cat, sleep and rm.",
+                )
+            } else {
+                let missing = helpers.strip_prefix("missing:").unwrap_or(helpers);
+                check(
+                    "login_path",
+                    true,
+                    CheckStatus::Fail,
+                    format!(
+                        "The login PATH alone does not find {}, which a session's start script runs.",
+                        clip(missing)
+                    ),
+                )
+            }
+        }
+    });
+
     checks.push(match facts.get("load1").filter(|v| !v.is_empty()) {
         None => not_reported("load", false, "the load average"),
         Some(load) => check(
@@ -625,6 +666,7 @@ mod tests {
             ("os", "Linux"),
             ("arch", "x86_64"),
             ("login_path", "/usr/local/bin:/usr/bin:/bin"),
+            ("login_path_helpers", "ok"),
             ("git_path", "/usr/bin/git"),
             ("git_version", "git version 2.43.0"),
             ("git_receive_pack", "/usr/lib/git-core/git-receive-pack"),
@@ -1095,6 +1137,93 @@ mod tests {
         assert_eq!(facts.get("future_key"), Some("whatever"));
         assert_eq!(facts.get("trailing"), None);
         assert_eq!(facts.get("BAD KEY"), None);
+    }
+
+    /// A login PATH that is banner text, or that cannot find what `start.sh`
+    /// runs, makes the runner not ready and names the check.
+    #[test]
+    fn a_login_path_that_start_sh_cannot_use_is_not_ready() {
+        for (path, helpers) in [
+            ("Welcome to the box", "ok"),
+            ("", "ok"),
+            ("/opt/bin:/usr/bin", "missing:cat,rm"),
+        ] {
+            let e = eval(&with_facts(&[
+                ("login_path", path),
+                ("login_path_helpers", helpers),
+            ]));
+            assert!(!e.probe.ready, "{path:?} {helpers:?}");
+            let found = named(&e, "login_path");
+            assert!(
+                found.required && found.status == CheckStatus::Fail,
+                "{found:?}"
+            );
+        }
+        let e = eval(&with_facts(&[("login_path_helpers", "missing:cat,rm")]));
+        assert!(named(&e, "login_path").detail.contains("cat,rm"));
+        // A probe that never said is not a pass.
+        let e = eval(&without(&good(), "login_path_helpers"));
+        assert!(!e.probe.ready);
+        assert_eq!(status(&e, "login_path"), CheckStatus::NotRun);
+        assert_eq!(status(&eval(&good()), "login_path"), CheckStatus::Pass);
+    }
+
+    /// Runs the real probe under `sh -s` with a login shell that prints a banner
+    /// (no trailing newline) before the command's output and a line after it.
+    #[cfg(unix)]
+    fn probe_with_login_shell(login_path: &str) -> Facts {
+        use crate::procguard::LockedSpawn as _;
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let shell = home.path().join("login-shell");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\nprintf 'Welcome, last login today'\nPATH='{login_path}'\nexport PATH\n/bin/sh -c \"$2\"\necho 'logout noise'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg("-s")
+            .env("HOME", home.path())
+            .env("SHELL", &shell)
+            // Hermetic: no `claude`, `git` or `tmux` of the developer's own is
+            // found, so the probe does not run them.
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(SCRIPT.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        parse(&out.stdout).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_script_reads_the_login_path_past_profile_output() {
+        let facts = probe_with_login_shell("/opt/x:/usr/bin:/bin");
+        assert_eq!(facts.get("login_path"), Some("/opt/x:/usr/bin:/bin"));
+        assert_eq!(facts.get("login_path_helpers"), Some("ok"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_script_checks_the_login_path_alone_for_the_helpers() {
+        let facts = probe_with_login_shell("/nonexistent-dir");
+        assert_eq!(facts.get("login_path"), Some("/nonexistent-dir"));
+        assert_eq!(
+            facts.get("login_path_helpers"),
+            Some("missing:cat,sleep,rm")
+        );
     }
 
     #[test]

@@ -40,6 +40,8 @@ pub const WORKTREES_DIR: &str = "worktrees";
 /// The named pipe in a session's folder through which the Mac's Claude sign-in
 /// reaches `start.sh` (`mac_signin`). It is a pipe, not a file: it holds no data on disk.
 pub const TOKEN_PIPE: &str = "token.pipe";
+/// Empty marker `start.sh`'s watchdog creates when the wait for the Mac ran out.
+pub const TOKEN_TIMEOUT_MARK: &str = "token.timeout";
 
 /// Refs in a mirror that hold what a session was started from:
 /// `refs/…/in/<sid>/fetched/*` and `refs/…/in/<sid>/tip`.
@@ -158,6 +160,9 @@ pub const PROBE_WAYLODE_HOOK_PATH: &str = "waylode_hook_path";
 pub const PROBE_WAYLODE_HOOK_VERSION: &str = "waylode_hook_version";
 pub const PROBE_WAYLODE_MCP_PATH: &str = "waylode_mcp_path";
 pub const PROBE_WAYLODE_MCP_VERSION: &str = "waylode_mcp_version";
+/// `ok`, or `missing:<names>`: whether PATH set to the login PATH alone finds
+/// the helpers `start.sh` runs.
+pub const PROBE_LOGIN_PATH_HELPERS: &str = "login_path_helpers";
 
 /// Whether `text` is a session id: 16 lowercase hex characters. Every name
 /// above that carries one is built only from text that passed this.
@@ -215,6 +220,7 @@ mod tests {
         assert_eq!(SESSIONS_DIR, "sessions");
         assert_eq!(WORKTREES_DIR, "worktrees");
         assert_eq!(TOKEN_PIPE, "token.pipe");
+        assert_eq!(TOKEN_TIMEOUT_MARK, "token.timeout");
         assert_eq!(REFS_IN, "refs/waylode/in/");
         assert_eq!(REFS_OUT, "refs/waylode/out/");
         assert_eq!(SESSION_BRANCH_PREFIX, "waylode/");
@@ -328,6 +334,7 @@ mod tests {
                     PROBE_WAYLODE_HOOK_VERSION.to_string(),
                     PROBE_WAYLODE_MCP_PATH.to_string(),
                     PROBE_WAYLODE_MCP_VERSION.to_string(),
+                    PROBE_LOGIN_PATH_HELPERS.to_string(),
                     format!("runner_dir=\"$HOME/{RUNNER_DIR}\""),
                     format!("printf '{PROBE_BEGIN}\\n'"),
                     format!("printf '{PROBE_END}\\n'"),

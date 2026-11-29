@@ -122,6 +122,23 @@ pub fn agent_flags(
 /// than the Mac's own delivery bound (20 s), so a delivery in progress wins.
 pub const MAC_SIGNIN_WAIT_SECS: u32 = 30;
 
+/// The variable that makes Claude Code strip credentials from the subprocesses
+/// it starts (Bash commands, hooks, stdio MCP servers). Set with the Mac's
+/// token, so the agent's own commands do not inherit the token.
+pub const SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
+
+/// The first Claude Code version whose subprocess scrub removes credential
+/// variables by name. An older one removes only a short list of API keys, so
+/// the Mac's token would reach every command the agent runs; such a host, and
+/// one whose version is not known, is refused.
+pub const MIN_SCRUB_CLAUDE: (u32, u32, u32) = (2, 1, 251);
+
+/// Exported by every `start.sh` just before the agent starts, so a command run
+/// from the agent can tell it runs under one. A dedicated name: the hooks read
+/// `AGENT_KIND_ENV` to choose behaviour, and [`STRIPPED_ENV`] removes it on
+/// purpose. Lane 2 adds this same name to `agent_env::AGENT_MARKERS`.
+pub const RUNNER_AGENT_ENV: &str = "WAYLODE_RUNNER_AGENT";
+
 /// How the agent signs in, which `start.sh` is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
@@ -169,6 +186,12 @@ pub fn start_script(
     script.push_str("# Written by Waylode. Constants only; the prompt is read from prompt.txt.\n");
     script.push_str(&format!("PATH={}\n", quote_for_script(&tools.login_path)?));
     script.push_str("export PATH\n");
+    // The script runs with exactly the recorded login PATH. A record that does
+    // not find the helpers it uses (stale, or a probe that read a banner) stops
+    // here with the true cause, before the sign-in wait or the agent.
+    script.push_str(
+        "command -v cat >/dev/null 2>&1 && command -v sleep >/dev/null 2>&1 && command -v rm >/dev/null 2>&1 \\\n  || { echo 'Waylode: the recorded login PATH does not find cat, sleep and rm. Run the runner check again.' >&2; exit 1; }\n",
+    );
     script.push_str(&format!(
         "cd \"{}\" || exit 1\n",
         wire::worktree_dir_shell(sid)
@@ -186,12 +209,36 @@ pub fn start_script(
                 "Only Claude takes the Mac's sign-in.",
             ));
         }
+        match tools.claude_at_least(MIN_SCRUB_CLAUDE) {
+            Some(true) => {}
+            known => {
+                let (a, b, c) = MIN_SCRUB_CLAUDE;
+                let found = match (&tools.claude_version, known) {
+                    (Some(version), Some(false)) => format!("it reports {version}"),
+                    _ => "its version is not known".to_string(),
+                };
+                return Err(refusal(
+                    Code::RunnerNotReady,
+                    format!(
+                        "The Mac's sign-in needs Claude Code {a}.{b}.{c} or newer on the host: \
+                         that is the first version that can keep the token out of the commands \
+                         the agent runs, and {found}. Update Claude Code there and run the \
+                         runner check again, or turn the Mac's sign-in off for this host."
+                    ),
+                ));
+            }
+        }
         // The token arrives once, on a named pipe Waylode made in this folder
         // and writes over ssh: `read` and `export` are the shell's own, so the
         // value is in no command line, no regular file and no tmux setting. The pipe is
         // removed as soon as it has been read, and a read that gets nothing
         // (the Mac gave up) stops here, never starting a signed-out agent.
         let pipe = wire::session_file_shell(sid, wire::TOKEN_PIPE);
+        // Written by the watchdog before it ends the wait, so the message can
+        // say a timeout from an abort. A regular, empty file in the session's
+        // private folder: nothing secret is ever in it, and nothing is written
+        // into the pipe to tell the two apart.
+        let timeout_mark = wire::session_file_shell(sid, wire::TOKEN_TIMEOUT_MARK);
         // The prompt is read BEFORE the token exists, so `cat` (a child of this
         // shell) never inherits it; the token is also unset before the read so
         // an inherited value cannot reach `rm`.
@@ -213,17 +260,25 @@ pub fn start_script(
             "exec 3<>\"{pipe}\" || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n"
         ));
         script.push_str(&format!(
-            "( sleep {MAC_SIGNIN_WAIT_SECS}; echo >&3 ) &\nWL_WATCHDOG=$!\n"
+            "( sleep {MAC_SIGNIN_WAIT_SECS}; : > \"{timeout_mark}\"; echo >&3 ) &\nWL_WATCHDOG=$!\n"
         ));
+        // A read that fails (the writer died mid-line) drops what it got: the
+        // variable is unset, so a partial token is never exported.
         script.push_str(&format!(
-            "IFS= read -r {env} <&3 || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
+            "IFS= read -r {env} <&3 || {{ unset {env}; }}\n",
             env = super::mac_signin::TOKEN_ENV
         ));
         script.push_str("kill $WL_WATCHDOG 2>/dev/null\nexec 3<&-\n");
         script.push_str(&format!("rm -f \"{pipe}\"\n"));
         script.push_str(&format!(
-            "[ -n \"${env}\" ] || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
+            "if [ -z \"${{{env}:-}}\" ]; then\n  if [ -e \"{timeout_mark}\" ]; then\n    echo 'Waylode did not hand over the sign-in: no answer from your Mac after {MAC_SIGNIN_WAIT_SECS} seconds.' >&2\n  else\n    echo 'Waylode did not hand over the sign-in: your Mac reported it could not hand it over. See Waylode on your Mac.' >&2\n  fi\n  rm -f \"{timeout_mark}\"\n  exit 1\nfi\n",
             env = super::mac_signin::TOKEN_ENV
+        ));
+        script.push_str(&format!("rm -f \"{timeout_mark}\"\n"));
+        // Claude Code strips credentials from the commands, hooks and MCP
+        // servers it starts when this is set, so they do not inherit the token.
+        script.push_str(&format!(
+            "{SUBPROCESS_ENV_SCRUB}=1\nexport {SUBPROCESS_ENV_SCRUB}\n"
         ));
         script.push_str(&format!("export {}\n", super::mac_signin::TOKEN_ENV));
     } else if launcher == "claude" && tools.claude_signed_in == Some(false) {
@@ -233,6 +288,9 @@ pub fn start_script(
         script.push_str(&format!("  {agent} auth login\n"));
         script.push_str("fi\n");
     }
+    script.push_str(&format!(
+        "{RUNNER_AGENT_ENV}=1\nexport {RUNNER_AGENT_ENV}\n"
+    ));
     let mut words = vec![format!("exec {}", quote_for_script(agent)?)];
     for flag in flags {
         words.push(quote_for_script(flag)?);
@@ -274,6 +332,13 @@ mod tests {
     }
 
     const SID: &str = "0123456789abcdef";
+
+    /// A runner whose Claude is new enough for the Mac's token.
+    fn scrub_tools() -> Tools {
+        let mut t = tools();
+        t.claude_version = Some("2.1.251 (Claude Code)".into());
+        t
+    }
 
     #[test]
     fn remote_flags_are_policy_flags_before_the_separator() {
@@ -428,7 +493,15 @@ mod tests {
             Code::UnknownSession
         );
         assert!(validate_launcher("grok").is_err());
-        assert!(start_script(&tools(), SID, "claude", &["a\0b".to_string()], false, SignIn::Host).is_err());
+        assert!(start_script(
+            &tools(),
+            SID,
+            "claude",
+            &["a\0b".to_string()],
+            false,
+            SignIn::Host
+        )
+        .is_err());
     }
 
     /// T-39: every option goes to the runner's own tmux server (`-L waylode`),
@@ -477,12 +550,14 @@ mod tests {
         let out = with(Some(false));
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(
-            lines[lines.len() - 5..],
+            lines[lines.len() - 7..],
             [
                 "'/home/a/.local/bin/claude' auth status >/dev/null 2>&1",
                 "if [ \"$?\" = 1 ]; then",
                 "  '/home/a/.local/bin/claude' auth login",
                 "fi",
+                "WAYLODE_RUNNER_AGENT=1",
+                "export WAYLODE_RUNNER_AGENT",
                 "exec '/home/a/.local/bin/claude' '--permission-mode' 'plan' -- \
                  \"$(cat \"$HOME/.waylode-runner/sessions/0123456789abcdef/prompt.txt\")\"",
             ]
@@ -508,10 +583,22 @@ mod tests {
         ] {
             let found = out
                 .lines()
-                .filter(|l| l.contains(forbidden) && !l.starts_with("export PATH"))
+                .filter(|l| {
+                    l.contains(forbidden)
+                        && !l.starts_with("export PATH")
+                        && !l.starts_with(&format!("export {RUNNER_AGENT_ENV}"))
+                })
                 .count();
             assert_eq!(found, 0, "{forbidden} in\n{out}");
         }
+        // The only variables a host-login script exports are PATH and the
+        // constant runner marker.
+        let exported: Vec<&str> = out.lines().filter(|l| l.starts_with("export ")).collect();
+        assert_eq!(
+            exported,
+            ["export PATH", &format!("export {RUNNER_AGENT_ENV}")],
+            "{out}"
+        );
     }
 
     #[test]
@@ -579,31 +666,52 @@ mod tests {
     /// agent, and never runs a sign-in step of its own.
     #[test]
     fn the_mac_sign_in_is_read_from_the_pipe_and_replaces_the_host_login() {
-        let mut signed_out = tools();
+        let mut signed_out = scrub_tools();
         signed_out.claude_signed_in = Some(false);
         let host = start_script(&signed_out, SID, "claude", &[], false, SignIn::Host).unwrap();
-        assert!(host.contains("auth login"), "unchanged when it is off: {host}");
+        assert!(
+            host.contains("auth login"),
+            "unchanged when it is off: {host}"
+        );
         assert!(!host.contains("CLAUDE_CODE_OAUTH_TOKEN"));
 
         let mac = start_script(&signed_out, SID, "claude", &[], false, SignIn::MacToken).unwrap();
-        assert!(!mac.contains("auth login") && !mac.contains("auth status"), "{mac}");
+        assert!(
+            !mac.contains("auth login") && !mac.contains("auth status"),
+            "{mac}"
+        );
         let pipe = "$HOME/.waylode-runner/sessions/0123456789abcdef/token.pipe";
         let open = format!("exec 3<>\"{pipe}\"");
         let read = "IFS= read -r CLAUDE_CODE_OAUTH_TOKEN <&3".to_string();
-        let at = |needle: &str| mac.find(needle).unwrap_or_else(|| panic!("{needle} missing: {mac}"));
+        let at = |needle: &str| {
+            mac.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing: {mac}"))
+        };
         // Bounded: the pipe is opened read-write (so the open never blocks), and a
         // watchdog ends the wait; the descriptor is closed before the pipe goes.
         assert!(at(&open) < at("sleep 30"), "{mac}");
-        assert!(at("sleep 30") < at(&read), "the watchdog is armed before the read");
+        assert!(
+            at("sleep 30") < at(&read),
+            "the watchdog is armed before the read"
+        );
         assert!(at(&read) < at("exec 3<&-") && at("exec 3<&-") < at("rm -f"));
-        assert!(!mac.contains("< \""), "no blocking redirect-open of the pipe: {mac}");
+        assert!(
+            !mac.contains("< \""),
+            "no blocking redirect-open of the pipe: {mac}"
+        );
         assert!(at("rm -f") < at("export CLAUDE_CODE_OAUTH_TOKEN"));
         assert!(
             at("export CLAUDE_CODE_OAUTH_TOKEN") < mac.rfind("exec ").unwrap(),
             "the agent is exec'd with it"
         );
         // Nothing prints it, traces it or passes it to another program.
-        for banned in ["set -x", "echo \"$", "printf", "env CLAUDE", "CLAUDE_CODE_OAUTH_TOKEN="] {
+        for banned in [
+            "set -x",
+            "echo \"$",
+            "printf",
+            "env CLAUDE",
+            "CLAUDE_CODE_OAUTH_TOKEN=",
+        ] {
             assert!(!mac.contains(banned), "{banned}: {mac}");
         }
         // Only Claude has a token to take.
@@ -616,7 +724,7 @@ mod tests {
     /// the unbounded script this test never finishes, so it polls a deadline.
     #[test]
     fn a_mac_that_never_writes_ends_the_wait_and_never_starts_the_agent() {
-        let mut t = tools();
+        let mut t = scrub_tools();
         t.login_path = "/bin:/usr/bin".into();
         let script = start_script(&t, SID, "claude", &[], false, SignIn::MacToken)
             .unwrap()
@@ -627,7 +735,7 @@ mod tests {
         std::fs::create_dir_all(home.path().join(".waylode-runner/worktrees").join(SID)).unwrap();
         let made = Command::new("/usr/bin/mkfifo")
             .arg(session.join(wire::TOKEN_PIPE))
-            .status()
+            .status_locked()
             .unwrap();
         assert!(made.success());
         std::fs::write(home.path().join("start.sh"), &script).unwrap();
@@ -655,6 +763,163 @@ mod tests {
         let mut said = String::new();
         std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
         assert!(said.contains("did not hand over the sign-in"), "{said}");
+        assert!(
+            said.contains("no answer from your Mac"),
+            "a timeout says so: {said}"
+        );
+        assert!(!said.contains("reported it could not"), "{said}");
+    }
+
+    /// The Mac's own abort (an empty line) ends the wait at once and says that
+    /// the Mac gave up, not that time ran out; nothing but the empty line is
+    /// written into the pipe.
+    #[test]
+    fn a_mac_that_aborts_is_told_apart_from_a_timeout() {
+        let mut t = scrub_tools();
+        t.login_path = "/bin:/usr/bin".into();
+        let script = start_script(&t, SID, "claude", &[], false, SignIn::MacToken)
+            .unwrap()
+            .replace(&format!("sleep {MAC_SIGNIN_WAIT_SECS}"), "sleep 10");
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join(".waylode-runner/sessions").join(SID);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(home.path().join(".waylode-runner/worktrees").join(SID)).unwrap();
+        let pipe = session.join(wire::TOKEN_PIPE);
+        assert!(Command::new("/usr/bin/mkfifo")
+            .arg(&pipe)
+            .status_locked()
+            .unwrap()
+            .success());
+        std::fs::write(home.path().join("start.sh"), &script).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg(home.path().join("start.sh"))
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn_locked()
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            file.write_all(b"\n").unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("start.sh did not end on the Mac's abort");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        writer.join().unwrap();
+        assert_eq!(status.code(), Some(1));
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+        assert!(
+            said.contains("your Mac reported it could not hand it over"),
+            "{said}"
+        );
+        assert!(!said.contains("no answer from your Mac"), "{said}");
+    }
+
+    /// The Mac's token is given to Claude Code with its subprocess scrub on, so
+    /// the agent's own commands do not inherit it; the host's own login is not.
+    #[test]
+    fn the_mac_token_start_turns_on_claude_codes_subprocess_scrub() {
+        let mac = start_script(&scrub_tools(), SID, "claude", &[], true, SignIn::MacToken).unwrap();
+        let scrub = format!("export {SUBPROCESS_ENV_SCRUB}");
+        let at = |needle: &str| {
+            mac.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing: {mac}"))
+        };
+        assert!(
+            mac.contains(&format!("{SUBPROCESS_ENV_SCRUB}=1\n")),
+            "{mac}"
+        );
+        assert!(
+            at(&scrub) < mac.rfind("exec ").unwrap(),
+            "set before the agent starts"
+        );
+        let host = start_script(&scrub_tools(), SID, "claude", &[], true, SignIn::Host).unwrap();
+        assert!(!host.contains(SUBPROCESS_ENV_SCRUB), "{host}");
+    }
+
+    /// A host whose Claude is older than the scrub's floor, or whose version is
+    /// not known, is refused, naming the minimum: the token would otherwise
+    /// reach every command the agent runs.
+    #[test]
+    fn the_mac_token_is_refused_where_the_scrub_cannot_be_relied_on() {
+        for (version, ok) in [
+            (None, false),
+            (Some("not a version"), false),
+            (Some("2.1.250 (Claude Code)"), false),
+            (Some("1.9.999 (Claude Code)"), false),
+            (Some("2.1.251 (Claude Code)"), true),
+            (Some("2.2.0 (Claude Code)"), true),
+            (Some("3.0.1"), true),
+        ] {
+            let mut t = tools();
+            t.claude_version = version.map(str::to_string);
+            let made = start_script(&t, SID, "claude", &[], false, SignIn::MacToken);
+            assert_eq!(made.is_ok(), ok, "{version:?}");
+            if let Err(refused) = made {
+                assert_eq!(refused.code, Code::RunnerNotReady);
+                assert!(refused.message.contains("2.1.251"), "{}", refused.message);
+            }
+            // The host's own login never needed the floor.
+            assert!(start_script(&t, SID, "claude", &[], false, SignIn::Host).is_ok());
+        }
+    }
+
+    /// Every start script marks the agent's environment as a runner's, whichever
+    /// agent and sign-in; the marker is a constant, never the hooks' agent kind.
+    #[test]
+    fn every_start_script_exports_the_runner_marker_before_the_agent() {
+        assert_ne!(RUNNER_AGENT_ENV, crate::hooks::AGENT_KIND_ENV);
+        assert!(!STRIPPED_ENV.contains(&RUNNER_AGENT_ENV));
+        let export = format!("{RUNNER_AGENT_ENV}=1\nexport {RUNNER_AGENT_ENV}\n");
+        for (launcher, sign_in) in [
+            ("claude", SignIn::Host),
+            ("codex", SignIn::Host),
+            ("claude", SignIn::MacToken),
+        ] {
+            let script = start_script(&scrub_tools(), SID, launcher, &[], true, sign_in).unwrap();
+            let at = script
+                .find(&export)
+                .unwrap_or_else(|| panic!("{launcher}: {script}"));
+            assert!(at < script.rfind("exec ").unwrap(), "{launcher}: {script}");
+        }
+    }
+
+    /// `start.sh` runs with PATH exactly the recorded login PATH, so it checks
+    /// that PATH finds its helpers before anything uses one or waits for the
+    /// Mac, and stops with the true cause when it does not.
+    #[test]
+    fn a_recorded_path_that_misses_the_helpers_stops_the_script_first() {
+        let script =
+            start_script(&scrub_tools(), SID, "claude", &[], true, SignIn::MacToken).unwrap();
+        let guard = script.find("command -v cat").expect("guard");
+        assert!(guard < script.find("WL_PROMPT=$(cat").unwrap());
+        assert!(guard < script.find("exec 3<>").unwrap());
+        let mut t = scrub_tools();
+        t.login_path = "/nonexistent-waylode-dir".into();
+        let script = start_script(&t, SID, "claude", &[], false, SignIn::Host).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("start.sh"), &script).unwrap();
+        let out = Command::new("/bin/sh")
+            .arg(home.path().join("start.sh"))
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .output_locked()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("does not find cat, sleep and rm"), "{said}");
     }
 
     /// With a prompt, no program other than the agent runs once the token is in
@@ -662,11 +927,18 @@ mod tests {
     /// the read so even the pipe's `rm` cannot inherit it.
     #[test]
     fn no_child_runs_after_the_token_is_exported() {
-        let mac = start_script(&tools(), SID, "claude", &[], true, SignIn::MacToken).unwrap();
-        let exported = mac.find("export CLAUDE_CODE_OAUTH_TOKEN").expect("exported");
-        assert!(!mac[exported..].contains("$("), "a substitution runs after export: {mac}");
+        let mac = start_script(&scrub_tools(), SID, "claude", &[], true, SignIn::MacToken).unwrap();
+        let exported = mac
+            .find("export CLAUDE_CODE_OAUTH_TOKEN")
+            .expect("exported");
+        assert!(
+            !mac[exported..].contains("$("),
+            "a substitution runs after export: {mac}"
+        );
         assert!(mac.contains("WL_PROMPT=$(cat"), "{mac}");
-        let unset = mac.find("unset CLAUDE_CODE_OAUTH_TOKEN").expect("unset first");
+        let unset = mac
+            .find("unset CLAUDE_CODE_OAUTH_TOKEN")
+            .expect("unset first");
         assert!(unset < mac.find("exec 3<>").unwrap() && unset < mac.find("IFS= read").unwrap());
         assert!(mac.find("WL_PROMPT=").unwrap() < unset);
     }
