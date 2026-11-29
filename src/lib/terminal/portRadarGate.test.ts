@@ -72,6 +72,20 @@ describe("the port radar gate", () => {
     expect(probes.length).toBeLessThanOrEqual(600 / (UNINTEGRATED_MS / 1000) + 1);
   });
 
+  it("link-heavy output does not keep resetting a grown backoff", () => {
+    const gate = createPortRadarGate();
+    gate.mark("prompt_start", 0);
+    const probes: number[] = [];
+    for (let t = 0; t < 300_000; t += 1_000) {
+      gate.hint(t);
+      if (gate.due(t)) {
+        gate.probed(t);
+        probes.push(t);
+      }
+    }
+    expect(probes.length).toBeLessThan(20);
+  });
+
   it("reset forgets what the old shell said", () => {
     const gate = createPortRadarGate();
     gate.mark("command_executed", 0);

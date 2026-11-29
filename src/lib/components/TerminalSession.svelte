@@ -214,7 +214,7 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
   import {
     fetchPeerInboxPending,
     newestWakeFor,
@@ -977,7 +977,9 @@
       // replies (focus, cursor reports) are told apart inside. When something
       // stood, the notifier is told too, or it would replay the question and
       // leave its banner up.
-      if (data) lastKeystrokeAt = performance.now();
+      // Only typing opens the echo window: a TUI with mouse tracking or focus
+      // reporting sends xterm replies continuously, which must not keep it open.
+      if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
     });

@@ -180,6 +180,11 @@ export interface SessionAttention {
 
 export interface SessionActivity {
   lastOutputAt: number | null;
+  /**
+   * Can be stale in a published snapshot once `dirtyPrompt` is latched: after
+   * the first keystroke `input()` updates the entry in place without
+   * publishing. Its readers (peer auto-wake) are shut out by that latch.
+   */
   lastInputAt?: number | null;
   lastPromptSubmittedAt?: number | null;
   dirtyPrompt?: boolean;
@@ -367,8 +372,12 @@ export function isReaderInput(data: string): boolean {
   return data.replace(TERMINAL_REPLY, "").replace(CSI_KEY, "").length > 0;
 }
 
-/** Whether data xterm sent to the PTY is purely an automatic terminal reply. */
-function isTerminalReplyOnly(data: string): boolean {
+/**
+ * Whether data xterm sent to the PTY is purely an automatic terminal reply
+ * (focus, mouse, cursor and attribute reports). Such data is not typing and
+ * must not open the echo window of the output write queue.
+ */
+export function isTerminalReplyOnly(data: string): boolean {
   if (!data) return true;
   return data.replace(TERMINAL_REPLY, "").length === 0;
 }

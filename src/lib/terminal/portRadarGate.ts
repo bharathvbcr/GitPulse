@@ -61,8 +61,11 @@ export function createPortRadarGate(): PortRadarGate {
       }
     },
     hint(now) {
+      // Link-heavy output must not keep resetting a grown backoff: only a
+      // hint that opens a new window brings the next probe forward.
+      const fresh = !active(now);
       hintUntil = now + HINT_WINDOW_MS;
-      sooner(now);
+      if (fresh) sooner(now);
     },
     due(now) {
       if (integrated && !active(now)) return false;
