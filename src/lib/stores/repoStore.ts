@@ -684,6 +684,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     selectFileDiff: viewNav.selectFileDiff,
     markEchoSuccess: watchCoordinator.markEchoSuccess,
     replayDroppedEchoes: watchCoordinator.replayDroppedEchoes,
+    requestTrust: (path) => requestRepositoryTrust(path, "Trust Repository", invokeFn),
   });
 
   const { beginMutation, runMutating } = mutationRunner;

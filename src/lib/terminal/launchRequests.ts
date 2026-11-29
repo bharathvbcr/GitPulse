@@ -7,11 +7,15 @@ import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repo
 import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { formatError } from "../ui/formatError";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";
+import { requestRepositoryTrust } from "../repos/repositoryTrust";
 
 export type PromptLauncher = Extract<LauncherKind, "claude" | "codex" | "grok" | "agy">;
 
 /** The one text a canceled terminal start carries, so a caller that passes it on and a test that checks it cannot drift. */
 export const TERMINAL_SESSION_CANCELED = "Terminal session canceled";
+
+/** What a session start says when the person did not trust the repository: nothing was started. */
+export const TERMINAL_NOT_TRUSTED = "Not trusted, so nothing was started.";
 
 /**
  * What a terminal launch is for, when that changes the model it starts on
@@ -111,8 +115,22 @@ interface AgentTerminal {
   reveal(): void;
 }
 
+/** What the launch channel needs from outside itself. */
+export interface LaunchRequestDeps {
+  /**
+   * Makes sure a person's approval covers `repoPath` before a session that runs
+   * its code is started there: resolves to the canonical path once it does, and
+   * null when it does not and the person declined. A fully trusted checkout
+   * answers at once, so this is one read for a launch that was already trusted.
+   *
+   * Absent means the channel asks nothing, which is for tests of the channel
+   * itself; the app's own channel always passes it.
+   */
+  ensureTrusted?: (repoPath: string) => Promise<string | null>;
+}
+
 /** A bounded handoff to a lazily mounted terminal panel, consumed exactly once. */
-export function createTerminalLaunchRequests() {
+export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
   const store = writable<LaunchRequest | null>(null);
   // Tab references outlive a finished PTY, so its transcript remains reachable.
   // The process registry releases capacity on exit and cannot own this history.
@@ -185,6 +203,18 @@ export function createTerminalLaunchRequests() {
         ) {
           throw new Error("Only a Claude Code or Antigravity conversation with a valid session id can be resumed.");
         }
+      }
+      // The one place every session start passes (palette, shortcuts, the pill,
+      // Mavi, task attempts, an agent's kickoff), so it is the one place that
+      // asks. A terminal, an agent or a script runs the repository's own code,
+      // which an inert repository (Git and read tools only) does not allow
+      // without an approval. Asking here, before a panel is handed anything,
+      // means a declined prompt starts nothing; waiting for the backend to
+      // refuse instead left a red line naming the very app the person was in.
+      if (deps.ensureTrusted && repoPath.trim()) {
+        if (signal?.aborted) throw new Error(TERMINAL_SESSION_CANCELED);
+        const trusted = await deps.ensureTrusted(repoPath);
+        if (trusted === null) throw new Error(TERMINAL_NOT_TRUSTED);
       }
       const trimmedName = options?.name?.trim();
       return enqueue(
@@ -278,7 +308,9 @@ export function createTerminalLaunchRequests() {
   };
 }
 
-export const terminalLaunchRequests = createTerminalLaunchRequests();
+export const terminalLaunchRequests = createTerminalLaunchRequests({
+  ensureTrusted: (repoPath) => requestRepositoryTrust(repoPath, "Trust Repository"),
+});
 
 /** How a claimed file request is to be opened in the panel that claimed it. */
 export interface ClaimedFileOpen {

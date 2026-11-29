@@ -9,6 +9,7 @@ const repoState = writable<{ currentPath: string | null; openTabs?: { id: string
 const familyOf = vi.fn();
 const activateTab = vi.fn();
 const trustTab = vi.fn();
+const trustRepo = vi.fn();
 // The store's capacity answer, as repoStore.openRefusal gives it for the published tabs.
 const openRefusal = (path: string): string | null => {
   const tabs = (get(repoState) as { openTabs?: { path: string }[] }).openTabs ?? [];
@@ -16,7 +17,7 @@ const openRefusal = (path: string): string | null => {
     ? "Too many open repositories (max 24). Close a tab to open another."
     : null;
 };
-vi.mock("../stores/repoStore", () => ({ repoStore: { subscribe: repoState.subscribe, openRepo: (...args: unknown[]) => openRepo(...args), setTerminalOpen: (...args: unknown[]) => setTerminalOpen(...args), activateTab: (...args: unknown[]) => activateTab(...args), trustTab: (...args: unknown[]) => trustTab(...args), openRefusal: (path: string) => openRefusal(path), familyOf: (...args: unknown[]) => familyOf(...args) } }));
+vi.mock("../stores/repoStore", () => ({ repoStore: { subscribe: repoState.subscribe, openRepo: (...args: unknown[]) => openRepo(...args), setTerminalOpen: (...args: unknown[]) => setTerminalOpen(...args), activateTab: (...args: unknown[]) => activateTab(...args), trustTab: (...args: unknown[]) => trustTab(...args), trustRepo: (...args: unknown[]) => trustRepo(...args), openRefusal: (path: string) => openRefusal(path), familyOf: (...args: unknown[]) => familyOf(...args) } }));
 vi.mock("../stores/interfaceStore", () => ({ interfaceStore: { setGlobalSurface: (...args: unknown[]) => setGlobalSurface(...args) } }));
 const findConversation = vi.fn();
 vi.mock("./client", async (importOriginal) => ({ ...(await importOriginal<typeof import("./client")>()), findConversation: (...args: unknown[]) => findConversation(...args), explainError: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)), launchManagedRun: vi.fn() }));
@@ -44,7 +45,7 @@ function liveSession(fields: { key: string; taskRunId?: string; continuesRunId?:
 
 beforeEach(() => {
   repoState.set({ currentPath: "/work/current" });
-  openRepo.mockReset(); activateTab.mockReset(); trustTab.mockReset(); setTerminalOpen.mockReset(); setGlobalSurface.mockReset(); findConversation.mockReset(); focusTerminalSession.mockReset();
+  openRepo.mockReset(); activateTab.mockReset(); trustTab.mockReset(); trustRepo.mockReset(); setTerminalOpen.mockReset(); setGlobalSurface.mockReset(); findConversation.mockReset(); focusTerminalSession.mockReset();
   // A checkout root resolves to itself.
   resolveGitRoot.mockReset(); resolveGitRoot.mockImplementation(async (path: string) => path);
   familyOf.mockReset(); familyOf.mockResolvedValue(null);
@@ -425,6 +426,15 @@ describe("a checkout that opened waiting to be trusted", () => {
     expect(activateTab).not.toHaveBeenCalled();
     repoState.set({ currentPath: "/work/current", openTabs: [] });
     expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(false);
+  });
+
+  // An inert checkout (Git and read tools only) is open and not blocked, so the
+  // blocked-tab grant had nothing to do there: the button asked nothing.
+  it("asks through the repository's trust prompt for a tab that is open but not approved", async () => {
+    repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
+    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    expect(trustRepo).toHaveBeenCalledWith("/work/a");
+    expect(trustTab).not.toHaveBeenCalled();
   });
 
   it("shows the same answer when the reader asks to see the terminal", async () => {

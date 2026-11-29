@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import { createSessionLifecycle, type SessionTransport } from "./sessionLifecycle";
 import { ProtectedSkip } from "./killOrigin";
+import { IpcError } from "../ipc/invoke";
 import { createSessionRegistry } from "./sessionRegistry";
 import type { PtySessionHandlers } from "./ptyBus";
 import { DEFAULT_TERMINAL_SESSIONS } from "./sessionLimit";
@@ -773,5 +774,41 @@ describe("the route a close came by", () => {
     expect(f.owner.write("still here\n")).toBe(true);
     expect(f.transport.write).toHaveBeenCalledWith("native-a", "still here\n", false);
     f.owner.dispose(); await flush();
+  });
+});
+
+describe("a start the backend refuses because the repository is not trusted", () => {
+  function refusing(error: unknown) {
+    const registry = createSessionRegistry();
+    const transport = { spawn: vi.fn(async () => { throw error; }), write: vi.fn(async () => {}), resize: vi.fn(async () => {}), kill: vi.fn(async () => {}), detach: vi.fn(async () => true) };
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn(), trustRefused: vi.fn() };
+    const owner = createSessionLifecycle({ key: "tab-t", repoPath: "/repo", label: "Shell", registry, transport, hooks,
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe: () => () => {} },
+    });
+    return { owner, hooks };
+  }
+
+  it("hands the view the refused checkout by the error's kind, so it can offer the trust prompt", async () => {
+    const { owner, hooks } = refusing(new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: Open /repo in Waylode and trust it", { path: "/repo/checkout" }));
+    await owner.start();
+    expect(hooks.state).toHaveBeenLastCalledWith("error", expect.any(String));
+    expect(hooks.trustRefused).toHaveBeenCalledWith("/repo/checkout");
+    owner.dispose(); await flush();
+  });
+
+  it("names no checkout when the refusal carried none", async () => {
+    const { owner, hooks } = refusing(new IpcError("repository_trust_required", "refused"));
+    await owner.start();
+    expect(hooks.trustRefused).toHaveBeenCalledWith(null);
+    owner.dispose(); await flush();
+  });
+
+  it("does not read the message: another refusal, or the same words in another kind, offers nothing", async () => {
+    for (const error of [new IpcError("unclassified", "REPOSITORY_TRUST_REQUIRED: Open /repo in Waylode and trust it"), new Error("REPOSITORY_TRUST_REQUIRED"), "REPOSITORY_TRUST_REQUIRED"]) {
+      const { owner, hooks } = refusing(error);
+      await owner.start();
+      expect(hooks.trustRefused).not.toHaveBeenCalled();
+      owner.dispose(); await flush();
+    }
   });
 });

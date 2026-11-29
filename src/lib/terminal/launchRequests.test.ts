@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
-import { claimedFileOpen, createTerminalLaunchRequests, agentPromptArgs, parseAgentKickoffRequest, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
+import { claimedFileOpen, createTerminalLaunchRequests, TERMINAL_NOT_TRUSTED, agentPromptArgs, parseAgentKickoffRequest, resumeArgs, PROMPT_LAUNCHERS, TERMINAL_SESSION_CANCELED } from "./launchRequests";
 import { TERMINAL_SESSION_PENDING } from "./sessionMessages";
 import { keepFileTabFor, openFileTab, setTabFile } from "./tabs";
 import { PROVIDER_LABELS } from "../workbench/taskHandoff";
@@ -366,5 +366,52 @@ describe("parseAgentKickoffRequest", () => {
         permission_mode: "invalid-mode",
       })?.permissionMode,
     ).toBeUndefined();
+  });
+});
+
+// A session start runs the repository's own code, which an inert repository
+// (Git and read tools only) does not allow without an approval. The channel
+// every start passes through asks before it hands a panel anything.
+describe("a session start in a repository that is not trusted", () => {
+  it("asks before any panel is handed the launch, and starts it once approved", async () => {
+    const order: string[] = [];
+    const requests = createTerminalLaunchRequests({
+      ensureTrusted: async (path) => {
+        order.push(`ask ${path}`);
+        return path;
+      },
+    });
+    const launched = requests.request("/inert", "shell");
+    expect(requests.take("/inert")).toBeNull();
+    await vi.waitFor(() => expect(get(requests)?.repoPath).toBe("/inert"));
+    expect(order).toEqual(["ask /inert"]);
+    requests.take("/inert")?.complete();
+    await expect(launched).resolves.toBeUndefined();
+  });
+
+  it("starts nothing when the person declines", async () => {
+    const requests = createTerminalLaunchRequests({ ensureTrusted: async () => null });
+    await expect(requests.request("/inert", "claude", "Hello")).rejects.toThrow(TERMINAL_NOT_TRUSTED);
+    expect(get(requests)).toBeNull();
+    expect(requests.take("/inert")).toBeNull();
+    expect(requests.busy).toBe(false);
+  });
+
+  it("does not ask for a file, a browser or a reference, which run nothing of the repository's", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const file = requests.requestFile("/inert", "README.md");
+    requests.take("/inert")?.complete();
+    await file;
+    expect(ensureTrusted).not.toHaveBeenCalled();
+  });
+
+  it("does not ask for a launch that was canceled before it began", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(requests.request("/inert", "shell", undefined, controller.signal)).rejects.toThrow(TERMINAL_SESSION_CANCELED);
+    expect(ensureTrusted).not.toHaveBeenCalled();
   });
 });

@@ -172,7 +172,12 @@ export async function trustAttemptCheckout(run: Pick<TaskRun, "cwd">): Promise<b
   const place = await checkoutFor(run.cwd);
   const tab = tabFor(place.root);
   if (!tab) return false;
-  await repoStore.trustTab(tab.id);
+  // A tab that opened blocked is granted in place and re-hydrated (`trustTab`).
+  // One that opened inert (Git and read tools only, no approval) is not blocked,
+  // so `trustTab` had nothing to do and the button was a silent no-op; it asks
+  // the same question through the repository's own prompt.
+  if (tab.trustRequired) await repoStore.trustTab(tab.id);
+  else await repoStore.trustRepo(tab.path);
   return true;
 }
 

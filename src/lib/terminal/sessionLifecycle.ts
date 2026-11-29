@@ -9,6 +9,7 @@ import { TASK_TERMINAL_STARTING } from "./sessionMessages";
 import type { LauncherKind } from "./tabs";
 import { describeError } from "../ui/copy/describeFailure";
 import { protectedSkipOf, type KillOrigin } from "./killOrigin";
+import { readIpcError } from "../ipc/invoke";
 
 type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
 
@@ -67,6 +68,13 @@ export interface SessionHooks {
    * shown — or false to have it reported as the tab's error.
    */
   refused?(message: string): boolean;
+  /**
+   * The backend refused to start the session because the repository is not
+   * trusted (`repository_trust_required`), called right after the error state.
+   * `path` is the checkout the refusal names, or null when it named none. The
+   * kind decides this, never the message; the view offers the trust prompt.
+   */
+  trustRefused?(path: string | null): void;
 }
 
 /** One canonical owner of a tab's native process, even after its view is gone. */
@@ -166,6 +174,14 @@ export function createSessionLifecycle(options: {
     slot?.release(); slot = null;
     id = null;
     resizeWarned = false;
+  }
+  /** Tells the view when a failed start was a trust refusal, by its kind. */
+  function noteTrustRefusal(error: unknown) {
+    const refusal = readIpcError(error);
+    if (refusal?.kind !== "repository_trust_required" || disposed) return;
+    const detail = refusal.detail;
+    const named = detail && typeof detail === "object" ? (detail as { path?: unknown }).path : undefined;
+    hooks.trustRefused?.(typeof named === "string" && named ? named : null);
   }
   function fail(message: string, retain = false) {
     input?.dispose();
@@ -394,6 +410,7 @@ export function createSessionLifecycle(options: {
       else if (!disposed) void resizeLatest();
     } catch (error) {
       state("error", describeError(error, "terminal"));
+      noteTrustRefusal(error);
       if (!id) release();
     } finally {
       if (watchdog !== null) clearTimeout(watchdog);
@@ -462,6 +479,7 @@ export function createSessionLifecycle(options: {
         return lastLaunch;
       })().catch((error: unknown): LaunchOutcome => {
         state("error", describeError(error, "terminal"));
+        noteTrustRefusal(error);
         return "failed";
       }).finally(() => { restarting = null; });
       return restarting;
