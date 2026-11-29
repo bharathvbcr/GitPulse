@@ -5,6 +5,32 @@
 //! back to the legacy variable.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
+
+/// An environment value that can name a base directory: non-empty and
+/// absolute. A relative value resolves against whatever the process's working
+/// directory happens to be, so the store it names would move with the cwd (the
+/// XDG Base Directory spec says to ignore such a value). `None` means "not
+/// usable", never "the current directory".
+pub fn absolute_base(value: Option<OsString>) -> Option<PathBuf> {
+    value
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+}
+
+/// The XDG base directory: `xdg` when usable, else `home` joined with
+/// `home_suffix`. A relative or empty `xdg` falls through to `home`; a
+/// relative or empty `home` yields `None`, which every caller already treats
+/// as "no location" and refuses. Pure, so it can be tested without mutating
+/// the process environment.
+pub fn xdg_base(
+    xdg: Option<OsString>,
+    home: Option<OsString>,
+    home_suffix: &str,
+) -> Option<PathBuf> {
+    absolute_base(xdg).or_else(|| absolute_base(home).map(|h| h.join(home_suffix)))
+}
 
 /// Read `primary` if set and non-empty; otherwise fall back to `legacy` if set
 /// and non-empty.
@@ -43,6 +69,49 @@ mod tests {
     use super::*;
 
     use crate::test_support::env::{bind_env, env_serial};
+
+    fn os(v: &str) -> Option<OsString> {
+        Some(OsString::from(v))
+    }
+
+    #[test]
+    fn absolute_base_accepts_only_a_non_empty_absolute_path() {
+        #[cfg(unix)]
+        let (abs, rel) = ("/home/a", "home/a");
+        #[cfg(windows)]
+        let (abs, rel) = (r"C:\Users\a", r"Users\a");
+        assert_eq!(absolute_base(os(abs)), Some(PathBuf::from(abs)));
+        assert_eq!(absolute_base(os(rel)), None);
+        assert_eq!(absolute_base(os("")), None);
+        assert_eq!(absolute_base(os(".config")), None);
+        assert_eq!(absolute_base(None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn xdg_base_ignores_a_relative_xdg_and_never_trusts_a_relative_home() {
+        let xdg = |x, h| xdg_base(x, h, ".config");
+        assert_eq!(
+            xdg(os("/x/cfg"), os("/h")),
+            Some(PathBuf::from("/x/cfg")),
+            "an absolute XDG value wins"
+        );
+        assert_eq!(
+            xdg(os(".config"), os("/h")),
+            Some(PathBuf::from("/h/.config")),
+            "a relative XDG value falls through to HOME"
+        );
+        assert_eq!(xdg(os(""), os("/h")), Some(PathBuf::from("/h/.config")));
+        assert_eq!(xdg(None, os("/h")), Some(PathBuf::from("/h/.config")));
+        assert_eq!(xdg(os(".config"), os("rel")), None);
+        assert_eq!(xdg(os(".config"), os("")), None);
+        assert_eq!(xdg(None, None), None);
+        assert_eq!(
+            xdg(os("/x/cfg"), os("rel")),
+            Some(PathBuf::from("/x/cfg")),
+            "an unusable HOME does not veto a usable XDG value"
+        );
+    }
 
     #[test]
     fn var_compat_prefers_non_empty_primary_over_legacy() {
