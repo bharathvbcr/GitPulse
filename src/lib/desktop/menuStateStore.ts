@@ -226,7 +226,7 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     repoStore.mutationActivity.subscribe((value) => { activity = value; publish(); }),
     menuActivity.subscribe((value) => { pending = value; publish(); }),
     updateCheckInFlight.subscribe((value) => { checking = value; publish(); }),
-    sessionActivity.subscribe((value) => { sessions = value; publish(); }),
+    sessionActivity.subscribeStructural((value) => { sessions = value; publish(); }),
     terminalSessions.subscribe((value) => { records = value; publish(); }),
     featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
     hostPlatform.subscribe((value) => { os = value.os; publish(); }),
