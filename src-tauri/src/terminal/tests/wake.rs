@@ -44,8 +44,8 @@ fn show_latency_ms() -> u128 {
     assert!(wait_until(Duration::from_secs(2), || hidden(&spawned.id)));
     std::fs::write(&go, b"").unwrap();
     // Long enough for the child to print and the reader to be holding the
-    // output, well inside the 250 ms hold.
-    std::thread::sleep(Duration::from_millis(90));
+    // output, inside the 250 ms hold with 150 ms to spare.
+    std::thread::sleep(Duration::from_millis(100));
     assert!(
         log.lock().unwrap().is_empty(),
         "a hidden session sent its output at once"
