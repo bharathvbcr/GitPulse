@@ -376,7 +376,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
 }
 
 pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, String> {
-    crate::repository_trust::require_git_safe(Path::new(&a.repo_path))
+    crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let mut peers =
         agent_bus::list_reconciled_peers(&a.repo_path).map_err(CommandError::into_message)?;
@@ -1197,7 +1197,7 @@ fn collect_deduped_peer_inbox(
 }
 
 pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, String> {
-    crate::repository_trust::require_git_safe(Path::new(&a.repo_path))
+    crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     // Reading is a peek unless the caller asks to acknowledge: any caller may name any peer in
     // for_peer, so a default acknowledgement would let one agent consume another's messages.
@@ -1240,7 +1240,7 @@ pub(crate) fn handle_agent_wait_with_counter(
     counter: &AtomicUsize,
     call_budget_ms: u64,
 ) -> Result<Value, String> {
-    crate::repository_trust::require_git_safe(Path::new(&a.repo_path))
+    crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let _slot = WaitCallSlot::acquire(counter)?;
     let effective_timeout_ms = clamp_wait_timeout_ms(a.timeout_ms, call_budget_ms);

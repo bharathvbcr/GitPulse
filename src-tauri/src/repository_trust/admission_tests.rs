@@ -135,18 +135,42 @@ fn a_linked_worktree_of_an_inert_repository_is_inert_and_a_forged_one_is_not() {
         let mut command = std::process::Command::new("git");
         crate::test_support::pin_git(&mut command);
         let output = command
-            .args(["-c", "user.name=T", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args([
+                "-c",
+                "user.name=T",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             .args(args)
             .current_dir(dir)
             .output_locked()
             .unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     };
     git(main.path(), &["commit", "--allow-empty", "-m", "x"]);
     let parent = tempfile::tempdir().unwrap();
     let linked = parent.path().join("linked");
-    git(main.path(), &["worktree", "add", "-b", "inert-link", linked.to_str().unwrap()]);
-    assert_eq!(scope_of(&linked), TrustScope::Inert, "the repository vouches for it");
+    git(
+        main.path(),
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "inert-link",
+            linked.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        scope_of(&linked),
+        TrustScope::Inert,
+        "the repository vouches for it"
+    );
 
     // A directory that only *claims* the common directory: its gitfile names
     // it, and nothing in the registry names the directory back.
@@ -157,7 +181,11 @@ fn a_linked_worktree_of_an_inert_repository_is_inert_and_a_forged_one_is_not() {
     fs::write(gitdir.join("HEAD"), "ref: refs/heads/x\n").unwrap();
     let common = main.path().canonicalize().unwrap().join(".git");
     fs::write(gitdir.join("commondir"), format!("{}\n", common.display())).unwrap();
-    fs::write(forged.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    fs::write(
+        forged.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
     assert_eq!(
         scope_of(&forged),
         TrustScope::None,
@@ -172,7 +200,11 @@ fn a_linked_worktree_with_a_config_worktree_makes_the_whole_repository_not_inert
     let registry = main.path().join(".git/worktrees/w");
     fs::create_dir_all(&registry).unwrap();
     assert_eq!(scope_of(main.path()), TrustScope::Inert);
-    fs::write(registry.join("config.worktree"), "[core]\n\tfsmonitor = x\n").unwrap();
+    fs::write(
+        registry.join("config.worktree"),
+        "[core]\n\tfsmonitor = x\n",
+    )
+    .unwrap();
     assert_eq!(scope_of(main.path()), TrustScope::None);
 }
 
@@ -297,7 +329,10 @@ fn an_unreadable_always_ask_asks() {
     let repo = repo();
     let current = identity(&text(repo.path())).unwrap();
     let store = tempfile::tempdir().unwrap();
-    assert!(!always_ask::recorded(store.path(), &current).unwrap(), "no record, no ask");
+    assert!(
+        !always_ask::recorded(store.path(), &current).unwrap(),
+        "no record, no ask"
+    );
     let record = always_ask::record_path_for_test(store.path(), &current.common_dir.path);
     fs::write(&record, b"{ not json").unwrap();
     assert!(
@@ -412,7 +447,11 @@ fn a_checkout_that_only_names_a_folder_trusted_repository_is_not_a_member() {
     fs::write(gitdir.join("HEAD"), "ref: refs/heads/x\n").unwrap();
     let common = code.join("r").canonicalize().unwrap().join(".git");
     fs::write(gitdir.join("commondir"), format!("{}\n", common.display())).unwrap();
-    fs::write(claimant.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+    fs::write(
+        claimant.join(".git"),
+        format!("gitdir: {}\n", gitdir.display()),
+    )
+    .unwrap();
     assert_eq!(scope_of(&claimant), TrustScope::None);
 }
 
@@ -429,7 +468,11 @@ fn an_always_ask_overrides_a_trusted_folder_and_a_new_approval_ends_it() {
 
     revoke(&text(&repo)).unwrap();
     let preview = inspect(&text(&repo)).unwrap();
-    assert_eq!(preview.scope, TrustScope::None, "the folder does not outrank a person's revoke");
+    assert_eq!(
+        preview.scope,
+        TrustScope::None,
+        "the folder does not outrank a person's revoke"
+    );
     assert!(preview.always_ask);
     refused_with_required(require(&repo));
 
@@ -457,7 +500,10 @@ fn removing_a_trusted_folder_returns_its_repositories_to_the_inert_test() {
     folder::revoke(&text(&code)).unwrap();
     assert_eq!(scope_of(&code.join("plain")), TrustScope::Inert);
     assert_eq!(scope_of(&code.join("hooked")), TrustScope::None);
-    assert!(folder::revoke(&text(&code)).is_err(), "nothing left to remove says so");
+    assert!(
+        folder::revoke(&text(&code)).is_err(),
+        "nothing left to remove says so"
+    );
 }
 
 #[test]
@@ -489,7 +535,10 @@ fn the_places_a_folder_cannot_be_are_refused() {
         "/private/var/folders/ab/cd/T/work",
         "/Volumes",
     ] {
-        assert!(folder::refusal(Path::new(refused), &places).is_some(), "{refused}");
+        assert!(
+            folder::refusal(Path::new(refused), &places).is_some(),
+            "{refused}"
+        );
     }
     for fine in [
         "/Users/someone/code",
@@ -500,7 +549,10 @@ fn the_places_a_folder_cannot_be_are_refused() {
         "/Users/someone2",
         "/home/u/code",
     ] {
-        assert!(folder::refusal(Path::new(fine), &places).is_none(), "{fine}");
+        assert!(
+            folder::refusal(Path::new(fine), &places).is_none(),
+            "{fine}"
+        );
     }
 }
 
@@ -525,7 +577,11 @@ fn granting_a_refused_folder_records_nothing() {
     )
     .unwrap_err();
     assert!(error.message().contains("temporary"));
-    assert!(!folder::inspect_in(&root, &text(dir.path()), &none()).unwrap().trusted);
+    assert!(
+        !folder::inspect_in(&root, &text(dir.path()), &none())
+            .unwrap()
+            .trusted
+    );
 }
 
 #[test]
@@ -548,10 +604,17 @@ fn a_declined_or_changed_folder_grant_records_nothing() {
     assert!(declined.unwrap_err().message().contains("not confirmed"));
     // The confirmation names the trade, in the words the owner chose.
     let shown = shown.borrow().to_lowercase();
-    assert!(shown.contains("every repository inside this folder"), "{shown}");
+    assert!(
+        shown.contains("every repository inside this folder"),
+        "{shown}"
+    );
     assert!(shown.contains("including ones added later"), "{shown}");
     assert!(shown.contains("hooks, scripts and tools"), "{shown}");
-    assert!(!folder::inspect_in(&root, &text(dir.path()), &none()).unwrap().trusted);
+    assert!(
+        !folder::inspect_in(&root, &text(dir.path()), &none())
+            .unwrap()
+            .trusted
+    );
 
     let stale = r#"{"path":"/x"}"#;
     let changed = folder::grant_confirmed_in(
@@ -592,7 +655,11 @@ fn only_so_many_folders_can_be_trusted_and_a_re_grant_does_not_use_a_slot() {
     }
     grant_in(&made[0]).expect("a folder already trusted is replaced, not added");
     let over = grant_in(&made[folder::MAX_FOLDERS]).unwrap_err();
-    assert!(over.message().contains("already trusted"), "{}", over.message());
+    assert!(
+        over.message().contains("already trusted"),
+        "{}",
+        over.message()
+    );
     assert!(
         !folder::inspect_in(root.path(), &text(&made[folder::MAX_FOLDERS]), &none())
             .unwrap()
@@ -653,7 +720,9 @@ fn migration_leaves_the_new_records_where_they_are_and_old_records_still_read() 
     let storage = tempfile::tempdir().unwrap();
     let root = persistent_root().unwrap();
     for entry in fs::read_dir(&root).unwrap().flatten() {
-        if entry.file_type().unwrap().is_file() && !entry.file_name().to_string_lossy().starts_with('.') {
+        if entry.file_type().unwrap().is_file()
+            && !entry.file_name().to_string_lossy().starts_with('.')
+        {
             fs::copy(entry.path(), storage.path().join(entry.file_name())).unwrap();
         }
     }
@@ -694,11 +763,19 @@ fn the_listing_shows_folders_and_always_asks_beside_the_grants() {
 
     let listing = list_grants().unwrap();
     let canonical = code.canonicalize().unwrap();
-    let folder = listing.folders.iter().find(|f| f.folder == canonical).expect("the folder is listed");
+    let folder = listing
+        .folders
+        .iter()
+        .find(|f| f.folder == canonical)
+        .expect("the folder is listed");
     assert!(folder.live);
     assert_eq!(folder.granted_by, GrantSource::Cli);
     let common = code.join("r").canonicalize().unwrap().join(".git");
-    let asked = listing.always_ask.iter().find(|a| a.repository == common).expect("the ask is listed");
+    let asked = listing
+        .always_ask
+        .iter()
+        .find(|a| a.repository == common)
+        .expect("the ask is listed");
     assert!(asked.live);
 }
 
@@ -716,9 +793,16 @@ fn granting_a_folder_does_not_strand_the_approvals_already_stored() {
     let preview = inspect(&text(&old)).unwrap();
     grant(&text(&old), &preview.identity, true).unwrap();
     trust_folder(&code);
-    assert_eq!(scope_of(&old), TrustScope::Repository, "still approved after a folder was added");
+    assert_eq!(
+        scope_of(&old),
+        TrustScope::Repository,
+        "still approved after a folder was added"
+    );
     let listing = list_grants().unwrap();
-    assert!(listing.grants.iter().any(|g| g.approved == old.canonicalize().unwrap()));
+    assert!(listing
+        .grants
+        .iter()
+        .any(|g| g.approved == old.canonicalize().unwrap()));
 }
 
 // ------------------------------------------------------------ wire shape
@@ -739,7 +823,11 @@ fn every_scope_serializes_to_the_spelling_the_desktop_matches_on() {
     // tells them apart: an inert repository reads Git and runs no code.
     assert!(TrustScope::Inert.reads_git() && !TrustScope::Inert.runs_code());
     assert!(!TrustScope::None.reads_git() && !TrustScope::None.runs_code());
-    for full in [TrustScope::Checkout, TrustScope::Repository, TrustScope::Folder] {
+    for full in [
+        TrustScope::Checkout,
+        TrustScope::Repository,
+        TrustScope::Folder,
+    ] {
         assert!(full.reads_git() && full.runs_code(), "{full:?}");
     }
 }
@@ -765,7 +853,10 @@ fn an_inert_repository_refuses_scripts_and_worktree_copies_but_answers_git_and_r
         crate::engine::worktree::add_worktree(&path, &linked, Some("inert-branch"), None, false)
             .unwrap_err();
     assert!(refused(worktree.message()), "{}", worktree.message());
-    assert!(!target.path().join("wt").exists(), "nothing was created or copied");
+    assert!(
+        !target.path().join("wt").exists(),
+        "nothing was created or copied"
+    );
 
     refused_with_required(require_unsubstitutable_dir(repo.path()).map(|_| ()));
 
@@ -789,7 +880,10 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // `waylode_terminal_list` reads, but it goes through the same context
     // resolver as terminal spawn, exec and send (`resolve_orchestrate_context`),
     // and a terminal is the one thing an inert repository never covers.
-    const NEEDS_APPROVAL: &[&str] = &["waylode_terminal_list"];
+    //
+    // `waylode_agent_peers` reads, but it is agent-to-agent: A2A, like the
+    // kickoff and the agent's own launch, needs an approval (spec 004 T-52).
+    const NEEDS_APPROVAL: &[&str] = &["waylode_agent_peers", "waylode_terminal_list"];
 
     let inert = repo();
     let hostile = repo();
@@ -825,8 +919,101 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     let on_inert = sweep(inert.path());
     assert_eq!(
         on_inert,
-        NEEDS_APPROVAL.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        NEEDS_APPROVAL
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
         "read tools an inert repository still refuses (of {} the control refuses)",
         on_hostile.len()
     );
+}
+
+// ------------------------------------------------- what inert admission is not
+
+/// The default resolver is a person's approval. `engine::git_cli::resolve_repo`
+/// is what the task board's repository lookup (`workbench::intake::resolve`),
+/// the agent-terminal checkout, DevMap's reveal and the storage scan resolve a
+/// path through, so widening it to inert repositories widened every one of
+/// them at once: a task written to a repository nobody had approved.
+#[test]
+fn the_default_repository_resolver_needs_an_approval_an_inert_repository_does_not_give() {
+    let inert = repo();
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+    let error = crate::engine::git_cli::resolve_repo(&text(inert.path()))
+        .expect_err("an inert repository is not an approved one");
+    assert!(refused(error.message()), "{}", error.message());
+
+    // The read-only resolver is the opt-in: it admits the inert repository and
+    // still refuses one that names a program.
+    let resolved = crate::engine::git_cli::resolve_repo_git_safe(&text(inert.path()))
+        .expect("a read-only resolution needs no approval");
+    assert!(!resolved.is_bare);
+
+    let hostile = repo();
+    name_a_program(hostile.path());
+    for resolve in [
+        crate::engine::git_cli::resolve_repo,
+        crate::engine::git_cli::resolve_repo_git_safe,
+    ] {
+        let error = resolve(&text(hostile.path())).unwrap_err();
+        assert!(refused(error.message()), "{}", error.message());
+    }
+}
+
+/// The agent bus is Waylode state under the repository's `.git`, and an inbox
+/// that acknowledges (a wait does by default) consumes messages. A2A needs an
+/// approval; only the read views of the bus are covered.
+#[test]
+fn the_agent_bus_needs_an_approval_an_inert_repository_does_not_give() {
+    let inert = repo();
+    let path = text(inert.path());
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+
+    for (tool, arguments) in [
+        (
+            "waylode_agent_inbox",
+            serde_json::json!({ "repo_path": path, "for_peer": "someone" }),
+        ),
+        (
+            "waylode_agent_wait",
+            serde_json::json!({ "repo_path": path, "for_peer": "someone", "timeout_ms": 1 }),
+        ),
+    ] {
+        let message = crate::mcp::handle_tool_call(tool, &arguments)
+            .expect_err(&format!("{tool} answered in an inert repository"));
+        assert!(refused(&message), "{tool}: {message}");
+    }
+
+    let claimed =
+        crate::engine::register_or_update_lane(&path, "agent-a", "main", None, &[], &[], &[])
+            .expect_err("a lane was claimed in an inert repository");
+    assert!(refused(claimed.message()), "{}", claimed.message());
+    assert!(
+        crate::engine::list_lanes(&path)
+            .expect("the read view of the bus")
+            .is_empty(),
+        "a read of the lanes needs no approval"
+    );
+    let lanes = inert.path().join(".git/gitpulse");
+    assert!(!lanes.exists(), "nothing was created under .git: {lanes:?}");
+}
+
+/// A ledger binding is a write, and so is the migration that opening the
+/// family's ledger for writing runs. Resolving the repository's address for
+/// either needs an approval; the read-only address does not.
+#[test]
+fn a_ledger_write_needs_an_approval_an_inert_repository_does_not_give() {
+    let inert = repo();
+    let path = text(inert.path());
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+
+    let bound = crate::ledger::bindings::bind(&path, &path, "TASK-1")
+        .expect_err("a binding was written in an inert repository");
+    assert!(refused(&bound.message), "{bound}");
+    let address = crate::ledger::bindings::repository_address(&path)
+        .expect_err("the writing address resolved in an inert repository");
+    assert!(refused(&address.message), "{address}");
+
+    crate::ledger::bindings::repository_address_readonly(&path)
+        .expect("the read-only address needs no approval");
 }

@@ -144,8 +144,22 @@ pub fn resolve_git_common_dir(repo: &Path) -> Result<PathBuf, CommandError> {
 }
 
 /// Canonicalizes `repo_path` and reports whether it is a bare repository.
+///
+/// Needs a person's approval ([`validate_repo`]). The task board, an agent's
+/// terminal checkout and the other callers that write Waylode state or launch
+/// something resolve through this, so it never admits an inert repository; a
+/// caller whose every effect is a Git read asks for [`resolve_repo_git_safe`].
 pub fn resolve_repo(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
-    let canonical = validate_repo_git_safe(repo_path)?;
+    describe_repo(validate_repo(repo_path)?)
+}
+
+/// [`resolve_repo`] for a caller that only reads (one `git rev-parse` and the
+/// filesystem): an inert repository is admitted too. Opt-in, by name.
+pub fn resolve_repo_git_safe(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
+    describe_repo(validate_repo_git_safe(repo_path)?)
+}
+
+fn describe_repo(canonical: PathBuf) -> Result<ResolvedRepo, CommandError> {
     let is_bare = rev_parse_is_bare(&canonical)
         || (!canonical.join(".git").exists() && has_bare_layout(&canonical));
     let name = canonical

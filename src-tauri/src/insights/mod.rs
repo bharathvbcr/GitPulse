@@ -2865,11 +2865,11 @@ pub fn change_context(repo_path: &str, worktree_path: Option<&str>) -> ChangeCon
         ),
     };
 
-    let (task_id, task_ok, task_error) = match crate::ledger::bindings::resolve(repo_path, &target)
-    {
-        Ok(found) => (found.unwrap_or_default(), true, String::new()),
-        Err(error) => (String::new(), false, error.to_string()),
-    };
+    let (task_id, task_ok, task_error) =
+        match crate::ledger::bindings::resolve_for_read(repo_path, &target) {
+            Ok(found) => (found.unwrap_or_default(), true, String::new()),
+            Err(error) => (String::new(), false, error.to_string()),
+        };
 
     ChangeContext {
         repo_path: repo_path.to_string(),

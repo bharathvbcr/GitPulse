@@ -5,7 +5,8 @@ use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
 pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcError> {
-    off_thread(move || resolve_repo(&repo_path)).await
+    // A repository opens in the app on Git and reads alone; an inert one needs no approval.
+    off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
 }
 
 #[tauri::command(async)]

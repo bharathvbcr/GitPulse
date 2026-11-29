@@ -39,10 +39,15 @@
 //! `engine::git_cli`: the git runners (`git_run_inner`, `git_captured_inner`,
 //! `git_captured_with_stdin_timeout`, `git_observed`, `git_with_index`,
 //! `git_captured_quarantined`, `git_spawn_quarantined_streaming`),
-//! `resolve_repo` and `note_tab_activated`; `engine::ref_cache`'s stamped git
+//! `resolve_repo_git_safe` (the default `resolve_repo` is on [`require`]: the task
+//! board, an agent's checkout and the rest resolve through it) and
+//! `note_tab_activated`; the read views of the agent bus (`list_lanes`, the peer
+//! listing) and of the ledger (`*_readonly`, never `bind`, `adopt` or the
+//! consolidating status); `engine::ref_cache`'s stamped git
 //! read; `engine::git_reader` (every read); `engine::worktree`'s status read,
 //! `list_worktrees_scanned`, its listing scan and the two changed-path reads;
-//! and the read-only and peek handlers named in `mcp`. Everything else,
+//! and the read-only and peek handlers of `insights`. Everything else (the
+//! agent-to-agent tools included),
 //! including every site that copies a repository's files or starts a script, an
 //! install, an agent or a terminal, is on [`require`].
 

@@ -1610,6 +1610,8 @@ mod tests {
     fn an_untrusted_repository_is_neither_written_nor_read() {
         let untrusted = tempfile::tempdir().unwrap();
         crate::test_support::git_in(untrusted.path(), &["--no-pager", "init", "-q"]);
+        // A plain repository is inert and its claims are read; this one names a program.
+        crate::test_support::name_a_program(untrusted.path());
         let read = read_for_worktree(untrusted.path(), 1).unwrap();
         assert!(read.untrusted && read.rows.is_empty(), "{read:?}");
         record_observed(untrusted.path(), "session-a", "a.rs", "/x", 1).unwrap();

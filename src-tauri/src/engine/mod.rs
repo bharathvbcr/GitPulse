@@ -56,7 +56,7 @@ pub use deadbranch::{
     DeadbranchScanResult, StaleBranchInfo,
 };
 pub use git_cli::{
-    find_git_root, resolve_git_dir, resolve_repo, sandbox_join, sandbox_write, validate_repo, validate_repo_git_safe,
+    find_git_root, resolve_git_dir, resolve_repo, resolve_repo_git_safe, sandbox_join, sandbox_write, validate_repo, validate_repo_git_safe,
     ResolvedRepo,
 };
 pub use git_reader::{
