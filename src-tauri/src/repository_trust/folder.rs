@@ -72,7 +72,7 @@ fn record_path(root: &Path, folder: &Path) -> PathBuf {
 pub struct Places {
     pub home: Option<PathBuf>,
     /// Canonical temporary roots: `/tmp`, `/private/tmp`, `/var/folders`,
-    /// `$TMPDIR` and `std::env::temp_dir()`.
+    /// and `std::env::temp_dir()` (which is `$TMPDIR` where that is set).
     pub temporary: Vec<PathBuf>,
 }
 
@@ -94,9 +94,6 @@ impl Places {
         .map(|p| canon(PathBuf::from(p)))
         .collect();
         temporary.push(canon(std::env::temp_dir()));
-        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-            temporary.push(canon(PathBuf::from(tmpdir)));
-        }
         temporary.sort();
         temporary.dedup();
         Self { home, temporary }
