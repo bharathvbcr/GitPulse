@@ -20,10 +20,10 @@
 use crate::codeintel::worktree_overlay::{
     compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
 };
-use crate::engine::git_cli::{resolve_git_common_dir, validate_repo};
+use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
 use crate::engine::worktree::{
-    admit_worktree_pair, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
+    admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
 };
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
@@ -1313,8 +1313,20 @@ fn with_bus_lock<T>(
     f()
 }
 
+/// The lanes directory of a repository a person approved. The bus is Waylode
+/// state under the repository's `.git` (claims, peers, messages), so every
+/// writer, and every reader that acknowledges, resolves it here.
 fn lanes_dir_for_repo(repo_path: &str) -> Result<(PathBuf, PathBuf), CommandError> {
-    let repo = validate_repo(repo_path)?;
+    lanes_dir_admitted(validate_repo(repo_path)?)
+}
+
+/// [`lanes_dir_for_repo`] for a view that only reads the bus: an inert
+/// repository is admitted too.
+fn lanes_dir_for_repo_git_safe(repo_path: &str) -> Result<(PathBuf, PathBuf), CommandError> {
+    lanes_dir_admitted(validate_repo_git_safe(repo_path)?)
+}
+
+fn lanes_dir_admitted(repo: PathBuf) -> Result<(PathBuf, PathBuf), CommandError> {
     let common = resolve_git_common_dir(&repo)?;
     let dir = LANES_SUBDIR
         .split('/')
@@ -1929,7 +1941,7 @@ fn filter_live_lanes_with_peers(
 
 /// Lists all registered parallel agent lanes in this repository family (raw persisted rows).
 pub fn list_lanes(repo_path: &str) -> Result<Vec<AgentLaneClaim>, CommandError> {
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: ClaimsState = read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
         Ok(state.lanes)
@@ -4836,7 +4848,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
     has_transcript: &dyn Fn(&str, &str) -> bool,
     parent_of: &dyn Fn(u32) -> Option<(u32, u64)>,
 ) -> Result<Vec<ReconciledPeer>, CommandError> {
-    let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let repo_common = resolve_git_common_dir(&repo).ok();
     let stored: PeersState = with_bus_lock(&lanes_dir, false, || {
         read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
@@ -4865,7 +4877,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
     // and `<private_git_dir>/HEAD` with zero subprocess spawns so active sessions in
     // sibling linked worktrees are never invisible during critical pressure.
     if wt_paths.is_empty() {
-        let fallback_checkouts = admit_worktree_pair(repo_path, repo_path)
+        let fallback_checkouts = admit_worktree_pair_git_safe(repo_path, repo_path)
             .map(|pair| pair.best_effort_checkouts())
             .unwrap_or_else(|_| vec![repo.clone()]);
         // Recorded in the spelling `git worktree list` gives the same
@@ -5395,7 +5407,7 @@ pub fn read_thread_messages(
         None => None,
     };
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let latest_seq = state.next_seq;
@@ -6222,7 +6234,7 @@ pub fn list_inbox_threads_filtered(
         .filter(|s| !s.is_empty() && *s != "all")
         .map(str::to_string);
 
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let peers_state: PeersState =
@@ -6715,7 +6727,7 @@ pub fn scan_parallel_agent_radar(
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
 
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let lanes = list_live_lanes(repo_path)?;
     let worktrees = list_worktrees_lite(repo_path)?;
     let non_bare: Vec<_> = worktrees.iter().filter(|w| !w.is_bare).collect();

@@ -1,0 +1,41 @@
+// Trusted folders: one approval for every repository inside a folder.
+// Mirrors `repository_trust::folder`.
+
+/** A folder as the backend would trust it, read before the person is asked. */
+export interface TrustedFolderPreview {
+  /** The canonical folder. */
+  path: string;
+  /** Opaque snapshot returned to the grant unchanged. */
+  identity: string;
+  /** Why this folder cannot be trusted, when it cannot. */
+  refused: string | null;
+  /** Whether it already is. */
+  trusted: boolean;
+}
+
+/** One trusted folder in the store. */
+export interface TrustedFolder {
+  folder: string;
+  /** `GrantSource`: "desktop", "cli" or "cli_scripted". */
+  granted_by: string;
+  /** False when the directory at that path is no longer the one that was approved. */
+  live: boolean;
+}
+
+/**
+ * What a trusted folder does, in the words the system dialog uses too. It is a
+ * larger decision than trusting one repository and has to read like one.
+ */
+export const TRUSTED_FOLDER_TRADE =
+  "Every repository inside a trusted folder, including ones added later, can run its hooks, scripts and tools, and agents are allowed to start in it. Trust a folder only if you trust everyone who can put a repository there.";
+
+export function folderSource(grantedBy: string): string {
+  switch (grantedBy) {
+    case "cli":
+      return "trusted from a terminal";
+    case "cli_scripted":
+      return "trusted by a script";
+    default:
+      return "trusted here";
+  }
+}

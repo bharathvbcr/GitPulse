@@ -1705,7 +1705,7 @@ pub fn sessions(
     cap: Option<u32>,
     run_task_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SessionsReport, String> {
-    let pair = crate::engine::worktree::admit_worktree_pair(repo_path, repo_path)
+    let pair = crate::engine::worktree::admit_worktree_pair_git_safe(repo_path, repo_path)
         .map_err(|e| e.into_message())?;
     let (checkouts, checkouts_error) = match pair.registered_checkouts() {
         Some(paths) => (paths, None),

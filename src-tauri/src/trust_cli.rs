@@ -22,7 +22,7 @@
 //! exercise every refusal without a real terminal and without reading the
 //! environment of whatever agent runs them.
 
-use crate::repository_trust::{self, GrantSource, TrustScope};
+use crate::repository_trust::{self, folder, GrantSource};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -31,10 +31,14 @@ use std::path::Path;
 pub enum TrustCommand {
     /// `trust <path>`, or `trust --yes <path>` when `scripted`.
     Grant { path: String, scripted: bool },
+    /// `trust --folder <dir>`, or `trust --yes --folder <dir>` when `scripted`.
+    GrantFolder { path: String, scripted: bool },
     /// `trust --list`.
     List,
     /// `trust --revoke <path>`.
     Revoke { path: String },
+    /// `trust --revoke --folder <dir>`.
+    RevokeFolder { path: String },
 }
 
 /// Exit statuses, the one-shot commands' own: `0` done, `1` refused or failed,
@@ -50,30 +54,55 @@ pub mod exit {
 pub const USAGE: &str = "\
     waylode-mcp trust <path>            grant trust to the repository at <path> (asks you to type its folder name)
     waylode-mcp trust --yes <path>      grant without asking, for a setup script; recorded as scripted
-    waylode-mcp trust --list            show each grant and who recorded it
-    waylode-mcp trust --revoke <path>   remove every grant for the repository at <path>";
+    waylode-mcp trust --folder <dir>    trust every repository inside <dir>, including ones added later
+    waylode-mcp trust --yes --folder <dir>   the same, without asking, for a setup script
+    waylode-mcp trust --list            show each grant, trusted folder and \"always ask\", and who recorded it
+    waylode-mcp trust --revoke <path>   remove every grant for the repository at <path>, and always ask about it
+    waylode-mcp trust --revoke --folder <dir>   stop trusting the folder <dir>";
 
 /// Parses the arguments after `trust`.
 pub fn parse(args: &[String]) -> Result<TrustCommand, String> {
-    match args {
-        [flag] if flag == "--list" => Ok(TrustCommand::List),
-        [flag, path] if flag == "--revoke" => Ok(TrustCommand::Revoke { path: path.clone() }),
-        [flag, path] if flag == "--yes" => Ok(TrustCommand::Grant {
-            path: path.clone(),
-            scripted: true,
+    let (mut yes, mut folder, mut list, mut revoke) = (false, false, false, false);
+    let mut path: Option<String> = None;
+    for arg in args {
+        match arg.as_str() {
+            "--yes" => yes = true,
+            "--folder" => folder = true,
+            "--list" => list = true,
+            "--revoke" => revoke = true,
+            flag if flag.starts_with('-') => {
+                return Err(format!(
+                    "`trust` does not take {flag:?}; it takes <path>, --yes <path>, --folder <dir>, --list or --revoke <path>"
+                ))
+            }
+            other => {
+                if path.replace(other.to_string()).is_some() {
+                    return Err(format!(
+                        "`trust` does not take {:?}; it takes one path",
+                        args.join(" ")
+                    ));
+                }
+            }
+        }
+    }
+    match (list, revoke, path) {
+        (true, false, None) if !yes && !folder => Ok(TrustCommand::List),
+        (false, true, Some(path)) if !yes => Ok(if folder {
+            TrustCommand::RevokeFolder { path }
+        } else {
+            TrustCommand::Revoke { path }
         }),
-        [path, flag] if flag == "--yes" && !path.starts_with('-') => Ok(TrustCommand::Grant {
-            path: path.clone(),
-            scripted: true,
+        (false, false, Some(path)) => Ok(if folder {
+            TrustCommand::GrantFolder { path, scripted: yes }
+        } else {
+            TrustCommand::Grant { path, scripted: yes }
         }),
-        [path] if !path.starts_with('-') => Ok(TrustCommand::Grant {
-            path: path.clone(),
-            scripted: false,
-        }),
-        [] => Err("`trust` needs a repository path, --list, or --revoke <path>".into()),
-        other => Err(format!(
-            "`trust` does not take {:?}; it takes <path>, --yes <path>, --list or --revoke <path>",
-            other.join(" ")
+        (false, false, None) => {
+            Err("`trust` needs a repository path, --folder <dir>, --list, or --revoke <path>".into())
+        }
+        _ => Err(format!(
+            "`trust` does not take {:?}; it takes <path>, --yes <path>, --folder <dir>, --list or --revoke <path>",
+            args.join(" ")
         )),
     }
 }
@@ -88,6 +117,10 @@ pub struct Host<'a> {
     pub stdout: &'a mut dyn Write,
     /// Where the preview and the prompt go, so stdout stays a result.
     pub stderr: &'a mut dyn Write,
+    /// Where a folder cannot be trusted from (the home folder and what contains
+    /// it, temporary folders, the Trash, Downloads, `/Volumes`): this machine's,
+    /// injected so a test states its own instead of bypassing the rule.
+    pub places: &'a folder::Places,
 }
 
 /// The folder name the person must type: the repository's own folder, not the
@@ -108,10 +141,26 @@ fn repository_folder(common_dir: &Path) -> Option<String> {
 pub fn run(command: TrustCommand, host: &mut Host<'_>) -> i32 {
     match command {
         TrustCommand::Grant { path, scripted } => grant(&path, scripted, host),
+        TrustCommand::GrantFolder { path, scripted } => grant_folder(&path, scripted, host),
         TrustCommand::List => list(host),
         TrustCommand::Revoke { path } => match repository_trust::revoke(&path) {
             Ok(()) => {
-                let _ = writeln!(host.stdout, "Revoked trust for the repository at {path}.");
+                let _ = writeln!(
+                    host.stdout,
+                    "Revoked trust for the repository at {path}. It will ask before anything runs \
+                     there, even where its Git setup runs no code or a trusted folder holds it, \
+                     until you trust it again."
+                );
+                exit::OK
+            }
+            Err(error) => {
+                let _ = writeln!(host.stderr, "waylode-mcp: {}", error.message());
+                exit::REFUSED
+            }
+        },
+        TrustCommand::RevokeFolder { path } => match folder::revoke(&path) {
+            Ok(()) => {
+                let _ = writeln!(host.stdout, "Stopped trusting the folder {path}.");
                 exit::OK
             }
             Err(error) => {
@@ -122,26 +171,36 @@ pub fn run(command: TrustCommand, host: &mut Host<'_>) -> i32 {
     }
 }
 
-fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
+/// The checks a typed confirmation stands on: not inside an agent session, and a
+/// terminal on both ends. `None` when they hold, else the exit status after the
+/// reason has been written. `--yes` skips them and says so where it is handled.
+fn interactive_gate(scripted: bool, what: &str, host: &mut Host<'_>) -> Option<i32> {
     if !scripted {
         if let Some(marker) = crate::agent_env::running_under(host.env) {
             let _ = writeln!(
                 host.stderr,
                 "waylode-mcp: refusing to grant trust from inside an agent session ({marker} is \
-                 set). Run `waylode-mcp trust <path>` yourself in a terminal; a setup script can \
+                 set). Run `waylode-mcp trust {what}` yourself in a terminal; a setup script can \
                  use `--yes`."
             );
-            return exit::REFUSED;
+            return Some(exit::REFUSED);
         }
         if !host.stdin_is_terminal || !host.stderr_is_terminal {
             let _ = writeln!(
                 host.stderr,
-                "waylode-mcp: `trust` asks you to type the repository's folder name, and needs a \
+                "waylode-mcp: `trust` asks you to type the folder name, and needs a \
                  terminal on stdin and stderr to do it. Run it in a terminal, or use \
                  `--yes` in a setup script."
             );
-            return exit::REFUSED;
+            return Some(exit::REFUSED);
         }
+    }
+    None
+}
+
+fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
+    if let Some(code) = interactive_gate(scripted, "<path>", host) {
+        return code;
     }
     let preview = match repository_trust::inspect(path) {
         Ok(preview) => preview,
@@ -150,7 +209,7 @@ fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
             return exit::REFUSED;
         }
     };
-    if preview.scope == TrustScope::Repository {
+    if preview.scope.runs_code() && preview.scope != repository_trust::TrustScope::Checkout {
         let _ = writeln!(
             host.stdout,
             "Already trusted: the repository at {} covers every working tree it has. Nothing \
@@ -218,6 +277,88 @@ fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
     }
 }
 
+/// `trust --folder <dir>`: the same checks as a repository, and the folder's name
+/// typed back, because what is being approved is every repository inside it.
+fn grant_folder(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
+    if let Some(code) = interactive_gate(scripted, "--folder <dir>", host) {
+        return code;
+    }
+    let preview = match folder::inspect_with(path, host.places) {
+        Ok(preview) => preview,
+        Err(error) => {
+            let _ = writeln!(host.stderr, "waylode-mcp: {}", error.message());
+            return exit::REFUSED;
+        }
+    };
+    if let Some(reason) = &preview.refused {
+        let _ = writeln!(host.stderr, "waylode-mcp: not trusted: {reason}.");
+        return exit::REFUSED;
+    }
+    if preview.trusted {
+        let _ = writeln!(
+            host.stdout,
+            "Already trusted: every repository inside {} is. Nothing was recorded.",
+            preview.path
+        );
+        return exit::OK;
+    }
+    let _ = writeln!(
+        host.stderr,
+        "Folder:      {}\nCovers:      every repository inside it, including ones added later",
+        preview.path
+    );
+    let source = if scripted {
+        let _ = writeln!(
+            host.stderr,
+            "waylode-mcp: --yes: this grant is recorded as scripted. An agent on this host could \
+             have run the same command, so the label tells a reader how the grant was made; it \
+             does not prove a person made it."
+        );
+        GrantSource::CliScripted
+    } else {
+        GrantSource::Cli
+    };
+    let expected = Path::new(&preview.path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let places = host.places;
+    let input = std::cell::RefCell::new(&mut *host.input);
+    let stderr = std::cell::RefCell::new(&mut *host.stderr);
+    let confirm = |_title: &str, message: &str| -> bool {
+        if scripted {
+            return true;
+        }
+        let Some(expected) = expected.as_deref() else {
+            let _ = writeln!(stderr.borrow_mut(), "waylode-mcp: the folder has no name to type back.");
+            return false;
+        };
+        let _ = write!(
+            stderr.borrow_mut(),
+            "\n{message}\n\nType the folder name ({expected}) to trust it: "
+        );
+        let _ = stderr.borrow_mut().flush();
+        let mut line = String::new();
+        let read = input.borrow_mut().read_line(&mut line);
+        matches!(read, Ok(n) if n > 0) && line.trim() == expected
+    };
+    match folder::grant_confirmed_with(path, &preview.identity, source, places, &confirm) {
+        Ok(()) => {
+            let _ = writeln!(
+                host.stdout,
+                "Trusted the folder {} (recorded as {}).",
+                preview.path,
+                source.as_str()
+            );
+            exit::OK
+        }
+        Err(error) => {
+            let _ = writeln!(host.stderr, "waylode-mcp: {}", error.message());
+            exit::REFUSED
+        }
+    }
+}
+
 fn list(host: &mut Host<'_>) -> i32 {
     let listing = match repository_trust::list_grants() {
         Ok(listing) => listing,
@@ -226,7 +367,7 @@ fn list(host: &mut Host<'_>) -> i32 {
             return exit::REFUSED;
         }
     };
-    if listing.grants.is_empty() {
+    if listing.grants.is_empty() && listing.folders.is_empty() && listing.always_ask.is_empty() {
         let _ = writeln!(host.stdout, "No repository grants are recorded.");
     }
     for entry in &listing.grants {
@@ -237,6 +378,24 @@ fn list(host: &mut Host<'_>) -> i32 {
             entry.status(),
             entry.repository.display(),
             entry.approved.display()
+        );
+    }
+    for entry in &listing.folders {
+        let _ = writeln!(
+            host.stdout,
+            "{:<12} {:<8} folder {}  (every repository inside it)",
+            entry.granted_by.as_str(),
+            if entry.live { "trusted" } else { "stale" },
+            entry.folder.display(),
+        );
+    }
+    for entry in &listing.always_ask {
+        let _ = writeln!(
+            host.stdout,
+            "{:<12} {:<8} {}  (revoked: asks even where a rule would admit it)",
+            "-",
+            if entry.live { "ask" } else { "stale" },
+            entry.repository.display(),
         );
     }
     // A cut or partly unreadable listing must not read as the whole store.
@@ -294,6 +453,7 @@ mod tests {
                 input: &mut input,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
+                places: &folder::Places::default(),
             },
         );
         Outcome {
@@ -400,6 +560,7 @@ mod tests {
                 input: &mut input,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
+                places: &folder::Places::default(),
             },
         );
         assert_eq!(code, exit::REFUSED);
@@ -556,5 +717,145 @@ mod tests {
         let out = run_as(&["--yes", path(dir.path())], false, &[], "");
         assert_eq!(out.code, exit::REFUSED);
         assert!(out.stderr.starts_with("waylode-mcp: "), "{}", out.stderr);
+    }
+
+    /// A folder holding one repository that is not inert (its config names a
+    /// hooks path), so only a person's approval or a trusted folder admits it.
+    fn folder_with_a_hooked_repo(name: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let parent = tempfile::tempdir().unwrap();
+        let folder = parent.path().join(name);
+        let repo = folder.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let config = repo.join(".git").join("config");
+        let mut text = std::fs::read_to_string(&config).unwrap();
+        text.push_str("[core]\n\thooksPath = hooks-elsewhere\n");
+        std::fs::write(&config, text).unwrap();
+        (parent, folder, repo)
+    }
+
+    #[test]
+    fn the_folder_forms_are_parsed_strictly() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            parse(&args(&["--folder", "/f"])),
+            Ok(TrustCommand::GrantFolder { path: "/f".into(), scripted: false })
+        );
+        for form in [&["--yes", "--folder", "/f"][..], &["--folder", "/f", "--yes"][..]] {
+            assert_eq!(
+                parse(&args(form)),
+                Ok(TrustCommand::GrantFolder { path: "/f".into(), scripted: true }),
+                "{form:?}"
+            );
+        }
+        assert_eq!(
+            parse(&args(&["--revoke", "--folder", "/f"])),
+            Ok(TrustCommand::RevokeFolder { path: "/f".into() })
+        );
+        for bad in [
+            &["--folder"][..],
+            &["--folder", "/f", "/r"][..],
+            &["--list", "--folder", "/f"][..],
+            &["--revoke", "--yes", "--folder", "/f"][..],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_folder_needs_a_terminal_and_its_name_typed_back_and_names_the_trade() {
+        let (_keep, folder, repo) = folder_with_a_hooked_repo("typed-folder");
+        let name = folder.file_name().unwrap().to_str().unwrap().to_owned();
+
+        let no_tty = run_as(&["--folder", path(&folder)], false, &[], &format!("{name}\n"));
+        assert_eq!(no_tty.code, exit::REFUSED, "{}", no_tty.stderr);
+        let agent = run_as(&["--folder", path(&folder)], true, &[("CLAUDECODE", "1")], &format!("{name}\n"));
+        assert_eq!(agent.code, exit::REFUSED, "{}", agent.stderr);
+        let wrong = run_as(&["--folder", path(&folder)], true, &[], "somewhere-else\n");
+        assert_eq!(wrong.code, exit::REFUSED, "{}", wrong.stderr);
+        assert!(!trusted(&repo), "nothing was recorded by a refusal");
+
+        let typed = run_as(&["--folder", path(&folder)], true, &[], &format!("{name}\n"));
+        assert_eq!(typed.code, exit::OK, "{}", typed.stderr);
+        assert!(typed.stderr.contains("including ones added later"), "{}", typed.stderr);
+        assert!(trusted(&repo), "a repository inside the folder is trusted");
+        let (_other, elsewhere) = untrusted_repo("outside");
+        assert!(trusted(&repo) && elsewhere.exists());
+        let later = folder.join("added-later");
+        std::fs::create_dir_all(&later).unwrap();
+        let init = std::process::Command::new("git").args(["init", "-q"]).arg(&later).status_locked().unwrap();
+        assert!(init.success());
+        assert!(trusted(&later), "a repository added later is trusted");
+    }
+
+    #[test]
+    fn yes_trusts_a_folder_as_scripted_and_listing_and_revoking_show_and_end_it() {
+        let (_keep, folder, repo) = folder_with_a_hooked_repo("scripted-folder");
+        let granted = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
+        assert_eq!(granted.code, exit::OK, "{}", granted.stderr);
+        assert!(granted.stdout.contains("cli_scripted"), "{}", granted.stdout);
+        assert!(trusted(&repo));
+
+        let again = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
+        assert_eq!(again.code, exit::OK);
+        assert!(again.stdout.contains("Already trusted"), "{}", again.stdout);
+
+        let listed = run_as(&["--list"], false, &[], "");
+        let canonical = std::fs::canonicalize(&folder).unwrap();
+        assert!(
+            listed
+                .stdout
+                .lines()
+                .any(|line| line.contains("folder") && line.contains(canonical.to_str().unwrap())),
+            "{}",
+            listed.stdout
+        );
+
+        let revoked = run_as(&["--revoke", "--folder", path(&folder)], false, &[], "");
+        assert_eq!(revoked.code, exit::OK, "{}", revoked.stderr);
+        assert!(!trusted(&repo), "the folder no longer covers it");
+    }
+
+    #[test]
+    fn a_refused_folder_is_refused_with_its_reason_and_revoking_a_repository_lists_it_as_asking() {
+        let (_keep, folder, repo) = folder_with_a_hooked_repo("refusal-places");
+        let places = folder::Places {
+            home: Some(std::fs::canonicalize(&folder).unwrap()),
+            temporary: Vec::new(),
+        };
+        let command = parse(&["--yes".to_string(), "--folder".to_string(), path(&folder).to_string()]).unwrap();
+        let (mut input, mut stdout, mut stderr) = (Cursor::new(Vec::new()), Vec::new(), Vec::new());
+        let code = run(
+            command,
+            &mut Host {
+                stdin_is_terminal: false,
+                stderr_is_terminal: false,
+                env: &|_| None,
+                input: &mut input,
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                places: &places,
+            },
+        );
+        assert_eq!(code, exit::REFUSED, "{}", String::from_utf8_lossy(&stderr));
+        assert!(String::from_utf8_lossy(&stderr).contains("not trusted"));
+        assert!(!trusted(&repo));
+
+        run_as(&["--yes", path(&repo)], false, &[], "");
+        assert!(trusted(&repo));
+        let revoked = run_as(&["--revoke", path(&repo)], false, &[], "");
+        assert!(revoked.stdout.contains("always ask") || revoked.stdout.contains("ask before"), "{}", revoked.stdout);
+        let listed = run_as(&["--list"], false, &[], "");
+        let common = repository_trust::inspect(path(&repo)).unwrap().common_dir;
+        assert!(
+            listed.stdout.lines().any(|line| line.contains(&common) && line.contains("ask")),
+            "{}",
+            listed.stdout
+        );
     }
 }

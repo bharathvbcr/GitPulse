@@ -430,6 +430,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Agent plugin surface",
     keywords: "mcp codex plugin tools read-only agents claude grok antigravity agy protocol",
   },
+  {
+    id: "trusted-folders",
+    section: "agents",
+    label: "Trusted folders",
+    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
+  },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.
   {

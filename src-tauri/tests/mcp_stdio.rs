@@ -519,12 +519,22 @@ fn a_one_shot_write_is_held_to_repository_trust() {
     assert!(stderr.contains("untrusted_repository"), "{stderr}");
 }
 
-/// A read that could not look must not exit like one that looked and found
-/// nothing. On an untrusted repository the DevMap tools answer
-/// `available: false` (exit 3), and `gitpulse_provenance` is a tool error
-/// (exit 1) rather than an all-null "unexamined" record under exit 0.
-#[test]
-fn a_one_shot_read_on_an_untrusted_repository_is_not_exit_zero() {
+/// A repository whose Git config names a program (a hooks path), the way a
+/// hostile clone would. Only a person's approval admits it; a plain
+/// `git init` is inert and is admitted for Git and read tools without one.
+fn program_naming_repository() -> tempfile::TempDir {
+    let repo = plain_repository();
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(repo.path().join(".git/config"))
+        .expect("the repository's config");
+    config
+        .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+        .expect("append a hooks path");
+    repo
+}
+
+fn plain_repository() -> tempfile::TempDir {
     let repo = tempfile::tempdir().expect("repo");
     assert!(Command::new("git")
         .args(["init", "-q"])
@@ -532,6 +542,58 @@ fn a_one_shot_read_on_an_untrusted_repository_is_not_exit_zero() {
         .status_locked()
         .expect("git init")
         .success());
+    repo
+}
+
+/// What an inert repository's reads return: an answer, not the trust refusal.
+/// The companion of the test above, which pins the refusal for a repository
+/// that names a program. An answer can still be an incomplete one (exit 3: a
+/// DevMap index nobody built), which is a different thing from "trust
+/// required" and must read as one: the two are told apart by the code in the
+/// text, never by the exit status alone.
+#[test]
+fn a_one_shot_read_on_an_inert_repository_is_answered_not_refused() {
+    let repo = plain_repository();
+    let path = format!("repo_path={}", repo.path().to_str().expect("utf-8 path"));
+
+    for args in [
+        &["call", "gitpulse_status", &path][..],
+        &["call", "devmap_status", &path],
+        &["call", "gitpulse_landed", &path, "commit=HEAD"],
+        &[
+            "call",
+            "gitpulse_provenance",
+            &path,
+            "commit_sha=0000000000000000000000000000000000000000",
+        ],
+    ] {
+        let (code, stdout, stderr) = run_one_shot(args);
+        assert!(
+            !stdout.contains("REPOSITORY_TRUST_REQUIRED")
+                && !stderr.contains("REPOSITORY_TRUST_REQUIRED"),
+            "{args:?} was refused for an inert repository\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            matches!(code, Some(0 | 1 | 3)),
+            "{args:?}: exit {code:?}\nstdout: {stdout}\nstderr: {stderr}"
+        );
+    }
+    // And `gitpulse_status` answers with a JSON document, not an error line.
+    let (code, stdout, stderr) = run_one_shot(&["call", "gitpulse_status", &path]);
+    let answer: Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("exit {code:?}, stdout is not JSON ({e}): {stdout}\n{stderr}"));
+    assert!(answer.is_object(), "{answer}");
+}
+
+/// A read that could not look must not exit like one that looked and found
+/// nothing. On an untrusted repository the DevMap tools answer
+/// `available: false` (exit 3), and `gitpulse_provenance` is a tool error
+/// (exit 1) rather than an all-null "unexamined" record under exit 0.
+#[test]
+fn a_one_shot_read_on_an_untrusted_repository_is_not_exit_zero() {
+    // A plain `git init` is inert (spec 004 T-52) and its reads are answered, so
+    // "untrusted" needs a repository whose own Git config names a program.
+    let repo = program_naming_repository();
     let path = format!("repo_path={}", repo.path().to_str().expect("utf-8 path"));
 
     let (code, stdout, stderr) = run_one_shot(&["call", "devmap_status", &path]);

@@ -127,8 +127,22 @@ fn classify(repo_path: &str, worktree_path: &str, message: String) -> LedgerErro
     LedgerError::new(code, message)
 }
 
+/// The family address for a caller that writes the ledger or migrates it
+/// (`bind`, `unbind`, `adopt_ledger`, the consolidating status): needs a
+/// person's approval of the repository.
 fn resolve_address(repo_path: &str, worktree_path: &str) -> Result<FamilyAddress, LedgerError> {
     crate::engine::worktree::resolve_worktree_family(repo_path, worktree_path)
+        .map(FamilyAddress::from)
+        .map_err(|message| classify(repo_path, worktree_path, message.into_message()))
+}
+
+/// [`resolve_address`] for a caller that only reads: an inert repository is
+/// admitted too.
+fn resolve_address_readonly(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<FamilyAddress, LedgerError> {
+    crate::engine::worktree::resolve_worktree_family_git_safe(repo_path, worktree_path)
         .map(FamilyAddress::from)
         .map_err(|message| classify(repo_path, worktree_path, message.into_message()))
 }
@@ -148,7 +162,35 @@ fn admit_with_ledger(
     repo_path: &str,
     worktree_path: &str,
 ) -> Result<Option<crate::engine::worktree::AdmittedPair>, LedgerError> {
-    let pair = crate::engine::worktree::admit_worktree_pair(repo_path, worktree_path)
+    admit_with_ledger_by(
+        repo_path,
+        worktree_path,
+        crate::engine::worktree::admit_worktree_pair,
+    )
+}
+
+/// [`admit_with_ledger`] for the read-only binding lookup: an inert repository
+/// is admitted too.
+fn admit_with_ledger_readonly(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<Option<crate::engine::worktree::AdmittedPair>, LedgerError> {
+    admit_with_ledger_by(
+        repo_path,
+        worktree_path,
+        crate::engine::worktree::admit_worktree_pair_git_safe,
+    )
+}
+
+fn admit_with_ledger_by(
+    repo_path: &str,
+    worktree_path: &str,
+    admit: fn(
+        &str,
+        &str,
+    ) -> Result<crate::engine::worktree::AdmittedPair, crate::ipc_error::CommandError>,
+) -> Result<Option<crate::engine::worktree::AdmittedPair>, LedgerError> {
+    let pair = admit(repo_path, worktree_path)
         .map_err(|message| classify(repo_path, worktree_path, message.into_message()))?;
     let no_ledger = pair.metadata_checkouts().is_some_and(|checkouts| {
         !checkouts
@@ -186,7 +228,7 @@ pub fn repository_address(repo_path: &str) -> Result<BindingAddress, LedgerError
 /// read-only status says; running the migration to make the answer complete
 /// is not a read's call to make.
 pub fn repository_address_readonly(repo_path: &str) -> Result<BindingAddress, LedgerError> {
-    resolve_address(repo_path, repo_path).map(|family| family.address)
+    resolve_address_readonly(repo_path, repo_path).map(|family| family.address)
 }
 
 /// Status is the one family entrypoint that can still return a useful object
@@ -243,7 +285,7 @@ pub(crate) fn adopt_ledger(
 pub(crate) fn repository_status_readonly(
     repo_path: &str,
 ) -> Result<super::LedgerStatus, LedgerError> {
-    let family = resolve_address(repo_path, repo_path)?;
+    let family = resolve_address_readonly(repo_path, repo_path)?;
     Ok(readonly_status_of(&family, Some(repo_path)))
 }
 
@@ -252,7 +294,7 @@ pub(crate) fn repository_status_readonly(
 pub(crate) fn repository_freshness_readonly(
     repo_path: &str,
 ) -> Result<super::Freshness, LedgerError> {
-    let family = resolve_address(repo_path, repo_path)?;
+    let family = resolve_address_readonly(repo_path, repo_path)?;
     let keys = family_member_keys(&family, Some(repo_path));
     if keys.is_empty() {
         Ok(super::freshness_readonly(&family.address.anchor))
@@ -383,7 +425,7 @@ fn legacy_unconsolidated(family: &FamilyAddress) -> bool {
 pub(crate) fn repository_read_target(
     repo_path: &str,
 ) -> Result<(BindingAddress, Option<&'static str>), LedgerError> {
-    let family = resolve_address(repo_path, repo_path)?;
+    let family = resolve_address_readonly(repo_path, repo_path)?;
     let caveat = legacy_unconsolidated(&family).then_some(LEGACY_UNCONSOLIDATED_MESSAGE);
     Ok((family.address, caveat))
 }
@@ -509,6 +551,20 @@ pub fn unbind_with(
 /// `(ts_utc, ulid)` key), and a sibling's post-anchor rows are not bindings.
 pub fn resolve(repo_path: &str, worktree_path: &str) -> Result<Option<String>, LedgerError> {
     Ok(resolve_binding(repo_path, worktree_path)?.map(|binding| binding.task_id))
+}
+
+/// [`resolve`] for a read-only tool (`waylode_change_context`). A repository a
+/// person approved resolves exactly as [`resolve`] does; an inert one (Git and
+/// reads only) is resolved by the lookup that never consolidates or creates
+/// anything, because [`resolve`] migrates legacy sibling ledgers.
+pub fn resolve_for_read(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<Option<String>, LedgerError> {
+    if crate::repository_trust::require(std::path::Path::new(repo_path)).is_ok() {
+        return resolve(repo_path, worktree_path);
+    }
+    Ok(resolve_binding_readonly(repo_path, worktree_path)?.map(|binding| binding.task_id))
 }
 
 /// A resolved binding together with the authenticated locations it connects.
@@ -828,7 +884,7 @@ pub(crate) fn resolve_binding_readonly(
     repo_path: &str,
     worktree_path: &str,
 ) -> Result<Option<ResolvedBinding>, LedgerError> {
-    let Some(pair) = admit_with_ledger(repo_path, worktree_path)? else {
+    let Some(pair) = admit_with_ledger_readonly(repo_path, worktree_path)? else {
         return Ok(None);
     };
     let family = authenticate(repo_path, worktree_path, pair)?;

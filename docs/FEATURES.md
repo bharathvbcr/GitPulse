@@ -82,7 +82,7 @@ Jump straight to the six capabilities that, combined, distinguish Waylode from t
   (`contracts/verdict.schema.json` defines them and the order they are evaluated in).
 - **Scope fences**: with a task scope bound, writes into another checkout (`sed -i`, `tee`, `rm`, `mv` and
   similar) are refused.
-- **Per-repository trust**: the desktop grants it on macOS, and `waylode-mcp trust <path>` grants it on a headless Linux host (run in a terminal; `--yes` for a setup script, recorded as scripted). The MCP server never grants it.
+- **Per-repository trust**: the desktop grants it on macOS, and `waylode-mcp trust <path>` grants it on a headless Linux host (run in a terminal; `--yes` for a setup script, recorded as scripted). The MCP server never grants it. A repository whose own Git files run no program is inert and needs no approval for Git and read tools; a trusted folder (`waylode-mcp trust --folder <dir>`, or Settings) trusts every repository inside it, and revoking a repository means it always asks.
 - **Secret gate** on commits and pushes Waylode makes (`dc-redact`). It does not catch an agent's own raw `git commit`.
 - **Pre-operation undo snapshots** (`refs/gitpulse/ops/`) with a compare-and-swap-checked restore, from HEAD moves. For agents they cover Claude Code's gated git commands only, on macOS only, best effort (a command is logged as unsnapshotted if the snapshot deadline is missed); Waylode's own UI git operations snapshot too.
 - **Signal Guard** (Claude Code only): refuses a Claude Code agent's `pkill` / `killall` pattern kills that would reach Waylode or an agent session.

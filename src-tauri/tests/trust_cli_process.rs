@@ -60,7 +60,11 @@ mod desktop_build {
         ] {
             let out = mcp(args, &[]);
             assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
-            assert!(stderr(&out).contains("Waylode app on this Mac"), "{}", stderr(&out));
+            assert!(
+                stderr(&out).contains("Waylode app on this Mac"),
+                "{}",
+                stderr(&out)
+            );
             assert!(stdout(&out).is_empty());
         }
     }
@@ -69,6 +73,7 @@ mod desktop_build {
 #[cfg(not(feature = "gui"))]
 mod headless_build {
     use super::*;
+    use std::io::Write;
 
     fn untrusted_repo() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -78,12 +83,23 @@ mod headless_build {
             .status_locked()
             .unwrap();
         assert!(status.success());
+        // A plain repository is inert and answers reads without approval (spec
+        // 004 T-52); "untrusted" is one whose own Git config names a program.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join(".git/config"))
+            .unwrap()
+            .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+            .unwrap();
         let path = dir.path().to_str().unwrap().to_owned();
         (dir, path)
     }
 
     fn status_answer(repo: &str) -> String {
-        let out = mcp(&["call", "waylode_status", &format!("repo_path={repo}")], &[]);
+        let out = mcp(
+            &["call", "waylode_status", &format!("repo_path={repo}")],
+            &[],
+        );
         format!("{}{}", stdout(&out), stderr(&out))
     }
 
@@ -99,7 +115,11 @@ mod headless_build {
         // No terminal: the interactive form refuses and records nothing.
         let refused = mcp(&["trust", &repo], &[]);
         assert_eq!(refused.status.code(), Some(1), "{}", stderr(&refused));
-        assert!(stderr(&refused).contains("terminal"), "{}", stderr(&refused));
+        assert!(
+            stderr(&refused).contains("terminal"),
+            "{}",
+            stderr(&refused)
+        );
         assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
 
         // An agent marker is refused before the terminal question is asked.
@@ -109,14 +129,22 @@ mod headless_build {
 
         let scripted = mcp(&["trust", "--yes", &repo], &[]);
         assert_eq!(scripted.status.code(), Some(0), "{}", stderr(&scripted));
-        assert!(stderr(&scripted).contains("scripted"), "{}", stderr(&scripted));
+        assert!(
+            stderr(&scripted).contains("scripted"),
+            "{}",
+            stderr(&scripted)
+        );
 
         let after = status_answer(&repo);
         assert!(!after.contains("REPOSITORY_TRUST_REQUIRED"), "{after}");
 
         let listed = mcp(&["trust", "--list"], &[]);
         assert_eq!(listed.status.code(), Some(0), "{}", stderr(&listed));
-        assert!(stdout(&listed).contains("cli_scripted"), "{}", stdout(&listed));
+        assert!(
+            stdout(&listed).contains("cli_scripted"),
+            "{}",
+            stdout(&listed)
+        );
 
         let revoked = mcp(&["trust", "--revoke", &repo], &[]);
         assert_eq!(revoked.status.code(), Some(0), "{}", stderr(&revoked));

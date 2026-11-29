@@ -62,10 +62,22 @@ pub struct ResolvedRepo {
     pub common_dir: Option<String>,
 }
 
-/// Admits an explicitly trusted Git work tree or bare repository.
+/// Admits a Git work tree or bare repository a person trusted. The default for
+/// everything that is not plainly Git or a read: a script, an install, an agent,
+/// a copy of the repository's caches.
 pub fn validate_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
     let canonical = validate_repo_path(repo_path)?;
     crate::repository_trust::require(&canonical)?;
+    Ok(canonical)
+}
+
+/// [`validate_repo`] for a caller whose every effect is Git or a read: it also
+/// admits a repository whose own Git files name no program to run
+/// (`repository_trust::TrustScope::Inert`). A caller that does anything else
+/// stays on [`validate_repo`], which an inert repository does not satisfy.
+pub fn validate_repo_git_safe(repo_path: &str) -> Result<PathBuf, CommandError> {
+    let canonical = validate_repo_path(repo_path)?;
+    crate::repository_trust::require_git_safe(&canonical)?;
     Ok(canonical)
 }
 
@@ -132,8 +144,22 @@ pub fn resolve_git_common_dir(repo: &Path) -> Result<PathBuf, CommandError> {
 }
 
 /// Canonicalizes `repo_path` and reports whether it is a bare repository.
+///
+/// Needs a person's approval ([`validate_repo`]). The task board, an agent's
+/// terminal checkout and the other callers that write Waylode state or launch
+/// something resolve through this, so it never admits an inert repository; a
+/// caller whose every effect is a Git read asks for [`resolve_repo_git_safe`].
 pub fn resolve_repo(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
-    let canonical = validate_repo(repo_path)?;
+    describe_repo(validate_repo(repo_path)?)
+}
+
+/// [`resolve_repo`] for a caller that only reads (one `git rev-parse` and the
+/// filesystem): an inert repository is admitted too. Opt-in, by name.
+pub fn resolve_repo_git_safe(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
+    describe_repo(validate_repo_git_safe(repo_path)?)
+}
+
+fn describe_repo(canonical: PathBuf) -> Result<ResolvedRepo, CommandError> {
     let is_bare = rev_parse_is_bare(&canonical)
         || (!canonical.join(".git").exists() && has_bare_layout(&canonical));
     let name = canonical
@@ -1029,7 +1055,7 @@ pub(crate) fn git_captured_with_stdin_timeout(
     stdin_bytes: &[u8],
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
         git_command(Some(repo), args),
@@ -1272,7 +1298,7 @@ fn git_captured_inner(
     stdin_bytes: Option<&[u8]>,
     stdout_cap: usize,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     run_bounded_capped(
         git_command(Some(repo), args),
@@ -1296,7 +1322,7 @@ pub(crate) fn git_observed(
     stdout_cap: usize,
     observer: &mut dyn ProcessObserver,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(Some(repo), args);
     let _keep_deadline_prefix = KeepDeadlinePrefix::enter();
@@ -1342,7 +1368,7 @@ pub(crate) fn git_with_index(
     args: &[&str],
     stdin_bytes: &[u8],
 ) -> Result<Vec<u8>, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let mut command = git_command(Some(repo), args);
     // Canonical paths carry the Windows verbatim prefix, which Git rejects
     // in GIT_INDEX_FILE. The transaction may create this file, so do not
@@ -1387,7 +1413,7 @@ pub(crate) fn git_captured_quarantined(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<BoundedRun, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
@@ -1404,7 +1430,7 @@ pub(crate) fn git_spawn_quarantined_streaming(
     alternates: &std::ffi::OsStr,
     timeout: Duration,
 ) -> Result<super::process::StreamingChild, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let label = format!("git {}", subcommand(args));
     let mut command = git_command(Some(repo), args);
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
@@ -1487,7 +1513,7 @@ fn subcommand_index(args: &[&str]) -> Option<usize> {
 /// becoming unmetered: [`POST_ACTION_CREDIT_SPAWNS`] per activation, for
 /// [`POST_ACTION_CREDIT_WINDOW`], and only in that one repository.
 pub(crate) fn note_tab_activated(repo_path: &str) -> Result<(), CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     grant_post_action_credit_now(&repo);
     Ok(())
 }
@@ -1781,7 +1807,7 @@ fn git_run_inner(
     shared: bool,
 ) -> Result<(Vec<u8>, Option<Incomplete>), CommandError> {
     if let Some(repo) = repo {
-        crate::repository_trust::require(repo)?;
+        crate::repository_trust::require_git_safe(repo)?;
     }
     let sub = subcommand(args);
     let label = format!("git {}", sub);
@@ -4550,6 +4576,8 @@ mod tests {
             .status_locked()
             .expect("git init");
         assert!(status.success());
+        // A plain repository is inert and earns credit; this one names a program.
+        crate::test_support::name_a_program(&untrusted);
         let refused = note_tab_activated(untrusted.to_str().unwrap()).unwrap_err();
         assert!(
             crate::repository_trust::refused(refused.message()),

@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { askConfirm } from "../stores/modalStore";
 import {
+  INERT_NOTICE,
   isAdmitted,
+  isFullyTrusted,
   isLinkedWorktree,
   needsExtension,
   requestRepositoryTrust,
@@ -24,6 +26,9 @@ const worktree: TrustPreview = {
   git_dir: "/repo/.git/worktrees/feature",
   worktrees: 2,
 };
+// A repository whose own Git files name no program to run: Git and the read
+// tools work with nothing asked, and nothing that runs its code does.
+const inert: TrustPreview = { ...main, scope: "inert" };
 // The shipped state of every install that trusted a repository before the
 // repository became the unit of trust.
 const legacy: TrustPreview = { ...main, scope: "checkout", worktrees: 2 };
@@ -93,6 +98,48 @@ describe("repository trust approval", () => {
     vi.mocked(askConfirm).mockResolvedValue(false);
     await expect(requestRepositoryTrust(main.path, "Trust and Open", invokeFn)).resolves.toBeNull();
     expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+  });
+
+  describe("an inert repository", () => {
+    it("reads Git, and is not trusted", () => {
+      expect(isAdmitted(inert)).toBe(true);
+      expect(isFullyTrusted(inert)).toBe(false);
+      expect(isFullyTrusted({ ...main, scope: "none" })).toBe(false);
+      for (const scope of ["checkout", "repository", "folder"] as const) {
+        expect(isFullyTrusted({ ...main, scope })).toBe(true);
+      }
+    });
+
+    // Every caller of requestRepositoryTrust asks because something that runs
+    // the repository's code was refused. Returning at once for "inert" would
+    // leave the person at a refusal no approval is ever offered for.
+    it("is still asked about when something that runs its code was refused", async () => {
+      const { calls, invokeFn } = invoker(inert);
+      vi.mocked(askConfirm).mockResolvedValue(true);
+      await expect(requestRepositoryTrust(inert.path, "Trust Repository", invokeFn)).resolves.toBe(inert.path);
+      expect(askConfirm).toHaveBeenCalledTimes(1);
+      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust", "cmd_grant_repository_trust"]);
+    });
+
+    it("says what already works, in the words the app uses for it", async () => {
+      const message = await messageFor(inert);
+      expect(message).toContain(INERT_NOTICE);
+      expect(INERT_NOTICE).toBe("Allowed automatically: nothing in its Git setup runs code.");
+      expect(message).toMatch(/scripts, installs, agents and terminals/);
+    });
+
+    it("is not described as inert when it is not", async () => {
+      expect(await messageFor(main)).not.toContain(INERT_NOTICE);
+    });
+  });
+
+  describe("a trusted folder", () => {
+    it("asks nothing, like any approval", async () => {
+      const { calls, invokeFn } = invoker({ ...main, scope: "folder" });
+      await expect(requestRepositoryTrust(main.path, "Trust and Open", invokeFn)).resolves.toBe(main.path);
+      expect(askConfirm).not.toHaveBeenCalled();
+      expect(calls.map(call => call.command)).toEqual(["cmd_repository_trust"]);
+    });
   });
 
   // The regression this whole scope exists for. Under the boolean it replaced,

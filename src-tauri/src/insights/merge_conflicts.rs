@@ -16,7 +16,7 @@
 use crate::engine::git_cli::git_captured_with_stdin_timeout;
 use crate::engine::git_reader::default_base;
 use crate::engine::object_quarantine::{refuse_partial_clone, MergeCandidate, ObjectQuarantine};
-use crate::engine::validate_repo;
+use crate::engine::validate_repo_git_safe;
 use crate::engine::worktree::{self, WorktreeInfo};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -111,7 +111,7 @@ pub(crate) fn merge_conflicts_within(
     max_pairs: usize,
     budget: Duration,
 ) -> MergeConflicts {
-    let repo = match validate_repo(repo_path) {
+    let repo = match validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(error) => return MergeConflicts::failed(error.into_message()),
     };

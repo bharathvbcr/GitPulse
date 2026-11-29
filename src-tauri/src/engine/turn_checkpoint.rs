@@ -79,7 +79,7 @@ use sha2::{Digest, Sha256};
 use crate::engine::git_cli::find_git_root;
 use crate::engine::git_cli::{
     git_captured, git_captured_with_stdin, git_text_capped, git_with_index, resolve_git_common_dir,
-    validate_repo,
+    validate_repo, validate_repo_git_safe,
 };
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, repo_mutation_lock, validate_oid, validate_ref_name,
@@ -1333,7 +1333,7 @@ fn numstat(repo: &Path, base: &str, to: &str) -> Result<(usize, u64, u64, bool),
 
 /// Lists up to `limit` of this worktree's checkpoints, newest first.
 pub fn list_turn_checkpoints(repo_path: &str, limit: usize) -> Result<TurnCheckpointList, String> {
-    let repo = validate_repo(repo_path).map_err(|e| e.message().to_string())?;
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let prefix = format!("{TURN_REF_PREFIX}{}/", line.key);
     let tips = list_tips(&repo, &prefix)?;
@@ -1431,7 +1431,7 @@ pub fn diff_turn_checkpoint(
     id: &str,
     against: Option<&str>,
 ) -> Result<TurnCheckpointDiff, String> {
-    let repo = validate_repo(repo_path).map_err(|e| e.message().to_string())?;
+    let repo = validate_repo_git_safe(repo_path).map_err(|e| e.message().to_string())?;
     let line = resolve_line(&repo)?;
     let commit = resolve_checkpoint(&repo, &line.key, id)?;
     let base = match against {

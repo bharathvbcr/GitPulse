@@ -1162,6 +1162,7 @@ fn run_trust(args: &[String]) -> i32 {
             input: &mut input,
             stdout: &mut stdout,
             stderr: &mut stderr,
+            places: &waylode_lib::repository_trust::folder::Places::here(),
         },
     )
 }

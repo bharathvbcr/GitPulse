@@ -8,7 +8,14 @@ import type { InvokeFn } from "../stores/graphStore";
 // trust. It still admits the one checkout it named — nothing is re-prompted
 // for, nothing is widened by reading it — but it reaches none of that
 // repository's worktrees, and only the human can extend it.
-export type TrustScope = "none" | "checkout" | "repository";
+//
+// "inert" is no approval at all: the repository's own Git files name no program
+// to run, so Git and Waylode's read tools work there with nothing asked. It
+// reaches no script, install, agent or terminal, which still need the person.
+//
+// "folder" reaches what "repository" does, by way of a trusted folder the
+// repository's Git directory sits in.
+export type TrustScope = "none" | "inert" | "checkout" | "repository" | "folder";
 
 export interface TrustPreview {
   path: string;
@@ -16,9 +23,16 @@ export interface TrustPreview {
   common_dir: string;
   identity: string;
   scope: TrustScope;
+  /** The person revoked this repository: neither "inert" nor a trusted folder admits it until it is trusted again. */
+  always_ask?: boolean;
+  /** Why the repository is not "inert", naming the first thing in its Git setup that could run a program. */
+  not_inert?: string;
   /** Working trees this repository has, counted from its own registry. */
   worktrees: number;
 }
+
+/** What an inert repository is told, wherever the app says it is allowed. */
+export const INERT_NOTICE = "Allowed automatically: nothing in its Git setup runs code.";
 
 // A linked worktree keeps its own private Git directory under the shared one;
 // the checkout the repository lives in has them the same.
@@ -27,7 +41,9 @@ export function isLinkedWorktree(preview: TrustPreview): boolean {
 }
 
 /**
- * Whether this checkout may run Git at all — the gate's own question.
+ * Whether Git and Waylode's read tools may run here: any scope but "none".
+ *
+ * An inert repository answers yes. It is not "trusted": see `isFullyTrusted`.
  *
  * Deliberately not the same question as "is there anything left to ask", which
  * is `needsExtension`. Collapsing the two is what shipped: one boolean meant
@@ -36,6 +52,14 @@ export function isLinkedWorktree(preview: TrustPreview): boolean {
  */
 export function isAdmitted(preview: TrustPreview): boolean {
   return preview.scope !== "none";
+}
+
+/**
+ * Whether a person's approval covers this checkout: what a script, an install,
+ * an agent or a terminal started in it needs. Never true of "inert".
+ */
+export function isFullyTrusted(preview: TrustPreview): boolean {
+  return preview.scope === "checkout" || preview.scope === "repository" || preview.scope === "folder";
 }
 
 /**
@@ -83,14 +107,17 @@ function extensionMessage(preview: TrustPreview): string {
  */
 export async function requestRepositoryTrust(path: string, confirmLabel: string, invokeFn: InvokeFn = invoke): Promise<string | null> {
   const preview = await invokeFn<TrustPreview>("cmd_repository_trust", { repoPath: path });
-  if (isAdmitted(preview) && !needsExtension(preview)) return preview.path;
+  // Every caller asks because something that runs the repository's own code was
+  // refused, so an inert repository, which Git already reads, still gets the
+  // question. Only an approval ends it.
+  if (isFullyTrusted(preview) && !needsExtension(preview)) return preview.path;
 
   const extending = needsExtension(preview);
   const approved = await askConfirm({
     title: extending ? "Extend trust to this repository's worktrees?" : "Trust this repository?",
     message: extending
       ? extensionMessage(preview)
-      : `${preview.path}\n\nOpening or operating on this checkout can run Git hooks, helpers, and the repository's own tools with your account's permissions, including code in its submodules. Trust it only if you trust its source and contents. This decision also allows Waylode's MCP tools to read this checkout.\n\n${scopeOf(preview)}`,
+      : `${preview.path}\n\n${preview.scope === "inert" ? `${INERT_NOTICE} Git and Waylode's read tools already work here. What you are asked about is the rest: scripts, installs, agents and terminals started in it run the repository's own code with your account's permissions.\n\n` : ""}Opening or operating on this checkout can run Git hooks, helpers, and the repository's own tools with your account's permissions, including code in its submodules. Trust it only if you trust its source and contents. This decision also allows Waylode's MCP tools to read this checkout.\n\n${scopeOf(preview)}`,
     confirmLabel: extending ? "Extend Trust" : confirmLabel,
     cancelLabel: extending ? "Not Now" : "Cancel",
   });

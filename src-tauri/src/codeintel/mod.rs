@@ -4,7 +4,7 @@
 //! daemon or Unix socket. Provides fast symbol search, impact analysis, dependency
 //! tracing, and dead code detection.
 
-use crate::engine::git_cli::validate_repo;
+use crate::engine::git_cli::validate_repo_git_safe;
 use crate::ipc_error::CommandError;
 use devmap_query::{
     Cancel, NameQueryFilter, Request, ResolutionAvailability, Response, Rung, RungHistogram,
@@ -303,7 +303,7 @@ fn map_path(repo: &Path) -> PathBuf {
 /// afterwards, and it is the existing owner of this decision rather than a
 /// second path policy standing beside it.
 fn resolve_repo(repo_path: &str) -> Result<PathBuf, CommandError> {
-    validate_repo(repo_path)
+    validate_repo_git_safe(repo_path)
 }
 
 fn rewrite_schema_mismatch(raw: &str) -> Option<String> {

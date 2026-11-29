@@ -9,6 +9,7 @@
 
 use crate::engine::git_cli::{
     git_text, git_text_with_timeout, resolve_git_common_dir, resolve_git_dir, validate_repo,
+    validate_repo_git_safe,
 };
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::git_writer::validate_oid_or_revision;
@@ -52,6 +53,16 @@ pub fn resolve_worktree_family(
     admit_worktree_pair(repo_path, worktree_path)?.authenticate()
 }
 
+/// [`resolve_worktree_family`] for a reader: it also resolves the family of an
+/// inert repository. What is done with the family is the caller's, and a caller
+/// that does more than read stays on [`resolve_worktree_family`].
+pub fn resolve_worktree_family_git_safe(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<WorktreeFamily, CommandError> {
+    admit_worktree_pair_git_safe(repo_path, worktree_path)?.authenticate()
+}
+
 /// A repository/worktree pair admitted from filesystem metadata alone.
 ///
 /// Both paths are trusted checkouts sharing one common Git directory. Nothing
@@ -77,11 +88,27 @@ pub fn admit_worktree_pair(
     repo_path: &str,
     worktree_path: &str,
 ) -> Result<AdmittedPair, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    admit_pair(repo_path, worktree_path, validate_repo)
+}
+
+/// [`admit_worktree_pair`] for a reader: an inert repository is admitted too.
+pub fn admit_worktree_pair_git_safe(
+    repo_path: &str,
+    worktree_path: &str,
+) -> Result<AdmittedPair, CommandError> {
+    admit_pair(repo_path, worktree_path, validate_repo_git_safe)
+}
+
+fn admit_pair(
+    repo_path: &str,
+    worktree_path: &str,
+    admit: fn(&str) -> Result<PathBuf, CommandError>,
+) -> Result<AdmittedPair, CommandError> {
+    let repo = admit(repo_path)?;
     let worktree = if Path::new(worktree_path) == repo {
         repo.clone()
     } else {
-        validate_repo(worktree_path)?
+        admit(worktree_path)?
     };
 
     let repo_common = resolve_git_common_dir(&repo)?;
@@ -1344,7 +1371,8 @@ mod status_cell {
         deadline: Option<&ScanDeadline>,
         not_before: Instant,
     ) -> Result<PorcelainRead, CommandError> {
-        crate::repository_trust::require(dir)?;
+        // The porcelain status read: one Git process, nothing else.
+        crate::repository_trust::require_git_safe(dir)?;
         let key = key_for(dir);
         let cell = cell_for(&key);
         let outcome = read_in(&cell, dir, deadline, not_before);
@@ -1808,7 +1836,7 @@ pub fn changed_paths_since(
     deadline: Option<&ScanDeadline>,
     not_before: Instant,
 ) -> Result<ChangedPaths, CommandError> {
-    let repo = validate_repo(worktree_path)?;
+    let repo = validate_repo_git_safe(worktree_path)?;
     if !repo.is_dir() {
         return Err(format!("worktree path is not a directory: {}", repo.display()).into());
     }
@@ -1833,7 +1861,7 @@ pub fn changed_paths_only(
     path: &str,
     deadline: Option<&ScanDeadline>,
 ) -> Result<(Vec<String>, bool), CommandError> {
-    let repo = validate_repo(worktree_path)?;
+    let repo = validate_repo_git_safe(worktree_path)?;
     if !repo.is_dir() {
         return Err(format!("worktree path is not a directory: {}", repo.display()).into());
     }
@@ -2565,7 +2593,7 @@ pub fn list_worktrees_scanned(
         return scan_listing(repo_path, depth, Instant::now());
     }
     // Validated before joining, so a refusal is this caller's own answer.
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let key = FlightKey {
         repo,
         class: crate::engine::process::current_admission(),
@@ -2794,7 +2822,7 @@ fn scan_listing(
     depth: ScanDepth,
     not_before: Instant,
 ) -> Result<Vec<WorktreeInfo>, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let pass = ScanPass::asked_at(not_before);
     let parsed: Vec<ParsedWorktree> = read_worktree_entries(&repo)?
         .into_iter()

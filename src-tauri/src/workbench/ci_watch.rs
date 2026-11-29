@@ -977,7 +977,9 @@ pub(crate) struct HostBackend(pub WorkbenchState);
 impl Backend for HostBackend {
     fn trusted(&self, checkout: &str) -> Result<bool, String> {
         crate::repository_trust::inspect(checkout)
-            .map(|preview| preview.scope.admits())
+            // The CI watch runs `gh` in the checkout, which an inert repository
+            // does not cover: it needs a person's approval.
+            .map(|preview| preview.scope.runs_code())
             .map_err(|error| error.into_message())
     }
     fn remote(&self, checkout: &str) -> Result<Option<String>, String> {

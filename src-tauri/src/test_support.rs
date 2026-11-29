@@ -802,6 +802,21 @@ pub(crate) fn trust_repo(dir: &Path) {
     crate::repository_trust::grant(path, &preview.identity, false).expect("approve fixture");
 }
 
+/// Makes a plain `git init` repository one that names a program (a hooks path),
+/// the way a hostile clone would. A plain repository is inert and is admitted
+/// for Git without approval, so a test that needs "nobody approved this" asks
+/// for this shape, which only a person's approval admits.
+#[cfg(test)]
+pub(crate) fn name_a_program(repo: &Path) {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(repo.join(".git/config"))
+        .expect("the repository's config")
+        .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+        .expect("append a hooks path");
+}
+
 /// A main checkout (one commit of `seed.txt` on `main`) with `linked`
 /// worktrees, `wt-00`.. on branches `agent/00`.., under one parent directory.
 /// Each linked path is trusted and returned in the spelling git lists it in

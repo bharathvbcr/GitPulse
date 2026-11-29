@@ -5255,8 +5255,39 @@ fn resolve_orchestrate_context(
     caller_session_id: Option<String>,
     caller_token: Option<String>,
 ) -> Result<OrchestrateContext, String> {
-    crate::repository_trust::require(std::path::Path::new(repo_path))
-        .map_err(CommandError::into_message)?;
+    resolve_orchestrate_context_by(
+        crate::repository_trust::require,
+        repo_path,
+        caller_session_id,
+        caller_token,
+    )
+}
+
+/// [`resolve_orchestrate_context`] for the three terminal reads (`list`, `read`,
+/// `wait`): an inert repository is admitted too. The resolution reads the
+/// environment and the filesystem and starts nothing; a terminal can only be
+/// started in an approved repository, so on an inert one these report that
+/// there is none. Spawn, exec, send, close and open_file stay on an approval.
+fn resolve_orchestrate_context_read(
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<OrchestrateContext, String> {
+    resolve_orchestrate_context_by(
+        crate::repository_trust::require_git_safe,
+        repo_path,
+        caller_session_id,
+        caller_token,
+    )
+}
+
+fn resolve_orchestrate_context_by(
+    admit: fn(&std::path::Path) -> Result<(), CommandError>,
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<OrchestrateContext, String> {
+    admit(std::path::Path::new(repo_path)).map_err(CommandError::into_message)?;
     let root = crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path))
         .ok_or_else(|| format!("{repo_path} is not inside a git repository"))?;
     let repo = root.to_string_lossy().into_owned();
@@ -5414,7 +5445,7 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
-fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
+pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.
@@ -6356,7 +6387,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_terminal_list" => {
             let a: TerminalListArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                resolve_orchestrate_context_read(
+                    &a.repo_path,
+                    a.caller_session_id,
+                    a.caller_token,
+                )?;
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::List {
                 repo_path,
                 caller_session_id,
@@ -6369,7 +6404,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_terminal_wait" => {
             let a: TerminalWaitArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                resolve_orchestrate_context_read(
+                    &a.repo_path,
+                    a.caller_session_id,
+                    a.caller_token,
+                )?;
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Wait {
                 repo_path,
                 caller_session_id,
@@ -6389,7 +6428,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_terminal_read" => {
             let a: TerminalReadArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                resolve_orchestrate_context_read(
+                    &a.repo_path,
+                    a.caller_session_id,
+                    a.caller_token,
+                )?;
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Read {
                 repo_path,
                 caller_session_id,
@@ -7020,7 +7063,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             // repository) is a tool error. `compute_freshness` would answer it
             // with an all-null "unexamined" record, which a caller reads as
             // "looked and found nothing".
-            crate::engine::git_cli::validate_repo(&a.repo_path)
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             Ok(json!(crate::engine::provenance::compute_freshness(
                 &a.repo_path,
@@ -7032,7 +7075,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             let a: LandedArgs = parse(name, arguments)?;
             // Same refusal as provenance: an unexaminable repository is a
             // tool error, not an answer whose only sign of it is `error`.
-            crate::engine::git_cli::validate_repo(&a.repo_path)
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             Ok(json!(crate::engine::provenance::landed(
                 &a.repo_path,
@@ -12005,6 +12048,9 @@ mod tests {
             .status_locked()
             .unwrap()
             .success());
+        // A plain repository is inert and its reads are answered; untrusted
+        // here means one whose Git config names a program.
+        crate::test_support::name_a_program(repo.path());
         for (tool, arguments) in [
             (
                 "waylode_provenance",
