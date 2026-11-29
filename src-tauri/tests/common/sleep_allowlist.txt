@@ -282,6 +282,8 @@ site | src/procguard/mod.rs | the_sweep_asks_before_it_insists | 0 | bounded-pol
 
 # src/storage/hygiene/global/tests.rs
 site | src/remote/tests.rs | ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds | 1 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept; it ends when the test drops the socket
+site | src/runner/launch.rs | a_mac_that_aborts_is_told_apart_from_a_timeout | 0 | bounded-poll   # polls try_wait for the script to end, with an 8 s deadline
+site | src/runner/launch.rs | a_mac_that_never_writes_ends_the_wait_and_never_starts_the_agent | 0 | bounded-poll   # polls try_wait for the script to end, with a 15 s deadline
 site | src/storage/hygiene/global/tests.rs | wait | 0 | bounded-poll
 
 # src/supervisor.rs
