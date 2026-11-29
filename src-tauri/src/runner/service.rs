@@ -269,6 +269,15 @@ fn resolved_target_parts(stdout: &[u8]) -> Result<(String, String, String), Runn
     }
 }
 
+/// What the person supplies to [`RunnerService::add_with_pins`] besides the alias.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AddPins<'a> {
+    /// A host public key they pasted.
+    pub host_public_key: Option<&'a str>,
+    /// An `@cert-authority <host> <key>` line they typed or pasted.
+    pub host_ca_line: Option<&'a str>,
+}
+
 /// Which tab of a session is being opened.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TabKind {
@@ -855,13 +864,12 @@ impl RunnerService {
         Ok(probe::evaluate(&facts, iso(self.now_ms())))
     }
 
+    /// Writes `line` (one `known_hosts` line from [`super::hostkey`]: a pinned
+    /// key or a host CA) to this runner's own file, mode 0600.
     fn write_pinned_known_hosts(
         &self,
         runner_id: &str,
-        host: &str,
-        port: &str,
-        key_type: &str,
-        key_b64: &str,
+        line: &str,
     ) -> Result<PathBuf, RunnerRefusal> {
         let base_dir = self
             .deps()
@@ -894,10 +902,6 @@ impl RunnerService {
                 "Pinned known_hosts path contains characters Waylode will not pass to ssh.",
             ));
         }
-        let line = format!(
-            "{} {key_type} {key_b64}\n",
-            super::hostkey::host_entry(host, port)
-        );
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -1212,10 +1216,7 @@ impl RunnerService {
         };
         let known_hosts_path = match self.write_pinned_known_hosts(
             &id,
-            &outcome.registration.host,
-            "22",
-            &key_type,
-            &key_b64,
+            &super::hostkey::host_key_line(&outcome.registration.host, "22", &key_type, &key_b64),
         ) {
             Ok(path) => path,
             Err(err) => return Err(abandon(err)),
@@ -1394,7 +1395,40 @@ impl RunnerService {
         label: Option<&str>,
         host_public_key: Option<&str>,
     ) -> Result<RunnerView, RunnerError> {
+        self.add_with_pins(
+            alias,
+            label,
+            AddPins {
+                host_public_key,
+                host_ca_line: None,
+            },
+        )
+    }
+
+    /// [`Self::add`] with the pins the person supplies. A pasted
+    /// `host_public_key` onboards a host a key scan cannot reach (behind a jump
+    /// host or proxy); a `host_ca_line` (`@cert-authority <host> <key>`) pins a
+    /// host-certificate authority instead of one key. Each is shown with its
+    /// fingerprint and confirmed before any connection, and the two are
+    /// mutually exclusive. Neither is ever fetched from the network.
+    pub fn add_with_pins(
+        &self,
+        alias: &str,
+        label: Option<&str>,
+        pins: AddPins<'_>,
+    ) -> Result<RunnerView, RunnerError> {
+        let AddPins {
+            host_public_key,
+            host_ca_line,
+        } = pins;
         self.gate(false)?;
+        if host_public_key.is_some() && host_ca_line.is_some() {
+            return Err(refuse(
+                Code::InvalidConfig,
+                "Give a host key or a host CA, not both.",
+            )
+            .into());
+        }
         ssh::validate_alias(alias)?;
         let label = match label.map(str::trim).filter(|l| !l.is_empty()) {
             Some(label) if label.len() <= 80 && !label.chars().any(char::is_control) => {
@@ -1410,10 +1444,7 @@ impl RunnerService {
             None => alias.to_string(),
         };
         let pinned_key = match host_public_key {
-            Some(raw) => Some(
-                provision::validate_host_public_key(raw)
-                    .map_err(|msg| refuse(Code::HostKeyUnknown, msg))?,
-            ),
+            Some(raw) => Some(super::hostkey::parse_pasted_key(raw)?),
             None => None,
         };
         {
@@ -1444,10 +1475,54 @@ impl RunnerService {
         .check("Reading the ssh configuration")?;
         let (target, host, port) = resolved_target_parts(&config.stdout)?;
 
+        let host_ca = match host_ca_line {
+            Some(line) => {
+                let names = [
+                    super::hostkey::host_entry(&host, &port),
+                    host.clone(),
+                    alias.to_string(),
+                ];
+                Some(super::hostkey::parse_host_ca(line, &names)?)
+            }
+            None => None,
+        };
+        // What the person supplied is confirmed with its fingerprint before any
+        // connection is made with it.
+        if let Some(key) = &pinned_key {
+            let message = super::hostkey::supplied_key_message(alias, &host, &port, key);
+            if !(self.deps().confirm)("Trust this host key?", &message) {
+                return Err(refuse(
+                    Code::Declined,
+                    "You declined the host key, so nothing was pinned and the runner was not added.",
+                )
+                .into());
+            }
+        }
+        if let Some(ca) = &host_ca {
+            let message = super::hostkey::host_ca_message(alias, ca);
+            if !(self.deps().confirm)("Trust this host certificate authority?", &message) {
+                return Err(refuse(
+                    Code::Declined,
+                    "You declined the certificate authority, so nothing was pinned and the runner was not added.",
+                )
+                .into());
+            }
+        }
+
         let id = format!("r-{}", random_hex(6)?);
-        let mut pinned_path = match &pinned_key {
-            Some((key_type, key_b64)) => {
-                let path = self.write_pinned_known_hosts(&id, &host, &port, key_type, key_b64)?;
+        let pin_line = match (&pinned_key, &host_ca) {
+            (Some(key), _) => Some(super::hostkey::host_key_line(
+                &host,
+                &port,
+                &key.key_type,
+                &key.key_b64,
+            )),
+            (None, Some(ca)) => Some(super::hostkey::host_ca_line(ca)),
+            (None, None) => None,
+        };
+        let mut pinned_path = match &pin_line {
+            Some(line) => {
+                let path = self.write_pinned_known_hosts(&id, line)?;
                 env.known_hosts_file = Some(path.clone());
                 Some(path)
             }
@@ -1482,8 +1557,10 @@ impl RunnerService {
                 &recorded,
                 &*self.deps().confirm,
             )?;
-            let path =
-                self.write_pinned_known_hosts(&id, &host, &port, &key.key_type, &key.key_b64)?;
+            let path = self.write_pinned_known_hosts(
+                &id,
+                &super::hostkey::host_key_line(&host, &port, &key.key_type, &key.key_b64),
+            )?;
             env.known_hosts_file = Some(path.clone());
             pinned_path = Some(path);
             attempt = self.probe_via(&env, alias);

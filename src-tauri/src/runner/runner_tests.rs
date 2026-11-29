@@ -3170,3 +3170,181 @@ fn stop_pending_is_never_ended_by_misses_or_revived_active() {
     w.service.tick_once();
     assert!(!w.is_live("mini", sid), "the tick kills the listed session");
 }
+
+fn key_b64(line: &str) -> &str {
+    line.split_whitespace().nth(1).unwrap()
+}
+
+/// T-48(a): a host CA the person supplies is confirmed with its fingerprint
+/// before any connection, written as the runner's own pin, and never scanned.
+#[test]
+fn a_host_ca_pin_is_confirmed_written_exactly_and_never_scanned() {
+    let w = World::new();
+    let line = format!("@cert-authority mini.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY));
+    let view = w
+        .service
+        .add_with_pins(
+            "mini",
+            Some("CA mini"),
+            super::service::AddPins {
+                host_public_key: None,
+                host_ca_line: Some(&format!("{line} my-ca")),
+            },
+        )
+        .expect("the CA is pinned and the probe connects");
+    let asked = w.asked();
+    assert_eq!(asked.len(), 2, "the CA, then the runner: {asked:?}");
+    assert_eq!(asked[0].0, "Trust this host certificate authority?");
+    assert!(asked[0].1.contains("mini.test"), "{}", asked[0].1);
+    assert!(asked[0].1.contains("SHA256:"), "{}", asked[0].1);
+    assert_eq!(asked[1].0, "Add a remote runner?");
+    let stored = w.registry();
+    let kh = stored.runners[0].ssh.known_hosts_file.as_deref().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(kh).unwrap(),
+        format!("{line}\n"),
+        "rebuilt from the parts, the comment dropped"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(kh).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert!(w.keyscans().is_empty(), "a CA is never fetched or scanned");
+    w.service.remove(&view.id).unwrap();
+    assert!(!Path::new(kh).exists());
+}
+
+/// A host that offers a plain key the CA did not certify is refused as an unknown
+/// key, the key scan is never offered in its place, and nothing is left behind.
+#[test]
+fn a_plain_key_is_refused_under_a_ca_pin_and_never_offered_for_pinning() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    let line = format!("@cert-authority mini.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY));
+    let error = w
+        .service
+        .add_with_pins(
+            "mini",
+            None,
+            super::service::AddPins {
+                host_public_key: None,
+                host_ca_line: Some(&line),
+            },
+        )
+        .expect_err("the host's key is not certified");
+    assert_eq!(error.code(), Some(Code::HostKeyUnknown));
+    assert!(w.keyscans().is_empty(), "no scan was run");
+    assert_eq!(w.asked().len(), 1, "only the CA was asked: {:?}", w.asked());
+    assert!(pinned_files(&w).is_empty(), "the pin was removed");
+    assert!(w.registry().runners.is_empty());
+}
+
+#[test]
+fn a_ca_pin_is_refused_when_declined_malformed_too_broad_or_mixed_with_a_key() {
+    let w = World::new();
+    let good = format!("@cert-authority mini.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY));
+    let pins = |key: Option<&'static str>, ca: Option<&str>| {
+        let ca = ca.map(str::to_string);
+        move |w: &World| {
+            w.service.add_with_pins(
+                "mini",
+                None,
+                super::service::AddPins {
+                    host_public_key: key,
+                    host_ca_line: ca.as_deref(),
+                },
+            )
+        }
+    };
+    // Malformed, or broader than the runner's own name: refused before any pin.
+    for bad in [
+        "".to_string(),
+        "@cert-authority * ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINO433JTa7WVDnZXmYOdA2EWsfSTN2Wh5VXySDKppUMC".to_string(),
+        format!("@cert-authority *.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY)),
+        format!("@cert-authority elsewhere.test ssh-ed25519 {}", key_b64(OTHER_HOST_KEY)),
+        format!("{good}\n{good}"),
+    ] {
+        let result = pins(None, Some(&bad))(&w);
+        assert_eq!(code_of(result), Code::InvalidConfig, "{bad:?}");
+    }
+    assert!(pinned_files(&w).is_empty());
+    assert!(w.asked().is_empty(), "refused before asking");
+    // A key and a CA together are not a request.
+    assert_eq!(
+        code_of(pins(Some(HOST_KEY), Some(&good))(&w)),
+        Code::InvalidConfig
+    );
+    // Declined: nothing written.
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(code_of(pins(None, Some(&good))(&w)), Code::Declined);
+    assert!(pinned_files(&w).is_empty());
+    assert!(w.registry().runners.is_empty());
+}
+
+/// A provisioner's registration pins one key; it has no way to carry a CA.
+#[test]
+fn a_registration_cannot_carry_a_host_ca() {
+    let registration = |key: &str| super::provision::Registration {
+        alias: "box".into(),
+        user: "u".into(),
+        host: "10.0.0.1".into(),
+        identity_file: "/Users/a/.ssh/id_ed25519".into(),
+        host_public_key: key.into(),
+    };
+    assert!(registration(HOST_KEY).validate().is_ok());
+    let ca = format!("@cert-authority 10.0.0.1 ssh-ed25519 {}", key_b64(HOST_KEY));
+    assert!(registration(&ca).validate().is_err());
+}
+
+/// T-48(b): a host behind a jump host or proxy cannot be scanned. The scan is
+/// refused with the way out, and a key the person pastes is confirmed with its
+/// fingerprint before any connection, pinned, and never scanned.
+#[test]
+fn a_pasted_host_key_onboards_a_host_a_scan_cannot_reach() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    std::fs::write(w.root().join("runners/mini/proxy"), "bastion").unwrap();
+    // No pasted key: the scan is refused, and says what to do.
+    let error = w.service.add("mini", None, None).unwrap_err();
+    assert_eq!(error.code(), Some(Code::HostKeyUnknown));
+    assert!(error.message().contains("Paste its public key"), "{}", error.message());
+    assert!(w.keyscans().is_empty(), "nothing was scanned through the proxy");
+    assert!(w.asked().is_empty());
+
+    // Pasted: confirmed with its fingerprint first, then added.
+    w.service
+        .add("mini", Some("Behind SSM"), Some(HOST_KEY))
+        .expect("a pasted key onboards the host");
+    let asked = w.asked();
+    assert_eq!(asked[0].0, "Trust this host key?");
+    assert!(asked[0].1.contains(HOST_KEY_FINGERPRINT), "{}", asked[0].1);
+    assert_eq!(asked[1].0, "Add a remote runner?");
+    assert!(w.keyscans().is_empty());
+}
+
+/// Both readings of "a pasted key with the wrong fingerprint": the person says
+/// the fingerprint is not the one their console shows (a decline), or the host
+/// then offers a different key than the one pasted (a changed key).
+#[test]
+fn a_pasted_key_that_is_not_the_hosts_or_not_confirmed_pins_nothing() {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code_of(w.service.add("mini", None, Some(HOST_KEY))),
+        Code::Declined
+    );
+    assert!(pinned_files(&w).is_empty());
+    assert_eq!(w.asked().len(), 1, "declined at the fingerprint, before any connection");
+
+    w.yes.store(true, Ordering::SeqCst);
+    assert_eq!(
+        code_of(w.service.add("mini", None, Some(OTHER_HOST_KEY))),
+        Code::HostKeyChanged,
+        "the host offers a different key than the pasted one"
+    );
+    assert!(pinned_files(&w).is_empty(), "the wrong pin was removed");
+    assert!(w.registry().runners.is_empty());
+    assert!(w.keyscans().is_empty());
+}

@@ -58,6 +58,15 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
       alias: "devbox",
       label: "Dev Box",
       hostPublicKey: "ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+
+    await addRunner("devbox", null, null, " @cert-authority devbox ssh-ed25519 AAAAC3Nza ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
+      alias: "devbox",
+      label: null,
+      hostPublicKey: null,
+      hostCaLine: "@cert-authority devbox ssh-ed25519 AAAAC3Nza",
     });
 
     await probeRunner("r-1");

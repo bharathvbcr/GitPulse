@@ -272,3 +272,283 @@ impl RealHost {
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
+
+// ---------------------------------------------------------------- host CA pins
+
+/// A throwaway `sshd` on loopback, run as the current user with one host key
+/// and an optional host certificate. Only the host-key exchange matters here:
+/// ssh verifies the host before it authenticates, so "Permission denied" means
+/// the host was accepted and "Host key verification failed" means it was
+/// refused. Needs `/usr/sbin/sshd` the way macOS has it; the container host
+/// above is the Linux one.
+struct LocalSshd {
+    child: std::process::Child,
+    port: u16,
+}
+
+impl LocalSshd {
+    fn start(dir: &std::path::Path, host_key: &str, cert: Option<&str>) -> Self {
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let config = dir.join(format!("sshd_config_{port}"));
+        let mut text = format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {dir}/{host_key}\nPidFile {dir}/sshd_{port}.pid\n\
+             UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+             AuthorizedKeysFile {dir}/no_such_authorized_keys\nStrictModes no\nLogLevel ERROR\n",
+            dir = dir.display()
+        );
+        if let Some(cert) = cert {
+            text.push_str(&format!("HostCertificate {}/{cert}\n", dir.display()));
+        }
+        std::fs::write(&config, text).unwrap();
+        let child = Command::new("/usr/sbin/sshd")
+            .args(["-D", "-e", "-f", config.to_str().unwrap()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .expect("/usr/sbin/sshd could not start");
+        let sshd = Self { child, port };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(Instant::now() < deadline, "sshd did not listen on {port}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        sshd
+    }
+}
+
+impl Drop for LocalSshd {
+    fn drop(&mut self) {
+        // Only the daemon this value started.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn keygen(args: &[&str]) {
+    let made = Command::new("/usr/bin/ssh-keygen")
+        .arg("-q")
+        .args(args)
+        .output_locked()
+        .unwrap();
+    assert!(
+        made.status.success(),
+        "ssh-keygen {args:?}: {}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+}
+
+/// What a connection to `alias` came to, as the runner code classifies it: with
+/// no client key, a host that was accepted ends in `SshAuthFailed` and one that
+/// was not in `HostKeyUnknown` or `HostKeyChanged`.
+fn connect_code(dir: &std::path::Path, port: u16, pin: &str) -> super::error::Code {
+    const CLIENT_ALIAS: &str = "gp-ca";
+    let config = dir.join(format!("client_config_{port}"));
+    std::fs::write(
+        &config,
+        format!("Host {CLIENT_ALIAS}\n  HostName 127.0.0.1\n  Port {port}\n  User x\n  IdentitiesOnly yes\n"),
+    )
+    .unwrap();
+    let known = dir.join(format!("pin_{port}"));
+    std::fs::write(&known, pin).unwrap();
+    let env = SshEnv {
+        ssh: PathBuf::from(super::ssh::SSH_PATH),
+        config_file: Some(config),
+        known_hosts_file: Some(known),
+        control_dir: None,
+    };
+    let argv = super::ssh::batch_argv(&env, CLIENT_ALIAS, "true").unwrap();
+    let run = super::ssh::run(
+        &env,
+        &argv,
+        None,
+        Duration::from_secs(20),
+        super::ssh::MAX_OUTPUT,
+    )
+    .expect("ssh ran");
+    assert_ne!(run.status, 0, "no client key is accepted: {}", run.stderr);
+    super::ssh::classify_failure(&run.stderr).code
+}
+
+/// T-48(a) against a real `sshd` and the real `ssh`: a re-created host whose new
+/// key carries a certificate from the pinned CA verifies with no prompt; a plain
+/// key, a certificate for another name, an expired one and one from another CA
+/// are refused. The pin is the one Waylode writes (`parse_host_ca`,
+/// `host_ca_line`).
+#[test]
+#[ignore = "starts a real sshd on loopback; run with `cargo test --lib real_ssh -- --ignored`"]
+fn real_ssh_host_ca_pin_accepts_only_certified_hosts() {
+    use super::error::Code;
+    use super::hostkey::{host_ca_line, host_entry, parse_host_ca};
+    let tmp = tempfile::Builder::new().prefix("gpca").tempdir().unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let d = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    for name in ["ca", "other_ca", "host", "rogue", "wrong", "old", "foreign"] {
+        keygen(&["-t", "ed25519", "-N", "", "-f", &d(name), "-C", name]);
+    }
+    // Certificates (`-h` host certificates), each for key `<name>` signed by a CA.
+    let sign = |ca: &str, key: &str, id: &str, principal: &str, valid: &str| {
+        keygen(&[
+            "-s",
+            &d(ca),
+            "-I",
+            id,
+            "-h",
+            "-n",
+            principal,
+            "-V",
+            valid,
+            &d(&format!("{key}.pub")),
+        ]);
+        std::fs::rename(d(&format!("{key}-cert.pub")), d(&format!("{id}-cert.pub"))).unwrap();
+    };
+    sign("ca", "host", "good", "127.0.0.1", "+1h");
+    sign("ca", "wrong", "wrongname", "other.example", "+1h");
+    sign("ca", "old", "expired", "127.0.0.1", "20200101:20200102");
+    sign("other_ca", "foreign", "foreigner", "127.0.0.1", "+1h");
+
+    let ca_pub = std::fs::read_to_string(dir.join("ca.pub")).unwrap();
+    let ca_key = ca_pub
+        .split_whitespace()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cases: [(&str, &str, Option<&str>, Code); 5] = [
+        (
+            "certified",
+            "host",
+            Some("good-cert.pub"),
+            Code::SshAuthFailed,
+        ),
+        (
+            "a plain key the CA never signed",
+            "rogue",
+            None,
+            Code::HostKeyUnknown,
+        ),
+        (
+            "a certificate for another name",
+            "wrong",
+            Some("wrongname-cert.pub"),
+            Code::HostKeyUnknown,
+        ),
+        (
+            "an expired certificate",
+            "old",
+            Some("expired-cert.pub"),
+            Code::HostKeyUnknown,
+        ),
+        (
+            "a certificate from another CA",
+            "foreign",
+            Some("foreigner-cert.pub"),
+            Code::HostKeyUnknown,
+        ),
+    ];
+    for (what, key, cert, expected) in cases {
+        let sshd = LocalSshd::start(&dir, key, cert);
+        for pattern in [
+            host_entry("127.0.0.1", &sshd.port.to_string()),
+            "127.0.0.1".to_string(),
+        ] {
+            let names = [
+                host_entry("127.0.0.1", &sshd.port.to_string()),
+                "127.0.0.1".to_string(),
+                "gp-ca".to_string(),
+            ];
+            let ca = parse_host_ca(&format!("@cert-authority {pattern} {ca_key}"), &names).unwrap();
+            let got = connect_code(&dir, sshd.port, &host_ca_line(&ca));
+            println!("{what} (pattern {pattern}): {got:?}");
+            assert_eq!(got, expected, "{what} (pattern {pattern})");
+        }
+    }
+}
+
+/// T-48(b) against a real, remote host (the AWS test VM): a host public key the
+/// person pasted, pinned the way Waylode writes it, lets ssh connect to the host
+/// (running `true`, nothing else, so nothing is created there), and a different
+/// key is refused as a changed key. No key scan is run.
+///
+/// Set `WAYLODE_TEST_REAL_SSH_CONFIG` (an ssh_config file naming the alias and its
+/// identity), `WAYLODE_TEST_REAL_SSH_ALIAS` (default `wl-test`) and
+/// `WAYLODE_TEST_REAL_SSH_HOSTKEY` (the host's public key as the person would paste
+/// it). With any missing it fails loudly; it never passes by returning early.
+#[test]
+#[ignore = "needs a real remote host: set WAYLODE_TEST_REAL_SSH_CONFIG and WAYLODE_TEST_REAL_SSH_HOSTKEY"]
+fn real_ssh_a_pasted_host_key_pins_a_remote_host() {
+    use super::error::Code;
+    use super::hostkey::{host_key_line, parse_pasted_key};
+    let need = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set for this ignored test"))
+    };
+    let config = PathBuf::from(need("WAYLODE_TEST_REAL_SSH_CONFIG"));
+    let alias = std::env::var("WAYLODE_TEST_REAL_SSH_ALIAS").unwrap_or_else(|_| "wl-test".into());
+    let pasted = parse_pasted_key(&need("WAYLODE_TEST_REAL_SSH_HOSTKEY")).unwrap();
+    println!(
+        "pasted key {} fingerprint {}",
+        pasted.key_type, pasted.fingerprint
+    );
+    let tmp = tempfile::Builder::new().prefix("gppin").tempdir().unwrap();
+    let known = tmp.path().join("pin");
+    let env = SshEnv {
+        ssh: PathBuf::from(super::ssh::SSH_PATH),
+        config_file: Some(config),
+        known_hosts_file: Some(known.clone()),
+        control_dir: None,
+    };
+    // The host and port ssh resolves, as `add` reads them.
+    let resolved = super::ssh::run(
+        &env,
+        &super::ssh::config_argv(&env, &alias).unwrap(),
+        None,
+        Duration::from_secs(20),
+        super::ssh::MAX_OUTPUT,
+    )
+    .unwrap();
+    let text = String::from_utf8_lossy(&resolved.stdout).to_string();
+    let field = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{key} ")))
+            .unwrap_or_else(|| panic!("ssh -G printed no {key}"))
+            .to_string()
+    };
+    let (host, port) = (field("hostname"), field("port"));
+    let run = |env: &SshEnv| {
+        let argv = super::ssh::batch_argv(env, &alias, "true").unwrap();
+        super::ssh::run(
+            env,
+            &argv,
+            None,
+            Duration::from_secs(30),
+            super::ssh::MAX_OUTPUT,
+        )
+        .unwrap()
+    };
+
+    std::fs::write(
+        &known,
+        host_key_line(&host, &port, &pasted.key_type, &pasted.key_b64),
+    )
+    .unwrap();
+    let accepted = run(&env);
+    println!(
+        "pasted key: status {} stderr {:?}",
+        accepted.status, accepted.stderr
+    );
+    assert_eq!(accepted.status, 0, "{}", accepted.stderr);
+
+    // Another key of the same type for the same host is a changed key.
+    let other = "AAAAC3NzaC1lZDI1NTE5AAAAINO433JTa7WVDnZXmYOdA2EWsfSTN2Wh5VXySDKppUMC";
+    std::fs::write(&known, host_key_line(&host, &port, "ssh-ed25519", other)).unwrap();
+    let refused = run(&env);
+    println!(
+        "other key: status {} stderr {:?}",
+        refused.status, refused.stderr
+    );
+    assert_eq!(
+        super::ssh::classify_failure(&refused.stderr).code,
+        Code::HostKeyChanged
+    );
+}

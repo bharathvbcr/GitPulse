@@ -221,11 +221,13 @@ export function addRunner(
   alias: string,
   label?: string | null,
   hostPublicKey?: string | null,
+  hostCaLine?: string | null,
 ): Promise<RunnerView> {
   return invoke<RunnerView>("cmd_runner_add", {
     alias: alias.trim(),
     label: label?.trim() ? label.trim() : null,
     hostPublicKey: hostPublicKey?.trim() ? hostPublicKey.trim() : null,
+    hostCaLine: hostCaLine?.trim() ? hostCaLine.trim() : null,
   });
 }
 

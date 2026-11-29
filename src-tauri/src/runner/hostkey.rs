@@ -103,8 +103,9 @@ fn scan_refusal(config_stdout: &[u8]) -> Option<String> {
         if matches!(key, "proxyjump" | "proxycommand") && !value.is_empty() && value != "none" {
             return Some(format!(
                 "This host is reached through {key}, which a key scan cannot follow, so Waylode \
-                 cannot fetch its key for you. Add its key yourself (for example from the \
-                 provider's console) when you add the runner."
+                 cannot fetch its key for you. Paste its public key when you add the runner \
+                 (from the provider's console or the machine), and compare the fingerprint it \
+                 shows."
             ));
         }
     }
@@ -344,6 +345,196 @@ pub fn offer(
     Ok(key)
 }
 
+/// The `known_hosts` line that pins `key_type key_b64` for `host` on `port`.
+pub fn host_key_line(host: &str, port: &str, key_type: &str, key_b64: &str) -> String {
+    format!("{} {key_type} {key_b64}\n", host_entry(host, port))
+}
+
+/// The type a key blob names inside itself (its first length-prefixed string),
+/// which must agree with the type the line declares.
+fn blob_key_type(key_b64: &str) -> Option<String> {
+    let blob = STANDARD.decode(key_b64).ok()?;
+    let len = u32::from_be_bytes(blob.get(..4)?.try_into().ok()?) as usize;
+    let name = blob.get(4..4usize.checked_add(len)?)?;
+    String::from_utf8(name.to_vec()).ok()
+}
+
+fn base64_text(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// A host public key the person pasted, for a host a key scan cannot reach
+/// (behind `ProxyJump` or `ProxyCommand`: SSM, bastions). Accepts `type base64
+/// [comment]`, or the `host type base64` form `ssh-keyscan` and `known_hosts`
+/// use (the host field is ignored: the pin is written for the host ssh
+/// resolves). The key must decode, and the type it carries must be the type the
+/// line says. Its fingerprint is what the person confirms.
+pub fn parse_pasted_key(raw: &str) -> Result<ScannedKey, RunnerRefusal> {
+    let refuse = |why: &str| {
+        RunnerRefusal::new(
+            Code::HostKeyUnknown,
+            format!(
+                "The host key you supplied was refused: {why}. Waylode never trusts a server on \
+                 its first connection."
+            ),
+        )
+    };
+    let text = raw.trim();
+    if text.is_empty() || text.len() > 4096 || text.chars().any(char::is_control) {
+        return Err(refuse(
+            "it is empty, too long, or has a line break or control character",
+        ));
+    }
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let is_type =
+        |t: &str| (t.starts_with("ssh-") || t.starts_with("ecdsa-")) && !t.contains("-cert-");
+    let (key_type, key_b64) = match parts[..] {
+        [kind, b64, ..] if is_type(kind) => (kind, b64),
+        [_, kind, b64, ..] if is_type(kind) => (kind, b64),
+        _ => return Err(refuse("it is not a public key line")),
+    };
+    if !base64_text(key_b64) {
+        return Err(refuse("the key is not base64"));
+    }
+    if blob_key_type(key_b64).as_deref() != Some(key_type) {
+        return Err(refuse("the key does not decode to the type the line names"));
+    }
+    Ok(ScannedKey {
+        fingerprint: fingerprint(key_b64)?,
+        key_type: key_type.to_string(),
+        key_b64: key_b64.to_string(),
+    })
+}
+
+/// A host-certificate authority the person pinned for one runner. It widens
+/// what the pin accepts from "this one key" to "any host certificate this CA
+/// signs for this name"; see [`parse_host_ca`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostCa {
+    pub pattern: String,
+    pub key_type: String,
+    pub key_b64: String,
+    /// `SHA256:<unpadded base64>` of the CA's public key.
+    pub fingerprint: String,
+}
+
+/// Plain public-key types a certificate authority can be. A certificate type is
+/// never one: a CA is a key, not a certificate.
+const CA_KEY_TYPES: [&str; 5] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+];
+
+fn ca_refusal(why: &str) -> RunnerRefusal {
+    RunnerRefusal::new(
+        Code::InvalidConfig,
+        format!("That host CA line was refused: {why}. Nothing was pinned."),
+    )
+}
+
+/// Whether `pattern` is one literal name that is one of `names`. The breadth
+/// rule, in one place: no wildcard, negation, hashed host or list, so a pin
+/// can never name a host the person did not type. (A `*.example.com` fleet CA
+/// is a decision for the owner, and would be added here.)
+fn pattern_within(pattern: &str, names: &[String]) -> Result<(), &'static str> {
+    if pattern.is_empty() || pattern.contains([',', '!', '*', '?', '|']) {
+        return Err(
+            "the host pattern must be one literal name, with no wildcard, list or negation",
+        );
+    }
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(pattern)) {
+        return Err("the host pattern is not this runner's host or alias");
+    }
+    Ok(())
+}
+
+/// Validates the line the person supplied, `@cert-authority <host> <type>
+/// <base64> [comment]`, for a runner whose lookup names are `names` (the
+/// resolved host, its `[host]:port` form and the alias). One line; the marker
+/// exactly; one literal host name that is one of `names`; a plain public-key
+/// type from [`CA_KEY_TYPES`] whose key decodes to that type. The comment is
+/// dropped. What is written is rebuilt from the parts ([`host_ca_line`]), never
+/// the input.
+///
+/// Security impact: a CA pin widens what a pin accepts from "this one key" to
+/// "any host certificate this CA signs for this name". It is opt-in and
+/// human-granted (the caller confirms with the CA's fingerprint), the CA never
+/// comes from the network, and it never makes a same-uid host a boundary.
+pub fn parse_host_ca(line: &str, names: &[String]) -> Result<HostCa, RunnerRefusal> {
+    let text = line.trim();
+    if text.is_empty() || text.len() > 2048 || text.chars().any(char::is_control) {
+        return Err(ca_refusal("it must be one line of at most 2048 characters"));
+    }
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    let [marker, pattern, key_type, key_b64, ..] = parts[..] else {
+        return Err(ca_refusal(
+            "it needs `@cert-authority <host> <key type> <public key>`",
+        ));
+    };
+    if marker != "@cert-authority" {
+        return Err(ca_refusal("it must start with @cert-authority"));
+    }
+    pattern_within(pattern, names).map_err(ca_refusal)?;
+    if !CA_KEY_TYPES.contains(&key_type) {
+        return Err(ca_refusal("the key type is not a plain public-key type"));
+    }
+    if !base64_text(key_b64) || blob_key_type(key_b64).as_deref() != Some(key_type) {
+        return Err(ca_refusal(
+            "the key does not decode to the type the line names",
+        ));
+    }
+    Ok(HostCa {
+        pattern: pattern.to_string(),
+        key_type: key_type.to_string(),
+        key_b64: key_b64.to_string(),
+        fingerprint: fingerprint(key_b64)?,
+    })
+}
+
+/// The `known_hosts` line a [`HostCa`] is written as.
+pub fn host_ca_line(ca: &HostCa) -> String {
+    format!(
+        "@cert-authority {} {} {}\n",
+        ca.pattern, ca.key_type, ca.key_b64
+    )
+}
+
+/// The confirmation for a key the person pasted, shown before any connection.
+pub fn supplied_key_message(alias: &str, host: &str, port: &str, key: &ScannedKey) -> String {
+    format!(
+        "Trust this key for the runner '{alias}'?\n\n\
+         You supplied the host key of {host}:{port}. Waylode did not fetch it and will not scan \
+         through a jump host or proxy:\n\n{key_type}\n{fingerprint}\n\n\
+         Say yes only if this fingerprint is the one your provider's console or the machine \
+         itself shows (on the machine: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub). A \
+         different key is refused afterwards, never replaced.",
+        key_type = key.key_type,
+        fingerprint = key.fingerprint,
+    )
+}
+
+/// The confirmation for a host-certificate authority, shown before any
+/// connection. It says what the grant is.
+pub fn host_ca_message(alias: &str, ca: &HostCa) -> String {
+    format!(
+        "Trust this certificate authority for the runner '{alias}'?\n\n\
+         {key_type}\n{fingerprint}\n\n\
+         This accepts, without asking, any host certificate this authority signs for \
+         '{pattern}', now and after the host is rebuilt. A plain key it has not certified is \
+         still refused. Say yes only if this fingerprint is your own authority's: whoever holds \
+         its private key can stand in for that host.",
+        key_type = ca.key_type,
+        fingerprint = ca.fingerprint,
+        pattern = ca.pattern,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -413,5 +604,143 @@ mod tests {
         assert!(plain_disagreement(&changed, "[127.0.0.1]:2222", &key));
         assert!(!plain_disagreement(&elsewhere, "[127.0.0.1]:2222", &key));
         assert!(!plain_disagreement(&other_type, "[127.0.0.1]:2222", &key));
+    }
+
+    fn names() -> Vec<String> {
+        vec![
+            "[h.example]:2222".to_string(),
+            "h.example".to_string(),
+            "box".to_string(),
+        ]
+    }
+
+    #[test]
+    fn a_host_ca_line_is_validated_strictly_and_rebuilt_never_echoed() {
+        let ok = format!("@cert-authority h.example ssh-ed25519 {KEY} my-ca comment");
+        let ca = parse_host_ca(&ok, &names()).unwrap();
+        assert_eq!(ca.pattern, "h.example");
+        assert_eq!(ca.fingerprint, KEY_FINGERPRINT);
+        assert_eq!(
+            host_ca_line(&ca),
+            format!("@cert-authority h.example ssh-ed25519 {KEY}\n"),
+            "the comment is dropped: what is written is rebuilt from the parts"
+        );
+        // The bracketed form for a non-default port, and the alias, are the runner's names too.
+        assert!(parse_host_ca(
+            &format!("@cert-authority [h.example]:2222 ssh-ed25519 {KEY}"),
+            &names()
+        )
+        .is_ok());
+        assert!(parse_host_ca(&format!("@cert-authority BOX ssh-ed25519 {KEY}"), &names()).is_ok());
+
+        let bad_blob_type = format!("@cert-authority h.example ssh-rsa {KEY}");
+        let too_long = format!(
+            "@cert-authority h.example ssh-ed25519 {KEY} {}",
+            "x".repeat(2100)
+        );
+        let cases: [(&str, String); 16] = [
+            ("empty", String::new()),
+            (
+                "two lines",
+                format!("{ok}\n@cert-authority h.example ssh-ed25519 {KEY}"),
+            ),
+            (
+                "a control character",
+                format!("@cert-authority h.example ssh-ed25519 {KEY}\u{7}"),
+            ),
+            ("too long", too_long),
+            ("no marker", format!("h.example ssh-ed25519 {KEY}")),
+            (
+                "a wrong marker",
+                format!("cert-authority h.example ssh-ed25519 {KEY}"),
+            ),
+            ("no key", "@cert-authority h.example".to_string()),
+            (
+                "a bare wildcard",
+                format!("@cert-authority * ssh-ed25519 {KEY}"),
+            ),
+            (
+                "a domain wildcard",
+                format!("@cert-authority *.example ssh-ed25519 {KEY}"),
+            ),
+            (
+                "a question mark",
+                format!("@cert-authority h.exampl? ssh-ed25519 {KEY}"),
+            ),
+            (
+                "a list",
+                format!("@cert-authority h.example,other.example ssh-ed25519 {KEY}"),
+            ),
+            (
+                "a negation",
+                format!("@cert-authority !h.example ssh-ed25519 {KEY}"),
+            ),
+            (
+                "another host",
+                format!("@cert-authority other.example ssh-ed25519 {KEY}"),
+            ),
+            (
+                "a certificate type",
+                format!("@cert-authority h.example ssh-ed25519-cert-v01@openssh.com {KEY}"),
+            ),
+            (
+                "an unknown type",
+                format!("@cert-authority h.example ssh-dss {KEY}"),
+            ),
+            ("a type that is not the key's", bad_blob_type),
+        ];
+        for (what, line) in &cases {
+            let error = parse_host_ca(line, &names()).expect_err(what);
+            assert_eq!(error.code, Code::InvalidConfig, "{what}");
+        }
+        assert!(parse_host_ca("@cert-authority h.example ssh-ed25519 %%%", &names()).is_err());
+    }
+
+    #[test]
+    fn a_pasted_key_is_checked_and_shows_its_fingerprint() {
+        for line in [
+            format!("ssh-ed25519 {KEY}"),
+            format!("ssh-ed25519 {KEY} root@ip-10-0-0-1"),
+            format!("  ssh-ed25519 {KEY}\n"),
+            // The host-prefixed form `ssh-keyscan` prints.
+            format!("10.0.0.1 ssh-ed25519 {KEY}"),
+        ] {
+            let key = parse_pasted_key(&line).unwrap();
+            assert_eq!(
+                (key.key_type.as_str(), key.key_b64.as_str()),
+                ("ssh-ed25519", KEY)
+            );
+            assert_eq!(key.fingerprint, KEY_FINGERPRINT);
+            assert!(supplied_key_message("box", "h.example", "22", &key).contains(KEY_FINGERPRINT));
+        }
+        for line in [
+            String::new(),
+            "not-a-valid-key".to_string(),
+            format!("ssh-ed25519 {KEY}\nssh-ed25519 {OTHER}"),
+            format!("ssh-ed25519-cert-v01@openssh.com {KEY}"),
+            "ssh-ed25519 %%%".to_string(),
+            // A key whose own type is not the type the line says.
+            format!("ssh-rsa {KEY}"),
+            format!("@cert-authority h.example ssh-ed25519 {KEY}"),
+        ] {
+            assert_eq!(
+                parse_pasted_key(&line).unwrap_err().code,
+                Code::HostKeyUnknown,
+                "{line:?}"
+            );
+        }
+        // Two different keys have two different fingerprints: the one shown is the key's own.
+        assert_ne!(
+            parse_pasted_key(&format!("ssh-ed25519 {OTHER}"))
+                .unwrap()
+                .fingerprint,
+            KEY_FINGERPRINT
+        );
+    }
+
+    #[test]
+    fn a_scan_refusal_tells_the_person_to_paste_the_key() {
+        let why = scan_refusal(b"user u\nproxyjump bastion\n").unwrap();
+        assert!(why.contains("Paste its public key"), "{why}");
     }
 }

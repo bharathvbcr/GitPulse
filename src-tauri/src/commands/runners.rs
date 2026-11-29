@@ -66,10 +66,18 @@ pub async fn cmd_runner_add(
     alias: String,
     label: Option<String>,
     host_public_key: Option<String>,
+    host_ca_line: Option<String>,
 ) -> Result<RunnerView, IpcError> {
     off_thread(move || {
         RunnerService::global()
-            .add(&alias, label.as_deref(), host_public_key.as_deref())
+            .add_with_pins(
+                &alias,
+                label.as_deref(),
+                crate::runner::AddPins {
+                    host_public_key: host_public_key.as_deref(),
+                    host_ca_line: host_ca_line.as_deref(),
+                },
+            )
             .map_err(CommandError::from)
     })
     .await
