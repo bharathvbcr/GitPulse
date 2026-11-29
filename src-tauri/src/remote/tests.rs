@@ -1618,3 +1618,46 @@ fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversiz
         assert!(sym_err.contains("symlink"), "{sym_err}");
     }
 }
+
+/// Spec 004 T-26: the relay's `wss://` stack is rustls with the `ring` provider and the OS
+/// root store, and `native-tls` (Security.framework / OpenSSL) is out of the dependency graph.
+#[test]
+fn relay_tls_stack_is_rustls() {
+    // The lockfile is the resolved dependency graph for every target: a `native-tls` package
+    // means some crate still brings the platform TLS stack in.
+    let lock = include_str!("../../Cargo.lock");
+    assert!(
+        !lock.contains("name = \"native-tls\"\n"),
+        "Cargo.lock still resolves native-tls; the relay client must use rustls"
+    );
+    assert!(
+        lock.contains("name = \"rustls\"\n"),
+        "Cargo.lock does not resolve rustls"
+    );
+
+    // Whenever a config is built, on any platform, it must be ring's. Only a host
+    // with no CA bundle may refuse, and it must say so rather than build an
+    // empty trust store; macOS and Windows always have roots.
+    match super::tunnel::relay_tls_client_config() {
+        Ok(config) => {
+            let ring = rustls::crypto::ring::default_provider();
+            assert_eq!(
+                config.crypto_provider().cipher_suites,
+                ring.cipher_suites,
+                "relay client must use the ring crypto provider"
+            );
+            assert_eq!(
+                config.crypto_provider().kx_groups.len(),
+                ring.kx_groups.len(),
+                "relay client must use ring's key exchange groups"
+            );
+        }
+        Err(e) => {
+            assert!(
+                !cfg!(any(target_os = "macos", windows)),
+                "the OS root store always has roots on macOS and Windows: {e}"
+            );
+            assert!(e.contains("OS trust store"), "unexpected error: {e}");
+        }
+    }
+}
