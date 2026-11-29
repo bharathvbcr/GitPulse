@@ -791,6 +791,7 @@ mod tests {
                 clock: Arc::new(|| 1_700_000_000_000),
                 max_bundle_bytes: 1024 * 1024,
                 provisioner: Some(prov),
+                tokens: Arc::new(crate::runner::mac_signin::NoTokens),
             })
         };
 

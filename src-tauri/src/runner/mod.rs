@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod error;
 pub mod hostkey;
 pub mod launch;
+pub mod mac_signin;
 pub mod probe;
 pub mod provision;
 pub mod registry;

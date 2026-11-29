@@ -23,8 +23,11 @@ import {
   probeRunner,
   reconnectRunnerSession,
   removeRunner,
+  removeRunnerMacSigninToken,
   revokeRunnerApproval,
   saveCloudVmsConfig,
+  saveRunnerMacSigninToken,
+  setRunnerMacSignin,
   setProvisionBudget,
   startRunnerSession,
   stopRunnerSession,
@@ -180,7 +183,7 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     await saveCloudVmsConfig(config);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_save_cloud_vms_config", { config });
   });
-  it("approves hosts and folders with the exact Rust param names", async () => {
+  it("approves hosts and folders and the Mac sign-in with the exact Rust param names", async () => {
     invokeMock.mockResolvedValue({});
     await listRunnerApprovals();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_list", { runnerId: null });
@@ -203,5 +206,16 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
 
     await revokeRunnerApproval("abc");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_revoke", { approvalId: "abc" });
+    await setRunnerMacSignin("abc", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_set_mac_signin", {
+      approvalId: "abc",
+      enabled: true,
+    });
+    await saveRunnerMacSigninToken("  test-token-not-real-0123456789  ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_save", {
+      token: "test-token-not-real-0123456789",
+    });
+    await removeRunnerMacSigninToken();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove");
   });
 });

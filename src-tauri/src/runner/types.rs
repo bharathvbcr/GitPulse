@@ -181,7 +181,7 @@ pub type RunnerBringBackReview = SnapshotReview;
 /// One approval of a host or folder, as the list shows it (`cmd_runner_approval_*`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovalView {
-    /// Names the record in `cmd_runner_approval_revoke`.
+    /// Names the record in `cmd_runner_approval_revoke` and `cmd_runner_approval_set_mac_signin`.
     pub id: String,
     pub runner_id: String,
     pub runner_label: String,
@@ -197,6 +197,10 @@ pub struct ApprovalView {
     /// `valid`, or `unverified` when the host's key and address could not be
     /// read just now, so nothing says the approval still holds.
     pub status: String,
+    /// Whether Claude agents Waylode starts here get the Mac's Claude sign-in.
+    pub use_mac_signin: bool,
+    /// "uses your Mac's sign-in" while the switch is on and the approval holds.
+    pub mac_signin_label: Option<String>,
 }
 
 /// An approval that was deleted because the host it named is no longer that host.
@@ -219,4 +223,7 @@ pub struct ApprovalList {
     pub refused: usize,
     /// More approvals than are read at once: this is not all of them.
     pub truncated: bool,
+    /// Whether a Mac sign-in token is saved in the Keychain; `None` when the
+    /// Keychain could not be asked.
+    pub mac_signin_token_saved: Option<bool>,
 }

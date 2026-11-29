@@ -126,6 +126,27 @@ impl TabSpawner for Recorder {
 /// hook's lock released, so it may itself call into the service.
 type ClockHook = Arc<Mutex<Option<Box<dyn Fn() + Send>>>>;
 
+/// A Keychain stand-in that holds one token or none, and counts how often it
+/// was asked for the token itself.
+struct FakeTokens {
+    token: Mutex<Option<String>>,
+    loads: std::sync::atomic::AtomicUsize,
+}
+
+impl super::mac_signin::TokenSource for FakeTokens {
+    fn load(&self) -> Result<Option<super::mac_signin::Token>, CommandError> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        match self.token.lock().unwrap().as_deref() {
+            Some(raw) => super::mac_signin::Token::new(raw).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn present(&self) -> Result<bool, CommandError> {
+        Ok(self.token.lock().unwrap().is_some())
+    }
+}
+
 struct World {
     tmp: TempDir,
     _env: crate::test_support::env::EnvBinding<'static>,
@@ -137,6 +158,8 @@ struct World {
     on_clock: ClockHook,
     /// The service's clock, Unix milliseconds; [`World::advance`] moves it.
     now: Arc<AtomicI64>,
+    /// What the service's Keychain holds.
+    tokens: Arc<FakeTokens>,
 }
 
 impl World {
@@ -184,6 +207,11 @@ impl World {
         let clock_hook = Arc::clone(&on_clock);
         let now = Arc::new(AtomicI64::new(NOW_MS));
         let clock_now = Arc::clone(&now);
+        let tokens = Arc::new(FakeTokens {
+            token: Mutex::new(None),
+            loads: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let tokens_in: Arc<dyn super::mac_signin::TokenSource> = tokens.clone();
         let service = RunnerService::new(Deps {
             state_path: Some(root.join(registry::FILE_NAME)),
             ssh: real_ssh.unwrap_or(SshEnv {
@@ -209,6 +237,7 @@ impl World {
             }),
             max_bundle_bytes,
             provisioner: None,
+            tokens: tokens_in,
         });
         let world = Self {
             tmp,
@@ -219,6 +248,7 @@ impl World {
             sleepers: Vec::new(),
             on_clock,
             now,
+            tokens,
         };
         world.machine("mini", FAKE_DF);
         world
@@ -2849,6 +2879,7 @@ fn explicit_host_public_key_pins_under_application_support_space_path() {
         clock: Arc::new(|| NOW_MS),
         max_bundle_bytes: super::service::MAX_BUNDLE_BYTES,
         provisioner: None,
+        tokens: Arc::new(super::mac_signin::NoTokens),
     });
     let tools_path = app_support.join("tools.json");
     let serial = crate::test_support::env::env_serial();
@@ -3558,6 +3589,7 @@ fn an_approval_is_granted_only_after_the_person_confirms_it() {
     assert!(asked.last().unwrap().1.contains(HOST_KEY_FINGERPRINT));
     assert_eq!(view.tier, Tier::Folder);
     assert_eq!(view.status, "valid");
+    assert!(!view.use_mac_signin && view.mac_signin_label.is_none());
     assert_eq!(
         std::fs::canonicalize(&view.remote_path).unwrap(),
         std::fs::canonicalize(&home).unwrap(),
@@ -3635,6 +3667,7 @@ fn approvals_whose_host_cannot_be_read_say_unverified_and_are_not_deleted() {
     let listed = w.service.approval_list(None).unwrap();
     assert_eq!(listed.approvals.len(), 1, "an unread host does not end it");
     assert_eq!(listed.approvals[0].status, "unverified");
+    assert!(listed.approvals[0].mac_signin_label.is_none());
     std::fs::rename(w.root().join("runners/mini.away"), w.root().join("runners/mini")).unwrap();
     assert_eq!(w.service.approval_list(None).unwrap().approvals[0].status, "valid");
 }
@@ -3648,4 +3681,336 @@ fn removing_a_runner_takes_its_approvals_with_it() {
     assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
     let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
     assert!(store.list().unwrap().items.is_empty(), "the record itself is gone");
+}
+
+// ---------------------------------------------------------------- spec 004 T-54: the Mac's sign-in
+
+/// Not a real token.
+const FAKE_TOKEN: &str = "test-token-not-real-0123456789abcdef";
+
+/// Opens a tab the way the terminal would: it runs the tab's command, in the
+/// background, so that the agent's pane is waiting while the Mac hands over
+/// its sign-in.
+struct RunningTabs {
+    children: Mutex<Vec<Child>>,
+    tabs: Mutex<Vec<TabSpec>>,
+}
+
+impl RunningTabs {
+    fn new() -> Self {
+        Self {
+            children: Mutex::new(Vec::new()),
+            tabs: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Waits for every tab's command to finish, with a bound, and returns whether all succeeded.
+    fn finish(&self) -> bool {
+        let mut all = true;
+        for child in self.children.lock().unwrap().iter_mut() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                match child.try_wait().unwrap() {
+                    Some(status) => {
+                        all &= status.success();
+                        break;
+                    }
+                    None if std::time::Instant::now() > deadline => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        all = false;
+                        break;
+                    }
+                    None => std::thread::sleep(std::time::Duration::from_millis(50)),
+                }
+            }
+        }
+        all
+    }
+}
+
+impl TabSpawner for RunningTabs {
+    fn spawn(&self, tab: &TabSpec) -> Result<TerminalSpawned, CommandError> {
+        let child = Command::new(&tab.program)
+            .args(&tab.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn_locked()
+            .map_err(|e| CommandError::plain(e.to_string()))?;
+        self.children.lock().unwrap().push(child);
+        self.tabs.lock().unwrap().push(tab.clone());
+        Ok(TerminalSpawned {
+            id: "term-1-0".into(),
+            shell: tab.program.clone(),
+            cwd: tab.repo_path.clone(),
+        })
+    }
+}
+
+impl Drop for RunningTabs {
+    fn drop(&mut self) {
+        for child in self.children.lock().unwrap().iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Every regular file under the test's folder that holds `needle`, and every
+/// non-regular entry (a pipe) that is left. Nothing here may hold the token.
+fn files_holding(root: &Path, needle: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut holding = Vec::new();
+    let mut special = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                if std::fs::read(&path)
+                    .map(|bytes| bytes.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                    .unwrap_or(false)
+                {
+                    holding.push(path);
+                }
+            } else if !kind.is_symlink() {
+                special.push(path);
+            }
+        }
+    }
+    (holding, special)
+}
+
+fn cksum_of(text: &str) -> String {
+    let out = Command::new("sh")
+        .args(["-c", "printf %s \"$T\" | cksum | cut -d' ' -f1"])
+        .env("T", text)
+        .output_locked()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A pinned runner, approved at the host tier, with a token saved.
+fn signed_in_world() -> (World, RunnerView, String) {
+    use super::approval::Tier;
+    let (w, runner) = pinned_world();
+    *w.tokens.token.lock().unwrap() = Some(FAKE_TOKEN.to_string());
+    let approval = w
+        .service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .expect("approved");
+    (w, runner, approval.id)
+}
+
+fn token_check(w: &World) -> String {
+    std::fs::read_to_string(w.home("mini").join("claude.token_check"))
+        .unwrap_or_else(|_| "never ran".into())
+        .trim()
+        .to_string()
+}
+
+#[test]
+fn the_mac_sign_in_is_off_by_default_and_a_started_agent_gets_nothing() {
+    let (w, runner, _approval) = signed_in_world();
+    let repo = laptop();
+    let tabs = RunningTabs::new();
+    let sid = w.start(repo.path(), &runner, &tabs).unwrap();
+    assert!(tabs.finish());
+    assert_eq!(token_check(&w), "unset", "the agent got no token ({sid})");
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0, "the Keychain was not asked");
+    assert!(
+        !w.log().iter().any(|(_, command)| command.contains("token.pipe")),
+        "no pipe was made or written: {:?}",
+        w.log()
+    );
+    assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
+}
+
+#[test]
+fn the_mac_sign_in_reaches_the_agent_and_nothing_else() {
+    let (w, runner, approval) = signed_in_world();
+    let view = w.service.approval_set_mac_signin(&approval, true).expect("turned on");
+    assert!(view.use_mac_signin);
+    assert_eq!(view.mac_signin_label.as_deref(), Some("uses your Mac's sign-in"));
+    assert_eq!(
+        w.asked().last().unwrap().0,
+        "Use your Mac's Claude sign-in on this host?",
+        "turning it on is confirmed"
+    );
+
+    let repo = laptop();
+    let tabs = RunningTabs::new();
+    w.advance(5 * 24 * 60 * 60 * 1000);
+    let sid = w.start(repo.path(), &runner, &tabs).unwrap();
+    assert!(tabs.finish(), "the tab's command ran to the end");
+
+    // It reached the agent's environment, and the agent proved it without saying it.
+    assert_eq!(
+        token_check(&w),
+        format!("len={} sum={}", FAKE_TOKEN.len(), cksum_of(FAKE_TOKEN))
+    );
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 1);
+
+    // It was not a sign-in step: nothing on the host ran `claude auth login`.
+    let auth = std::fs::read_to_string(w.home("mini").join("claude.auth.log")).unwrap_or_default();
+    assert!(!auth.contains("login"), "{auth}");
+
+    // It is in no recorded command line, on the ssh command line of the tab, in
+    // tmux's settings, in the environment names, or in any regular file anywhere.
+    // The only thing made on the host for it was a named pipe, and that is gone.
+    let (holding, pipes) = files_holding(&w.root(), FAKE_TOKEN);
+    assert!(holding.is_empty(), "files holding the token: {holding:?}");
+    assert!(pipes.is_empty(), "a pipe is left on the host: {pipes:?}");
+    for tab in tabs.tabs.lock().unwrap().iter() {
+        assert!(!tab.args.iter().any(|a| a.contains(FAKE_TOKEN)), "{:?}", tab.args);
+    }
+    let log = w.log();
+    assert!(log.iter().all(|(_, command)| !command.contains(FAKE_TOKEN)), "{log:?}");
+    let writes: Vec<_> = log
+        .iter()
+        .filter(|(_, command)| command.contains("[ -p "))
+        .collect();
+    assert_eq!(writes.len(), 1, "one write, to the pipe only: {log:?}");
+    assert!(
+        writes[0].1.contains(&format!(".waylode-runner/sessions/{sid}/token.pipe")),
+        "{}",
+        writes[0].1
+    );
+    let tmux = std::fs::read_to_string(w.home("mini").join(".fake-tmux/commands.log")).unwrap_or_default();
+    assert!(!tmux.contains("environment") && !tmux.contains("OAUTH"), "{tmux}");
+
+    // Using the approval counts as use: its 90 days run from here.
+    let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
+    assert_eq!(
+        store.list().unwrap().items[0].last_used_at,
+        NOW_MS + 5 * 24 * 60 * 60 * 1000
+    );
+}
+
+#[test]
+fn turning_the_mac_sign_in_off_or_revoking_the_approval_sends_nothing() {
+    let (w, runner, approval) = signed_in_world();
+    let repo = laptop();
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    // Off again: asks nothing, and the label goes.
+    let off = w.service.approval_set_mac_signin(&approval, false).unwrap();
+    assert!(!off.use_mac_signin && off.mac_signin_label.is_none());
+    let tabs = RunningTabs::new();
+    w.start(repo.path(), &runner, &tabs).unwrap();
+    assert!(tabs.finish());
+    assert_eq!(token_check(&w), "unset");
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
+
+    // On, and then the approval is revoked: the switch went with it.
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.service.approval_revoke(&approval).unwrap();
+    std::fs::remove_file(w.home("mini").join("claude.token_check")).unwrap();
+    let tabs = RunningTabs::new();
+    w.start(repo.path(), &runner, &tabs).unwrap();
+    assert!(tabs.finish());
+    assert_eq!(token_check(&w), "unset", "a revoked approval hands over nothing");
+    assert_eq!(w.tokens.loads.load(Ordering::SeqCst), 0);
+    assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
+}
+
+#[test]
+fn a_host_that_is_no_longer_the_approved_one_gets_no_sign_in() {
+    let (w, runner, approval) = signed_in_world();
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    assert!(w.service.list().unwrap()[0]
+        .last_probe
+        .as_ref()
+        .unwrap()
+        .checks
+        .iter()
+        .any(|c| c.id == "claude_signin" && c.detail.contains("uses your Mac's sign-in")));
+
+    // Its pinned key changes: the approval, and the switch with it, end.
+    std::fs::write(pinned_file(&w), format!("mini.test {OTHER_HOST_KEY}\n")).unwrap();
+    let after = w.service.approval_list(None).unwrap();
+    assert!(after.approvals.is_empty());
+    assert_eq!(after.ended[0].reason, "host_key_changed");
+    assert!(
+        !w.service.list().unwrap()[0]
+            .last_probe
+            .as_ref()
+            .unwrap()
+            .checks
+            .iter()
+            .any(|c| c.detail.contains("uses your Mac's sign-in")),
+        "the label follows the switch"
+    );
+    assert_eq!(runner.alias, "mini");
+}
+
+#[test]
+fn no_token_in_the_keychain_is_a_refusal_not_an_empty_token() {
+    let (w, runner, approval) = signed_in_world();
+    // The switch cannot be turned on with nothing to hand over.
+    *w.tokens.token.lock().unwrap() = None;
+    assert_eq!(
+        code_of(w.service.approval_set_mac_signin(&approval, true)),
+        Code::RunnerNotReady
+    );
+    assert!(!w.service.approval_list(None).unwrap().approvals[0].use_mac_signin);
+
+    // And a switch that is on when the token goes is refused at the start,
+    // before anything is connected to or left on the host.
+    *w.tokens.token.lock().unwrap() = Some(FAKE_TOKEN.to_string());
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    *w.tokens.token.lock().unwrap() = None;
+    let repo = laptop();
+    let before = w.log().len();
+    let refused = w.start(repo.path(), &runner, &RunningTabs::new());
+    let error = refused.expect_err("refused");
+    assert_eq!(error.code(), Some(Code::RunnerNotReady));
+    assert!(error.message().contains("no Claude sign-in token"), "{}", error.message());
+    // Reading where the alias goes (`ssh -G`, which connects to nothing and
+    // logs no command) is all that was asked of ssh.
+    let calls = w.log();
+    assert!(
+        calls[before..].iter().all(|(_, command)| command.is_empty()),
+        "nothing was sent to the host: {:?}",
+        &calls[before..]
+    );
+    assert!(w.registry().runners[0].sessions.is_empty());
+}
+
+#[test]
+fn turning_the_mac_sign_in_on_needs_the_person_to_confirm() {
+    let (w, _runner, approval) = signed_in_world();
+    w.yes.store(false, Ordering::SeqCst);
+    assert_eq!(
+        code_of(w.service.approval_set_mac_signin(&approval, true)),
+        Code::Declined
+    );
+    assert!(!w.service.approval_list(None).unwrap().approvals[0].use_mac_signin);
+    // Off asks nothing, so it works with the dialog saying no.
+    assert!(w.service.approval_set_mac_signin(&approval, false).is_ok());
+}
+
+#[test]
+fn a_pipe_that_is_missing_is_a_failure_and_never_a_file_holding_the_token() {
+    let (w, _runner, _approval) = signed_in_world();
+    // The command the Mac sends, run where there is no pipe: it must refuse.
+    let command = RunnerService::token_pipe_command("0123456789abcdef", "cat").unwrap();
+    let home = w.home("mini");
+    let dir = home.join(".waylode-runner/sessions/0123456789abcdef");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = Command::new("sh")
+        .args(["-c", &command])
+        .current_dir(&home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn_locked()
+        .unwrap();
+    use std::io::Write as _;
+    let _ = child.stdin.take().unwrap().write_all(FAKE_TOKEN.as_bytes());
+    assert!(!child.wait().unwrap().success());
+    assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing was created");
+    assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
 }

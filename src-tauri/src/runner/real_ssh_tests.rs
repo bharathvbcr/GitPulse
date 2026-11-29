@@ -555,3 +555,197 @@ fn real_ssh_a_pasted_host_key_pins_a_remote_host() {
         Code::HostKeyChanged
     );
 }
+
+/// T-54 against a real, remote host (the AWS test VM): the Mac's sign-in token
+/// travels to a fake agent through the session's pipe, and only there.
+///
+/// Everything it makes is under `~/p7-test/` on the host, with its own tmux
+/// socket (`-L p7test`) and its own `$HOME` for the session (`~/p7-test/home`),
+/// so nothing of the runner's own state is touched. The agent is a fake
+/// `claude` script that reports whether `CLAUDE_CODE_OAUTH_TOKEN` is set and
+/// how long it is. The token is a made-up string. No real Claude is started and
+/// no credential file is read.
+///
+/// Set `WAYLODE_TEST_REAL_SSH_CONFIG`, `WAYLODE_TEST_REAL_SSH_ALIAS` (default
+/// `wl-test`) and `WAYLODE_TEST_REAL_SSH_HOSTKEY`, as for the pinned-key test.
+#[test]
+#[ignore = "needs a real remote host: set WAYLODE_TEST_REAL_SSH_CONFIG and WAYLODE_TEST_REAL_SSH_HOSTKEY"]
+fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
+    use super::hostkey::{host_key_line, parse_pasted_key};
+    use super::launch::{start_script, SignIn};
+    use super::registry::Tools;
+    use super::service::RunnerService;
+    const TOKEN: &str = "test-token-not-real-0123456789abcdef";
+    const SID: &str = "0123456789abcdef";
+    let need = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set for this ignored test"))
+    };
+    let config = PathBuf::from(need("WAYLODE_TEST_REAL_SSH_CONFIG"));
+    let alias = std::env::var("WAYLODE_TEST_REAL_SSH_ALIAS").unwrap_or_else(|_| "wl-test".into());
+    let pasted = parse_pasted_key(&need("WAYLODE_TEST_REAL_SSH_HOSTKEY")).unwrap();
+    let tmp = tempfile::Builder::new().prefix("gp54").tempdir().unwrap();
+    let known = tmp.path().join("pin");
+    let mut env = SshEnv {
+        ssh: PathBuf::from(super::ssh::SSH_PATH),
+        config_file: Some(config),
+        known_hosts_file: Some(known.clone()),
+        control_dir: None,
+    };
+    let resolved = super::ssh::run(
+        &env,
+        &super::ssh::config_argv(&env, &alias).unwrap(),
+        None,
+        Duration::from_secs(20),
+        super::ssh::MAX_OUTPUT,
+    )
+    .unwrap();
+    let values = super::ssh::config_values(&resolved.stdout);
+    std::fs::write(
+        &known,
+        host_key_line(
+            &values["hostname"],
+            &values["port"],
+            &pasted.key_type,
+            &pasted.key_b64,
+        ),
+    )
+    .unwrap();
+    env.known_hosts_file = Some(known);
+
+    // One batch call, with `stdin` when given.
+    let ssh = |remote: &str, stdin: Option<&[u8]>| {
+        let argv = super::ssh::batch_argv(&env, &alias, remote).unwrap();
+        let run = super::ssh::run(&env, &argv, stdin, Duration::from_secs(60), super::ssh::MAX_OUTPUT)
+            .unwrap();
+        println!("$ {remote}\n  -> {} {:?}", run.status, String::from_utf8_lossy(&run.stdout));
+        run
+    };
+    let sh = |script: &str| {
+        ssh(
+            &format!("/bin/sh -c {}", super::ssh::sh_quote(script).unwrap()),
+            None,
+        )
+    };
+    // Whatever happens, remove what this made and stop its own tmux server.
+    struct Cleanup<'a>(&'a dyn Fn(&str) -> super::ssh::Run);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let script = "tmux -L p7test kill-server 2>/dev/null; rm -rf \"$HOME/p7-test\"";
+            let _ = (self.0)(&format!(
+                "/bin/sh -c {}",
+                super::ssh::sh_quote(script).unwrap()
+            ));
+        }
+    }
+    let _cleanup = Cleanup(&sh);
+
+    let home = String::from_utf8(sh("printf %s \"$HOME\"").stdout).unwrap();
+    assert!(home.starts_with('/'), "{home}");
+    assert_eq!(sh("command -v tmux >/dev/null").status, 0, "tmux is on the host");
+    let session_home = format!("{home}/p7-test/home");
+    // The fake agent: says whether it was given the token, never what it is.
+    let agent = format!(
+        "#!/bin/sh\nif [ \"${{CLAUDE_CODE_OAUTH_TOKEN+set}}\" = set ]; then echo \"set len=${{#CLAUDE_CODE_OAUTH_TOKEN}}\" > '{home}/p7-test/report'; else echo unset > '{home}/p7-test/report'; fi\nexec sleep 20\n"
+    );
+    assert_eq!(
+        sh(&format!(
+            "umask 077 && mkdir -p '{session_home}/.waylode-runner/sessions/{SID}' '{session_home}/.waylode-runner/worktrees/{SID}' '{home}/p7-test/bin'"
+        ))
+        .status,
+        0
+    );
+    assert_eq!(
+        ssh(
+            &format!("/bin/sh -c 'cat > {home}/p7-test/bin/claude && chmod 700 {home}/p7-test/bin/claude'"),
+            Some(agent.as_bytes())
+        )
+        .status,
+        0
+    );
+    let tools = Tools {
+        git: "/usr/bin/git".into(),
+        git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
+        git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
+        tmux: "tmux".into(),
+        claude: Some(format!("{home}/p7-test/bin/claude")),
+        codex: None,
+        login_path: "/usr/local/bin:/usr/bin:/bin".into(),
+        claude_version: None,
+        claude_signed_in: Some(false),
+    };
+    let script = start_script(&tools, SID, "claude", &[], false, SignIn::MacToken).unwrap();
+    assert!(!script.contains(TOKEN));
+    assert_eq!(
+        ssh(
+            &format!(
+                "/bin/sh -c 'cat > {session_home}/.waylode-runner/sessions/{SID}/start.sh && mkfifo -m 600 {session_home}/.waylode-runner/sessions/{SID}/token.pipe'"
+            ),
+            Some(script.as_bytes())
+        )
+        .status,
+        0
+    );
+    // The agent's pane, under tmux, waits on the pipe.
+    assert_eq!(
+        sh(&format!(
+            "HOME='{session_home}' tmux -L p7test new-session -d -s p7 /bin/sh '{session_home}/.waylode-runner/sessions/{SID}/start.sh'"
+        ))
+        .status,
+        0
+    );
+    // The Mac hands the token over: the command the service sends, from the session's home.
+    let write = RunnerService::token_pipe_command(SID, "cat").unwrap();
+    let delivered = ssh(
+        &format!("cd '{session_home}' && {write}"),
+        Some(format!("{TOKEN}\n").as_bytes()),
+    );
+    assert_eq!(delivered.status, 0, "{}", delivered.stderr);
+
+    // The agent has it, as an environment variable of its own process.
+    let mut report = String::new();
+    for _ in 0..40 {
+        report = String::from_utf8(sh(&format!("cat '{home}/p7-test/report' 2>/dev/null")).stdout)
+            .unwrap();
+        if !report.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    assert_eq!(report.trim(), format!("set len={}", TOKEN.len()));
+
+    // And nothing else has it: not a process's command line, not tmux's server
+    // environment or its settings, not a file, and the pipe is gone.
+    let pattern = "[t]est-token-not-real";
+    assert_eq!(
+        sh(&format!("ps -eo args | grep -c '{pattern}'")).stdout,
+        b"0\n",
+        "a command line holds the token"
+    );
+    assert_eq!(
+        sh("tmux -L p7test show-environment -g | grep -c 'test-token-not-real'").stdout,
+        b"0\n"
+    );
+    assert_eq!(
+        sh("tmux -L p7test show-environment | grep -c 'test-token-not-real'").stdout,
+        b"0\n"
+    );
+    assert_eq!(
+        sh("tmux -L p7test show-options -g | grep -c 'test-token-not-real'").stdout,
+        b"0\n"
+    );
+    assert_eq!(
+        sh("pid=$(tmux -L p7test display-message -p '#{pid}'); tr '\\0' '\\n' < /proc/$pid/environ | grep -c 'OAUTH'").stdout,
+        b"0\n",
+        "the tmux server's own environment"
+    );
+    assert_eq!(
+        sh(&format!("grep -rlF 'test-token-not-real' '{home}/p7-test' | wc -l")).stdout,
+        b"0\n",
+        "a file on the host holds the token"
+    );
+    assert_ne!(
+        sh(&format!("[ -e '{session_home}/.waylode-runner/sessions/{SID}/token.pipe' ]")).status,
+        0,
+        "the pipe was removed once it was read"
+    );
+}

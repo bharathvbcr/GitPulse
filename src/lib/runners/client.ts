@@ -256,6 +256,10 @@ export interface ApprovalView {
   expires_at: string;
   /** `valid`, or `unverified` when the host could not be read just now. */
   status: "valid" | "unverified";
+  /** Whether Claude agents started here get the Mac's Claude sign-in. */
+  use_mac_signin: boolean;
+  /** "uses your Mac's sign-in" while the switch is on and the approval holds. */
+  mac_signin_label: string | null;
 }
 
 /** An approval that ended because the host changed or it was not used for 90 days. */
@@ -273,6 +277,8 @@ export interface ApprovalList {
   refused: number;
   /** More approvals than are read at once: this is not all of them. */
   truncated: boolean;
+  /** Whether a Mac sign-in token is saved in the Keychain; null when it could not be asked. */
+  mac_signin_token_saved: boolean | null;
 }
 
 /** The approvals of one runner, or of every runner. */
@@ -296,9 +302,27 @@ export function grantRunnerApproval(
   });
 }
 
-/** Takes an approval back. */
+/** Takes an approval back. The Mac sign-in switch goes with it. */
 export function revokeRunnerApproval(approvalId: string): Promise<void> {
   return invoke<void>("cmd_runner_approval_revoke", { approvalId });
+}
+
+/**
+ * Turns "use my Mac's Claude sign-in" on or off for an approved host. Turning
+ * it on is confirmed by the person in a native dialog and needs a saved token.
+ */
+export function setRunnerMacSignin(approvalId: string, enabled: boolean): Promise<ApprovalView> {
+  return invoke<ApprovalView>("cmd_runner_approval_set_mac_signin", { approvalId, enabled });
+}
+
+/** Saves the `claude setup-token` token in the macOS Keychain. It cannot be read back. */
+export function saveRunnerMacSigninToken(token: string): Promise<void> {
+  return invoke<void>("cmd_runner_mac_signin_token_save", { token: token.trim() });
+}
+
+/** Removes the saved token from the Keychain. */
+export function removeRunnerMacSigninToken(): Promise<void> {
+  return invoke<void>("cmd_runner_mac_signin_token_remove");
 }
 
 export async function startRunnerSession(params: {

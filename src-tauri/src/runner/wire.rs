@@ -37,6 +37,9 @@ pub const MIRRORS_DIR: &str = "mirrors";
 pub const SESSIONS_DIR: &str = "sessions";
 /// A session's checkout: `worktrees/<sid>`.
 pub const WORKTREES_DIR: &str = "worktrees";
+/// The named pipe in a session's folder through which the Mac's Claude sign-in
+/// reaches `start.sh` (`mac_signin`). It is a pipe, not a file: it holds no data on disk.
+pub const TOKEN_PIPE: &str = "token.pipe";
 
 /// Refs in a mirror that hold what a session was started from:
 /// `refs/…/in/<sid>/fetched/*` and `refs/…/in/<sid>/tip`.
@@ -211,6 +214,7 @@ mod tests {
         assert_eq!(MIRRORS_DIR, "mirrors");
         assert_eq!(SESSIONS_DIR, "sessions");
         assert_eq!(WORKTREES_DIR, "worktrees");
+        assert_eq!(TOKEN_PIPE, "token.pipe");
         assert_eq!(REFS_IN, "refs/waylode/in/");
         assert_eq!(REFS_OUT, "refs/waylode/out/");
         assert_eq!(SESSION_BRANCH_PREFIX, "waylode/");

@@ -12,7 +12,8 @@ use super::bundle::{
 };
 use super::approval::{self, GrantRequest, Tier};
 use super::error::{Code, RunnerError, RunnerRefusal};
-use super::launch;
+use super::launch::{self, SignIn};
+use super::mac_signin;
 use super::probe;
 use super::provision;
 use super::registry::{
@@ -42,6 +43,7 @@ const SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the Mac waits for the agent's pane to open the token pipe.
+const MAC_SIGNIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// The most a prompt may be.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// A bundle bigger than this is not sent.
@@ -69,6 +71,9 @@ pub struct Deps {
     pub max_bundle_bytes: u64,
     /// Optional Cloud VM provisioner adapter (`None` fails closed via `UnconfiguredProvisioner`).
     pub provisioner: Option<Arc<dyn provision::Provisioner>>,
+    /// Where the Mac's Claude sign-in token is read from, for the hosts the
+    /// person opted in (`mac_signin`): the Keychain in production.
+    pub tokens: Arc<dyn mac_signin::TokenSource>,
 }
 
 /// Starts the terminal tab that shows a session. The production implementation
@@ -427,6 +432,7 @@ impl RunnerService {
                 clock: Arc::new(unix_ms),
                 max_bundle_bytes: MAX_BUNDLE_BYTES,
                 provisioner: None,
+                tokens: mac_signin::system(),
             })
         })
     }
@@ -749,10 +755,39 @@ impl RunnerService {
             .runners
             .iter()
             .map(|runner| {
-                let view = Self::view(runner);
+                let mut view = Self::view(runner);
+                // The host's own login is not what the agent will use here.
+                if let Some(probe) = view.last_probe.as_mut() {
+                    if self.mac_signin_holds(runner) {
+                        mac_signin::label_probe(probe);
+                    }
+                }
                 view
             })
             .collect())
+    }
+
+    /// Whether Claude agents started on `runner` get the Mac's sign-in right now
+    /// (the switch is on and its approval holds). Reads the approvals, and asks
+    /// ssh where the host goes only when the switch is on for it.
+    fn mac_signin_holds(&self, runner: &Runner) -> bool {
+        let Ok(store) = self.approvals() else {
+            return false;
+        };
+        let wanted = store
+            .for_runner(&runner.id)
+            .is_ok_and(|listing| listing.items.iter().any(|record| record.use_mac_signin));
+        if !wanted {
+            return false;
+        }
+        let Ok(current) = self.current_identity(runner) else {
+            return false;
+        };
+        store
+            .mac_signin_active(&runner.id, self.now_ms(), &current)
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     fn view(runner: &Runner) -> RunnerView {
@@ -1666,7 +1701,12 @@ impl RunnerService {
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
         let evaluated = self.probe_via(&self.env_for(&runner), &runner.alias)?;
-        let stored = evaluated.probe.clone();
+        let mut stored = evaluated.probe.clone();
+        // Only the answer carries the label: what is stored is what the host
+        // said, and the label follows the switch, which can change at any time.
+        if self.mac_signin_holds(&runner) {
+            mac_signin::label_probe(&mut stored);
+        }
         self.update(|file| {
             let runner = file
                 .runners
@@ -2022,6 +2062,7 @@ impl RunnerService {
         record: &approval::RemoteApproval,
         status: &str,
     ) -> ApprovalView {
+        let holds = status == "valid";
         ApprovalView {
             id: record.id(),
             runner_id: record.runner_id.clone(),
@@ -2032,6 +2073,9 @@ impl RunnerService {
             last_used_at: iso(record.last_used_at),
             expires_at: iso(record.last_used_at.saturating_add(approval::APPROVAL_TTL_MS)),
             status: status.to_string(),
+            use_mac_signin: record.use_mac_signin,
+            mac_signin_label: (record.use_mac_signin && holds)
+                .then(|| mac_signin::LABEL.to_string()),
         }
     }
 
@@ -2050,6 +2094,7 @@ impl RunnerService {
             ended: Vec::new(),
             refused: 0,
             truncated: false,
+            mac_signin_token_saved: self.deps().tokens.present().ok(),
         };
         let all = store.list().map_err(Self::approval_refusal)?;
         list.refused = all.refused;
@@ -2150,6 +2195,173 @@ impl RunnerService {
             .revoke(approval_id)
             .map(|_| ())
             .map_err(Self::approval_refusal)
+    }
+
+    /// Turns "use my Mac's Claude sign-in" on or off for an approved host.
+    /// Turning it on needs a native confirmation, a valid approval and a token
+    /// saved in the Keychain.
+    pub fn approval_set_mac_signin(
+        &self,
+        approval_id: &str,
+        enabled: bool,
+    ) -> Result<ApprovalView, RunnerError> {
+        self.gate(false)?;
+        let store = self.approvals()?;
+        let file = self.load()?;
+        let Some(record) = store
+            .list()
+            .map_err(Self::approval_refusal)?
+            .items
+            .into_iter()
+            .find(|record| record.id() == approval_id)
+        else {
+            return Err(refuse(Code::InvalidConfig, "That host is not approved.").into());
+        };
+        let runner = Self::runner_in(&file, &record.runner_id)?;
+        let current = self.current_identity(runner)?;
+        if enabled && !self.deps().tokens.present().map_err(|e| refuse(Code::RunnerNotReady, e.message()))? {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "No Claude sign-in token is saved on this Mac. Run `claude setup-token`, save the \
+                 token in Waylode's settings, then turn this on.",
+            )
+            .into());
+        }
+        let display = format!("{} ({})", plain(&runner.label, 80), plain(&runner.alias, 80));
+        let updated = store
+            .set_mac_signin_confirmed(
+                approval_id,
+                enabled,
+                self.now_ms(),
+                &current,
+                &display,
+                &*self.deps().confirm,
+            )
+            .map_err(Self::approval_refusal)?;
+        Ok(Self::approval_view(runner, &updated, "valid"))
+    }
+
+    /// The Mac's token for a start on `runner`, when the person opted that host
+    /// in and the approval holds right now; `None` when they did not, and
+    /// nothing is asked of the host or the Keychain then.
+    ///
+    /// Checked in this order and refused at the first miss, before any
+    /// connection: the agent is Claude; some approval of the host has the
+    /// switch on; the host is still the host that was approved (its keys and
+    /// address, read now); a token is saved. A missing token is a refusal, not
+    /// an agent started without it.
+    fn mac_signin_for_start(
+        &self,
+        runner: &Runner,
+        launcher: &str,
+        current: &approval::Current,
+    ) -> Result<Option<(mac_signin::Token, String)>, RunnerError> {
+        if launcher != "claude" {
+            return Ok(None);
+        }
+        let store = match self.approvals() {
+            Ok(store) => store,
+            Err(refusal) => {
+                // Nothing can say the switch is on, so nothing is sent.
+                log::warn!(target: "runner", "the approvals could not be read, so no Mac sign-in is used: {}", refusal.message);
+                return Ok(None);
+            }
+        };
+        let wanted = store
+            .for_runner(&runner.id)
+            .map(|listing| listing.items.iter().any(|record| record.use_mac_signin))
+            .unwrap_or(false);
+        if !wanted {
+            return Ok(None);
+        }
+        let now = self.now_ms();
+        store
+            .sweep(&runner.id, now, current)
+            .map_err(Self::approval_refusal)?;
+        let Some(active) = store
+            .mac_signin_active(&runner.id, now, current)
+            .map_err(Self::approval_refusal)?
+        else {
+            return Ok(None);
+        };
+        match self.deps().tokens.load() {
+            Ok(Some(token)) => Ok(Some((token, active.id()))),
+            Ok(None) => Err(refuse(
+                Code::RunnerNotReady,
+                "This host is set to use your Mac's sign-in, but no Claude sign-in token is saved \
+                 on this Mac. Save one in Waylode's settings, or turn the setting off for this host.",
+            )
+            .into()),
+            Err(error) => Err(refuse(
+                Code::RunnerNotReady,
+                format!(
+                    "This host is set to use your Mac's sign-in, but the token could not be read \
+                     from the Keychain: {}",
+                    error.message()
+                ),
+            )
+            .into()),
+        }
+    }
+
+    /// The remote command that hands bytes to a session's token pipe. The
+    /// command line is a constant; the token travels on stdin. `[ -p ]` first,
+    /// so a pipe that is missing is a failure and never a regular file that
+    /// `cat` would create and fill.
+    pub(crate) fn token_pipe_command(sid: &str, write: &str) -> Result<String, RunnerRefusal> {
+        if !is_session_id(sid) {
+            return Err(refuse(Code::UnknownSession, "That is not a session id."));
+        }
+        let pipe = format!("{}/{}", wire::session_dir(sid), wire::TOKEN_PIPE);
+        Ok(format!(
+            "/bin/sh -c {}",
+            sh_quote(&format!("[ -p {pipe} ] && {write} > {pipe}"))?
+        ))
+    }
+
+    /// Makes the pipe `start.sh` reads the token from, in the session's private folder.
+    fn make_token_pipe(&self, env: &SshEnv, alias: &str, sid: &str) -> Result<(), RunnerRefusal> {
+        if !is_session_id(sid) {
+            return Err(refuse(Code::UnknownSession, "That is not a session id."));
+        }
+        let dir = wire::session_dir(sid);
+        let remote = format!(
+            "/bin/sh -c {}",
+            sh_quote(&format!(
+                "umask 077 && mkdir -p {dir} && mkfifo {dir}/{}",
+                wire::TOKEN_PIPE
+            ))?
+        );
+        let argv = ssh::batch_argv(env, alias, &remote)?;
+        ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
+            .check("Preparing the session's sign-in")?;
+        Ok(())
+    }
+
+    /// Writes the token to the session's pipe, where `start.sh` is waiting. On
+    /// failure the pipe is closed so that `start.sh` stops instead of waiting
+    /// for good.
+    fn deliver_mac_signin(
+        &self,
+        runner: &Runner,
+        sid: &str,
+        token: &mac_signin::Token,
+    ) -> Result<(), RunnerRefusal> {
+        let env = self.env_for(runner);
+        let argv = ssh::batch_argv(&env, &runner.alias, &Self::token_pipe_command(sid, "cat")?)?;
+        let mut line = token.expose().as_bytes().to_vec();
+        line.push(b'\n');
+        let sent = ssh::run(&env, &argv, Some(&line), MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT)
+            .and_then(|run| run.check("Handing over the Mac's sign-in"));
+        if sent.is_err() {
+            // An empty write: `start.sh` reads nothing and exits.
+            if let Ok(abort) = Self::token_pipe_command(sid, ":")
+                .and_then(|remote| ssh::batch_argv(&env, &runner.alias, &remote))
+            {
+                let _ = ssh::run(&env, &abort, None, MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT);
+            }
+        }
+        sent.map(|_| ())
     }
 
     /// Deletes the hidden snapshot refs (`refs/gitpulse/runner/<runner>/<sid>`)
@@ -2368,16 +2580,30 @@ impl RunnerService {
         };
         // The host as it is now, read once and before anything is sent (the
         // snapshot was already checked, so a refused send still opens nothing):
-        // the session's placement uses this one reading, and a host that
-        // cannot be read refuses the start here with nothing left on the runner.
-        let current = match self.current_identity(&runner) {
-            Ok(current) => current,
-            Err(refusal) => {
+        // the Mac sign-in check and the session's placement share this one
+        // reading, and a host that cannot be read, or one set to use the Mac's
+        // sign-in with no token to give it, refuses the start here with
+        // nothing left on the runner.
+        let settled = self
+            .current_identity(&runner)
+            .map_err(RunnerError::from)
+            .and_then(|current| {
+                self.mac_signin_for_start(&runner, request.launcher, &current)
+                    .map(|mac| (current, mac))
+            });
+        let (current, mac) = match settled {
+            Ok(settled) => settled,
+            Err(error) => {
                 if let Err(cleanup) = git_out(&repo, &["update-ref", "-d", &hidden]) {
                     log::warn!(target: "runner", "could not remove the snapshot ref {hidden}: {}", cleanup.into_message());
                 }
-                return Err(refusal.into());
+                return Err(error);
             }
+        };
+        let sign_in = if mac.is_some() {
+            SignIn::MacToken
+        } else {
+            SignIn::Host
         };
         // No look at the runner counts against this session while it starts.
         let _starting = InFlight::enter(&self.shared.starting, &sid);
@@ -2389,6 +2615,7 @@ impl RunnerService {
             request.launcher,
             &flags,
             prompt.is_some(),
+            sign_in,
         ) {
             // The session is recorded `Starting` and then the attempt claimed,
             // once everything is built and checked and before anything is
@@ -2414,6 +2641,7 @@ impl RunnerService {
                         &head,
                         built.as_ref(),
                         prompt,
+                        sign_in,
                     )
                     .map_err(SendFailure::Remote),
             },
@@ -2489,6 +2717,30 @@ impl RunnerService {
                 ),
             ))
         })?;
+        // The agent's pane is now waiting on the token pipe: hand the Mac's
+        // sign-in over, once, to it alone. A failure closes the pipe (the agent
+        // never starts signed out) and says so; the tab it opened shows it.
+        if let Some((token, approval_id)) = &mac {
+            if let Err(error) = self.deliver_mac_signin(&runner, &sid, token) {
+                return Err(refuse(
+                    Code::RemoteFailed,
+                    format!(
+                        "The session {} was prepared on {} and its tab opened, but your Mac's \
+                         sign-in could not be handed to it ({}), so the agent did not start. \
+                         Clean it up from Runners.",
+                        session.id,
+                        plain(&runner.label, 80),
+                        error.message
+                    ),
+                )
+                .into());
+            }
+            if let Ok(store) = self.approvals() {
+                if let Err(error) = store.touch(approval_id, self.now_ms()) {
+                    log::warn!(target: "runner", "the approval's last use was not recorded: {}", error.message());
+                }
+            }
+        }
         // The first tab creates the tmux session: only now is it `Active`.
         let opened = self.now_ms();
         if let Err(error) = self.update(|file| {
@@ -2585,6 +2837,7 @@ impl RunnerService {
         launcher: &str,
         flags: &[String],
         has_prompt: bool,
+        sign_in: SignIn,
     ) -> Result<LocalSend, RunnerError> {
         let bundle_bytes = match built {
             Some(built) => {
@@ -2612,7 +2865,7 @@ impl RunnerService {
             }
             None => None,
         };
-        let script = launch::start_script(tools, sid, launcher, flags, has_prompt)?;
+        let script = launch::start_script(tools, sid, launcher, flags, has_prompt, sign_in)?;
         let remotes = local_bundle::remote_tips(repo)?;
         Ok(LocalSend {
             bundle: bundle_bytes,
@@ -2635,6 +2888,7 @@ impl RunnerService {
         head: &str,
         built: Option<&Built>,
         prompt: Option<&str>,
+        sign_in: SignIn,
     ) -> Result<(), RunnerRefusal> {
         let env = self.env_for(runner);
         let alias = runner.alias.as_str();
@@ -2653,6 +2907,9 @@ impl RunnerService {
             self.put_session_file(&env, alias, sid, "lane.bundle", bytes)?;
         }
         self.put_session_file(&env, alias, sid, "start.sh", local.script.as_bytes())?;
+        if sign_in == SignIn::MacToken {
+            self.make_token_pipe(&env, alias, sid)?;
+        }
         if let Some(prompt) = prompt {
             self.put_session_file(&env, alias, sid, "prompt.txt", prompt.as_bytes())?;
         }

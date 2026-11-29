@@ -579,6 +579,7 @@ fn service(fx: &Fx) -> RunnerService {
         clock: Arc::new(|| 1_700_000_000_000),
         max_bundle_bytes: 1024 * 1024,
         provisioner: Some(Arc::new(fx.prov())),
+        tokens: Arc::new(crate::runner::mac_signin::NoTokens),
     })
 }
 

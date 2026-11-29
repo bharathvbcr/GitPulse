@@ -141,6 +141,34 @@ pub async fn cmd_runner_approval_revoke(approval_id: String) -> Result<(), IpcEr
     .await
 }
 
+/// Turns "use my Mac's Claude sign-in" on or off for an approved host. Turning
+/// it on needs a native confirmation and a saved token.
+#[tauri::command(async)]
+pub async fn cmd_runner_approval_set_mac_signin(
+    approval_id: String,
+    enabled: bool,
+) -> Result<ApprovalView, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .approval_set_mac_signin(&approval_id, enabled)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Saves the `claude setup-token` token the person typed in the macOS Keychain.
+/// The page can save it and remove it, and never read it back.
+#[tauri::command(async)]
+pub async fn cmd_runner_mac_signin_token_save(token: String) -> Result<(), IpcError> {
+    off_thread(move || crate::runner::mac_signin::save(&token)).await
+}
+
+/// Removes the saved token from the Keychain.
+#[tauri::command(async)]
+pub async fn cmd_runner_mac_signin_token_remove() -> Result<(), IpcError> {
+    off_thread(crate::runner::mac_signin::remove).await
+}
+
 /// Forgets a runner after a native confirmation. Refused while a session is running.
 #[tauri::command(async)]
 pub async fn cmd_runner_remove(runner_id: String) -> Result<(), IpcError> {
@@ -368,6 +396,7 @@ mod runner_command_tests {
             clock: Arc::new(|| 1_700_000_000_000),
             max_bundle_bytes: 1024 * 1024,
             provisioner: None,
+            tokens: Arc::new(crate::runner::mac_signin::NoTokens),
         })
     }
 

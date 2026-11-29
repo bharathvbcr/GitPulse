@@ -118,17 +118,31 @@ pub fn agent_flags(
     Ok(flags.unwrap_or_default())
 }
 
+/// How the agent signs in, which `start.sh` is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    /// The host's own login. A Claude that was signed out at the last probe
+    /// signs in first, in this pane.
+    Host,
+    /// The Mac's token (spec 004 T-54): `start.sh` reads it from the session's
+    /// pipe and gives it to the agent alone. Claude only; no sign-in step runs.
+    MacToken,
+}
+
 /// The text of `sessions/<sid>/start.sh`.
 ///
 /// It exports the recorded login `PATH`, changes into the session's checkout
-/// and execs the agent (after `claude auth login`, when Claude was signed out). With a prompt, the agent gets it as the one positional
-/// argument after `--`, read from `prompt.txt` at run time.
+/// and execs the agent (after `claude auth login`, when Claude was signed out,
+/// or after reading the Mac's token, with [`SignIn::MacToken`]). With a prompt,
+/// the agent gets it as the one positional argument after `--`, read from
+/// `prompt.txt` at run time.
 pub fn start_script(
     tools: &Tools,
     sid: &str,
     launcher: &str,
     flags: &[String],
     has_prompt: bool,
+    sign_in: SignIn,
 ) -> Result<String, RunnerRefusal> {
     validate_launcher(launcher)?;
     let agent = tools.agent(launcher).ok_or_else(|| {
@@ -161,7 +175,41 @@ pub fn start_script(
     // sign-in done since the probe is not asked for twice, and only an exit code
     // of exactly 1 means signed out: anything else goes straight to the agent,
     // which asks by itself. No token or credential is read or passed here.
-    if launcher == "claude" && tools.claude_signed_in == Some(false) {
+    if sign_in == SignIn::MacToken {
+        if launcher != "claude" {
+            return Err(refusal(
+                Code::RunnerNotReady,
+                "Only Claude takes the Mac's sign-in.",
+            ));
+        }
+        // The token arrives once, on a named pipe Waylode made in this folder
+        // and writes over ssh: `read` and `export` are the shell's own, so the
+        // value is in no command line, no regular file and no tmux setting. The pipe is
+        // removed as soon as it has been read, and a read that gets nothing
+        // (the Mac gave up) stops here, never starting a signed-out agent.
+        let pipe = wire::session_file_shell(sid, wire::TOKEN_PIPE);
+        // The prompt is read BEFORE the token exists, so `cat` (a child of this
+        // shell) never inherits it; the token is also unset before the read so
+        // an inherited value cannot reach `rm`.
+        if has_prompt {
+            script.push_str(&format!(
+                "WL_PROMPT=$(cat \"{}\")\n",
+                wire::session_file_shell(sid, "prompt.txt")
+            ));
+        }
+        script.push_str(&format!("unset {}\n", super::mac_signin::TOKEN_ENV));
+        script.push_str("echo 'Waiting for your Mac sign-in from Waylode...' >&2\n");
+        script.push_str(&format!(
+            "IFS= read -r {env} < \"{pipe}\" || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
+            env = super::mac_signin::TOKEN_ENV
+        ));
+        script.push_str(&format!("rm -f \"{pipe}\"\n"));
+        script.push_str(&format!(
+            "[ -n \"${env}\" ] || {{ echo 'Waylode did not hand over the sign-in.' >&2; exit 1; }}\n",
+            env = super::mac_signin::TOKEN_ENV
+        ));
+        script.push_str(&format!("export {}\n", super::mac_signin::TOKEN_ENV));
+    } else if launcher == "claude" && tools.claude_signed_in == Some(false) {
         let agent = quote_for_script(agent)?;
         script.push_str(&format!("{agent} auth status >/dev/null 2>&1\n"));
         script.push_str("if [ \"$?\" = 1 ]; then\n");
@@ -174,10 +222,14 @@ pub fn start_script(
     }
     if has_prompt {
         words.push("--".to_string());
-        words.push(format!(
-            "\"$(cat \"{}\")\"",
-            wire::session_file_shell(sid, "prompt.txt")
-        ));
+        if sign_in == SignIn::MacToken {
+            words.push("\"$WL_PROMPT\"".to_string());
+        } else {
+            words.push(format!(
+                "\"$(cat \"{}\")\"",
+                wire::session_file_shell(sid, "prompt.txt")
+            ));
+        }
     }
     script.push_str(&words.join(" "));
     script.push('\n');
@@ -224,7 +276,7 @@ mod tests {
             flags.windows(2).any(|w| w == ["--model", "opus"]),
             "{flags:?}"
         );
-        let script = start_script(&tools(), SID, "claude", &flags, true).unwrap();
+        let script = start_script(&tools(), SID, "claude", &flags, true, SignIn::Host).unwrap();
         let exec = script.lines().find(|l| l.starts_with("exec ")).unwrap();
         let separator = exec.find(" -- ").expect("a prompt follows a separator");
         for flag in &flags {
@@ -243,7 +295,7 @@ mod tests {
             "{exec}"
         );
         // No prompt, no separator.
-        let bare = start_script(&tools(), SID, "claude", &flags, false).unwrap();
+        let bare = start_script(&tools(), SID, "claude", &flags, false, SignIn::Host).unwrap();
         assert!(!bare.contains(" -- "), "{bare}");
         // codex goes through the same table.
         let codex = agent_flags("codex", Some("ask"), false, repo, None).unwrap();
@@ -283,7 +335,7 @@ mod tests {
         let repo = Path::new("/Users/a/repo");
         let mut flags = agent_flags("claude", Some("edit"), false, repo, None).unwrap();
         flags.extend(agent_flags("codex", Some("edit"), false, repo, None).unwrap());
-        let script = start_script(&tools(), SID, "claude", &flags, true).unwrap();
+        let script = start_script(&tools(), SID, "claude", &flags, true, SignIn::Host).unwrap();
         for forbidden in [
             "gitpulse-hook",
             "hook",
@@ -304,7 +356,7 @@ mod tests {
     #[test]
     fn the_prompt_is_never_on_a_command_line() {
         // `start_script` takes no prompt text at all: it can only name the file.
-        let script = start_script(&tools(), SID, "claude", &[], true).unwrap();
+        let script = start_script(&tools(), SID, "claude", &[], true, SignIn::Host).unwrap();
         assert!(script.contains("prompt.txt"));
         // And what a person types is not interpreted if it reaches a script as a
         // flag value: it is one quoted word.
@@ -312,7 +364,7 @@ mod tests {
             "--append-system-prompt".to_string(),
             "'; touch /tmp/pwned; echo '".to_string(),
         ];
-        let script = start_script(&tools(), SID, "claude", &nasty, false).unwrap();
+        let script = start_script(&tools(), SID, "claude", &nasty, false, SignIn::Host).unwrap();
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(format!(
@@ -339,26 +391,26 @@ mod tests {
         let mut odd = tools();
         // Shell syntax in a PATH is data (quoted into the script), not a refusal.
         odd.login_path = "/a:$(b)".into();
-        assert!(start_script(&odd, SID, "claude", &[], false).is_ok());
+        assert!(start_script(&odd, SID, "claude", &[], false, SignIn::Host).is_ok());
         // A line break cannot be one word of a PATH assignment.
         odd.login_path = "/a\n/b".into();
-        assert!(start_script(&odd, SID, "claude", &[], false).is_err());
+        assert!(start_script(&odd, SID, "claude", &[], false, SignIn::Host).is_err());
         let mut none = tools();
         none.claude = None;
         assert_eq!(
-            start_script(&none, SID, "claude", &[], false)
+            start_script(&none, SID, "claude", &[], false, SignIn::Host)
                 .unwrap_err()
                 .code,
             Code::RunnerNotReady
         );
         assert_eq!(
-            start_script(&tools(), "x'y", "claude", &[], false)
+            start_script(&tools(), "x'y", "claude", &[], false, SignIn::Host)
                 .unwrap_err()
                 .code,
             Code::UnknownSession
         );
         assert!(validate_launcher("grok").is_err());
-        assert!(start_script(&tools(), SID, "claude", &["a\0b".to_string()], false).is_err());
+        assert!(start_script(&tools(), SID, "claude", &["a\0b".to_string()], false, SignIn::Host).is_err());
     }
 
     /// T-39: every option goes to the runner's own tmux server (`-L waylode`),
@@ -402,7 +454,7 @@ mod tests {
         let with = |signed_in: Option<bool>| {
             let mut t = tools();
             t.claude_signed_in = signed_in;
-            start_script(&t, SID, "claude", &flags, true).unwrap()
+            start_script(&t, SID, "claude", &flags, true, SignIn::Host).unwrap()
         };
         let out = with(Some(false));
         let lines: Vec<&str> = out.lines().collect();
@@ -426,7 +478,7 @@ mod tests {
         // Never for codex, whatever was recorded about claude.
         let mut t = tools();
         t.claude_signed_in = Some(false);
-        let codex = start_script(&t, SID, "codex", &[], false).unwrap();
+        let codex = start_script(&t, SID, "codex", &[], false, SignIn::Host).unwrap();
         assert!(!codex.contains("auth"), "{codex}");
         // No credential, token or environment value is in the script.
         for forbidden in [
@@ -502,5 +554,46 @@ mod tests {
             }
         }
         assert_eq!(REFUSED_MODES, ["bypass", "preapproved", "auto_review"]);
+    }
+
+    /// T-54: with the Mac's sign-in, `start.sh` reads the token from the
+    /// session's pipe with the shell's own `read`, exports it and execs the
+    /// agent, and never runs a sign-in step of its own.
+    #[test]
+    fn the_mac_sign_in_is_read_from_the_pipe_and_replaces_the_host_login() {
+        let mut signed_out = tools();
+        signed_out.claude_signed_in = Some(false);
+        let host = start_script(&signed_out, SID, "claude", &[], false, SignIn::Host).unwrap();
+        assert!(host.contains("auth login"), "unchanged when it is off: {host}");
+        assert!(!host.contains("CLAUDE_CODE_OAUTH_TOKEN"));
+
+        let mac = start_script(&signed_out, SID, "claude", &[], false, SignIn::MacToken).unwrap();
+        assert!(!mac.contains("auth login") && !mac.contains("auth status"), "{mac}");
+        let pipe = "$HOME/.waylode-runner/sessions/0123456789abcdef/token.pipe";
+        let read = format!("IFS= read -r CLAUDE_CODE_OAUTH_TOKEN < \"{pipe}\"");
+        let at = |needle: &str| mac.find(needle).unwrap_or_else(|| panic!("{needle} missing: {mac}"));
+        assert!(at(&read) < at("rm -f"), "the pipe is removed once it is read");
+        assert!(at("rm -f") < at("export CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(at("export CLAUDE_CODE_OAUTH_TOKEN") < at("exec "), "the agent is exec'd with it");
+        // Nothing prints it, traces it or passes it to another program.
+        for banned in ["set -x", "echo \"$", "printf", "env CLAUDE", "CLAUDE_CODE_OAUTH_TOKEN="] {
+            assert!(!mac.contains(banned), "{banned}: {mac}");
+        }
+        // Only Claude has a token to take.
+        assert!(start_script(&tools(), SID, "codex", &[], false, SignIn::MacToken).is_err());
+    }
+
+    /// With a prompt, no program other than the agent runs once the token is in
+    /// the environment: the prompt is read first, and the token is unset before
+    /// the read so even the pipe's `rm` cannot inherit it.
+    #[test]
+    fn no_child_runs_after_the_token_is_exported() {
+        let mac = start_script(&tools(), SID, "claude", &[], true, SignIn::MacToken).unwrap();
+        let exported = mac.find("export CLAUDE_CODE_OAUTH_TOKEN").expect("exported");
+        assert!(!mac[exported..].contains("$("), "a substitution runs after export: {mac}");
+        assert!(mac.contains("WL_PROMPT=$(cat"), "{mac}");
+        let unset = mac.find("unset CLAUDE_CODE_OAUTH_TOKEN").expect("unset first");
+        assert!(unset < mac.find("IFS= read").unwrap());
+        assert!(mac.find("WL_PROMPT=").unwrap() < unset);
     }
 }

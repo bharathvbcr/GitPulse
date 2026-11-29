@@ -26,6 +26,15 @@ if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
   exit 0
 fi
 
+# Whether the agent was given the Mac's sign-in token: its length and a checksum
+# to compare, never the value. A probe or an `auth` call never gets here.
+if [ "${CLAUDE_CODE_OAUTH_TOKEN+set}" = set ]; then
+  printf 'len=%s sum=%s\n' "${#CLAUDE_CODE_OAUTH_TOKEN}" \
+    "$(printf %s "$CLAUDE_CODE_OAUTH_TOKEN" | cksum | cut -d' ' -f1)" > "$HOME/claude.token_check"
+else
+  echo unset > "$HOME/claude.token_check"
+fi
+
 printf '%s\n' "$@" > "$HOME/claude.argv"
 pwd > "$HOME/claude.cwd"
 
