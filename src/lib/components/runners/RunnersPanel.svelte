@@ -36,6 +36,7 @@
     isValidHostPublicKeyFormat,
     listRunnerApprovals,
     parseBudgetCapCents,
+    parseHourlyEstimateCents,
     parseWholeNumber,
     probeNotice,
     removeRunnerMacSigninToken,
@@ -75,6 +76,8 @@
   let sessions = $state<RunnerSession[]>([]);
   let budget = $state<ProvisionBudgetView | null>(null);
   let approvals = $state<ApprovalList | null>(null);
+  // True until the first approvals read settles, so "couldn't be read" is never shown for "not read yet".
+  let approvalsPending = $state(true);
   let cloudConfig = $state<CloudVmsConfigView | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -108,23 +111,21 @@
   let vmRegion = $state("us-east-1");
   let vmIdleSeconds = $state("3600");
   // Only used when the configured instance type is one Waylode has no price for.
-  let vmHourlyCents = $state("");
+  // `<input type="number">` binds a number, or null once cleared.
+  let vmHourlyCents = $state<string | number | null>("");
   let teardownConfirmId = $state<string | null>(null);
 
   async function refreshAll() {
     loading = true;
     error = null;
     try {
-      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg, nextApprovals] = await Promise.all([
+      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg] = await Promise.all([
         getRunnerStatus(),
         listRunners(),
         listRunnerSessions($currentRepoPath),
         getProvisionStatus(),
         getCloudVmsConfig(),
-        // A failed read shows "could not be read", never an empty list.
-        listRunnerApprovals().catch(() => null),
       ]);
-      approvals = nextApprovals;
       status = nextStatus;
       runners = nextRunners;
       sessions = nextSessions;
@@ -146,6 +147,8 @@
     } finally {
       loading = false;
     }
+    // After the rest has rendered: the approvals read asks ssh about every approved host.
+    void refreshApprovals();
   }
 
   $effect(() => {
@@ -305,7 +308,9 @@
   }
 
   async function refreshApprovals() {
+    // A failed read shows "could not be read", never an empty list.
     approvals = await listRunnerApprovals().catch(() => null);
+    approvalsPending = false;
   }
 
   async function approvalAction(id: string, run: () => Promise<unknown>, done: string) {
@@ -380,7 +385,7 @@
     event.preventDefault();
     const idle = parseWholeNumber(vmIdleSeconds, "an idle time in seconds", 60);
     // Blank is allowed: Waylode prices the sizes it knows. A typed value must be a real one.
-    const estimate = vmHourlyCents.trim() === "" ? ({ ok: true, value: 0 } as const) : parseWholeNumber(vmHourlyCents, "an hourly estimate in cents", 1);
+    const estimate = parseHourlyEstimateCents(vmHourlyCents);
     if (!idle.ok || !estimate.ok) {
       error = (!idle.ok ? idle.error : !estimate.ok ? estimate.error : "") || "Check the VM settings.";
       notice = null;
@@ -595,6 +600,7 @@
 
       <RunnerApprovals
         list={approvals}
+        pending={approvalsPending}
         {runners}
         busy={busyId}
         onGrant={handleGrant}

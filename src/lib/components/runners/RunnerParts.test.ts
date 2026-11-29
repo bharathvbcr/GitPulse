@@ -175,4 +175,12 @@ describe("RunnerApprovals", () => {
     expect(body).toContain("/usr/bin/security");
     expect(body).not.toMatch(/token is hidden|cannot be read by/i);
   });
+
+  it("says it is still reading, and only says it could not read once the read failed", () => {
+    const reading = render(RunnerApprovals, { props: { list: null, pending: true, runners, ...handlers } }).body;
+    expect(reading).toContain('data-testid="approvals-pending"');
+    expect(reading).not.toContain("couldn't be read");
+    const failed = render(RunnerApprovals, { props: { list: null, runners, ...handlers } }).body;
+    expect(failed).toContain('data-testid="approvals-unavailable"');
+  });
 });

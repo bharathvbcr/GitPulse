@@ -4064,3 +4064,35 @@ fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
     assert_ne!(line.status, super::types::CheckStatus::Pass, "{line:?}");
     assert!(!line.detail.contains("uses your Mac's sign-in"), "{line:?}");
 }
+
+/// A switched-on host whose alias now goes somewhere else was approved for the
+/// old target: the list never says it uses the Mac's sign-in (that would be a
+/// pass for the wrong machine), and it was read, so it is not "not verified".
+#[test]
+fn a_switched_on_host_whose_target_changed_is_not_said_to_use_the_mac_sign_in() {
+    let (w, _runner, approval) = signed_in_world();
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    assert!(signin_line(&w).detail.contains("uses your Mac's sign-in"));
+    std::fs::write(w.root().join("runners/mini/proxy"), "jump.test").unwrap();
+    let line = signin_line(&w);
+    assert!(!line.detail.contains("uses your Mac's sign-in"), "{line:?}");
+    assert!(!line.detail.contains("not verified just now"), "it was read, not unread: {line:?}");
+}
+
+/// The approvals list is drawn when the panel opens, so a slow ssh
+/// configuration holds it for the list's own short bound, not for the 20 s a
+/// grant may wait. The host stays listed, as unverified.
+#[test]
+fn the_approvals_list_is_bounded_by_the_listing_timeout_when_ssh_is_slow() {
+    use super::approval::Tier;
+    let (w, runner) = pinned_world();
+    w.service.approval_grant(&runner.id, Tier::Host, None).unwrap();
+    w.hold("mini");
+    let started = std::time::Instant::now();
+    let listed = w.service.approval_list(None).unwrap();
+    let took = started.elapsed();
+    w.release("mini");
+    assert!(took < std::time::Duration::from_secs(12), "the list waited {took:?}");
+    assert_eq!(listed.approvals.len(), 1, "a slow host does not end its approval");
+    assert_eq!(listed.approvals[0].status, "unverified");
+}

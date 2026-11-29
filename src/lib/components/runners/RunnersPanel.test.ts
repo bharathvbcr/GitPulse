@@ -36,4 +36,14 @@ describe("RunnersPanel", () => {
     expect(source).toContain("createProvisionedVm");
     expect(source).toContain("teardownProvisionedVm");
   });
+
+  it("reads approvals after the rest of the panel, and takes the hourly estimate from a number input", () => {
+    // The approvals read asks ssh about each approved host; it must not hold the first render.
+    const refresh = source.slice(source.indexOf("async function refreshAll"), source.indexOf("async function refreshApprovals"));
+    expect(refresh).not.toContain("listRunnerApprovals()");
+    expect(refresh).toContain("refreshApprovals()");
+    // `<input type="number">` binds a number, or null once cleared: never call string methods on it.
+    expect(source).toContain("parseHourlyEstimateCents(vmHourlyCents)");
+    expect(source).not.toContain("vmHourlyCents.trim()");
+  });
 });

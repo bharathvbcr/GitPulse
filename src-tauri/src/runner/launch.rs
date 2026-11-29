@@ -773,6 +773,7 @@ mod tests {
     /// The Mac's own abort (an empty line) ends the wait at once and says that
     /// the Mac gave up, not that time ran out; nothing but the empty line is
     /// written into the pipe.
+    #[cfg(unix)]
     #[test]
     fn a_mac_that_aborts_is_told_apart_from_a_timeout() {
         let mut t = scrub_tools();
@@ -899,6 +900,7 @@ mod tests {
     /// `start.sh` runs with PATH exactly the recorded login PATH, so it checks
     /// that PATH finds its helpers before anything uses one or waits for the
     /// Mac, and stops with the true cause when it does not.
+    #[cfg(unix)]
     #[test]
     fn a_recorded_path_that_misses_the_helpers_stops_the_script_first() {
         let script =

@@ -12,6 +12,7 @@
     list,
     runners,
     busy = null,
+    pending = false,
     onGrant,
     onRevoke,
     onToggleSignin,
@@ -21,6 +22,8 @@
     list: ApprovalList | null;
     runners: RunnerView[];
     busy?: string | null;
+    /** The approvals have not been read yet (not the same as "couldn't be read"). */
+    pending?: boolean;
     onGrant: (runnerId: string, tier: ApprovalTier, remotePath: string | null) => void | Promise<void>;
     onRevoke: (approvalId: string) => void | Promise<void>;
     onToggleSignin: (approvalId: string, enabled: boolean) => void | Promise<void>;
@@ -57,11 +60,13 @@
     <span>Approved hosts &amp; Mac sign-in</span>
   </h4>
   <p class="text-micro text-textMuted">
-    A host or folder must be approved here, on this Mac, before a session starts on it. Waylode asks you in a
-    dialog on this Mac each time. Nothing else can grant or revoke an approval.
+    A host or folder must be approved here, on this computer, before a session starts on it. Waylode asks you in a
+    dialog on this computer each time. Nothing else can grant or revoke an approval.
   </p>
 
-  {#if list === null}
+  {#if list === null && pending}
+    <p class="text-meta text-textMuted" data-testid="approvals-pending">Reading approvals...</p>
+  {:else if list === null}
     <p class="text-meta text-textMuted" data-testid="approvals-unavailable">Approvals couldn't be read.</p>
   {:else}
     {#if list.truncated || list.refused > 0}
@@ -178,7 +183,7 @@
       take it. It lasts a year and the provider documents no way to revoke it.
     </p>
     <p class="text-micro text-textMuted">
-      On this Mac the token is a login-Keychain item created by <code class="font-mono">/usr/bin/security</code>, so any
+      On a Mac the token is a login-Keychain item created by <code class="font-mono">/usr/bin/security</code>, so any
       process running as you can read it without a prompt while the Keychain is unlocked. The saved Claude API key is
       stored the same way.
     </p>

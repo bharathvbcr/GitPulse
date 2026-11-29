@@ -870,6 +870,33 @@ impl RunnerService {
         states
     }
 
+    /// What each host is right now, for a listing: `ssh -G` for at most
+    /// [`LIST_IDENTITY_FANOUT`] hosts at once, each bounded by
+    /// [`LIST_IDENTITY_TIMEOUT`]. A host that cannot be read in time is `None`
+    /// (shown as unverified), never a guess. Answers come back in input order.
+    fn listing_identities(&self, runners: &[&Runner]) -> Vec<Option<approval::Current>> {
+        let mut out = Vec::with_capacity(runners.len());
+        for group in runners.chunks(LIST_IDENTITY_FANOUT) {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = group
+                    .iter()
+                    .map(|&runner| {
+                        scope.spawn(move || {
+                            self.current_identity_within(runner, LIST_IDENTITY_TIMEOUT)
+                                .ok()
+                        })
+                    })
+                    .collect();
+                out.extend(
+                    handles
+                        .into_iter()
+                        .map(|handle| handle.join().ok().flatten()),
+                );
+            });
+        }
+        out
+    }
+
     /// [`Self::signin_state`] for one runner, reading its own approvals.
     fn signin_state_of(&self, runner: &Runner) -> SigninState {
         match self
@@ -2217,20 +2244,20 @@ impl RunnerService {
         let all = store.list().map_err(Self::approval_refusal)?;
         list.refused = all.refused;
         list.truncated = all.truncated;
-        for runner in file
+        let with_approvals: Vec<&Runner> = file
             .runners
             .iter()
             .filter(|r| runner_id.is_none_or(|id| id == r.id))
-        {
+            .filter(|r| all.items.iter().any(|record| record.runner_id == r.id))
+            .collect();
+        let mut identities = self.listing_identities(&with_approvals).into_iter();
+        for runner in with_approvals {
             let records: Vec<_> = all
                 .items
                 .iter()
                 .filter(|record| record.runner_id == runner.id)
                 .collect();
-            if records.is_empty() {
-                continue;
-            }
-            let current = self.current_identity(runner).ok();
+            let current = identities.next().flatten();
             let ended = match &current {
                 Some(current) => store
                     .sweep(&runner.id, now, current)

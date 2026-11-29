@@ -672,6 +672,22 @@ is built to have no way back in:
 Once the page has keyboard focus it receives keystrokes, as any browser does;
 nothing typed there reaches Waylode.
 
+### Remote Runners: The Mac Sign-In Token
+
+A remote runner can use the Mac's Claude sign-in, per approved host, behind a switch that is off by default.
+Turning it on is a grant and asks in a native dialog.
+
+- **Where the token lives:** `claude setup-token` produces it and it is saved as a login-Keychain item through
+  `/usr/bin/security`. Any process running as you can read that item without a prompt while the Keychain is
+  unlocked, a local agent included. The saved Claude API key is stored the same way. Storage is unchanged by the
+  switch.
+- **How it travels:** once, through a pipe to the agent Waylode starts on that host, never on a command line and
+  never in a file. The buffers that hold it are wiped when dropped.
+- **What it does not do:** it is not hidden from the host. Other processes running as that user, or a compromised
+  host, can take it. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and
+  not a guarantee), so a start is refused when the host's Claude Code is older than the version that has the scrub or
+  its version is unknown. The token lasts a year and the provider documents no way to revoke it.
+
 ### Remote Control & Mobile Transport Hardening (`main`)
 
 Waylode Primary (`main`) includes an opt-in remote mobile control plane that is **off by default** and has zero Waylode-operated backend servers:

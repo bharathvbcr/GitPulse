@@ -19,6 +19,7 @@ import {
   isValidHostPublicKeyFormat,
   listRunnerApprovals,
   parseBudgetCapCents,
+  parseHourlyEstimateCents,
   parseWholeNumber,
   probeFindings,
   probeNotice,
@@ -271,6 +272,19 @@ describe("runner panel helpers", () => {
       "Showing first 1 of 900 files. Inspect the rest with git diff m..q",
     );
     expect(truncationNotice({ ...base, files_truncated: false })).toBeNull();
+  });
+
+  it("the hourly estimate takes what a number input hands back: a number, null once cleared, or text", () => {
+    // Svelte binds <input type="number"> to a number, then to null when it is cleared.
+    expect(parseHourlyEstimateCents(null)).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents(undefined)).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents("")).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents("  ")).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents(12)).toEqual({ ok: true, value: 12 });
+    expect(parseHourlyEstimateCents("7")).toEqual({ ok: true, value: 7 });
+    expect(parseHourlyEstimateCents(0)).toMatchObject({ ok: false });
+    expect(parseHourlyEstimateCents(1.5)).toMatchObject({ ok: false });
+    expect(parseHourlyEstimateCents("abc")).toMatchObject({ ok: false });
   });
 
   it("numeric input is never substituted: blank, fractional or too small is an error", () => {

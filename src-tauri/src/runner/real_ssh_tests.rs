@@ -670,7 +670,7 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
         claude: Some(format!("{home}/p7-test/bin/claude")),
         codex: None,
         login_path: "/usr/local/bin:/usr/bin:/bin".into(),
-        claude_version: None,
+        claude_version: Some("2.1.251 (Claude Code)".into()),
         claude_signed_in: Some(false),
     };
     let script = start_script(&tools, SID, "claude", &[], false, SignIn::MacToken).unwrap();

@@ -490,6 +490,16 @@ export function parseWholeNumber(raw: string | number | null | undefined, label:
   return { ok: true, value };
 }
 
+/**
+ * The optional hourly estimate in cents. Blank means "none given" (value 0, the
+ * backend then prices a size it knows or refuses an unpriced one). Takes what
+ * `<input type="number">` binds to: a number, `null` once cleared, or text.
+ */
+export function parseHourlyEstimateCents(raw: string | number | null | undefined): Parsed {
+  if (String(raw ?? "").trim() === "") return { ok: true, value: 0 };
+  return parseWholeNumber(raw, "an hourly estimate in cents", 1);
+}
+
 /** The monthly cap in dollars as cents; at least $1. */
 export function parseBudgetCapCents(raw: string | number | null | undefined): Parsed {
   const parsed = parseWholeNumber(raw, "a monthly cap in whole dollars", 1);
