@@ -288,6 +288,11 @@ const GATHER_MAX_HOLD: Duration = Duration::from_millis(8);
 /// long for its backlog.
 #[cfg(unix)]
 const HIDDEN_MAX_HOLD: Duration = Duration::from_millis(250);
+/// How often a reader sitting on a hidden session's gathered output looks up to
+/// see whether its tab has been shown, so that a session that becomes visible
+/// is sent its tail within about a frame instead of up to `HIDDEN_MAX_HOLD`.
+#[cfg(unix)]
+const HIDDEN_WAKE_SLICE: Duration = Duration::from_millis(16);
 
 /// How often a reader whose session is being closed looks up from its wait. It
 /// holds back its question about the shell while a close runs (only the closer
@@ -4930,11 +4935,24 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 (Duration::ZERO, Duration::ZERO)
                             };
                             if held < limit {
-                                let wait = quiet.min(limit - held);
+                                let mut wait = quiet.min(limit - held);
+                                // A hidden hold is waited out in slices: the
+                                // tab may be shown meanwhile, and nothing
+                                // else wakes this thread for that. Only while
+                                // a hold is in progress, so an idle session
+                                // adds no wakeups.
+                                if hidden {
+                                    wait = wait.min(HIDDEN_WAKE_SLICE);
+                                }
                                 if matches!(
                                     input::wait_for_output_within(reader_fd, wait),
                                     Ok(true)
                                 ) {
+                                    continue;
+                                }
+                                if hidden && gathering_since.elapsed() < limit {
+                                    // The next pass re-reads the flag: a tab
+                                    // that is on screen now sends what it has.
                                     continue;
                                 }
                             }
@@ -7389,6 +7407,8 @@ mod tests {
     mod gather;
     #[cfg(unix)]
     mod nudge;
+    #[cfg(unix)]
+    mod wake;
 
     #[cfg(unix)]
     const BASE64_STANDARD: base64::engine::general_purpose::GeneralPurpose =
