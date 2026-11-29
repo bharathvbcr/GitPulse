@@ -116,8 +116,11 @@ const HANDLER_ENTRY = /^(?:[A-Za-z_]\w*::)*[A-Za-z_]\w*$/;
  * contract entries, masking real orphans (false pass) or inventing phantom
  * missing commands (false fail). A new wrapper name must be added here
  * explicitly — fail-closed, like every other list in this checker.
+ * `tauriInvoke` is Tauri's own `invoke` imported under another name by
+ * src/lib/diagnostics/logFiles.ts, which must not record its failures through
+ * the wrapper in src/lib/ipc/invoke.ts.
  */
-const INVOKE_CALLEE = /^(?:invoke|invokeFn)$/;
+const INVOKE_CALLEE = /^(?:invoke|invokeFn|tauriInvoke)$/;
 
 /**
  * Extract the token list inside `generate_handler![ ... ]`.

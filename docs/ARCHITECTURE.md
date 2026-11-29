@@ -484,7 +484,7 @@ Waylode enforces compile-time and pre-commit contract safety across the Rust/Typ
 | Contract Tool | Command | Description |
 | --- | --- | --- |
 | **IPC Checker** | `bun run check:ipc` | Verifies all 330+ Rust `cmd_*` handlers match frontend `invoke()` calls with zero untracked orphans. |
-| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 2861 data fields, over 397 structs, in 149 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
+| **Type Sync Checker** | `bun run check:types` | Asserts Rust Serde structs match TypeScript interfaces field-for-field and wire-type-for-wire-type across 2884 data fields, over 401 structs, in 151 contracts. The IPC payload types that remain unchecked are enumerated with a reason each in `scripts/ipc-type-coverage-contract.test.ts`. |
 | **Release Version Gate** | `bun run check:release` | Validates that `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, and every discovered plugin manifest agree. Plugin manifests are found under `plugins/<name>/` rather than hardcoded, because one package ships a manifest per agent client and the newest one is the likeliest to be missed. |
 | **MCP Install Doctor** | `bun run mcp:doctor` | Handshakes the `waylode-mcp` (or legacy `gitpulse-mcp`) on PATH — the binary the plugin manifests spawn — and asserts both its version and its manifest's store schema match this tree, then asks what source both binaries were built from against the digest `mcp:install` (a source-checkout command) recorded. Version is the release identity and cannot see a fix that landed between releases; the digest can. Missing schema identity is unresponsive, never a pass, and an unrecorded install is *unverifiable*, never an OK. Reports *absent*, *unresponsive*, *stale*, and *unverifiable* as distinct failures. |
 
@@ -513,8 +513,13 @@ Each of the five shipped binaries — `waylode`, `wayloded`, `waylode-mcp`, `way
 installs the logger and the panic hook and writes its own log file. The file is
 appended rather than truncated at startup, so the lines above a session marker
 are the previous run's: after a crash and a relaunch, the reason is still there
-to read. It rotates to `<binary>.log.1` at 1 MB, bounding the record at two
-generations.
+to read. It rotates into a dated archive (`<binary>.<UTC time>.log`) at 2 MiB and when
+the UTC day changes. The app and the daemon delete archives older than seven
+days at startup and daily, and keep the directory under a 128 MiB cap
+(`logging/retention.rs`); `cmd_diagnostic_log_files` reports what is kept and
+whether the cap cut the record short. `WAYLODE_LOG_LEVEL` sets the starting
+level for every binary, and `cmd_diagnostic_set_detailed` raises it to debug
+until the app restarts.
 
 Three properties are deliberate and are pinned by
 `scripts/diagnostics-contract.test.ts`:

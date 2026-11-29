@@ -96,6 +96,21 @@ body:
         include repository paths.
       render: text
 
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: |
+        Waylode keeps the last 7 days of logs on disk. The easiest way to attach
+        them: open **Diagnostics → Log files → Report an issue**. It copies a
+        report (version, OS, recent logs) to your clipboard and opens this page;
+        paste it here. The report is redacted and your home folder is shown as
+        `~`, but **read it before you post**: it can still name private
+        repositories or branches. If Waylode will not start, see
+        [docs/LOGS.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/LOGS.md)
+        for where the log files are.
+      render: text
+
   - type: checkboxes
     id: checks
     attributes:
