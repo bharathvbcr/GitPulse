@@ -461,9 +461,12 @@ pub mod mac {
             let ctx_addr = ctx as usize;
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<usize, String>>(1);
 
-            let thread = std::thread::Builder::new()
-                .name("waylode-awake-lid-io".into())
-                .spawn(move || {
+            // Supervised: a panic is recorded in Diagnostics instead of lost;
+            // the dropped sender then reports the watcher as gone below.
+            let thread = crate::supervisor::spawn_once(
+                "waylode-awake-lid-io",
+                "Keep Awake lid watcher",
+                move || {
                     let service = OwnedIo(service_raw);
                     let port = unsafe { IONotificationPortCreate(0) };
                     if port.is_null() {
@@ -505,14 +508,15 @@ pub mod mac {
                         CFRunLoopRun();
                         IONotificationPortDestroy(port);
                     }
-                })
-                .map_err(|e| {
-                    unsafe {
-                        let _ = IOObjectRelease(service_raw);
-                        drop(Box::from_raw(ctx));
-                    }
-                    format!("spawn lid interest thread: {e}")
-                })?;
+                },
+            )
+            .map_err(|e| {
+                unsafe {
+                    let _ = IOObjectRelease(service_raw);
+                    drop(Box::from_raw(ctx));
+                }
+                format!("spawn lid interest thread: {e}")
+            })?;
 
             match rx.recv() {
                 Ok(Ok(run_loop_raw)) => Ok(Self {

@@ -26,6 +26,8 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("harness/sidecar.rs", 1, "per-write stdin helper bounded by a deadline; its failure is the call's error"),
     ("commands/mod.rs", 1, "per-IPC-call off-thread work whose JoinError reaches the caller"),
     ("desktop/mod.rs", 1, "per-call off-thread work whose JoinError reaches the caller"),
+    ("desktop/awake/commands.rs", 1, "run_blocking: per-IPC-call Keep Awake work (the cmd_awake_* commands and the tray popover's actions) whose JoinError reaches the caller"),
+    ("desktop/awake/sleep_guard.rs", 2, "wait_privileged_child's stdout and stderr drains of one sudo pmset child, each capped at 64 KiB and ending at the pipe's EOF: stderr is joined for the verdict when the child exits, stdout never is, and on the timeout path (SIGTERM, never SIGKILL) neither is, so they last only as long as that child"),
     ("logging.rs", 1, "per-call log read whose JoinError reaches the caller"),
     ("workbench.rs", 6, "per-IPC-call off-thread work, and admit's wait for a storage slot, whose JoinError reaches the caller"),
     ("terminal/executor.rs", 1, "an on-demand lane worker that runs every job under catch_unwind; a job that panics drops its reply, which its caller reports as an error, and the next submission starts a replacement if the pool is short"),

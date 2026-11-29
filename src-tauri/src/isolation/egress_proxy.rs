@@ -448,58 +448,46 @@ impl Drop for EgressProxyHandle {
     }
 }
 
-/// Starts the async HTTP/CONNECT egress proxy on `127.0.0.1:0` with a fresh audit log.
-pub async fn start_egress_proxy(
-    policy: EgressPolicy,
-    secrets: ProxySecretStore,
-) -> Result<EgressProxyHandle, String> {
-    start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), None, false).await
-}
-
-/// Starts the async HTTP/CONNECT egress proxy sharing `audit` (e.g. `commands::isolation::global_egress_audit_log()`)
-/// and optional per-session `auth_token`.
-pub async fn start_egress_proxy_with_audit(
-    policy: EgressPolicy,
-    secrets: ProxySecretStore,
+/// The accept loop of a bound proxy, returned beside its handle. It runs only
+/// while its owner drives [`EgressProxyServer::serve`], so no task is left
+/// detached on a runtime: a panic in the loop reaches the owner's thread, and
+/// the loop joins every connection it starts and logs one that panicked.
+pub struct EgressProxyServer {
+    listener: TcpListener,
+    policy: Arc<EgressPolicy>,
+    secrets: Arc<ProxySecretStore>,
     audit: EgressAuditLog,
-    auth_token: Option<String>,
-) -> Result<EgressProxyHandle, String> {
-    start_egress_proxy_inner(policy, secrets, audit, auth_token, false).await
-}
-
-#[cfg(test)]
-pub(crate) async fn start_egress_proxy_for_test(
-    policy: EgressPolicy,
-    secrets: ProxySecretStore,
-    auth_token: Option<String>,
-) -> Result<EgressProxyHandle, String> {
-    start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), auth_token, true).await
-}
-
-async fn start_egress_proxy_inner(
-    policy: EgressPolicy,
-    secrets: ProxySecretStore,
-    audit: EgressAuditLog,
-    auth_token: Option<String>,
+    auth_token: Option<Arc<String>>,
+    semaphore: Arc<Semaphore>,
+    shutdown_rx: oneshot::Receiver<()>,
     allow_loopback_for_test: bool,
-) -> Result<EgressProxyHandle, String> {
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|e| format!("failed to bind egress proxy: {e}"))?;
-    let addr = listener
-        .local_addr()
-        .map_err(|e| format!("failed to query proxy local_addr: {e}"))?;
-    let audit_clone = audit.clone();
-    let policy = Arc::new(policy);
-    let secrets = Arc::new(secrets);
-    let auth_token = auth_token.map(Arc::new);
-    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS));
-    let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+}
 
-    tokio::spawn(async move {
+impl EgressProxyServer {
+    /// Serves until the handle shuts the proxy down or is dropped, or the
+    /// listener fails. Connections still open when it returns are aborted.
+    pub async fn serve(self) {
+        let Self {
+            listener,
+            policy,
+            secrets,
+            audit,
+            auth_token,
+            semaphore,
+            mut shutdown_rx,
+            allow_loopback_for_test,
+        } = self;
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
+                Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                    if let Err(error) = joined {
+                        if error.is_panic() {
+                            log::error!(target: "isolation", "an egress proxy connection panicked: {error}");
+                        }
+                    }
+                }
                 accepted = listener.accept() => {
                     let Ok((stream, _peer)) = accepted else { break };
                     let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
@@ -508,22 +496,69 @@ async fn start_egress_proxy_inner(
                     };
                     let policy = Arc::clone(&policy);
                     let secrets = Arc::clone(&secrets);
-                    let audit = audit_clone.clone();
+                    let audit = audit.clone();
                     let auth = auth_token.clone();
-                    tokio::spawn(async move {
+                    connections.spawn(async move {
                         let _permit = permit;
                         let _ = handle_client(stream, policy, secrets, audit, auth, allow_loopback_for_test).await;
                     });
                 }
             }
         }
-    });
+    }
+}
 
-    Ok(EgressProxyHandle {
+/// Binds the async HTTP/CONNECT egress proxy on `127.0.0.1:0` with a fresh audit
+/// log. It serves while the returned [`EgressProxyServer`] is driven.
+pub async fn start_egress_proxy(
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
+    start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), None, false).await
+}
+
+/// Binds the async HTTP/CONNECT egress proxy sharing `audit` (e.g. `commands::isolation::global_egress_audit_log()`)
+/// and optional per-session `auth_token`. It serves while the returned
+/// [`EgressProxyServer`] is driven.
+pub async fn start_egress_proxy_with_audit(
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
+    start_egress_proxy_inner(policy, secrets, audit, auth_token, false).await
+}
+
+async fn start_egress_proxy_inner(
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    audit: EgressAuditLog,
+    auth_token: Option<String>,
+    allow_loopback_for_test: bool,
+) -> Result<(EgressProxyHandle, EgressProxyServer), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("failed to bind egress proxy: {e}"))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query proxy local_addr: {e}"))?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let server = EgressProxyServer {
+        listener,
+        policy: Arc::new(policy),
+        secrets: Arc::new(secrets),
+        audit: audit.clone(),
+        auth_token: auth_token.map(Arc::new),
+        semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_PROXY_CONNS)),
+        shutdown_rx,
+        allow_loopback_for_test,
+    };
+    let handle = EgressProxyHandle {
         addr,
         audit,
         shutdown_tx: Some(shutdown_tx),
-    })
+    };
+    Ok((handle, server))
 }
 
 fn now_secs() -> u64 {
@@ -929,6 +964,20 @@ mod tests {
     use super::*;
     use crate::isolation::policy::CredentialBinding;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Binds a proxy that may dial loopback and serves it on the test's
+    /// runtime until the returned handle is shut down or dropped.
+    async fn start_egress_proxy_for_test(
+        policy: EgressPolicy,
+        secrets: ProxySecretStore,
+        auth_token: Option<String>,
+    ) -> Result<EgressProxyHandle, String> {
+        let (handle, server) =
+            start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), auth_token, true)
+                .await?;
+        tokio::spawn(server.serve());
+        Ok(handle)
+    }
 
     #[test]
     fn blocks_raw_ips_metadata_ssrf_trailing_dots_and_unlisted_domains() {

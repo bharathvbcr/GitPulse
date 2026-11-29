@@ -2,7 +2,9 @@
 
 use super::model::{AwakeConfig, AwakeSnapshot, RunningAppInfo, SudoersSetupInfo};
 
-async fn run_blocking<T, F>(f: F) -> Result<T, String>
+/// Runs one Keep Awake call on the blocking pool; a JoinError reaches the
+/// caller as its error. Shared by these commands and the tray popover.
+pub(crate) async fn run_blocking<T, F>(f: F) -> Result<T, String>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,

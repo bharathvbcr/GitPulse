@@ -2,7 +2,7 @@
 
 ## SessionIdentity (minted once at spawn, immutable)
 
-`spawn_at_with_hints` mints it, and `register_session` binds it to the session token. It is shared with the isolation lane; the schema is `contracts/session-identity.schema.json`.
+`spawn_at_with_isolation` mints it, and `register_session` binds it to the session token. It is shared with the isolation lane; the schema is `contracts/session-identity.schema.json`.
 
 | Field | Type | Notes |
 | --- | --- | --- |

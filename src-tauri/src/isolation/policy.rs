@@ -833,10 +833,11 @@ pub fn resolve_core_hooks_path(repo_root: &Path, git_common_dir: Option<&Path>) 
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                in_core = trimmed[1..trimmed.len() - 1]
-                    .trim()
-                    .eq_ignore_ascii_case("core");
+            if let Some(section) = trimmed
+                .strip_prefix('[')
+                .and_then(|rest| rest.strip_suffix(']'))
+            {
+                in_core = section.trim().eq_ignore_ascii_case("core");
                 continue;
             }
             if in_core {

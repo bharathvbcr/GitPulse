@@ -723,9 +723,13 @@ fn spawn_egress_proxy_thread(
 ) -> Result<EgressProxyThread, String> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::Builder::new()
-        .name("isolation-egress-proxy".to_owned())
-        .spawn(move || {
+    // One proxy thread per isolated session, supervised so a panic is
+    // recorded in Diagnostics; the proxy's accept loop runs on this thread's
+    // own runtime, never detached.
+    crate::supervisor::spawn_one_of_many(
+        "isolation-egress-proxy",
+        "isolation egress proxy",
+        move || {
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -746,13 +750,18 @@ fn spawn_egress_proxy_thread(
                 )
                 .await
                 {
-                    Ok(handle) => {
+                    Ok((handle, server)) => {
                         let addr = handle.addr.to_string();
                         let _ = ready_tx.send(Ok(addr));
-                        let _ = tokio::task::spawn_blocking(move || {
+                        let stop = tokio::task::spawn_blocking(move || {
                             let _ = stop_rx.recv();
-                        })
-                        .await;
+                        });
+                        // Serves until the session lets the proxy go; a
+                        // listener that fails ends the proxy as before.
+                        tokio::select! {
+                            () = server.serve() => {}
+                            _ = stop => {}
+                        }
                         handle.shutdown();
                     }
                     Err(e) => {
@@ -760,8 +769,9 @@ fn spawn_egress_proxy_thread(
                     }
                 }
             });
-        })
-        .map_err(|e| format!("failed to spawn egress proxy thread: {e}"))?;
+        },
+    )
+    .map_err(|e| format!("failed to spawn egress proxy thread: {e}"))?;
     let addr = ready_rx
         .recv()
         .map_err(|_| "egress proxy thread exited before reporting listen address".to_owned())??;

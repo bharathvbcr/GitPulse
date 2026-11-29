@@ -560,7 +560,7 @@ pub async fn cmd_status_action(
             validate_action(&menu_state(app), &id, repo_path.as_deref())
         })
         .await?;
-        return tauri::async_runtime::spawn_blocking(move || match awake_action {
+        return super::awake::commands::run_blocking(move || match awake_action {
             AwakeAction::StartTimed(secs) => super::awake::global()
                 .start(Some(secs), Some(false), None)
                 .map(|_| ()),
@@ -571,8 +571,7 @@ pub async fn cmd_status_action(
             AwakeAction::End => super::awake::global().end_from_user().map(|_| ()),
             AwakeAction::OpenSettings => Ok(()),
         })
-        .await
-        .map_err(|err| format!("Keep Awake popover task failed: {err}"))?;
+        .await;
     }
     super::on_main_thread(app, move |app| {
         validate_action(&menu_state(app), &id, repo_path.as_deref())?;

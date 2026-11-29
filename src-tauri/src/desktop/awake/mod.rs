@@ -295,10 +295,12 @@ impl AwakeManager {
         inner.monitor_started = true;
         drop(inner);
 
+        // Supervised: a panicking tick is recorded in Diagnostics and the loop,
+        // which rebuilds its sensor from the config on entry, starts again.
         let manager = Arc::clone(self);
-        let spawned = std::thread::Builder::new()
-            .name("waylode-awake-monitor".into())
-            .spawn(move || manager.monitor_loop());
+        let spawned = crate::supervisor::spawn_service("waylode-awake-monitor", move || {
+            Arc::clone(&manager).monitor_loop()
+        });
         if let Err(err) = spawned {
             log::error!(target: "awake", "failed to spawn awake monitor thread: {err}");
             self.lock_inner().monitor_started = false;
