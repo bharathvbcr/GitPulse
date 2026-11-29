@@ -31,7 +31,7 @@
     sections: {
       title: "Sections",
       blurb:
-        "A section that is turned off leaves its view's section bar and its ⌥ chord. Each view's first section is its landing page and stays on.",
+        "A section that is turned off leaves its view's section bar and loses its keyboard shortcut. Each view's first section is its landing page and stays on.",
     },
     background: {
       title: "Background work",

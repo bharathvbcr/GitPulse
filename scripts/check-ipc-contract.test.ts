@@ -379,9 +379,12 @@ describe("annotated but unregistered commands", () => {
     // and cmd_claim_transfer, without its Labs cloud commands. 376 after
     // merging main-dirty-snapshot-3, which adds cmd_mavi_set_mode,
     // cmd_terminal_grant_to_parent and the terminal console/pool commands.
-    // This is the annotated-command count `bun run check:ipc` reports.
     // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
-    expect(found.size).toBe(378);
+    // 382 after merging feat/transparent-logs, which adds
+    // cmd_diagnostic_log_files, cmd_diagnostic_log_forward,
+    // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs.
+    // This is the annotated-command count `bun run check:ipc` reports.
+    expect(found.size).toBe(382);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

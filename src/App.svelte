@@ -213,6 +213,14 @@
   let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
+
+  // The one route to a page of the project's GitHub site: the Help menu and the
+  // Diagnostics modal's "Report an issue" both come through here.
+  const openHelpPage = (path: string) => {
+    void openExternal(`${REPOSITORY_URL}/${path}`).catch((error) => {
+      toastStore.error(`Couldn't open help. ${formatError(error)}`);
+    });
+  };
   let isBranchCleanupOpen = $state(false);
 
   // One latch per overlay: false until the first open, true forever after.
@@ -870,12 +878,6 @@
       (dispose) => track(dispose),
       (error) => diagnostics.warn("boot:window-state", error),
     );
-
-    const openHelpPage = (path: string) => {
-      void openExternal(`${REPOSITORY_URL}/${path}`).catch((error) => {
-        toastStore.error(`Couldn't open help. ${formatError(error)}`);
-      });
-    };
 
     if (isTauri()) {
       let notified = false;
@@ -1740,7 +1742,7 @@
   </svelte:boundary>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
-      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false) }} />
+      <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />
     {/if}
   </svelte:boundary>
   <Splash />
