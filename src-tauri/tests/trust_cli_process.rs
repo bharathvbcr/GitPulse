@@ -16,6 +16,9 @@ use waylode_lib::procguard::LockedSpawn;
 fn mcp(args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_waylode-mcp"));
     command.args(args).stdin(Stdio::null());
+    // The binary logs into a directory this call owns, never the user's real log.
+    let log_dir = tempfile::tempdir().unwrap();
+    command.env(waylode_lib::logging::LOG_DIR_ENV, log_dir.path());
     // The agent session running these tests must not decide their outcome, and
     // `trust` now refuses every form under any agent marker, `--yes` included.
     for name in waylode_lib::agent_env::AGENT_MARKERS {

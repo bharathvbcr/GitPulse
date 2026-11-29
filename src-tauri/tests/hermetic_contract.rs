@@ -298,6 +298,14 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "ADV_W4B_PROBE_GIT",
         "adversarial-suite parameter, set by the parent test for its child",
     ),
+    (
+        "APPIMAGE",
+        "set by the Linux AppImage runtime; read-only install marker, no state location",
+    ),
+    (
+        "COMPUTERNAME",
+        "set by Windows; read-only host name for the alert scanner's local-host check, no state location",
+    ),
 ];
 
 /// Every `const NAME: &str = "literal"` under `src`, by name. A name may be
@@ -897,22 +905,29 @@ fn the_hermetic_home_pins_git_maintenance_for_the_applications_own_git() {
 
 /// A test that points `GIT_CONFIG_GLOBAL` at a config of its own (`/dev/null`,
 /// an empty file) drops the hermetic config and with it the maintenance pin.
-/// Every file that assigns the variable goes through the helper.
+/// Every file that assigns the variable goes through the helper, except the
+/// production files below.
 #[test]
 fn every_test_that_assigns_git_config_global_goes_through_the_pinning_helper() {
     let mut files = Vec::new();
     rust_files(&manifest("src"), &mut files);
     rust_files(&manifest("tests"), &mut files);
     let mut offenders = Vec::new();
+    let mut exempt_seen = Vec::new();
     for file in files {
         if file.ends_with("test_support/env.rs") || file.ends_with("tests/hermetic_contract.rs") {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
-        if assigns_git_config_global(&text)
-            && !text.contains("pinned_git_config")
-            && !text.contains("write_git_config")
+        if !assigns_git_config_global(&text) {
+            continue;
+        }
+        if let Some((rel, _)) = PRODUCTION_GIT_CONFIG_ISOLATION
+            .iter()
+            .find(|(rel, _)| file.ends_with(rel))
         {
+            exempt_seen.push(*rel);
+        } else if !text.contains("pinned_git_config") && !text.contains("write_git_config") {
             offenders.push(file.display().to_string());
         }
     }
@@ -920,7 +935,25 @@ fn every_test_that_assigns_git_config_global_goes_through_the_pinning_helper() {
         offenders.is_empty(),
         "these files assign GIT_CONFIG_GLOBAL without pinned_git_config()/write_git_config(): {offenders:?}"
     );
+    let stale: Vec<&str> = PRODUCTION_GIT_CONFIG_ISOLATION
+        .iter()
+        .map(|(rel, _)| *rel)
+        .filter(|rel| !exempt_seen.contains(rel))
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "PRODUCTION_GIT_CONFIG_ISOLATION lists files that no longer assign GIT_CONFIG_GLOBAL: {stale:?}"
+    );
 }
+
+/// Production files that must assign `GIT_CONFIG_GLOBAL` themselves. The pin is a
+/// test-owned config; a shipped command that isolates git from the user's
+/// configuration points it at the null device, and pointing it at a maintenance
+/// pin would load a config the user never wrote.
+const PRODUCTION_GIT_CONFIG_ISOLATION: &[(&str, &str)] = &[(
+    "src/updates/mod.rs",
+    "build_isolated_git_command_in nulls the user's global git config for the update check's ls-remote",
+)];
 
 /// Whether the text assigns `GIT_CONFIG_GLOBAL` (as an `.env(..)`, `.set(..)` or
 /// `set_var(..)` argument, possibly broken onto the next line by rustfmt), as

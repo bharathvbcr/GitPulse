@@ -87,9 +87,10 @@ fn record_path(root: &Path, folder: &Path) -> PathBuf {
 pub struct Places {
     pub home: Option<PathBuf>,
     /// Canonical temporary and world-shared roots: `/tmp`, `/private/tmp`,
-    /// `/var/folders`, `$TMPDIR` and `std::env::temp_dir()`, plus per platform
-    /// `/var/tmp`, `/dev/shm` and `/run/user` (Linux) or `/Users/Shared`
-    /// (macOS). A folder inside one, or above one, is refused.
+    /// `/var/folders` and `std::env::temp_dir()` (which is `$TMPDIR` where that
+    /// is set), plus per platform `/var/tmp`, `/dev/shm` and `/run/user`
+    /// (Linux) or `/Users/Shared` (macOS). A folder inside one, or above one,
+    /// is refused.
     pub temporary: Vec<PathBuf>,
     /// Places where what lands came from elsewhere (the Trash, the downloads
     /// folder), each with the words that name it. A folder inside one is refused.
@@ -170,9 +171,6 @@ impl Places {
         .map(|p| canon(PathBuf::from(p)))
         .collect();
         temporary.push(canon(std::env::temp_dir()));
-        if let Some(tmpdir) = std::env::var_os("TMPDIR") {
-            temporary.push(canon(PathBuf::from(tmpdir)));
-        }
         #[cfg_attr(target_os = "macos", allow(unused_mut))]
         let mut sources = Vec::new();
         #[cfg_attr(target_os = "macos", allow(unused_mut))]

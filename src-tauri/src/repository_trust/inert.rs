@@ -588,7 +588,7 @@ pub(crate) fn allowed(
             // not a plain boolean word is read by Git as the program to run.
             "fsmonitor" => match value.map(str::to_ascii_lowercase).as_deref() {
                 None | Some("true" | "false" | "yes" | "no" | "on" | "off") => Ok(()),
-                Some(_) => no("core.fsmonitor names a program, not a boolean"),
+                Some(_) => no("the fsmonitor setting names a program, not a boolean"),
             },
             _ => fail(),
         },
@@ -861,7 +861,10 @@ mod tests {
             .args(["init", "-q"])
             .arg(dir.path())
             .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                crate::test_support::env::hermetic::pinned_git_config(),
+            )
             .status_locked()
             .unwrap();
         assert!(status.success());
