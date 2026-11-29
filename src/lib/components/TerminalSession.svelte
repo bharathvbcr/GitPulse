@@ -3187,15 +3187,16 @@
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
       {#if warning}
-        <!-- Compact like the find bar: capped at max-w-md and anchored to the corner, a long
-             message wraps to three lines rather than running the grid's whole width. -->
-        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-md">
-          <span class="flex-1 min-w-0 line-clamp-3 break-words" title={warning}>{warning}</span>
+        <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
+             to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
+             minimum width, so a narrow pane never clips it. -->
+        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span class="flex-1 min-w-0 line-clamp-3 [overflow-wrap:anywhere]" title={warning}>{warning}</span>
           <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
         </div>
       {/if}
       {#if slowInput}
-        <div role="status" class="gp-card text-meta text-warn px-3 py-1 truncate bg-surface shadow-lg max-w-full" title={slowInput}>{slowInput}</div>
+        <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
       {/if}
       {#if findOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->

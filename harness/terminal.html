@@ -69,6 +69,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        * it. These are logged there as the two resizes they are. A session this
        * page has not sized yet has the size of the first one attached.
        */
+      /** The OS opener refuses every URL, so a click on a link ends in a warning. */
+      let openerFails = false;
+      /** `cmd_terminal_write` waits for `heldWrites` to be released instead of answering. */
+      let writesHang = false;
+      const heldWrites = [];
       const livePty = new Map();
       let livePtyDefault = null;
       /** Attach-time resizes the modelled host performed: `{ id, from, to }`. */
@@ -98,7 +103,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       mockIPC((cmd, args) => {
         switch (cmd) {
           case "cmd_resolve_repo": return { path: args.repoPath, name: args.repoPath.split("/").pop(), is_bare: false };
-          case "plugin:opener|open_url": opened.push(args.url ?? args.path); return null;
+          case "plugin:opener|open_url": if (openerFails) throw new Error("the opener refused"); opened.push(args.url ?? args.path); return null;
           case "cmd_browser_open": case "cmd_browser_set_bounds": case "cmd_browser_set_visible":
           case "cmd_browser_navigate": case "cmd_browser_go": case "cmd_browser_close":
             browserCalls.push({ cmd, args }); return null;
@@ -148,6 +153,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return [];
           case "cmd_save_export": return args.fileName;
           case "cmd_terminal_write":
+            // A host that has not answered a send: typing queues behind it.
+            if (writesHang) return new Promise((resolve) => heldWrites.push(resolve));
             report.writes++;
             lastWriteId = args.sessionId;
             if (new TextEncoder().encode(args.data).length > 65536) throw new Error("PTY input limit");
@@ -2090,6 +2097,55 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const form = visible('input[aria-label="Terminal tab name"]')[0];
           check(`opening tab options leaves the grid and the PTY alone (${form ? "opened" : "not opened"}; resizes ${JSON.stringify(since(mark))})`, () => Boolean(form) && form.closest("[data-terminal-overlay]") !== null && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
           await dockMenu("dock-menu-tab-options"); await wait(250);
+        });
+
+        // The two notes that float over the grid's corner are cards, not rows: short,
+        // anchored there, never wider than the grid's own box and never the grid's width.
+        await section(async (check) => {
+          tabs()[0].click(); await wait(300);
+          const toggle = button("Toggle narrow layout");
+          const isNarrow = () => boxOf(shownPanels()[0]).clientWidth < 600;
+          const layout = async (narrow) => { if (isNarrow() !== narrow) { toggle.click(); await wait(700); } };
+          await layout(false);
+          const mark = resizeLog.length;
+          interfaceStore.setTerminalFontSize(13); await wait(500);
+          const sid = resizeLog[mark]?.id;
+          interfaceStore.setTerminalFontSize(12); await wait(500);
+          if (!sid) throw new Error("no session was told the font change");
+          const panel = () => shownPanels()[0];
+          const overlayOf = () => visible("[data-terminal-overlays]")[0];
+          const MAX_CARD = 448 + 1;
+          const within = (el) => { const o = overlayOf().getBoundingClientRect(), r = el.getBoundingClientRect(); return r.left >= o.left - 1 && r.right <= o.right + 1; };
+          const geometry = (el) => JSON.stringify({ card: Math.round(el.getBoundingClientRect().width), left: Math.round(el.getBoundingClientRect().left), overlay: Math.round(overlayOf().getBoundingClientRect().width), overlayLeft: Math.round(overlayOf().getBoundingClientRect().left) });
+          const LONG = "https://example.com/" + "x".repeat(110);
+          await output(sid, `\r\n${LONG}\r\n`); await wait(300);
+          openerFails = true;
+          await clickLink(LONG.slice(0, 40), 10); await wait(400);
+          const warning = () => visible("[data-terminal-warning]")[0];
+          check("a link that cannot be opened is reported in a card over the grid", () => Boolean(warning()) && warning().closest("[data-terminal-overlays]") !== null, () => String(openerFails));
+          check(`the warning card is compact in a wide pane, not the grid's width (${warning() ? geometry(warning()) : "none"})`, () => warning().getBoundingClientRect().width <= MAX_CARD);
+          await layout(true);
+          check(`the warning card with an unbreakable URL stays inside a narrow pane (${warning() ? geometry(warning()) : "none"})`, () => Boolean(warning()) && within(warning()));
+          check("and wraps to at most three lines instead of one long line", () => warning().querySelector("span").getBoundingClientRect().height <= 3 * 24);
+          openerFails = false;
+          warning().querySelector("button").click(); await wait(200);
+          check("dismissing it removes the card", () => !warning());
+          // A host that has not answered a send for five seconds.
+          writesHang = true;
+          const helper = visible("textarea.xterm-helper-textarea")[0];
+          helper.focus();
+          helper.dispatchEvent(new KeyboardEvent("keydown", { key: "∫", code: "KeyB", keyCode: 66, altKey: true, bubbles: true, cancelable: true }));
+          const slow = () => visible("[data-terminal-overlays] [role=\"status\"]").find((el) => el.textContent.includes("responding slowly"));
+          const slowDeadline = performance.now() + 9000;
+          while (performance.now() < slowDeadline && !slow()) await wait(100);
+          check(`the stalled-input note is compact and stays inside a narrow pane (${slow() ? geometry(slow()) : "none"})`, () => Boolean(slow()) && within(slow()) && slow().getBoundingClientRect().width <= MAX_CARD);
+          check("the stalled-input note shows its whole text in a narrow pane instead of truncating it", () => slow().scrollWidth <= slow().clientWidth + 1 && slow().scrollHeight <= slow().clientHeight + 1, () => JSON.stringify({ sw: slow().scrollWidth, cw: slow().clientWidth, sh: slow().scrollHeight, ch: slow().clientHeight }));
+          await layout(false);
+          check(`the stalled-input note is no wider than a card in a wide pane, not the grid's width (${slow() ? geometry(slow()) : "none"})`, () => Boolean(slow()) && slow().getBoundingClientRect().width <= MAX_CARD);
+          writesHang = false;
+          for (const release of heldWrites.splice(0)) release(null);
+          await wait(500);
+          check("the note retracts once the host answers", () => !slow());
         });
 
         await section(async (check) => {
