@@ -1,12 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
+import { IpcError } from "../ipc/invoke";
 import { createSessionBook } from "./sessionBook";
 import type { RepoSession } from "./storeTypes";
 import { createWatchCoordinator, type WatchCoordinatorDeps } from "./watchCoordinator";
+import { WATCH_NOT_TRUSTED } from "./watchState";
 
-function harness(scope?: () => "narrow" | "whole") {
+function harness(scope?: () => "narrow" | "whole", refuse?: unknown) {
   const calls: [string, Record<string, unknown>][] = [];
   const invoke = vi.fn(async (command: string, args?: Record<string, unknown>) => {
     calls.push([command, args ?? {}]);
+    if (refuse !== undefined && command === "cmd_watch_repo") throw refuse;
     return undefined;
   });
   const sessions: Record<string, RepoSession> = {};
@@ -80,5 +83,28 @@ describe("reassertWatches", () => {
     const h = harness(() => "whole");
     await h.coordinator.reassertWatches();
     expect(h.watchCalls()).toEqual([]);
+  });
+});
+
+// A watch the backend refuses must show as a tab that is not watched, with the
+// reason, and never as one that is: the poll compensates only for a state it
+// can see. The refusal's own sentence points at the app the person is in.
+describe("a watch refused for want of trust", () => {
+  it("is a visible not-watching state that says why, from the refusal's kind", async () => {
+    const refusal = new IpcError("repository_trust_required", "REPOSITORY_TRUST_REQUIRED: Open /r/a in Waylode and trust it", { path: "/r/a" });
+    const h = harness(undefined, refusal);
+    await expect(h.coordinator.watch("/r/a")).resolves.toEqual({ status: "degraded", reason: WATCH_NOT_TRUSTED });
+  });
+
+  it("keeps any other failure's own reason", async () => {
+    const h = harness(undefined, new Error("the watch table is full"));
+    await expect(h.coordinator.watch("/r/a")).resolves.toEqual({ status: "degraded", reason: "the watch table is full" });
+  });
+
+  it("does not read the message: the same words under another kind are an ordinary failure", async () => {
+    const h = harness(undefined, new IpcError("unclassified", "REPOSITORY_TRUST_REQUIRED: Open /r/a"));
+    const state = await h.coordinator.watch("/r/a");
+    expect(state.status).toBe("degraded");
+    expect(state.reason).not.toBe(WATCH_NOT_TRUSTED);
   });
 });

@@ -1752,6 +1752,9 @@ pub struct GrantList {
     /// Records that are named like approvals but could not be read, so they
     /// authorize nothing and cannot be shown.
     pub unreadable: u32,
+    /// How many of [`Self::unreadable`] are trusted-folder records, for a
+    /// listing that shows folders alone.
+    pub unreadable_folders: u32,
 }
 
 /// Lists the persisted approvals. Read only: it takes no lock and writes
@@ -1847,6 +1850,7 @@ fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
     list.folders = folders;
     list.always_ask = asks;
     list.unreadable += unreadable_folders + unreadable_asks;
+    list.unreadable_folders = unreadable_folders;
     Ok(list)
 }
 
@@ -3465,6 +3469,17 @@ mod tests {
     #[test]
     fn watcher_cannot_start_before_trust_and_can_stop_after_revocation() {
         let repo = fixture();
+        // A plain repository is inert and is watched without an approval (see
+        // `admission_tests`); this one names a program, so only a grant admits it.
+        {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(repo.path().join(".git/config"))
+                .unwrap()
+                .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+                .unwrap();
+        }
         let path = repo.path().to_str().unwrap();
         let state = crate::watcher::WatcherState::default();
         assert!(

@@ -110,6 +110,25 @@ fn a_repository_that_names_a_program_is_not_inert_and_says_which_key() {
     refused_with_required(require(repo.path()));
 }
 
+/// A watch only reads, so it takes the Git-read admission: an inert repository
+/// can be watched with no approval, and one that names a program still cannot.
+#[test]
+fn the_file_watch_runs_on_an_inert_repository_and_not_on_a_refused_one() {
+    let state = crate::watcher::WatcherState::default();
+
+    let inert = repo();
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+    crate::watcher::start_watch_inner(&state, text(inert.path()), |_| {})
+        .expect("an inert repository is watched with nothing asked");
+    crate::watcher::unwatch(&state, text(inert.path())).unwrap();
+
+    let hooked = repo();
+    name_a_program(hooked.path());
+    let error = crate::watcher::start_watch_inner(&state, text(hooked.path()), |_| {})
+        .expect_err("a repository that names a program is not watched without an approval");
+    assert!(refused(error.message()), "{}", error.message());
+}
+
 #[test]
 fn a_config_edited_between_two_admissions_changes_the_second() {
     let repo = repo();
