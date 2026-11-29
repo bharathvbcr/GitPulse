@@ -1,4 +1,5 @@
 import { isViewTab, type ViewTab } from "../repos/persist";
+import { viewDisabled } from "../features/clamp";
 import { VIEW_NAV, type ViewNavItem } from "./viewNav";
 
 /**
@@ -56,7 +57,10 @@ export function isViewVisible(
   id: ViewTab,
   hidden: readonly ViewTab[],
   context: ViewVisibilityContext,
+  disabled: readonly string[] = [],
 ): boolean {
+  // Turned off is not hidden: no pin brings a disabled view back.
+  if (viewDisabled(id, disabled)) return false;
   if (pinnedVisibleReason(id, context)) return true;
   return !hidden.includes(id);
 }
@@ -66,6 +70,7 @@ export function visibleViewNav(
   hidden: readonly ViewTab[],
   context: ViewVisibilityContext,
   items: readonly ViewNavItem[] = VIEW_NAV,
+  disabled: readonly string[] = [],
 ): ViewNavItem[] {
-  return items.filter((item) => isViewVisible(item.id, hidden, context));
+  return items.filter((item) => isViewVisible(item.id, hidden, context, disabled));
 }

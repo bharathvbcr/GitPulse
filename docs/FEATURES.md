@@ -179,7 +179,7 @@ Jump straight to the six shipped `main` capabilities that distinguish Waylode ac
 - 3 brand logo styles (*Way-Arc*, *Folded Ribbon*, *Lode Compass*) and 4 brand logo palettes (*Cobalt*, *Lodestar*, *Oxblood*, *Gilded*).
 - 11 macOS wallpapers plus your own image, glass appearance, and opt-in wallpaper motion.
 - **Command palette** with 8 modes (`>` `/` `%` `#` `@` `:` `::` `?`) opened with `⌘K`.
-- 9 settings sections with search, and a status bar that is full, minimal or hidden.
+- 11 settings sections with search (including **Features**, which turns views, sections and background work off, closing every door to them), and a status bar that is full, minimal or hidden.
 - **9-step Interactive Walkthrough** (**Help → Guided Walkthrough…** or **Settings → Appearance → Guided walkthrough**): opens on first launch with clickable chapter pills (*Welcome*, *Repository & Trust*, *Five Views & 11 Lenses*, *Workspace — Fleet/Agents/Terminal Dock*, *Shared Task Board*, *Connect Agents & Optional Tools*, *Privacy & Permissions*, *Command Palette & Power Tips*, *Ready Checklist*), live spotlight targets, `gitpulse.product-tour.v1` persistence, and **Help → Set Up Optional Tools**. See [Onboarding & permissions](ONBOARDING.md).
 
 ## 13. Platform

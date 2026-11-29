@@ -62,6 +62,8 @@
   import { activeSectionFor } from "./lib/views/viewRegistry";
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
+  import { featureStore } from "./lib/features/featureStore";
+  import { sectionDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -844,7 +846,7 @@
           meta: e.metaKey,
           shift: e.shiftKey,
           code: e.code,
-        });
+        }, $featureStore.disabled);
         if (section) {
           e.preventDefault();
           interfaceStore.setGlobalSurface("repository");
@@ -1129,12 +1131,25 @@
     // GitHub Dependabot / code scanning at repository open. Detached from
     // boot the same way as the release check: a slow `gh api` must not delay
     // workspace restore. Preference off means no request at all.
+    //
+    // The scan belongs to Insights → Health, so it also needs that section on
+    // (Settings → Features). It waits for Rust's answer so a stale last-known
+    // copy cannot start a request the user turned off.
+    void featureStore.load();
+    const githubScanWanted = () => {
+      const features = get(featureStore);
+      return (
+        get(interfaceStore).autoScanGithubAlerts &&
+        (features.loaded || features.error !== null) &&
+        !sectionDisabled("insights", "health", features.disabled)
+      );
+    };
     let githubScanPath = "";
     const notifiedGithub = new Map<string, string>();
     const scanGithubAlerts = (path: string) => {
       void maybeNotifyGithubAlerts({
         repoPath: path,
-        enabled: get(interfaceStore).autoScanGithubAlerts,
+        enabled: githubScanWanted(),
         load: loadGithubAlerts,
         notified: notifiedGithub,
         notify: (_snapshot, message) => {
@@ -1160,17 +1175,17 @@
     );
     // Turning the setting on for a repository that is already open has to
     // scan too: repoStore will not fire again until the path changes.
-    let githubAlertsEnabled = get(interfaceStore).autoScanGithubAlerts;
-    track(
-      interfaceStore.subscribe((prefs) => {
-        const enabled = prefs.autoScanGithubAlerts;
-        const turnedOn = enabled && !githubAlertsEnabled;
-        githubAlertsEnabled = enabled;
-        if (!turnedOn) return;
-        const path = get(repoStore).currentPath;
-        if (path) scanGithubAlerts(path);
-      }),
-    );
+    let githubAlertsEnabled = githubScanWanted();
+    const reconsiderGithubScan = () => {
+      const enabled = githubScanWanted();
+      const turnedOn = enabled && !githubAlertsEnabled;
+      githubAlertsEnabled = enabled;
+      if (!turnedOn) return;
+      const path = get(repoStore).currentPath;
+      if (path) scanGithubAlerts(path);
+    };
+    track(interfaceStore.subscribe(reconsiderGithubScan));
+    track(featureStore.subscribe(reconsiderGithubScan));
 
     // Opt-in release check. `maybeNotifyUpdate` makes no request at all while
     // the preference is off, so the default build never contacts the network

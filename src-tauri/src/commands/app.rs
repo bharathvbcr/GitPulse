@@ -597,6 +597,25 @@ pub async fn cmd_review_gate_save(repo_path: String, enabled: bool) -> Result<()
     .await
 }
 
+/// The features turned off in Settings → Features (`tools.json` `features`).
+#[tauri::command(async)]
+pub async fn cmd_features() -> Result<crate::tool_config::FeaturesView, IpcError> {
+    off_thread(move || Ok(crate::tool_config::features_view())).await
+}
+
+/// Replaces the list of turned-off features. Refused while the stored block is
+/// unreadable, and for an id that fails the shape or bounds.
+#[tauri::command(async)]
+pub async fn cmd_features_save(
+    disabled: Vec<String>,
+) -> Result<crate::tool_config::FeaturesView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_features(disabled).map_err(CommandError::from)?;
+        Ok(crate::tool_config::features_view())
+    })
+    .await
+}
+
 /// Reports which terminal sessions the user can actually see.
 ///
 /// Plural because a split terminal shows two at once. Only the renderer knows

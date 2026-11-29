@@ -382,7 +382,9 @@ describe("annotated but unregistered commands", () => {
     // 377 with cmd_terminal_local_hostnames (this machine's names for the
     // terminal's OSC 7 host check, spec 004 T-04).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(377);
+    // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
+    // 379 with both that and cmd_terminal_local_hostnames above.
+    expect(found.size).toBe(379);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

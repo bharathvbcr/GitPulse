@@ -335,6 +335,24 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "tabs nav navigation hide show work history files health insights fleet",
   },
   {
+    id: "features-views",
+    section: "features",
+    label: "Turn views off",
+    keywords: "disable enable turn off mavi code history insights feature enablement doors palette menu shortcut",
+  },
+  {
+    id: "features-sections",
+    section: "features",
+    label: "Turn sections off",
+    keywords: "disable enable turn off remote tasks map diff coverage health storage section lens chord",
+  },
+  {
+    id: "features-background",
+    section: "features",
+    label: "Turn background work off",
+    keywords: "disable stop ci watch verification sweep code map live refresh devmap polling gh github actions background worker",
+  },
+  {
     id: "graph-width",
     section: "graph",
     label: "Graph width",

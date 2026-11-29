@@ -972,6 +972,11 @@ export type LiveRefreshDecision =
    */
   | "skip_deferred"
   /**
+   * The person turned off live index refresh in Settings → Features and this
+   * was a watcher tick. Nothing was examined or built; settle it as a skip.
+   */
+  | "skip_disabled"
+  /**
    * A build was started on a background thread and the call did not wait for
    * it. The next ask for the repository collects its outcome (a `refresh`
    * carrying the build); until then every ask answers `skip_building`.

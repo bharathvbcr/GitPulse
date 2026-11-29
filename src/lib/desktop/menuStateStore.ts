@@ -6,6 +6,7 @@ import { updateCheckInFlight } from "../updates/updateCheck";
 import { diagnostics } from "../diagnostics/diagnostics";
 import { sessionActivity, type SessionActivity } from "../terminal/sessionActivity";
 import { terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
+import { featureStore } from "../features/featureStore";
 import { buildMenuState, projectMenuAgentState, type MenuState } from "./menuState";
 import { fallbackMenuState, sendableMenuState } from "./menuContract";
 import { expandedStacks } from "../repos/stackState";
@@ -44,6 +45,7 @@ function computeMenuState(
   records: readonly TerminalSessionRecord[],
   board: BoardAgents,
   inboxThreads: readonly AgentInboxThread[],
+  disabledFeatures: readonly string[],
 ): MenuState {
   const agentProjection = projectMenuAgentState(
     sessions,
@@ -66,6 +68,7 @@ function computeMenuState(
     agentProjection.agentsWaiting,
     repoStore.jumpStopCount(),
     agentProjection,
+    disabledFeatures,
   );
   const { state, problem } = sendableMenuState(built);
   if (problem !== null && !reported.has(problem)) {
@@ -123,10 +126,11 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
   let queuedInboxForce = false;
   let disposed = false;
   let started = false;
+  let disabledFeatures: readonly string[] = get(featureStore).disabled;
 
   const publish = () => {
     if (!started || disposed) return;
-    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads));
+    set(computeMenuState(repo, prefs, theme, activity, pending, checking, sessions, records, board, inboxThreads, disabledFeatures));
   };
 
   const refreshInbox = async (force: boolean) => {
@@ -213,6 +217,7 @@ export const nativeMenuState = readable<MenuState>(INITIAL_MENU_STATE, (set) => 
     updateCheckInFlight.subscribe((value) => { checking = value; publish(); }),
     sessionActivity.subscribe((value) => { sessions = value; publish(); }),
     terminalSessions.subscribe((value) => { records = value; publish(); }),
+    featureStore.subscribe(({ disabled }) => { disabledFeatures = disabled; publish(); }),
     expandedStacks.subscribe(() => publish()),
     collapsedInactiveGroups.subscribe(() => publish()),
     explicitlyExpandedGroups.subscribe(() => publish()),

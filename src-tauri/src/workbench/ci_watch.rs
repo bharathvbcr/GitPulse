@@ -292,10 +292,20 @@ pub(crate) struct Watcher {
     dropped_seen: u64,
     /// Whether the watch set was cut off by the page bound, as of the last sweep.
     watch_capped: bool,
+    /// What Diagnostics was last told (`None` until the first report), so a
+    /// health that has not changed is not re-recorded on every wake: each
+    /// `note_degraded` logs an error and counts one more failure.
+    reported: Option<Option<String>>,
 }
 
 /// The subsystem name Diagnostics lists while CI cannot be read.
 const SUBSYSTEM: &str = "ci-watch";
+
+/// The feature id Settings → Features turns this watcher off by.
+const FEATURE_ID: &str = "bg:ci-watch";
+
+/// Diagnostics' reason while the watcher is turned off.
+const TURNED_OFF: &str = "turned off in Settings → Features; CI results are not being watched";
 
 impl Watcher {
     /// Why CI results cannot currently be trusted to arrive, or `None`. A
@@ -323,12 +333,53 @@ impl Watcher {
         ))
     }
 
-    /// Hands [`Self::fault`] to Diagnostics.
-    fn report_health(&self) {
-        match self.fault() {
-            Some(reason) => crate::supervisor::note_degraded(SUBSYSTEM, &reason),
+    /// What Diagnostics lists for the watcher: that the person turned it off,
+    /// which is neither healthy nor a fault of CI, or else [`Self::fault`].
+    pub(crate) fn health(&self, enabled: bool) -> Option<String> {
+        if enabled {
+            self.fault()
+        } else {
+            Some(TURNED_OFF.into())
+        }
+    }
+
+    /// Hands [`Self::health`] to Diagnostics when it changed since the last report.
+    fn report_health(&mut self, enabled: bool) {
+        let health = self.health(enabled);
+        if self.reported.as_ref() == Some(&health) {
+            return;
+        }
+        match &health {
+            Some(reason) => crate::supervisor::note_degraded(SUBSYSTEM, reason),
             None => crate::supervisor::note_recovered(SUBSYSTEM),
         }
+        self.reported = Some(health);
+    }
+
+    /// One wake of the loop, without the sleep: a sweep when the watcher is on
+    /// and a profile is open, and a health report either way. Reporting only
+    /// beside an open profile left "turned off" listed in Diagnostics after
+    /// the watcher was turned back on while no profile could be opened.
+    pub(crate) fn tick(
+        &mut self,
+        enabled: bool,
+        store: Option<&Store>,
+        backend: &dyn Backend,
+    ) -> Option<Report> {
+        let report = store.and_then(|open| self.sweep_if_enabled(enabled, open, backend));
+        self.report_health(enabled);
+        report
+    }
+
+    /// [`Self::sweep`] unless the person turned the watcher off, in which
+    /// case no repository is asked and `gh` is never run.
+    pub(crate) fn sweep_if_enabled(
+        &mut self,
+        enabled: bool,
+        store: &Store,
+        backend: &dyn Backend,
+    ) -> Option<Report> {
+        enabled.then(|| self.sweep(store, backend))
     }
 
     /// One pass: find what to watch, ask the repositories that are due, and act
@@ -1008,12 +1059,11 @@ pub(crate) fn install(host: WorkbenchState) {
         // `gh`, and the board's reads must not queue behind that.
         let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
-            if let Some(open) = watcher_store(&host, &mut held) {
-                let report = watcher.sweep(open, &backend);
-                watcher.report_health();
-                if report != Report::default() {
-                    log::info!(target: "workbench", "ci watch: {report:?}");
-                }
+            let enabled = crate::tool_config::feature_enabled(FEATURE_ID);
+            let open = watcher_store(&host, &mut held);
+            let report = watcher.tick(enabled, open, &backend);
+            if let Some(report) = report.filter(|report| *report != Report::default()) {
+                log::info!(target: "workbench", "ci watch: {report:?}");
             }
             std::thread::sleep(SWEEP_PERIOD);
         }

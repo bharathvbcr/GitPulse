@@ -19,6 +19,7 @@
     Palette,
     PanelsTopLeft,
     Eye,
+    ToggleRight,
     GitBranch,
     FileCode,
     FlaskConical,
@@ -84,6 +85,7 @@
   import SettingToggle from "./SettingToggle.svelte";
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
+  import FeatureSettings from "./FeatureSettings.svelte";
   import PermissionsSettings from "./PermissionsSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
   import ManviConnection from "./ManviConnection.svelte";
@@ -577,6 +579,7 @@
     appearance: Palette,
     layout: PanelsTopLeft,
     views: Eye,
+    features: ToggleRight,
     graph: GitBranch,
     diff: FileCode,
     analysis: FlaskConical,
@@ -1028,6 +1031,18 @@
                     >
                       Show all
                     </button>
+                  </div>
+                </div>
+              {:else if entry.id === "features"}
+                <div class="flex flex-col gap-4">
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
+                    <FeatureSettings group="views" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
+                    <FeatureSettings group="sections" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
+                    <FeatureSettings group="background" />
                   </div>
                 </div>
               {:else if entry.id === "graph"}

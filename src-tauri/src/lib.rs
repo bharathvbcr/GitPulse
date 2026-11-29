@@ -878,6 +878,8 @@ pub fn run() {
             cmd_attempt_review,
             cmd_attempt_review_record,
             cmd_review_gate_save,
+            cmd_features,
+            cmd_features_save,
             cmd_verify_status_enabled,
             cmd_verify_status_save,
             cmd_verify_status_post,

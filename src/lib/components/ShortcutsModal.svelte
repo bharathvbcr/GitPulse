@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
+  import { featureStore } from "../features/featureStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -64,8 +65,8 @@
         // views ("Files, Graph, Diff, Resolve, Blame, Stack, GitHub, Coverage,
         // Health") for months after the app consolidated to four — from the
         // one screen whose entire job is to be right about this.
-        ...viewShortcutRows(os),
-        ...sectionShortcutRows(),
+        ...viewShortcutRows(os, $featureStore.disabled),
+        ...sectionShortcutRows($featureStore.disabled),
         { keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" },
         { keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" },
         { keys: ["Ctrl", "`"], description: "Toggle the dock" },

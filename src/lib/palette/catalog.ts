@@ -6,6 +6,8 @@ import { interfaceStore } from "../stores/interfaceStore";
 import { askText } from "../stores/modalStore";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { VIEW_REGISTRY, describeDestination } from "../views/viewRegistry";
+import { featureReasonForItem } from "../features/clamp";
+import { disabledFeatures } from "../features/featureStore";
 import { openSuspectsFor } from "../codeintel/openSuspects";
 import { setEditorLens, showExplorerRail } from "../files/explorerLens";
 import { requestTreeReveal } from "../files/revealRequests";
@@ -53,6 +55,19 @@ const MERGED_COMMAND_WORDS: Readonly<Record<string, string>> = {
   "insights:health": "npm vulnerabilities updates outdated audit advisories packages scan working tree secrets",
 };
 const dispatch = (event: string) => { window.dispatchEvent(new CustomEvent(event)); };
+
+/**
+ * Items for views and sections turned off in Settings → Features stay listed
+ * with the reason, as every other unavailable command does.
+ */
+function withFeatureReasons(items: PaletteItem[]): PaletteItem[] {
+  const disabled = disabledFeatures();
+  if (disabled.length === 0) return items;
+  return items.map((item) => {
+    const reason = featureReasonForItem(item.id, disabled);
+    return reason ? { ...item, disabledReason: reason } : item;
+  });
+}
 
 export function repoUnavailable(state: RepoState): string | undefined {
   return !state.currentPath ? "Open a repository first." : state.isLoading ? "Wait for the repository to finish loading." : undefined;
@@ -274,7 +289,7 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
       setEditorLens("blame");
     } },
   ];
-  return [
+  return withFeatureReasons([
     { id: "open_repo", label: "Open repository…", description: "Choose a local Git repository", category: "Repositories", icon: FolderOpen, shortcut: "⌘T", closeBefore: true, action: () => repoStore.pickAndOpenRepo() },
     { id: "clone_repo", label: "Clone repository…", description: "Clone a remote repository to a local folder", category: "Repositories", icon: Download, closeBefore: true, disabledReason: host.onClone ? undefined : "Cloning is unavailable in this window.", action: () => host.onClone?.() },
     { id: "tasks", label: "Open Tasks — global and workspace Kanban boards", category: "Workspace", icon: LayoutGrid, action: () => interfaceStore.setGlobalSurface("tasks") },
@@ -408,13 +423,13 @@ export function buildCommands(state: RepoState, changeMode: (mode: PaletteMode) 
     { id: "permissions", label: "Open Privacy & Permissions", description: "Inspect system privacy access, signing identity, and trusted repositories", keywords: "privacy permissions macos signing translocation trusted repositories settings", category: "Settings", icon: Lock, closeBefore: true, action: () => { window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section: "permissions" } })); } },
     { id: "mcp_setup", label: "Connect an agent (MCP 2.0 / Agent Plugins)", category: "Settings", icon: Plug, closeBefore: true, action: () => dispatch("gitpulse:settings") },
     { id: "optional_tools_setup", label: "Set up optional tools (code map and Manvi)", category: "Settings", icon: Wrench, closeBefore: true, action: () => openSetupWizard("devmap", "explain") },
-  ];
+  ]);
 }
 
 export function helpCommands(changeMode: (mode: PaletteMode) => void): PaletteItem[] {
   return [
     ...PALETTE_MODES.filter(entry => entry.mode !== "help").map(entry => ({ id: `help_${entry.mode}`, label: `Type ${entry.prefix} to search ${entry.label.toLowerCase()}`, description: entry.hint, category: "Search modes", icon: Search, keepOpen: true, action: () => changeMode(entry.mode) })),
     { id: "help_shortcuts", label: "View all keyboard shortcuts", category: "Help", icon: Keyboard, closeBefore: true, action: () => dispatch("gitpulse:shortcuts") },
-    { id: "help_map_docs", label: "Open Map for docs search, doc graph, and cross-repository link candidates", category: "Help", icon: FileCode, disabledReason: repoUnavailable(get(repoStore)), action: () => repoStore.setActiveTab("code", "map") },
+    { id: "help_map_docs", label: "Open Map for docs search, doc graph, and cross-repository link candidates", category: "Help", icon: FileCode, disabledReason: featureReasonForItem("code:map", disabledFeatures()) ?? repoUnavailable(get(repoStore)), action: () => repoStore.setActiveTab("code", "map") },
   ];
 }
