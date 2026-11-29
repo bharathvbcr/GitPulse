@@ -5767,7 +5767,7 @@ pub fn create_work_handoff(
         Ok((handoff, msg))
     })?;
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), feature = "gui"))]
     crate::workbench::notifications::sync_graft_inbox_message(&msg);
     Ok((handoff, msg))
 }
@@ -5945,7 +5945,7 @@ pub fn transition_work_handoff(
     }
 
     release_work_ref_if_ended(&repo, &handoff);
-    #[cfg(not(test))]
+    #[cfg(all(not(test), feature = "gui"))]
     crate::workbench::notifications::sync_graft_inbox_message(&msg);
     Ok((handoff, msg))
 }

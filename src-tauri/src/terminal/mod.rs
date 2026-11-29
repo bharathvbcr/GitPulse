@@ -1042,6 +1042,18 @@ impl TerminalSessions {
             .begin_reconcile_retry()
             .then(|| self.reconcile_session_ledger())
     }
+
+    pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
+        #[cfg(unix)]
+        {
+            self.host.input_lane(session_id)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = session_id;
+            Err("input lane unavailable".into())
+        }
+    }
 }
 
 #[cfg(feature = "gui")]
@@ -1078,18 +1090,6 @@ impl TerminalSessions {
                 },
             );
         }));
-    }
-
-    pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
-        #[cfg(unix)]
-        {
-            self.host.input_lane(session_id)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = session_id;
-            Err("input lane unavailable".into())
-        }
     }
 }
 

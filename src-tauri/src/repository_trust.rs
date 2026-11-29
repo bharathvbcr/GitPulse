@@ -960,7 +960,7 @@ pub(crate) fn list_trusted_repositories_in(
         .collect())
 }
 
-#[tauri::command(async)]
+#[cfg_attr(feature = "gui", tauri::command(async))]
 pub fn cmd_list_trusted_repositories() -> Result<Vec<TrustedRepositoryEntry>, String> {
     let root = persistent_root().map_err(|e| e.message().to_string())?;
     let effective = if root.exists() {
