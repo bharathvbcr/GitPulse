@@ -7,8 +7,10 @@ pub mod debouncer;
 pub(crate) mod filter;
 #[cfg(test)]
 mod registration_timing;
+pub(crate) mod scan_watch;
 pub(crate) mod scope;
 pub(crate) mod skip;
+pub(crate) mod vouch;
 #[cfg(all(test, unix))]
 mod storm;
 #[cfg(test)]
