@@ -967,6 +967,16 @@ fn host_is_local_with(
     matched
 }
 
+/// This machine's own names as the OSC 7 check compares them (its hostname,
+/// the short form and `<short>.local`, lowercased), read fresh on each call.
+/// Empty when the hostname cannot be read, which leaves only an empty host and
+/// `localhost` local, as [`osc7_host_is_local`] does. The terminal frontend
+/// asks for these (`cmd_terminal_local_hostnames`), so its OSC 7 parser and
+/// this scanner hold one definition of "this machine".
+pub(crate) fn local_host_names() -> Vec<String> {
+    host_names_from(local_hostname())
+}
+
 /// This machine's own name, its short form and `<short>.local`, lowercased.
 fn host_names_from(own: Option<String>) -> Vec<String> {
     let Some(own) = own else {
@@ -1520,6 +1530,17 @@ mod tests {
             // Own name with a different domain suffix is another machine.
             assert_eq!(cwd_of(&format!("file://{short}.evil.example/Users/dev/repo")), none);
         }
+    }
+
+    #[test]
+    fn local_host_names_are_the_names_the_scanner_accepts() {
+        let names = local_host_names();
+        assert_eq!(names.is_empty(), local_hostname().is_none());
+        for name in &names {
+            assert_eq!(name, &name.to_ascii_lowercase());
+            assert!(osc7_host_is_local(name), "{name} is in the list but the scanner calls it foreign");
+        }
+        assert!(!names.iter().any(|n| n.is_empty() || n == "localhost"));
     }
 
     #[test]

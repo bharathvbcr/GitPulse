@@ -379,8 +379,10 @@ describe("annotated but unregistered commands", () => {
     // and cmd_claim_transfer, without its Labs cloud commands. 376 after
     // merging main-dirty-snapshot-3, which adds cmd_mavi_set_mode,
     // cmd_terminal_grant_to_parent and the terminal console/pool commands.
+    // 377 with cmd_terminal_local_hostnames (this machine's names for the
+    // terminal's OSC 7 host check, spec 004 T-04).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(376);
+    expect(found.size).toBe(377);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

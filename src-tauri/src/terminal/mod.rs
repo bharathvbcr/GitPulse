@@ -2878,6 +2878,13 @@ fn task_start(cwd: &str) -> Result<(String, Option<String>), String> {
 pub struct TerminalContext {
     /// Name of the program in the terminal's foreground.
     pub process: Option<String>,
+    /// Which agent CLI holds the foreground (`"claude"`, `"codex"`,
+    /// `"antigravity"`, ...), classified from its executable and arguments by
+    /// the process scan's classifier; `None` for any other program or one the
+    /// OS will not describe. `process` cannot answer this: Claude Code runs as
+    /// a version-named binary. A host that predates the field leaves it `None`.
+    #[serde(default)]
+    pub agent: Option<String>,
     /// Whether that program is something other than the session's own
     /// process: a job running under the shell. `None` when the foreground
     /// could not be read.
@@ -3071,6 +3078,9 @@ pub(in crate::terminal) fn engine_session_context(
             .ok()
             .map(|members| !members.is_empty());
         let view = foreground::describe(leader.unwrap_or(root));
+        // Read with the child lock held, like the name: the pid cannot be
+        // reused by another program between the two reads.
+        let agent = foreground::agent_of(view.pid).map(str::to_owned);
         // A program the OS will not describe (sudo, a setuid tool) still runs
         // in the shell's directory far more often than not, but "far more
         // often" is not "is": only the shell's own answer stands in for it.
@@ -3090,6 +3100,7 @@ pub(in crate::terminal) fn engine_session_context(
             .map(str::to_owned);
         Ok(TerminalContext {
             process: view.name,
+            agent,
             busy: leader.map(|g| g != root),
             jobs,
             cwd: cwd.map(|p| p.to_string_lossy().into_owned()),

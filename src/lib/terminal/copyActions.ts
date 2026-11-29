@@ -106,7 +106,22 @@ export function createSelectToCopyController(
  * behalf; from anything else (a shell that has `ssh`ed somewhere, `cat` of a
  * hostile file) it is untrusted PTY output.
  */
-const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set(["claude", "codex", "grok", "agy", "manvi"]);
+const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set(["claude", "codex", "grok", "agy", "antigravity", "manvi"]);
+
+/**
+ * Whether `foreground` names one of Waylode's own agent launchers on this Mac.
+ * The one classifier for "is this tab's foreground a local launcher" (OSC 52
+ * consent here; the OSC 7501 notice label in spec 004 [T-41]).
+ *
+ * Pass the backend's classified `agent` when the terminal context has one,
+ * else the process name: Claude Code runs as a version-named binary, so its
+ * process name is a version number. A path is reduced to its last component.
+ * An unknown or missing foreground is not a launcher.
+ */
+export function isLocalLauncher(foreground: string | null | undefined): boolean {
+  const name = (foreground ?? "").trim().split(/[\\/]/).pop()?.toLowerCase() ?? "";
+  return LOCAL_OSC52_LAUNCHERS.has(name);
+}
 
 export type Osc52Answer = "allow" | "deny";
 
@@ -141,9 +156,84 @@ export function osc52WriteDecision(
   state: Osc52TabState,
   foreground: string | null | undefined,
 ): { decision: Osc52Decision; state: Osc52TabState } {
-  const name = (foreground ?? "").trim().split(/[\\/]/).pop()?.toLowerCase() ?? "";
-  if (LOCAL_OSC52_LAUNCHERS.has(name)) return { decision: "allow", state };
+  if (isLocalLauncher(foreground)) return { decision: "allow", state };
   return { decision: state.answer ?? "ask", state };
+}
+
+/** What a tab's OSC 52 gate needs from the terminal around it. */
+export interface Osc52GateDeps {
+  /**
+   * The foreground program when the write arrived: the context's `agent`,
+   * else its process name. Bounded by the caller. A rejection or `null` is
+   * an unknown foreground, which asks; it never allows.
+   */
+  readForeground: () => Promise<string | null>;
+  /** Puts text on the system clipboard (and shows the copied flash). */
+  copy: (text: string) => void;
+  /** The question opened (`true`) or was answered (`false`). */
+  onAskChange: (asking: boolean) => void;
+  /** False once the tab is gone; a write that resolves after that is dropped. */
+  isLive: () => boolean;
+}
+
+export interface Osc52Gate {
+  /** A decoded OSC 52 write from the tab's output. */
+  write(text: string): Promise<void>;
+  /** The person's answer to the open question, from a click on the prompt. */
+  answer(answer: Osc52Answer): void;
+  /** Whether a question is open. */
+  readonly asking: boolean;
+}
+
+/**
+ * One tab's OSC 52 consent: every clipboard write from the tab's output goes
+ * through [`osc52WriteDecision`] with the foreground read at that moment.
+ *
+ * - A local launcher's write is copied; a denied tab's is dropped.
+ * - Otherwise the write is held and the question opens. While it is open only
+ *   the latest held write is kept, so a burst never queues clipboard writes.
+ * - The answer is remembered for this tab (a restart in the same tab keeps it)
+ *   and an "allow" copies the held write.
+ *
+ * Known limit: the foreground is read when the write is handled, not when the
+ * program wrote it, so a launcher that takes the foreground in between is
+ * read as the writer.
+ */
+export function createOsc52Gate(deps: Osc52GateDeps): Osc52Gate {
+  let state = newOsc52TabState();
+  let held: string | null = null;
+  return {
+    get asking() {
+      return held !== null;
+    },
+    async write(text: string): Promise<void> {
+      let foreground: string | null = null;
+      try {
+        foreground = await deps.readForeground();
+      } catch {
+        foreground = null;
+      }
+      if (!deps.isLive()) return;
+      const out = osc52WriteDecision(state, foreground);
+      state = out.state;
+      if (out.decision === "allow") {
+        deps.copy(text);
+        return;
+      }
+      if (out.decision === "deny") return;
+      const opening = held === null;
+      held = text;
+      if (opening) deps.onAskChange(true);
+    },
+    answer(answer: Osc52Answer): void {
+      if (held === null) return;
+      state = recordOsc52Answer(answer);
+      const text = held;
+      held = null;
+      deps.onAskChange(false);
+      if (answer === "allow" && deps.isLive()) deps.copy(text);
+    },
+  };
 }
 
 /**

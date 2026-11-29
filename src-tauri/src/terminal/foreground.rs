@@ -42,6 +42,44 @@ pub(super) fn describe(pid: i32) -> ProcessView {
     }
 }
 
+/// Which agent CLI `pid` is (`"claude"`, `"codex"`, `"antigravity"`, ...),
+/// judged by the process scan's own classifier from its executable and
+/// arguments, or `None` for any other program or one the OS will not
+/// describe. The foreground's *name* cannot say this: Claude Code runs as a
+/// version-named binary (`claude/versions/2.1.0`), whose name is `2.1.0`.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(super) fn agent_of(pid: i32) -> Option<&'static str> {
+    let exec = exec_path(pid)?;
+    let argv = crate::sysload::procscan::argv_of_pid(pid).unwrap_or_default();
+    agent_from(&exec, &argv)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+pub(super) fn agent_of(_pid: i32) -> Option<&'static str> {
+    None
+}
+
+/// [`agent_of`] for an executable path and argument list already read.
+#[cfg(unix)]
+pub(super) fn agent_from(exec: &str, argv: &[String]) -> Option<&'static str> {
+    crate::sysload::procscan::classify_argv(exec, argv)
+        .map(crate::sysload::procscan::AgentKind::name)
+}
+
+#[cfg(target_os = "macos")]
+fn exec_path(pid: i32) -> Option<String> {
+    crate::sysload::procscan::exec_path_of(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn exec_path(pid: i32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()?
+        .into_os_string()
+        .into_string()
+        .ok()
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_cwd(pid: i32) -> Option<PathBuf> {
     crate::sysload::procscan::cwd_of(pid)
@@ -216,6 +254,32 @@ mod tests {
             Some("eviltxt.exe".into())
         );
         assert_eq!(clean_process_name("\u{200b}\u{feff}"), None);
+    }
+
+    #[test]
+    fn foreground_agent_is_classified_by_executable_not_by_name() {
+        let none: &[String] = &[];
+        // Claude Code's own binary is named for its version.
+        assert_eq!(
+            agent_from("/Users/dev/.local/share/claude/versions/2.1.332", none),
+            Some("claude")
+        );
+        assert_eq!(agent_from("/opt/homebrew/bin/claude", none), Some("claude"));
+        assert_eq!(agent_from("/usr/local/bin/codex", none), Some("codex"));
+        assert_eq!(agent_from("/usr/local/bin/agy", none), Some("antigravity"));
+        let npm_claude = vec![
+            "node".to_string(),
+            "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js".to_string(),
+        ];
+        assert_eq!(
+            agent_from("/usr/local/bin/node", &npm_claude),
+            Some("claude")
+        );
+        // A shell, ssh, or a version-named binary that is not Claude's is not an agent.
+        assert_eq!(agent_from("/usr/bin/ssh", none), None);
+        assert_eq!(agent_from("/bin/zsh", none), None);
+        assert_eq!(agent_from("/opt/tool/versions/2.1.332", none), None);
+        assert_eq!(agent_from("/usr/local/bin/node", none), None);
     }
 
     #[test]

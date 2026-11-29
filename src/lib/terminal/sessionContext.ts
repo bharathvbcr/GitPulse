@@ -102,7 +102,9 @@ export function parseTerminalContext(raw: unknown): TerminalContext | null {
   if (busy !== null && typeof busy !== "boolean") return null;
   const jobs = record.jobs === null || record.jobs === undefined ? null : record.jobs;
   if (jobs !== null && typeof jobs !== "boolean") return null;
-  return { process, busy, ...(jobs === null ? {} : { jobs }), cwd, repo_dir: repoDir };
+  const agent = optionalString(record.agent);
+  if (agent === undefined) return null;
+  return { process, busy, ...(jobs === null ? {} : { jobs }), ...(agent === null ? {} : { agent }), cwd, repo_dir: repoDir };
 }
 
 /**

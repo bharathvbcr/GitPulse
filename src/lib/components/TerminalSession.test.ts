@@ -560,6 +560,15 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain("created.onSelectionChange(");
     expect(source).toContain("created.parser.registerOscHandler(52,");
     expect(source).toContain("parseOsc52(payload)");
+    // Spec 004 T-04: the handler routes every write through the tab's consent
+    // gate; nothing in it copies directly.
+    expect(source).toContain("if (decoded !== null) void osc52Gate.write(decoded);");
+    expect(source).not.toContain('void copyAndFlash(decoded, "Copied via OSC 52"');
+    expect(source).toContain('data-testid="terminal-osc52-ask"');
+    expect(source).toContain('onclick={() => osc52Gate.answer("allow")}');
+    expect(source).toContain('onclick={() => osc52Gate.answer("deny")}');
+    expect(source).toContain("return context?.agent ?? context?.process ?? null;");
+    expect(source).toContain("osc7Tracker.onPayload(payload);");
     expect(source).toContain('host.addEventListener("copy", onCopyCapture, true)');
     expect(source).toContain("normalizeSelectedText(term.getSelection())");
     expect(source).toContain("mouseTrackingMode");

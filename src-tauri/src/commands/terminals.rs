@@ -382,6 +382,15 @@ pub async fn cmd_mavi_close_thread_children(
     })
 }
 
+/// This machine's own names for the terminal's OSC 7 host check, read fresh on
+/// every call. The frontend caches them and asks again when a named host
+/// misses, so a network rename of the Mac does not drop a new shell's folder.
+/// `alerts::scan` owns the names; the PTY scanner uses the same ones.
+#[tauri::command]
+pub fn cmd_terminal_local_hostnames() -> Vec<String> {
+    crate::alerts::scan::local_host_names()
+}
+
 /// Terminal hosts left running by an earlier GitPulse version (an older
 /// protocol) that still hold sessions, asked again now: each with its sessions,
 /// or why they could not be listed. Empty when there are none. Their sessions
