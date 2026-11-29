@@ -75,27 +75,31 @@
       $interfaceStore.globalSurface === "repository" &&
       maviTabActive &&
       // False while an expanded terminal dock covers the view.
-      maviStore.viewing &&
-      maviStore.openKey === key
+      maviStore.isShown(key)
     );
   }
 
   // The native notifier (`crate::alerts`) hears a thread under its agent
-  // session id and stays quiet about the one on screen. Which thread that is
-  // only the page knows; window focus the host reads itself. Reported through
-  // the one attendance list terminals use, since the host keeps one.
-  let attended: string | null = null;
+  // session id and stays quiet about the ones on screen: every thread a pane
+  // shows, not only the focused one. Which threads those are only the page
+  // knows; window focus the host reads itself. Reported through the one
+  // attendance list terminals use, since the host keeps one.
+  let attended: string[] = [];
   $effect(() => {
-    const record = maviStore.openKey ? maviStore.record(maviStore.openKey) : undefined;
     const shown =
       $interfaceStore.globalSurface === "repository" && maviTabActive && maviStore.viewing;
-    const id = shown && record?.sessionId ? record.sessionId : null;
+    const ids = shown
+      ? maviStore.panes.flatMap((pane) => {
+          const sessionId = pane.key ? maviStore.record(pane.key)?.sessionId : undefined;
+          return sessionId ? [sessionId] : [];
+        })
+      : [];
     untrack(() => {
-      attended = moveMaviAttendance(terminalAttendance, attended, id);
+      attended = moveMaviAttendance(terminalAttendance, attended, ids);
     });
   });
   onMount(() => () => {
-    attended = moveMaviAttendance(terminalAttendance, attended, null);
+    attended = moveMaviAttendance(terminalAttendance, attended, []);
   });
 
   $effect(() => {

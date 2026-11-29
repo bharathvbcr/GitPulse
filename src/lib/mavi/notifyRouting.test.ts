@@ -33,12 +33,12 @@ describe("moveMaviAttendance", () => {
       pushed.push([visible, background]);
     }, (run) => run());
     attendance.report("term-1-a", true);
-    let attended = moveMaviAttendance(attendance, null, "mavi-1-0");
+    let attended = moveMaviAttendance(attendance, [], ["mavi-1-0"]);
     expect(attendance.visible()).toEqual(["term-1-a", "mavi-1-0"]);
-    attended = moveMaviAttendance(attendance, attended, "mavi-2-1");
+    attended = moveMaviAttendance(attendance, attended, ["mavi-2-1"]);
     expect(attendance.visible()).toEqual(["term-1-a", "mavi-2-1"]);
-    attended = moveMaviAttendance(attendance, attended, null);
-    expect(attended).toBeNull();
+    attended = moveMaviAttendance(attendance, attended, []);
+    expect(attended).toEqual([]);
     expect(attendance.visible()).toEqual(["term-1-a"]);
     expect(attendance.background()).toEqual([]);
     await attendance.flush();
@@ -48,9 +48,41 @@ describe("moveMaviAttendance", () => {
   it("does nothing when the shown thread has not changed", () => {
     const report = vi.fn();
     const forget = vi.fn();
-    expect(moveMaviAttendance({ report, forget }, "mavi-1-0", "mavi-1-0")).toBe("mavi-1-0");
+    expect(moveMaviAttendance({ report, forget }, ["mavi-1-0"], ["mavi-1-0"])).toEqual(["mavi-1-0"]);
     expect(report).not.toHaveBeenCalled();
     expect(forget).not.toHaveBeenCalled();
+  });
+
+  it("keeps every thread a pane shows on screen, and moves only the ones that changed", async () => {
+    const pushed: [string[], string[]][] = [];
+    const attendance = createAttendance(async (visible, background) => {
+      pushed.push([visible, background]);
+    }, (run) => run());
+    let attended = moveMaviAttendance(attendance, [], ["mavi-1-0", "mavi-2-1"]);
+    expect(attendance.visible()).toEqual(["mavi-1-0", "mavi-2-1"]);
+
+    const report = vi.spyOn(attendance, "report");
+    const forget = vi.spyOn(attendance, "forget");
+    // The second pane switches thread; the first pane's thread is left alone.
+    attended = moveMaviAttendance(attendance, attended, ["mavi-1-0", "mavi-3-2"]);
+    expect(forget.mock.calls).toEqual([["mavi-2-1"]]);
+    expect(report.mock.calls).toEqual([["mavi-3-2", true]]);
+    expect(attendance.visible()).toEqual(["mavi-1-0", "mavi-3-2"]);
+
+    // Leaving the page forgets them all, and never reports any off screen.
+    attended = moveMaviAttendance(attendance, attended, []);
+    expect(attended).toEqual([]);
+    expect(attendance.visible()).toEqual([]);
+    expect(attendance.background()).toEqual([]);
+    await attendance.flush();
+    expect(pushed.at(-1)).toEqual([[], []]);
+  });
+
+  it("reports a thread once even if the same session is listed twice", () => {
+    const report = vi.fn();
+    const forget = vi.fn();
+    expect(moveMaviAttendance({ report, forget }, [], ["mavi-1-0", "mavi-1-0"])).toEqual(["mavi-1-0"]);
+    expect(report.mock.calls).toEqual([["mavi-1-0", true]]);
   });
 });
 

@@ -33,6 +33,22 @@ export const MAVI_MODES = [
 
 export type MaviModeId = (typeof MAVI_MODES)[number]["id"];
 
+/**
+ * The only modes a thread running over ssh may use (`SSH_MODES` in
+ * `src-tauri/src/mavi/mod.rs`, which refuses every other one at start and on a
+ * live switch): Waylode's command gate does not run on that host (spec 004 T-06).
+ */
+export const MAVI_SSH_MODES: readonly MaviModeId[] = ["inspect", "ask", "edit"];
+
+/** Shown under a remote thread's mode list, saying why it is shorter. */
+export const MAVI_SSH_MODE_NOTE =
+  "Waylode's command gate does not run on this host, so a remote thread offers Plan only, Ask first and Edit files.";
+
+/** The modes a thread may choose from: all of them on this Mac, three over ssh. */
+export function maviModesFor(remote: boolean): readonly (typeof MAVI_MODES)[number][] {
+  return remote ? MAVI_MODES.filter((m) => MAVI_SSH_MODES.includes(m.id)) : MAVI_MODES;
+}
+
 export interface StartRequest {
   repoPath?: string;
   host?: string;

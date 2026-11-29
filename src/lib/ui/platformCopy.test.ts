@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { HostOS } from "../platform";
 import {
+  bundleInstallTip,
   repositoryAccessGuidance,
   closedAppSchedulingReason,
   desktopNotificationsSupported,
@@ -325,5 +326,21 @@ describe("Liquid Glass requirement", () => {
       expect(liquidGlassRequirement(os)).not.toContain("macOS");
       expect(liquidGlassRequirement(os)).toMatch(/^Not available on /);
     }
+  });
+});
+
+describe("bundleInstallTip", () => {
+  it("gives the /Applications tip on macOS and nothing on hosts without disk images", () => {
+    expect(bundleInstallTip("macos")).toMatch(/\/Applications/);
+    for (const os of ["windows", "linux"] as const satisfies readonly HostOS[]) {
+      expect(bundleInstallTip(os)).toBeNull();
+    }
+  });
+
+  it("keeps the macOS wording out of the Setup wizard itself", async () => {
+    const { readFileSync } = await import("node:fs");
+    const wizard = readFileSync(new URL("../components/onboarding/SetupWizard.svelte", import.meta.url), "utf8");
+    expect(wizard).toContain("bundleInstallTip($hostPlatform.os)");
+    expect(wizard).not.toMatch(/\bon macOS\b|macOS tip/);
   });
 });

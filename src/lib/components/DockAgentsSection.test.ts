@@ -317,4 +317,14 @@ describe("DockAgentsSection", () => {
     expect(order.every((i) => i > -1)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
   });
+
+  it("shows No gate on a local Antigravity row and its tray entry, and nothing new on Claude (spec 004 T-05)", () => {
+    const agyRow: DockAgentRow = { id: "tab-agy", launcher: "agy", title: "Refactor", detail: "main", attention: "Waiting" };
+    const withAgy = html({ here: [agyRow], elsewhere: [] });
+    expect(withAgy.match(/No gate/g)?.length).toBe(2);
+    expect(withAgy).toContain('data-testid="dock-agent-no-gate"');
+    const claudeOnly = html({ here: [hereRow], elsewhere: [] });
+    expect(claudeOnly).not.toContain("No gate");
+    expect(claudeOnly).not.toContain('data-testid="dock-agent-no-gate"');
+  });
 });

@@ -55,23 +55,26 @@ export function maviNotices(
 }
 
 /**
- * Moves the "on screen" mark from the thread last reported to the one now
- * shown, so the native notifier (`crate::alerts`, which hears a thread under
- * its agent session id) stays quiet about the thread the person is reading
- * and speaks up again once they look away. A thread no longer shown is
- * forgotten rather than reported off screen: the off-screen list is the
- * terminal host's output throttle, which a thread has nothing to do with.
+ * Moves the "on screen" marks from the threads last reported to the ones now
+ * shown (one per visible pane), so the native notifier (`crate::alerts`,
+ * which hears a thread under its agent session id) stays quiet about the
+ * threads the person is reading and speaks up again once they look away. A
+ * thread no longer shown is forgotten rather than reported off screen: the
+ * off-screen list is the terminal host's output throttle, which a thread has
+ * nothing to do with. A thread shown before and after is left alone.
  * Returns what to pass as `previous` next time.
  */
 export function moveMaviAttendance(
   attendance: Pick<Attendance, "report" | "forget">,
-  previous: string | null,
-  next: string | null,
-): string | null {
-  if (previous === next) return next;
-  if (previous) attendance.forget(previous);
-  if (next) attendance.report(next, true);
-  return next;
+  previous: readonly string[],
+  next: readonly string[],
+): string[] {
+  const now = [...new Set(next)];
+  const kept = new Set(now);
+  for (const id of previous) if (!kept.has(id)) attendance.forget(id);
+  const before = new Set(previous);
+  for (const id of now) if (!before.has(id)) attendance.report(id, true);
+  return now;
 }
 
 /**
