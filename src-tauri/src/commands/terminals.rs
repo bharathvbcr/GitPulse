@@ -123,6 +123,13 @@ pub async fn cmd_terminal_spawn(
                 native_id,
                 mode: permission_mode,
                 reopen_row_id: reopen_row_id.clone(),
+                // The launcher the tab strip asked for, by name. A program that
+                // is not one of those names is a shell, whatever it is called.
+                launcher: program
+                    .as_deref()
+                    .map(str::trim)
+                    .and_then(crate::terminal::session_identity::Launcher::from_name),
+                placement: None,
             },
         ) {
             Ok(spawned) => spawned,

@@ -813,6 +813,10 @@ struct OrchestratedRecord {
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
     rate_permit: Option<crate::workbench::rate_governor::RatePermit>,
+    /// What the session is, minted at spawn ([`OrchestrationRegistry::bind_identity`]).
+    /// Absent for a session restored from the terminal host, which carries no
+    /// identity until the ledger does (spec 004 T-15).
+    posture: Option<super::session_identity::SessionPosture>,
 }
 
 /// The app's telemetry scanner over the output it mirrors from the terminal
@@ -1095,6 +1099,7 @@ impl OrchestrationRegistry {
                 blocks,
                 telemetry,
                 rate_permit: None,
+                posture: None,
             },
         );
         if track_screen {
@@ -1108,6 +1113,29 @@ impl OrchestrationRegistry {
         }
         self.changed.notify_all();
         Ok(())
+    }
+
+    /// Binds the identity minted at spawn to its registered session.
+    pub(crate) fn bind_identity(
+        &self,
+        session_id: &str,
+        identity: super::session_identity::SessionIdentity,
+    ) {
+        if let Some(record) = self.lock().sessions.get_mut(session_id) {
+            record.posture = Some(super::session_identity::SessionPosture::new(identity));
+        }
+    }
+
+    /// The identity a session was minted with, when it has one.
+    pub(crate) fn identity_of(
+        &self,
+        session_id: &str,
+    ) -> Option<super::session_identity::SessionIdentity> {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .and_then(|record| record.posture.as_ref())
+            .map(|posture| posture.identity.clone())
     }
 
     pub(crate) fn notify_changed(&self) {
@@ -1221,6 +1249,7 @@ impl OrchestrationRegistry {
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
                     rate_permit: None,
+                    posture: None,
                 },
             );
         }
@@ -4928,6 +4957,194 @@ pub(crate) mod tests {
         for cid in children_a.iter().skip(1) {
             let _ = crate::terminal::kill_session(&state, cid, KillOrigin::Unspecified);
         }
+    }
+
+    /// A stand-in program named `name`, so a spawn can start without the real
+    /// agent. Returns its path.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, name: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn spawn_with(
+        state: &TerminalSessions,
+        repo: &str,
+        program: String,
+        hints: crate::terminal::session_ledger::SpawnHints,
+        orchestrated: Option<ChildSpawnMeta>,
+    ) -> crate::terminal::TerminalSpawned {
+        crate::terminal::spawn_at_with_hints(
+            state,
+            Place::Repo {
+                repo_path: repo.to_owned(),
+                start_dir: None,
+            },
+            24,
+            80,
+            Some(program),
+            None,
+            None,
+            discard_sink(),
+            Arc::new(RecordingEvents),
+            None,
+            orchestrated,
+            hints,
+        )
+        .expect("spawned")
+    }
+
+    /// Spec 004 T-14. The launcher is what the caller named. It was read off
+    /// the program's file stem, which is wrong both ways: a program called
+    /// `claude` that was started as a shell is a shell, and an agent that is
+    /// started through another program (`/usr/bin/env ... ssh ... claude`, or a
+    /// renamed binary) is still that agent.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_resolves_from_hints_and_not_the_program_stem() {
+        use crate::terminal::session_identity::Launcher;
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let hinted = |launcher| SpawnHints {
+            launcher,
+            ..Default::default()
+        };
+
+        let shell = spawn_with(&state, &repo, stand_in(bin.path(), "claude"), hinted(None), None);
+        let identity = state.orchestration.identity_of(&shell.id).expect("identity");
+        assert_eq!(identity.launcher, Launcher::Shell, "a program named claude, started as a shell");
+        assert_eq!(state.session_ledger().brief(&shell.id).unwrap().launcher, "shell");
+
+        let agent = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "renamed-agent"),
+            hinted(Some(Launcher::Claude)),
+            None,
+        );
+        let identity = state.orchestration.identity_of(&agent.id).expect("identity");
+        assert_eq!(identity.launcher, Launcher::Claude, "a renamed agent binary, started as claude");
+        assert_eq!(state.session_ledger().brief(&agent.id).unwrap().launcher, "claude");
+        assert_eq!(identity.session_id, agent.id);
+
+        let _ = crate::terminal::kill_session(&state, &shell.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &agent.id, KillOrigin::Unspecified);
+    }
+
+    /// A tab for a remote agent runs `ssh`, so its launcher cannot come from
+    /// the program; and the placement it was given is the one the identity
+    /// carries. Its ledger row stays a shell row, which reopens nothing, until
+    /// `v: 2` rows can say where it ran (T-15).
+    #[cfg(unix)]
+    #[test]
+    fn placement_is_carried_and_a_remote_tab_keeps_its_launcher() {
+        use crate::terminal::session_identity::{Gate, Launcher, Placement, Workspace};
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let placement = Placement::Ssh {
+            runner_id: "r-0123456789ab".into(),
+            host_alias: "mini".into(),
+            resolved_target_hash: "ab".repeat(32),
+            host_key_set: vec!["SHA256:abc".into()],
+            remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
+            workspace: Workspace::Snapshot,
+            tmux_session: "wl-0123456789abcdef".into(),
+            runner_session_id: Some("0123456789abcdef".into()),
+        };
+        let tab = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "env"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                placement: Some(placement.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let identity = state.orchestration.identity_of(&tab.id).expect("identity");
+        assert_eq!(identity.placement, placement);
+        assert_eq!(identity.launcher, Launcher::Claude);
+        assert_eq!(identity.gate, Gate::None, "no gate runs on a remote host");
+        assert_eq!(state.session_ledger().brief(&tab.id).unwrap().launcher, "shell");
+
+        let local = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "env"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                ..Default::default()
+            },
+            None,
+        );
+        let identity = state.orchestration.identity_of(&local.id).expect("identity");
+        assert_eq!(identity.placement, Placement::Local);
+        assert_eq!(identity.gate, Gate::Advisory, "local Claude runs behind the advisory gate");
+        let _ = crate::terminal::kill_session(&state, &tab.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &local.id, KillOrigin::Unspecified);
+    }
+
+    /// Rule 1 of the data model: a child an agent spawns inherits its parent's
+    /// placement exactly, and cannot have a better gate.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_inherits_the_parents_placement_and_cannot_improve_its_gate() {
+        use crate::terminal::session_identity::{Gate, Launcher, Placement, Workspace};
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let placement = Placement::Ssh {
+            runner_id: "r-0123456789ab".into(),
+            host_alias: "mini".into(),
+            resolved_target_hash: "cd".repeat(32),
+            host_key_set: vec!["SHA256:abc".into()],
+            remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
+            workspace: Workspace::Snapshot,
+            tmux_session: "wl-0123456789abcdef".into(),
+            runner_session_id: None,
+        };
+        let parent = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "env"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                placement: Some(placement.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let child = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "claude"),
+            SpawnHints::default(),
+            Some(ChildSpawnMeta {
+                parent_session_id: parent.id.clone(),
+                launcher: "claude".into(),
+                title: None,
+            }),
+        );
+        let identity = state.orchestration.identity_of(&child.id).expect("identity");
+        assert_eq!(identity.placement, placement, "inherited exactly");
+        assert_eq!(identity.launcher, Launcher::Claude);
+        assert_eq!(
+            identity.gate,
+            Gate::None,
+            "a local Claude would have the advisory gate; this child's parent has none"
+        );
+        let _ = crate::terminal::kill_session(&state, &child.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &parent.id, KillOrigin::Unspecified);
     }
 
     /// Before: only the UI's spawn command wrote a ledger row, so an agent

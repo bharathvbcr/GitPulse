@@ -300,6 +300,14 @@ pub struct SpawnHints {
     pub native_id: Option<String>,
     pub mode: Option<String>,
     pub reopen_row_id: Option<String>,
+    /// The logical launcher, named by the caller that chose it. It is never
+    /// read back from the spawned program, whose name says nothing about what
+    /// the caller meant it to be (an ssh tab for a remote agent is a Claude
+    /// session, and a program called `claude` started as a shell is a shell).
+    /// Absent means a shell, so a caller that starts an agent must say so.
+    pub launcher: Option<super::session_identity::Launcher>,
+    /// Where the session runs. Absent means this Mac.
+    pub placement: Option<super::session_identity::Placement>,
 }
 
 struct LedgerState {

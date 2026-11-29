@@ -42,6 +42,9 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             output,
             crate::terminal::session_ledger::SpawnHints {
                 mode: tab.mode.clone(),
+                // The tab's program is `env … ssh …`; the session is the agent
+                // the runner runs, never the program the tab happens to launch.
+                launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
                 ..Default::default()
             },
         )
