@@ -242,6 +242,32 @@ pub struct Listing {
     pub truncated: bool,
 }
 
+/// Whether any of `records` has the Mac sign-in switch on.
+pub fn wants_mac_signin<'a>(records: impl IntoIterator<Item = &'a RemoteApproval>) -> bool {
+    records.into_iter().any(|record| record.use_mac_signin)
+}
+
+/// The record among `records` (one runner's) that gives Claude agents the Mac's
+/// sign-in right now: the switch is on and the host is the approved one. The
+/// one owner of that rule; [`Store::mac_signin_active`] and the runners list
+/// both ask it.
+pub fn mac_signin_holder<'a>(
+    records: impl IntoIterator<Item = &'a RemoteApproval>,
+    now_ms: i64,
+    current: &Current,
+) -> Option<&'a RemoteApproval> {
+    records.into_iter().find(|record| {
+        record.use_mac_signin && record.host_verdict(now_ms, current) == Verdict::Valid
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has scanned a store, for a test that asserts
+    /// one scan serves a whole listing.
+    pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The records on disk.
 pub struct Store {
     root: PathBuf,
@@ -347,6 +373,8 @@ impl Store {
 
     /// Every readable record, at most [`MAX_RECORDS`].
     pub fn list(&self) -> Result<Listing, ApprovalError> {
+        #[cfg(test)]
+        SCANS.with(|scans| scans.set(scans.get() + 1));
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -380,7 +408,7 @@ impl Store {
                 Ok(None) => {}
             }
         }
-        listing.items.sort_by(|a, b| a.id().cmp(&b.id()));
+        listing.items.sort_by_key(|record| record.id());
         Ok(listing)
     }
 
@@ -545,10 +573,12 @@ impl Store {
             }
             let message = format!(
                 "{display}\n\nWaylode will hand your Mac's Claude sign-in token to every Claude \
-                 agent it starts on this host.\n\nWhile an agent runs, any process running as \
-                 that user on the host can read the token from the agent's environment, and a \
-                 compromised host could take a token that lasts a year. Only continue if you \
-                 trust this host."
+                 agent it starts on this host.\n\nThe agent holds it. Claude Code is told to \
+                 keep it out of the commands the agent runs (one layer, not a guarantee), but \
+                 any other process running as that user on the host can still read it from the \
+                 agent's environment, and a compromised host could take a token that lasts a \
+                 year. On this Mac the token is a login-Keychain item that any process running \
+                 as you can read without a prompt. Only continue if you trust this host."
             );
             if !confirm("Use your Mac's Claude sign-in on this host?", &message) {
                 return Err(ApprovalError::Declined(
@@ -571,13 +601,8 @@ impl Store {
         now_ms: i64,
         current: &Current,
     ) -> Result<Option<RemoteApproval>, ApprovalError> {
-        Ok(self
-            .for_runner(runner_id)?
-            .items
-            .into_iter()
-            .find(|record| {
-                record.use_mac_signin && record.host_verdict(now_ms, current) == Verdict::Valid
-            }))
+        let listing = self.for_runner(runner_id)?;
+        Ok(mac_signin_holder(&listing.items, now_ms, current).cloned())
     }
 }
 

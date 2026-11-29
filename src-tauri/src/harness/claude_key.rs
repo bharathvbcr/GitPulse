@@ -12,11 +12,19 @@
 //! table. `security -i` exits 0 when a command inside it fails (a missing
 //! keychain is reported nowhere), so a save is confirmed by reading the item
 //! back, not by the exit status.
+//!
+//! **At rest.** Every item here (the API key and the `claude setup-token` token)
+//! is a login-Keychain item created by `/usr/bin/security`. Any process
+//! running as the user, a local agent included, can read it with
+//! `security find-generic-password -w` without a prompt while the Keychain is
+//! unlocked. Moving them to an app-only store is an owner decision (it needs a
+//! signed access group and a migration), not made here.
 
 use crate::ipc_error::CommandError;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::process::run_bounded_capped;
 
@@ -72,6 +80,12 @@ const OUTPUT_CAP: usize = 16 * 1024;
 const MIN_KEY_LEN: usize = 20;
 const MAX_KEY_LEN: usize = 256;
 
+/// Moves the text out of a wiping wrapper without copying it. The caller owns
+/// the returned string (the Manvi credential type is a plain `String`).
+fn into_string(mut secret: Zeroizing<String>) -> String {
+    std::mem::take(&mut *secret)
+}
+
 /// Checks that `raw` looks like an Anthropic API key and returns it trimmed.
 ///
 /// Strict on purpose. The key is interpolated into a `security -i` command
@@ -114,9 +128,7 @@ pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(
-            "A sign-in token contains only letters, digits, `-`, `_` and `.`.".into(),
-        );
+        return Err("A sign-in token contains only letters, digits, `-`, `_` and `.`.".into());
     }
     Ok(token)
 }
@@ -171,13 +183,16 @@ impl Keychain {
     /// Writes `key` under `service` and confirms it by reading it back.
     fn store(&self, item: Item, service: &str, key: &str) -> Result<(), CommandError> {
         let account = item.account;
-        let script = format!("add-generic-password -U -s {service} -a {account} -w {key}\n");
+        // The script holds the secret, so it is wiped when it goes.
+        let script = Zeroizing::new(format!(
+            "add-generic-password -U -s {service} -a {account} -w {key}\n"
+        ));
         let (ok, _, stderr, _) = self.run_with_code(&["-i"], Some(script.as_bytes()), key)?;
         if !ok {
             return Err(format!("The Keychain refused the key: {stderr}").into());
         }
         match self.load_service(item, service)? {
-            Some(stored) if stored == key => Ok(()),
+            Some(stored) if stored.as_str() == key => Ok(()),
             _ => Err("The Keychain did not keep the key: reading it back found a different value or none.".into()),
         }
     }
@@ -191,7 +206,7 @@ impl Keychain {
     /// that move can fail without losing the key.
     pub(crate) fn load(&self) -> Result<Option<String>, CommandError> {
         if let Some(key) = self.load_service(API_KEY, SERVICE)? {
-            return Ok(Some(key));
+            return Ok(Some(into_string(key)));
         }
         for legacy in LEGACY_SERVICES {
             let Some(key) = self.load_service(API_KEY, legacy)? else {
@@ -203,12 +218,18 @@ impl Keychain {
                     log::warn!(target: "harness", "the Claude API key was not moved from {legacy} to its new Keychain item: {error}", error = error.message());
                 }
             }
-            return Ok(Some(key));
+            return Ok(Some(into_string(key)));
         }
         Ok(None)
     }
 
-    fn load_service(&self, item: Item, service: &str) -> Result<Option<String>, CommandError> {
+    /// The secret under `service`. The returned value wipes itself when dropped,
+    /// and so does the child's output it was read from.
+    fn load_service(
+        &self,
+        item: Item,
+        service: &str,
+    ) -> Result<Option<Zeroizing<String>>, CommandError> {
         let (ok, stdout, stderr, code) = self.run_with_code(
             &[
                 "find-generic-password",
@@ -237,7 +258,7 @@ impl Keychain {
                 item.what
             )
         })?;
-        Ok(Some(key.to_string()))
+        Ok(Some(Zeroizing::new(key.to_string())))
     }
 
     /// Whether a key is saved, without handing it to the caller.
@@ -325,7 +346,7 @@ impl Keychain {
     }
 
     /// The saved token, or `None` when there is none.
-    pub(crate) fn load_setup_token(&self) -> Result<Option<String>, CommandError> {
+    pub(crate) fn load_setup_token(&self) -> Result<Option<Zeroizing<String>>, CommandError> {
         self.load_service(SETUP_TOKEN, SETUP_TOKEN_SERVICE)
     }
 
@@ -347,7 +368,7 @@ impl Keychain {
         args: &[&str],
         stdin: Option<&[u8]>,
         secret: &str,
-    ) -> Result<(bool, String, String, i32), CommandError> {
+    ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
         let mut command = Command::new(&self.program);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
@@ -356,8 +377,12 @@ impl Keychain {
                 command.env(name, value);
             }
         }
-        let run = run_bounded_capped(command, "security", KEYCHAIN_TIMEOUT, stdin, OUTPUT_CAP)?
+        let mut run = run_bounded_capped(command, "security", KEYCHAIN_TIMEOUT, stdin, OUTPUT_CAP)?
             .require_complete("security")?;
+        // What `security` printed may be the secret: the text copy wipes itself
+        // and the raw bytes are wiped here, once the copy is made.
+        let stdout = Zeroizing::new(String::from_utf8_lossy(&run.stdout).into_owned());
+        run.stdout.zeroize();
         let scrub = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes).trim().to_string();
             // A tool that echoes its command line on a parse error would echo
@@ -368,12 +393,7 @@ impl Keychain {
                 text.replace(secret, "[redacted]")
             }
         };
-        Ok((
-            run.success,
-            String::from_utf8_lossy(&run.stdout).into_owned(),
-            scrub(&run.stderr),
-            run.status_code,
-        ))
+        Ok((run.success, stdout, scrub(&run.stderr), run.status_code))
     }
 }
 
@@ -733,6 +753,13 @@ exit 2
         }
     }
 
+    /// The saved setup token as plain text, for an assertion. `load_setup_token`
+    /// returns a wiping wrapper, which the signature itself pins here.
+    fn saved_token(keychain: &Keychain) -> Option<String> {
+        let loaded: Option<Zeroizing<String>> = keychain.load_setup_token().unwrap();
+        loaded.map(|token| token.to_string())
+    }
+
     /// The token lives under its own service and account: saving, reading and
     /// deleting it never touches the Manvi key, and the other way round. It
     /// travels on stdin, never argv, like the key.
@@ -741,23 +768,36 @@ exit 2
         let dir = tempfile::TempDir::new().unwrap();
         let keychain = fake_security(dir.path(), false);
         keychain.save(KEY).unwrap();
-        assert_eq!(keychain.load_setup_token(), Ok(None), "the key is not the token");
+        assert_eq!(saved_token(&keychain), None, "the key is not the token");
         assert_eq!(keychain.setup_token_present(), Ok(false));
 
-        keychain.save_setup_token(&format!(" {SETUP_TOKEN_VALUE} ")).unwrap();
-        assert_eq!(keychain.load_setup_token(), Ok(Some(SETUP_TOKEN_VALUE.to_string())));
+        keychain
+            .save_setup_token(&format!(" {SETUP_TOKEN_VALUE} "))
+            .unwrap();
+        assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
         assert_eq!(keychain.setup_token_present(), Ok(true));
-        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())), "the key is untouched");
+        assert_eq!(
+            keychain.load(),
+            Ok(Some(KEY.to_string())),
+            "the key is untouched"
+        );
 
         keychain.delete_setup_token().unwrap();
-        assert_eq!(keychain.load_setup_token(), Ok(None));
-        assert_eq!(keychain.load(), Ok(Some(KEY.to_string())), "deleting the token kept the key");
+        assert_eq!(saved_token(&keychain), None);
+        assert_eq!(
+            keychain.load(),
+            Ok(Some(KEY.to_string())),
+            "deleting the token kept the key"
+        );
         keychain.delete_setup_token().unwrap();
         keychain.delete().unwrap();
         assert_eq!(keychain.load(), Ok(None));
 
         let argv = std::fs::read_to_string(dir.path().join("argv")).unwrap();
-        assert!(!argv.contains(SETUP_TOKEN_VALUE), "the token must travel on stdin:\n{argv}");
+        assert!(
+            !argv.contains(SETUP_TOKEN_VALUE),
+            "the token must travel on stdin:\n{argv}"
+        );
         assert!(argv.contains("dev.vbcr.waylode.claude-setup-token"));
     }
 
@@ -766,7 +806,11 @@ exit 2
         let dir = tempfile::TempDir::new().unwrap();
         let keychain = fake_security(dir.path(), true);
         let error = keychain.save_setup_token(SETUP_TOKEN_VALUE).unwrap_err();
-        assert!(error.message().contains("did not keep"), "{}", error.message());
-        assert_eq!(keychain.load_setup_token(), Ok(None));
+        assert!(
+            error.message().contains("did not keep"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(saved_token(&keychain), None);
     }
 }

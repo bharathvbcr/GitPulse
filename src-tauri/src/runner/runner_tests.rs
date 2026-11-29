@@ -3217,7 +3217,7 @@ fn remote_dir_quoting_accepts_real_folders() {
         let out = Command::new("/bin/sh")
             .arg("-c")
             .arg(format!("printf '%s' {quoted}"))
-            .output()
+            .output_locked()
             .unwrap();
         assert_eq!(
             String::from_utf8(out.stdout).unwrap(),
@@ -3236,7 +3236,7 @@ fn remote_dir_quoting_accepts_real_folders() {
         .env("HOME", home.path())
         .arg("-c")
         .arg(format!("printf '%s' {tilde}"))
-        .output()
+        .output_locked()
         .unwrap();
     assert_eq!(
         String::from_utf8(out.stdout).unwrap(),
@@ -4013,4 +4013,54 @@ fn a_pipe_that_is_missing_is_a_failure_and_never_a_file_holding_the_token() {
     assert!(!child.wait().unwrap().success());
     assert!(std::fs::read_dir(&dir).unwrap().next().is_none(), "nothing was created");
     assert!(files_holding(&w.root(), FAKE_TOKEN).0.is_empty());
+}
+
+/// How many `ssh -G` calls (an empty command: they connect to nothing) the log holds.
+fn config_reads(w: &World) -> usize {
+    w.log().iter().filter(|(_, command)| command.is_empty()).count()
+}
+
+fn signin_line(w: &World) -> super::types::ProbeCheck {
+    w.service.list().unwrap()[0]
+        .last_probe
+        .as_ref()
+        .unwrap()
+        .checks
+        .iter()
+        .find(|c| c.id == "claude_signin")
+        .cloned()
+        .expect("a sign-in line")
+}
+
+/// The list reads the approvals once for every runner, and asks ssh only about
+/// a runner whose switch is on.
+#[test]
+fn the_runners_list_scans_the_approvals_once_and_asks_ssh_only_when_the_switch_is_on() {
+    let (w, _runner, approval) = signed_in_world();
+    let reads = config_reads(&w);
+    super::approval::SCANS.with(|scans| scans.set(0));
+    w.service.list().unwrap();
+    assert_eq!(super::approval::SCANS.with(|scans| scans.get()), 1, "one scan, switch off");
+    assert_eq!(config_reads(&w), reads, "ssh was not asked about a host with the switch off");
+
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    let reads = config_reads(&w);
+    super::approval::SCANS.with(|scans| scans.set(0));
+    let line = signin_line(&w);
+    assert_eq!(super::approval::SCANS.with(|scans| scans.get()), 1, "one scan, switch on");
+    assert_eq!(config_reads(&w), reads + 1, "one ssh -G for the one switched-on host");
+    assert!(line.detail.contains("uses your Mac's sign-in"), "{line:?}");
+}
+
+/// A host whose address could not be read just now is shown as not verified:
+/// not as holding, and not as the host's own login either.
+#[test]
+fn a_switched_on_host_that_cannot_be_read_is_not_verified_and_never_a_pass() {
+    let (w, _runner, approval) = signed_in_world();
+    w.service.approval_set_mac_signin(&approval, true).unwrap();
+    w.fail("mini", "ssh: connect to host mini port 22: Connection refused");
+    let line = signin_line(&w);
+    assert!(line.detail.contains("not verified just now"), "{line:?}");
+    assert_ne!(line.status, super::types::CheckStatus::Pass, "{line:?}");
+    assert!(!line.detail.contains("uses your Mac's sign-in"), "{line:?}");
 }

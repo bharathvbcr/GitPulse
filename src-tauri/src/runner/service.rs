@@ -7,10 +7,10 @@
 //! environment (so a test hands it a fake `ssh` rather than touching a network),
 //! the confirmation dialog and the clock.
 
+use super::approval::{self, GrantRequest, Tier};
 use super::bundle::{
     self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
 };
-use super::approval::{self, GrantRequest, Tier};
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch::{self, SignIn};
 use super::mac_signin;
@@ -21,9 +21,8 @@ use super::registry::{
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::types::{
-    ApprovalList, ApprovalView, EndedApproval,
-    CloudVmView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus,
-    RunnerView, StopOutcome, TeardownOutcome,
+    ApprovalList, ApprovalView, CloudVmView, EndedApproval, ProvisionBudgetView, RunnerProbe,
+    RunnerSession, RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome,
 };
 use super::wire::{self, is_session_id};
 use crate::desktop::confirm;
@@ -38,6 +37,25 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long the runners list waits for `ssh -G` of one host. The list is
+/// drawn each time the panel opens, so a slow ssh configuration must not hold
+/// it for [`CONFIG_TIMEOUT`]; a host it cannot read in time is shown as not
+/// verified, never as holding.
+const LIST_IDENTITY_TIMEOUT: Duration = Duration::from_secs(4);
+/// How many hosts the list reads at once.
+const LIST_IDENTITY_FANOUT: usize = 4;
+
+/// Where "use my Mac's sign-in" stands for a host. Three states, so a host that
+/// could not be checked is not folded into either of the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SigninState {
+    /// The switch is off, or its approval no longer holds.
+    Off,
+    /// The switch is on and the approval holds for the host as it is now.
+    Holds,
+    /// The switch is on, but the host could not be read just now.
+    Unverified,
+}
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -751,43 +769,117 @@ impl RunnerService {
     pub fn list(&self) -> Result<Vec<RunnerView>, RunnerError> {
         self.gate_features(false)?;
         let file = self.load()?;
+        // One scan of the approvals serves every runner, and ssh is asked only
+        // about the runners whose switch is on, a few at a time.
+        let records = self
+            .approvals()
+            .ok()
+            .and_then(|store| store.list().ok())
+            .map(|listing| listing.items);
+        let states = self.signin_states(&file.runners, records.as_deref().unwrap_or(&[]));
         Ok(file
             .runners
             .iter()
-            .map(|runner| {
+            .zip(states)
+            .map(|(runner, state)| {
                 let mut view = Self::view(runner);
                 // The host's own login is not what the agent will use here.
                 if let Some(probe) = view.last_probe.as_mut() {
-                    if self.mac_signin_holds(runner) {
-                        mac_signin::label_probe(probe);
-                    }
+                    Self::label_signin(probe, state);
                 }
                 view
             })
             .collect())
     }
 
-    /// Whether Claude agents started on `runner` get the Mac's sign-in right now
-    /// (the switch is on and its approval holds). Reads the approvals, and asks
-    /// ssh where the host goes only when the switch is on for it.
-    fn mac_signin_holds(&self, runner: &Runner) -> bool {
-        let Ok(store) = self.approvals() else {
-            return false;
-        };
-        let wanted = store
-            .for_runner(&runner.id)
-            .is_ok_and(|listing| listing.items.iter().any(|record| record.use_mac_signin));
-        if !wanted {
-            return false;
+    fn label_signin(probe: &mut RunnerProbe, state: SigninState) {
+        match state {
+            SigninState::Off => {}
+            SigninState::Holds => mac_signin::label_probe(probe),
+            SigninState::Unverified => mac_signin::label_probe_unverified(probe),
         }
-        let Ok(current) = self.current_identity(runner) else {
-            return false;
-        };
-        store
-            .mac_signin_active(&runner.id, self.now_ms(), &current)
+    }
+
+    /// Where the Mac sign-in stands for `runner`, given every approval record
+    /// (any runner's). Asks ssh where the host goes only when the switch is on.
+    fn signin_state(
+        &self,
+        runner: &Runner,
+        records: &[approval::RemoteApproval],
+        timeout: Duration,
+    ) -> SigninState {
+        let own = records
+            .iter()
+            .filter(|record| record.runner_id == runner.id);
+        if !approval::wants_mac_signin(own.clone()) {
+            return SigninState::Off;
+        }
+        match self.current_identity_within(runner, timeout) {
+            Err(_) => SigninState::Unverified,
+            Ok(current) => {
+                if approval::mac_signin_holder(own, self.now_ms(), &current).is_some() {
+                    SigninState::Holds
+                } else {
+                    SigninState::Off
+                }
+            }
+        }
+    }
+
+    /// [`Self::signin_state`] for every runner, reading at most
+    /// [`LIST_IDENTITY_FANOUT`] hosts at once.
+    fn signin_states(
+        &self,
+        runners: &[Runner],
+        records: &[approval::RemoteApproval],
+    ) -> Vec<SigninState> {
+        let mut states = vec![SigninState::Off; runners.len()];
+        let wanting: Vec<usize> = (0..runners.len())
+            .filter(|&at| {
+                approval::wants_mac_signin(
+                    records
+                        .iter()
+                        .filter(|record| record.runner_id == runners[at].id),
+                )
+            })
+            .collect();
+        for group in wanting.chunks(LIST_IDENTITY_FANOUT) {
+            let answers: Vec<(usize, SigninState)> = std::thread::scope(|scope| {
+                let handles: Vec<_> = group
+                    .iter()
+                    .map(|&at| {
+                        let runner = &runners[at];
+                        scope.spawn(move || {
+                            (
+                                at,
+                                self.signin_state(runner, records, LIST_IDENTITY_TIMEOUT),
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .zip(group)
+                    .map(|(handle, &at)| handle.join().unwrap_or((at, SigninState::Unverified)))
+                    .collect()
+            });
+            for (at, state) in answers {
+                states[at] = state;
+            }
+        }
+        states
+    }
+
+    /// [`Self::signin_state`] for one runner, reading its own approvals.
+    fn signin_state_of(&self, runner: &Runner) -> SigninState {
+        match self
+            .approvals()
             .ok()
-            .flatten()
-            .is_some()
+            .and_then(|store| store.for_runner(&runner.id).ok())
+        {
+            Some(listing) => self.signin_state(runner, &listing.items, CONFIG_TIMEOUT),
+            None => SigninState::Off,
+        }
     }
 
     fn view(runner: &Runner) -> RunnerView {
@@ -1710,9 +1802,7 @@ impl RunnerService {
         let mut stored = evaluated.probe.clone();
         // Only the answer carries the label: what is stored is what the host
         // said, and the label follows the switch, which can change at any time.
-        if self.mac_signin_holds(&runner) {
-            mac_signin::label_probe(&mut stored);
-        }
+        Self::label_signin(&mut stored, self.signin_state_of(&runner));
         self.update(|file| {
             let runner = file
                 .runners
@@ -1827,7 +1917,7 @@ impl RunnerService {
             .into());
         }
         let mut message = format!(
-            "Remove the runner '{}' ({})?\n\nGitPulse forgets it. Files a session left on the \
+            "Remove the runner '{}' ({})?\n\nWaylode forgets it. Files a session left on the \
              runner (under ~/{}) are not deleted; use Clean up on a session first \
              for that.",
             plain(&runner.label, 80),
@@ -1843,7 +1933,7 @@ impl RunnerService {
         }
         if !open.is_empty() {
             message.push_str(&format!(
-                "\n\nGitPulse could not reach the runner to check, and it has {} session(s) not \
+                "\n\nWaylode could not reach the runner to check, and it has {} session(s) not \
                  known to be ended. They may still be running, outside Waylode's reach.",
                 open.len()
             ));
@@ -1971,13 +2061,25 @@ impl RunnerService {
     /// What the host is right now: the digest of where `ssh -G` says its alias
     /// goes, and the host keys pinned for it. Reads local configuration only,
     /// and connects to nothing. The folder is not read (`remote` is `None`).
-    pub(crate) fn current_identity(&self, runner: &Runner) -> Result<approval::Current, RunnerRefusal> {
+    pub(crate) fn current_identity(
+        &self,
+        runner: &Runner,
+    ) -> Result<approval::Current, RunnerRefusal> {
+        self.current_identity_within(runner, CONFIG_TIMEOUT)
+    }
+
+    /// [`Self::current_identity`] with its own bound on `ssh -G`.
+    fn current_identity_within(
+        &self,
+        runner: &Runner,
+        timeout: Duration,
+    ) -> Result<approval::Current, RunnerRefusal> {
         let env = self.env_for(runner);
         let config = ssh::run(
             &env,
             &ssh::config_argv(&env, &runner.alias)?,
             None,
-            CONFIG_TIMEOUT,
+            timeout,
             ssh::MAX_OUTPUT,
         )?
         .check("Reading the ssh configuration")?;
@@ -2010,8 +2112,16 @@ impl RunnerService {
             CONFIG_TIMEOUT,
         )?;
         let values = key_values(&run.stdout);
-        let reply = || refuse(Code::RemoteFailed, "The host did not say what that folder is.");
-        let path = values.get("path").filter(|p| p.starts_with('/')).ok_or_else(reply)?;
+        let reply = || {
+            refuse(
+                Code::RemoteFailed,
+                "The host did not say what that folder is.",
+            )
+        };
+        let path = values
+            .get("path")
+            .filter(|p| p.starts_with('/'))
+            .ok_or_else(reply)?;
         let inode = values
             .get("inode")
             .and_then(|v| v.parse::<u64>().ok())
@@ -2077,7 +2187,9 @@ impl RunnerService {
             remote_path: record.remote_path.clone(),
             granted_at: iso(record.granted_at),
             last_used_at: iso(record.last_used_at),
-            expires_at: iso(record.last_used_at.saturating_add(approval::APPROVAL_TTL_MS)),
+            expires_at: iso(record
+                .last_used_at
+                .saturating_add(approval::APPROVAL_TTL_MS)),
             status: status.to_string(),
             use_mac_signin: record.use_mac_signin,
             mac_signin_label: (record.use_mac_signin && holds)
@@ -2138,7 +2250,11 @@ impl RunnerService {
                     .to_string(),
                 });
             }
-            let status = if current.is_some() { "valid" } else { "unverified" };
+            let status = if current.is_some() {
+                "valid"
+            } else {
+                "unverified"
+            };
             for record in records {
                 if ended.iter().any(|(gone, _)| gone.id() == record.id()) {
                     continue;
@@ -2177,7 +2293,11 @@ impl RunnerService {
         };
         let mut current = self.current_identity(runner)?;
         current.remote = Some(self.read_folder(runner, folder)?);
-        let display = format!("{} ({})", plain(&runner.label, 80), plain(&runner.alias, 80));
+        let display = format!(
+            "{} ({})",
+            plain(&runner.label, 80),
+            plain(&runner.alias, 80)
+        );
         let record = self
             .approvals()?
             .grant_confirmed(
@@ -2225,15 +2345,28 @@ impl RunnerService {
         };
         let runner = Self::runner_in(&file, &record.runner_id)?;
         let current = self.current_identity(runner)?;
-        if enabled && !self.deps().tokens.present().map_err(|e| refuse(Code::RunnerNotReady, e.message()))? {
+        if enabled
+            && !self
+                .deps()
+                .tokens
+                .present()
+                .map_err(|e| refuse(Code::RunnerNotReady, e.message()))?
+        {
             return Err(refuse(
                 Code::RunnerNotReady,
-                "No Claude sign-in token is saved on this Mac. Run `claude setup-token`, save the \
-                 token in Waylode's settings, then turn this on.",
+                format!(
+                    "No Claude sign-in token is saved on this Mac. Run `claude setup-token`, save \
+                     the token under '{}' in the Runners panel, then turn this on.",
+                    mac_signin::TOKEN_CONTROL
+                ),
             )
             .into());
         }
-        let display = format!("{} ({})", plain(&runner.label, 80), plain(&runner.alias, 80));
+        let display = format!(
+            "{} ({})",
+            plain(&runner.label, 80),
+            plain(&runner.alias, 80)
+        );
         let updated = store
             .set_mac_signin_confirmed(
                 approval_id,
@@ -2294,8 +2427,12 @@ impl RunnerService {
             Ok(Some(token)) => Ok(Some((token, active.id()))),
             Ok(None) => Err(refuse(
                 Code::RunnerNotReady,
-                "This host is set to use your Mac's sign-in, but no Claude sign-in token is saved \
-                 on this Mac. Save one in Waylode's settings, or turn the setting off for this host.",
+                format!(
+                    "This host is set to use your Mac's sign-in, but no Claude sign-in token is \
+                     saved on this Mac. Save one under '{}' in the Runners panel, or turn \
+                     'Use my Mac's Claude sign-in' off for this host.",
+                    mac_signin::TOKEN_CONTROL
+                ),
             )
             .into()),
             Err(error) => Err(refuse(
@@ -2355,10 +2492,20 @@ impl RunnerService {
     ) -> Result<(), RunnerRefusal> {
         let env = self.env_for(runner);
         let argv = ssh::batch_argv(&env, &runner.alias, &Self::token_pipe_command(sid, "cat")?)?;
-        let mut line = token.expose().as_bytes().to_vec();
+        // Allocated with room for the newline, so the push never reallocates and
+        // leaves an unwiped copy behind; the line is wiped when it goes. The
+        // bounded runner borrows the slice (Unix) and does not copy it.
+        let mut line = zeroize::Zeroizing::new(Vec::with_capacity(token.expose().len() + 1));
+        line.extend_from_slice(token.expose().as_bytes());
         line.push(b'\n');
-        let sent = ssh::run(&env, &argv, Some(&line), MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT)
-            .and_then(|run| run.check("Handing over the Mac's sign-in"));
+        let sent = ssh::run(
+            &env,
+            &argv,
+            Some(&line[..]),
+            MAC_SIGNIN_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )
+        .and_then(|run| run.check("Handing over the Mac's sign-in"));
         if sent.is_err() {
             // An empty line: `start.sh` reads nothing and exits now, rather
             // than at its own wait bound.

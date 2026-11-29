@@ -240,8 +240,14 @@ fn the_mac_sign_in_is_a_confirmed_grant_that_only_a_valid_approval_can_hold() {
         .set_mac_signin_confirmed(&id, true, NOW, &host_now(), "mini", &|title, body| {
             assert!(title.contains("Mac's Claude sign-in"));
             assert!(
-                body.contains("read the token"),
+                body.contains("read it from the agent's environment")
+                    && body.contains("lasts a year")
+                    && body.contains("login-Keychain item"),
                 "the risk is stated: {body}"
+            );
+            assert!(
+                !body.contains("hidden") && body.contains("not a guarantee"),
+                "the scrub is not oversold: {body}"
             );
             true
         })

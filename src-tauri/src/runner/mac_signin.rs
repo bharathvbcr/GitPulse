@@ -20,25 +20,51 @@
 //! 2. So `start.sh` blocks reading a **named pipe** that the runner made beside
 //!    it (`mkfifo`, mode 0600, in the session's private folder). A pipe has no
 //!    contents on disk: the bytes pass from one process to the other through the
-//!    kernel and are gone. If the Mac never writes, the pane waits on the pipe
-//!    until the person closes it (delivery itself gives up after 20 seconds).
+//!    kernel and are gone. If the Mac never writes, `start.sh` gives up after
+//!    [`super::launch::MAC_SIGNIN_WAIT_SECS`] (30) seconds and exits 1; the Mac's own
+//!    delivery gives up after 20 seconds and writes an abort line (an empty
+//!    line), which ends the wait at once.
 //! 3. The Mac writes the token to that pipe over a batch ssh call, on that call's
 //!    **stdin** (`[ -p pipe ] && cat > pipe`; the command line is a constant).
 //!    The `-p` test means a pipe that is missing is a refusal, never a regular
 //!    file that would hold the token.
 //! 4. `start.sh` reads it with the shell's own `read` into a variable, removes
-//!    the pipe, `export`s it and `exec`s the agent: the one process that gets it.
+//!    the pipe, `export`s it, turns on Claude Code's subprocess scrub
+//!    (`CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`) and `exec`s the agent. The agent is
+//!    the process that holds it.
 //!
-//! **Security impact.** While the agent runs, any process running as that user
-//! on the host can read the token from the agent's environment, and a
+//! **Security impact.** The scrub asks Claude Code to remove credentials from
+//! the commands, hooks and MCP servers the agent starts. It is one layer, not a
+//! guarantee, and nothing here has yet shown that it removes this variable
+//! (the real-host test, T-55, is what would): so nothing may claim the token is
+//! hidden from the agent's children. A host whose Claude Code is older than
+//! [`super::launch::MIN_SCRUB_CLAUDE`] or of unknown version is refused. With
+//! the scrub on, on Linux the agent's shell commands lose `ps`, `pgrep` and
+//! `kill` visibility of the host's other processes, `CLAUDE_CONFIG_DIR` and
+//! other credential-shaped variables are stripped from hooks and MCP servers,
+//! and `GITHUB_TOKEN` is left in place. Any other process running as that user
+//! on the host can still read the token from the agent's environment, and a
 //! compromised host could take a token that lasts a year. That is why it is
 //! per host, off by default, confirmed on the Mac, and labelled
 //! ([`LABEL`]). The provider's documentation does not say how a setup token is
 //! revoked, so a leaked one cannot be assumed recoverable.
+//!
+//! **At rest on the Mac.** The token is a login-Keychain item created by
+//! `/usr/bin/security` ([`crate::harness::claude_key`]). Any process running as
+//! the user on this Mac, a local agent included, can read it without a prompt
+//! while the Keychain is unlocked; the Claude API key item is stored the same
+//! way. In memory it is held in wiping buffers on a best-effort basis: the
+//! `security` child's pipes and the kernel's buffers cannot be wiped.
 
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use crate::harness::claude_key::{Keychain, SETUP_TOKEN_ENV};
 use crate::ipc_error::CommandError;
+use zeroize::Zeroizing;
+
+/// The name of the control that saves the token, as the Runners panel shows
+/// it. The refusals that send a person there say this; a test reads the panel
+/// to prove the control exists under this name.
+pub const TOKEN_CONTROL: &str = "Mac sign-in token";
 
 /// What a host that gets the Mac's sign-in is called wherever it is shown.
 pub const LABEL: &str = "uses your Mac's sign-in";
@@ -48,13 +74,15 @@ pub const TOKEN_ENV: &str = SETUP_TOKEN_ENV;
 
 /// A token that cannot be printed: it has no `Display`, and its `Debug` is
 /// redacted, so it cannot reach a log through a format string.
-pub struct Token(String);
+pub struct Token(Zeroizing<String>);
+
+impl zeroize::ZeroizeOnDrop for Token {}
 
 impl Token {
     /// A token that holds only what [`crate::harness::claude_key::validate_setup_token`] allows.
     pub fn new(raw: &str) -> Result<Self, CommandError> {
         crate::harness::claude_key::validate_setup_token(raw)
-            .map(|token| Self(token.to_string()))
+            .map(|token| Self(Zeroizing::new(token.to_string())))
             .map_err(CommandError::from)
     }
 
@@ -90,7 +118,7 @@ impl TokenSource for KeychainTokens {
     }
 
     fn present(&self) -> Result<bool, CommandError> {
-        Ok(Keychain::system()?.setup_token_present()?)
+        Keychain::system()?.setup_token_present()
     }
 }
 
@@ -131,16 +159,66 @@ pub fn label_probe(probe: &mut RunnerProbe) {
         "This host {LABEL}: Waylode hands Claude agents it starts here the token saved in your \
          Mac's Keychain, so the host's own Claude login is not used."
     );
+    set_signin_line(probe, CheckStatus::Pass, detail);
+}
+
+/// For a host whose switch is on but whose approval could not be checked just
+/// now (its ssh configuration could not be read in time): never a pass, and
+/// not the host's own login line either.
+pub fn label_probe_unverified(probe: &mut RunnerProbe) {
+    set_signin_line(
+        probe,
+        CheckStatus::NotRun,
+        "Mac sign-in is on for this host; not verified just now. Waylode could not read where the \
+         host's address goes, so it cannot say the approval still holds."
+            .to_string(),
+    );
+}
+
+fn set_signin_line(probe: &mut RunnerProbe, status: CheckStatus, detail: String) {
     match probe.checks.iter_mut().find(|c| c.id == "claude_signin") {
         Some(check) => {
-            check.status = CheckStatus::Pass;
+            check.status = status;
             check.detail = detail;
         }
         None => probe.checks.push(ProbeCheck {
             id: "claude_signin".into(),
-            status: CheckStatus::Pass,
+            status,
             detail,
             required: false,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wipes_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+
+    /// A refusal that names a place must name one that exists: the control is
+    /// in the Runners panel, under the name the refusals use, and the switch
+    /// they mention is there too.
+    #[test]
+    fn the_control_the_refusals_name_exists_in_the_panel() {
+        let approvals = include_str!("../../../src/lib/components/runners/RunnerApprovals.svelte");
+        let panel = include_str!("../../../src/lib/components/runners/RunnersPanel.svelte");
+        assert!(approvals.contains(&format!("<div class=\"gp-label\">{TOKEN_CONTROL}</div>")));
+        assert!(approvals.contains("Use my Mac's Claude sign-in"));
+        assert!(approvals.contains("type=\"password\""));
+        assert!(
+            panel.contains("<RunnerApprovals"),
+            "the panel mounts the approvals section"
+        );
+    }
+
+    /// The token and what the Keychain loader hands out wipe themselves when
+    /// dropped. A change back to a plain `String` fails to compile here.
+    #[test]
+    fn the_token_and_its_loader_wipe_what_they_hold() {
+        wipes_on_drop::<Token>();
+        wipes_on_drop::<Zeroizing<String>>();
+        let _: fn(&Keychain) -> Result<Option<Zeroizing<String>>, CommandError> =
+            Keychain::load_setup_token;
     }
 }
