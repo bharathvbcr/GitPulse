@@ -68,9 +68,13 @@ Manvi, Codex, Grok and Antigravity, plus a Browser tab for local dev servers (ma
 ## Guards and trust
 
 **Per-repository trust.** Opening a checkout asks for **Trust and Open**. Trust is per repository (bound to
-its common Git directory), is stored outside the repository, and can be revoked from the tab. Only the
-desktop can grant it: the MCP server refuses an untrusted repository (`untrusted_repository` for the task tools, `REPOSITORY_TRUST_REQUIRED` for the others, and some reads such as provenance too)
-and cannot grant trust itself. Trust permits the repository's hooks and project tools to run under your
+its common Git directory), is stored outside the repository, and can be revoked from the tab. On macOS the
+desktop grants it. On a headless Linux host, where there is no desktop, you grant it in a terminal with
+`waylode-mcp trust <path>` (it shows the repository and asks you to type its folder name; `--yes` skips
+the question for a setup script and is recorded as scripted, `--list` shows who recorded each grant, and
+`--revoke <path>` removes one). The MCP server refuses an untrusted repository (`untrusted_repository` for
+the task tools, `REPOSITORY_TRUST_REQUIRED` for the others, and some reads such as provenance too)
+and never grants trust itself. Trust permits the repository's hooks and project tools to run under your
 account. It is an execution decision, not an OS sandbox.
 
 ![The Trust this repository? prompt, shown when a new checkout is opened](assets/trust-prompt.webp)

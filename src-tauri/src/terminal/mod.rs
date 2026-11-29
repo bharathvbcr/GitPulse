@@ -1988,8 +1988,8 @@ fn build_pty_command(
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
     const SCRUB_ENV_KEYS: [&str; 20] = [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
+        crate::agent_env::CLAUDE_CODE,
+        crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
         orchestrate::LEGACY_SESSION_TOKEN_ENV,
         orchestrate::ORCHESTRATE_CALLER_ENV,
@@ -2497,8 +2497,8 @@ fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
                 | "GIT_CONFIG_SYSTEM"
                 | "GIT_CONFIG_COUNT"
                 | "GIT_CONFIG_PARAMETERS"
-                | "CLAUDECODE"
-                | "CLAUDE_CODE_ENTRYPOINT"
+                | crate::agent_env::CLAUDE_CODE
+                | crate::agent_env::CLAUDE_CODE_ENTRYPOINT
         ) || name.starts_with("GIT_CONFIG_KEY_")
             || name.starts_with("GIT_CONFIG_VALUE_")
         {

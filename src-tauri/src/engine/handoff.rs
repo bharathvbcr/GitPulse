@@ -982,6 +982,13 @@ pub fn spawn_report(spawn_requested: bool, delivery_outcome: Option<&str>) -> Sp
                     .into(),
             ),
         },
+        (true, Some("no_desktop_on_host")) => SpawnReport {
+            started: false,
+            warning: Some(
+                "No agent was started: this is a headless host with no Waylode desktop app to spawn it, and nothing was queued. The handoff is on the bus; start the agent yourself."
+                    .into(),
+            ),
+        },
         (true, Some(pending)) if PENDING_SPAWN_OUTCOMES.contains(&pending) => SpawnReport {
             started: false,
             warning: Some(format!(
@@ -1477,6 +1484,9 @@ mod tests {
         let offline = spawn_report(true, Some("owner_offline_queued"));
         assert!(!offline.started);
         assert!(offline.warning.unwrap().contains("No agent was started"));
+        let headless = spawn_report(true, Some("no_desktop_on_host"));
+        assert!(!headless.started);
+        assert!(headless.warning.unwrap().contains("headless host"));
         assert_eq!(
             spawn_report(true, Some("woken_immediately")),
             SpawnReport {

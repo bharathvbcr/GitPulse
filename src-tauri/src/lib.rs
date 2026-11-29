@@ -17,6 +17,7 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod agent_env;
 pub mod browser;
 pub mod ci_local;
 pub mod codeintel;
@@ -86,6 +87,11 @@ pub(crate) mod test_support;
 pub mod tool_capability;
 pub mod tool_config;
 pub mod tool_install;
+// The CLI grant path exists only where there is no desktop to grant: the
+// headless build ships it, and the desktop build compiles it for its tests
+// alone, so the shipped app carries no second way to grant trust.
+#[cfg(any(test, not(feature = "gui")))]
+pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;

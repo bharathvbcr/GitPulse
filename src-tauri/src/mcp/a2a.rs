@@ -318,10 +318,25 @@ pub(crate) fn dispatch_kickoff_spawn(
         }),
         Some(Err(err)) => Err(format!("desktop kickoff spawn failed: {err}")),
         None => Ok(KickoffSpawnOutcome {
-            delivery_outcome: "owner_offline_queued".to_string(),
+            delivery_outcome: unreached_spawn_outcome(cfg!(not(feature = "gui"))).to_string(),
             run_id: None,
             worktree_path: Some(target_repo),
         }),
+    }
+}
+
+/// What a kickoff reports when no desktop owner answered the spawn request.
+///
+/// With a desktop build the owner may simply not be running yet, and the
+/// request waits for it (`owner_offline_queued`). A headless host has no
+/// desktop that could ever come, so saying "queued" would promise a delivery
+/// that cannot happen; `no_desktop_on_host` says the spawn was not made.
+/// A pure function of `headless` so both answers are tested in one build.
+pub(crate) fn unreached_spawn_outcome(headless: bool) -> &'static str {
+    if headless {
+        "no_desktop_on_host"
+    } else {
+        "owner_offline_queued"
     }
 }
 

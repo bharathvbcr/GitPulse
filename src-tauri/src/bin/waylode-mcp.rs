@@ -800,6 +800,7 @@ USAGE:
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
     waylode-mcp read <uri> [--compact] [--timeout-ms N]
+    waylode-mcp trust <path> | --yes <path> | --list | --revoke <path>
 
 With no arguments it speaks JSON-RPC (MCP) over stdin and stdout until stdin
 closes. An MCP host starts it that way; see `npm run mcp:install`.
@@ -816,6 +817,16 @@ deferred under load is deferred here too.
     waylode-mcp call waylode_list_tasks repo_path=/abs/repo limit=20
     echo '{\"repo_path\":\"/abs/repo\",\"title\":\"...\"}' | waylode-mcp call waylode_add_task --json - --write
     waylode-mcp read waylode://server/manifest
+
+`trust` grants a repository the trust every other command requires, on a host
+with no Waylode desktop (a Linux cloud or SSH machine). Run it yourself, in a
+terminal: it shows the repository and asks you to type its folder name, and it
+refuses without a terminal on stdin and stderr, and inside an agent session.
+`trust --yes <path>` skips that for a setup script and records the grant as
+scripted (an agent on this host could have run it, so that label is not a
+gate); `trust --list` shows each grant and who recorded it; `trust --revoke
+<path>` removes one. The desktop build grants in the Waylode app instead, and
+its `trust` says so and exits 1. This server never grants trust itself.
 
 A key=value is typed by the tool's schema: a string property takes the text as
 it is, any other type takes JSON (limit=20, include=true, paths='[\"a\"]').
@@ -1029,7 +1040,7 @@ fn exit_reaping(code: i32) -> ! {
 // ---------------------------------------------------------------------------
 
 /// The first arguments that select a one-shot command instead of serving.
-const CLI_COMMANDS: [&str; 4] = ["tools", "describe", "call", "read"];
+const CLI_COMMANDS: [&str; 5] = ["tools", "describe", "call", "read", "trust"];
 
 /// Exit statuses of the one-shot commands. Distinct, so a caller chaining
 /// `&&` never reads "could not look" as "looked and found nothing".
@@ -1096,7 +1107,63 @@ impl CliOutput {
 /// instead, so the process declares itself short-lived first.
 fn run_one_shot(args: &[String]) -> i32 {
     waylode_lib::devmap::live::run_process_short_lived();
-    run_command(args)
+    match args.split_first() {
+        Some((command, rest)) if command == "trust" => run_trust(rest),
+        _ => run_command(args),
+    }
+}
+
+/// What `trust` says in the desktop build. Trust there is granted in the app,
+/// and a second way to grant is not shipped in it, so this refuses rather than
+/// reading as an unknown command.
+#[cfg(feature = "gui")]
+fn desktop_trust_notice() -> CliOutput {
+    CliOutput {
+        code: exit_status::TOOL_ERROR,
+        stdout: String::new(),
+        stderr: "waylode-mcp: grant trust in the Waylode app on this Mac: open the repository and \
+                 choose Trust and Open. `waylode-mcp trust` exists only in the headless Linux \
+                 build, which has no app to open.\n"
+            .to_owned(),
+    }
+}
+
+#[cfg(feature = "gui")]
+fn run_trust(_args: &[String]) -> i32 {
+    let output = desktop_trust_notice();
+    eprint!("{}", output.stderr);
+    output.code
+}
+
+/// `trust` on a host with no desktop: [`waylode_lib::trust_cli`] with this
+/// process's own terminals, environment and streams.
+#[cfg(not(feature = "gui"))]
+fn run_trust(args: &[String]) -> i32 {
+    use std::io::IsTerminal;
+    use waylode_lib::trust_cli;
+    let command = match trust_cli::parse(args) {
+        Ok(command) => command,
+        Err(message) => {
+            eprintln!("waylode-mcp: {message}\n{}", trust_cli::USAGE);
+            return trust_cli::exit::USAGE;
+        }
+    };
+    let stdin = io::stdin();
+    let stdin_is_terminal = stdin.is_terminal();
+    let stderr_is_terminal = io::stderr().is_terminal();
+    let mut input = stdin.lock();
+    let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
+    trust_cli::run(
+        command,
+        &mut trust_cli::Host {
+            stdin_is_terminal,
+            stderr_is_terminal,
+            env: &|name| std::env::var(name).ok(),
+            input: &mut input,
+            stdout: &mut stdout,
+            stderr: &mut stderr,
+        },
+    )
 }
 
 fn run_command(args: &[String]) -> i32 {
@@ -2938,8 +3005,43 @@ mod cli_tests {
             lines.next(),
             Some(format!("{} {}", mcp::SERVER_NAME, mcp::server_version()).as_str())
         );
-        assert_eq!(lines.next(), Some("commands: tools, describe, call, read"));
+        assert_eq!(
+            lines.next(),
+            Some("commands: tools, describe, call, read, trust")
+        );
         assert_eq!(lines.next(), None);
+    }
+
+    #[test]
+    fn trust_is_a_routed_command_not_an_unknown_argument() {
+        assert_eq!(
+            invocation(&args(&["trust", "--list"])),
+            Invocation::Command(args(&["trust", "--list"]))
+        );
+        for form in ["trust <path>", "--yes <path>", "--list", "--revoke <path>"] {
+            assert!(USAGE.contains(form), "--help lacks `trust {form}`");
+        }
+    }
+
+    /// The desktop build grants in the app. `trust` there says so and fails,
+    /// where it used to be exit 2 and "unexpected argument".
+    #[cfg(feature = "gui")]
+    #[test]
+    fn trust_on_the_desktop_build_points_at_the_app_and_exits_1() {
+        let notice = desktop_trust_notice();
+        assert_eq!(notice.code, 1);
+        assert!(notice.stdout.is_empty());
+        assert!(
+            notice.stderr.contains("Waylode app on this Mac"),
+            "{}",
+            notice.stderr
+        );
+        assert!(
+            notice.stderr.contains("Trust and Open"),
+            "{}",
+            notice.stderr
+        );
+        assert!(!notice.stderr.contains("unexpected argument"));
     }
 
     #[test]

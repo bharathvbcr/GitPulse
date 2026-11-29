@@ -215,11 +215,16 @@ fn command_line_arguments_are_answered_without_serving() {
         let (code, stdout, stderr) = run_with_args(&[flag]);
         assert_eq!(code, Some(0), "{flag}: {stderr}");
         // The first line is the version alone, as it always was; the second
-        // names the one-shot commands, for mcp:doctor.
+        // names the one-shot commands, for mcp:doctor. `trust` is listed in
+        // every build, because every build routes it (`CLI_COMMANDS`, pinned
+        // to `SERVER_COMMANDS` in scripts/check-mcp-install.mjs): the headless
+        // build grants, and the desktop build answers it with a pointer to the
+        // app and exit 1 rather than "unexpected argument". What each build
+        // does with it is `trust_cli_process.rs`, which is cfg-split by build.
         assert_eq!(
             stdout,
             format!(
-                "waylode-mcp {}\ncommands: tools, describe, call, read\n",
+                "waylode-mcp {}\ncommands: tools, describe, call, read, trust\n",
                 env!("CARGO_PKG_VERSION")
             ),
             "{flag}"

@@ -3934,7 +3934,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "spawn_outcome": {
                         "type": ["string", "null"],
-                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), or owner_offline_queued (the app did not answer and nothing is recorded). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
+                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), owner_offline_queued (a desktop build did not answer and nothing is recorded), or no_desktop_on_host (a headless build where no desktop exists to spawn it and nothing was queued). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
                     }
                 },
                 "required": [
