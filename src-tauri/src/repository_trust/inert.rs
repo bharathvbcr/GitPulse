@@ -392,7 +392,9 @@ pub(crate) fn allowed(
             Some(sub) => format!("{section}.{sub}.{key}"),
             None => format!("{section}.{key}"),
         };
-        no(format!("config sets {shown}, which is not on the inert allowlist"))
+        no(format!(
+            "config sets {shown}, which is not on the inert allowlist"
+        ))
     };
     let transport = |value: Option<&str>| -> Result<(), NotInert> {
         match value {
@@ -409,10 +411,23 @@ pub(crate) fn allowed(
     };
     match (section.as_str(), subsection) {
         ("core", None) => match key.as_str() {
-            "repositoryformatversion" | "filemode" | "bare" | "logallrefupdates" | "ignorecase"
-            | "precomposeunicode" | "symlinks" | "autocrlf" | "safecrlf" | "eol"
-            | "untrackedcache" | "checkstat" | "trustctime" | "sparsecheckout"
-            | "sparsecheckoutcone" | "commitgraph" | "multipackindex" => Ok(()),
+            "repositoryformatversion"
+            | "filemode"
+            | "bare"
+            | "logallrefupdates"
+            | "ignorecase"
+            | "precomposeunicode"
+            | "symlinks"
+            | "autocrlf"
+            | "safecrlf"
+            | "eol"
+            | "untrackedcache"
+            | "checkstat"
+            | "trustctime"
+            | "sparsecheckout"
+            | "sparsecheckoutcone"
+            | "commitgraph"
+            | "multipackindex" => Ok(()),
             // Git's built-in daemon, never a path or a program: anything that is
             // not a plain boolean word is read by Git as the program to run.
             "fsmonitor" => match value.map(str::to_ascii_lowercase).as_deref() {
@@ -476,7 +491,8 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     /// What `git init` writes, plus the keys the owner's repositories carry.
-    const PLAIN: &str = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
+    const PLAIN: &str =
+        "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
         \tlogallrefupdates = true\n\tignorecase = true\n\tprecomposeunicode = true\n\
         [remote \"origin\"]\n\turl = https://example.com/a.git\n\
         \tfetch = +refs/heads/*:refs/remotes/origin/*\n\
@@ -499,8 +515,10 @@ mod tests {
 
     #[test]
     fn section_and_key_names_compare_case_insensitively() {
-        assess_config("[CORE]\n\tFileMode = true\n[Remote \"o\"]\n\tURL = https://x/y\n\tFetch = +a:b\n")
-            .expect("case does not change what a key is");
+        assess_config(
+            "[CORE]\n\tFileMode = true\n[Remote \"o\"]\n\tURL = https://x/y\n\tFetch = +a:b\n",
+        )
+        .expect("case does not change what a key is");
         // And the same spelling of a rejected key is rejected.
         assert!(refused("[CORE]\n\tHooksPath = hooks\n").contains("core.hookspath"));
         assert!(refused("[Alias]\n\tco = checkout\n").contains("alias.co"));
@@ -532,13 +550,22 @@ mod tests {
             ("[core]\n\tpager = sh\n", "core.pager"),
             ("[core]\n\teditor = sh\n", "core.editor"),
             ("[alias]\n\tst = !sh -c x\n", "alias.st"),
-            ("[filter \"lfs\"]\n\tclean = git-lfs clean\n", "filter.lfs.clean"),
+            (
+                "[filter \"lfs\"]\n\tclean = git-lfs clean\n",
+                "filter.lfs.clean",
+            ),
             ("[credential]\n\thelper = store\n", "credential.helper"),
-            ("[credential \"https://x\"]\n\thelper = !x\n", "credential.https://x.helper"),
+            (
+                "[credential \"https://x\"]\n\thelper = !x\n",
+                "credential.https://x.helper",
+            ),
             ("[diff]\n\texternal = sh\n", "diff.external"),
             ("[diff \"x\"]\n\ttextconv = sh\n", "diff.x.textconv"),
             ("[gpg]\n\tprogram = sh\n", "gpg.program"),
-            ("[url \"ext::sh\"]\n\tinsteadOf = https://x\n", "url.ext::sh.insteadof"),
+            (
+                "[url \"ext::sh\"]\n\tinsteadOf = https://x\n",
+                "url.ext::sh.insteadof",
+            ),
             ("[include]\n\tpath = ../x\n", "include"),
             ("[includeIf \"gitdir:/\"]\n\tpath = ../x\n", "includeif"),
             ("[remote \"o\"]\n\turl = ext::sh -c x\n", "transport"),
@@ -549,7 +576,10 @@ mod tests {
             ("[submodule \"s\"]\n\tupdate = !sh\n", "submodule.s.update"),
             ("[sequence]\n\teditor = sh\n", "sequence.editor"),
             ("[core]\n\tworktree = /\n", "core.worktree"),
-            ("[extensions]\n\tsomethingnew = 1\n", "extensions.somethingnew"),
+            (
+                "[extensions]\n\tsomethingnew = 1\n",
+                "extensions.somethingnew",
+            ),
         ] {
             let reason = refused(text);
             assert!(
@@ -587,7 +617,8 @@ mod tests {
 
     #[test]
     fn a_comment_does_not_hide_a_value_and_does_not_become_one() {
-        assess_config("[core]\n\tfilemode = true # git init wrote this\n").expect("trailing comment");
+        assess_config("[core]\n\tfilemode = true # git init wrote this\n")
+            .expect("trailing comment");
         let reason = refused("[remote \"o\"]\n\turl = https://x # fine\n\tpushurl = ext::sh\n");
         assert!(reason.contains("transport"));
         // A `#` inside quotes is part of the value.
@@ -622,7 +653,11 @@ mod tests {
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .output_locked()
                 .unwrap();
-            assert!(out.status.success(), "git rejected {text:?}: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "git rejected {text:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let theirs: Vec<(String, Option<String>)> = out
                 .stdout
                 .split(|b| *b == 0)
@@ -692,7 +727,10 @@ mod tests {
         let repo = repo();
         assess(&repo.common).unwrap();
         append(&repo, "[core]\n\thooksPath = /tmp/h\n");
-        assert!(assess(&repo.common).unwrap_err().0.contains("core.hookspath"));
+        assert!(assess(&repo.common)
+            .unwrap_err()
+            .0
+            .contains("core.hookspath"));
         // And back: nothing is remembered, in either direction.
         let text = std::fs::read_to_string(repo.common.join("config")).unwrap();
         std::fs::write(
@@ -720,7 +758,10 @@ mod tests {
         let hooks = repo.common.join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
         std::os::unix::fs::symlink("/bin/sh", hooks.join("evil.sample")).unwrap();
-        assert!(assess(&repo.common).is_err(), "a .sample symlink can point anywhere");
+        assert!(
+            assess(&repo.common).is_err(),
+            "a .sample symlink can point anywhere"
+        );
         std::fs::remove_dir_all(&hooks).unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         std::os::unix::fs::symlink(elsewhere.path(), &hooks).unwrap();
@@ -739,14 +780,20 @@ mod tests {
     fn a_config_worktree_anywhere_is_not_inert() {
         let repo = repo();
         std::fs::write(repo.common.join("config.worktree"), "").unwrap();
-        assert!(assess(&repo.common).unwrap_err().0.contains("config.worktree"));
+        assert!(assess(&repo.common)
+            .unwrap_err()
+            .0
+            .contains("config.worktree"));
         std::fs::remove_file(repo.common.join("config.worktree")).unwrap();
         assess(&repo.common).unwrap();
         let linked = repo.common.join("worktrees").join("w");
         std::fs::create_dir_all(&linked).unwrap();
         assess(&repo.common).expect("a registry entry without a config.worktree is fine");
         std::fs::write(linked.join("config.worktree"), "[core]\n\thooksPath = /x\n").unwrap();
-        assert!(assess(&repo.common).unwrap_err().0.contains("linked worktree"));
+        assert!(assess(&repo.common)
+            .unwrap_err()
+            .0
+            .contains("linked worktree"));
     }
 
     #[test]
@@ -759,13 +806,19 @@ mod tests {
     #[test]
     fn an_oversize_or_unparseable_config_is_not_inert() {
         let repo = repo();
-        let big = format!("[user]\n\tname = {}\n", "a".repeat(MAX_CONFIG_BYTES as usize));
+        let big = format!(
+            "[user]\n\tname = {}\n",
+            "a".repeat(MAX_CONFIG_BYTES as usize)
+        );
         std::fs::write(repo.common.join("config"), big).unwrap();
         assert!(assess(&repo.common).unwrap_err().0.contains("larger"));
         std::fs::write(repo.common.join("config"), "[core\n").unwrap();
         assert!(assess(&repo.common).unwrap_err().0.contains("parse"));
         std::fs::write(repo.common.join("config"), [0xff, 0xfe, b'\n']).unwrap();
-        assert!(assess(&repo.common).is_err(), "not UTF-8 is not something to guess at");
+        assert!(
+            assess(&repo.common).is_err(),
+            "not UTF-8 is not something to guess at"
+        );
     }
 
     #[test]
@@ -774,13 +827,26 @@ mod tests {
         let config = repo.common.join("config");
         let mode = std::fs::metadata(&config).unwrap().permissions().mode();
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o666)).unwrap();
-        assert!(assess(&repo.common).unwrap_err().0.contains("config is writable by every user"));
+        assert!(assess(&repo.common)
+            .unwrap_err()
+            .0
+            .contains("config is writable by every user"));
         std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode & 0o7775)).unwrap();
         assess(&repo.common).unwrap();
-        let dir_mode = std::fs::metadata(&repo.common).unwrap().permissions().mode();
+        let dir_mode = std::fs::metadata(&repo.common)
+            .unwrap()
+            .permissions()
+            .mode();
         std::fs::set_permissions(&repo.common, std::fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(assess(&repo.common).unwrap_err().0.contains("Git directory"));
-        std::fs::set_permissions(&repo.common, std::fs::Permissions::from_mode(dir_mode & 0o7775)).unwrap();
+        assert!(assess(&repo.common)
+            .unwrap_err()
+            .0
+            .contains("Git directory"));
+        std::fs::set_permissions(
+            &repo.common,
+            std::fs::Permissions::from_mode(dir_mode & 0o7775),
+        )
+        .unwrap();
     }
 
     #[test]

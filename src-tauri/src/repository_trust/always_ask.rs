@@ -22,7 +22,8 @@
 //! nothing, and (having no such rule) admits nothing on it either.
 
 use super::{
-    fnv1a64, publish_locked, stored, CommandError, DirectoryIdentity, Identity, MAX_MIGRATION_ENTRIES,
+    fnv1a64, publish_locked, stored, CommandError, DirectoryIdentity, Identity,
+    MAX_MIGRATION_ENTRIES,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -78,7 +79,10 @@ pub(super) fn recorded(root: &Path, current: &Identity) -> Result<bool, CommandE
 }
 
 /// Records "always ask" for `repository`. Holds the store lock already.
-pub(super) fn write_locked(root: &Path, repository: &DirectoryIdentity) -> Result<(), CommandError> {
+pub(super) fn write_locked(
+    root: &Path,
+    repository: &DirectoryIdentity,
+) -> Result<(), CommandError> {
     let path = record_path(root, &repository.path);
     let held = match fs::read_dir(root) {
         Ok(entries) => entries

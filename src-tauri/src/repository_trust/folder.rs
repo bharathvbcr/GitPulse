@@ -84,10 +84,15 @@ impl Places {
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .map(canon);
-        let mut temporary: Vec<PathBuf> = ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders"]
-            .into_iter()
-            .map(|p| canon(PathBuf::from(p)))
-            .collect();
+        let mut temporary: Vec<PathBuf> = [
+            "/tmp",
+            "/private/tmp",
+            "/var/folders",
+            "/private/var/folders",
+        ]
+        .into_iter()
+        .map(|p| canon(PathBuf::from(p)))
+        .collect();
         temporary.push(canon(std::env::temp_dir()));
         if let Some(tmpdir) = std::env::var_os("TMPDIR") {
             temporary.push(canon(PathBuf::from(tmpdir)));
@@ -107,11 +112,16 @@ pub fn refusal(folder: &Path, places: &Places) -> Option<String> {
         // The home folder and every folder that contains it: trusting `/Users`
         // trusts every repository of every account on the machine.
         if home.starts_with(folder) {
-            return Some("the home folder, and every folder that contains it, cannot be a trusted folder".into());
+            return Some(
+                "the home folder, and every folder that contains it, cannot be a trusted folder"
+                    .into(),
+            );
         }
         for (name, what) in [("Downloads", "Downloads"), (".Trash", "the Trash")] {
             if folder.starts_with(home.join(name)) {
-                return Some(format!("{what} cannot be a trusted folder: what lands there came from elsewhere"));
+                return Some(format!(
+                    "{what} cannot be a trusted folder: what lands there came from elsewhere"
+                ));
             }
         }
     }
@@ -122,7 +132,10 @@ pub fn refusal(folder: &Path, places: &Places) -> Option<String> {
         }
     }
     if folder == Path::new("/Volumes") {
-        return Some("/Volumes itself cannot be a trusted folder: it holds every drive that is plugged in".into());
+        return Some(
+            "/Volumes itself cannot be a trusted folder: it holds every drive that is plugged in"
+                .into(),
+        );
     }
     None
 }
@@ -231,7 +244,9 @@ pub(crate) fn grant_confirmed_in(
     }
     let identity = snapshot(path)?;
     if serde_json::to_string(&identity).map_err(|e| e.to_string())? != expected_identity {
-        return Err("Folder changed while trust was being requested. Inspect and approve it again.".into());
+        return Err(
+            "Folder changed while trust was being requested. Inspect and approve it again.".into(),
+        );
     }
     let record = Record {
         kind: KIND.into(),
@@ -245,7 +260,10 @@ pub(crate) fn grant_confirmed_in(
     // folder already trusted replaces its record rather than using up a slot.
     with_store_lock(root, || {
         let path = record_path(root, &identity.path);
-        let others = records(root).into_iter().filter(|held| *held != path).count();
+        let others = records(root)
+            .into_iter()
+            .filter(|held| *held != path)
+            .count();
         if others >= MAX_FOLDERS {
             return Err(format!(
                 "Cannot trust another folder: {MAX_FOLDERS} folders are already trusted"
@@ -277,7 +295,10 @@ fn records(root: &Path) -> Vec<PathBuf> {
 /// the cost is the depth of the path, not the size of the store.
 ///
 /// Membership is the caller's: [`super::resolve`] has already required it.
-pub(super) fn covering(root: &Path, current: &Identity) -> Result<Option<DirectoryIdentity>, CommandError> {
+pub(super) fn covering(
+    root: &Path,
+    current: &Identity,
+) -> Result<Option<DirectoryIdentity>, CommandError> {
     debug_assert!(member_of_repository(current));
     for ancestor in current.common_dir.path.ancestors() {
         // `/` is never a trusted folder, and the `ancestors` walk ends there.
