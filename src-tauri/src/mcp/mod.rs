@@ -51,14 +51,14 @@ pub mod devmap_parity;
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 #[cfg(test)]
+mod kickoff_placement_tests;
+#[cfg(test)]
 mod merge_conflicts_adv_tests;
 #[cfg(test)]
 mod merge_conflicts_tool_tests;
 pub mod page;
 pub mod prompts;
 pub mod resources;
-#[cfg(test)]
-mod kickoff_placement_tests;
 #[cfg(test)]
 mod tool_alias_tests;
 #[cfg(test)]
