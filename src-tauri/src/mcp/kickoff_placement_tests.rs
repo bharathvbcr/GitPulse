@@ -20,6 +20,9 @@ const PLACEMENT_WORDS: &[&str] = &[
     "where",
     "machine",
     "node",
+    "location",
+    "runs_on",
+    "destination",
 ];
 
 fn names_a_place(field: &str) -> bool {
@@ -96,7 +99,7 @@ fn kickoff_carries_no_placement() {
 /// instance request, which names a repository checkout and never a machine.
 #[cfg(target_os = "macos")]
 #[test]
-fn desktop_kickoff_spawn_carries_no_placement() {
+fn kickoff_carries_no_placement_on_the_desktop_spawn() {
     use crate::desktop::instance::Request;
     let base = json!({
         "kind": "agent_deliver",
