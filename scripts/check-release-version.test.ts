@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -230,6 +230,25 @@ describe("release version gate", () => {
     expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.toml = "1\.5\.0"/);
     expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.lock \(waylode-gate-proxy\) = "1\.5\.0"/);
   });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "fails, rather than skipping the crate, when a crates/<name>/Cargo.toml exists but cannot be read",
+    async () => {
+      const dir = await scratchTree("unreadable-manifest");
+      await mkdir(path.join(dir, "crates", "waylode-gate-proxy"), { recursive: true });
+      const manifest = path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml");
+      await writeFile(manifest, `[package]\nname = "waylode-gate-proxy"\nversion = "0.4.2"\n`);
+      await writeFile(
+        path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"),
+        `version = 4\n\n[[package]]\nname = "waylode-gate-proxy"\nversion = "0.4.2"\n`,
+      );
+      await chmod(manifest, 0o000);
+      const { code, stdout } = await runScript(["--root", dir]);
+      expect(code).toBe(1);
+      expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.toml/);
+      expect(stdout).toMatch(/EACCES|permission denied/i);
+    },
+  );
 
   it("fails when an internal crate under src-tauri/crates/ disagrees with its lockfile or src-tauri/Cargo.lock", async () => {
     const dir = await scratchTree("internal-crate-lock-drift");

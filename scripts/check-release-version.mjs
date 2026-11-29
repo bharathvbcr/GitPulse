@@ -558,8 +558,12 @@ export function collectVersions(sources) {
     let manifestSource = null;
     try {
       manifestSource = existsSync(manifest) ? readFileSync(manifest, "utf8") : null;
-    } catch {
-      // `add` below re-reads it and records the failure as a source.
+    } catch (err) {
+      // Whether this crate tracks the app version cannot be told, so the
+      // unreadable manifest is itself a failing source, never a skipped crate.
+      const manifestRel = path.relative(sources.root, manifest).split(path.sep).join("/");
+      found.push({ label: manifestRel, file: manifest, version: null, error: /** @type {Error} */ (err).message });
+      continue;
     }
     if (!crateFollowsAppVersion(text, manifestSource)) continue;
     if (parseCargoLockVersion(text, CRATE_NAME) !== null) {
