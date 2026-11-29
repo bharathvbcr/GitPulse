@@ -14,12 +14,14 @@ export interface FolderPreview {
 }
 
 /** How a folder was trusted: the desktop dialog, a terminal, or `--yes`. */
-export type GrantSource = "desktop" | "cli" | "cli_scripted";
+export type GrantSource = "desktop" | "cli" | "cli_scripted" | "unknown";
 
 /** One trusted folder in the store. */
 export interface FolderListing {
   folder: string;
   granted_by: GrantSource;
+  /** When it was trusted, in Unix seconds; null for a record that predates the field. */
+  granted_at?: number | null;
   /** False when the directory at that path is no longer the one that was approved. */
   live: boolean;
 }
@@ -37,6 +39,8 @@ export function folderSource(grantedBy: string): string {
       return "trusted from a terminal";
     case "cli_scripted":
       return "trusted by a script";
+    case "unknown":
+      return "trusted by a newer version of Waylode";
     default:
       return "trusted here";
   }
