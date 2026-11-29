@@ -198,18 +198,19 @@ fn message_stats_do_not_change_the_wire_form_until_something_is_sent() {
 }
 
 /// The defect: a renderer that pauses between its opener and the rest of its
-/// frame (20 ms here, well inside the hold) had the opener sent alone, because
-/// a read under `GATHER_MIN_BYTES` was sent at once. Every block was cut.
+/// frame (5 ms here, far inside the 50 ms bound, so a loaded host cannot
+/// stretch it past the bound) had the opener sent alone, because a read under
+/// `GATHER_MIN_BYTES` was sent at once. Every block was cut.
 #[test]
 fn a_frame_paused_between_its_opener_and_its_closer_is_sent_whole() {
     let frames = 20;
     let script = format!(
         "perl -e 'use Time::HiRes qw(sleep); $|=1; my $body = \"x\" x 80; \
-         for (1..{frames}) {{ print \"\\e[?2026h\\e[H\"; sleep(0.02); \
+         for (1..{frames}) {{ print \"\\e[?2026h\\e[H\"; sleep(0.005); \
          print $body . \"\\e[?2026l\"; sleep(0.02); }}'; exec cat"
     );
     let m = run_script(script, frames * FRAME_LEN);
-    report("paused-20ms-inside-block", &m);
+    report("paused-5ms-inside-block", &m);
     assert_eq!(m.blocks, frames);
     assert_eq!(m.split_blocks, 0, "blocks cut across messages");
 }
