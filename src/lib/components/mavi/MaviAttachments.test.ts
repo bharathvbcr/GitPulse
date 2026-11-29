@@ -13,6 +13,7 @@ const attachmentBarSource = readFileSync(new URL("./MaviAttachmentBar.svelte", i
 const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
 const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
 const viewSource = readFileSync(new URL("./MaviView.svelte", import.meta.url), "utf8");
+const paneSource = readFileSync(new URL("./MaviPane.svelte", import.meta.url), "utf8");
 const timelineSource = readFileSync(new URL("./MaviTimeline.svelte", import.meta.url), "utf8");
 
 function makeDraft(overrides: Partial<MaviAttachmentDraft> = {}): MaviAttachmentDraft {
@@ -280,24 +281,31 @@ describe("MaviTimeline attachments", () => {
   });
 });
 
-describe("MaviView drop-zone and attachment wiring", () => {
-  it("registers mavi-chat with terminalDropZones, disables edge splitting, and renders drop overlay", () => {
-    expect(viewSource).toContain("terminalDropZones.register({");
-    expect(viewSource).toContain('id: "mavi-chat"');
-    expect(viewSource).toContain('!viewEl.closest("[inert]")');
-    expect(viewSource).toContain("mainSectionEl.offsetParent !== null");
-    expect(viewSource).toContain("canSplitEdges: () => false");
-    expect(viewSource).toContain("newThreadRef?.attachPaths(paths)");
-    expect(viewSource).toContain("attachPathsToThread(record.key, paths)");
-    expect(viewSource).toContain("planPathAttachments(existing, paths)");
-    expect(viewSource).toContain("<svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />");
-    expect(viewSource).toContain("onOpenAttachment={openAttachmentFile}");
-    expect(viewSource).toContain("bind:this={composerRef}");
-    expect(viewSource).toContain("Resume this thread to attach files");
-    expect(viewSource).toContain('types.includes("application/x-waylode-filepath")');
-    expect(viewSource).toContain("mavi-drop-overlay pointer-events-none");
-    expect(viewSource).toContain("onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}");
-    expect(viewSource).toContain("queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}");
-    expect(viewSource).toContain("attachments={maviStore.draftAttachments[record.key] ?? []}");
+describe("MaviPane drop-zone and attachment wiring", () => {
+  it("renders one pane per layout entry, each owning its conversation's wiring", () => {
+    expect(viewSource).toContain("{#each maviStore.panes as pane, index (pane.id)}");
+    expect(viewSource).toContain("threadKey={pane.key}");
+    expect(viewSource).not.toContain("terminalDropZones.register({");
+  });
+
+  it("registers a per-pane mavi-chat drop zone, disables edge splitting, and renders drop overlay", () => {
+    expect(paneSource).toContain("terminalDropZones.register({");
+    // One id per pane: the registry keys targets by id, so a shared id lets the last pane take every drop.
+    expect(paneSource).toContain("id: `mavi-chat:${paneId}`");
+    expect(paneSource).toContain('!paneEl.closest("[inert]")');
+    expect(paneSource).toContain("paneEl.offsetParent !== null");
+    expect(paneSource).toContain("canSplitEdges: () => false");
+    expect(paneSource).toContain("newThreadRef?.attachPaths(paths)");
+    expect(paneSource).toContain("attachPathsToThread(record.key, paths)");
+    expect(paneSource).toContain("planPathAttachments(existing, paths)");
+    expect(paneSource).toContain("<svelte:window ondragend={resetMainDrag} ondrop={resetMainDrag} onblur={resetMainDrag} />");
+    expect(paneSource).toContain("onOpenAttachment={openAttachmentFile}");
+    expect(paneSource).toContain("bind:this={composerRef}");
+    expect(paneSource).toContain("Resume this thread to attach files");
+    expect(paneSource).toContain('types.includes("application/x-waylode-filepath")');
+    expect(paneSource).toContain("mavi-drop-overlay pointer-events-none");
+    expect(paneSource).toContain("onSend={(text, attachments) => maviStore.send(record.key, text, attachments)}");
+    expect(paneSource).toContain("queuedAttachments={maviStore.queuedAttachments[record.key] ?? []}");
+    expect(paneSource).toContain("attachments={maviStore.draftAttachments[record.key] ?? []}");
   });
 });
