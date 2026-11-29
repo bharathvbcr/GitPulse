@@ -14,7 +14,7 @@
  *       presence no longer agrees.
  *
  * SCOPE: see CONTRACTS below for exactly what is checked — 153 contracts over
- * 405 structs, spanning both wire surfaces: command returns and event payloads.
+ * 406 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -260,7 +260,7 @@ export const CONTRACTS = Object.freeze([
   // The trusted-folder settings pane. `refused` and `live` are what keep a
   // folder that cannot be trusted, or one that was replaced, from reading as
   // approved; a rename on either side would read as `undefined`.
-  { label: "trusted-folder", rustPath: rust("repository_trust", "folder.rs"), tsPath: ts("repos", "trustedFolders.ts"), structs: ["FolderPreview", "FolderListing"] },
+  { label: "trusted-folder", rustPath: rust("repository_trust", "folder.rs"), tsPath: ts("repos", "trustedFolders.ts"), structs: ["FolderPreview", "FolderListing", "FolderList"] },
   { label: "storage", rustPath: rust("storage", "mod.rs"), tsPath: ts("storage", "types.ts"), structs: ["StorageReport", "ScanStats"] },
   // The commit-graph census inside StorageReport. `unknown` and the nullable
   // facts are what keep "could not check" from rendering as "missing".

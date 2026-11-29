@@ -1119,3 +1119,121 @@ fn the_terminal_reads_are_admitted_in_an_inert_repository_and_the_writes_are_not
         assert!(refused(&message), "{tool}: {message}");
     }
 }
+
+// ------------------------------------------------- trusted-folder outcomes
+
+/// The native dialog answering "no" (or not being drawn) is an answer, not a
+/// fault: the desktop shows it as a status line. Everything else a grant can hit
+/// stays an error, so the mapping cannot turn a refusal into a quiet "no".
+#[test]
+fn declining_the_folder_dialog_is_ok_false_and_every_other_refusal_stays_an_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = text(folder.path());
+    let identity = folder::inspect_in(root.path(), &path, &none())
+        .unwrap()
+        .identity;
+    let grant = |confirm: &dyn Fn(&str, &str) -> bool, expected: &str| {
+        folder::outcome(confirm, |ask| {
+            folder::grant_confirmed_in(
+                root.path(),
+                None,
+                &path,
+                expected,
+                GrantSource::Desktop,
+                &none(),
+                ask,
+            )
+        })
+    };
+
+    assert_eq!(grant(&|_, _| false, &identity).unwrap(), false);
+    let listed = list_grants_in(root.path()).unwrap();
+    assert!(
+        listed.folders.is_empty(),
+        "a declined dialog grants nothing"
+    );
+
+    // The person said yes, but the folder is not the one that was inspected.
+    assert!(grant(&|_, _| true, "not-the-identity").is_err());
+    assert!(list_grants_in(root.path()).unwrap().folders.is_empty());
+
+    assert_eq!(grant(&|_, _| true, &identity).unwrap(), true);
+    assert_eq!(list_grants_in(root.path()).unwrap().folders.len(), 1);
+}
+
+/// A folder the backend refuses is an error whether or not a dialog would have
+/// been shown: the mapping only ever reads the confirmation's own answer.
+#[test]
+fn a_refused_folder_is_an_error_not_a_declined_dialog() {
+    let root = tempfile::tempdir().unwrap();
+    let asked = std::cell::Cell::new(false);
+    let result = folder::outcome(
+        &|_, _| {
+            asked.set(true);
+            false
+        },
+        |ask| {
+            folder::grant_confirmed_in(
+                root.path(),
+                None,
+                "/definitely/not/a/folder",
+                "identity",
+                GrantSource::Desktop,
+                &none(),
+                ask,
+            )
+        },
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        !asked.get(),
+        "the dialog is never shown for a refused folder"
+    );
+}
+
+/// The desktop's folder listing says when it is not the whole store: a folder
+/// record that cannot be read, or one the capped scan never reached, would
+/// otherwise read as "no trusted folders".
+#[test]
+fn the_folder_listing_carries_what_it_could_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let folder_a = tempfile::tempdir().unwrap();
+    let preview = folder::inspect_in(root.path(), &text(folder_a.path()), &none()).unwrap();
+    folder::grant_confirmed_in(
+        root.path(),
+        None,
+        &text(folder_a.path()),
+        &preview.identity,
+        GrantSource::Desktop,
+        &none(),
+        &|_, _| true,
+    )
+    .unwrap();
+    let clean = folder::folder_list(list_grants_in(root.path()).unwrap());
+    assert_eq!(
+        (clean.folders.len(), clean.truncated, clean.unreadable),
+        (1, false, 0)
+    );
+
+    fs::write(
+        root.path().join("0123456789abcdef.trusted-folder"),
+        b"{ not json",
+    )
+    .unwrap();
+    // A damaged repository record is a different store entry, and is not a folder record.
+    fs::write(
+        root.path().join("fedcba9876543210.repository.json"),
+        b"{ not json",
+    )
+    .unwrap();
+    let listed = list_grants_in(root.path()).unwrap();
+    assert_eq!(listed.unreadable, 2, "{listed:?}");
+    let folders = folder::folder_list(listed);
+    assert_eq!(folders.folders.len(), 1);
+    assert_eq!(
+        folders.unreadable, 1,
+        "only the folder record is counted: {folders:?}"
+    );
+    assert!(!folders.truncated);
+}
