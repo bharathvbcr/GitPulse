@@ -92,6 +92,10 @@ pub(super) struct Replay {
     pub bytes: Vec<u8>,
     /// Bytes printed while no view held the session that are no longer kept.
     pub lost_while_detached: u64,
+    /// `bytes` is everything the session has printed since it started: the
+    /// ring never dropped a byte, so a screen rebuilt from it is the screen
+    /// the program drew.
+    pub complete: bool,
 }
 
 impl Default for Ring {
@@ -146,6 +150,7 @@ impl Ring {
         Replay {
             bytes: self.bytes.iter().copied().collect(),
             lost_while_detached: produced.saturating_sub(self.bytes.len() as u64),
+            complete: self.written <= self.capacity as u64,
         }
     }
 
@@ -185,6 +190,20 @@ mod tests {
         ring.push(b"ij");
         assert_eq!(ring.attached().bytes, b"cdefghij");
         assert_eq!(ring.written(), 10);
+    }
+
+    /// A replay is complete only while the ring has dropped nothing: exactly
+    /// full is still whole, one byte past it is not, and it stays not.
+    #[test]
+    fn a_replay_is_complete_until_the_ring_first_drops_a_byte() {
+        let mut ring = Ring::with_capacity(8);
+        assert!(ring.attached().complete, "nothing printed is whole");
+        ring.push(b"abcdefgh");
+        assert!(ring.attached().complete, "exactly full drops nothing");
+        ring.push(b"i");
+        assert!(!ring.attached().complete);
+        ring.push(b"j");
+        assert!(!ring.attached().complete, "never whole again");
     }
 
     #[test]

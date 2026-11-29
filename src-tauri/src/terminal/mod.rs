@@ -3554,6 +3554,9 @@ impl Takeover {
             // holding view's credit keeps for as long as it waits.
             return Err("This terminal is already shown in a tab.".into());
         }
+        // Whether the new view is now shown everything the program has
+        // printed (see `Nudge::Attach`).
+        let mut replay_is_whole = false;
         {
             let mut ring = self
                 .ring
@@ -3573,6 +3576,7 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
+            replay_is_whole = replay.complete;
             for chunk in replay.bytes.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -3580,14 +3584,24 @@ impl Takeover {
                     Ok(Route::Deliver | Route::Resume) => {
                         if sink.bytes(&self.spawned.id, chunk).is_err() {
                             self.flow.shed(chunk.len());
+                            replay_is_whole = false;
                             break;
                         }
                     }
-                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => break,
+                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
+                        replay_is_whole = false;
+                        break;
+                    }
                 }
             }
         }
-        repaint(&self.master, rows, cols);
+        repaint(
+            &self.master,
+            &program_label(&self.spawned.shell),
+            rows,
+            cols,
+            Nudge::Attach { replay_is_whole },
+        );
         Ok(self.spawned)
     }
 }
@@ -3740,7 +3754,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
 
 /// Has the program redraw at the size it already has: what a view that
 /// skipped output needs to show the screen as it is.
-fn repaint_current(master: &SharedMaster) {
+fn repaint_current(master: &SharedMaster, program: &str) {
     let size = {
         let held = master
             .lock()
@@ -3752,14 +3766,57 @@ fn repaint_current(master: &SharedMaster) {
         open.get_size()
     };
     match size {
-        Ok(size) => repaint(master, size.rows, size.cols),
+        Ok(size) => repaint(master, program, size.rows, size.cols, Nudge::Resume),
         Err(error) => {
             log::warn!(target: "terminal", "could not read a terminal's size to repaint it: {error}")
         }
     }
 }
 
-fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
+/// Why a program is asked to redraw, which decides whether it must be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nudge {
+    /// A view took the session over and was shown its ring. When that ring
+    /// is every byte the program ever printed (`replay_is_whole`), replaying
+    /// it rebuilds the screen exactly, and a PTY that is already the size
+    /// the view asked for needs no `SIGWINCH` to redraw it: the program
+    /// repainting over a correct screen is the flicker.
+    Attach { replay_is_whole: bool },
+    /// Output was shed while the view fell behind, and what it missed is not
+    /// in the screen it has. Always redrawn.
+    Resume,
+}
+
+impl Nudge {
+    fn cause(self) -> &'static str {
+        match self {
+            Nudge::Attach { .. } => "attach",
+            Nudge::Resume => "resume",
+        }
+    }
+
+    /// Whether the redraw can be left out, given the PTY's size now and the
+    /// size asked for.
+    fn is_redundant(self, current: Option<(u16, u16)>, target: PtySize) -> bool {
+        match self {
+            Nudge::Attach { replay_is_whole } => {
+                replay_is_whole && current == Some((target.rows, target.cols))
+            }
+            Nudge::Resume => false,
+        }
+    }
+}
+
+/// The program's file name, for log lines: not its path, and never the
+/// session's id (see `log_sites_do_not_interpolate_session_identifiers`).
+fn program_label(shell: &str) -> String {
+    std::path::Path::new(shell).file_name().map_or_else(
+        || "shell".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudge) {
     let target = bounded_pty_size(rows, cols);
     let nudge = bounded_pty_size(rows, if target.cols > 1 { target.cols - 1 } else { 2 });
     let held = master
@@ -3768,6 +3825,28 @@ fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
     let Some(master) = held.as_ref() else {
         return;
     };
+    let current = master.get_size().ok().map(|size| (size.rows, size.cols));
+    if why.is_redundant(current, target) {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            why.cause(),
+            target.cols,
+            target.rows
+        );
+        return;
+    }
+    log::info!(
+        target: "terminal",
+        "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
+        why.cause(),
+        current.map_or(0, |(_, cols)| cols),
+        current.map_or(0, |(rows, _)| rows),
+        nudge.cols,
+        nudge.rows,
+        target.cols,
+        target.rows
+    );
     for size in [nudge, target] {
         if let Err(error) = master.resize(size) {
             log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
@@ -4636,7 +4715,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                             emit_failing = false;
                             if resumed {
                                 log::info!(target: "terminal", "{program_for_log} terminal: view caught up; output resumed");
-                                repaint_current(&thread_master);
+                                repaint_current(&thread_master, &program_for_log);
                             }
                         }
                         // A failed send is the view's trouble (its page is
@@ -7300,6 +7379,8 @@ mod tests {
 
     #[cfg(unix)]
     mod gather;
+    #[cfg(unix)]
+    mod nudge;
 
     #[cfg(unix)]
     const BASE64_STANDARD: base64::engine::general_purpose::GeneralPurpose =
