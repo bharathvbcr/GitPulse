@@ -1940,6 +1940,86 @@ fn the_first_tab_sets_the_tmux_options_on_the_runner_socket_only() {
     assert_eq!(log.lines().count(), 10, "{log}");
 }
 
+/// The probe reads Claude's sign-in from an exit code; a runner that is signed
+/// out signs in first, in the same pane, once; every other state goes straight
+/// to the agent. Nothing in a command line, the tab or the log carries a
+/// credential.
+#[test]
+fn a_signed_out_claude_runner_signs_in_first_and_every_other_state_goes_straight_to_the_agent() {
+    for (exit, signed_in, login) in [
+        ("1", Some(false), true),
+        ("0", Some(true), false),
+        ("124", None, false),
+        ("3", None, false),
+    ] {
+        let w = World::new();
+        std::fs::write(w.home("mini").join(".fake-claude-auth-exit"), exit).unwrap();
+        let repo = laptop();
+        let runner = w.add();
+        assert_eq!(
+            w.registry().runners[0].tools.as_ref().unwrap().claude_signed_in,
+            signed_in,
+            "exit {exit}"
+        );
+        let spawner = Recorder::new();
+        let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+        let script = std::fs::read_to_string(
+            w.runner_dir("mini")
+                .join("sessions")
+                .join(&sid)
+                .join("start.sh"),
+        )
+        .unwrap();
+        assert_eq!(script.contains(" auth login"), login, "exit {exit}:\n{script}");
+
+        // The first tab's command, as the app builds it, run on the runner.
+        let tools = w.registry().runners[0].tools.clone().unwrap();
+        let env = SshEnv {
+            ssh: w.root().join("ssh"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        };
+        let argv = super::ssh::batch_argv(
+            &env,
+            "mini",
+            &super::ssh::attach_command(&tools.tmux, &sid).unwrap(),
+        )
+        .unwrap();
+        let out = Command::new(&env.ssh).args(argv).output_locked().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let auth_log = std::fs::read_to_string(w.home("mini").join("claude.auth.log")).unwrap();
+        let calls: Vec<&str> = auth_log.lines().collect();
+        if login {
+            assert_eq!(
+                calls,
+                ["auth status", "auth status", "auth login"],
+                "the probe asked once, then the pane asked and signed in"
+            );
+        } else {
+            assert_eq!(calls, ["auth status"], "only the probe asked (exit {exit})");
+        }
+        assert!(w.home("mini").join("claude.argv").exists(), "the agent ran after it");
+
+        // No credential or token anywhere a command line or the tab can carry one.
+        let mut everything: Vec<String> = w.log().into_iter().map(|(_, c)| c).collect();
+        // The tab's `env -u NAME` pairs only name variables to remove.
+        everything.extend(
+            spawner
+                .last()
+                .args
+                .into_iter()
+                .filter(|a| a != "-u" && !a.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')),
+        );
+        for text in &everything {
+            let lower = text.to_ascii_lowercase();
+            for forbidden in ["token", "oauth", "credential", "auth login"] {
+                assert!(!lower.contains(forbidden), "{forbidden} in {text}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
     // A limit no bundle fits under, in place of building one over 64 MiB.

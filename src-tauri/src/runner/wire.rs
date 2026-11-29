@@ -138,6 +138,24 @@ pub const COLLECT_TMP_PREFIX: &str = "wl-collect";
 pub const PROBE_BEGIN: &str = "WAYLODE-PROBE-BEGIN v1";
 pub const PROBE_END: &str = "WAYLODE-PROBE-END";
 
+/// Keys the probe prints after `claude`/`codex`, for the Claude sign-in state,
+/// the Waylode tools and the Waylode plugin. Added to probe v1 without a bump:
+/// an older laptop ignores a key it does not know, and a newer one treats a key
+/// an older script never printed as "not reported".
+///
+/// `claude_auth_exit` is the exit code of `claude auth status` (0 signed in, 1
+/// signed out, anything else, or a timeout, unknown): the probe never prints or
+/// reads a credential.
+pub const PROBE_CLAUDE_AUTH_EXIT: &str = "claude_auth_exit";
+/// The exit code of `claude plugin list`, and the `name@marketplace` tokens it
+/// printed, comma-separated.
+pub const PROBE_CLAUDE_PLUGIN_EXIT: &str = "claude_plugin_list_exit";
+pub const PROBE_CLAUDE_PLUGINS: &str = "claude_plugins";
+pub const PROBE_WAYLODE_HOOK_PATH: &str = "waylode_hook_path";
+pub const PROBE_WAYLODE_HOOK_VERSION: &str = "waylode_hook_version";
+pub const PROBE_WAYLODE_MCP_PATH: &str = "waylode_mcp_path";
+pub const PROBE_WAYLODE_MCP_VERSION: &str = "waylode_mcp_version";
+
 /// Whether `text` is a session id: 16 lowercase hex characters. Every name
 /// above that carries one is built only from text that passed this.
 pub fn is_session_id(text: &str) -> bool {
@@ -220,6 +238,13 @@ mod tests {
         assert!(tmux_options_unknown_to((3, 3)).is_empty());
         assert_eq!(PROBE_BEGIN, "WAYLODE-PROBE-BEGIN v1");
         assert_eq!(PROBE_END, "WAYLODE-PROBE-END");
+        assert_eq!(PROBE_CLAUDE_AUTH_EXIT, "claude_auth_exit");
+        assert_eq!(PROBE_CLAUDE_PLUGIN_EXIT, "claude_plugin_list_exit");
+        assert_eq!(PROBE_CLAUDE_PLUGINS, "claude_plugins");
+        assert_eq!(PROBE_WAYLODE_HOOK_PATH, "waylode_hook_path");
+        assert_eq!(PROBE_WAYLODE_HOOK_VERSION, "waylode_hook_version");
+        assert_eq!(PROBE_WAYLODE_MCP_PATH, "waylode_mcp_path");
+        assert_eq!(PROBE_WAYLODE_MCP_VERSION, "waylode_mcp_version");
 
         let sid = "0123456789abcdef";
         assert!(is_session_id(sid) && !is_session_id("0123456789ABCDEF") && !is_session_id("x'y"));
@@ -292,6 +317,13 @@ mod tests {
                 "probe",
                 include_str!("scripts/probe.v1.sh"),
                 vec![
+                    PROBE_CLAUDE_AUTH_EXIT.to_string(),
+                    PROBE_CLAUDE_PLUGIN_EXIT.to_string(),
+                    PROBE_CLAUDE_PLUGINS.to_string(),
+                    PROBE_WAYLODE_HOOK_PATH.to_string(),
+                    PROBE_WAYLODE_HOOK_VERSION.to_string(),
+                    PROBE_WAYLODE_MCP_PATH.to_string(),
+                    PROBE_WAYLODE_MCP_VERSION.to_string(),
                     format!("runner_dir=\"$HOME/{RUNNER_DIR}\""),
                     format!("printf '{PROBE_BEGIN}\\n'"),
                     format!("printf '{PROBE_END}\\n'"),

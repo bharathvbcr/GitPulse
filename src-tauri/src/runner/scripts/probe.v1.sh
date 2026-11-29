@@ -67,6 +67,50 @@ main() {
     fi
   done
 
+  # Runs a vendor command for at most $1 seconds with no input, and returns its
+  # exit code (a timeout is 124 with timeout(1), 143 without it). A command that
+  # hangs must not hang the probe.
+  bounded() {
+    secs=$1
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+      timeout "$secs" "$@" </dev/null
+      return $?
+    fi
+    "$@" </dev/null &
+    cmd_pid=$!
+    (sleep "$secs"; kill "$cmd_pid" 2>/dev/null) >/dev/null 2>&1 &
+    guard_pid=$!
+    wait "$cmd_pid" 2>/dev/null
+    cmd_rc=$?
+    kill "$guard_pid" 2>/dev/null
+    return $cmd_rc
+  }
+
+  # Claude Code's sign-in is read from the EXIT CODE of `claude auth status`
+  # (0 signed in, 1 signed out) and nothing it prints: no credential, no file
+  # of the vendor's is read here, and its output is discarded.
+  claude_bin=$(absolute "$(command -v claude 2>/dev/null | one_line)")
+  if [ -n "$claude_bin" ]; then
+    bounded 15 "$claude_bin" auth status >/dev/null 2>&1
+    emit claude_auth_exit "$?"
+    plugin_text=$(bounded 20 "$claude_bin" plugin list 2>/dev/null)
+    emit claude_plugin_list_exit "$?"
+    emit claude_plugins "$(printf '%s\n' "$plugin_text" | grep -o '[A-Za-z0-9._-]*@[A-Za-z0-9._-]*' | head -n 40 | tr '\n' ',' | sed 's/,$//')"
+  fi
+
+  # Waylode's own tools on the runner's login PATH: what the plugin's hooks and
+  # MCP server run.
+  waylode_tool() {
+    wt_path=$(absolute "$(command -v "$1" 2>/dev/null | one_line)")
+    emit "$2" "$wt_path"
+    if [ -n "$wt_path" ]; then
+      emit "$3" "$(bounded 10 "$wt_path" --version 2>/dev/null | one_line)"
+    fi
+  }
+  waylode_tool waylode-hook waylode_hook_path waylode_hook_version
+  waylode_tool waylode-mcp waylode_mcp_path waylode_mcp_version
+
   # Free space under $HOME, in KiB (POSIX df).
   free_kib=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2 { print $4 }' | one_line)
   emit free_kib "$free_kib"

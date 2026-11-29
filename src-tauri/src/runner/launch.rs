@@ -121,7 +121,7 @@ pub fn agent_flags(
 /// The text of `sessions/<sid>/start.sh`.
 ///
 /// It exports the recorded login `PATH`, changes into the session's checkout
-/// and execs the agent. With a prompt, the agent gets it as the one positional
+/// and execs the agent (after `claude auth login`, when Claude was signed out). With a prompt, the agent gets it as the one positional
 /// argument after `--`, read from `prompt.txt` at run time.
 pub fn start_script(
     tools: &Tools,
@@ -155,6 +155,19 @@ pub fn start_script(
         "cd \"{}\" || exit 1\n",
         wire::worktree_dir_shell(sid)
     ));
+    // A Claude session on a runner that was signed out at the last probe signs
+    // in first, in this same pane: `claude auth login` prints its URL and takes
+    // the code the person pastes, once. Asked again when the script runs, so a
+    // sign-in done since the probe is not asked for twice, and only an exit code
+    // of exactly 1 means signed out: anything else goes straight to the agent,
+    // which asks by itself. No token or credential is read or passed here.
+    if launcher == "claude" && tools.claude_signed_in == Some(false) {
+        let agent = quote_for_script(agent)?;
+        script.push_str(&format!("{agent} auth status >/dev/null 2>&1\n"));
+        script.push_str("if [ \"$?\" = 1 ]; then\n");
+        script.push_str(&format!("  {agent} auth login\n"));
+        script.push_str("fi\n");
+    }
     let mut words = vec![format!("exec {}", quote_for_script(agent)?)];
     for flag in flags {
         words.push(quote_for_script(flag)?);
@@ -185,6 +198,8 @@ mod tests {
             claude: Some("/home/a/.local/bin/claude".into()),
             codex: Some("/usr/local/bin/codex".into()),
             login_path: "/usr/local/bin:/usr/bin".into(),
+            claude_version: None,
+            claude_signed_in: None,
         }
     }
 
@@ -376,6 +391,57 @@ mod tests {
             later,
             "'/usr/bin/tmux' -L waylode attach-session -t 'wl-0123456789abcdef'"
         );
+    }
+
+    /// A Claude session on a runner signed out at the probe signs in first, in
+    /// the same pane, then runs the agent. Every other state goes straight to
+    /// the agent.
+    #[test]
+    fn a_signed_out_claude_signs_in_first_in_the_same_pane() {
+        let flags = ["--permission-mode".to_string(), "plan".to_string()];
+        let with = |signed_in: Option<bool>| {
+            let mut t = tools();
+            t.claude_signed_in = signed_in;
+            start_script(&t, SID, "claude", &flags, true).unwrap()
+        };
+        let out = with(Some(false));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[lines.len() - 5..],
+            [
+                "'/home/a/.local/bin/claude' auth status >/dev/null 2>&1",
+                "if [ \"$?\" = 1 ]; then",
+                "  '/home/a/.local/bin/claude' auth login",
+                "fi",
+                "exec '/home/a/.local/bin/claude' '--permission-mode' 'plan' -- \
+                 \"$(cat \"$HOME/.waylode-runner/sessions/0123456789abcdef/prompt.txt\")\"",
+            ]
+        );
+        // Signed in, or not known (a timeout, garbage, no reading): no login step.
+        for state in [Some(true), None] {
+            let script = with(state);
+            assert!(!script.contains("auth"), "{state:?}: {script}");
+            assert!(script.lines().last().unwrap().starts_with("exec "));
+        }
+        // Never for codex, whatever was recorded about claude.
+        let mut t = tools();
+        t.claude_signed_in = Some(false);
+        let codex = start_script(&t, SID, "codex", &[], false).unwrap();
+        assert!(!codex.contains("auth"), "{codex}");
+        // No credential, token or environment value is in the script.
+        for forbidden in [
+            "TOKEN",
+            "token",
+            "CLAUDE_CODE_OAUTH",
+            "export ",
+            "credentials",
+        ] {
+            let found = out
+                .lines()
+                .filter(|l| l.contains(forbidden) && !l.starts_with("export PATH"))
+                .count();
+            assert_eq!(found, 0, "{forbidden} in\n{out}");
+        }
     }
 
     #[test]

@@ -44,6 +44,9 @@ if [ "$1" = "--version" ]; then
   echo "2.1.0 (Claude Code)"
   exit 0
 fi
+if [ "$1" = "auth" ] || [ "$1" = "plugin" ]; then
+  exit 0
+fi
 printf '%s\n' "$@" > "$HOME/claude.argv"
 pwd > "$HOME/claude.cwd"
 echo "agent work" > agent-committed.txt

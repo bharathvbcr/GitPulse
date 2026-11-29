@@ -11,6 +11,21 @@ if [ "$1" = "--version" ]; then
   exit 0
 fi
 
+# The probe asks for the sign-in (the exit code of `auth status`: 0 signed in,
+# 1 signed out; $HOME/.fake-claude-auth-exit overrides it) and the plugins. Every
+# `auth` call is logged, one line each. None of them is a session.
+if [ "$1" = "auth" ]; then
+  printf '%s\n' "$*" >> "$HOME/claude.auth.log"
+  if [ "$2" = "status" ]; then
+    [ -f "$HOME/.fake-claude-auth-exit" ] && exit "$(cat "$HOME/.fake-claude-auth-exit")"
+  fi
+  exit 0
+fi
+if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
+  printf 'Installed plugins:\n\n  \342\235\257 waylode@waylode\n    Status: enabled\n'
+  exit 0
+fi
+
 printf '%s\n' "$@" > "$HOME/claude.argv"
 pwd > "$HOME/claude.cwd"
 

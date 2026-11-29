@@ -115,9 +115,40 @@ pub struct Tools {
     pub codex: Option<String>,
     /// The login shell's `PATH`, for `start.sh`.
     pub login_path: String,
+    /// `claude --version`'s first line, as the probe saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_version: Option<String>,
+    /// Claude Code's sign-in at the last probe, from `claude auth status`'s
+    /// exit code: `Some(true)` signed in, `Some(false)` signed out, `None`
+    /// not known (no `claude`, a timeout, any other exit code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_signed_in: Option<bool>,
 }
 
 impl Tools {
+    /// The recorded `claude` version as `(major, minor, patch)`, or `None` when
+    /// it was not recorded or has no such number.
+    pub fn claude_semver(&self) -> Option<(u32, u32, u32)> {
+        let text = self.claude_version.as_deref()?;
+        let token = text
+            .split_whitespace()
+            .find(|t| t.starts_with(|c: char| c.is_ascii_digit()))?;
+        let mut parts = token.split('.').map(|p| {
+            p.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+        });
+        Some((parts.next()??, parts.next()??, parts.next()??))
+    }
+
+    /// Whether the recorded `claude` is at least `min`: `None` when its version
+    /// is not known (so a caller never treats "unknown" as "new enough").
+    pub fn claude_at_least(&self, min: (u32, u32, u32)) -> Option<bool> {
+        self.claude_semver().map(|found| found >= min)
+    }
+
     pub fn agent(&self, launcher: &str) -> Option<&str> {
         match launcher {
             "claude" => self.claude.as_deref(),
@@ -540,6 +571,8 @@ mod tests {
             claude: Some("/home/a/.local/bin/claude".into()),
             codex: None,
             login_path: "/usr/local/bin:/usr/bin".into(),
+            claude_version: None,
+            claude_signed_in: None,
         }
     }
 

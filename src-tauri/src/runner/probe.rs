@@ -15,7 +15,11 @@ use super::error::{Code, RunnerRefusal};
 use super::registry::Tools;
 use super::ssh::{is_remote_text, MAX_OUTPUT};
 use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
-use super::wire::RUNNER_DIR;
+use super::wire::{
+    PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
+    PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION, PROBE_WAYLODE_MCP_PATH,
+    PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+};
 use std::collections::BTreeMap;
 
 pub const SCRIPT: &str = include_str!("scripts/probe.v1.sh");
@@ -370,6 +374,117 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
         ),
     });
 
+    // Claude Code's sign-in, from an exit code only. Not required: a runner
+    // that is signed out still works, and the first session signs in in its tab.
+    checks.push(match facts.get("claude_path") {
+        None => not_reported("claude_signin", false, "Claude Code's sign-in"),
+        Some("") => check(
+            "claude_signin",
+            false,
+            CheckStatus::NotRun,
+            "claude is not on the runner, so its sign-in was not checked.",
+        ),
+        Some(_) => match claude_sign_in(facts) {
+            SignIn::SignedIn => check(
+                "claude_signin",
+                false,
+                CheckStatus::Pass,
+                "Claude Code is signed in on this runner.",
+            ),
+            SignIn::SignedOut => check(
+                "claude_signin",
+                false,
+                CheckStatus::Fail,
+                "Claude Code is not signed in on this runner. The first session runs \
+                 `claude auth login` in its tab, once, before the agent.",
+            ),
+            SignIn::Unknown => check(
+                "claude_signin",
+                false,
+                CheckStatus::NotRun,
+                "Claude Code's sign-in could not be read, so it was not checked. The agent \
+                 asks by itself if it needs to.",
+            ),
+        },
+    });
+
+    // What the Waylode plugin's hooks and MCP server run: `waylode-hook` and
+    // `waylode-mcp` on the runner's login PATH.
+    let waylode_tool = |name: &str, path_key: &str, version_key: &str| match facts.get(path_key) {
+        None => Err(format!("{name} was not reported")),
+        Some("") => Ok(None),
+        Some(_) => Ok(Some(
+            match facts.get(version_key).filter(|v| !v.is_empty()) {
+                Some(version) => format!("{name} ({})", clip(version)),
+                None => name.to_string(),
+            },
+        )),
+    };
+    let hook = waylode_tool(
+        "waylode-hook",
+        PROBE_WAYLODE_HOOK_PATH,
+        PROBE_WAYLODE_HOOK_VERSION,
+    );
+    let mcp = waylode_tool(
+        "waylode-mcp",
+        PROBE_WAYLODE_MCP_PATH,
+        PROBE_WAYLODE_MCP_VERSION,
+    );
+    checks.push(match (hook, mcp) {
+        (Err(_), _) | (_, Err(_)) => {
+            not_reported("waylode_tools", false, "waylode-hook and waylode-mcp")
+        }
+        (Ok(Some(hook)), Ok(Some(mcp))) => check(
+            "waylode_tools",
+            false,
+            CheckStatus::Pass,
+            format!("{hook}, {mcp}"),
+        ),
+        (hook, mcp) => {
+            let missing: Vec<&str> = [
+                (hook.as_ref().ok(), "waylode-hook"),
+                (mcp.as_ref().ok(), "waylode-mcp"),
+            ]
+            .into_iter()
+            .filter(|(found, _)| matches!(found, Some(None)))
+            .map(|(_, name)| name)
+            .collect();
+            check(
+                "waylode_tools",
+                false,
+                CheckStatus::Fail,
+                format!(
+                    "{} not on the runner's login PATH, so the Waylode plugin's hooks and MCP \
+                     server cannot run there.",
+                    missing.join(" and ")
+                ),
+            )
+        }
+    });
+    checks.push(match (facts.get("claude_path"), waylode_plugin_installed(facts)) {
+        (Some(""), _) | (None, _) => {
+            not_reported("waylode_plugin", false, "whether the Waylode plugin is installed")
+        }
+        (_, Some(true)) => check(
+            "waylode_plugin",
+            false,
+            CheckStatus::Pass,
+            "The Waylode plugin is installed for Claude Code.",
+        ),
+        (_, Some(false)) => check(
+            "waylode_plugin",
+            false,
+            CheckStatus::Fail,
+            "The Waylode plugin is not installed for Claude Code on this runner.",
+        ),
+        (_, None) => check(
+            "waylode_plugin",
+            false,
+            CheckStatus::NotRun,
+            "`claude plugin list` did not answer, so whether the Waylode plugin is installed is unknown.",
+        ),
+    });
+
     // Nothing here can see a sign-in on the runner. Never a pass.
     checks.push(check(
         "signin",
@@ -412,6 +527,42 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
     }
 }
 
+/// Claude Code's sign-in on the runner, from the exit code of `claude auth
+/// status` the probe recorded: exactly `0` is signed in, exactly `1` signed out,
+/// and everything else (a timeout, a signal, an empty or garbled value, a probe
+/// that did not report one) is unknown. Never "signed in" by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignIn {
+    SignedIn,
+    SignedOut,
+    Unknown,
+}
+
+pub fn claude_sign_in(facts: &Facts) -> SignIn {
+    match facts.get(PROBE_CLAUDE_AUTH_EXIT) {
+        Some("0") => SignIn::SignedIn,
+        Some("1") => SignIn::SignedOut,
+        _ => SignIn::Unknown,
+    }
+}
+
+/// Whether the Waylode plugin is installed for Claude Code, from `claude plugin
+/// list`: `None` when that is not known (the command failed or timed out, or
+/// the probe did not report it). The tokens are `name@marketplace`; the plugin
+/// is the one whose name is exactly `waylode`.
+pub fn waylode_plugin_installed(facts: &Facts) -> Option<bool> {
+    if facts.get(PROBE_CLAUDE_PLUGIN_EXIT) != Some("0") {
+        return None;
+    }
+    let plugins = facts.get(PROBE_CLAUDE_PLUGINS)?;
+    Some(
+        plugins
+            .split(',')
+            .filter_map(|token| token.split_once('@'))
+            .any(|(name, _)| name == "waylode"),
+    )
+}
+
 fn clip(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(80).collect()
 }
@@ -449,6 +600,15 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
         claude: optional("claude_path")?,
         codex: optional("codex_path")?,
         login_path,
+        claude_version: facts
+            .get("claude_version")
+            .map(clip)
+            .filter(|v| !v.is_empty()),
+        claude_signed_in: match claude_sign_in(facts) {
+            SignIn::SignedIn => Some(true),
+            SignIn::SignedOut => Some(false),
+            SignIn::Unknown => None,
+        },
     };
     if tools.claude.is_none() && tools.codex.is_none() {
         return Err("neither claude_path nor codex_path is a path".to_string());
@@ -601,6 +761,174 @@ mod tests {
             check(&eval(&with_tmux("tmux next"))).status,
             CheckStatus::NotRun
         );
+    }
+
+    fn with_facts(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        let mut pairs: Vec<_> = good()
+            .into_iter()
+            .filter(|(k, _)| !extra.iter().any(|(e, _)| e == k))
+            .collect();
+        pairs.extend_from_slice(extra);
+        pairs
+    }
+
+    fn named<'a>(e: &'a Evaluated, id: &str) -> &'a ProbeCheck {
+        e.probe.checks.iter().find(|c| c.id == id).unwrap()
+    }
+
+    /// Claude's sign-in is the exit code and nothing else: 0 and 1 are read, and
+    /// a timeout, a signal, a blank or any text is "unknown", never signed in.
+    #[test]
+    fn claude_sign_in_is_read_from_the_exit_code_and_unknown_never_means_signed_in() {
+        for (code, expected, status, tools_state) in [
+            ("0", SignIn::SignedIn, CheckStatus::Pass, Some(true)),
+            ("1", SignIn::SignedOut, CheckStatus::Fail, Some(false)),
+            ("124", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("143", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("2", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("not-a-number", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("00", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("0 ", SignIn::Unknown, CheckStatus::NotRun, None),
+            ("-1", SignIn::Unknown, CheckStatus::NotRun, None),
+        ] {
+            let pairs = with_facts(&[("claude_auth_exit", code)]);
+            assert_eq!(
+                claude_sign_in(&Facts::from_pairs(&pairs)),
+                expected,
+                "{code:?}"
+            );
+            let e = eval(&pairs);
+            let found = named(&e, "claude_signin");
+            assert_eq!((found.status, found.required), (status, false), "{code:?}");
+            assert_eq!(
+                e.tools.as_ref().unwrap().claude_signed_in,
+                tools_state,
+                "{code:?}"
+            );
+            assert!(
+                e.probe.ready,
+                "sign-in never decides whether a runner is ready"
+            );
+        }
+        // The probe did not report it at all: unknown, not signed in.
+        let e = eval(&good());
+        assert_eq!(named(&e, "claude_signin").status, CheckStatus::NotRun);
+        assert_eq!(e.tools.unwrap().claude_signed_in, None);
+        // No claude on the runner: nothing to check.
+        let none = with_facts(&[("claude_path", ""), ("codex_path", "/usr/bin/codex")]);
+        let e = eval(&none);
+        assert_eq!(named(&e, "claude_signin").status, CheckStatus::NotRun);
+        assert!(named(&e, "claude_signin")
+            .detail
+            .contains("not on the runner"));
+    }
+
+    #[test]
+    fn the_claude_version_is_recorded_for_the_hook_registration_to_read() {
+        let e = eval(&with_facts(&[("claude_version", "2.1.332 (Claude Code)")]));
+        let tools = e.tools.unwrap();
+        assert_eq!(
+            tools.claude_version.as_deref(),
+            Some("2.1.332 (Claude Code)")
+        );
+        assert_eq!(tools.claude_semver(), Some((2, 1, 332)));
+        assert_eq!(tools.claude_at_least((2, 1, 295)), Some(true));
+        assert_eq!(tools.claude_at_least((2, 1, 333)), Some(false));
+        let old = eval(&with_facts(&[("claude_version", "2.1.294 (Claude Code)")]));
+        assert_eq!(old.tools.unwrap().claude_at_least((2, 1, 295)), Some(false));
+        // Unreadable: unknown, never "new enough".
+        for text in ["", "Claude Code", "next", "2.1"] {
+            let e = eval(&with_facts(&[("claude_version", text)]));
+            assert_eq!(
+                e.tools.unwrap().claude_at_least((2, 1, 295)),
+                None,
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_waylode_tools_and_plugin_are_reported_and_unknown_is_not_a_pass() {
+        let found = with_facts(&[
+            ("waylode_hook_path", "/home/a/.local/bin/waylode-hook"),
+            ("waylode_hook_version", "waylode-hook 0.2.0"),
+            ("waylode_mcp_path", "/home/a/.local/bin/waylode-mcp"),
+            ("waylode_mcp_version", "waylode-mcp 0.2.0"),
+            ("claude_plugin_list_exit", "0"),
+            (
+                "claude_plugins",
+                "waylode@waylode,cc-plugin-agents-md@builtin",
+            ),
+        ]);
+        let e = eval(&found);
+        assert_eq!(named(&e, "waylode_tools").status, CheckStatus::Pass);
+        assert!(named(&e, "waylode_tools")
+            .detail
+            .contains("waylode-hook 0.2.0"));
+        assert_eq!(named(&e, "waylode_plugin").status, CheckStatus::Pass);
+        assert!(e.probe.ready);
+
+        // One tool missing is named.
+        let one = with_facts(&[
+            ("waylode_hook_path", ""),
+            ("waylode_mcp_path", "/home/a/.local/bin/waylode-mcp"),
+            ("waylode_mcp_version", "waylode-mcp 0.2.0"),
+        ]);
+        let e = eval(&one);
+        assert_eq!(named(&e, "waylode_tools").status, CheckStatus::Fail);
+        assert!(named(&e, "waylode_tools").detail.contains("waylode-hook"));
+        assert!(!named(&e, "waylode_tools").detail.contains("waylode-mcp"));
+        assert!(!named(&e, "waylode_tools").required);
+
+        // The plugin: installed, absent, a name that only contains it, a failed
+        // command, a timeout and garbage.
+        for (exit, plugins, expected) in [
+            ("0", "waylode@waylode", Some(true)),
+            ("0", "other@waylode,cc@builtin", Some(false)),
+            ("0", "waylode-extra@m,notwaylode@m", Some(false)),
+            ("0", "", Some(false)),
+            ("1", "waylode@waylode", None),
+            ("124", "", None),
+            ("", "waylode@waylode", None),
+            ("zero", "waylode@waylode", None),
+        ] {
+            let pairs = with_facts(&[
+                ("claude_plugin_list_exit", exit),
+                ("claude_plugins", plugins),
+            ]);
+            assert_eq!(
+                waylode_plugin_installed(&Facts::from_pairs(&pairs)),
+                expected,
+                "{exit:?} {plugins:?}"
+            );
+            let e = eval(&pairs);
+            let status = match expected {
+                Some(true) => CheckStatus::Pass,
+                Some(false) => CheckStatus::Fail,
+                None => CheckStatus::NotRun,
+            };
+            assert_eq!(
+                named(&e, "waylode_plugin").status,
+                status,
+                "{exit:?} {plugins:?}"
+            );
+        }
+        // Nothing reported: not run.
+        let e = eval(&good());
+        assert_eq!(named(&e, "waylode_tools").status, CheckStatus::NotRun);
+        assert_eq!(named(&e, "waylode_plugin").status, CheckStatus::NotRun);
+    }
+
+    /// The probe script prints the new keys, framed by the same markers, and a
+    /// stdout carrying them parses.
+    #[test]
+    fn a_probe_answer_with_the_new_keys_parses() {
+        let text = "WAYLODE-PROBE-BEGIN v1\nclaude_auth_exit=1\nclaude_plugin_list_exit=0\n\
+                    claude_plugins=waylode@waylode\nwaylode_hook_path=/a/waylode-hook\nWAYLODE-PROBE-END\n";
+        let facts = parse(text.as_bytes()).unwrap();
+        assert_eq!(claude_sign_in(&facts), SignIn::SignedOut);
+        assert_eq!(waylode_plugin_installed(&facts), Some(true));
     }
 
     #[test]
