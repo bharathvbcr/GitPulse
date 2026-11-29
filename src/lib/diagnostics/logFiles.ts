@@ -10,7 +10,7 @@
  * or an agent can read them without Waylode running. docs/LOGS.md is the
  * reader's guide.
  */
-import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { invoke } from "../ipc/invoke";
 
 /** Days a rotated log file is kept before the prune removes it. */
 export const LOG_RETENTION_DAYS = 7;
@@ -89,27 +89,29 @@ export interface ForwardOutcome {
 export const MAX_FORWARD_BATCH = 50;
 
 /*
- * These call Tauri directly rather than ../ipc/invoke: that wrapper records
- * activity and failures as diagnostics, and a forward that failed must never
- * become a diagnostic that is forwarded again.
+ * These go through the one IPC entry point like every other command. Its
+ * wrapper notes each settled command for stall attribution and reads the
+ * error payload; it records nothing as a diagnostic, so a failed forward
+ * cannot loop. The forwarder itself swallows and counts its own failures
+ * (forward.ts).
  */
 
 export function readLogFiles(): Promise<LogFilesReport> {
-  return tauriInvoke<LogFilesReport>("cmd_diagnostic_log_files");
+  return invoke<LogFilesReport>("cmd_diagnostic_log_files");
 }
 
 export function forwardFrontendLogs(entries: FrontendLogEntry[]): Promise<ForwardOutcome> {
-  return tauriInvoke<ForwardOutcome>("cmd_diagnostic_log_forward", {
+  return invoke<ForwardOutcome>("cmd_diagnostic_log_forward", {
     entries: entries.slice(0, MAX_FORWARD_BATCH),
   });
 }
 
 /** Turns debug-level logging on or off until the app restarts. Resolves to the new state. */
 export function setDetailedLogging(enabled: boolean): Promise<boolean> {
-  return tauriInvoke<boolean>("cmd_diagnostic_set_detailed", { enabled });
+  return invoke<boolean>("cmd_diagnostic_set_detailed", { enabled });
 }
 
 /** Opens the log directory in the platform file manager. */
 export function revealLogFolder(): Promise<void> {
-  return tauriInvoke<void>("cmd_diagnostic_reveal_logs");
+  return invoke<void>("cmd_diagnostic_reveal_logs");
 }
