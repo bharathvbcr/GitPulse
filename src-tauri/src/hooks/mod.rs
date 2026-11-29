@@ -10858,9 +10858,13 @@ done
         .system_message
         .unwrap_or_default();
         assert!(
-            headless.contains("Run `waylode-mcp trust '/home/dev/my repo'` yourself"),
+            headless.contains(
+                "The person who owns this host can run `waylode-mcp trust '/home/dev/my repo'` \
+                 in their own terminal (an agent must not run it)"
+            ),
             "{headless}"
         );
+        assert!(!headless.contains("yourself") && !headless.contains("--yes"), "{headless}");
         assert!(!headless.contains("in Waylode to"), "{headless}");
         assert!(!headless.contains("GitPulse"), "{headless}");
 

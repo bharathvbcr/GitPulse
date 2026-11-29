@@ -42,6 +42,10 @@ struct Record {
     schema: u32,
     /// The repository's common Git directory.
     repository: DirectoryIdentity,
+    /// When the person revoked it, in Unix seconds. Optional: a record without
+    /// it parses and asks exactly as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    granted_at: Option<u64>,
 }
 
 fn record_path(root: &Path, repository: &Path) -> PathBuf {
@@ -106,6 +110,7 @@ pub(super) fn write_locked(
             kind: KIND.into(),
             schema: SCHEMA,
             repository: repository.clone(),
+            granted_at: Some(super::now_secs()),
         },
     )
 }
@@ -114,7 +119,14 @@ pub(super) fn write_locked(
 /// the store lock already.
 pub(super) fn clear_locked(root: &Path, repository: &Path) -> Result<(), CommandError> {
     match fs::remove_file(record_path(root, repository)) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            log::info!(
+                target: "trust",
+                "always-ask ended by a new approval: repository={}",
+                repository.display()
+            );
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Cannot clear the always-ask record: {error}").into()),
     }
@@ -125,6 +137,8 @@ pub(super) fn clear_locked(root: &Path, repository: &Path) -> Result<(), Command
 pub struct AlwaysAskListing {
     /// The repository (common Git directory) the person revoked.
     pub repository: PathBuf,
+    /// When it was recorded, in Unix seconds, when the record says.
+    pub granted_at: Option<u64>,
     /// Whether the directory on disk is still the one the record names. One
     /// that is not constrains nothing.
     pub live: bool,
@@ -147,6 +161,7 @@ pub(super) fn list(root: &Path, entries: &[PathBuf]) -> (Vec<AlwaysAskListing>, 
                     .is_ok_and(|now| record.repository.same_persisted_object(&now));
                 found.push(AlwaysAskListing {
                     repository: record.repository.path,
+                    granted_at: record.granted_at,
                     live,
                 });
             }
