@@ -2176,7 +2176,7 @@
     if (!t || !findOpen || t.rows <= 0) return;
     const start = t.getSelectionPosition()?.start;
     if (!start) return;
-    const rows = overlayRowsFor(FIND_BAR_COVER_PX, container.clientHeight / t.rows);
+    const rows = overlayRowsFor(FIND_BAR_COVER_PX, (container?.clientHeight ?? 0) / t.rows);
     const lines = linesToClearOverlay(start.y - t.buffer.active.viewportY, rows, t.buffer.active.viewportY);
     if (lines > 0) t.scrollLines(-lines);
   }
