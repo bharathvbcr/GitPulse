@@ -808,6 +808,38 @@ fn snapshot_refuses_env_files_by_name() {
     assert!(try_snapshot(r).is_err(), "listing it does not exempt it");
 }
 
+/// The bundle carries every unpublished commit, not only the final tree: an
+/// environment file added in one unpushed commit and removed in the next is
+/// still in the history that would be sent.
+#[test]
+fn an_env_file_in_an_unpushed_commit_refuses_even_after_it_was_deleted() {
+    let repo = laptop();
+    let r = repo.path();
+    write(r, "svc/.env.production", "MODE=placeholder\n");
+    git_in(r, &["add", "-A"]);
+    git_in(r, &["commit", "-m", "oops"]);
+    git_in(r, &["rm", "-q", "svc/.env.production"]);
+    git_in(r, &["commit", "-m", "remove it again"]);
+    assert!(
+        snapshot_paths(r, "HEAD").iter().all(|p| !p.contains(".env")),
+        "the final tree is clean"
+    );
+    let error = try_snapshot(r)
+        .err()
+        .expect("the history would carry it");
+    assert!(
+        error.message().contains("svc/.env.production"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(lgit(r, &["for-each-ref", "refs/gitpulse/runner"]), "");
+
+    // Once that commit is published the bundle no longer carries it.
+    lgit(r, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    write(r, "after.txt", "later work\n");
+    assert!(try_snapshot(r).is_ok(), "published history is not re-sent");
+}
+
 /// A start with a `.env` refuses before any connection, naming the file.
 #[test]
 fn a_start_with_an_env_file_refuses_before_any_connection() {

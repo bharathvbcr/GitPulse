@@ -312,12 +312,11 @@ fn is_env_name(component: &[u8]) -> bool {
         .any(|suffix| name.ends_with(suffix))
 }
 
-/// The paths among `listed` (NUL-separated, as `ls-files -z` prints them) that
-/// have an environment-file name in any component, so `.env`, `app/.env.local`
-/// and `.env.d/settings` all count. Control characters are shown as `?`.
-fn env_paths(listed: &[u8]) -> Vec<String> {
-    nul_split(listed)
-        .into_iter()
+/// The paths among `paths` that have an environment-file name in any component,
+/// so `.env`, `app/.env.local` and `.env.d/settings` all count. Control
+/// characters are shown as `?`.
+fn env_named<'a>(paths: impl Iterator<Item = &'a [u8]>) -> Vec<String> {
+    paths
         .filter(|path| path.split(|b| *b == b'/').any(is_env_name))
         .map(|path| {
             String::from_utf8_lossy(path)
@@ -328,23 +327,30 @@ fn env_paths(listed: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn refuse_env_named(found: &[String]) -> LocalBundleError {
+    snapshot_refused(format!(
+        "Nothing was sent. The snapshot would carry environment files, which are never sent \
+         to a runner: {}. Remove them from the repository (git rm --cached), or rename a \
+         template to .env.example. A file deleted again in a later unpushed commit is still \
+         in that commit's history.",
+        name_list(found)
+    ))
+}
+
 /// Refuses a snapshot whose index holds an environment file, by name, whatever
 /// `.gitignore` or `.worktreeinclude` says. A file the repository ignores is not
 /// in the index and stays on this machine; one that is tracked or force-added is
 /// in it, and ships unless this refuses. Nothing has been built when it does.
+/// (`check_for_secrets` does the same for the unpublished history.)
 fn refuse_env_files(repo: &Path, index: &Path) -> Result<(), LocalBundleError> {
     let listed = git_with_index(repo, index, &hardened(&["ls-files", "-z", "-c"]), b"")
         .map_err(git_failed)?;
-    let found = env_paths(&listed);
+    let found = env_named(nul_split(&listed).into_iter());
     if found.is_empty() {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(refuse_env_named(&found))
     }
-    Err(snapshot_refused(format!(
-        "Nothing was sent. The snapshot would carry environment files, which are never sent \
-         to a runner: {}. Remove them from the repository (git rm --cached), or rename a \
-         template to .env.example.",
-        name_list(&found)
-    )))
 }
 
 fn unpublished_objects(
@@ -400,6 +406,15 @@ pub fn check_for_secrets(
     let objects = unpublished_objects(repo, commit, remotes)?;
     if objects.is_empty() {
         return Ok(());
+    }
+    // The bundle carries every unpublished commit, so a name that was added in
+    // one and removed in the next still ships in the history.
+    let in_history = env_named(objects.iter().map(|(_, path)| path.as_bytes()));
+    if !in_history.is_empty() {
+        let mut found = in_history;
+        found.sort();
+        found.dedup();
+        return Err(refuse_env_named(&found));
     }
     let mut ids = String::new();
     for (oid, _) in &objects {
