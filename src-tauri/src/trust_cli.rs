@@ -530,6 +530,22 @@ mod tests {
     /// typed input would. Nothing here reads the real terminal or the real
     /// environment, which on a developer's machine holds `CLAUDECODE`.
     fn run_as(args: &[&str], terminals: bool, env: &[(&str, &str)], typed: &str) -> Outcome {
+        // A listing reads every record in the process-wide store; the test that
+        // plants an unreadable record holds the write side while it is there.
+        let _listing = (args.first() == Some(&"--list"))
+            .then(|| STORE_LISTING.read().unwrap_or_else(|e| e.into_inner()));
+        run_as_unlocked(args, terminals, env, typed)
+    }
+
+    /// Serialises `--list` against a deliberately corrupt record in the shared store.
+    static STORE_LISTING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn run_as_unlocked(
+        args: &[&str],
+        terminals: bool,
+        env: &[(&str, &str)],
+        typed: &str,
+    ) -> Outcome {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let command = parse(&args).expect("a well-formed command line");
         let lookup = |name: &str| {
@@ -640,9 +656,13 @@ mod tests {
         run_as(&["--yes", path(&repo)], false, &[], "");
         let root = repository_trust::persistent_root_for_test();
         let bad = root.join("0000000000000000.repository.json");
-        std::fs::write(&bad, b"{ not json").unwrap();
-        let out = run_as(&["--list"], false, &[], "");
-        std::fs::remove_file(&bad).unwrap();
+        let out = {
+            let _exclusive = STORE_LISTING.write().unwrap_or_else(|e| e.into_inner());
+            std::fs::write(&bad, b"{ not json").unwrap();
+            let out = run_as_unlocked(&["--list"], false, &[], "");
+            std::fs::remove_file(&bad).unwrap();
+            out
+        };
         assert_eq!(out.code, exit::INCOMPLETE, "{}", out.stderr);
         assert!(
             out.stderr.contains("this list is incomplete"),

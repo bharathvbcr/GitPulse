@@ -233,9 +233,10 @@ pub(crate) fn now_secs() -> u64 {
 /// Which surface recorded a grant. A label for the person reading
 /// `waylode-mcp trust --list`, never an input to whether a grant admits.
 ///
-/// `CliScripted` is `--yes`: no terminal and no agent check ran, so a process
-/// on the host could have written it as easily as a person could. The label
-/// says how the grant was made, not who made it.
+/// `CliScripted` is `--yes`: no terminal confirmed it. It is refused under any
+/// agent marker, but a marker is an environment variable, so a process that
+/// does not carry one could have written it as easily as a person could. The
+/// label says how the grant was made, not who made it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantSource {

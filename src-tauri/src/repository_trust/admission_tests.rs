@@ -1498,3 +1498,29 @@ fn too_many_hooks_or_worktree_entries_is_not_inert() {
         .unwrap()
         .contains("too many"));
 }
+
+#[test]
+fn a_bare_layout_directory_with_an_index_holding_a_gitlink_is_not_inert() {
+    // A git directory addressed directly has `checkout == common`. A real bare
+    // repository has no index, but one that does (`core.bare = false` with an
+    // `index`) must not skip the gitlink check on the strength of its layout.
+    let (outer, _, sentinel) = outer_with_a_hostile_embedded_repository();
+    let git_dir = outer.path().join(".git");
+    let preview = inspect(&text(&git_dir)).unwrap();
+    assert_eq!(preview.scope, TrustScope::None, "{preview:?}");
+    assert!(
+        preview
+            .not_inert
+            .as_deref()
+            .is_some_and(|why| why.contains("submodule or embedded")),
+        "{preview:?}"
+    );
+    assert!(!sentinel.exists(), "admission itself must not run anything");
+}
+
+#[test]
+fn a_real_bare_repository_is_still_inert() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q", "--bare"]);
+    assert_eq!(scope_of(dir.path()), TrustScope::Inert);
+}

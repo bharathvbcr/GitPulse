@@ -116,10 +116,10 @@ pub(crate) fn assess_repository(
 
 #[cfg(unix)]
 fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotInert> {
-    // A bare repository has no working tree and no index to hold a gitlink.
-    if checkout == common {
-        return Ok(());
-    }
+    // No early return for `checkout == common`: a real bare repository has no
+    // index (which `index_shape_supported` answers true for) and no
+    // `.gitmodules`, while a directory laid out like one but holding an index
+    // with a gitlink must not skip the check on the strength of its layout.
     if exists(&checkout.join(".gitmodules"))? {
         return no("the repository has a .gitmodules file (submodules)");
     }
