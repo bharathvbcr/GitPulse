@@ -49,7 +49,7 @@ pub(crate) fn relay_tls_client_config() -> Result<Arc<rustls::ClientConfig>, Str
 
 /// The config for a given root set, split from the OS lookup so the fail-closed refusal is
 /// testable on every host. `load_errors` is only text for the refusal.
-pub(crate) fn relay_tls_config_from_roots(
+pub(super) fn relay_tls_config_from_roots(
     certs: Vec<rustls::pki_types::CertificateDer<'static>>,
     load_errors: &str,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
