@@ -290,9 +290,13 @@ const GATHER_MAX_HOLD: Duration = Duration::from_millis(8);
 const HIDDEN_MAX_HOLD: Duration = Duration::from_millis(250);
 /// How often a reader sitting on a hidden session's gathered output looks up to
 /// see whether its tab has been shown, so that a session that becomes visible
-/// is sent its tail within about a frame instead of up to `HIDDEN_MAX_HOLD`.
+/// is sent its tail within `HIDDEN_WAKE_SLICE` instead of up to
+/// `HIDDEN_MAX_HOLD`. The wait is a `poll` on the master, which nothing else can
+/// interrupt (the readiness backend is only entered once the hold is over), so
+/// the slice is the show latency; 40 ms keeps it under a few frames and a
+/// 250 ms hold to about seven laps. Every lap is counted in `wakeups`.
 #[cfg(unix)]
-const HIDDEN_WAKE_SLICE: Duration = Duration::from_millis(16);
+const HIDDEN_WAKE_SLICE: Duration = Duration::from_millis(40);
 
 /// How often a reader whose session is being closed looks up from its wait. It
 /// holds back its question about the shell while a close runs (only the closer
@@ -4953,10 +4957,11 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 if hidden {
                                     wait = wait.min(HIDDEN_WAKE_SLICE);
                                 }
-                                if matches!(
-                                    input::wait_for_output_within(reader_fd, wait),
-                                    Ok(true)
-                                ) {
+                                let heard = input::wait_for_output_within(reader_fd, wait);
+                                if hidden {
+                                    wakeups.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if matches!(heard, Ok(true)) {
                                     continue;
                                 }
                                 if hidden && gathering_since.elapsed() < limit {
