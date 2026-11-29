@@ -1147,7 +1147,7 @@ fn declining_the_folder_dialog_is_ok_false_and_every_other_refusal_stays_an_erro
         })
     };
 
-    assert_eq!(grant(&|_, _| false, &identity).unwrap(), false);
+    assert!(!grant(&|_, _| false, &identity).unwrap());
     let listed = list_grants_in(root.path()).unwrap();
     assert!(
         listed.folders.is_empty(),
@@ -1158,7 +1158,7 @@ fn declining_the_folder_dialog_is_ok_false_and_every_other_refusal_stays_an_erro
     assert!(grant(&|_, _| true, "not-the-identity").is_err());
     assert!(list_grants_in(root.path()).unwrap().folders.is_empty());
 
-    assert_eq!(grant(&|_, _| true, &identity).unwrap(), true);
+    assert!(grant(&|_, _| true, &identity).unwrap());
     assert_eq!(list_grants_in(root.path()).unwrap().folders.len(), 1);
 }
 
