@@ -427,3 +427,81 @@ export function getCloudVmsConfig(): Promise<CloudVmsConfigView> {
 export function saveCloudVmsConfig(config: CloudVmsConfigInput): Promise<CloudVmsConfigView> {
   return invoke<CloudVmsConfigView>("cmd_save_cloud_vms_config", { config });
 }
+
+/** The word every surface uses for a session whose tool calls Waylode cannot gate (the waylode-core badge). */
+export const UNGATED_BADGE = "ungated";
+
+export const UNGATED_EXPLANATION =
+  "Waylode's command gate does not run on this host, so nothing here stops what the agent does there.";
+
+/** One probe check that did not pass, as the panel lists it. */
+export interface ProbeFinding {
+  id: string;
+  detail: string;
+  /** `blocking`: a required check failed (the host is not Ready). `advisory`: not required. `not_run`: could not be checked. */
+  kind: "blocking" | "advisory" | "not_run";
+}
+
+/**
+ * Every check that is not a pass, so an advisory failure stays visible while the
+ * chip says Ready, and a check that could not run is never shown as a failure
+ * or as a pass.
+ */
+export function probeFindings(probe: Pick<RunnerProbe, "checks">): ProbeFinding[] {
+  return probe.checks
+    .filter((check) => check.status !== "pass")
+    .map((check) => ({
+      id: check.id,
+      detail: check.detail,
+      kind: check.status === "not_run" ? "not_run" : check.required ? "blocking" : "advisory",
+    }));
+}
+
+/** Probe result as a notice: names the failing required checks (those that failed or could not run). */
+export function probeNotice(probe: RunnerProbe): string {
+  if (probe.ready) {
+    const advisory = probeFindings(probe).filter((f) => f.kind === "advisory");
+    const base = `Runner probe passed (${probe.os ?? "unknown"} / ${probe.arch ?? "unknown"}).`;
+    return advisory.length ? `${base} Advisory: ${advisory.map((f) => f.id).join(", ")}.` : base;
+  }
+  const required = probe.checks.filter((c) => c.required && c.status !== "pass").map((c) => c.id);
+  return `Runner is not ready. Required checks that did not pass: ${required.length ? required.join(", ") : "unknown"}.`;
+}
+
+/** A sentence when the bring-back list is a capped sample; `null` when it is the whole list. */
+export function truncationNotice(
+  review: Pick<SnapshotReview, "files" | "files_total" | "files_truncated" | "merge_base" | "quarantine_ref">,
+): string | null {
+  if (!review.files_truncated) return null;
+  return `Showing first ${review.files.length} of ${review.files_total} files. Inspect the rest with git diff ${review.merge_base}..${review.quarantine_ref}`;
+}
+
+export type Parsed = { ok: true; value: number } | { ok: false; error: string };
+
+/** A whole number of at least `min` from typed text. Blank, non-numeric or too small input is an error, never a substitute. */
+export function parseWholeNumber(raw: string | number | null | undefined, label: string, min: number): Parsed {
+  const text = String(raw ?? "").trim();
+  if (text === "") return { ok: false, error: `Enter ${label}.` };
+  const value = Number(text);
+  if (!Number.isFinite(value) || !Number.isInteger(value)) {
+    return { ok: false, error: `${label[0].toUpperCase()}${label.slice(1)} must be a whole number.` };
+  }
+  if (value < min) return { ok: false, error: `${label[0].toUpperCase()}${label.slice(1)} must be at least ${min}.` };
+  return { ok: true, value };
+}
+
+/** The monthly cap in dollars as cents; at least $1. */
+export function parseBudgetCapCents(raw: string | number | null | undefined): Parsed {
+  const parsed = parseWholeNumber(raw, "a monthly cap in whole dollars", 1);
+  return parsed.ok ? { ok: true, value: parsed.value * 100 } : parsed;
+}
+
+/** What the Size control offers: the sizes the AWS adapter accepts when no instance type is configured. */
+export const VM_SIZES = ["small", "medium", "large"] as const;
+export type VmSize = (typeof VM_SIZES)[number];
+
+/** What the saved sign-in token line says. `null` means the Keychain couldn't be asked. */
+export function tokenSavedLabel(saved: boolean | null): string {
+  if (saved === null) return "Saved in Keychain: unknown (the Keychain couldn't be asked)";
+  return saved ? "Saved in Keychain: yes" : "Saved in Keychain: no";
+}

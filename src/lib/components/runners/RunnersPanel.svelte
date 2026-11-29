@@ -15,7 +15,12 @@
     Trash2,
     Wrench,
   } from "@lucide/svelte";
+  import RunnerApprovals from "./RunnerApprovals.svelte";
+  import RunnerProbeFindings from "./RunnerProbeFindings.svelte";
+  import BringBackReview from "./BringBackReview.svelte";
+  import UngatedChip from "./UngatedChip.svelte";
   import {
+    VM_SIZES,
     RUNNER_LAUNCHERS,
     RUNNER_PERMISSION_MODES,
     addRunner,
@@ -27,7 +32,16 @@
     getCloudVmsConfig,
     getProvisionStatus,
     getRunnerStatus,
+    grantRunnerApproval,
     isValidHostPublicKeyFormat,
+    listRunnerApprovals,
+    parseBudgetCapCents,
+    parseWholeNumber,
+    probeNotice,
+    removeRunnerMacSigninToken,
+    revokeRunnerApproval,
+    saveRunnerMacSigninToken,
+    setRunnerMacSignin,
     listRunnerSessions,
     listRunners,
     probeRunner,
@@ -38,6 +52,8 @@
     startRunnerSession,
     stopRunnerSession,
     teardownProvisionedVm,
+    type ApprovalList,
+    type ApprovalTier,
     type CloudVmView,
     type CloudVmsConfigInput,
     type CloudVmsConfigView,
@@ -58,6 +74,7 @@
   let runners = $state<RunnerView[]>([]);
   let sessions = $state<RunnerSession[]>([]);
   let budget = $state<ProvisionBudgetView | null>(null);
+  let approvals = $state<ApprovalList | null>(null);
   let cloudConfig = $state<CloudVmsConfigView | null>(null);
   let loading = $state(false);
   let error = $state<string | null>(null);
@@ -87,23 +104,27 @@
   // Provision VM form
   let vmAlias = $state("");
   let vmLabel = $state("");
-  let vmSize = $state("t3.large");
+  let vmSize = $state<(typeof VM_SIZES)[number]>("medium");
   let vmRegion = $state("us-east-1");
   let vmIdleSeconds = $state("3600");
-  let vmHourlyCents = $state("12");
+  // Only used when the configured instance type is one Waylode has no price for.
+  let vmHourlyCents = $state("");
   let teardownConfirmId = $state<string | null>(null);
 
   async function refreshAll() {
     loading = true;
     error = null;
     try {
-      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg] = await Promise.all([
+      const [nextStatus, nextRunners, nextSessions, nextBudget, nextCfg, nextApprovals] = await Promise.all([
         getRunnerStatus(),
         listRunners(),
         listRunnerSessions($currentRepoPath),
         getProvisionStatus(),
         getCloudVmsConfig(),
+        // A failed read shows "could not be read", never an empty list.
+        listRunnerApprovals().catch(() => null),
       ]);
+      approvals = nextApprovals;
       status = nextStatus;
       runners = nextRunners;
       sessions = nextSessions;
@@ -170,9 +191,7 @@
     try {
       const probe = await probeRunner(runnerId);
       runners = runners.map((r) => (r.id === runnerId ? { ...r, last_probe: probe } : r));
-      notice = probe.ready
-        ? `Runner probe passed (${probe.os ?? "unknown"} / ${probe.arch ?? "unknown"}).`
-        : "Runner probe completed with failing required checks.";
+      notice = probeNotice(probe);
     } catch (err) {
       error = formatError(err);
     } finally {
@@ -262,7 +281,7 @@
     try {
       const review = await bringBackRunnerSession(sessionId);
       lastBringBack = review;
-      notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}.`;
+      notice = `Brought back ${review.files_total} file(s) to quarantine ref ${review.quarantine_ref}${review.files_truncated ? " (the list shown is partial)" : ""}.`;
       sessions = await listRunnerSessions($currentRepoPath);
     } catch (err) {
       error = formatError(err);
@@ -285,9 +304,55 @@
     }
   }
 
+  async function refreshApprovals() {
+    approvals = await listRunnerApprovals().catch(() => null);
+  }
+
+  async function approvalAction(id: string, run: () => Promise<unknown>, done: string) {
+    busyId = id;
+    error = null;
+    notice = null;
+    try {
+      await run();
+      notice = done;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      busyId = null;
+      await refreshApprovals();
+    }
+  }
+
+  const handleGrant = (runnerId: string, tier: ApprovalTier, remotePath: string | null) =>
+    approvalAction(
+      "approval-grant",
+      () => grantRunnerApproval(runnerId, tier, remotePath),
+      "Approved. The Mac confirmed it.",
+    );
+  const handleRevoke = (approvalId: string) =>
+    approvalAction(`revoke:${approvalId}`, () => revokeRunnerApproval(approvalId), "Approval revoked.");
+  const handleToggleSignin = (approvalId: string, enabled: boolean) =>
+    approvalAction(
+      `signin:${approvalId}`,
+      () => setRunnerMacSignin(approvalId, enabled),
+      enabled ? "This host now uses your Mac's Claude sign-in." : "This host no longer uses your Mac's Claude sign-in.",
+    );
+  // The notice never carries the token, and a failed save's message comes from the backend, which redacts it.
+  const handleSaveToken = (token: string) =>
+    approvalAction("token-save", () => saveRunnerMacSigninToken(token), "Sign-in token saved in the Keychain.");
+  const handleRemoveToken = () =>
+    approvalAction("token-remove", () => removeRunnerMacSigninToken(), "Sign-in token removed from the Keychain.");
+
   async function handleSaveCloudConfig(event: SubmitEvent) {
     event.preventDefault();
-    const capCents = Math.max(100, Math.round(Number(budgetCapDollars) * 100) || 5000);
+    const cap = parseBudgetCapCents(budgetCapDollars);
+    const idle = parseWholeNumber(cfgIdleSeconds, "an idle time in seconds", 60);
+    if (!cap.ok || !idle.ok) {
+      error = (!cap.ok ? cap.error : !idle.ok ? idle.error : "") || "Check the cloud settings.";
+      notice = null;
+      return;
+    }
+    const capCents = cap.value;
     const input: CloudVmsConfigInput = {
       provider: "aws",
       region: cfgRegion.trim() || "us-east-1",
@@ -295,7 +360,7 @@
       owner_tag: cfgOwnerTag.trim() || "solo",
       monthly_budget_cap_cents: capCents,
       instance_type: cfgInstanceType.trim() || null,
-      idle_destroy_after_s: Math.max(60, Number(cfgIdleSeconds) || 3600),
+      idle_destroy_after_s: idle.value,
     };
     busyId = "save-cloud-cfg";
     error = null;
@@ -313,6 +378,14 @@
 
   async function handleProvisionVm(event: SubmitEvent) {
     event.preventDefault();
+    const idle = parseWholeNumber(vmIdleSeconds, "an idle time in seconds", 60);
+    // Blank is allowed: Waylode prices the sizes it knows. A typed value must be a real one.
+    const estimate = vmHourlyCents.trim() === "" ? ({ ok: true, value: 0 } as const) : parseWholeNumber(vmHourlyCents, "an hourly estimate in cents", 1);
+    if (!idle.ok || !estimate.ok) {
+      error = (!idle.ok ? idle.error : !estimate.ok ? estimate.error : "") || "Check the VM settings.";
+      notice = null;
+      return;
+    }
     busyId = "provision-vm";
     error = null;
     notice = null;
@@ -321,10 +394,10 @@
         alias: vmAlias.trim(),
         label: vmLabel.trim(),
         kind: "aws-ec2",
-        size: vmSize.trim() || "t3.large",
+        size: vmSize,
         region: vmRegion.trim() || cfgRegion.trim() || "us-east-1",
-        idle_destroy_after_s: Math.max(60, Number(vmIdleSeconds) || 3600),
-        estimated_hourly_cents: Math.max(1, Number(vmHourlyCents) || 12),
+        idle_destroy_after_s: idle.value,
+        estimated_hourly_cents: estimate.value,
       });
       vmAlias = "";
       vmLabel = "";
@@ -365,7 +438,7 @@
       <div>
         <h3 class="text-xs font-semibold text-textPrimary">Remote SSH Runners &amp; Cloud VMs</h3>
         <p class="text-micro text-textMuted">
-          100% local BYOK Primary execution — strict host key pinning, zero sign-in or relay.
+          Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.
         </p>
       </div>
     </div>
@@ -513,11 +586,23 @@
                     </span>
                   {/if}
                 </div>
+                <RunnerProbeFindings probe={runner.last_probe} />
               {/if}
             </li>
           {/each}
         </ul>
       {/if}
+
+      <RunnerApprovals
+        list={approvals}
+        {runners}
+        busy={busyId}
+        onGrant={handleGrant}
+        onRevoke={handleRevoke}
+        onToggleSignin={handleToggleSignin}
+        onSaveToken={handleSaveToken}
+        onRemoveToken={handleRemoveToken}
+      />
 
       <!-- Start Remote Session -->
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleStartSession}>
@@ -573,11 +658,14 @@
       {#if budget}
         <div class="gp-card p-3 flex flex-col gap-1.5 bg-background/60" data-testid="cloud-budget-card">
           <div class="flex items-center justify-between text-meta">
-            <span class="font-medium text-textPrimary">Monthly Budget</span>
+            <span class="font-medium text-textPrimary">Committed hourly estimates / cap</span>
             <span class="font-mono text-textMuted">
               {formatCentsUsd(budget.current_spend_cents)} / {budget.cap_set ? formatCentsUsd(budget.monthly_cap_cents) : "not set"}
               ({formatCentsUsd(budget.remaining_cents)} remaining)
             </span>
+          </div>
+          <div class="text-micro text-textMuted" data-testid="cloud-budget-honesty">
+            A sum of one-hour estimates, one added per VM provisioned, from Waylode's price table or the value you typed. It is not AWS billing and does not grow while a VM runs.
           </div>
           {#if cloudConfig}
             <div class="text-micro text-textMuted">
@@ -608,15 +696,24 @@
 
       <form class="gp-card p-3 flex flex-col gap-2 bg-background/60" onsubmit={handleProvisionVm}>
         <div class="gp-label">Provision Cloud VM</div>
+        {#if cloudConfig?.instance_type}
+          <p class="text-micro text-textMuted" data-testid="vm-instance-override">
+            The configured instance type <code class="font-mono">{cloudConfig.instance_type}</code> is used for every VM; the size below applies only when none is configured.
+          </p>
+        {/if}
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <input type="text" class="gp-field" placeholder="VM alias" bind:value={vmAlias} aria-label="VM alias" />
           <input type="text" class="gp-field" placeholder="VM label" bind:value={vmLabel} aria-label="VM label" />
-          <input type="text" class="gp-field" placeholder="Size (t3.large)" bind:value={vmSize} aria-label="VM size" />
+          <select class="gp-select" bind:value={vmSize} aria-label="VM size" data-testid="vm-size-select">
+            {#each VM_SIZES as size (size)}
+              <option value={size}>{size}</option>
+            {/each}
+          </select>
         </div>
         <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
           <input type="text" class="gp-field" placeholder="Region" bind:value={vmRegion} aria-label="VM region" />
           <input type="number" min="60" class="gp-field" placeholder="Idle TTL (s)" bind:value={vmIdleSeconds} aria-label="VM idle TTL" />
-          <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
+          <input type="number" min="1" class="gp-field" placeholder="Est. ¢/hr (only for an unpriced instance type)" bind:value={vmHourlyCents} aria-label="Estimated hourly cents" />
         </div>
         <div class="flex justify-end">
           <button
@@ -641,6 +738,7 @@
                 <div class="min-w-0">
                   <div class="text-xs font-medium text-textPrimary truncate">
                     {vm.label} <span class="text-micro font-mono text-textMuted">({vm.resource_id})</span>
+                    {#if vm.ungated}<UngatedChip />{/if}
                   </div>
                   <div class="text-micro text-textMuted">
                     {vm.region ?? "?"} · {vm.size ?? "?"} · {vm.hourly_cost_usd}/hr · {vm.live_sessions} live · {vm.not_brought_back} unquarantined
@@ -695,6 +793,7 @@
               <div class="text-xs font-medium text-textPrimary">
                 {session.runner_label} · {session.launcher}
                 <span class="gp-chip ml-1" data-tone={session.state === "active" ? "ok" : "neutral"}>{session.state}</span>
+                {#if session.ungated}<UngatedChip />{/if}
                 {#if session.brought_back}
                   <span class="gp-chip ml-1" data-tone="ok">Brought back</span>
                 {/if}
@@ -728,15 +827,6 @@
   </div>
 
   {#if lastBringBack}
-    <div class="gp-card p-3 bg-background/60 flex flex-col gap-1.5" data-testid="runner-bringback-review">
-      <div class="text-xs font-medium text-textPrimary">
-        Quarantine review: <code class="font-mono">{lastBringBack.quarantine_ref}</code> ({lastBringBack.files_total} file(s))
-      </div>
-      <ul class="text-micro font-mono text-textMuted max-h-28 overflow-y-auto space-y-0.5">
-        {#each lastBringBack.files as f (f.path)}
-          <li>[{f.status}] {f.path}</li>
-        {/each}
-      </ul>
-    </div>
+    <BringBackReview review={lastBringBack} />
   {/if}
 </section>

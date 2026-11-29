@@ -12,7 +12,8 @@ describe("RunnersPanel", () => {
   it("renders zero-sign-in Primary SSH Runners and BYOK Cloud VMs controls", () => {
     const { body } = render(RunnersPanel, { props: { active: false } });
     expect(body).toContain('data-testid="runners-panel"');
-    expect(body).toContain("100% local BYOK Primary execution");
+    expect(body).toContain("Your own hosts and your own AWS account. No Waylode account, no relay; host keys are pinned.");
+    expect(body).not.toContain("zero sign-in");
     expect(body).toContain('data-testid="runner-alias-input"');
     expect(body).toContain('data-testid="runner-hostkey-input"');
     expect(body).toContain("no TOFU");

@@ -18,6 +18,14 @@ import {
   grantRunnerApproval,
   isValidHostPublicKeyFormat,
   listRunnerApprovals,
+  parseBudgetCapCents,
+  parseWholeNumber,
+  probeFindings,
+  probeNotice,
+  tokenSavedLabel,
+  truncationNotice,
+  type ProbeCheck,
+  type RunnerProbe,
   listRunnerSessions,
   listRunners,
   probeRunner,
@@ -217,5 +225,67 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     });
     await removeRunnerMacSigninToken();
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove");
+  });
+});
+
+describe("runner panel helpers", () => {
+  const probe = (checks: ProbeCheck[], ready = true): RunnerProbe => ({
+    at: "t",
+    ready,
+    checks,
+    os: "Linux",
+    arch: "x86_64",
+    free_bytes: null,
+  });
+
+  it("probeFindings lists non-passing checks and never calls a not_run check a failure", () => {
+    const found = probeFindings(
+      probe([
+        { id: "git", status: "pass", detail: "ok", required: true },
+        { id: "tmux", status: "fail", detail: "x", required: true },
+        { id: "claude_signin", status: "fail", detail: "y", required: false },
+        { id: "load", status: "not_run", detail: "z", required: false },
+        { id: "disk", status: "not_run", detail: "w", required: true },
+      ]),
+    );
+    expect(found.map((f) => [f.id, f.kind])).toEqual([
+      ["tmux", "blocking"],
+      ["claude_signin", "advisory"],
+      ["load", "not_run"],
+      ["disk", "not_run"],
+    ]);
+  });
+
+  it("probeNotice names the required checks that did not pass, and advisory ones on a Ready host", () => {
+    const failing = probeNotice(
+      probe([{ id: "tmux", status: "fail", detail: "x", required: true }, { id: "disk", status: "not_run", detail: "", required: true }], false),
+    );
+    expect(failing).toContain("tmux, disk");
+    const ready = probeNotice(probe([{ id: "claude_signin", status: "fail", detail: "y", required: false }]));
+    expect(ready).toContain("Advisory: claude_signin");
+  });
+
+  it("truncationNotice carries both numbers and the command, and is null for a whole list", () => {
+    const base = { files: [{ path: "a", status: "M", old_mode: "", new_mode: "" }], files_total: 900, merge_base: "m", quarantine_ref: "q" };
+    expect(truncationNotice({ ...base, files_truncated: true })).toBe(
+      "Showing first 1 of 900 files. Inspect the rest with git diff m..q",
+    );
+    expect(truncationNotice({ ...base, files_truncated: false })).toBeNull();
+  });
+
+  it("numeric input is never substituted: blank, fractional or too small is an error", () => {
+    expect(parseBudgetCapCents("")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("0")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("1.5")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("abc")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("50")).toEqual({ ok: true, value: 5000 });
+    expect(parseWholeNumber("59", "an idle time", 60)).toMatchObject({ ok: false });
+    expect(parseWholeNumber(3600, "an idle time", 60)).toEqual({ ok: true, value: 3600 });
+  });
+
+  it("tokenSavedLabel keeps unknown apart from no", () => {
+    expect(tokenSavedLabel(true)).toContain("yes");
+    expect(tokenSavedLabel(false)).toContain("no");
+    expect(tokenSavedLabel(null)).toContain("unknown");
   });
 });
