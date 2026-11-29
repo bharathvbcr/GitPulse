@@ -1242,6 +1242,7 @@
   const rafWrites = createRafWriteQueue({
     leadingBytes: LEADING_WRITE_MAX_BYTES,
     leadingWhen: () => performance.now() - lastKeystrokeAt < ECHO_WINDOW_MS,
+    slow: () => !onscreen,
     write(bytes, written) {
       if (!term || disposed) throw new Error("the terminal is closed");
       term.write(bytes, written);
@@ -1249,6 +1250,14 @@
     onError(err) {
       lifecycle?.fail(`Terminal output was not painted: ${describeError(err, "terminal")}`, true);
     },
+  });
+
+  /**
+   * The pane came on screen: write what the slow lane was holding now, so it
+   * shows current output rather than up to one slow interval behind.
+   */
+  $effect(() => {
+    if (onscreen) untrack(() => rafWrites.flushSync());
   });
 
   /**

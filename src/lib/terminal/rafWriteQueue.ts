@@ -24,6 +24,19 @@ export const FRAME_WRITE_BACKSTOP_MS = 16;
  */
 export const LEADING_WRITE_MAX_BYTES = 4096;
 
+/**
+ * Slow lane for a pane nobody is looking at: output accumulates and is handed
+ * to the emulator at this interval instead of once per animation frame.
+ */
+export const SLOW_LANE_INTERVAL_MS = 200;
+
+/**
+ * Accumulated bytes that end a slow-lane wait early. Half the PTY credit
+ * window: the host stops sending when 512 KiB are unacknowledged, so waiting
+ * longer than this would throttle a chatty hidden program to the timer rate.
+ */
+export const SLOW_LANE_FLUSH_BYTES = OUTPUT_CREDIT_WINDOW / 2;
+
 /** How long after a keystroke output counts as its echo (leading-edge eligible). */
 export const ECHO_WINDOW_MS = 150;
 
@@ -44,6 +57,15 @@ export interface RafWriteQueueOptions {
    * several writes, is exactly what coalescing in one frame keeps whole.
    */
   leadingWhen?: () => boolean;
+  /**
+   * True while the pane is not on screen. Output is then held and written at
+   * `slowIntervalMs`, or at once when `slowFlushBytes` have piled up, and
+   * credit is returned when the write lands, as always. The owner calls
+   * `flushSync()` when the pane comes back so it shows current output.
+   */
+  slow?: () => boolean;
+  slowIntervalMs?: number;
+  slowFlushBytes?: number;
   write: (bytes: Uint8Array, written: () => void) => void;
   onError?: (error: unknown) => void;
   budgetBytes?: number;
@@ -101,6 +123,9 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
   const backstopMs = options.backstopMs ?? FRAME_WRITE_BACKSTOP_MS;
   const leadingBytes = options.leadingBytes ?? 0;
   const leadingWhen = options.leadingWhen ?? (() => true);
+  const isSlow = options.slow ?? (() => false);
+  const slowIntervalMs = options.slowIntervalMs ?? SLOW_LANE_INTERVAL_MS;
+  const slowFlushBytes = options.slowFlushBytes ?? SLOW_LANE_FLUSH_BYTES;
   const raf =
     options.raf ??
     (typeof globalThis.requestAnimationFrame === "function"
@@ -151,6 +176,15 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
   function schedule() {
     if (discarded || (pending.length === 0 && !cooling)) return;
     if (frameHandle !== null || timerHandle !== null) return;
+    if (isSlow()) {
+      cooling = false;
+      if (pending.length === 0) return;
+      timerHandle = setTimer(() => {
+        timerHandle = null;
+        flushAll();
+      }, slowIntervalMs);
+      return;
+    }
     if (raf) {
       frameHandle = raf(() => {
         frameHandle = null;
@@ -169,6 +203,14 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
       }
       drainOneFrame();
     }, backstopMs);
+  }
+
+  /** Hand everything queued to `write` as one batch. */
+  function flushAll() {
+    if (discarded || pending.length === 0) return;
+    const batch = pending.splice(0, pending.length);
+    totalBytes = 0;
+    writeBatch(batch);
   }
 
   function drainOneFrame() {
@@ -205,6 +247,7 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
         pending.length === 0 &&
         frameHandle === null &&
         timerHandle === null &&
+        !isSlow() &&
         leadingWhen()
       ) {
         writeBatch([chunk]);
@@ -214,14 +257,16 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
       }
       pending.push(chunk);
       totalBytes += bytes.length;
+      if (isSlow() && totalBytes >= slowFlushBytes) {
+        cancelScheduled();
+        flushAll();
+        return;
+      }
       schedule();
     },
     flushSync() {
       cancelScheduled();
-      if (discarded || pending.length === 0) return;
-      const batch = pending.splice(0, pending.length);
-      totalBytes = 0;
-      writeBatch(batch);
+      flushAll();
     },
     discard() {
       discarded = true;

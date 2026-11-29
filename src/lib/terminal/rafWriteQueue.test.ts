@@ -1,12 +1,15 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { OUTPUT_CREDIT_WINDOW } from "./outputCredit";
 import {
   createRafWriteQueue,
   FRAME_WRITE_BACKSTOP_MS,
   FRAME_WRITE_BUDGET_BYTES,
   LEADING_WRITE_MAX_BYTES,
+  SLOW_LANE_FLUSH_BYTES,
+  SLOW_LANE_INTERVAL_MS,
 } from "./rafWriteQueue";
 
 function rig(budgetBytes = FRAME_WRITE_BUDGET_BYTES) {
@@ -362,5 +365,123 @@ describe("the pane's write queue", () => {
     );
     expect(LEADING_WRITE_MAX_BYTES).toBeLessThanOrEqual(8192);
     expect(source).toMatch(/createRafWriteQueue\(\{\s*leadingBytes: LEADING_WRITE_MAX_BYTES,\s*leadingWhen: \(\) => performance\.now\(\) - lastKeystrokeAt < ECHO_WINDOW_MS,/);
+  });
+});
+
+describe("rafWriteQueue slow lane (pane not on screen)", () => {
+  function slowRig(opts: { slow: () => boolean; ack?: boolean }) {
+    vi.useFakeTimers();
+    const writes: Array<{ at: number; bytes: number; written: () => void }> = [];
+    const queue = createRafWriteQueue({
+      slow: opts.slow,
+      write(bytes, written) {
+        writes.push({ at: Date.now(), bytes: bytes.length, written });
+        if (opts.ack) written();
+      },
+      // A visible-window frame clock that would fire every 16 ms if it were asked to.
+      raf: (cb) => setTimeout(() => cb(0), 16) as unknown as number,
+      caf: (h) => clearTimeout(h),
+    });
+    return { queue, writes };
+  }
+  afterEach(() => vi.useRealTimers());
+
+  it("holds a hidden pane's output for the slow interval and writes it once, in order", () => {
+    const r = slowRig({ slow: () => true });
+    const settled: number[] = [];
+    for (let i = 0; i < 10; i++) {
+      r.queue.enqueue(Uint8Array.of(i), () => settled.push(i));
+      vi.advanceTimersByTime(15);
+    }
+    expect(r.writes.length).toBe(0);
+    vi.advanceTimersByTime(SLOW_LANE_INTERVAL_MS);
+    expect(r.writes.length).toBe(1);
+    expect(r.writes[0].bytes).toBe(10);
+    expect(settled).toEqual([]);
+    r.writes[0].written();
+    expect(settled).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  });
+
+  it("a visible pane still writes once per frame", () => {
+    const r = slowRig({ slow: () => false });
+    for (let i = 0; i < 10; i++) {
+      r.queue.enqueue(Uint8Array.of(i), () => {});
+      vi.advanceTimersByTime(15);
+    }
+    expect(r.writes.length).toBeGreaterThanOrEqual(4); // frame-paced, not held for 200 ms
+  });
+
+  it("flushSync writes what the slow lane holds the moment the pane comes back", () => {
+    let hidden = true;
+    const r = slowRig({ slow: () => hidden });
+    r.queue.enqueue(Uint8Array.of(1, 2), () => {});
+    r.queue.enqueue(Uint8Array.of(3), () => {});
+    vi.advanceTimersByTime(50);
+    expect(r.writes.length).toBe(0);
+    hidden = false;
+    r.queue.flushSync();
+    expect(r.writes.length).toBe(1);
+    expect(r.writes[0].bytes).toBe(3);
+    // And the next chunk is back on the frame clock, not the slow one.
+    r.queue.enqueue(Uint8Array.of(4), () => {});
+    vi.advanceTimersByTime(16);
+    expect(r.writes.length).toBe(2);
+  });
+
+  it("writes early once half the credit window has piled up, so a chatty hidden program is not throttled to the timer", () => {
+    const r = slowRig({ slow: () => true });
+    const chunk = new Uint8Array(64 * 1024);
+    for (let i = 0; i < 3; i++) r.queue.enqueue(chunk, () => {});
+    expect(r.writes.length).toBe(0);
+    r.queue.enqueue(chunk, () => {});
+    expect(r.writes.length).toBe(1);
+    expect(r.writes[0].bytes).toBe(SLOW_LANE_FLUSH_BYTES);
+  });
+
+  it("returns credit often enough that a sender bounded by the window never stalls", () => {
+    const r = slowRig({ slow: () => true, ack: true });
+    let outstanding = 0;
+    let sent = 0;
+    const total = 8 * 1024 * 1024;
+    const chunk = new Uint8Array(64 * 1024);
+    let longestStallMs = 0;
+    let stalledSince: number | null = null;
+    const startedAt = Date.now();
+    while (sent < total && Date.now() - startedAt < 60_000) {
+      if (outstanding + chunk.length <= OUTPUT_CREDIT_WINDOW) {
+        stalledSince = null;
+        outstanding += chunk.length;
+        sent += chunk.length;
+        r.queue.enqueue(chunk, () => { outstanding -= chunk.length; });
+      } else {
+        stalledSince ??= Date.now();
+        vi.advanceTimersByTime(10);
+        longestStallMs = Math.max(longestStallMs, Date.now() - stalledSince);
+      }
+    }
+    expect(sent).toBe(total);
+    expect(outstanding).toBeLessThanOrEqual(OUTPUT_CREDIT_WINDOW);
+    // The sender never waited on the timer: the byte threshold released credit first.
+    expect(longestStallMs).toBe(0);
+  });
+
+  it("a slow lane never holds credit past the interval when little arrives", () => {
+    const r = slowRig({ slow: () => true, ack: true });
+    let owed = 0;
+    r.queue.enqueue(new Uint8Array(100), () => { owed -= 100; });
+    owed += 100;
+    vi.advanceTimersByTime(SLOW_LANE_INTERVAL_MS + 1);
+    expect(owed).toBe(0);
+  });
+});
+
+describe("the pane's slow lane wiring", () => {
+  const source = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+    "utf8",
+  );
+  it("is slow while off screen and flushes when it comes on screen", () => {
+    expect(source).toMatch(/slow: \(\) => !onscreen,/);
+    expect(source).toMatch(/if \(onscreen\) untrack\(\(\) => rafWrites\.flushSync\(\)\)/);
   });
 });
