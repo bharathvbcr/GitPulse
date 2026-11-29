@@ -137,9 +137,12 @@
   - `sharedDirectories` symlinks `node_modules`. Cloud providers are recipes that return SSH details. Credentials stay on the host.
   - It has a known issue: `SSH_AUTH_SOCK` goes stale after a reconnect.
 
+## Checked against OpenSSH 10.5p1 (2026-11-29, [T-06])
+
+- `-o SendEnv=-*` does not clear the `SendEnv` names a config file adds. `ssh -G -F cfg -o 'SendEnv=-*' host` still lists the config's `sendenv` entries, because command-line options are read before the config files and `-*` removes only names already on the list. Mavi therefore asks `ssh -G` which names it would send and removes those from ssh's environment instead (`mavi::ssh::strip_sent_env`); `send_env_from_the_config_survives_a_command_line_clear_and_is_found` fails if a later OpenSSH changes this.
+
 ## Unverified
 
-- Whether `SendEnv=-*` clears values set in the user's config, on a live host.
 - The provider hook timeout under tmux.
 - Remote birth-time support on target filesystems.
 - musl builds of devmap and tree-sitter.

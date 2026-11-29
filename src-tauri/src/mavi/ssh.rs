@@ -30,12 +30,28 @@ const PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const MAX_PROBE_OUTPUT: usize = 64 * 1024;
 
 /// Options every Mavi ssh call carries.
-pub(crate) const SSH_OPTIONS: [&str; 13] = [
+///
+/// A command-line `-o` wins over the person's `~/.ssh/config` for every
+/// single-valued option, so a host block cannot turn these back on. `SendEnv`
+/// is the exception: it is a list, and `-o SendEnv=-*` clears only what came
+/// before it on the command line, not what the config adds later (checked with
+/// `ssh -G`, OpenSSH 10.5). So no variable reaches the host through it,
+/// [`sent_env_names`] asks ssh which names it would send and the caller
+/// removes them from ssh's environment.
+pub(crate) const SSH_OPTIONS: [&str; 19] = [
     "-T",
     // A host whose config forwards ports would fail to bind them on a second
     // connection; Mavi never needs a forward.
     "-o",
     "ClearAllForwardings=yes",
+    // The host never gets this Mac's agent keys, its display, or a command
+    // run here on its behalf (spec 004 D7).
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+    "-o",
+    "PermitLocalCommand=no",
     "-o",
     "BatchMode=yes",
     "-o",
@@ -357,7 +373,7 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let cmd = process::build_capture_command(
+    let mut cmd = process::build_capture_command(
         &program,
         &refs,
         None,
@@ -365,6 +381,9 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
         path_var.as_deref(),
         home.as_deref(),
     );
+    if let Err(message) = strip_sent_env(&mut cmd, &program, host) {
+        return done(MaviProbeKind::Failed, message, None);
+    }
     let run = match process::run_bounded_capped(cmd, "ssh", PROBE_DEADLINE, None, MAX_PROBE_OUTPUT)
     {
         Ok(run) => run,
@@ -388,6 +407,146 @@ pub(crate) fn probe(host: &str, dir: &str) -> MaviProbe {
     let code = (run.signal.is_none() && run.status_code >= 0).then_some(run.status_code);
     let (kind, message, root) = classify_probe(code, &stdout, &stderr);
     done(kind, message, root)
+}
+
+/// How long `ssh -G` may take. It reads config files and connects nowhere,
+/// but a `Match exec` line runs a command of the person's choosing.
+const CONFIG_DEADLINE: Duration = Duration::from_secs(5);
+const MAX_CONFIG_OUTPUT: usize = 256 * 1024;
+
+/// The `SendEnv` patterns ssh resolves for `host`, read from `ssh -G`.
+fn send_env_patterns(program: &str, host: &str) -> Result<Vec<String>, String> {
+    send_env_patterns_in(program, host, None)
+}
+
+/// [`send_env_patterns`] reading `config` instead of the person's ssh config
+/// files (`-F`); tests only.
+fn send_env_patterns_in(
+    program: &str,
+    host: &str,
+    config: Option<&Path>,
+) -> Result<Vec<String>, String> {
+    if !valid_host(host) {
+        return Err("That is not a host name ssh accepts here.".into());
+    }
+    use crate::engine::process::{self, Incomplete};
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let config_text = config.map(|c| c.to_string_lossy().into_owned());
+    let mut args: Vec<&str> = Vec::new();
+    if let Some(config) = config_text.as_deref() {
+        args.extend(["-F", config]);
+    }
+    args.extend(["-G", "--", host]);
+    let cmd = process::build_capture_command(
+        program,
+        &args,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    let run = process::run_bounded_capped(cmd, "ssh", CONFIG_DEADLINE, None, MAX_CONFIG_OUTPUT)
+        .map_err(|e| format!("Couldn't read this host's ssh settings: {}", e.message()))?;
+    if run.incomplete.is_some() || run.signal.is_some() || run.status_code != 0 {
+        let why = match &run.incomplete {
+            Some(Incomplete::Deadline { .. }) => "ssh took too long to read them".to_owned(),
+            _ => String::from_utf8_lossy(&run.stderr).trim().to_owned(),
+        };
+        return Err(format!("Couldn't read this host's ssh settings: {why}"));
+    }
+    Ok(send_env_from_config(&String::from_utf8_lossy(&run.stdout)))
+}
+
+/// The `sendenv` lines of `ssh -G` output, one pattern each.
+pub(crate) fn send_env_from_config(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(' ')?;
+            key.eq_ignore_ascii_case("sendenv")
+                .then(|| value.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+        .collect()
+}
+
+/// ssh's own wildcard match (`match_pattern`): `*` is any run of
+/// characters, `?` any one, everything else literal. A leading `-` (removal)
+/// is resolved by ssh before `-G` prints the list, so it never arrives here.
+pub(crate) fn wildcard_match(pattern: &[u8], name: &[u8]) -> bool {
+    match (pattern.first(), name.first()) {
+        (None, None) => true,
+        (Some(b'*'), _) => {
+            wildcard_match(&pattern[1..], name)
+                || (!name.is_empty() && wildcard_match(pattern, &name[1..]))
+        }
+        (Some(b'?'), Some(_)) => wildcard_match(&pattern[1..], &name[1..]),
+        (Some(p), Some(n)) if p == n => wildcard_match(&pattern[1..], &name[1..]),
+        _ => false,
+    }
+}
+
+/// Which of `names` the `patterns` would send. A name that is not UTF-8
+/// is matched on its bytes, as ssh does.
+pub(crate) fn names_sent<'a>(
+    patterns: &[String],
+    names: impl IntoIterator<Item = &'a std::ffi::OsStr>,
+) -> Vec<std::ffi::OsString> {
+    names
+        .into_iter()
+        .filter(|name| {
+            let bytes = name.as_encoded_bytes();
+            patterns.iter().any(|p| wildcard_match(p.as_bytes(), bytes))
+        })
+        .map(std::ffi::OsStr::to_os_string)
+        .collect()
+}
+
+/// The names in this process's environment, and those a spawn sets
+/// explicitly (`extra`), that ssh would send to `host` under the person's
+/// `SendEnv` settings. Every Mavi ssh spawn removes them, so a token or key
+/// in Waylode's environment never reaches the host that way. Fails closed: a
+/// config ssh cannot read is an error, not an empty list.
+pub(crate) fn sent_env_names(
+    program: &str,
+    host: &str,
+    extra: &[&std::ffi::OsStr],
+) -> Result<Vec<std::ffi::OsString>, String> {
+    let patterns = send_env_patterns(program, host)?;
+    if patterns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inherited: Vec<std::ffi::OsString> = std::env::vars_os().map(|(name, _)| name).collect();
+    let mut sent = names_sent(
+        &patterns,
+        inherited
+            .iter()
+            .map(std::ffi::OsString::as_os_str)
+            .chain(extra.iter().copied()),
+    );
+    sent.sort();
+    sent.dedup();
+    Ok(sent)
+}
+
+/// Removes from `command`'s environment every name ssh would send to
+/// `host` ([`sent_env_names`]), whether inherited or set on `command`. The
+/// one place every Mavi ssh spawn clears `SendEnv`.
+pub(crate) fn strip_sent_env(
+    command: &mut std::process::Command,
+    program: &str,
+    host: &str,
+) -> Result<(), String> {
+    let set: Vec<std::ffi::OsString> = command
+        .get_envs()
+        .filter(|(_, value)| value.is_some())
+        .map(|(name, _)| name.to_os_string())
+        .collect();
+    let extra: Vec<&std::ffi::OsStr> = set.iter().map(std::ffi::OsString::as_os_str).collect();
+    for name in sent_env_names(program, host, &extra)? {
+        command.env_remove(name);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -563,5 +722,87 @@ mod tests {
         assert!(is_uuid("0d235a3d-03cf-44a9-ad04-effb59321456"));
         assert!(!is_uuid("0d235a3d-03cf-44a9-ad04-effb5932145"));
         assert!(!is_uuid("0d235a3d_03cf-44a9-ad04-effb59321456"));
+    }
+
+    #[test]
+    fn every_call_refuses_agent_x11_and_local_command_forwarding() {
+        let args = ssh_args("devbox", "true");
+        for option in [
+            "ForwardAgent=no",
+            "ForwardX11=no",
+            "PermitLocalCommand=no",
+            "ClearAllForwardings=yes",
+        ] {
+            let at = args.iter().position(|a| a == option).expect(option);
+            assert_eq!(args[at - 1], "-o", "{option}");
+            assert!(at < args.iter().position(|a| a == "--").unwrap());
+        }
+    }
+
+    #[test]
+    fn send_env_patterns_match_like_ssh() {
+        let m = |p: &str, n: &str| wildcard_match(p.as_bytes(), n.as_bytes());
+        assert!(m("LANG", "LANG"));
+        assert!(!m("LANG", "LANGUAGE"));
+        assert!(m("LC_*", "LC_ALL"));
+        assert!(m("LC_*", "LC_"));
+        assert!(!m("LC_*", "XLC_ALL"));
+        assert!(m("*", "ANTHROPIC_API_KEY"));
+        assert!(m("*_TOKEN", "GITHUB_TOKEN"));
+        assert!(m("A?C", "ABC"));
+        assert!(!m("A?C", "AC"));
+        assert!(m("*a*b*", "xxaxxbxx"));
+        assert!(!m("", "X"));
+    }
+
+    #[test]
+    fn the_names_ssh_would_send_are_read_from_its_resolved_config() {
+        let text =
+            "user me\nsendenv LANG\nsendenv LC_*\nSendEnv GITHUB_TOKEN\nsetenv FOO=1\nsendenv \n";
+        let patterns = send_env_from_config(text);
+        assert_eq!(patterns, ["LANG", "LC_*", "GITHUB_TOKEN"]);
+        let names: Vec<std::ffi::OsString> = ["LANG", "LC_CTYPE", "GITHUB_TOKEN", "HOME", "PATH"]
+            .iter()
+            .map(std::ffi::OsString::from)
+            .collect();
+        let sent = names_sent(&patterns, names.iter().map(|n| n.as_os_str()));
+        assert_eq!(sent, ["LANG", "LC_CTYPE", "GITHUB_TOKEN"]);
+        assert!(names_sent(&[], names.iter().map(|n| n.as_os_str())).is_empty());
+    }
+
+    /// Against the real ssh: `-o SendEnv=-*` does not clear what a config
+    /// adds (so the option alone would be a check that looks like it ran),
+    /// and `ssh -G` names what the config would send.
+    #[cfg(unix)]
+    #[test]
+    fn send_env_from_the_config_survives_a_command_line_clear_and_is_found() {
+        let Some(program) = crate::engine::process::find_external_tool("ssh") else {
+            panic!("this test needs an ssh client on PATH");
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        std::fs::write(
+            &config,
+            "Host probe-a\n  HostName 127.0.0.1\n  SendEnv WAYLODE_PROBE_SECRET\nHost *\n  SendEnv LC_*\n",
+        )
+        .unwrap();
+        let patterns = send_env_patterns_in(&program, "probe-a", Some(&config)).unwrap();
+        assert!(
+            patterns.iter().any(|p| p == "WAYLODE_PROBE_SECRET"),
+            "{patterns:?}"
+        );
+        assert!(patterns.iter().any(|p| p == "LC_*"), "{patterns:?}");
+        let cleared = Command::new(&program)
+            .args(["-F"])
+            .arg(&config)
+            .args(["-o", "SendEnv=-*", "-G", "--", "probe-a"])
+            .output_locked()
+            .unwrap();
+        let cleared = send_env_from_config(&String::from_utf8_lossy(&cleared.stdout));
+        assert!(
+            cleared.iter().any(|p| p == "WAYLODE_PROBE_SECRET"),
+            "-o SendEnv=-* now clears config entries; the env strip may be simplified: {cleared:?}"
+        );
+        assert!(send_env_patterns_in(&program, "-oProxyCommand=x", Some(&config)).is_err());
     }
 }

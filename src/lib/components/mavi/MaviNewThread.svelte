@@ -20,7 +20,7 @@
     Slash,
     TriangleAlert,
   } from "@lucide/svelte";
-  import { maviClient, type MaviModeId, type Probe } from "../../mavi/client";
+  import { MAVI_SSH_MODES, maviClient, type MaviModeId, type Probe } from "../../mavi/client";
   import { maviStore } from "../../mavi/store.svelte";
   import { maviPrefs } from "../../mavi/prefs.svelte";
   import {
@@ -138,6 +138,15 @@
   let probing = $state(false);
   let mode = $state<MaviModeId>(seededMode());
   let acknowledged = $state(false);
+  // A remote thread offers only the remote modes (spec 004 T-06): moving to
+  // ssh with an unattended mode chosen falls back to Ask first, and drops a
+  // bypass acknowledgement given for this Mac.
+  $effect(() => {
+    if (where === "ssh" && !MAVI_SSH_MODES.includes(mode)) {
+      mode = "ask";
+      acknowledged = false;
+    }
+  });
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
@@ -1054,6 +1063,7 @@
             {mode}
             place="below"
             requireBypassAck={false}
+            remote={where === "ssh"}
             testId="mavi-start-mode-pill"
             onSelect={(next) => {
               openPopover = null;

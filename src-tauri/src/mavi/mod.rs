@@ -171,6 +171,38 @@ fn owner_key_for(request: &StartRequest) -> Option<String> {
         .and_then(crate::terminal::orchestrate::mavi_owner_key)
 }
 
+/// The only permission modes a thread running over ssh may use. Waylode's
+/// command gate does not run on an ssh host, so the modes that let the agent
+/// act without a person approving each step (`auto_review`, `preapproved`,
+/// `bypass`) are refused there (spec 004 D5, [T-06]). An allow list, so a mode
+/// added to the policy table later is refused remotely until it is listed
+/// here. The page offers the same list (`MAVI_SSH_MODES` in
+/// `src/lib/mavi/client.ts`).
+pub(crate) const SSH_MODES: [&str; 3] = ["inspect", "ask", "edit"];
+
+/// Why a remote thread refuses a mode, in the words the spec names.
+pub(crate) const SSH_UNGATED_REFUSAL: &str =
+    "Waylode's command gate does not run on this host, so a remote thread runs only as Plan only, Ask first or Edit files.";
+
+/// Refuses every mode but [`SSH_MODES`] for a thread that runs over ssh,
+/// whatever the acknowledgement says: consent to bypass on this Mac is not
+/// consent to an unwatched agent on another machine.
+fn refuse_unattended_remote(mode: &str) -> Result<(), String> {
+    if SSH_MODES.contains(&mode.trim()) {
+        return Ok(());
+    }
+    Err(SSH_UNGATED_REFUSAL.into())
+}
+
+/// [`refuse_unattended_remote`] for a running thread: a local thread may use
+/// any mode the policy table accepts, a remote one only [`SSH_MODES`].
+fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
+    match target {
+        MaviTarget::Local { .. } => Ok(()),
+        MaviTarget::Ssh { .. } => refuse_unattended_remote(mode),
+    }
+}
+
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     let mode = request.mode.trim();
     if mode.is_empty() {
@@ -287,6 +319,9 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    if request.host.is_some() {
+        refuse_unattended_remote(&request.mode)?;
+    }
     let args = claude_args(&request)?;
     let (target, command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
@@ -322,6 +357,7 @@ fn start(
                 host,
                 &ssh::remote_command(&dir, "claude", &args),
             ));
+            ssh::strip_sent_env(&mut command, &program, host)?;
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
@@ -593,11 +629,13 @@ pub async fn cmd_mavi_set_mode(
     let state = state.inner().clone();
     off_thread(move || {
         let trimmed = mode.trim().to_owned();
+        let session = state.get(&id)?;
+        check_mode_for(&session.target, &trimmed)?;
         let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
             &trimmed,
             acknowledged.unwrap_or(false),
         )?;
-        Ok(state.get(&id)?.set_mode(trimmed, wire_mode)?)
+        Ok(session.set_mode(trimmed, wire_mode)?)
     })
     .await
 }
@@ -693,12 +731,13 @@ pub async fn cmd_mavi_file_diff(
                 let args = ssh::ssh_args(host, &ssh::remote_diff_command(dir, &path));
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 let _ = env_path;
-                let (ok, bytes, truncated) = worktree::run_capped(
+                let (ok, bytes, truncated) = worktree::run_capped_with(
                     &program,
                     &refs,
                     None,
                     Duration::from_secs(30),
                     worktree::MAX_DIFF_BYTES,
+                    |command| ssh::strip_sent_env(command, &program, host),
                 )?;
                 if !ok && bytes.is_empty() {
                     return Err(CommandError::plain(
@@ -854,6 +893,57 @@ mod tests {
         assert!(claude_args(&request("   ", false)).is_err());
         let trimmed = claude_args(&request(" ask ", false)).unwrap();
         assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
+    }
+
+    #[test]
+    fn mavi_ssh_refuses_unattended_modes() {
+        let emit: session::Emit = Arc::new(|_, _| {});
+        let state = MaviState::default();
+        for mode in [
+            "auto_review",
+            "preapproved",
+            "bypass",
+            " bypass ",
+            "yolo",
+            "",
+        ] {
+            for acknowledged in [false, true] {
+                let mut req = request(mode, acknowledged);
+                req.host = Some("devbox".into());
+                req.dir = Some("~/repo".into());
+                let err = start(&state, req, emit.clone()).expect_err(mode);
+                assert_eq!(
+                    err.message(),
+                    SSH_UNGATED_REFUSAL,
+                    "{mode:?} ack={acknowledged}"
+                );
+            }
+        }
+        // Refused before anything was claimed or spawned.
+        assert!(state.sessions.lock().unwrap().is_empty());
+        assert!(state.starting.lock().unwrap().is_empty());
+        // A running remote thread cannot switch into one either; a local one can.
+        let ssh = MaviTarget::Ssh {
+            host: "devbox".into(),
+            dir: "~/repo".into(),
+        };
+        let local = MaviTarget::Local { root: "/r".into() };
+        for mode in ["auto_review", "preapproved", "bypass"] {
+            assert_eq!(
+                check_mode_for(&ssh, mode),
+                Err(SSH_UNGATED_REFUSAL.to_owned())
+            );
+            assert_eq!(check_mode_for(&local, mode), Ok(()));
+        }
+        // Every mode the shared policy table knows is either one of the three
+        // remote modes or refused remotely: a new mode is refused until listed.
+        for mode in crate::workbench::terminal_command::PERMISSION_MODES {
+            let remote = check_mode_for(&ssh, mode).is_ok();
+            assert_eq!(remote, ["inspect", "ask", "edit"].contains(&mode), "{mode}");
+        }
+        // This Mac keeps every mode, bypass still behind its acknowledgement.
+        assert!(claude_args(&request("bypass", true)).is_ok());
+        assert!(claude_args(&request("preapproved", false)).is_ok());
     }
 
     #[test]

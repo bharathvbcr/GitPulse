@@ -68,10 +68,23 @@ pub(crate) fn run_capped(
     deadline: Duration,
     max: usize,
 ) -> Result<(bool, Vec<u8>, bool), String> {
+    run_capped_with(program, args, cwd, deadline, max, |_| Ok(()))
+}
+
+/// [`run_capped`], letting `prepare` adjust the command before it starts (an
+/// ssh read removes the names its `SendEnv` would send: [`super::ssh::strip_sent_env`]).
+pub(crate) fn run_capped_with(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    deadline: Duration,
+    max: usize,
+    prepare: impl FnOnce(&mut std::process::Command) -> Result<(), String>,
+) -> Result<(bool, Vec<u8>, bool), String> {
     use crate::engine::process::{self, Incomplete};
     let path_var = std::env::var_os("PATH");
     let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    let cmd = process::build_capture_command(
+    let mut cmd = process::build_capture_command(
         program,
         args,
         cwd,
@@ -79,6 +92,7 @@ pub(crate) fn run_capped(
         path_var.as_deref(),
         home.as_deref(),
     );
+    prepare(&mut cmd)?;
     let run = process::run_bounded_capped(cmd, program, deadline, None, max)
         .map_err(|e| format!("Could not run {program}: {}", e.message()))?;
     let cut = match &run.incomplete {
