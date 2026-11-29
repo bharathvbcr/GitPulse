@@ -330,7 +330,10 @@ fn grant_folder(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
             return true;
         }
         let Some(expected) = expected.as_deref() else {
-            let _ = writeln!(stderr.borrow_mut(), "waylode-mcp: the folder has no name to type back.");
+            let _ = writeln!(
+                stderr.borrow_mut(),
+                "waylode-mcp: the folder has no name to type back."
+            );
             return false;
         };
         let _ = write!(
@@ -721,7 +724,9 @@ mod tests {
 
     /// A folder holding one repository that is not inert (its config names a
     /// hooks path), so only a person's approval or a trusted folder admits it.
-    fn folder_with_a_hooked_repo(name: &str) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    fn folder_with_a_hooked_repo(
+        name: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         let parent = tempfile::tempdir().unwrap();
         let folder = parent.path().join(name);
         let repo = folder.join("app");
@@ -744,12 +749,21 @@ mod tests {
         let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         assert_eq!(
             parse(&args(&["--folder", "/f"])),
-            Ok(TrustCommand::GrantFolder { path: "/f".into(), scripted: false })
+            Ok(TrustCommand::GrantFolder {
+                path: "/f".into(),
+                scripted: false
+            })
         );
-        for form in [&["--yes", "--folder", "/f"][..], &["--folder", "/f", "--yes"][..]] {
+        for form in [
+            &["--yes", "--folder", "/f"][..],
+            &["--folder", "/f", "--yes"][..],
+        ] {
             assert_eq!(
                 parse(&args(form)),
-                Ok(TrustCommand::GrantFolder { path: "/f".into(), scripted: true }),
+                Ok(TrustCommand::GrantFolder {
+                    path: "/f".into(),
+                    scripted: true
+                }),
                 "{form:?}"
             );
         }
@@ -772,23 +786,46 @@ mod tests {
         let (_keep, folder, repo) = folder_with_a_hooked_repo("typed-folder");
         let name = folder.file_name().unwrap().to_str().unwrap().to_owned();
 
-        let no_tty = run_as(&["--folder", path(&folder)], false, &[], &format!("{name}\n"));
+        let no_tty = run_as(
+            &["--folder", path(&folder)],
+            false,
+            &[],
+            &format!("{name}\n"),
+        );
         assert_eq!(no_tty.code, exit::REFUSED, "{}", no_tty.stderr);
-        let agent = run_as(&["--folder", path(&folder)], true, &[("CLAUDECODE", "1")], &format!("{name}\n"));
+        let agent = run_as(
+            &["--folder", path(&folder)],
+            true,
+            &[("CLAUDECODE", "1")],
+            &format!("{name}\n"),
+        );
         assert_eq!(agent.code, exit::REFUSED, "{}", agent.stderr);
         let wrong = run_as(&["--folder", path(&folder)], true, &[], "somewhere-else\n");
         assert_eq!(wrong.code, exit::REFUSED, "{}", wrong.stderr);
         assert!(!trusted(&repo), "nothing was recorded by a refusal");
 
-        let typed = run_as(&["--folder", path(&folder)], true, &[], &format!("{name}\n"));
+        let typed = run_as(
+            &["--folder", path(&folder)],
+            true,
+            &[],
+            &format!("{name}\n"),
+        );
         assert_eq!(typed.code, exit::OK, "{}", typed.stderr);
-        assert!(typed.stderr.contains("including ones added later"), "{}", typed.stderr);
+        assert!(
+            typed.stderr.contains("including ones added later"),
+            "{}",
+            typed.stderr
+        );
         assert!(trusted(&repo), "a repository inside the folder is trusted");
         let (_other, elsewhere) = untrusted_repo("outside");
         assert!(trusted(&repo) && elsewhere.exists());
         let later = folder.join("added-later");
         std::fs::create_dir_all(&later).unwrap();
-        let init = std::process::Command::new("git").args(["init", "-q"]).arg(&later).status_locked().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&later)
+            .status_locked()
+            .unwrap();
         assert!(init.success());
         assert!(trusted(&later), "a repository added later is trusted");
     }
@@ -798,7 +835,11 @@ mod tests {
         let (_keep, folder, repo) = folder_with_a_hooked_repo("scripted-folder");
         let granted = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
         assert_eq!(granted.code, exit::OK, "{}", granted.stderr);
-        assert!(granted.stdout.contains("cli_scripted"), "{}", granted.stdout);
+        assert!(
+            granted.stdout.contains("cli_scripted"),
+            "{}",
+            granted.stdout
+        );
         assert!(trusted(&repo));
 
         let again = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
@@ -828,7 +869,12 @@ mod tests {
             home: Some(std::fs::canonicalize(&folder).unwrap()),
             temporary: Vec::new(),
         };
-        let command = parse(&["--yes".to_string(), "--folder".to_string(), path(&folder).to_string()]).unwrap();
+        let command = parse(&[
+            "--yes".to_string(),
+            "--folder".to_string(),
+            path(&folder).to_string(),
+        ])
+        .unwrap();
         let (mut input, mut stdout, mut stderr) = (Cursor::new(Vec::new()), Vec::new(), Vec::new());
         let code = run(
             command,
@@ -849,11 +895,18 @@ mod tests {
         run_as(&["--yes", path(&repo)], false, &[], "");
         assert!(trusted(&repo));
         let revoked = run_as(&["--revoke", path(&repo)], false, &[], "");
-        assert!(revoked.stdout.contains("always ask") || revoked.stdout.contains("ask before"), "{}", revoked.stdout);
+        assert!(
+            revoked.stdout.contains("always ask") || revoked.stdout.contains("ask before"),
+            "{}",
+            revoked.stdout
+        );
         let listed = run_as(&["--list"], false, &[], "");
         let common = repository_trust::inspect(path(&repo)).unwrap().common_dir;
         assert!(
-            listed.stdout.lines().any(|line| line.contains(&common) && line.contains("ask")),
+            listed
+                .stdout
+                .lines()
+                .any(|line| line.contains(&common) && line.contains("ask")),
             "{}",
             listed.stdout
         );

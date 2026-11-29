@@ -1031,7 +1031,8 @@ pub(crate) fn list_trusted_repositories_in(
             return;
         }
         match by_path.get(&path_str) {
-            Some((_, existing_scope)) if *existing_scope == "repository" && scope != "repository" => {}
+            Some((_, existing_scope))
+                if *existing_scope == "repository" && scope != "repository" => {}
             _ => {
                 by_path.insert(path_str, (identity_str, scope));
             }
@@ -1061,7 +1062,11 @@ pub(crate) fn list_trusted_repositories_in(
                 if name.ends_with(".repository.json") {
                     if let Ok(Some(grant)) = stored::<Grant>(&path) {
                         if grant.version == GRANT_VERSION {
-                            insert_entry(&grant.approved.path, &grant.repository.path, "repository");
+                            insert_entry(
+                                &grant.approved.path,
+                                &grant.repository.path,
+                                "repository",
+                            );
                         }
                     }
                 } else if let Ok(Some(saved)) = stored::<Identity>(&path) {
@@ -1998,7 +2003,11 @@ fn relocate_record(source: &Path, dest: &Path) {
 /// siblings, would make "revoked" mean "revoked except where you forgot" —
 /// so every record naming this repository goes, not only the one keyed by it.
 pub fn revoke(repo_path: &str) -> Result<(), CommandError> {
-    revoke_with_fallback(&persistent_root()?, legacy_persistent_root().as_deref(), repo_path)
+    revoke_with_fallback(
+        &persistent_root()?,
+        legacy_persistent_root().as_deref(),
+        repo_path,
+    )
 }
 
 /// Parent-level lock file serializing first-time legacy trust materialization
@@ -2037,7 +2046,9 @@ fn with_materialize_lock<T>(
             }
             let error = std::io::Error::last_os_error();
             if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("Cannot lock repository trust materialization: {error}").into());
+                return Err(
+                    format!("Cannot lock repository trust materialization: {error}").into(),
+                );
             }
         }
     }
@@ -5030,7 +5041,8 @@ mod tests {
 
     #[test]
     fn a_grant_only_the_pre_rename_store_holds_still_admits_through_resolve() {
-        let (_base, primary, legacy, _a, _b, id_a, _id_b) = legacy_store_approving_two_repositories();
+        let (_base, primary, legacy, _a, _b, id_a, _id_b) =
+            legacy_store_approving_two_repositories();
         assert!(!primary.exists());
         assert_eq!(
             resolve_in(&primary, Some(&legacy), &id_a).unwrap().scope,

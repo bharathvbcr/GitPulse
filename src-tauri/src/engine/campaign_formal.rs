@@ -4,7 +4,9 @@
 //! 2. Append-only SHA-256 hash-chained `BULLETIN` monotonicity, and
 //! 3. Sole-committer `Integrator` target-branch authority.
 
-use crate::engine::git_cli::{git_captured, git_with_stdin, resolve_git_common_dir, validate_repo_git_safe};
+use crate::engine::git_cli::{
+    git_captured, git_with_stdin, resolve_git_common_dir, validate_repo_git_safe,
+};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
