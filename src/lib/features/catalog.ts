@@ -8,21 +8,27 @@ import { defaultSectionFor, REGISTERED_VIEWS } from "../views/viewRegistry";
  * Rust owns them (`KNOWN_BACKGROUND_FEATURES` in src-tauri/src/tool_config.rs,
  * held equal to BACKGROUND_FEATURES by featureParity.test.ts).
  */
-export type FeatureKind = "view" | "section" | "background";
+export type FeatureKind = "view" | "section" | "background" | "surface" | "hide";
 
 export interface FeatureEntry {
-  /** `view:<id>`, `section:<view>:<section>` or `bg:<name>`. */
+  /** `view:<id>`, `section:<view>:<section>`, `bg:<name>`, `surface:<name>` or `hide:<name>`. */
   readonly id: string;
   readonly kind: FeatureKind;
   readonly label: string;
   readonly summary: string;
 }
 
-export interface BackgroundFeature {
+/** A feature whose id is listed by hand rather than derived from the view registry. */
+export interface NamedFeature {
   readonly id: string;
   readonly label: string;
   readonly summary: string;
 }
+
+export type BackgroundFeature = NamedFeature;
+
+export type GlobalSurfaceName = "fleet" | "tasks" | "agents";
+export type HideName = "terminal" | "manvi" | "host-load";
 
 export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
   {
@@ -37,6 +43,62 @@ export const BACKGROUND_FEATURES: readonly BackgroundFeature[] = [
       "Rebuilds the code map when files change. Manual builds and worktree seeding still run.",
   },
 ];
+
+/**
+ * Whole surfaces beside the repository views. Off closes every door to the
+ * plane (header tab, palette, menu, shortcut), like a view.
+ */
+export const SURFACE_FEATURES: readonly NamedFeature[] = [
+  {
+    id: "surface:fleet",
+    label: "Fleet",
+    summary: "The cross-repository overview grid.",
+  },
+  {
+    id: "surface:tasks",
+    label: "Tasks",
+    summary: "The global and workspace task boards.",
+  },
+  {
+    id: "surface:agents",
+    label: "Agents",
+    summary: "The plane of live agent sessions, their worktrees and what needs you.",
+  },
+];
+
+/**
+ * Interface elements a person can hide. These change what is drawn and
+ * nothing else: no protection, policy or background work is switched off, so
+ * each label starts with "Hide" and each summary says what keeps running.
+ */
+export const HIDE_FEATURES: readonly NamedFeature[] = [
+  {
+    id: "hide:terminal",
+    label: "Hide the terminal dock toggle",
+    summary:
+      "Removes the dock toggle's palette command, menu item and shortcut. A dock that is already open stays, and terminal sessions and agent hooks keep running.",
+  },
+  {
+    id: "hide:manvi",
+    label: "Hide the Manvi badge",
+    summary:
+      "Removes the Manvi status badge. The policy gate is not turned off: it keeps judging every agent command.",
+  },
+  {
+    id: "hide:host-load",
+    label: "Hide the host-load gauge",
+    summary:
+      "Removes the status-bar gauge. Host-load sampling and the protections built on it keep running.",
+  },
+];
+
+export function surfaceFeatureId(name: GlobalSurfaceName): string {
+  return `surface:${name}`;
+}
+
+export function hideFeatureId(name: HideName): string {
+  return `hide:${name}`;
+}
 
 export function viewFeatureId(view: string): string {
   return `view:${view}`;
@@ -113,9 +175,11 @@ const VIEW_AND_SECTION_ENTRIES: readonly FeatureEntry[] = REGISTERED_VIEWS.flatM
   return entries;
 });
 
-/** Every id a user can turn off, in registry order, then the background workers. */
+/** Every id a user can turn off: registry order, surfaces, hides, then the background workers. */
 export const FEATURE_CATALOG: readonly FeatureEntry[] = [
   ...VIEW_AND_SECTION_ENTRIES,
+  ...SURFACE_FEATURES.map((feature) => ({ ...feature, kind: "surface" as const })),
+  ...HIDE_FEATURES.map((feature) => ({ ...feature, kind: "hide" as const })),
   ...BACKGROUND_FEATURES.map((feature) => ({ ...feature, kind: "background" as const })),
 ];
 

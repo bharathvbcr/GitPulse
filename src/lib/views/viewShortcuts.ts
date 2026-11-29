@@ -121,6 +121,7 @@ export function sectionForChord(
   disabled: readonly string[] = [],
 ): ViewSection | null {
   if (!chord.alt || chord.ctrl || chord.meta || chord.shift) return null;
+  if (viewDisabled(view, disabled)) return null;
   const index = SECTION_KEY_CODES.indexOf(chord.code);
   if (index === -1) return null;
   // Chords count the sections the bar shows: a section that is turned off

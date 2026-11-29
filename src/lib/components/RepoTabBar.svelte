@@ -2,6 +2,8 @@
   import { onMount, untrack } from "svelte";
   import { repoStore, type OpenRepoTab } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { surfaceDisabled } from "../features/clamp";
   import { isCaseInsensitiveFs, displayName, identityKey, isPathAmong } from "../repos/paths";
   import { portal } from "../dom/portal";
   import { bindHorizontalWheel } from "../dom/overflowHint";
@@ -1755,6 +1757,7 @@
     >
       <!-- Fleet, Agents and Tasks are peers of a repository tab, not of a
            view: one surface for the whole workspace, not another repository. -->
+      {#if !surfaceDisabled("fleet", $featureStore.disabled) && (fleetOpen || !$interfaceStore.hiddenSurfaces.includes("fleet"))}
       {@render surfaceTab({
         id: "fleet",
         open: fleetOpen,
@@ -1765,6 +1768,8 @@
         onclose: () => interfaceStore.setFleetOpen(false),
         tour: "fleet",
       })}
+      {/if}
+      {#if !surfaceDisabled("agents", $featureStore.disabled) && (agentsOpen || !$interfaceStore.hiddenSurfaces.includes("agents"))}
       {@render surfaceTab({
         id: "agents",
         open: agentsOpen,
@@ -1778,6 +1783,8 @@
         countNoun: "running",
         tour: "agents",
       })}
+      {/if}
+      {#if !surfaceDisabled("tasks", $featureStore.disabled) && (tasksOpen || !$interfaceStore.hiddenSurfaces.includes("tasks"))}
       {@render surfaceTab({
         id: "tasks",
         open: tasksOpen,
@@ -1791,6 +1798,7 @@
         countNoun: "open",
         tour: "tasks",
       })}
+      {/if}
     {#if !hideTabStrip}
       <div class="gp-separator m-0! h-3.5! w-0.5! shrink-0 bg-textMuted/35!" aria-hidden="true"></div>
       <div class="relative min-w-0 max-w-full shrink self-stretch">

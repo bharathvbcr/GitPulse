@@ -164,6 +164,8 @@
   bind:this={bar}
   aria-label="Views"
   data-viewbar
+  data-waylode-moddable="true"
+  data-waylode-region="viewbar"
   data-tauri-drag-region
   class="@container gp-glass gp-repo-tabs relative flex h-9 shrink-0 items-center text-xs select-none"
   style:z-index={LAYERS.STICKY}

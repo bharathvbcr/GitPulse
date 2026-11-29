@@ -622,6 +622,14 @@ fn write_boot_tray_hint_to(path: &Path, hint: BootTrayHint) -> Result<(), String
 /// Reads the persisted tray visibility hint so `--background` login launches can
 /// install the tray and stay in the menu bar without booting `"main"`.
 pub fn read_boot_tray_hint() -> Option<(bool, bool)> {
+    if let Ok(cfg) = crate::tool_config::load() {
+        if cfg.desktop_chrome != crate::tool_config::DesktopChromeSettings::default() {
+            return Some((
+                cfg.desktop_chrome.show_status_icon,
+                cfg.desktop_chrome.hide_dock_when_closed,
+            ));
+        }
+    }
     let path = boot_tray_hint_path()?;
     read_boot_tray_hint_from(&path)
 }
@@ -639,12 +647,12 @@ pub fn persist_boot_tray_hint(show_status_icon: bool, hide_dock_when_closed: boo
             return;
         }
     }
-    let Some(path) = boot_tray_hint_path() else {
-        return;
-    };
-    if write_boot_tray_hint_to(&path, next).is_ok() {
-        let mut guard = crate::supervisor::lock_or_recover(&LAST_BOOT_TRAY_HINT);
-        *guard = Some(next);
+    crate::tool_config::save_desktop_chrome_boot(show_status_icon, hide_dock_when_closed);
+    if let Some(path) = boot_tray_hint_path() {
+        if write_boot_tray_hint_to(&path, next).is_ok() {
+            let mut guard = crate::supervisor::lock_or_recover(&LAST_BOOT_TRAY_HINT);
+            *guard = Some(next);
+        }
     }
 }
 

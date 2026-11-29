@@ -13,7 +13,7 @@
       "items": {
         "type": "string",
         "maxLength": 64,
-        "pattern": "^(view:[a-z]+|section:[a-z]+:[a-z]+|bg:[a-z-]+)$"
+        "pattern": "^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$"
       }
     }
   },
@@ -22,6 +22,8 @@
       "disabled": [
         "view:mavi",
         "section:insights:coverage",
+        "surface:fleet",
+        "hide:host-load",
         "bg:ci-watch"
       ]
     }
@@ -40,6 +42,21 @@
       "enum": [
         "bg:ci-watch",
         "bg:devmap-live-refresh"
+      ]
+    },
+    "surface": {
+      "enum": [
+        "surface:fleet",
+        "surface:tasks",
+        "surface:agents"
+      ]
+    },
+    "hide": {
+      "description": "Only hides something that is drawn. No protection, policy or background work is switched off.",
+      "enum": [
+        "hide:terminal",
+        "hide:manvi",
+        "hide:host-load"
       ]
     }
   }

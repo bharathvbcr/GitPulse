@@ -3,16 +3,15 @@
   import { repoStore } from "../stores/repoStore";
   import { harnessStore } from "../stores/harnessStore";
   import { handleTablistKeydown } from "../dom/tablist";
-  import { activeSectionFor, sectionsFor, VIEW_PANE_ID } from "../views/viewRegistry";
+  import { activeSectionFor, VIEW_PANE_ID } from "../views/viewRegistry";
   import { destinationGuide, tipGuideDescId, tipGuideKey } from "../views/viewGuide";
   import type { ViewTab } from "../repos/persist";
   import { formatViewTabLabel, type ViewNavItem } from "../views/viewNav";
-  import { visibleViewNav } from "../views/viewVisibility";
+  import { visibleSectionsFor, visibleViewNav } from "../views/viewVisibility";
   import { sectionIcon, VIEW_ICONS } from "../views/viewIcons";
   import { sectionAttention, viewAttention, type AttentionContext } from "../views/viewAttention";
   import { interfaceStore } from "../stores/interfaceStore";
   import { featureStore } from "../features/featureStore";
-  import { enabledSectionIds } from "../features/clamp";
   import { crossfade } from "svelte/transition";
   import { isMacOS } from "../platform";
   import { liquidSelection } from "../ui/transitions";
@@ -63,17 +62,25 @@
   let sectionTabs: ViewSectionTabs | undefined = $state();
 
   let activeTab = $derived($repoStore.activeTab);
-  /** The view's sections that are not turned off in Settings → Features. */
+  /**
+   * The view's sections the header lists: not turned off in Settings →
+   * Features, and not hidden in Settings → Views unless pinned (the section the
+   * view was left on, and Work → Overview while conflicts stand).
+   */
   function enabledSections(view: ViewTab) {
-    const on = new Set(enabledSectionIds(view, $featureStore.disabled));
-    return sectionsFor(view).filter((section) => on.has(section.id));
+    return visibleSectionsFor(
+      view,
+      $interfaceStore.hiddenSections,
+      { activeSection: activeSectionFor(view, $repoStore.viewSections), conflictedCount },
+      $featureStore.disabled,
+    );
   }
   // The header lists only the views the user kept, plus the ones visibility
   // pins on regardless (the active view, and Work while conflicts stand).
   let navItems = $derived(
     visibleViewNav(
       $interfaceStore.hiddenViews,
-      { activeTab, conflictedCount },
+      { activeTab, conflictedCount, viewOrder: $interfaceStore.viewOrder },
       undefined,
       $featureStore.disabled,
     ),

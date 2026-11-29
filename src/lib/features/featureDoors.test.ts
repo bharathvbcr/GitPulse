@@ -8,12 +8,16 @@ vi.mock("./featureStore", async (importOriginal) => ({
 import { FEATURE_CATALOG, PINNED_FEATURES, isPinned } from "./catalog";
 import {
   DISABLED_REASON,
+  HIDDEN_REASON,
   applyFeatureClamp,
   clampSession,
   clampView,
+  elementHidden,
   enabledSectionIds,
+  featureReason,
   featureReasonForItem,
   reconcileDisabled,
+  surfaceDisabled,
   viewDisabled,
   withFeatureState,
 } from "./clamp";
@@ -24,10 +28,16 @@ import { buildCommands } from "../palette/catalog";
 import { VIEW_NAV } from "../views/viewNav";
 import { sectionForChord, sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
 import { visibleViewNav } from "../views/viewVisibility";
+import { runRegisteredAction } from "../palette/actionRegistry";
+import { resolveKeymap } from "../keyboard/keymap";
 import { defaultSectionFor, sectionsFor, VIEW_REGISTRY } from "../views/viewRegistry";
 import { isViewTab, type ViewTab } from "../repos/persist";
 
-const OPTIONAL = FEATURE_CATALOG.filter((entry) => entry.kind !== "background");
+// Views and sections are derived from the registry; surfaces and hides have
+// their own door tests below, and background work has Rust's.
+const OPTIONAL = FEATURE_CATALOG.filter(
+  (entry) => entry.kind === "view" || entry.kind === "section",
+);
 
 function viewAndSection(id: string): { view: ViewTab; section: string | null } {
   const [kind, view, section] = id.split(":");
@@ -200,5 +210,59 @@ describe("hand-added palette doors follow their view", () => {
     const items = buildCommands(repoState("work"), () => {});
     live.disabled = [];
     expect(items.find((entry) => entry.id === "work:conflicts")?.disabledReason).not.toBe(DISABLED_REASON);
+  });
+});
+
+describe("surface ids close the door to their plane", () => {
+  it.each([["fleet"], ["agents"], ["tasks"]])("surface:%s", (name) => {
+    const id = `surface:${name}`;
+    expect(surfaceDisabled(name as "fleet", [id])).toBe(true);
+    expect(surfaceDisabled(name as "fleet", [])).toBe(false);
+
+    // palette
+    expect(featureReasonForItem(name, [id])).toBe(DISABLED_REASON);
+    expect(featureReasonForItem(name, [])).toBeUndefined();
+    live.disabled = [id];
+    const item = buildCommands(repoState("work"), () => {}).find((entry) => entry.id === name);
+    live.disabled = [];
+    expect(item?.disabledReason).toBe(DISABLED_REASON);
+
+    // native menu (Tasks has no menu item of its own)
+    if (name !== "tasks") {
+      expect(menuEnabled([id])).not.toContain(name);
+      expect(menuEnabled([])).toContain(name);
+    }
+
+    // shortcut cheat sheet and rebindable keys
+    const binding = resolveKeymap({}, "macos").find((entry) => entry.id === `surface.${name}`);
+    if (binding) expect(featureReason(binding.feature ?? "", [id])).toBe(DISABLED_REASON);
+
+    // the action registry (palette mods, slot buttons, keymap) refuses it
+    expect(runRegisteredAction(`surface.${name}`, [id])).toBe(false);
+  });
+});
+
+describe("hide ids only hide, and say so", () => {
+  it("hide:terminal removes the dock toggle's doors with a hidden reason, not a turned-off one", () => {
+    const disabled = ["hide:terminal"];
+    expect(elementHidden("terminal", disabled)).toBe(true);
+    expect(featureReason("hide:terminal", disabled)).toBe(HIDDEN_REASON);
+    expect(featureReasonForItem("terminal-dock", disabled)).toBe(HIDDEN_REASON);
+    expect(menuEnabled(disabled)).not.toContain("terminal-dock");
+    expect(menuEnabled([])).toContain("terminal-dock");
+    expect(runRegisteredAction("dock.toggle", disabled)).toBe(false);
+    const binding = resolveKeymap({}, "macos").find((entry) => entry.id === "dock.toggle");
+    expect(featureReason(binding?.feature ?? "", disabled)).toBe(HIDDEN_REASON);
+  });
+
+  it("hide:manvi and hide:host-load take no door away from any view, section or surface", () => {
+    for (const hidden of [["hide:manvi"], ["hide:host-load"]]) {
+      const enabled = menuEnabled(hidden);
+      expect(enabled).toEqual(menuEnabled([]));
+      for (const view of Object.values(VIEW_REGISTRY)) {
+        expect(viewDisabled(view.id, hidden)).toBe(false);
+      }
+      expect(surfaceDisabled("agents", hidden)).toBe(false);
+    }
   });
 });

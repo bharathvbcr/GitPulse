@@ -1,7 +1,7 @@
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_stdin, git_global_observed, git_text, git_text_network,
-    git_with_stdin, git_with_timeout, is_transient_git_lock_error, resolve_git_common_dir,
-    resolve_git_dir, sandbox_join, validate_repo,
+    git_captured, git_captured_with_stdin, git_global_observed_with_env, git_text,
+    git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
+    resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
 use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
 use crate::engine::process::{
@@ -392,6 +392,10 @@ pub struct CloneOptions {
     pub depth: Option<u32>,
     /// Also clone and check out every submodule.
     pub recurse_submodules: bool,
+    /// Do not fetch Git LFS objects during the clone (`GIT_LFS_SKIP_SMUDGE=1`):
+    /// files stay as pointer files. For a clone whose content is untrusted and
+    /// only read, such as a mod.
+    pub skip_lfs_smudge: bool,
 }
 
 /// Deepest history a shallow clone may ask for; deeper is a full clone.
@@ -408,6 +412,15 @@ impl CloneOptions {
             }
         }
         Ok(())
+    }
+
+    /// Environment the clone's git child gets beyond the scrubbed default.
+    fn child_env(&self) -> Vec<(&'static str, &'static str)> {
+        if self.skip_lfs_smudge {
+            vec![("GIT_LFS_SKIP_SMUDGE", "1")]
+        } else {
+            Vec::new()
+        }
     }
 
     /// `clone` and its options, up to and including the `--` before the URL.
@@ -4207,24 +4220,29 @@ Unset the local override with `git config --local --unset-all user.name` and \
             last: None,
             sink: on_progress,
         };
-        let result = git_global_observed(&args, NETWORK_TIMEOUT, &mut observer)
-            .and_then(|run| {
-                if run.success {
-                    Ok(())
-                } else {
-                    Err(clone_failure(&run).into())
-                }
-            })
-            .and_then(|_| {
-                crate::fs_entry::rename_noreplace(&staging, &clone_path)
-                    .map_err(|error| {
-                        format!(
+        let result = git_global_observed_with_env(
+            &args,
+            NETWORK_TIMEOUT,
+            &mut observer,
+            &options.child_env(),
+        )
+        .and_then(|run| {
+            if run.success {
+                Ok(())
+            } else {
+                Err(clone_failure(&run).into())
+            }
+        })
+        .and_then(|_| {
+            crate::fs_entry::rename_noreplace(&staging, &clone_path)
+                .map_err(|error| {
+                    format!(
                         "Cannot publish clone at {} without replacing an existing entry: {error}",
                         clone_path.display()
                     )
-                    })
-                    .map_err(CommandError::from)
-            });
+                })
+                .map_err(CommandError::from)
+        });
         if let Err(clone_err) = result {
             // This attempt exclusively created staging. Never remove `.git`
             // at the requested destination: another client may own it now.
@@ -10952,6 +10970,18 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_skips_lfs_smudge_only_when_asked() {
+        assert!(CloneOptions::default().child_env().is_empty());
+        let options = CloneOptions {
+            skip_lfs_smudge: true,
+            ..CloneOptions::default()
+        };
+        assert_eq!(options.child_env(), vec![("GIT_LFS_SKIP_SMUDGE", "1")]);
+        // The option is not part of git's argv: it travels as environment.
+        assert_eq!(options.argv(), CloneOptions::default().argv());
+    }
+
+    #[test]
     fn clone_options_shallow_branch_and_progress() {
         let src = init_repo_with_commit();
         write_commit(&src, "two.txt", "2\n", "two");
@@ -10963,6 +10993,7 @@ mod tests {
             branch: Some("side".into()),
             depth: Some(1),
             recurse_submodules: false,
+            ..CloneOptions::default()
         };
         let mut seen = Vec::new();
         let cloned = GitWriter::clone_repo_with(

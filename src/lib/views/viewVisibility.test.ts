@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
-import { viewNavTabs } from "./viewNav";
+import { orderedViewNav, sanitizeViewOrder, viewNavTabs } from "./viewNav";
 import {
+  isSectionVisible,
   isViewVisible,
+  pinnedSectionReason,
   pinnedVisibleReason,
+  sanitizeHiddenSections,
   sanitizeHiddenViews,
+  visibleSectionsFor,
   visibleViewNav,
 } from "./viewVisibility";
 
@@ -80,5 +84,53 @@ describe("visibleViewNav", () => {
     for (const tab of VIEW_TABS) {
       expect(isViewVisible(tab, hidden, context), `tab: ${tab}`).toBe(shown.has(tab));
     }
+  });
+});
+
+describe("sanitizeHiddenSections & visibleSectionsFor", () => {
+  it("keeps only real <view>:<section> entries", () => {
+    expect(sanitizeHiddenSections(["insights:storage", "work:remote", "bogus:x", "work:nope"])).toEqual([
+      "insights:storage",
+      "work:remote",
+    ]);
+  });
+
+  it("hides non-active sections while pinning active and work:overview under conflicts", () => {
+    const shown = visibleSectionsFor("work", ["work:overview", "work:remote"], {
+      activeSection: "tasks",
+      conflictedCount: 2,
+    }).map((s) => s.id);
+    expect(shown).toContain("overview");
+    expect(shown).toContain("tasks");
+    expect(shown).not.toContain("remote");
+    expect(pinnedSectionReason("work", "overview", { activeSection: "tasks", conflictedCount: 1 })).toBe("conflicts");
+  });
+
+  it("removes disabled sections even if active", () => {
+    expect(
+      isSectionVisible("code", "map", [], { activeSection: "map" }, ["section:code:map"]),
+    ).toBe(false);
+    // The same section is listed while it is on, and a disabled view takes its sections along.
+    expect(isSectionVisible("code", "map", [], { activeSection: "map" }, [])).toBe(true);
+    expect(isSectionVisible("insights", "health", [], {}, ["view:insights"])).toBe(false);
+  });
+});
+
+describe("sanitizeViewOrder & orderedViewNav", () => {
+  it("normalizes user order and appends any missing tabs", () => {
+    expect(sanitizeViewOrder(["insights", "bogus", "code", "insights"])).toEqual([
+      "insights",
+      "code",
+      "work",
+      "mavi",
+      "history",
+    ]);
+    expect(orderedViewNav(["insights", "code"]).map((v) => v.id)).toEqual([
+      "insights",
+      "code",
+      "work",
+      "mavi",
+      "history",
+    ]);
   });
 });

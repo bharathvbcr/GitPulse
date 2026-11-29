@@ -270,8 +270,8 @@ and a macOS **Window wallpaper** picker (`WallpaperSettings.svelte`,
 - **My themes shelf.** Saves the current look or retains imported
   `waylode-theme/1` / `gitpulse-theme/1` files (bounded to 24 entries, re-validated on read, and
   preserved across **Reset appearance**).
-- **Window wallpapers (macOS only).** Eleven seeded, static SVG backdrops (*Mesh*,
-  *Aurora*, *Topography*, *Prism*, *Dusk*, *CRT scanlines*, *Blueprint*,
+- **Window wallpapers (macOS only).** Eleven seeded, static SVG backdrops (*Neural HUD*,
+  *Reactor*, *Hex plate*, *Circuit*, *Horizon*, *CRT*, *Blueprint*,
   *Nebula*, *Orbit*, *Skyline*, *Warp*) or a user-supplied raster image
   re-encoded through an offscreen canvas to a JPEG of at most `2560px` and
   stored in IndexedDB rather than the preference blob (SVG uploads are refused).

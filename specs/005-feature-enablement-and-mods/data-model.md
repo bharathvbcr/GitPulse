@@ -6,7 +6,7 @@ The schema is `contracts/feature-settings.schema.json`.
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `disabled` | array of feature id strings | At most 64 entries, each at most 64 bytes, matching `^(view:[a-z]+|section:[a-z]+:[a-z]+|bg:[a-z-]+)$`. Ids this build does not know are kept on write and ignored on read. |
+| `disabled` | array of feature id strings | At most 64 entries, each at most 64 bytes, matching `^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$`. Ids this build does not know are kept on write and ignored on read. |
 
 Rust-side state, never serialized:
 
@@ -21,6 +21,8 @@ Rust-side state, never serialized:
 | --- | --- | --- |
 | View | `view:mavi`, `view:code`, `view:history`, `view:insights` | Frontend (clamp and doors). Rust checks shape, and leaves pinned ids (`PINNED_FEATURES`) out of what it reports as off. |
 | Section | `section:<view>:<section>` for every non-landing section in `VIEW_REGISTRY`: `work:remote`, `work:tasks`, `code:map`, `history:diff`, `insights:coverage`, `insights:health`, `insights:storage` | Frontend. The ids are the native menu's own ids. |
+| Surface | `surface:fleet`, `surface:tasks`, `surface:agents` | Frontend. Off closes every door to the plane: header tab, palette, native menu, shortcut. Mirrored by `KNOWN_SURFACE_FEATURES` under a parity test. |
+| Hide | `hide:terminal`, `hide:manvi`, `hide:host-load` | Frontend. These only hide something that is drawn (the dock toggle, the Manvi badge, the host-load gauge) and are labelled "Hide …" in Settings. They never turn a protection off: hiding the Manvi badge leaves the policy gate judging every agent command, and hiding the gauge leaves host-load sampling running. Mirrored by `KNOWN_HIDE_FEATURES` under a parity test. |
 | Background | `bg:ci-watch`, `bg:devmap-live-refresh` (`bg:verification-sweep` deferred: cards awaiting verification cannot yet say the sweep is off) | Rust (`KNOWN_BACKGROUND_FEATURES`). The TS catalog mirrors it under a parity test. |
 
 ## Pinned (never disableable)

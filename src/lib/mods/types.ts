@@ -1,0 +1,60 @@
+export interface ModPaletteCommand {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string | null;
+  readonly action_id: string;
+  readonly shortcut?: string | null;
+}
+
+export interface ModSlotContributionManifest {
+  readonly id: string;
+  readonly slot: string;
+  readonly priority?: number | null;
+  readonly requires_feature?: string | null;
+  readonly node: Record<string, unknown>;
+}
+
+export interface ModManifest {
+  readonly schema: "waylode-mod/1";
+  readonly id: string;
+  readonly name: string;
+  readonly version: string;
+  readonly description: string;
+  readonly author: string;
+  readonly tier: number;
+  readonly requires_features: readonly string[];
+  readonly css_file?: string | null;
+  readonly palette_commands: readonly ModPaletteCommand[];
+  readonly slots: readonly ModSlotContributionManifest[];
+}
+
+export interface InstalledModView {
+  readonly manifest: ModManifest;
+  readonly enabled: boolean;
+  readonly active: boolean;
+  readonly contentSha256: string;
+  readonly needsConsent: boolean;
+  readonly consentReason: string | null;
+  readonly sanitizedCss: string | null;
+  /** Size of the CSS file as read; `sanitizedCss` is all of what would apply. */
+  readonly cssBytes?: number | null;
+  readonly cssWarnings: string[];
+  readonly blockedByFeatures: string[];
+  readonly error: string | null;
+  readonly installDir: string;
+}
+
+export interface ModsSnapshot {
+  readonly safeMode: boolean;
+  readonly safeModeReason: string | null;
+  readonly modsDir: string;
+  /** Set when the saved approvals could not be read: every mod is then off. */
+  readonly stateError?: string | null;
+  readonly mods: InstalledModView[];
+}
+
+/** What the store holds: the wire snapshot, plus the client-side reason when it could not be read. */
+export interface ModsState extends ModsSnapshot {
+  /** Set when the mods could not be read; nothing is active then. */
+  readonly error?: string | null;
+}

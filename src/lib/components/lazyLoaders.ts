@@ -14,6 +14,10 @@ export const loadNativeNotificationBridge: MountLoader = () => import("./NativeN
 export const loadViewGuideArt: MountLoader = () => import("./ViewGuideArt.svelte");
 export const loadHostLoadSegment: MountLoader = () => import("./HostLoadSegment.svelte");
 export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.svelte");
+export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.svelte");
+export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
+export const loadWorkspacePresetPicker: MountLoader = () =>
+  import("./onboarding/WorkspacePresetPicker.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

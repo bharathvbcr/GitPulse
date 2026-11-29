@@ -14,12 +14,14 @@
    * to it (header, palette, menu, shortcuts), unlike Settings → Views, which
    * only removes the header tab.
    */
-  type Group = "views" | "sections" | "background";
+  type Group = "views" | "sections" | "surfaces" | "hide" | "background";
   let { group }: { group: Group } = $props();
 
   const KIND: Record<Group, FeatureKind> = {
     views: "view",
     sections: "section",
+    surfaces: "surface",
+    hide: "hide",
     background: "background",
   };
   const COPY: Record<Group, { title: string; blurb: string }> = {
@@ -32,6 +34,16 @@
       title: "Sections",
       blurb:
         "A section that is turned off leaves its view's section bar and loses its keyboard shortcut. Each view's first section is its landing page and stays on.",
+    },
+    surfaces: {
+      title: "Surfaces",
+      blurb:
+        "A surface that is turned off is gone from the header, the command palette, the menu and the shortcut list.",
+    },
+    hide: {
+      title: "Hide interface elements",
+      blurb:
+        "These only hide something that is drawn. Nothing underneath is turned off: sessions, policy checks and sampling keep running.",
     },
     background: {
       title: "Background work",
