@@ -65,7 +65,7 @@
   </p>
 
   {#if list === null && pending}
-    <p class="text-meta text-textMuted" data-testid="approvals-pending">Reading approvals...</p>
+    <p class="text-meta text-textMuted" data-testid="approvals-pending">Reading approvals…</p>
   {:else if list === null}
     <p class="text-meta text-textMuted" data-testid="approvals-unavailable">Approvals couldn't be read.</p>
   {:else}
