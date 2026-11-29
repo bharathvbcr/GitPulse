@@ -14735,27 +14735,31 @@ mod tests {
 
     #[test]
     fn a_u32_argument_of_4294967296_is_refused() {
-        for tool in tools() {
-            let name = tool["name"].as_str().unwrap();
-            for (argument, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
-                // The arguments that reach a `u32` (or narrower) parameter.
-                let reaches_u32 = schema["maximum"]
-                    .as_u64()
-                    .is_some_and(|max| max <= u64::from(u32::MAX));
-                if schema["type"] != "integer" || !reaches_u32 {
-                    continue;
+        // Every tool must reach argument validation, so the off-by-default awake family is switched on.
+        with_awake_family_on(|| {
+            for tool in tools() {
+                let name = tool["name"].as_str().unwrap();
+                for (argument, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                    // The arguments that reach a `u32` (or narrower) parameter.
+                    let reaches_u32 = schema["maximum"]
+                        .as_u64()
+                        .is_some_and(|max| max <= u64::from(u32::MAX));
+                    if schema["type"] != "integer" || !reaches_u32 {
+                        continue;
+                    }
+                    let mut arguments = sample(&tool["inputSchema"]);
+                    arguments["repo_path"] = json!("/no/such/repo");
+                    arguments[argument] = json!(4_294_967_296_u64);
+                    let error = handle_tool_call(name, &arguments)
+                        .expect_err(&format!("{name}.{argument} accepted 2^32"));
+                    assert!(
+                        error.starts_with("invalid arguments for")
+                            && error.contains(argument.as_str()),
+                        "{name}.{argument}: {error}"
+                    );
                 }
-                let mut arguments = sample(&tool["inputSchema"]);
-                arguments["repo_path"] = json!("/no/such/repo");
-                arguments[argument] = json!(4_294_967_296_u64);
-                let error = handle_tool_call(name, &arguments)
-                    .expect_err(&format!("{name}.{argument} accepted 2^32"));
-                assert!(
-                    error.starts_with("invalid arguments for") && error.contains(argument.as_str()),
-                    "{name}.{argument}: {error}"
-                );
             }
-        }
+        });
     }
 
     /// The slice of this file's production code that holds `start` up to `end`.
@@ -14931,59 +14935,62 @@ mod tests {
 
     #[test]
     fn every_bounded_string_accepts_its_limit_and_refuses_one_more() {
-        let (_dir, _profile, _repo) = task_fixture();
-        let invalid = |result: &Result<Value, String>| matches!(result, Err(error) if error.starts_with("invalid arguments for"));
-        for field in bounded_strings() {
-            let unit = declared_unit(&field)
-                .unwrap_or_else(|| panic!("{}.{} names no unit", field.tool, field.name));
-            let schema = tools()
-                .into_iter()
-                .find(|t| t["name"] == field.tool.as_str())
-                .unwrap()["inputSchema"]
-                .clone();
-            let attempt = |text: String| {
-                let mut arguments = sample(&schema);
-                arguments["repo_path"] = json!("/no/such/repo");
-                set_at(&mut arguments, &field.path, json!(text));
-                handle_tool_call(&field.tool, &arguments)
-            };
-            let max = field.max as usize;
-            let (euro_fit, euro_over) = if unit == "bytes" {
-                (max / 3, max / 3 + 1)
-            } else {
-                (max, max + 1)
-            };
-            for (what, text) in [
-                ("ASCII at the limit", "a".repeat(max)),
-                (
-                    "3-byte characters at the limit",
-                    "\u{20ac}".repeat(euro_fit),
-                ),
-            ] {
-                let result = attempt(text);
-                assert!(
-                    !invalid(&result),
-                    "{}.{} {what} was refused: {result:?}",
-                    field.tool,
-                    field.name
-                );
+        // Every tool must reach argument validation, so the off-by-default awake family is switched on.
+        with_awake_family_on(|| {
+            let (_dir, _profile, _repo) = task_fixture();
+            let invalid = |result: &Result<Value, String>| matches!(result, Err(error) if error.starts_with("invalid arguments for"));
+            for field in bounded_strings() {
+                let unit = declared_unit(&field)
+                    .unwrap_or_else(|| panic!("{}.{} names no unit", field.tool, field.name));
+                let schema = tools()
+                    .into_iter()
+                    .find(|t| t["name"] == field.tool.as_str())
+                    .unwrap()["inputSchema"]
+                    .clone();
+                let attempt = |text: String| {
+                    let mut arguments = sample(&schema);
+                    arguments["repo_path"] = json!("/no/such/repo");
+                    set_at(&mut arguments, &field.path, json!(text));
+                    handle_tool_call(&field.tool, &arguments)
+                };
+                let max = field.max as usize;
+                let (euro_fit, euro_over) = if unit == "bytes" {
+                    (max / 3, max / 3 + 1)
+                } else {
+                    (max, max + 1)
+                };
+                for (what, text) in [
+                    ("ASCII at the limit", "a".repeat(max)),
+                    (
+                        "3-byte characters at the limit",
+                        "\u{20ac}".repeat(euro_fit),
+                    ),
+                ] {
+                    let result = attempt(text);
+                    assert!(
+                        !invalid(&result),
+                        "{}.{} {what} was refused: {result:?}",
+                        field.tool,
+                        field.name
+                    );
+                }
+                for (what, text) in [
+                    ("ASCII over the limit", "a".repeat(max + 1)),
+                    (
+                        "3-byte characters over the limit",
+                        "\u{20ac}".repeat(euro_over),
+                    ),
+                ] {
+                    let result = attempt(text);
+                    assert!(
+                        invalid(&result),
+                        "{}.{} {what} was accepted: {result:?}",
+                        field.tool,
+                        field.name
+                    );
+                }
             }
-            for (what, text) in [
-                ("ASCII over the limit", "a".repeat(max + 1)),
-                (
-                    "3-byte characters over the limit",
-                    "\u{20ac}".repeat(euro_over),
-                ),
-            ] {
-                let result = attempt(text);
-                assert!(
-                    invalid(&result),
-                    "{}.{} {what} was accepted: {result:?}",
-                    field.tool,
-                    field.name
-                );
-            }
-        }
+        });
     }
 
     #[test]
