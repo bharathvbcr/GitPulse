@@ -63,9 +63,21 @@ function windowsDriveOf(path: string): string | null {
 
 /**
  * Decodes an `OSC 7` working-directory payload (`file://host/path` or `/path`)
- * into a clean absolute path, or `null` when malformed or containing control bytes.
+ * into a clean absolute path, or `null` when malformed, containing control
+ * bytes, or naming a host that is not this machine.
+ *
+ * `localHostnames` is this machine's own names when the caller knows them. A
+ * `file://` host is then local only when it is empty, `localhost`, or one of
+ * those names (compared case-insensitively): a remote shell reports its own
+ * hostname, so its cwd must never be read as a local path.
+ *
+ * `null` (the default) means the caller does not know this machine's name.
+ * Waylode's own shell integration reports `file://$HOST/...`, so refusing every
+ * named host there would stop local tabs following their folder; the host is
+ * not checked, and `resolveOsc7Subdir` still confines the result to the tab's
+ * repository. The terminal wires the names in with spec 004 [T-04].
  */
-export function parseOsc7Path(payload: string): string | null {
+export function parseOsc7Path(payload: string, localHostnames: readonly string[] | null = null): string | null {
   if (!payload || payload.length > 4096) return null;
   const trimmed = payload.trim();
   if (!trimmed) return null;
@@ -75,6 +87,10 @@ export function parseOsc7Path(payload: string): string | null {
     const rest = trimmed.slice("file://".length);
     const slash = rest.indexOf("/");
     if (slash < 0) return null;
+    const host = rest.slice(0, slash).toLowerCase();
+    if (localHostnames && host && host !== "localhost" && !localHostnames.some((name) => name.toLowerCase() === host)) {
+      return null;
+    }
     encodedPath = rest.slice(slash);
   } else if (!trimmed.startsWith("/") && !windowsDriveOf(trimmed)) {
     return null;

@@ -5,8 +5,11 @@ import {
   formatTerminalMarkdownBlock,
   MAX_AGENT_SELECTION_BYTES,
   MAX_OSC52_BASE64_BYTES,
+  newOsc52TabState,
   normalizeSelectedText,
+  osc52WriteDecision,
   parseOsc52,
+  recordOsc52Answer,
 } from "./copyActions";
 
 describe("normalizeSelectedText", () => {
@@ -168,5 +171,49 @@ describe("Markdown and agent formatting", () => {
     const huge = "x".repeat(MAX_AGENT_SELECTION_BYTES + 500);
     const bounded = formatSelectionForAgent({ text: huge });
     expect(bounded).toContain("… [truncated]");
+  });
+});
+
+describe("osc52WriteDecision", () => {
+  it("allows a write from a known local launcher without asking or remembering anything", () => {
+    for (const fg of ["claude", "codex", "grok", "agy", "manvi", "/opt/homebrew/bin/Claude"]) {
+      const out = osc52WriteDecision(newOsc52TabState(), fg);
+      expect(out.decision).toBe("allow");
+      expect(out.state).toEqual(newOsc52TabState());
+    }
+  });
+
+  it("asks on the first write from anything else, including an unknown or missing foreground", () => {
+    for (const fg of ["ssh", "zsh", "cat", "", null]) {
+      expect(osc52WriteDecision(newOsc52TabState(), fg).decision).toBe("ask");
+    }
+  });
+
+  it("keeps asking until the question is answered, then follows that tab's answer", () => {
+    const fresh = newOsc52TabState();
+    expect(osc52WriteDecision(fresh, "ssh").decision).toBe("ask");
+    expect(osc52WriteDecision(fresh, "ssh").decision).toBe("ask");
+
+    const allowed = recordOsc52Answer("allow");
+    expect(osc52WriteDecision(allowed, "ssh").decision).toBe("allow");
+    expect(osc52WriteDecision(allowed, "ssh").decision).toBe("allow");
+
+    const denied = recordOsc52Answer("deny");
+    expect(osc52WriteDecision(denied, "ssh").decision).toBe("deny");
+  });
+
+  it("remembers per tab: one tab's answer never reaches another, and the input state is not mutated", () => {
+    const tabA = newOsc52TabState();
+    const tabB = newOsc52TabState();
+    const answeredA = recordOsc52Answer("allow");
+    expect(tabA).toEqual(newOsc52TabState());
+    expect(osc52WriteDecision(answeredA, "ssh").decision).toBe("allow");
+    expect(osc52WriteDecision(tabB, "ssh").decision).toBe("ask");
+    expect(newOsc52TabState()).not.toBe(newOsc52TabState());
+  });
+
+  it("a remembered answer does not outrank the launcher allow-list, and a deny never blocks a local launcher", () => {
+    const denied = recordOsc52Answer("deny");
+    expect(osc52WriteDecision(denied, "claude").decision).toBe("allow");
   });
 });
