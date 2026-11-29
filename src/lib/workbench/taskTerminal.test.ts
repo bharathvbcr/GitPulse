@@ -429,19 +429,22 @@ describe("a checkout that opened waiting to be trusted", () => {
     });
     expect(await startTaskTerminal(run("a", "/work/a"))).toEqual({ kind: "waiting", reason: "trust", checkout: "/work/a" });
     expect(get(taskTerminalRequests).map((r) => r.runId)).toEqual(["a"]);
-    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    await trustAttemptCheckout({ cwd: "/work/a" });
     // Trust is asked for in place: the repository behind the task sheet stays put.
     expect(trustTab).toHaveBeenCalledWith("tab-a");
     expect(activateTab).not.toHaveBeenCalled();
+    // With no tab of its own the checkout is still asked about, by its own path.
     repoState.set({ currentPath: "/work/current", openTabs: [] });
-    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(false);
+    trustRepo.mockClear();
+    await trustAttemptCheckout({ cwd: "/work/a" });
+    expect(trustRepo).toHaveBeenCalledWith("/work/a");
   });
 
   // An inert checkout (Git and read tools only) is open and not blocked, so the
   // blocked-tab grant had nothing to do there: the button asked nothing.
   it("asks through the repository's trust prompt for a tab that is open but not approved", async () => {
     repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
-    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    await trustAttemptCheckout({ cwd: "/work/a" });
     expect(trustRepo).toHaveBeenCalledWith("/work/a");
     expect(trustTab).not.toHaveBeenCalled();
   });
@@ -498,12 +501,106 @@ describe("a checkout that is admitted but not approved (inert)", () => {
     openRepo.mockResolvedValue(true);
     await startTaskTerminal(run("a", "/work/a"));
     // Declined: still inert, the request keeps waiting.
-    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    await trustAttemptCheckout({ cwd: "/work/a" });
     expect(get(taskTerminalRequests)).toMatchObject([{ runId: "a", trustPending: true }]);
     // Granted: the approval now covers the checkout.
     trustScope.mockReturnValue("repository");
-    expect(await trustAttemptCheckout({ cwd: "/work/a" })).toBe(true);
+    await trustAttemptCheckout({ cwd: "/work/a" });
     expect(get(taskTerminalRequests)[0]).not.toHaveProperty("trustPending");
+  });
+});
+
+// A worktree hosted by another open checkout has no tab of its own, and its
+// approval can be missing while the host's is complete. The wait that follows
+// must have a way out: the button asks about the worktree itself, and a grant
+// made anywhere lifts it.
+describe("a worktree hosted by another checkout that is not approved", () => {
+  const WT = "/work/a/.wt/x";
+  const HOST = { id: "main", path: "/work/a", family: "/work/a/.git", familyRoot: "/work/a" };
+  const arrange = () => {
+    trustScope.mockImplementation((path) => (path === WT ? "inert" : "repository"));
+    repoState.set({ currentPath: "/work/a", openTabs: [HOST] });
+    familyOf.mockResolvedValue("/work/a/.git");
+  };
+  const opts = { caseInsensitive: false };
+
+  it("is asked about by the Trust button on the worktree itself, and the wait lifts after the grant", async () => {
+    const { requestFor } = await import("../terminal/taskLaunches");
+    arrange();
+    expect(await startTaskTerminal(run("w", WT))).toEqual({ kind: "waiting", reason: "trust", checkout: WT });
+    trustRepo.mockImplementation(async (path: string) => {
+      trustScope.mockImplementation(() => "repository");
+      return path;
+    });
+    await trustAttemptCheckout({ cwd: WT });
+    expect(trustRepo).toHaveBeenCalledWith(WT);
+    expect(trustTab).not.toHaveBeenCalled();
+    expect(get(taskTerminalRequests)[0]).not.toHaveProperty("trustPending");
+    expect(requestFor(get(taskTerminalRequests), "/work/a", opts, [HOST])?.runId).toBe("w");
+  });
+
+  it("stays waiting when the prompt is declined", async () => {
+    arrange();
+    await startTaskTerminal(run("w", WT));
+    trustRepo.mockResolvedValue(null);
+    await trustAttemptCheckout({ cwd: WT });
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "w", trustPending: true }]);
+  });
+
+  it("is served once a grant made anywhere else is announced", async () => {
+    const { announceTrustGranted } = await import("../repos/trustExtension");
+    arrange();
+    await startTaskTerminal(run("w", WT));
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "w", trustPending: true }]);
+    trustScope.mockImplementation(() => "repository");
+    announceTrustGranted(WT);
+    await vi.waitFor(() => expect(get(taskTerminalRequests)[0]).not.toHaveProperty("trustPending"));
+  });
+
+  it("keeps waiting for a grant that did not cover it", async () => {
+    const { announceTrustGranted } = await import("../repos/trustExtension");
+    arrange();
+    await startTaskTerminal(run("w", WT));
+    announceTrustGranted("/somewhere/else");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "w", trustPending: true }]);
+  });
+
+  it("Show terminal after a grant made elsewhere queues it as servable, not still waiting", async () => {
+    const { requestFor } = await import("../terminal/taskLaunches");
+    arrange();
+    await startTaskTerminal(run("w", WT));
+    trustScope.mockImplementation(() => "repository");
+    openRepo.mockResolvedValue(true);
+    const outcome = await showAttemptTerminal(run("w", WT));
+    expect(outcome).not.toMatchObject({ kind: "waiting", reason: "trust" });
+    expect(get(taskTerminalRequests)).toHaveLength(1);
+    expect(get(taskTerminalRequests)[0]).not.toHaveProperty("trustPending");
+    expect(requestFor(get(taskTerminalRequests), "/work/a", opts, [HOST])?.runId).toBe("w");
+  });
+
+  it("Show terminal while unapproved does not claim the checkout opened, and says how to resolve it", async () => {
+    const { attemptStartNote } = await import("./taskTerminal");
+    arrange();
+    openRepo.mockResolvedValue(true);
+    const outcome = await showAttemptTerminal(run("w", WT));
+    expect(outcome).toEqual({ kind: "waiting", reason: "trust", checkout: WT });
+    expect(attemptStartNote(outcome)).not.toMatch(/opened without asking/);
+    expect(attemptStartNote(outcome)).toMatch(/Trust checkout/);
+  });
+});
+
+describe("an own-tab checkout trusted from somewhere other than the Trust button", () => {
+  it("stops saying Needs trust once the grant is announced", async () => {
+    const { announceTrustGranted } = await import("../repos/trustExtension");
+    trustScope.mockReturnValue("inert");
+    repoState.set({ currentPath: "/work/current", openTabs: [{ id: "tab-a", path: "/work/a", trustRequired: false }] });
+    openRepo.mockResolvedValue(true);
+    await startTaskTerminal(run("a", "/work/a"));
+    expect(get(taskTerminalRequests)).toMatchObject([{ runId: "a", trustPending: true }]);
+    trustScope.mockReturnValue("repository");
+    announceTrustGranted("/work/a");
+    await vi.waitFor(() => expect(get(taskTerminalRequests)[0]).not.toHaveProperty("trustPending"));
   });
 });
 

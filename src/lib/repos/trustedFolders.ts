@@ -41,7 +41,7 @@ export interface FolderList {
 export function folderListNotice(list: Pick<FolderList, "truncated" | "unreadable">): string | null {
   const parts: string[] = [];
   if (list.unreadable > 0) {
-    parts.push(`${list.unreadable} trusted-folder record${list.unreadable === 1 ? "" : "s"} could not be read and trust${list.unreadable === 1 ? "s" : ""} nothing.`);
+    parts.push(`${list.unreadable} trusted-folder record${list.unreadable === 1 ? " is" : "s are"} unreadable and ${list.unreadable === 1 ? "trusts" : "trust"} nothing.`);
   }
   if (list.truncated) parts.push("List incomplete: more trust records exist than were read.");
   return parts.length ? parts.join(" ") : null;

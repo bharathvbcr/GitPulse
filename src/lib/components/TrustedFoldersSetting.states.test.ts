@@ -93,8 +93,8 @@ describe("a trusted-folder row", () => {
 describe("a list that is not the whole store", () => {
   it("says so, and says nothing for a complete one", () => {
     expect(folderListNotice({ truncated: false, unreadable: 0 })).toBeNull();
-    expect(folderListNotice({ truncated: false, unreadable: 1 })).toBe("1 trusted-folder record could not be read and trusts nothing.");
-    expect(folderListNotice({ truncated: false, unreadable: 3 })).toBe("3 trusted-folder records could not be read and trust nothing.");
+    expect(folderListNotice({ truncated: false, unreadable: 1 })).toBe("1 trusted-folder record is unreadable and trusts nothing.");
+    expect(folderListNotice({ truncated: false, unreadable: 3 })).toBe("3 trusted-folder records are unreadable and trust nothing.");
     expect(folderListNotice({ truncated: true, unreadable: 0 })).toBe("List incomplete: more trust records exist than were read.");
     expect(folderListNotice({ truncated: true, unreadable: 2 })).toContain("List incomplete");
     expect(source).toContain('data-testid="trusted-folders-incomplete"');
