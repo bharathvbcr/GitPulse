@@ -86,18 +86,29 @@ pub(super) fn holds_only_this_user(facts: &GroupFacts<'_>) -> bool {
     local_account && local_group_line(facts.group, facts.gid)
 }
 
-/// Whether `/etc/group` itself has a line for `gid`. A group only a directory
-/// service names has members this file cannot enumerate.
+/// Whether `/etc/group` itself names `gid` and nothing in it can add members
+/// this file cannot enumerate. Like the passwd walk, a NIS compat line
+/// (`+`/`-`) or a line whose gid field is missing or not a number answers
+/// "shared" for the whole file; only then does a local line for `gid` count.
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 fn local_group_line(group: &str, gid: u32) -> bool {
-    group.lines().any(|line| {
+    let mut found = false;
+    for line in group.lines() {
         let line = line.trim_end_matches('\r');
-        let mut fields = line.split(':');
-        !line.starts_with('#')
-            && !line.starts_with('+')
-            && !line.starts_with('-')
-            && fields.nth(2).and_then(|f| f.parse::<u32>().ok()) == Some(gid)
-    })
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('+') || line.starts_with('-') {
+            return false;
+        }
+        let Some(Ok(line_gid)) = line.split(':').nth(2).map(str::parse::<u32>) else {
+            return false;
+        };
+        if line_gid == gid {
+            found = true;
+        }
+    }
+    found
 }
 
 /// The verdict for `gid` on this host, remembered briefly.
@@ -368,7 +379,20 @@ mod tests {
         served.group = "root:x:0:\nben:x:1001:\n";
         assert!(!holds_only_this_user(&served));
         served.group = "+::::\nana:x:1000:\n# 1000\n";
-        assert!(holds_only_this_user(&served), "a later local line counts");
+        assert!(
+            !holds_only_this_user(&served),
+            "a compat line merges directory groups this file cannot enumerate"
+        );
+        served.group = "ana:x:1000:\nbroken\n";
+        assert!(
+            !holds_only_this_user(&served),
+            "an unparseable line beside a valid one is shared"
+        );
+        served.group = "ana:x:1000:\n# 1000\n\n";
+        assert!(
+            holds_only_this_user(&served),
+            "comments and blanks are skipped"
+        );
         served.group = "+:::\n";
         assert!(!holds_only_this_user(&served));
         served.group = "ana:x:notanumber:\n";

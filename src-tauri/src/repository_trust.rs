@@ -1428,6 +1428,21 @@ fn require_identified(repo: &Path, inert_enough: bool) -> Result<Identity, Comma
     require_identified_with(repo, &|_| inert_enough)
 }
 
+/// The parent folder a headless refusal offers to trust, if any. Never offered
+/// where a person's always-ask is recorded: a folder grant does not end an
+/// always-ask, so the hint would send them to a command that changes nothing.
+fn folder_offer(
+    headless: bool,
+    always_ask: bool,
+    offer: &dyn Fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if headless && !always_ask {
+        offer()
+    } else {
+        None
+    }
+}
+
 /// [`require_identified`], with the inert question put per repository: a person's
 /// approval always satisfies it, and an inert repository does where
 /// `inert_enough` says what is being run is covered. It is asked only for an
@@ -1444,11 +1459,9 @@ fn require_identified_with(
         return Ok(current);
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
-    let parent = if HEADLESS {
+    let parent = folder_offer(HEADLESS, resolution.always_ask, &|| {
         folder::parent_offer(&current.common_dir.path)
-    } else {
-        None
-    };
+    });
     let mut refusal = refusal_text(HEADLESS, &current, predates, parent.as_deref());
     if resolution.scope == TrustScope::Inert {
         // Not a contradiction to be left for the reader to resolve: Git and the
@@ -3035,6 +3048,17 @@ mod tests {
         assert_eq!(listed.grants[0].granted_by, GrantSource::Desktop);
         assert!(listed.grants[0].live);
         assert!(!listed.truncated && listed.unreadable == 0);
+    }
+
+    #[test]
+    fn a_recorded_always_ask_is_not_offered_a_folder_grant() {
+        let offered = || Some(PathBuf::from("/srv/code"));
+        assert_eq!(
+            folder_offer(true, false, &offered),
+            Some(PathBuf::from("/srv/code"))
+        );
+        assert_eq!(folder_offer(true, true, &offered), None);
+        assert_eq!(folder_offer(false, false, &offered), None);
     }
 
     #[test]
