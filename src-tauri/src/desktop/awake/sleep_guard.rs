@@ -273,69 +273,24 @@ impl Default for PmsetSleepGuard {
 #[cfg(target_os = "macos")]
 impl PmsetSleepGuard {
     fn run_pmset_read(&self, args: &[&str]) -> Result<String, SleepGuardError> {
-        use crate::procguard::LockedSpawn as _;
-        use std::io::Read;
-        use std::process::{Command, Stdio};
-
-        let mut cmd = Command::new("/usr/bin/pmset");
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn_locked()
-            .map_err(|e| SleepGuardError::Io(format!("spawn pmset {}: {e}", args.join(" "))))?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let out_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(s) = stdout {
-                let _ = s.take(64 * 1024).read_to_end(&mut buf);
-            }
-            buf
-        });
-        let err_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(s) = stderr {
-                let _ = s.take(16 * 1024).read_to_end(&mut buf);
-            }
-            buf
-        });
-
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
-                Ok(None) => {
-                    // SAFETY: child is still unwaited and owned by us.
-                    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-                    let _ = child.wait();
-                    return Err(SleepGuardError::Io(format!(
-                        "pmset {} timed out",
-                        args.join(" ")
-                    )));
-                }
-                Err(e) => {
-                    return Err(SleepGuardError::Io(format!(
-                        "wait pmset {}: {e}",
-                        args.join(" ")
-                    )))
-                }
-            }
-        };
-        let out_bytes = out_handle.join().unwrap_or_default();
-        let err_bytes = err_handle.join().unwrap_or_default();
-        if !status.success() {
+        // Read-only pmset queries go through the process seam (bounded pipes,
+        // the descriptor gate, a hard timeout); only the privileged write in
+        // `run_command` needs a hand-built child.
+        let out = crate::engine::process::capture_command(
+            "/usr/bin/pmset",
+            args,
+            None,
+            Duration::from_secs(3),
+            &[],
+        )
+        .map_err(|e| SleepGuardError::Io(format!("pmset {}: {}", args.join(" "), e.message())))?;
+        if !out.success {
             return Err(SleepGuardError::CommandFailed {
-                code: status.code(),
-                stderr: String::from_utf8_lossy(&err_bytes).trim().to_string(),
+                code: Some(out.status_code),
+                stderr: out.stderr_text().trim().to_string(),
             });
         }
-        Ok(String::from_utf8_lossy(&out_bytes).into_owned())
+        Ok(out.stdout_text())
     }
 }
 
@@ -424,6 +379,8 @@ pub(crate) fn wait_privileged_child(
 ) -> Result<(), SleepGuardError> {
     use std::io::Read;
 
+    // Recorded while the child is unwaited, so the pid is still ours.
+    let started_us = crate::sysload::process_start_us(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let _out_handle = std::thread::spawn(move || {
@@ -469,9 +426,23 @@ pub(crate) fn wait_privileged_child(
             }
             Ok(None) => {
                 let pid = child.id();
-                // Timeout reached: send SIGTERM ONLY (never SIGKILL!).
-                // SAFETY: `pid` is our unwaited child process.
-                unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+                // Timeout reached: send SIGTERM ONLY (never SIGKILL!), through
+                // the vetted primitive, pinned to the start time recorded at
+                // spawn so a recycled pid is refused.
+                if let (Ok(raw), Some(started_us)) = (i32::try_from(pid), started_us) {
+                    let start_of = |p: i32| {
+                        u32::try_from(p)
+                            .ok()
+                            .and_then(crate::sysload::process_start_us)
+                    };
+                    let _ = crate::procguard::signal::signal_process(
+                        raw,
+                        started_us,
+                        &start_of,
+                        libc::SIGTERM,
+                        "awake_privileged_pmset_timeout",
+                    );
+                }
                 let grace_deadline = std::time::Instant::now() + sigterm_grace;
                 loop {
                     match child.try_wait() {

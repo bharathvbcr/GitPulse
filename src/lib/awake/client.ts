@@ -167,18 +167,7 @@ export function validateAwakeConfig(config: AwakeConfig): string | null {
   return null;
 }
 
-export function formatRemainingSecs(secs: number | null): string {
-  if (secs === null || !Number.isFinite(secs) || secs < 0) return "—";
-  const total = Math.floor(secs);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const seconds = total % 60;
-  if (hours > 0) {
-    return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  }
-  if (minutes > 0) return `${minutes}m`;
-  return `${seconds}s`;
-}
+export { formatRemainingSecs } from "./format";
 
 export function describeLidState(lid: LidReading | null): string {
   switch (lid) {

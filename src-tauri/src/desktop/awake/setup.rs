@@ -230,57 +230,18 @@ pub fn probe_sudoers_status_with(runner: &dyn Fn() -> Result<String, String>) ->
 
 #[cfg(target_os = "macos")]
 fn run_sudo_list_live() -> Result<String, String> {
-    use crate::procguard::LockedSpawn as _;
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let mut cmd = Command::new("/usr/bin/sudo");
-    cmd.args(["-n", "-l"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn_locked()
-        .map_err(|e| format!("failed to run sudo -n -l: {e}"))?;
-
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let out_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stdout {
-            let _ = s.take(64 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-    let err_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(s) = stderr {
-            let _ = s.take(16 * 1024).read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let deadline = std::time::Instant::now() + SUDO_PROBE_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Ok(None) => {
-                // SAFETY: child is unwaited and owned by us.
-                unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-                let _ = child.wait();
-                return Err("sudo -n -l timed out".into());
-            }
-            Err(e) => return Err(format!("wait sudo -n -l failed: {e}")),
-        }
-    };
-
-    let out_bytes = out_handle.join().unwrap_or_default();
-    let err_bytes = err_handle.join().unwrap_or_default();
-    if !status.success() {
-        let stderr_text = String::from_utf8_lossy(&err_bytes).trim().to_string();
+    // Through the process seam: bounded pipes, the descriptor gate and a hard
+    // timeout. `-n` never prompts, so an absent rule fails fast.
+    let out = crate::engine::process::capture_command(
+        "/usr/bin/sudo",
+        &["-n", "-l"],
+        None,
+        SUDO_PROBE_TIMEOUT,
+        &[],
+    )
+    .map_err(|e| format!("sudo -n -l: {}", e.message()))?;
+    if !out.success {
+        let stderr_text = out.stderr_text().trim().to_string();
         if stderr_text
             .to_ascii_lowercase()
             .contains("password is required")
@@ -289,7 +250,7 @@ fn run_sudo_list_live() -> Result<String, String> {
         }
         return Err(stderr_text);
     }
-    Ok(String::from_utf8_lossy(&out_bytes).into_owned())
+    Ok(out.stdout_text())
 }
 
 /// Returns an auditable shell snippet that validates with `visudo -cf` before

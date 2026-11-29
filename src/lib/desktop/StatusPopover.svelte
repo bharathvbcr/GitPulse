@@ -7,7 +7,7 @@
   import { formatAge } from "../storage/format";
   import type { MenuState } from "./menuState";
   import { formatFetchAge, statusDetailRows, statusInsights, statusKeyAction, statusShortcuts } from "./menuState";
-  import { formatRemainingSecs } from "../awake/client";
+  import { formatRemainingSecs } from "../awake/format";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   let { snapshot, error = null, pending = false, material = "opaque", onaction }: {
     snapshot: MenuState | null; error?: string | null; pending?: boolean;
