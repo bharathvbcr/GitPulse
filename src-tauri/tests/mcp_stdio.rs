@@ -560,6 +560,12 @@ fn a_one_shot_read_on_an_inert_repository_is_answered_not_refused() {
         &["call", "gitpulse_status", &path][..],
         &["call", "devmap_status", &path],
         &["call", "gitpulse_landed", &path, "commit=HEAD"],
+        &[
+            "call",
+            "gitpulse_provenance",
+            &path,
+            "commit_sha=0000000000000000000000000000000000000000",
+        ],
     ] {
         let (code, stdout, stderr) = run_one_shot(args);
         assert!(

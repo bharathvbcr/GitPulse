@@ -5420,7 +5420,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // repository) is a tool error. `compute_freshness` would answer it
             // with an all-null "unexamined" record, which a caller reads as
             // "looked and found nothing".
-            crate::engine::git_cli::validate_repo(&a.repo_path)
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             Ok(json!(crate::engine::provenance::compute_freshness(
                 &a.repo_path,
@@ -5432,7 +5432,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let a: LandedArgs = parse(name, arguments)?;
             // Same refusal as provenance: an unexaminable repository is a
             // tool error, not an answer whose only sign of it is `error`.
-            crate::engine::git_cli::validate_repo(&a.repo_path)
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             Ok(json!(crate::engine::provenance::landed(
                 &a.repo_path,
@@ -8919,6 +8919,9 @@ mod tests {
             .status_locked()
             .unwrap()
             .success());
+        // A plain repository is inert and its reads are answered; untrusted
+        // here means one whose Git config names a program.
+        crate::test_support::name_a_program(repo.path());
         for (tool, arguments) in [
             (
                 "waylode_provenance",

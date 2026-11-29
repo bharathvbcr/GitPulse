@@ -883,7 +883,16 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     //
     // `waylode_agent_peers` reads, but it is agent-to-agent: A2A, like the
     // kickoff and the agent's own launch, needs an approval (spec 004 T-52).
-    const NEEDS_APPROVAL: &[&str] = &["waylode_agent_peers", "waylode_terminal_list"];
+    //
+    // `waylode_terminal_read` and `waylode_terminal_wait` address a terminal
+    // session through the same resolver, so they are on the same side as
+    // `waylode_terminal_list`.
+    const NEEDS_APPROVAL: &[&str] = &[
+        "waylode_agent_peers",
+        "waylode_terminal_list",
+        "waylode_terminal_read",
+        "waylode_terminal_wait",
+    ];
 
     let inert = repo();
     let hostile = repo();
@@ -899,11 +908,34 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
             if name.ends_with("_wait") {
                 arguments["timeout_ms"] = serde_json::json!(1);
             }
+            // Every required argument, so the call reaches the tool: one that
+            // stops at argument validation was never asked about trust, and a
+            // sweep that counts that as "not refused" proves nothing.
+            for required in tool["inputSchema"]["required"].as_array().into_iter().flatten() {
+                let key = required.as_str().unwrap();
+                if arguments.get(key).is_some() {
+                    continue;
+                }
+                let schema = &tool["inputSchema"]["properties"][key];
+                arguments[key] = match (key, schema["type"].as_str()) {
+                    ("commit_sha", _) => serde_json::json!("0".repeat(40)),
+                    ("commit", _) => serde_json::json!("HEAD"),
+                    ("since", _) => serde_json::json!("HEAD"),
+                    ("file" | "file_path" | "path", _) => serde_json::json!("a.rs"),
+                    (_, Some("array")) => serde_json::json!(["x"]),
+                    (_, Some("integer")) => serde_json::json!(1),
+                    _ => serde_json::json!("x"),
+                };
+            }
             let outcome = crate::mcp::handle_tool_call(&name, &arguments);
             let shown = match &outcome {
                 Ok(value) => value.to_string(),
                 Err(message) => message.clone(),
             };
+            assert!(
+                !shown.starts_with("invalid arguments for"),
+                "{name} was not asked about trust, its arguments were refused: {shown}"
+            );
             if refused(&shown) {
                 refusing.push(name);
             }

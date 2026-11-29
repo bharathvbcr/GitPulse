@@ -1085,8 +1085,9 @@ fn require_identified_with(
         // read tools work here already, and this is the thing that does not.
         refusal.push_str(
             " Git and Waylode's read tools already work in this repository without approval, \
-             because nothing in its Git setup runs code. This action would run the repository's \
-             own code, so it needs your approval.",
+             because nothing in its Git setup runs code. What you asked for is neither: it \
+             writes Waylode's own state, copies files or starts a program, so it needs your \
+             approval.",
         );
     }
     // Typed where it is written: the desktop opens its trust prompt on this
