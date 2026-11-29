@@ -42,7 +42,9 @@ struct State {
     /// This view has shed before; it is waited for `RELAPSE_STALL` at most,
     /// until it has been healthy for a while (see [`State::recover`]).
     lagged: bool,
-    /// When the view last stalled, while `lagged`.
+    /// When the view last stalled, while `lagged`; once it resumes, when it
+    /// resumed. The cooldown is the time it has gone without stalling, so it
+    /// runs from the end of the stall, not from its start.
     lagged_at: Option<Instant>,
     /// Credit the view repaid while delivering normally since it last stalled.
     repaid_since_lag: usize,
@@ -157,6 +159,11 @@ impl OutputFlow {
                 return Ok(Route::Shed { began: false });
             }
             state.shedding = false;
+            // The stall is over: the cooldown counts from here, not from when
+            // shedding began, or a long stall would be forgiven on resuming.
+            // The stall is over: the cooldown counts from here, not from when
+            // shedding began, or a long stall would be forgiven on resuming.
+            state.lagged_at = Some(Instant::now());
             state.pending += bytes;
             return Ok(Route::Resume);
         }
@@ -600,16 +607,17 @@ mod tests {
     }
 
     /// Ten seconds without a stall (here, a short cooldown) forgives too, for
-    /// a view that stays idle and so repays little. Not while shedding.
+    /// a view that stays idle and so repays little. Not while shedding, and
+    /// the wait is counted from when the view resumed, not from when it stalled.
     #[test]
     fn a_view_that_has_not_stalled_for_the_cooldown_is_forgiven() {
         let flow = OutputFlow {
-            cooldown: Duration::from_millis(40),
+            cooldown: Duration::from_millis(250),
             ..OutputFlow::default()
         };
         flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap();
         flow.reserve(1, Duration::ZERO).unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(350));
         // Still shedding: nothing was repaid, so nothing is forgiven.
         assert_eq!(
             flow.reserve(1, Duration::ZERO).unwrap(),
@@ -618,9 +626,47 @@ mod tests {
         assert!(lagged(&flow));
         flow.acknowledge(OUTPUT_WINDOW).unwrap();
         assert_eq!(flow.reserve(100, Duration::ZERO).unwrap(), Route::Resume);
-        std::thread::sleep(Duration::from_millis(80));
+        // The cooldown has not run since the view resumed.
+        assert_eq!(flow.reserve(100, Duration::ZERO).unwrap(), Route::Deliver);
+        assert!(lagged(&flow), "the wait starts when the stall ends");
+        std::thread::sleep(Duration::from_millis(350));
         assert_eq!(flow.reserve(100, Duration::ZERO).unwrap(), Route::Deliver);
         assert!(!lagged(&flow));
+    }
+
+    /// The defect: `lagged_at` was set when shedding began and never moved, so
+    /// a view that shed for longer than the cooldown was forgiven on its first
+    /// reserve after resuming, and its next stall blocked the program for the
+    /// full stall timeout instead of `RELAPSE_STALL`.
+    #[test]
+    fn a_long_stall_is_not_forgiven_on_resuming() {
+        let flow = OutputFlow {
+            cooldown: Duration::from_millis(100),
+            ..OutputFlow::default()
+        };
+        flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap();
+        assert_eq!(
+            flow.reserve(1, Duration::ZERO).unwrap(),
+            Route::Shed { began: true }
+        );
+        // Shedding for longer than the cooldown.
+        std::thread::sleep(Duration::from_millis(250));
+        flow.acknowledge(OUTPUT_WINDOW).unwrap();
+        assert_eq!(
+            flow.reserve(OUTPUT_WINDOW, Duration::ZERO).unwrap(),
+            Route::Resume
+        );
+        // It stalls again at once: held to the relapse clamp, not the 5 s asked.
+        let started = std::time::Instant::now();
+        assert_eq!(
+            flow.reserve(1, Duration::from_secs(5)).unwrap(),
+            Route::Shed { began: true }
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited >= super::RELAPSE_STALL && waited < super::RELAPSE_STALL * 2,
+            "{waited:?}"
+        );
     }
 
     /// The defect: the clamp was applied to a hidden session too, so a hidden
