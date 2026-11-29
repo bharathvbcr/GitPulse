@@ -46,7 +46,7 @@ fn minimal_kickoff() -> serde_json::Map<String, Value> {
 fn kickoff_carries_no_placement() {
     // What the tool advertises to agents.
     let tool = catalog()
-        .into_iter()
+        .iter()
         .find(|tool| tool["name"] == "waylode_kickoff_agent")
         .expect("waylode_kickoff_agent is in the catalog");
     let schema = &tool["inputSchema"];
