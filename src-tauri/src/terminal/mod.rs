@@ -3561,7 +3561,7 @@ impl Takeover {
         }
         // Whether the new view is now shown everything the program has
         // printed (see `Nudge::Attach`).
-        let mut replay_is_whole = false;
+        let mut replay_is_whole;
         {
             let mut ring = self
                 .ring
