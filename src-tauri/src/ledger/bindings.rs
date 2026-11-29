@@ -128,7 +128,7 @@ fn classify(repo_path: &str, worktree_path: &str, message: String) -> LedgerErro
 }
 
 fn resolve_address(repo_path: &str, worktree_path: &str) -> Result<FamilyAddress, LedgerError> {
-    crate::engine::worktree::resolve_worktree_family(repo_path, worktree_path)
+    crate::engine::worktree::resolve_worktree_family_git_safe(repo_path, worktree_path)
         .map(FamilyAddress::from)
         .map_err(|message| classify(repo_path, worktree_path, message.into_message()))
 }
@@ -148,7 +148,7 @@ fn admit_with_ledger(
     repo_path: &str,
     worktree_path: &str,
 ) -> Result<Option<crate::engine::worktree::AdmittedPair>, LedgerError> {
-    let pair = crate::engine::worktree::admit_worktree_pair(repo_path, worktree_path)
+    let pair = crate::engine::worktree::admit_worktree_pair_git_safe(repo_path, worktree_path)
         .map_err(|message| classify(repo_path, worktree_path, message.into_message()))?;
     let no_ledger = pair.metadata_checkouts().is_some_and(|checkouts| {
         !checkouts

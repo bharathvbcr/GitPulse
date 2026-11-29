@@ -11,7 +11,7 @@ use crate::codeintel::{self, CodeintelFileSymbol};
 use crate::engine::git_cli::git_text;
 use crate::engine::git_reader::GitReader;
 use crate::engine::process::read_cancel;
-use crate::engine::validate_repo;
+use crate::engine::validate_repo_git_safe;
 use crate::insights::{CollisionItem, CollisionParty};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
@@ -540,7 +540,7 @@ fn party_old_side_symbols(
     party: &CollisionParty,
     incoming: Option<&[String]>,
 ) -> Result<PartyEdits, PartyFailure> {
-    let repo = validate_repo(&party.path).map_err(PartyFailure::read)?;
+    let repo = validate_repo_git_safe(&party.path).map_err(PartyFailure::read)?;
     let repo_str = repo.to_string_lossy();
 
     // A read that failed is not "untracked": only a listing that came back

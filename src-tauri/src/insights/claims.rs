@@ -161,7 +161,17 @@ fn git_common(repo: &Path) -> Result<PathBuf, String> {
 /// under its `.git`, and nothing is said about claims there. Any other trust
 /// failure is an error, so it is never read as "untrusted, nothing to report".
 pub fn admitted(worktree: &Path) -> Result<bool, String> {
-    match crate::repository_trust::require(worktree) {
+    admitted_by(crate::repository_trust::require(worktree))
+}
+
+/// [`admitted`] for a READ of the claims: a repository allowed automatically
+/// (nothing in its Git setup runs code) may be read, never written to.
+fn admitted_for_read(worktree: &Path) -> Result<bool, String> {
+    admitted_by(crate::repository_trust::require_git_safe(worktree))
+}
+
+fn admitted_by(verdict: Result<(), crate::ipc_error::CommandError>) -> Result<bool, String> {
+    match verdict {
         Ok(()) => Ok(true),
         Err(error) if crate::repository_trust::refused(error.message()) => Ok(false),
         Err(error) => Err(error.into_message()),
@@ -246,7 +256,7 @@ pub fn last_claimed_cwd<'a>(rows: &'a [FileClaim], session_id: &str) -> Option<&
 /// is empty, and so is an untrusted repository's. Anything else the store
 /// could not do is an error.
 pub fn read_for_worktree(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
-    if !admitted(worktree)? {
+    if !admitted_for_read(worktree)? {
         return Ok(StoreRead {
             untrusted: true,
             ..StoreRead::default()

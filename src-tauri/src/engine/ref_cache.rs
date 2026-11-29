@@ -575,7 +575,7 @@ pub(crate) fn through_stamped(
     stamp: Option<&Stamp>,
     run: impl FnOnce() -> Result<(String, bool), CommandError>,
 ) -> Result<String, CommandError> {
-    crate::repository_trust::require(repo)?;
+    crate::repository_trust::require_git_safe(repo)?;
     let key = Key {
         repo: repo.to_path_buf(),
         argv: args.iter().map(|arg| (*arg).to_string()).collect(),
