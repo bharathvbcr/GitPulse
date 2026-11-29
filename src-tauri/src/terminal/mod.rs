@@ -431,6 +431,61 @@ pub struct SessionTelemetry {
     /// Unix milliseconds of the most recent PTY output byte observed.
     #[serde(default)]
     pub last_output_ms: u64,
+    /// How the reader cut this session's output into messages. Filled when the
+    /// snapshot is read (the reader counts in atomics, not under this lock);
+    /// absent from the wire while nothing has been sent.
+    #[serde(default, skip_serializing_if = "OutputMessageStats::is_empty")]
+    pub output_messages: OutputMessageStats,
+}
+
+/// Upper bounds, in bytes, of the message-size buckets: below 512, below
+/// 1024, below 4096, below 16384, and up to `OUTPUT_CHUNK_BYTES`.
+pub const MESSAGE_SIZE_BOUNDS: [usize; 5] = [512, 1024, 4096, 16384, 65536];
+
+/// Messages and bytes the reader has sent a view, bucketed by message size
+/// (see [`MESSAGE_SIZE_BOUNDS`]). A message is one flush of the reader's
+/// gather, counted whatever its route (delivered, held or shed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputMessageStats {
+    pub messages: u64,
+    pub bytes: u64,
+    pub buckets: [u64; 5],
+}
+
+impl OutputMessageStats {
+    fn is_empty(&self) -> bool {
+        self.messages == 0
+    }
+}
+
+/// [`OutputMessageStats`] as the reader keeps it: atomics, so a flush costs
+/// three relaxed increments and no lock.
+#[derive(Default)]
+struct OutputMessageCounters {
+    messages: AtomicU64,
+    bytes: AtomicU64,
+    buckets: [AtomicU64; 5],
+}
+
+impl OutputMessageCounters {
+    fn record(&self, len: usize) {
+        let bucket = MESSAGE_SIZE_BOUNDS
+            .iter()
+            .position(|bound| len < *bound)
+            .unwrap_or(MESSAGE_SIZE_BOUNDS.len() - 1);
+        self.messages.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    fn snapshot(&self) -> OutputMessageStats {
+        OutputMessageStats {
+            messages: self.messages.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// Origin of a PTY write, used by the per-session input arbiter so only human
@@ -535,6 +590,10 @@ struct SessionEntry {
     /// The view reports this session's tab is not on screen, so its output is
     /// batched harder (see `HIDDEN_MAX_HOLD`). Unreported is visible.
     hidden: Arc<AtomicBool>,
+    /// How the reader has cut this session's output into messages. Read by the
+    /// telemetry snapshot, which only Unix hosts serve.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    output_messages: Arc<OutputMessageCounters>,
     /// Closes in progress on this session (see `ClosingGuard`).
     closing: Arc<AtomicUsize>,
     tracked_run: Option<String>,
@@ -1470,12 +1529,14 @@ pub(in crate::terminal) fn engine_session_telemetry(
     session_id: &str,
 ) -> Option<SessionTelemetry> {
     engine.lock_sessions().get(session_id).map(|entry| {
-        entry
+        let mut snapshot = entry
             .telemetry
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        snapshot.output_messages = entry.output_messages.snapshot();
+        snapshot
     })
 }
 
@@ -4367,6 +4428,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let wakeups = Arc::new(AtomicU64::new(0));
     let output_slot = Arc::new(OutputSlot::new(output));
     let hidden = Arc::new(AtomicBool::new(false));
+    let output_messages = Arc::new(OutputMessageCounters::default());
     let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
     #[cfg(windows)]
     close_console_when_the_shell_exits(&session_id, &child, &master);
@@ -4394,6 +4456,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         wakeups: wakeups.clone(),
         output: output_slot.clone(),
         hidden: hidden.clone(),
+        output_messages: output_messages.clone(),
         closing: closing.clone(),
         tracked_run: run_id.clone(),
         spawned: TerminalSpawned {
@@ -4434,6 +4497,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
     let thread_ring = ring.clone();
+    let thread_message_stats = output_messages.clone();
     let thread_orchestration = engine.orchestration.clone();
     let sid_for_thread = session_id.clone();
     let sid_for_exit = session_id.clone();
@@ -4519,6 +4583,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // handled here and never ends it.
             let mut deliver = |data: &[u8], failure: &mut Option<String>| {
                 let n = data.len();
+                thread_message_stats.record(n);
                 let stall = if hidden.load(Ordering::Relaxed) {
                     Duration::from_millis(
                         output_stall_ms
@@ -7148,6 +7213,9 @@ mod tests {
     #[cfg(unix)]
     use base64::Engine;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    mod gather;
 
     #[cfg(unix)]
     const BASE64_STANDARD: base64::engine::general_purpose::GeneralPurpose =
