@@ -106,7 +106,19 @@ export function createSelectToCopyController(
  * behalf; from anything else (a shell that has `ssh`ed somewhere, `cat` of a
  * hostile file) it is untrusted PTY output.
  */
-const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set(["claude", "codex", "grok", "agy", "antigravity", "manvi"]);
+const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set([
+  // Every name the backend's agent classifier reports as `TerminalContext.agent`
+  // (`AgentKind::name`, pinned by scripts/local-launcher-contract.test.ts) ...
+  "claude",
+  "codex",
+  "antigravity",
+  "devcouncil",
+  "manvi",
+  "cursor",
+  // ... and process names seen when a host predates that field.
+  "agy",
+  "grok",
+]);
 
 /**
  * Whether `foreground` names one of Waylode's own agent launchers on this Mac.

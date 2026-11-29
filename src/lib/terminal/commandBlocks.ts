@@ -30,6 +30,12 @@ export type HerdrAgentState = HerdrState;
 export interface AgentOscStatus {
   state: HerdrAgentState | "clear";
   detail: string | null;
+  /**
+   * Whether a local agent CLI held the tab's foreground when the status was
+   * read (spec 004 [T-41]). `false`: anything else could have written it (a
+   * shell that has `ssh`ed away, a local script). Absent: not yet decided.
+   */
+  local?: boolean;
 }
 
 export interface CommandBlockSnapshot {

@@ -47,16 +47,11 @@ pub(super) fn describe(pid: i32) -> ProcessView {
 /// arguments, or `None` for any other program or one the OS will not
 /// describe. The foreground's *name* cannot say this: Claude Code runs as a
 /// version-named binary (`claude/versions/2.1.0`), whose name is `2.1.0`.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(unix)]
 pub(super) fn agent_of(pid: i32) -> Option<&'static str> {
-    let exec = exec_path(pid)?;
+    let exec = crate::sysload::procscan::exec_path_of(pid)?;
     let argv = crate::sysload::procscan::argv_of_pid(pid).unwrap_or_default();
     agent_from(&exec, &argv)
-}
-
-#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-pub(super) fn agent_of(_pid: i32) -> Option<&'static str> {
-    None
 }
 
 /// [`agent_of`] for an executable path and argument list already read.
@@ -64,20 +59,6 @@ pub(super) fn agent_of(_pid: i32) -> Option<&'static str> {
 pub(super) fn agent_from(exec: &str, argv: &[String]) -> Option<&'static str> {
     crate::sysload::procscan::classify_argv(exec, argv)
         .map(crate::sysload::procscan::AgentKind::name)
-}
-
-#[cfg(target_os = "macos")]
-fn exec_path(pid: i32) -> Option<String> {
-    crate::sysload::procscan::exec_path_of(pid)
-}
-
-#[cfg(target_os = "linux")]
-fn exec_path(pid: i32) -> Option<String> {
-    std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()?
-        .into_os_string()
-        .into_string()
-        .ok()
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -2236,6 +2236,35 @@ pub(crate) fn apply_telemetry_events(
     (notify, herdr_notices, saw_probe)
 }
 
+/// Which agent CLI holds `child`'s terminal foreground now, asked from the
+/// reader thread. Never waits and never reaps: a lock another thread holds, a
+/// close under way or a child with no pid answer `None` (could not tell), and
+/// there is no `try_wait`, because a close relies on the shell staying
+/// unreaped. The child lock is held across the read so the pid cannot be
+/// reused, as in [`engine_session_context`].
+#[cfg(unix)]
+fn foreground_agent_now(
+    child: &Mutex<Box<dyn Child + Send + Sync>>,
+    master: &SharedMaster,
+    closing: &AtomicUsize,
+) -> Option<Option<&'static str>> {
+    if closing.load(Ordering::SeqCst) > 0 {
+        return None;
+    }
+    let child = child.try_lock().ok()?;
+    let root = child.process_id().and_then(|p| i32::try_from(p).ok())?;
+    let group = master
+        .try_lock()
+        .ok()?
+        .as_ref()
+        .and_then(|open| open.process_group_leader());
+    // SAFETY: getsid takes a numeric id and reads nothing else.
+    let leader = group.filter(|g| *g > 1 && unsafe { libc::getsid(*g) } == root);
+    let agent = foreground::agent_of(leader.unwrap_or(root));
+    drop(child);
+    Some(agent)
+}
+
 const OSC7501_PROBE_REPLY: &[u8] = b"\x1b]7501;1\x1b\\";
 const OSC7501_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -2245,6 +2274,19 @@ const OSC7501_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// terminal costs no lock. It holds the resumable scanner state plus the two
 /// strings a banner needs, resolved once at spawn.
 type ProbeReplyFn = Box<dyn FnMut(&[u8]) + Send>;
+
+/// Which agent CLI holds the session's terminal foreground now: `Some(None)`
+/// for any other program, `None` when it could not be told without waiting.
+type ForegroundProbeFn = Box<dyn FnMut() -> Option<Option<&'static str>> + Send>;
+
+/// How long one foreground reading labels `OSC 7501` notices, so a flood of
+/// alternating statuses reads the process table at most this often.
+const FOREGROUND_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// The label of an `OSC 7501` notice whose sender is not a local agent CLI:
+/// a shell that has `ssh`ed to another host, or a local program that is not
+/// an agent. Both are told apart from a local agent, never from each other.
+pub(crate) const NOT_LOCAL_AGENT_LABEL: &str = "Terminal (not a local agent)";
 
 struct SessionWatcher {
     key: String,
@@ -2260,6 +2302,11 @@ struct SessionWatcher {
     telemetry: SharedSessionTelemetry,
     probe_reply: Option<ProbeReplyFn>,
     last_probe_reply: Option<Instant>,
+    /// Reads the foreground for the `OSC 7501` label (spec 004 [T-41]). With
+    /// none wired, no sender is verified as a local agent.
+    foreground_probe: Option<ForegroundProbeFn>,
+    /// The last foreground verdict and when it was read.
+    foreground_seen: Option<(Instant, bool)>,
     /// A dialog notice has gone out and not been resolved.
     prompt_announced: bool,
 }
@@ -2290,6 +2337,8 @@ impl SessionWatcher {
             telemetry: new_shared_telemetry(),
             probe_reply: None,
             last_probe_reply: None,
+            foreground_probe: None,
+            foreground_seen: None,
             prompt_announced: false,
         }
     }
@@ -2302,6 +2351,33 @@ impl SessionWatcher {
     fn with_probe_reply(mut self, reply: impl FnMut(&[u8]) + Send + 'static) -> Self {
         self.probe_reply = Some(Box::new(reply));
         self
+    }
+
+    fn with_foreground_probe(
+        mut self,
+        probe: impl FnMut() -> Option<Option<&'static str>> + Send + 'static,
+    ) -> Self {
+        self.foreground_probe = Some(Box::new(probe));
+        self
+    }
+
+    /// Whether a local agent CLI holds the foreground, read at most once per
+    /// [`FOREGROUND_PROBE_MIN_INTERVAL`]. No probe, or one that could not
+    /// tell, is not a local agent: the notice is then not labelled as one.
+    fn foreground_is_local_agent(&mut self) -> bool {
+        if let Some((at, local)) = self.foreground_seen {
+            if at.elapsed() < FOREGROUND_PROBE_MIN_INTERVAL {
+                return local;
+            }
+        }
+        let local = self
+            .foreground_probe
+            .as_mut()
+            .and_then(|probe| probe())
+            .flatten()
+            .is_some();
+        self.foreground_seen = Some((Instant::now(), local));
+        local
     }
 
     fn observe(&mut self, bytes: &[u8]) -> bool {
@@ -2371,11 +2447,19 @@ impl SessionWatcher {
                     reply(OSC7501_PROBE_REPLY);
                 }
             }
+            // A status says which agent sent it only when a local agent CLI
+            // holds the foreground: anything else in the tab (a shell that has
+            // `ssh`ed away, `cat` of a file) can write the same bytes.
+            let label = if herdr_notices.is_empty() || self.foreground_is_local_agent() {
+                self.label.clone()
+            } else {
+                NOT_LOCAL_AGENT_LABEL.to_owned()
+            };
             for status in herdr_notices {
                 self.events.notice(crate::alerts::Notice {
                     key: self.key.clone(),
                     origin: crate::alerts::Origin::Terminal,
-                    label: self.label.clone(),
+                    label: label.clone(),
                     place: self.place.clone(),
                     event: Some(status.state.bridge_event()),
                     detail: status.detail,
@@ -4496,6 +4580,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 }
             });
         });
+
+    #[cfg(unix)]
+    let watcher = {
+        let (child, master, closing) = (child.clone(), master.clone(), closing.clone());
+        watcher.with_foreground_probe(move || foreground_agent_now(&child, &master, &closing))
+    };
 
     let slot = SessionSlot {
         sessions: engine.sessions.clone(),
@@ -11183,6 +11273,67 @@ mod tests {
         assert_eq!(notices[0].event, Some("agent_needs_input"));
         assert!(notices[0].is_agent);
         assert_eq!(notices[0].detail.as_deref(), Some("Approve migration?"));
+    }
+
+    /// Spec 004 [T-41]: an `OSC 7501` status names the tab's agent only when
+    /// a local agent CLI holds the foreground. Before, a `claude` tab's
+    /// notice said "Claude Code" whatever wrote the bytes (a shell that had
+    /// `ssh`ed to another host included).
+    #[test]
+    fn osc7501_from_an_agent_tab_is_labelled_by_its_foreground_not_its_launcher() {
+        let run = |probe: Option<Option<Option<&'static str>>>| {
+            let events = Arc::new(RecordedEvents::default());
+            let mut watcher = SessionWatcher::new(
+                "term-41",
+                "/usr/local/bin/claude",
+                std::path::Path::new("/w/repo"),
+                events.clone(),
+            );
+            if let Some(answer) = probe {
+                watcher = watcher.with_foreground_probe(move || answer);
+            }
+            watcher.observe(b"\x1b]7501;blocked;Approve migration?\x07");
+            let notices = events.notices.lock().unwrap().clone();
+            assert_eq!(notices.len(), 1, "{notices:?}");
+            assert_eq!(notices[0].event, Some("agent_needs_input"));
+            notices[0].label.clone()
+        };
+        // Nothing wired to read the foreground: nothing verifies the sender.
+        assert_eq!(run(None), NOT_LOCAL_AGENT_LABEL);
+        // The foreground could not be read without waiting.
+        assert_eq!(run(Some(None)), NOT_LOCAL_AGENT_LABEL);
+        // Something that is not an agent (`ssh`, a script) holds it.
+        assert_eq!(run(Some(Some(None))), NOT_LOCAL_AGENT_LABEL);
+        // A local agent CLI holds it: the launcher's name stands.
+        assert_eq!(run(Some(Some(Some("claude")))), "Claude Code");
+    }
+
+    #[test]
+    fn osc7501_labels_read_the_foreground_at_most_once_per_interval() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let events = Arc::new(RecordedEvents::default());
+        let mut watcher = SessionWatcher::new(
+            "term-41b",
+            "/usr/local/bin/claude",
+            std::path::Path::new("/w/repo"),
+            events.clone(),
+        )
+        .with_foreground_probe(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(None)
+        });
+        for i in 0..50 {
+            watcher.observe(if i % 2 == 0 {
+                b"\x1b]7501;blocked;A\x07".as_slice()
+            } else {
+                b"\x1b]7501;working;B\x07".as_slice()
+            });
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "a flood re-read the foreground");
+        let notices = events.notices.lock().unwrap();
+        assert_eq!(notices.len(), 50);
+        assert!(notices.iter().all(|n| n.label == NOT_LOCAL_AGENT_LABEL));
     }
 
     fn agy_dialog(command: &str) -> String {

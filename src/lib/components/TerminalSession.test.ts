@@ -336,6 +336,12 @@ describe("TerminalSession surface colour", () => {
     expect(source).toContain("onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)");
     expect(source).toContain("hintArtifactDir:");
     expect(source).toContain('parsed.state === "clear" ? null : parsed');
+    // Spec 004 T-41: a status reaches the tab only through the origin check,
+    // and every clear goes through it too, so a late read cannot revive one.
+    expect(source).toContain('if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);');
+    expect(source).not.toContain("onAgentStatus?.(parsed");
+    expect(source).not.toContain("onAgentStatus?.(null)");
+    expect(source).toContain("emit: (status) => onAgentStatus?.(status),");
   });
 });
 

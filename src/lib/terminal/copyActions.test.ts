@@ -222,7 +222,7 @@ describe("osc52WriteDecision", () => {
 
 describe("isLocalLauncher", () => {
   it("knows the local launchers by name or path, case-insensitively", () => {
-    for (const fg of ["claude", "codex", "agy", "antigravity", "manvi", "/usr/local/bin/claude", "Claude"]) {
+    for (const fg of ["claude", "codex", "agy", "antigravity", "manvi", "cursor", "devcouncil", "/usr/local/bin/claude", "Claude"]) {
       expect(isLocalLauncher(fg)).toBe(true);
     }
   });

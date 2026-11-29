@@ -159,6 +159,7 @@
     parseOsc52,
   } from "../terminal/copyActions";
   import { createOsc7Tracker, localHostnames } from "../terminal/localHostnames";
+  import { createOsc7501Origin } from "../terminal/osc7501Origin";
   import { saveExport } from "../desktop/saveFile";
   import { ptyBus } from "../terminal/ptyBus.tauri";
   import { createTitleCoalescer, launcherLabel, type LauncherKind, type ResumeLaunch } from "../terminal/tabs";
@@ -398,23 +399,34 @@
   let peerInboxPending = $state(false);
   /** An OSC 52 clipboard write from a program that is not a local launcher awaits the person's answer. */
   let osc52Asking = $state(false);
+  /**
+   * The program in this tab's foreground now, as the classifier reads it: the
+   * context's `agent`, else its process name. Bounded; `null` when unknown.
+   */
+  async function readForegroundName(): Promise<string | null> {
+    const sessionId = activePtyId;
+    if (!sessionId) return null;
+    const context = parseTerminalContext(
+      await terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId }), CONTEXT_READ_MS, "Reading terminal context"),
+    );
+    // A restart while the read ran: the answer describes another process.
+    if (activePtyId !== sessionId) return null;
+    return context?.agent ?? context?.process ?? null;
+  }
   const osc52Gate = createOsc52Gate({
-    readForeground: async () => {
-      const sessionId = activePtyId;
-      if (!sessionId) return null;
-      const context = parseTerminalContext(
-        await terminalDeadline(invoke<unknown>("cmd_terminal_context", { sessionId }), CONTEXT_READ_MS, "Reading terminal context"),
-      );
-      // A restart while the read ran: the answer describes another process.
-      if (activePtyId !== sessionId) return null;
-      return context?.agent ?? context?.process ?? null;
-    },
+    readForeground: readForegroundName,
     copy: (text) => {
       void copyAndFlash(text, "Copied via OSC 52", "Couldn't copy terminal OSC 52 payload.");
     },
     onAskChange: (asking) => {
       osc52Asking = asking;
     },
+    isLive: () => !disposed,
+  });
+  /** OSC 7501 statuses name the tab's agent only when a local agent holds the foreground (spec 004 [T-41]). */
+  const osc7501Origin = createOsc7501Origin({
+    readForeground: readForegroundName,
+    emit: (status) => onAgentStatus?.(status),
     isLive: () => !disposed,
   });
   /** OSC 7 cwds are applied only from this machine's own `file://` host. */
@@ -1136,7 +1148,7 @@
     });
     created.parser.registerOscHandler(7501, (payload) => {
       const parsed = parseOsc7501(payload);
-      if (parsed) onAgentStatus?.(parsed.state === "clear" ? null : parsed);
+      if (parsed) osc7501Origin.onStatus(parsed.state === "clear" ? null : parsed);
       return true;
     });
     created.onResize(({ cols, rows }) => {
@@ -1541,7 +1553,7 @@
           spawning = status === "starting";
           if (spawning) {
             withdrawOffer();
-            onAgentStatus?.(null);
+            osc7501Origin.onStatus(null);
             devServerUrl = null;
             dismissedDevServerUrl = null;
             agentArtifactDir = null;
@@ -1549,7 +1561,7 @@
             stopAgentMeta = null;
           }
           exited = status === "exited";
-          if (exited) onAgentStatus?.(null);
+          if (exited) osc7501Origin.onStatus(null);
           error = status === "error" ? message ?? "Terminal failed" : null;
           onStatus(status);
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
