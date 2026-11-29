@@ -242,6 +242,51 @@ pub struct RustDependency {
     /// what package it is stays unknown. A reader must not take it for the one
     /// the name suggests.
     pub unresolved_inherited: bool,
+    /// Where a `path = ".."` entry says the package lives, as Cargo resolves
+    /// it: relative to the manifest that wrote the `path`. For an inherited
+    /// entry that is the workspace root's manifest, not the member's. `None`
+    /// for a registry or git dependency, and for an inherited entry whose
+    /// workspace table was not found.
+    ///
+    /// Kept as written rather than anchored to a repo-relative path because the
+    /// paths that matter most leave the repository — `../../../gusset/crates/
+    /// gusset` is how DevCouncil's `gusset-engine` reaches a sibling checkout —
+    /// and no repo-relative path can say that.
+    pub path: Option<RustDependencyPath>,
+}
+
+/// A dependency's `path = ".."` and the directory it is relative to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RustDependencyPath {
+    /// Repo-relative directory of the `Cargo.toml` that wrote `path`; empty at
+    /// the root.
+    pub base: String,
+    /// The `path` value, verbatim.
+    pub path: String,
+    /// Whether the entry came from `[workspace.dependencies]` through
+    /// `workspace = true` rather than from the member's own table.
+    pub inherited: bool,
+}
+
+/// The package `file` (repo-relative) belongs to: the one whose `Cargo.toml` is
+/// the nearest above it, or `None` when no manifest governs it.
+///
+/// The manifest pass is the one owner of crate membership. The resolver's
+/// per-crate scopes and the workspace's cross-repository links both ask here,
+/// so they cannot disagree about which `[dependencies]` table a file reads.
+pub fn owning_rust_crate<'a>(
+    crates: &'a [RustCrateManifest],
+    file: &str,
+) -> Option<&'a RustCrateManifest> {
+    crates
+        .iter()
+        .filter(|manifest| {
+            manifest.dir.is_empty()
+                || file
+                    .strip_prefix(manifest.dir.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+        .max_by_key(|manifest| manifest.dir.len())
 }
 
 impl RustDependency {
@@ -266,10 +311,11 @@ pub struct CargoManifest {
     pub workspace_dependencies: Vec<RustDependency>,
 }
 
-/// The entries of one dependency table, `name = "1"` or `name = { .. }`. An
-/// entry that says `workspace = true` is marked unresolved until the walk has the
-/// workspace's table to resolve it against.
-fn cargo_dependency_entries(table: &toml::Value, out: &mut Vec<RustDependency>) {
+/// The entries of one dependency table, `name = "1"` or `name = { .. }`, from
+/// the manifest at repo-relative `dir`. An entry that says `workspace = true`
+/// is marked unresolved until the walk has the workspace's table to resolve it
+/// against.
+fn cargo_dependency_entries(dir: &str, table: &toml::Value, out: &mut Vec<RustDependency>) {
     let Some(table) = table.as_table() else {
         return;
     };
@@ -284,29 +330,40 @@ fn cargo_dependency_entries(table: &toml::Value, out: &mut Vec<RustDependency>) 
             .and_then(|entry| entry.get("workspace"))
             .and_then(toml::Value::as_bool)
             .unwrap_or(false);
+        let path = value
+            .as_table()
+            .and_then(|entry| entry.get("path"))
+            .and_then(toml::Value::as_str)
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| RustDependencyPath {
+                base: dir.to_string(),
+                path: path.to_string(),
+                inherited: false,
+            });
         out.push(RustDependency {
             name: key.replace('-', "_"),
             package,
             unresolved_inherited: inherited,
+            path,
         });
     }
 }
 
 /// Every dependency table of a manifest: the three kinds, and the same three
 /// under each `[target.<cfg>.*]`.
-fn cargo_dependencies(manifest: &toml::Table) -> Vec<RustDependency> {
+fn cargo_dependencies(dir: &str, manifest: &toml::Table) -> Vec<RustDependency> {
     const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
     let mut out = Vec::new();
     for kind in KINDS {
         if let Some(table) = manifest.get(kind) {
-            cargo_dependency_entries(table, &mut out);
+            cargo_dependency_entries(dir, table, &mut out);
         }
     }
     if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
         for target in targets.values().filter_map(toml::Value::as_table) {
             for kind in KINDS {
                 if let Some(table) = target.get(kind) {
-                    cargo_dependency_entries(table, &mut out);
+                    cargo_dependency_entries(dir, table, &mut out);
                 }
             }
         }
@@ -366,7 +423,7 @@ pub fn parse_cargo_manifest(dir: &str, source: &str) -> Result<CargoManifest, St
                 .and_then(toml::Value::as_table)
                 .and_then(|workspace| workspace.get("dependencies"))
             {
-                cargo_dependency_entries(table, &mut workspace_dependencies);
+                cargo_dependency_entries(dir, table, &mut workspace_dependencies);
             }
             return Ok(CargoManifest {
                 package: None,
@@ -383,7 +440,7 @@ pub fn parse_cargo_manifest(dir: &str, source: &str) -> Result<CargoManifest, St
         .and_then(|workspace| workspace.get("dependencies"))
         .map(|table| {
             let mut out = Vec::new();
-            cargo_dependency_entries(table, &mut out);
+            cargo_dependency_entries(dir, table, &mut out);
             out
         })
         .unwrap_or_default();
@@ -424,7 +481,7 @@ pub fn parse_cargo_manifest(dir: &str, source: &str) -> Result<CargoManifest, St
             names,
             lib_path,
             bin_paths,
-            dependencies: cargo_dependencies(&manifest),
+            dependencies: cargo_dependencies(dir, &manifest),
         }),
         workspace_members,
         workspace_dependencies,
@@ -467,6 +524,12 @@ fn resolve_inherited_dependencies(
             if let Some(entry) = inherited {
                 dependency.package = entry.package.clone();
                 dependency.unresolved_inherited = false;
+                // The workspace table's `path` is relative to the workspace
+                // manifest, which is where Cargo anchors it — not the member.
+                dependency.path = entry.path.clone().map(|path| RustDependencyPath {
+                    inherited: true,
+                    ..path
+                });
             }
         }
     }
@@ -858,42 +921,41 @@ fn collect_project_manifests_with(
     // The same rule sources as discovery, from the same owner: a manifest the
     // cold walk skips must not be read by this one, or a `.ignore`d `go.mod`
     // would map modules for sources the graph never holds.
-    let walker = crate::walk_builder(root)
-        .filter_entry(move |entry| {
-            if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                return true;
-            }
-            match crate::is_cache_directory(entry.path()) {
-                Ok(tagged) => !tagged,
-                Err(error) => {
-                    // Let the walk report a directory it cannot open through
-                    // the below-root refusal path below. Discovery already
-                    // accounts for that hole.
-                    if fs::read_dir(entry.path()).is_err() {
-                        return true;
-                    }
-                    // An unreadable marker inside a readable directory is the
-                    // directory refused, as discovery refuses it — not the
-                    // whole pass failed. Failing it here failed every daemon
-                    // drain of the tree, while `devmap build`'s discovery had
-                    // already recorded the same directory and carried on.
-                    // Worded as discovery words it, so the two passes' rows
-                    // for one directory are one row.
-                    if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                        crate::recover_lock(&marker_error_writer).insert(
-                            relative.to_string_lossy().replace('\\', "/"),
-                            format!("CACHEDIR.TAG could not be examined: {error}"),
-                        );
-                    }
-                    false
+    let walker = crate::walk_builder_with_filter(root, None, move |entry| {
+        if entry.path() == walk_root || !entry.file_type().is_some_and(|kind| kind.is_dir()) {
+            return true;
+        }
+        match crate::is_cache_directory(entry.path()) {
+            Ok(tagged) => !tagged,
+            Err(error) => {
+                // Let the walk report a directory it cannot open through
+                // the below-root refusal path below. Discovery already
+                // accounts for that hole.
+                if fs::read_dir(entry.path()).is_err() {
+                    return true;
                 }
+                // An unreadable marker inside a readable directory is the
+                // directory refused, as discovery refuses it — not the
+                // whole pass failed. Failing it here failed every daemon
+                // drain of the tree, while `devmap build`'s discovery had
+                // already recorded the same directory and carried on.
+                // Worded as discovery words it, so the two passes' rows
+                // for one directory are one row.
+                if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
+                    crate::recover_lock(&marker_error_writer).insert(
+                        relative.to_string_lossy().replace('\\', "/"),
+                        format!("CACHEDIR.TAG could not be examined: {error}"),
+                    );
+                }
+                false
             }
-        })
-        // In parallel: this walk is on the warm build path now, where it was
-        // a third of a no-change build single-threaded. Nothing below depends
-        // on visit order — every collection is sorted, or is a set, before it
-        // leaves this function.
-        .build_parallel();
+        }
+    })
+    // In parallel: this walk is on the warm build path now, where it was
+    // a third of a no-change build single-threaded. Nothing below depends
+    // on visit order — every collection is sorted, or is a set, before it
+    // leaves this function.
+    .build_parallel();
     let found = std::sync::Mutex::new(Found::default());
     walker.run(|| {
         Box::new(|result| {

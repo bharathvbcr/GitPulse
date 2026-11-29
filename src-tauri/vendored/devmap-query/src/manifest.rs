@@ -73,6 +73,28 @@ pub fn generate_manifest_with_edges(
     edges: &[ResolvedEdge],
     repo_root: Option<&Path>,
 ) -> (Manifest, String) {
+    generate_manifest_with_edges_and_inventory_cap(
+        extractions,
+        analysis,
+        freshness,
+        edges,
+        repo_root,
+        None,
+    )
+}
+
+/// Like [`generate_manifest_with_edges`], optionally stamping
+/// `meta.devmap_rust.inventory_capped_from` when a capped inventory produced
+/// the freshness digests so downstream validators never mistake a partial
+/// snapshot for fresh.
+pub fn generate_manifest_with_edges_and_inventory_cap(
+    extractions: &[Extraction],
+    analysis: &AnalysisSummary,
+    freshness: FreshnessInfo,
+    edges: &[ResolvedEdge],
+    repo_root: Option<&Path>,
+    inventory_capped_from: Option<usize>,
+) -> (Manifest, String) {
     let (lean, _) = generate_manifest(extractions, analysis, freshness.clone());
     let inventory = match repo_root {
         Some(root) => crate::inventory::scan(root),
@@ -82,7 +104,15 @@ pub fn generate_manifest_with_edges(
              command were never read",
         ),
     };
-    let json = consumer_manifest_json(extractions, analysis, &freshness, &lean, edges, &inventory);
+    let json = consumer_manifest_json(
+        extractions,
+        analysis,
+        &freshness,
+        &lean,
+        edges,
+        &inventory,
+        inventory_capped_from,
+    );
     (lean, json)
 }
 
@@ -237,6 +267,7 @@ fn consumer_manifest_json(
     lean: &Manifest,
     edges: &[ResolvedEdge],
     inventory: &crate::inventory::RepoInventory,
+    inventory_capped_from: Option<usize>,
 ) -> String {
     let mut languages: BTreeSet<String> = BTreeSet::new();
     // Frameworks, from the routes that prove them.
@@ -510,7 +541,7 @@ fn consumer_manifest_json(
     import_blind_files.truncate(UNWIRED_CANDIDATE_CAP);
     let import_blind_shown = import_blind_files.len();
     let import_blind_truncated = import_blind_total > import_blind_shown;
-    let payload = json!({
+    let mut payload = json!({
         "languages": languages.into_iter().collect::<Vec<_>>(),
         // Computed. See the derivation above, and `frameworks_computed` in
         // `meta` for the claim that goes with it: an empty list here means this
@@ -839,6 +870,14 @@ fn consumer_manifest_json(
             },
         },
     });
+    if let Some(capped_from) = inventory_capped_from {
+        if let Some(rust_meta) = payload
+            .pointer_mut("/meta/devmap_rust")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            rust_meta.insert("inventory_capped_from".to_string(), json!(capped_from));
+        }
+    }
     // Compact, not pretty. This artifact is not read by a person: it is the
     // file the agent guides instruct an agent to open before searching, and on
     // this repository indentation and newlines were 22% of it — 23,000 tokens
@@ -985,19 +1024,6 @@ type RoleRule = (
 );
 const GENERIC_ROLE_RULES: &[RoleRule] = &[
     (
-        "tests",
-        &["py", "go", "ts", "tsx", "js", "jsx", "rs"],
-        &[
-            "test_",
-            "_test.",
-            ".test.",
-            ".spec.",
-            "/tests/",
-            "/__tests__/",
-            "/testdata/",
-        ],
-    ),
-    (
         "migrations",
         &[],
         &["/migrations/", "/migrate", "migration_"],
@@ -1076,32 +1102,16 @@ fn path_suffix(lower_name: &str) -> &str {
 /// `backend/go_orchestrator/**`, `benchmarks/` — so a top-only check classifies
 /// none of them. Any path segment counts here.
 fn file_kind(path: &str, language: &str) -> &'static str {
+    if devmap_extract::languages::is_test_path(path) {
+        return "test";
+    }
     let normalized = path.replace('\\', "/");
     let lowered = normalized.to_ascii_lowercase();
     let lower_name = lowered.rsplit('/').next().unwrap_or(&lowered);
 
-    // One pass over the segments rather than one per directory name. This runs
-    // for every file in the generation, and six independent `split('/')` scans
-    // measured as the larger half of a +0.03 s p50 regression on `manifest`.
-    let mut in_test_dir = false;
-    let mut in_doc_dir = false;
-    for segment in lowered.split('/') {
-        match segment {
-            "tests" | "test" | "testdata" | "__tests__" => in_test_dir = true,
-            "docs" | "doc" => in_doc_dir = true,
-            _ => {}
-        }
-    }
-    if in_test_dir {
-        return "test";
-    }
-    if lower_name.starts_with("test_")
-        || lower_name.contains("_test.")
-        || lower_name.contains(".test.")
-        || lower_name.contains(".spec.")
-    {
-        return "test";
-    }
+    let in_doc_dir = lowered
+        .split('/')
+        .any(|segment| matches!(segment, "docs" | "doc"));
     if in_doc_dir {
         return "doc";
     }
@@ -1226,6 +1236,14 @@ fn role_buckets<'paths>(
             unclaimed.push(path);
             continue;
         };
+        if devmap_extract::languages::is_test_path(path) {
+            let bucket = by_role.entry("tests").or_default();
+            if bucket.len() < SUBSYSTEM_ROLE_FILE_CAP {
+                bucket.push((*path).to_string());
+            }
+            *counts.entry("tests").or_default() += 1;
+            continue;
+        }
         let lower_name = lowered.rsplit('/').next().unwrap_or("");
         let suffix = path_suffix(lower_name);
 
@@ -1686,6 +1704,7 @@ mod tests {
                 &lean,
                 &[],
                 &crate::inventory::RepoInventory::unavailable("fixture: no tree"),
+                None,
             )
         };
         let value: Value = serde_json::from_str(&json).expect("consumer manifest parses");
@@ -1725,6 +1744,7 @@ mod tests {
             &lean,
             edges,
             &crate::inventory::RepoInventory::unavailable("fixture: no tree"),
+            None,
         );
         serde_json::from_str(&json).expect("consumer manifest parses")
     }

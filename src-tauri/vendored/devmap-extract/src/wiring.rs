@@ -2,49 +2,11 @@ use crate::model::*;
 
 /// Whether `path` is a test file for liveness.
 ///
-/// The rule is `dc_glob::is_test_path`, the one implementation held to
-/// `protocols/test-paths/v1.json`. Liveness adds two things the shared rule does
-/// not say, and both are exemptions rather than a second rule:
-///
-/// * `conftest.py` and the Android `androidTest` directory, which pytest and
-///   Gradle give a meaning no path affix carries;
-/// * a dotfile is not a test for sitting in a test directory. The JVM layout
-///   used to `return true` outright, ahead of that guard, so the rule held for
-///   `tests/.eslintrc` and not for `app/src/test/.eslintrc` — the same file, one
-///   directory layout apart — and every dotfile a JVM project keeps beside its
-///   tests was annotated `TestFile`, exempting the whole file from liveness. A
-///   dotfile named like a test (`tests/.eslintrc.test.js`) still is one.
+/// Delegates to [`crate::languages::is_test_path_with_fixtures`] (the one
+/// canonical test-path owner), excluding `testdata/` because liveness answers
+/// fixtures with its own rule (`is_fixture_path`) and exemption reason.
 pub fn is_test_path(path: &str) -> bool {
-    let norm = path.replace('\\', "/");
-    let name = norm.rsplit('/').next().unwrap_or(&norm);
-    // A file with no extension that is merely named `test` is not an affix
-    // match: the JVM branch answers for the directory a file sits in, and
-    // `app/src/test` — a file — was once exempted from liveness as one.
-    let bare_name = !name.contains('.')
-        && matches!(
-            name.to_lowercase().as_str(),
-            "test" | "tests" | "spec" | "specs" | "androidtest"
-        );
-    if (!bare_name && dc_glob::is_test_file_name(name)) || name.eq_ignore_ascii_case("conftest.py")
-    {
-        return true;
-    }
-    if name.starts_with('.') {
-        return false;
-    }
-    // `testdata` is the shared rule's, and liveness answers it with its own
-    // fixture rule (`is_fixture_path`) and its own exemption reason, so it is
-    // left out here and the two never claim one file twice.
-    let directories: Vec<&str> = norm.split('/').collect();
-    let directories = &directories[..directories.len().saturating_sub(1)];
-    let outside_fixtures = directories
-        .iter()
-        .filter(|segment| !segment.eq_ignore_ascii_case("testdata"))
-        .fold(String::new(), |acc, segment| acc + segment + "/");
-    dc_glob::in_test_directory(&(outside_fixtures + name))
-        || directories
-            .iter()
-            .any(|segment| segment.eq_ignore_ascii_case("androidtest"))
+    crate::languages::is_test_path_with_fixtures(path, false)
 }
 
 /// Suffixes a minifier writes, and a human does not.

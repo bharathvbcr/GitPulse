@@ -260,8 +260,10 @@ impl Markers {
             self.nested.insert(name.to_string());
         }
         if !self.has_python_test && name.ends_with(".py") {
-            self.has_python_test =
-                devmap_extract::wiring::is_test_path(&relative.to_string_lossy());
+            self.has_python_test = devmap_extract::languages::is_test_path_with_fixtures(
+                &relative.to_string_lossy(),
+                false,
+            );
         }
     }
 

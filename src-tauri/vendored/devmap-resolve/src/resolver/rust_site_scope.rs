@@ -268,17 +268,9 @@ impl CrateMacros {
 
 /// The key of the crate a file belongs to: the directory of the nearest
 /// manifest above it, or [`NO_MANIFEST`]. The manifest pass is the one owner of
-/// crate membership and dependency names.
+/// crate membership and dependency names; see [`devmap_extract::owning_rust_crate`].
 pub(super) fn rust_crate_key_in(manifests: &[RustCrateManifest], file: &str) -> String {
-    manifests
-        .iter()
-        .filter(|manifest| {
-            manifest.dir.is_empty()
-                || file
-                    .strip_prefix(manifest.dir.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-        .max_by_key(|manifest| manifest.dir.len())
+    devmap_extract::owning_rust_crate(manifests, file)
         .map_or_else(|| NO_MANIFEST.to_string(), |manifest| manifest.dir.clone())
 }
 
