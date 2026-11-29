@@ -124,7 +124,8 @@ pub const MAC_SIGNIN_WAIT_SECS: u32 = 30;
 
 /// The variable that makes Claude Code strip credentials from the subprocesses
 /// it starts (Bash commands, hooks, stdio MCP servers). Set with the Mac's
-/// token, so the agent's own commands do not inherit the token.
+/// token. It asks Claude Code to strip it (one layer, not shown to remove this
+/// variable yet).
 pub const SUBPROCESS_ENV_SCRUB: &str = "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB";
 
 /// The first Claude Code version whose subprocess scrub removes credential
@@ -262,21 +263,27 @@ pub fn start_script(
         script.push_str(&format!(
             "( sleep {MAC_SIGNIN_WAIT_SECS}; : > \"{timeout_mark}\"; echo >&3 ) &\nWL_WATCHDOG=$!\n"
         ));
-        // A read that fails (the writer died mid-line) drops what it got: the
-        // variable is unset, so a partial token is never exported.
+        // The script holds the pipe's write end itself (`exec 3<>`), so `read`
+        // never sees EOF: a half line is completed by the watchdog's newline or
+        // by the Mac's abort newline, and `read` then succeeds with it. So what
+        // was read is not trusted: whenever either mark exists, or the value is
+        // shorter than a setup token can be, the variable is unset.
+        let abort_mark = wire::session_file_shell(sid, wire::TOKEN_ABORT_MARK);
         script.push_str(&format!(
-            "IFS= read -r {env} <&3 || {{ unset {env}; }}\n",
-            env = super::mac_signin::TOKEN_ENV
+            "IFS= read -r {env} <&3 || {{ unset {env}; }}\nif [ -e \"{timeout_mark}\" ] || [ -e \"{abort_mark}\" ] || [ \"${{#{env}}}\" -lt {floor} ]; then unset {env}; fi\n",
+            env = super::mac_signin::TOKEN_ENV,
+            floor = crate::harness::claude_key::MIN_TOKEN_LEN
         ));
         script.push_str("kill $WL_WATCHDOG 2>/dev/null\nexec 3<&-\n");
         script.push_str(&format!("rm -f \"{pipe}\"\n"));
         script.push_str(&format!(
-            "if [ -z \"${{{env}:-}}\" ]; then\n  if [ -e \"{timeout_mark}\" ]; then\n    echo 'Waylode did not hand over the sign-in: no answer from your Mac after {MAC_SIGNIN_WAIT_SECS} seconds.' >&2\n  else\n    echo 'Waylode did not hand over the sign-in: your Mac reported it could not hand it over. See Waylode on your Mac.' >&2\n  fi\n  rm -f \"{timeout_mark}\"\n  exit 1\nfi\n",
+            "if [ -z \"${{{env}:-}}\" ]; then\n  if [ -e \"{timeout_mark}\" ]; then\n    echo 'Waylode did not hand over the sign-in: no answer from your Mac after {MAC_SIGNIN_WAIT_SECS} seconds.' >&2\n  else\n    echo 'Waylode did not hand over the sign-in: your Mac reported it could not hand it over. See Waylode on your Mac.' >&2\n  fi\n  rm -f \"{timeout_mark}\" \"{abort_mark}\"\n  exit 1\nfi\n",
             env = super::mac_signin::TOKEN_ENV
         ));
-        script.push_str(&format!("rm -f \"{timeout_mark}\"\n"));
+        script.push_str(&format!("rm -f \"{timeout_mark}\" \"{abort_mark}\"\n"));
         // Claude Code strips credentials from the commands, hooks and MCP
-        // servers it starts when this is set, so they do not inherit the token.
+        // servers it starts when this is set: it asks Claude Code to strip the
+        // token (one layer, not shown to remove this variable yet).
         script.push_str(&format!(
             "{SUBPROCESS_ENV_SCRUB}=1\nexport {SUBPROCESS_ENV_SCRUB}\n"
         ));
@@ -828,8 +835,136 @@ mod tests {
         assert!(!said.contains("no answer from your Mac"), "{said}");
     }
 
-    /// The Mac's token is given to Claude Code with its subprocess scrub on, so
-    /// the agent's own commands do not inherit it; the host's own login is not.
+    /// Runs the Mac-sign-in `start.sh` (its wait shortened) against a pipe
+    /// that `feed` writes to, as the Mac would. Returns the exit code (the
+    /// agent path ends in 127, since the agent binary does not exist) and what
+    /// the script said on stderr.
+    #[cfg(unix)]
+    fn drive_mac_signin(
+        wait_secs: u32,
+        feed: impl FnOnce(std::path::PathBuf, std::path::PathBuf) + Send + 'static,
+    ) -> (Option<i32>, String) {
+        let mut t = scrub_tools();
+        t.login_path = "/bin:/usr/bin".into();
+        let script = start_script(&t, SID, "claude", &[], false, SignIn::MacToken)
+            .unwrap()
+            .replace(
+                &format!("sleep {MAC_SIGNIN_WAIT_SECS}"),
+                &format!("sleep {wait_secs}"),
+            );
+        let home = tempfile::tempdir().unwrap();
+        let session = home.path().join(".waylode-runner/sessions").join(SID);
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::create_dir_all(home.path().join(".waylode-runner/worktrees").join(SID)).unwrap();
+        let pipe = session.join(wire::TOKEN_PIPE);
+        assert!(Command::new("/usr/bin/mkfifo")
+            .arg(&pipe)
+            .status_locked()
+            .unwrap()
+            .success());
+        std::fs::write(home.path().join("start.sh"), &script).unwrap();
+        let mut child = Command::new("/bin/sh")
+            .arg(home.path().join("start.sh"))
+            .env("HOME", home.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn_locked()
+            .unwrap();
+        let writer = std::thread::spawn(move || feed(pipe, session));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("start.sh did not end");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        writer.join().unwrap();
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+        (status.code(), said)
+    }
+
+    /// A line cut short is never exported. The script holds the pipe's write end
+    /// itself (`exec 3<>`), so `read` never sees EOF: the watchdog's newline or
+    /// the Mac's abort newline completes the half line and `read` succeeds.
+    /// The script must refuse on the timeout mark whatever was read.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_line_completed_by_the_watchdog_is_never_exported() {
+        let long = "a".repeat(40);
+        let (code, said) = drive_mac_signin(1, move |pipe, _| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            // No newline: the writer died mid-line (the pipe stays open on
+            // the script's own descriptor).
+            file.write_all(long.as_bytes()).unwrap();
+            drop(file);
+        });
+        assert_eq!(
+            code,
+            Some(1),
+            "the agent was started on a half line: {said}"
+        );
+        assert!(said.contains("no answer from your Mac"), "{said}");
+    }
+
+    /// The same half line completed by the Mac's abort: the abort command
+    /// creates the abort mark before its empty line, and the script refuses on
+    /// the mark even though the half line is long enough to look like a token.
+    #[cfg(unix)]
+    #[test]
+    fn a_half_line_completed_by_the_macs_abort_is_never_exported() {
+        let long = "a".repeat(40);
+        let (code, said) = drive_mac_signin(10, move |pipe, session| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            file.write_all(long.as_bytes()).unwrap();
+            // What `RunnerService::abort_command` does, in its order.
+            std::fs::write(session.join(wire::TOKEN_ABORT_MARK), b"").unwrap();
+            file.write_all(b"\n").unwrap();
+        });
+        assert_eq!(
+            code,
+            Some(1),
+            "the agent was started on a half line: {said}"
+        );
+        assert!(said.contains("reported it could not"), "{said}");
+    }
+
+    /// A line shorter than a setup token can be is refused, mark or not.
+    #[cfg(unix)]
+    #[test]
+    fn a_line_below_the_token_length_floor_is_never_exported() {
+        let (code, said) = drive_mac_signin(10, |pipe, _| {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new().write(true).open(pipe).unwrap();
+            file.write_all(b"abc\n").unwrap();
+        });
+        assert_eq!(
+            code,
+            Some(1),
+            "the agent was started on a short value: {said}"
+        );
+    }
+
+    /// The Mac's failed delivery leaves the abort mark before it writes.
+    #[test]
+    fn the_macs_abort_command_marks_before_it_writes() {
+        let command = crate::runner::service::RunnerService::abort_command(SID).unwrap();
+        let mark = command.find(wire::TOKEN_ABORT_MARK).expect("mark named");
+        let echo = command.find("echo").expect("echo");
+        assert!(mark < echo, "{command}");
+    }
+
+    /// The Mac's token is given to Claude Code with its subprocess scrub asked
+    /// for (one layer, not shown to remove this variable yet); the host's own
+    /// login is not.
     #[test]
     fn the_mac_token_start_turns_on_claude_codes_subprocess_scrub() {
         let mac = start_script(&scrub_tools(), SID, "claude", &[], true, SignIn::MacToken).unwrap();

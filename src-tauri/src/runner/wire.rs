@@ -42,6 +42,10 @@ pub const WORKTREES_DIR: &str = "worktrees";
 pub const TOKEN_PIPE: &str = "token.pipe";
 /// Empty marker `start.sh`'s watchdog creates when the wait for the Mac ran out.
 pub const TOKEN_TIMEOUT_MARK: &str = "token.timeout";
+/// Empty marker the Mac's abort command creates before it writes its empty
+/// line, so `start.sh` can tell a failed delivery from a token without trusting
+/// what was read.
+pub const TOKEN_ABORT_MARK: &str = "token.abort";
 
 /// Refs in a mirror that hold what a session was started from:
 /// `refs/…/in/<sid>/fetched/*` and `refs/…/in/<sid>/tip`.
@@ -221,6 +225,7 @@ mod tests {
         assert_eq!(WORKTREES_DIR, "worktrees");
         assert_eq!(TOKEN_PIPE, "token.pipe");
         assert_eq!(TOKEN_TIMEOUT_MARK, "token.timeout");
+        assert_eq!(TOKEN_ABORT_MARK, "token.abort");
         assert_eq!(REFS_IN, "refs/waylode/in/");
         assert_eq!(REFS_OUT, "refs/waylode/out/");
         assert_eq!(SESSION_BRANCH_PREFIX, "waylode/");

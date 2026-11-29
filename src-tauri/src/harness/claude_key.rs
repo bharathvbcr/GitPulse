@@ -48,7 +48,7 @@ const SETUP_TOKEN_SERVICE: &str = "dev.vbcr.waylode.claude-setup-token";
 const SETUP_TOKEN_ACCOUNT: &str = "remote-hosts";
 /// The variable Claude Code reads that token from.
 pub(crate) const SETUP_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
-const MIN_TOKEN_LEN: usize = 20;
+pub(crate) const MIN_TOKEN_LEN: usize = 20;
 const MAX_TOKEN_LEN: usize = 512;
 
 /// One secret kept in the login Keychain: which account it is under, what it

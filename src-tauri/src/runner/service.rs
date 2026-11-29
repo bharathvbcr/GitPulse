@@ -2489,6 +2489,21 @@ impl RunnerService {
         ))
     }
 
+    /// The remote command of the Mac's abort: it creates the abort mark, then
+    /// writes an empty line, so `start.sh` refuses whatever it read.
+    pub(crate) fn abort_command(sid: &str) -> Result<String, RunnerRefusal> {
+        if !is_session_id(sid) {
+            return Err(refuse(Code::UnknownSession, "That is not a session id."));
+        }
+        let dir = wire::session_dir(sid);
+        let pipe = format!("{dir}/{}", wire::TOKEN_PIPE);
+        let mark = format!("{dir}/{}", wire::TOKEN_ABORT_MARK);
+        Ok(format!(
+            "/bin/sh -c {}",
+            sh_quote(&format!("[ -p {pipe} ] && : > {mark} && echo > {pipe}"))?
+        ))
+    }
+
     /// Makes the pipe `start.sh` reads the token from, in the session's private folder.
     fn make_token_pipe(&self, env: &SshEnv, alias: &str, sid: &str) -> Result<(), RunnerRefusal> {
         if !is_session_id(sid) {
@@ -2536,7 +2551,7 @@ impl RunnerService {
         if sent.is_err() {
             // An empty line: `start.sh` reads nothing and exits now, rather
             // than at its own wait bound.
-            if let Ok(abort) = Self::token_pipe_command(sid, "echo")
+            if let Ok(abort) = Self::abort_command(sid)
                 .and_then(|remote| ssh::batch_argv(&env, &runner.alias, &remote))
             {
                 let _ = ssh::run(&env, &abort, None, MAC_SIGNIN_TIMEOUT, ssh::MAX_OUTPUT);

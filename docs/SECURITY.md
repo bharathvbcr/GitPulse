@@ -682,7 +682,7 @@ Turning it on is a grant and asks in a native dialog.
   unlocked, a local agent included. The saved Claude API key is stored the same way. Storage is unchanged by the
   switch.
 - **How it travels:** once, through a pipe to the agent Waylode starts on that host, never on a command line and
-  never in a file. The buffers that hold it are wiped when dropped.
+  never in a file. Waylode's own Rust buffers for it are wiped on a best-effort basis; the page, the IPC argument and the security tool's pipes are not.
 - **What it does not do:** it is not hidden from the host. Other processes running as that user, or a compromised
   host, can take it. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and
   not a guarantee), so a start is refused when the host's Claude Code is older than the version that has the scrub or
