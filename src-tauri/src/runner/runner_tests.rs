@@ -306,6 +306,12 @@ impl World {
             .collect()
     }
 
+    /// The ssh calls that ran something on a host.  (read the local
+    /// configuration) has an empty command and opens no connection.
+    fn connections(&self) -> usize {
+        self.log().iter().filter(|(_, c)| !c.is_empty()).count()
+    }
+
     fn registry(&self) -> RunnersFile {
         registry::load(Some(&self.root().join(registry::FILE_NAME))).unwrap()
     }
@@ -321,7 +327,7 @@ impl World {
         &self,
         repo: &Path,
         runner: &RunnerView,
-        spawner: &Recorder,
+        spawner: &dyn TabSpawner,
     ) -> Result<String, super::RunnerError> {
         self.service
             .start(
@@ -2026,11 +2032,11 @@ fn a_bundle_over_the_limit_is_refused_before_any_connection_in_plain_words() {
     let w = World::build_limited(ALL_ON, true, 16);
     let repo = laptop();
     let runner = w.add();
-    let before = w.log().len();
+    let before = w.connections();
     let error = w.start(repo.path(), &runner, &Recorder::new()).unwrap_err();
     assert_eq!(error.code(), Some(Code::SnapshotRefused));
     assert!(error.message().contains("MiB"), "{}", error.message());
-    assert_eq!(w.log().len(), before, "refused before any connection");
+    assert_eq!(w.connections(), before, "refused before any connection");
     assert!(
         w.runner_dir("mini").join("mirrors").read_dir().is_err(),
         "nothing was prepared on the runner"
@@ -2545,7 +2551,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
         abandoned: Mutex::new(None),
         fail_claim: AtomicBool::new(true),
     };
-    let before = w.log().len();
+    let before = w.connections();
     let err = w
         .service
         .start(
@@ -2562,7 +2568,7 @@ fn attempt_link_claims_before_send_and_abandons_on_failure() {
         )
         .unwrap_err();
     assert_eq!(err.code(), Some(Code::SnapshotRefused));
-    assert_eq!(w.log().len(), before, "claim failure opens no connection");
+    assert_eq!(w.connections(), before, "claim failure opens no connection");
     assert!(attempt_refused.abandoned.lock().unwrap().is_some());
 }
 
@@ -3427,4 +3433,219 @@ fn a_pasted_key_that_is_not_the_hosts_or_not_confirmed_pins_nothing() {
     assert!(pinned_files(&w).is_empty(), "the wrong pin was removed");
     assert!(w.registry().runners.is_empty());
     assert!(w.keyscans().is_empty());
+}
+
+// ---------------------------------------------------------------- spec 004 T-14: placement
+
+#[test]
+fn a_runner_tab_carries_the_host_it_runs_on_as_its_placement() {
+    use crate::terminal::session_identity::{Placement, Workspace};
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    let repo = laptop();
+    let runner = w.add();
+    let spawner = Recorder::new();
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+
+    let tab = spawner.last();
+    assert_eq!(tab.launcher, "claude");
+    let Placement::Ssh {
+        runner_id,
+        host_alias,
+        resolved_target_hash,
+        host_key_set,
+        remote_dir,
+        workspace,
+        tmux_session,
+        runner_session_id,
+    } = tab.placement
+    else {
+        panic!("a runner tab is not local: {:?}", tab.placement)
+    };
+    assert_eq!(runner_id, runner.id);
+    assert_eq!(host_alias, "mini");
+    assert_eq!(
+        resolved_target_hash,
+        super::ssh::resolved_target_hash(b"user fake\nhostname mini.test\nport 22\n").unwrap(),
+        "the digest of where ssh says the alias goes"
+    );
+    assert_eq!(host_key_set, [HOST_KEY_FINGERPRINT]);
+    assert_eq!(remote_dir, format!(".waylode-runner/worktrees/{sid}"));
+    assert_eq!(workspace, Workspace::Snapshot);
+    assert_eq!(tmux_session, format!("wl-{sid}"));
+    assert_eq!(runner_session_id.as_deref(), Some(sid.as_str()));
+}
+
+/// A start reads the host's identity once, before anything is sent: a host
+/// whose pinned keys cannot be read refuses the start and leaves nothing
+/// behind. A reconnect only reattaches to work already running, so it opens its
+/// tab anyway, with a placement that says the host was not checked.
+#[test]
+fn an_unreadable_host_identity_refuses_a_start_but_not_a_reconnect() {
+    use crate::terminal::session_identity::Placement;
+    let (mut w, runner) = pinned_world();
+    let repo = laptop();
+    let spawner = Recorder::new();
+    let sid = w.start(repo.path(), &runner, &spawner).unwrap();
+    w.make_live("mini", &sid);
+    // A line that is not `host type key`: ssh skips it, the digest cannot be read.
+    let mut pinned = std::fs::read_to_string(pinned_file(&w)).unwrap();
+    pinned.push_str("garbage\n");
+    std::fs::write(pinned_file(&w), pinned).unwrap();
+
+    let sent_before = w.connections();
+    let refused = w.start(repo.path(), &runner, &spawner);
+    assert!(refused.is_err(), "a start with an unreadable identity must refuse");
+    assert_eq!(
+        w.connections(),
+        sent_before,
+        "nothing reached the host before the refusal"
+    );
+
+    w.service.reconnect(&sid, &spawner).unwrap();
+    let Placement::Ssh {
+        resolved_target_hash,
+        host_key_set,
+        ..
+    } = spawner.last().placement
+    else {
+        panic!("a runner tab is not local")
+    };
+    assert!(resolved_target_hash.is_empty() && host_key_set.is_empty());
+}
+
+// ---------------------------------------------------------------- spec 004 T-17: approvals
+
+/// A runner on a host whose key is pinned, so it can be approved.
+fn pinned_world() -> (World, RunnerView) {
+    let w = World::new();
+    w.host_key("mini", HOST_KEY);
+    let runner = w.add();
+    w.asked.lock().unwrap().clear();
+    (w, runner)
+}
+
+fn pinned_file(w: &World) -> PathBuf {
+    PathBuf::from(
+        w.registry().runners[0]
+            .ssh
+            .known_hosts_file
+            .clone()
+            .expect("pinned"),
+    )
+}
+
+#[test]
+fn an_approval_is_granted_only_after_the_person_confirms_it() {
+    use super::approval::Tier;
+    let (w, runner) = pinned_world();
+    let home = w.home("mini");
+
+    w.yes.store(false, Ordering::SeqCst);
+    let declined = w
+        .service
+        .approval_grant(&runner.id, Tier::Folder, home.to_str());
+    assert_eq!(code_of(declined), Code::Declined);
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+
+    w.yes.store(true, Ordering::SeqCst);
+    let view = w
+        .service
+        .approval_grant(&runner.id, Tier::Folder, home.to_str())
+        .expect("granted");
+    let asked = w.asked();
+    assert_eq!(asked.last().unwrap().0, "Approve this folder on the host?");
+    assert!(asked.last().unwrap().1.contains(HOST_KEY_FINGERPRINT));
+    assert_eq!(view.tier, Tier::Folder);
+    assert_eq!(view.status, "valid");
+    assert_eq!(
+        std::fs::canonicalize(&view.remote_path).unwrap(),
+        std::fs::canonicalize(&home).unwrap(),
+        "the folder is recorded as the host reports it"
+    );
+    let listed = w.service.approval_list(Some(&runner.id)).unwrap();
+    assert_eq!(listed.approvals, vec![view]);
+    assert!(listed.ended.is_empty() && listed.refused == 0 && !listed.truncated);
+
+    // A folder is an absolute path.
+    assert_eq!(
+        code_of(w.service.approval_grant(&runner.id, Tier::Folder, Some("work"))),
+        Code::InvalidConfig
+    );
+    assert_eq!(
+        code_of(w.service.approval_grant("r-aaaaaaaaaaaa", Tier::Host, None)),
+        Code::UnknownRunner
+    );
+}
+
+#[test]
+fn an_approval_ends_with_a_new_host_key_a_new_target_a_revoke_or_ninety_idle_days() {
+    use super::approval::{Tier, APPROVAL_TTL_MS};
+    let (w, runner) = pinned_world();
+    let grant = |w: &World| {
+        w.service
+            .approval_grant(&runner.id, Tier::Host, None)
+            .expect("granted")
+    };
+
+    // The host key is not the pinned one any more.
+    let first = grant(&w);
+    let pins = pinned_file(&w);
+    let original = std::fs::read_to_string(&pins).unwrap();
+    std::fs::write(&pins, format!("mini.test {OTHER_HOST_KEY}\n")).unwrap();
+    let after = w.service.approval_list(None).unwrap();
+    assert!(after.approvals.is_empty());
+    assert_eq!(after.ended.len(), 1);
+    assert_eq!(after.ended[0].id, first.id);
+    assert_eq!(after.ended[0].reason, "host_key_changed");
+    // And a key that changes back does not bring it back.
+    std::fs::write(&pins, original).unwrap();
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+
+    // The alias goes somewhere else (here: through a jump host).
+    grant(&w);
+    std::fs::write(w.root().join("runners/mini/proxy"), "jump.test").unwrap();
+    let after = w.service.approval_list(None).unwrap();
+    assert!(after.approvals.is_empty());
+    assert_eq!(after.ended[0].reason, "target_changed");
+    std::fs::remove_file(w.root().join("runners/mini/proxy")).unwrap();
+
+    // Revoked.
+    let third = grant(&w);
+    w.service.approval_revoke(&third.id).unwrap();
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+
+    // Ninety days unused, by the service's own clock.
+    grant(&w);
+    w.advance(APPROVAL_TTL_MS);
+    assert_eq!(w.service.approval_list(None).unwrap().approvals.len(), 1);
+    w.advance(1);
+    let after = w.service.approval_list(None).unwrap();
+    assert!(after.approvals.is_empty());
+    assert_eq!(after.ended[0].reason, "expired");
+}
+
+#[test]
+fn approvals_whose_host_cannot_be_read_say_unverified_and_are_not_deleted() {
+    use super::approval::Tier;
+    let (w, runner) = pinned_world();
+    w.service.approval_grant(&runner.id, Tier::Host, None).unwrap();
+    // `ssh -G` cannot say where the alias goes: the machine's folder is gone.
+    std::fs::rename(w.root().join("runners/mini"), w.root().join("runners/mini.away")).unwrap();
+    let listed = w.service.approval_list(None).unwrap();
+    assert_eq!(listed.approvals.len(), 1, "an unread host does not end it");
+    assert_eq!(listed.approvals[0].status, "unverified");
+    std::fs::rename(w.root().join("runners/mini.away"), w.root().join("runners/mini")).unwrap();
+    assert_eq!(w.service.approval_list(None).unwrap().approvals[0].status, "valid");
+}
+
+#[test]
+fn removing_a_runner_takes_its_approvals_with_it() {
+    use super::approval::Tier;
+    let (w, runner) = pinned_world();
+    w.service.approval_grant(&runner.id, Tier::Host, None).unwrap();
+    w.service.remove(&runner.id).unwrap();
+    assert!(w.service.approval_list(None).unwrap().approvals.is_empty());
+    let store = super::approval::Store::at(w.root().join(super::approval::STORE_DIR));
+    assert!(store.list().unwrap().items.is_empty(), "the record itself is gone");
 }

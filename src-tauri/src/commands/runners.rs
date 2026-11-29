@@ -5,7 +5,7 @@ use crate::runner::bundle::SnapshotReview;
 use crate::runner::provision::ProvisionRequest;
 use crate::runner::service::RunnerService;
 use crate::runner::types::{
-    ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
+    ApprovalList, ApprovalView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,
     StopOutcome, TeardownOutcome,
 };
 use crate::terminal::{OutputChannel, TerminalSessions, TerminalSpawned};
@@ -43,8 +43,9 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             crate::terminal::session_ledger::SpawnHints {
                 mode: tab.mode.clone(),
                 // The tab's program is `env … ssh …`; the session is the agent
-                // the runner runs, never the program the tab happens to launch.
+                // the runner runs, and it runs on the host the tab names.
                 launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
+                placement: Some(tab.placement.clone()),
                 ..Default::default()
             },
         )
@@ -92,6 +93,49 @@ pub async fn cmd_runner_probe(runner_id: String) -> Result<RunnerProbe, IpcError
     off_thread(move || {
         RunnerService::global()
             .probe(&runner_id)
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// The approvals of one runner, or of all of them, after ending those whose host
+/// is no longer the approved one. Needs no confirmation: it only reads.
+#[tauri::command(async)]
+pub async fn cmd_runner_approval_list(
+    runner_id: Option<String>,
+) -> Result<ApprovalList, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .approval_list(runner_id.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Approves a host (`host`) or a folder on it (`folder`) after the person
+/// confirms it in a native dialog the page cannot answer. Only this command
+/// grants an approval: the MCP server, an agent, a repository file and the
+/// environment have no way to.
+#[tauri::command(async)]
+pub async fn cmd_runner_approval_grant(
+    runner_id: String,
+    tier: crate::runner::approval::Tier,
+    remote_path: Option<String>,
+) -> Result<ApprovalView, IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .approval_grant(&runner_id, tier, remote_path.as_deref())
+            .map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Takes an approval back, and the Mac sign-in with it.
+#[tauri::command(async)]
+pub async fn cmd_runner_approval_revoke(approval_id: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        RunnerService::global()
+            .approval_revoke(&approval_id)
             .map_err(CommandError::from)
     })
     .await

@@ -10,6 +10,7 @@
 use super::bundle::{
     self as local_bundle, git_out, hardened, is_hex_oid, Built, LocalBundleError, SnapshotReview,
 };
+use super::approval::{self, GrantRequest, Tier};
 use super::error::{Code, RunnerError, RunnerRefusal};
 use super::launch;
 use super::probe;
@@ -19,6 +20,7 @@ use super::registry::{
 };
 use super::ssh::{self, sh_quote, Run, SshEnv};
 use super::types::{
+    ApprovalList, ApprovalView, EndedApproval,
     CloudVmView, ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus,
     RunnerView, StopOutcome, TeardownOutcome,
 };
@@ -26,6 +28,7 @@ use super::wire::{self, is_session_id};
 use crate::desktop::confirm;
 use crate::engine::git_cli::{git_with_timeout, validate_repo};
 use crate::ipc_error::CommandError;
+use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;
@@ -38,6 +41,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 const SCRIPT_TIMEOUT: Duration = Duration::from_secs(180);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const KILL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the Mac waits for the agent's pane to open the token pipe.
 /// The most a prompt may be.
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 /// A bundle bigger than this is not sent.
@@ -87,6 +91,8 @@ pub struct TabSpec {
     pub mode: Option<String>,
     /// The runner's host alias, recorded in the session ledger.
     pub runner: String,
+    /// Where the session runs: the host, as it is pinned now.
+    pub placement: Placement,
 }
 
 /// The task attempt a session is started for (docs/remote-runners.md section 6).
@@ -241,23 +247,9 @@ fn key_values(stdout: &[u8]) -> BTreeMap<String, String> {
 
 /// `(user@host:port, host, port)` from `ssh -G`.
 fn resolved_target_parts(stdout: &[u8]) -> Result<(String, String, String), RunnerRefusal> {
-    let mut user = None;
-    let mut host = None;
-    let mut port = None;
-    for line in String::from_utf8_lossy(stdout).lines() {
-        let Some((key, value)) = line.split_once(' ') else {
-            continue;
-        };
-        let slot = match key {
-            "user" => &mut user,
-            "hostname" => &mut host,
-            "port" => &mut port,
-            _ => continue,
-        };
-        if slot.is_none() {
-            *slot = Some(plain(value.trim(), 100));
-        }
-    }
+    let values = ssh::config_values(stdout);
+    let pick = |key: &str| values.get(key).map(|value| plain(value, 100));
+    let (user, host, port) = (pick("user"), pick("hostname"), pick("port"));
     match (user, host, port) {
         (Some(user), Some(host), Some(port)) if !host.is_empty() => {
             Ok((format!("{user}@{host}:{port}"), host, port))
@@ -753,7 +745,14 @@ impl RunnerService {
     pub fn list(&self) -> Result<Vec<RunnerView>, RunnerError> {
         self.gate_features(false)?;
         let file = self.load()?;
-        Ok(file.runners.iter().map(Self::view).collect())
+        Ok(file
+            .runners
+            .iter()
+            .map(|runner| {
+                let view = Self::view(runner);
+                view
+            })
+            .collect())
     }
 
     fn view(runner: &Runner) -> RunnerView {
@@ -1371,6 +1370,7 @@ impl RunnerService {
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
+        self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
         }
@@ -1818,6 +1818,7 @@ impl RunnerService {
             let removed = file.runners.remove(pos);
             Ok((removed.ssh.known_hosts_file, removed.ssh.config_file))
         })?;
+        self.forget_approvals(runner_id);
         if let Some(path) = known_hosts_to_clean {
             self.remove_owned_known_hosts(&path);
         }
@@ -1866,6 +1867,7 @@ impl RunnerService {
         tools: &Tools,
         session: &Session,
         tab: TabKind,
+        current: Option<&approval::Current>,
     ) -> Result<TabSpec, RunnerRefusal> {
         let env = self.env_for(runner);
         let remote = match tab {
@@ -1881,6 +1883,34 @@ impl RunnerService {
         }
         args.push(env.ssh.to_string_lossy().into_owned());
         args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
+        // Where the session runs: the host as it is pinned and resolved now, so
+        // an identity minted for this tab says which host it was, not which
+        // alias it was reached by.
+        // `None` is only for a reconnect that could not read it: the tab still
+        // opens (the person is reattaching to work already running), with a
+        // placement that says it was not checked (an empty digest and key set).
+        let (resolved_target_hash, host_key_set) = match current {
+            Some(current) => (
+                current.resolved_target_hash.clone(),
+                current.host_key_set.clone(),
+            ),
+            None => (String::new(), Vec::new()),
+        };
+        let placement = Placement::Ssh {
+            runner_id: runner.id.clone(),
+            host_alias: runner.alias.clone(),
+            resolved_target_hash,
+            host_key_set,
+            remote_dir: format!(
+                "{}/{}/{}",
+                wire::RUNNER_DIR,
+                wire::WORKTREES_DIR,
+                session.id
+            ),
+            workspace: Workspace::Snapshot,
+            tmux_session: wire::tmux_session(&session.id),
+            runner_session_id: Some(session.id.clone()),
+        };
         Ok(TabSpec {
             repo_path: session.repo_path.clone(),
             program: "/usr/bin/env".into(),
@@ -1888,7 +1918,238 @@ impl RunnerService {
             launcher: session.launcher.clone(),
             mode: session.mode.clone(),
             runner: runner.alias.clone(),
+            placement,
         })
+    }
+
+    /// What the host is right now: the digest of where `ssh -G` says its alias
+    /// goes, and the host keys pinned for it. Reads local configuration only,
+    /// and connects to nothing. The folder is not read (`remote` is `None`).
+    pub(crate) fn current_identity(&self, runner: &Runner) -> Result<approval::Current, RunnerRefusal> {
+        let env = self.env_for(runner);
+        let config = ssh::run(
+            &env,
+            &ssh::config_argv(&env, &runner.alias)?,
+            None,
+            CONFIG_TIMEOUT,
+            ssh::MAX_OUTPUT,
+        )?
+        .check("Reading the ssh configuration")?;
+        let resolved_target_hash = ssh::resolved_target_hash(&config.stdout)?;
+        let host_key_set = match &runner.ssh.known_hosts_file {
+            Some(path) => super::hostkey::pinned_fingerprints(Path::new(path))?,
+            None => Vec::new(),
+        };
+        Ok(approval::Current {
+            host_key_set,
+            resolved_target_hash,
+            remote: None,
+        })
+    }
+
+    /// What the host says a folder is (its canonical path, inode and birth
+    /// time). `None` for the login's home folder.
+    fn read_folder(
+        &self,
+        runner: &Runner,
+        path: Option<&str>,
+    ) -> Result<approval::RemoteStat, RunnerRefusal> {
+        let env = self.env_for(runner);
+        let run = self.run_script(
+            &env,
+            &runner.alias,
+            "Reading the folder's identity",
+            FOLDER_IDENTITY,
+            &[path.unwrap_or("-")],
+            CONFIG_TIMEOUT,
+        )?;
+        let values = key_values(&run.stdout);
+        let reply = || refuse(Code::RemoteFailed, "The host did not say what that folder is.");
+        let path = values.get("path").filter(|p| p.starts_with('/')).ok_or_else(reply)?;
+        let inode = values
+            .get("inode")
+            .and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(reply)?;
+        // Seconds, when the host knows them (0 or nothing means it does not).
+        let birth_ns = values
+            .get("birth")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| seconds.checked_mul(1_000_000_000));
+        Ok(approval::RemoteStat {
+            path: path.clone(),
+            inode,
+            birth_ns,
+        })
+    }
+
+    // ------------------------------------------------------------ approvals
+
+    /// The approvals kept on this Mac, beside `runners.json`.
+    fn approvals(&self) -> Result<approval::Store, RunnerRefusal> {
+        approval::Store::beside(self.deps().state_path.as_deref())
+            .map_err(|e| refuse(Code::InvalidConfig, e.message()))
+    }
+
+    /// Ends every approval of a runner that is gone. A record left behind could
+    /// not be matched (a runner's id is never reused), so a failure is logged and
+    /// does not stop the removal.
+    fn forget_approvals(&self, runner_id: &str) {
+        let forgotten = self
+            .approvals()
+            .map_err(|refusal| refusal.message)
+            .and_then(|store| {
+                store
+                    .revoke_runner(runner_id)
+                    .map_err(|error| error.message().to_owned())
+            });
+        if let Err(message) = forgotten {
+            log::warn!(target: "runner", "the approvals of the removed runner {runner_id} were not deleted: {message}");
+        }
+    }
+
+    fn approval_refusal(error: approval::ApprovalError) -> RunnerError {
+        match error {
+            approval::ApprovalError::Declined(message) => refuse(Code::Declined, message).into(),
+            approval::ApprovalError::Refused(message) => {
+                refuse(Code::InvalidConfig, message).into()
+            }
+        }
+    }
+
+    fn approval_view(
+        runner: &Runner,
+        record: &approval::RemoteApproval,
+        status: &str,
+    ) -> ApprovalView {
+        ApprovalView {
+            id: record.id(),
+            runner_id: record.runner_id.clone(),
+            runner_label: runner.label.clone(),
+            tier: record.tier,
+            remote_path: record.remote_path.clone(),
+            granted_at: iso(record.granted_at),
+            last_used_at: iso(record.last_used_at),
+            expires_at: iso(record.last_used_at.saturating_add(approval::APPROVAL_TTL_MS)),
+            status: status.to_string(),
+        }
+    }
+
+    /// The approvals of one runner, or of all of them. A runner whose host
+    /// cannot be read just now keeps its approvals and says `unverified`: a
+    /// check that could not run is never reported as one that passed. A host
+    /// that is no longer the approved one has its approvals ended and named in
+    /// `ended`.
+    pub fn approval_list(&self, runner_id: Option<&str>) -> Result<ApprovalList, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let store = self.approvals()?;
+        let now = self.now_ms();
+        let mut list = ApprovalList {
+            approvals: Vec::new(),
+            ended: Vec::new(),
+            refused: 0,
+            truncated: false,
+        };
+        let all = store.list().map_err(Self::approval_refusal)?;
+        list.refused = all.refused;
+        list.truncated = all.truncated;
+        for runner in file
+            .runners
+            .iter()
+            .filter(|r| runner_id.is_none_or(|id| id == r.id))
+        {
+            let records: Vec<_> = all
+                .items
+                .iter()
+                .filter(|record| record.runner_id == runner.id)
+                .collect();
+            if records.is_empty() {
+                continue;
+            }
+            let current = self.current_identity(runner).ok();
+            let ended = match &current {
+                Some(current) => store
+                    .sweep(&runner.id, now, current)
+                    .map_err(Self::approval_refusal)?,
+                None => Vec::new(),
+            };
+            for (record, verdict) in &ended {
+                list.ended.push(EndedApproval {
+                    id: record.id(),
+                    runner_id: record.runner_id.clone(),
+                    remote_path: record.remote_path.clone(),
+                    reason: match verdict {
+                        approval::Verdict::Expired => "expired",
+                        approval::Verdict::HostKeyChanged => "host_key_changed",
+                        _ => "target_changed",
+                    }
+                    .to_string(),
+                });
+            }
+            let status = if current.is_some() { "valid" } else { "unverified" };
+            for record in records {
+                if ended.iter().any(|(gone, _)| gone.id() == record.id()) {
+                    continue;
+                }
+                list.approvals
+                    .push(Self::approval_view(runner, record, status));
+            }
+        }
+        Ok(list)
+    }
+
+    /// Approves a host (`Tier::Host`, plain shells) or one folder on it
+    /// (`Tier::Folder`, agents in inspect, ask and edit modes) after the person
+    /// confirms it in a native dialog. Reads the host's keys and address from
+    /// local configuration and the folder from the host, and refuses when either
+    /// cannot be read, so the approval can be checked later.
+    pub fn approval_grant(
+        &self,
+        runner_id: &str,
+        tier: Tier,
+        remote_path: Option<&str>,
+    ) -> Result<ApprovalView, RunnerError> {
+        self.gate(false)?;
+        let file = self.load()?;
+        let runner = Self::runner_in(&file, runner_id)?;
+        let folder = match (tier, remote_path.map(str::trim)) {
+            (Tier::Host, _) => None,
+            (Tier::Folder, Some(path)) if path.starts_with('/') && !path.is_empty() => Some(path),
+            (Tier::Folder, _) => {
+                return Err(refuse(
+                    Code::InvalidConfig,
+                    "A folder approval names an absolute folder on the host.",
+                )
+                .into())
+            }
+        };
+        let mut current = self.current_identity(runner)?;
+        current.remote = Some(self.read_folder(runner, folder)?);
+        let display = format!("{} ({})", plain(&runner.label, 80), plain(&runner.alias, 80));
+        let record = self
+            .approvals()?
+            .grant_confirmed(
+                &GrantRequest {
+                    runner_id: &runner.id,
+                    display: &display,
+                    tier,
+                },
+                &current,
+                self.now_ms(),
+                &*self.deps().confirm,
+            )
+            .map_err(Self::approval_refusal)?;
+        Ok(Self::approval_view(runner, &record, "valid"))
+    }
+
+    /// Takes an approval back. It turns the Mac sign-in off with it.
+    pub fn approval_revoke(&self, approval_id: &str) -> Result<(), RunnerError> {
+        self.gate(false)?;
+        self.approvals()?
+            .revoke(approval_id)
+            .map(|_| ())
+            .map_err(Self::approval_refusal)
     }
 
     /// Deletes the hidden snapshot refs (`refs/gitpulse/runner/<runner>/<sid>`)
@@ -2030,7 +2291,9 @@ impl RunnerService {
             )
             .into());
         }
-
+        // The Mac's sign-in, when this host is opted in. Settled before anything
+        // is built or sent: a host that is set to use it and has no token to
+        // give it is refused here, with nothing left on the runner.
         let head = git_out(&repo, &["rev-parse", "--verify", "HEAD^{commit}"])
             .map_err(|_| refuse(Code::SnapshotRefused, "This repository has no commits yet."))?
             .trim()
@@ -2102,6 +2365,19 @@ impl RunnerService {
             active_since: None,
             missed: 0,
             last_missed_at: None,
+        };
+        // The host as it is now, read once and before anything is sent (the
+        // snapshot was already checked, so a refused send still opens nothing):
+        // the session's placement uses this one reading, and a host that
+        // cannot be read refuses the start here with nothing left on the runner.
+        let current = match self.current_identity(&runner) {
+            Ok(current) => current,
+            Err(refusal) => {
+                if let Err(cleanup) = git_out(&repo, &["update-ref", "-d", &hidden]) {
+                    log::warn!(target: "runner", "could not remove the snapshot ref {hidden}: {}", cleanup.into_message());
+                }
+                return Err(refusal.into());
+            }
         };
         // No look at the runner counts against this session while it starts.
         let _starting = InFlight::enter(&self.shared.starting, &sid);
@@ -2200,7 +2476,7 @@ impl RunnerService {
             return Err(error.into());
         }
 
-        let tab = self.tab_for(&runner, &tools, &session, TabKind::First)?;
+        let tab = self.tab_for(&runner, &tools, &session, TabKind::First, Some(&current))?;
         let terminal = spawner.spawn(&tab).map_err(|error| {
             RunnerError::Refused(refuse(
                 Code::RemoteFailed,
@@ -2606,7 +2882,14 @@ impl RunnerService {
         }
         // `attach-session`, not the first tab's `new-session -A`: it cannot
         // create a session, so it cannot run the agent (or send its prompt) again.
-        let tab = self.tab_for(&runner, &tools, &session, TabKind::Later)?;
+        let current = match self.current_identity(&runner) {
+            Ok(current) => Some(current),
+            Err(error) => {
+                log::warn!(target: "runner", "reconnecting without a fresh host identity: {}", error.message);
+                None
+            }
+        };
+        let tab = self.tab_for(&runner, &tools, &session, TabKind::Later, current.as_ref())?;
         let terminal = spawner.spawn(&tab)?;
         Ok(terminal)
     }
@@ -3067,6 +3350,7 @@ const KILL_SWITCH_SUBSYSTEM: &str = "runner kill switch";
 
 const ENSURE_MIRROR: &str = include_str!("scripts/ensure_mirror.v1.sh");
 const PREPARE: &str = include_str!("scripts/prepare.v1.sh");
+const FOLDER_IDENTITY: &str = include_str!("scripts/folder_identity.v1.sh");
 const COLLECT: &str = include_str!("scripts/collect.v1.sh");
 const CLEANUP: &str = include_str!("scripts/cleanup.v1.sh");
 

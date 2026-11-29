@@ -177,3 +177,46 @@ pub struct TickReport {
 
 /// Result of bringing remote runner work back into a local quarantine ref.
 pub type RunnerBringBackReview = SnapshotReview;
+
+/// One approval of a host or folder, as the list shows it (`cmd_runner_approval_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalView {
+    /// Names the record in `cmd_runner_approval_revoke`.
+    pub id: String,
+    pub runner_id: String,
+    pub runner_label: String,
+    /// `host` (plain shells) or `folder` (agents in `remote_path`).
+    pub tier: super::approval::Tier,
+    pub remote_path: String,
+    /// RFC 3339.
+    pub granted_at: String,
+    /// RFC 3339.
+    pub last_used_at: String,
+    /// RFC 3339: when it ends if it is not used again.
+    pub expires_at: String,
+    /// `valid`, or `unverified` when the host's key and address could not be
+    /// read just now, so nothing says the approval still holds.
+    pub status: String,
+}
+
+/// An approval that was deleted because the host it named is no longer that host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndedApproval {
+    pub id: String,
+    pub runner_id: String,
+    pub remote_path: String,
+    /// `expired`, `host_key_changed` or `target_changed`.
+    pub reason: String,
+}
+
+/// `cmd_runner_approval_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalList {
+    pub approvals: Vec<ApprovalView>,
+    /// Approvals this call ended because the host changed or they expired.
+    pub ended: Vec<EndedApproval>,
+    /// Entries in the approvals folder that were not usable records.
+    pub refused: usize,
+    /// More approvals than are read at once: this is not all of them.
+    pub truncated: bool,
+}

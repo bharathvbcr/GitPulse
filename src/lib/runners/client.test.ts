@@ -15,12 +15,15 @@ import {
   getCloudVmsConfig,
   getProvisionStatus,
   getRunnerStatus,
+  grantRunnerApproval,
   isValidHostPublicKeyFormat,
+  listRunnerApprovals,
   listRunnerSessions,
   listRunners,
   probeRunner,
   reconnectRunnerSession,
   removeRunner,
+  revokeRunnerApproval,
   saveCloudVmsConfig,
   setProvisionBudget,
   startRunnerSession,
@@ -176,5 +179,29 @@ describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
     };
     await saveCloudVmsConfig(config);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_save_cloud_vms_config", { config });
+  });
+  it("approves hosts and folders with the exact Rust param names", async () => {
+    invokeMock.mockResolvedValue({});
+    await listRunnerApprovals();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_list", { runnerId: null });
+    await listRunnerApprovals("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_list", { runnerId: "r-1" });
+
+    // A folder names its path; a host never does, whatever was passed.
+    await grantRunnerApproval("r-1", "folder", " /home/dev/work ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_grant", {
+      runnerId: "r-1",
+      tier: "folder",
+      remotePath: "/home/dev/work",
+    });
+    await grantRunnerApproval("r-1", "host", "/ignored");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_grant", {
+      runnerId: "r-1",
+      tier: "host",
+      remotePath: null,
+    });
+
+    await revokeRunnerApproval("abc");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_revoke", { approvalId: "abc" });
   });
 });

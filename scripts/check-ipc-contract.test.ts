@@ -375,8 +375,10 @@ describe("annotated but unregistered commands", () => {
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
     // terminal children). 371 with cmd_mavi_summarize. 379 with the folder/path
     // target commands (cmd_resolve_path_target, cmd_list_folder_files,
-    // cmd_get_folder_file_blob) added on top of 376.
-    expect(found.size).toBe(379);
+    // cmd_get_folder_file_blob) added on top of 376. The crate had 419
+    // annotated commands before the three remote-host approval commands
+    // (cmd_runner_approval_list/grant/revoke), which make 422.
+    expect(found.size).toBe(422);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

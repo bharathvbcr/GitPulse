@@ -239,6 +239,68 @@ export function removeRunner(runnerId: string): Promise<void> {
   return invoke<void>("cmd_runner_remove", { runnerId });
 }
 
+/** What an approval lets Waylode start on the host. */
+export type ApprovalTier = "host" | "folder";
+
+/** One approval of a host or folder. Kept on this Mac only. */
+export interface ApprovalView {
+  /** Names the approval in revoke and in the Mac sign-in switch. */
+  id: string;
+  runner_id: string;
+  runner_label: string;
+  tier: ApprovalTier;
+  remote_path: string;
+  granted_at: string;
+  last_used_at: string;
+  /** When it ends if it is not used again (90 days after the last use). */
+  expires_at: string;
+  /** `valid`, or `unverified` when the host could not be read just now. */
+  status: "valid" | "unverified";
+}
+
+/** An approval that ended because the host changed or it was not used for 90 days. */
+export interface EndedApproval {
+  id: string;
+  runner_id: string;
+  remote_path: string;
+  reason: "expired" | "host_key_changed" | "target_changed";
+}
+
+export interface ApprovalList {
+  approvals: ApprovalView[];
+  ended: EndedApproval[];
+  /** Entries in the approvals folder that were not usable records. */
+  refused: number;
+  /** More approvals than are read at once: this is not all of them. */
+  truncated: boolean;
+}
+
+/** The approvals of one runner, or of every runner. */
+export function listRunnerApprovals(runnerId?: string | null): Promise<ApprovalList> {
+  return invoke<ApprovalList>("cmd_runner_approval_list", { runnerId: runnerId ?? null });
+}
+
+/**
+ * Approves a host (`host`) or one folder on it (`folder`, an absolute path).
+ * The Mac asks the person in a native dialog; this resolves only when they say yes.
+ */
+export function grantRunnerApproval(
+  runnerId: string,
+  tier: ApprovalTier,
+  remotePath?: string | null,
+): Promise<ApprovalView> {
+  return invoke<ApprovalView>("cmd_runner_approval_grant", {
+    runnerId,
+    tier,
+    remotePath: tier === "folder" && remotePath?.trim() ? remotePath.trim() : null,
+  });
+}
+
+/** Takes an approval back. */
+export function revokeRunnerApproval(approvalId: string): Promise<void> {
+  return invoke<void>("cmd_runner_approval_revoke", { approvalId });
+}
+
 export async function startRunnerSession(params: {
   repoPath: string;
   runnerId: string;

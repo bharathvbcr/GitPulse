@@ -79,6 +79,45 @@ pub fn fingerprint(key_b64: &str) -> Result<String, RunnerRefusal> {
     ))
 }
 
+/// The most a pinned `known_hosts` file may be. Waylode writes one line per pin.
+const MAX_PINNED_FILE_BYTES: u64 = 64 * 1024;
+
+/// The fingerprints a runner's pinned `known_hosts` file accepts, sorted and
+/// without repeats: one `SHA256:` per pinned host key, and one for the key of a
+/// `@cert-authority` pin. It is the host-key set an approval is bound to, so a
+/// file that cannot be read in full is an error, never a shorter set.
+pub fn pinned_fingerprints(path: &Path) -> Result<Vec<String>, RunnerRefusal> {
+    let unreadable = |why: &str| {
+        RunnerRefusal::new(
+            Code::HostKeyUnknown,
+            format!("The pinned host keys could not be read: {why}."),
+        )
+    };
+    let text = crate::repository_trust::bounded_text(path, MAX_PINNED_FILE_BYTES)
+        .map_err(|error| unreadable(error.message()))?;
+    let mut set = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut words = line.split_whitespace();
+        let first = words.next().unwrap_or_default();
+        // `@revoked` names a key that is refused, not one that is pinned.
+        let host = match first {
+            "@cert-authority" => words.next(),
+            "@revoked" => continue,
+            _ => Some(first),
+        };
+        let (Some(_host), Some(_key_type), Some(key_b64)) = (host, words.next(), words.next())
+        else {
+            return Err(unreadable("a line is not `host type key`"));
+        };
+        set.insert(fingerprint(key_b64)?);
+    }
+    Ok(set.into_iter().collect())
+}
+
 /// A host or port safe to hand to a child as an argument: no leading `-`, and
 /// only what a hostname, an address or a port is made of.
 fn argument_safe(text: &str) -> bool {
@@ -742,5 +781,59 @@ mod tests {
     fn a_scan_refusal_tells_the_person_to_paste_the_key() {
         let why = scan_refusal(b"user u\nproxyjump bastion\n").unwrap();
         assert!(why.contains("Paste its public key"), "{why}");
+    }
+}
+
+#[cfg(test)]
+mod pinned_fingerprint_tests {
+    use super::*;
+
+    /// Not real keys: a well-formed `ssh-ed25519` blob around 32 filler bytes.
+    fn key(fill: u8) -> String {
+        let mut blob = vec![0, 0, 0, 11];
+        blob.extend_from_slice(b"ssh-ed25519");
+        blob.extend_from_slice(&[0, 0, 0, 32]);
+        blob.extend_from_slice(&[fill; 32]);
+        STANDARD.encode(blob)
+    }
+
+    fn pins(text: &str) -> Result<Vec<String>, RunnerRefusal> {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, text).unwrap();
+        pinned_fingerprints(&path)
+    }
+
+    #[test]
+    fn pins_are_read_as_a_sorted_set_of_fingerprints() {
+        let (key_a, key_b) = (key(1), key(2));
+        let a = fingerprint(&key_a).unwrap();
+        let b = fingerprint(&key_b).unwrap();
+        let set = pins(&format!(
+            "# a comment\n\nmini ssh-ed25519 {key_b}\n[mini.test]:22 ssh-ed25519 {key_a}\nmini ssh-ed25519 {key_a}\n"
+        ))
+        .unwrap();
+        let mut expected = vec![a.clone(), b];
+        expected.sort();
+        assert_eq!(set, expected, "sorted, and a repeated key counts once");
+        assert!(a.starts_with("SHA256:"));
+    }
+
+    #[test]
+    fn a_ca_pin_contributes_its_key_and_a_revoked_key_nothing() {
+        let (key_a, key_b) = (key(1), key(2));
+        let ca = pins(&format!("@cert-authority mini ssh-ed25519 {key_a}\n")).unwrap();
+        assert_eq!(ca, vec![fingerprint(&key_a).unwrap()]);
+        let revoked = pins(&format!("@revoked mini ssh-ed25519 {key_b}\n")).unwrap();
+        assert!(revoked.is_empty());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_in_full_is_an_error_never_a_shorter_set() {
+        assert!(pins("mini ssh-ed25519\n").is_err(), "a short line");
+        assert!(pins("mini ssh-ed25519 not*base64\n").is_err(), "a bad key");
+        assert!(pinned_fingerprints(Path::new("/nonexistent/known_hosts")).is_err());
+        let big = "# x\n".repeat(20_000);
+        assert!(pins(&big).is_err(), "past the bound");
     }
 }

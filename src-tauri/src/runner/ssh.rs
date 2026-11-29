@@ -539,6 +539,62 @@ pub fn stderr_tail(stderr: &[u8]) -> String {
     dc_redact::redact_secrets(clean.trim())
 }
 
+/// What `ssh -G` printed: the first value of each option. `ssh -G` prints one
+/// lower-case `key value` line per option, so a repeat is not expected, and the
+/// first one wins when there is one.
+pub fn config_values(stdout: &[u8]) -> std::collections::BTreeMap<String, String> {
+    let mut values = std::collections::BTreeMap::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        values
+            .entry(key.to_string())
+            .or_insert_with(|| value.trim().to_string());
+    }
+    values
+}
+
+/// The `ssh -G` options a target is bound to: where the connection goes and how
+/// it gets there. An approval is tied to these, not to the alias, so an alias
+/// that is edited to point elsewhere stops being the host that was approved.
+const TARGET_OPTIONS: [&str; 6] = [
+    "hostname",
+    "port",
+    "user",
+    "proxyjump",
+    "proxycommand",
+    "hostkeyalias",
+];
+
+/// The one owner of the digest that says "this is the same place". Hex SHA-256
+/// of the [`TARGET_OPTIONS`] as `ssh -G` resolved them, with the options that
+/// are not set written as empty so that setting one changes the digest.
+///
+/// A host that does not name its `hostname` is refused: nothing was resolved.
+pub fn resolved_target_hash(config_stdout: &[u8]) -> Result<String, RunnerRefusal> {
+    use sha2::{Digest, Sha256};
+    let values = config_values(config_stdout);
+    if values.get("hostname").is_none_or(|host| host.is_empty()) {
+        return Err(RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            "ssh could not say where that alias goes.",
+        ));
+    }
+    let mut text = String::from("waylode-target-v1\n");
+    for option in TARGET_OPTIONS {
+        let value = values.get(option).map_or("", String::as_str);
+        text.push_str(option);
+        text.push('=');
+        text.push_str(value);
+        text.push('\n');
+    }
+    Ok(Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1075,5 +1131,45 @@ mod tests {
         for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
             assert!(attach_command("/opt/tmux", bad_sid).is_err(), "{bad_sid:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod target_hash_tests {
+    use super::*;
+
+    const GOOD: &[u8] = b"user fake\nhostname mini.test\nport 22\nidentityfile ~/.ssh/id_ed25519\n";
+
+    fn hash(text: &str) -> String {
+        resolved_target_hash(text.as_bytes()).expect("a hash")
+    }
+
+    #[test]
+    fn the_hash_covers_where_the_connection_goes_and_nothing_else() {
+        let base = hash("user fake\nhostname mini.test\nport 22\n");
+        assert_eq!(base.len(), 64, "a hex SHA-256");
+        assert_eq!(base, resolved_target_hash(GOOD).unwrap(), "other options are not part of it");
+        assert_eq!(
+            base,
+            hash("port 22\nidentityfile /x\nhostname mini.test\nuser fake\n"),
+            "nor is the order they were printed in"
+        );
+        for changed in [
+            "user other\nhostname mini.test\nport 22\n",
+            "user fake\nhostname elsewhere.test\nport 22\n",
+            "user fake\nhostname mini.test\nport 2222\n",
+            "user fake\nhostname mini.test\nport 22\nproxyjump jump.test\n",
+            "user fake\nhostname mini.test\nport 22\nproxycommand nc %h %p\n",
+            "user fake\nhostname mini.test\nport 22\nhostkeyalias other\n",
+        ] {
+            assert_ne!(hash(changed), base, "{changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_target_that_names_no_host_is_refused() {
+        assert!(resolved_target_hash(b"user fake\nport 22\n").is_err());
+        assert!(resolved_target_hash(b"").is_err());
+        assert!(resolved_target_hash(b"hostname \nport 22\n").is_err());
     }
 }

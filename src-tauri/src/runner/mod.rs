@@ -5,6 +5,7 @@
 //! Uses strict OpenSSH host-key verification and pins Waylode-owned
 //! `known_hosts` files.
 
+pub mod approval;
 pub(crate) mod bundle;
 pub mod cloud;
 pub mod error;
@@ -30,6 +31,6 @@ pub use provision::BudgetCapConfig;
 pub use registry::{Origin, Runner, Session, SessionState, SshRef};
 pub use service::{start_tick, AddPins, AttemptLink, RunnerService, StartRequest, TabSpec};
 pub use types::{
-    CheckStatus, CloudVmView, ProbeCheck, ProvisionBudgetView, RunnerProbe, RunnerSession,
+    ApprovalList, ApprovalView, CheckStatus, EndedApproval, CloudVmView, ProbeCheck, ProvisionBudgetView, RunnerProbe, RunnerSession,
     RunnerStarted, RunnerStatus, RunnerView, StopOutcome, TeardownOutcome, TickReport,
 };
