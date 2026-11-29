@@ -573,6 +573,7 @@ mod tests {
         session::MaviEntry {
             seq,
             line: value.to_string(),
+            at_ms: 0,
         }
     }
 

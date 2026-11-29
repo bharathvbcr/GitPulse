@@ -25,6 +25,7 @@
 //! make every "what this turn changed" answer a mix of both. A second thread
 //! for the same worktree is refused until the first ends; use a worktree.
 
+pub(crate) mod alerts;
 pub mod history;
 pub mod session;
 pub mod ssh;
