@@ -7,7 +7,6 @@
   import { graphStore } from "../stores/graphStore";
   import CommitCadence from "./CommitCadence.svelte";
   import HarnessBadge from "./HarnessBadge.svelte";
-  import LanguageSegment from "./LanguageSegment.svelte";
   import {
     GitBranch,
     RefreshCw,
@@ -24,12 +23,15 @@
   import { describeWatch, watchMarker } from "../repos/watchState";
   import { RadioTower } from "@lucide/svelte";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { featureStore } from "../features/featureStore";
+  import { elementHidden } from "../features/clamp";
   import { resolveStatusBarMode } from "../ui/statusBarMode";
   import { hostLoadPulse, startHostLoad } from "../stores/hostLoadStore";
   import { diagnostics } from "../diagnostics/diagnostics";
   import { onMount } from "svelte";
   import LazyMount from "./LazyMount.svelte";
-  import { loadHostLoadSegment } from "./lazyLoaders";
+  import { loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
+  import type { UIExtensionSlotId } from "../ui/slotRegistry";
 
   let {
     onOpenShortcuts,
@@ -163,12 +165,19 @@
   }
 </script>
 
+{#snippet modSlot(slot: UIExtensionSlotId)}
+  <LazyMount load={loadSlotHost} name="Status-bar slots" props={{ slot }} />
+{/snippet}
+
+
 {#if detail !== "hidden"}
 <!-- Justified: a footer is implicitly contentinfo only as a child of body. The
      app mounts this inside its shell, so the role is stated to keep the landmark. -->
 <!-- svelte-ignore a11y_no_redundant_roles -->
 <footer
   title={forcedTip}
+  data-waylode-moddable="true"
+  data-waylode-region="statusbar"
   class="gp-glass gp-status-bar h-6 shrink-0 bg-background gp-section-edge px-3 flex items-center justify-between text-meta font-sans text-textMuted select-none"
   style:z-index={LAYERS.SCROLL_CUE}
   role="contentinfo"
@@ -184,6 +193,7 @@
       <GitBranch size={12} class="text-accent shrink-0" />
       <span class="truncate max-w-[140px] font-mono text-meta">{currentBranch}</span>
     </div>
+    {@render modSlot("statusbar:left")}
 
     <!-- Live-update health. Absent when the watcher is working, which is
          the overwhelmingly common case. -->
@@ -296,18 +306,19 @@
   </div>
 
   <!-- Center Segment: Language mix and background activity -->
-  <div class="hidden sm:flex items-center gap-3 text-micro min-w-0">
+  <div class="hidden sm:flex items-center gap-3 text-micro min-w-0" data-waylode-slot="statusbar:center">
     <!-- The language breakdown used to be its own 32px strip. It is reference
          material, not a control, so it rides here and expands on demand. -->
-    {#if detail === "full" && $interfaceStore.showLanguageBar}
-      <LanguageSegment />
+    {#if detail === "full" && $interfaceStore.showLanguageBar && $interfaceStore.statusBarWidgets.language}
+      <LazyMount load={loadLanguageSegment} name="The language mix" />
     {/if}
     <!-- Cadence reads the commits already loaded for the graph, so it costs
          no additional fetch. Hidden while syncing, when the window would be
          drawn from a partially loaded history. -->
-    {#if detail === "full" && !$isLoadingStore && $graphStore.commits.length > 0}
+    {#if detail === "full" && $interfaceStore.statusBarWidgets.cadence && !$isLoadingStore && $graphStore.commits.length > 0}
       <CommitCadence commits={$graphStore.commits} days={30} />
     {/if}
+    {@render modSlot("statusbar:center")}
     {#if $isLoadingStore}
       <div class="flex items-center gap-1.5 text-accent font-medium" role="status">
         <RefreshCw size={10} class="animate-spin shrink-0" />
@@ -319,11 +330,12 @@
   <!-- Right Segment: Manvi, then the quick shortcuts. The Manvi pill stays in
        the minimal bar too: a failing policy gate is not an ambient readout.
        Its menu opens upward, since below is off the bottom of the window. -->
-  <div class="flex items-center gap-3">
-    {#if detail === "full"}
+  <div class="flex items-center gap-3" data-waylode-slot="statusbar:right">
+    {#if detail === "full" && $interfaceStore.statusBarWidgets.palette}
     <button
       type="button"
       data-tour="palette"
+      data-waylode-protected="true"
       onclick={openCommandPalette}
       class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors text-micro"
       title="Open command palette"
@@ -331,9 +343,12 @@
       <span class="gp-keycap">{shortcutTextLabel("⌘K", $hostPlatform.os)}</span>
       <span class="hidden md:inline">Palette</span>
     </button>
+    {/if}
 
+    {#if detail === "full" && $interfaceStore.statusBarWidgets.shortcuts}
     <button
       type="button"
+      data-waylode-protected="true"
       onclick={openShortcuts}
       class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors text-micro"
       title="Open keyboard shortcuts"
@@ -347,17 +362,22 @@
          stays mounted at zero height, and a pill left in it would be a second,
          invisible but focusable Manvi chip beside the title bar's. -->
     {#if $interfaceStore.globalSurface === "repository"}
-      <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
-           as a static import they pushed the entry chunk past its 640 KB budget.
-           Until the chunk lands the bar draws nothing here, as it does before
-           the first host-load status. -->
-      <LazyMount
-        load={loadHostLoadSegment}
-        name="The host load strip"
-        props={{ detail: detail === "full" ? "full" : "minimal" }}
-      />
-      <HarnessBadge variant="full" />
+      {#if $interfaceStore.statusBarWidgets.host_load && !elementHidden("host-load", $featureStore.disabled)}
+        <!-- Loaded, not imported: the strip and its metrics are about 19 KB, and
+             as a static import they pushed the entry chunk past its 640 KB budget.
+             Until the chunk lands the bar draws nothing here, as it does before
+             the first host-load status. -->
+        <LazyMount
+          load={loadHostLoadSegment}
+          name="The host load strip"
+          props={{ detail: detail === "full" ? "full" : "minimal" }}
+        />
+      {/if}
+      {#if $interfaceStore.showHarnessBadges && $interfaceStore.statusBarWidgets.manvi && !elementHidden("manvi", $featureStore.disabled)}
+        <HarnessBadge variant="full" />
+      {/if}
     {/if}
+    {@render modSlot("statusbar:right")}
   </div>
 </footer>
 {/if}

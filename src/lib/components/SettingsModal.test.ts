@@ -232,7 +232,7 @@ describe("SettingsModal layout options", () => {
     const pressed = [...layout.matchAll(/aria-pressed="true"[^>]*>\s*([^<]*?)\s*</g)].map(
       (match) => match[1],
     );
-    expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Only code files"]);
+    expect(pressed.sort()).toEqual(["Always", "Automatic", "Full", "Left", "Only code files"]);
   });
 });
 
@@ -359,8 +359,8 @@ describe("SettingsModal restore defaults", () => {
     expect(fn).toContain("askConfirm");
     expect(fn).toContain("if (!confirmed) return;");
     // Both owners, or "defaults" would silently mean "some of them". Density
-    // is a field of the interface preferences now, so `reset()` restores it.
-    expect(fn).toContain("interfaceStore.reset()");
+    // is a field of the interface preferences now, so `restoreUserDefaults()` restores it while keeping saved user libraries.
+    expect(fn).toContain("interfaceStore.restoreUserDefaults()");
     expect(fn).not.toContain("densityStore");
     expect(fn).toContain("setTheme(");
   });

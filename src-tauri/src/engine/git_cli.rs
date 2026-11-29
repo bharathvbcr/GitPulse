@@ -1333,13 +1333,20 @@ pub(crate) fn git_observed(
 /// is written: how a clone reports progress instead of being a silent wait.
 /// The finished run comes back whatever its exit status; a deadline is an
 /// error, as for [`git_global_with_timeout`].
-pub(crate) fn git_global_observed(
+/// A repository-less git whose output streams to `observer`, with extra child
+/// environment set after the scrub like the other pins (an inherited `GIT_*`
+/// name is never trusted, but one the caller asks for here is).
+pub(crate) fn git_global_observed_with_env(
     args: &[&str],
     timeout: Duration,
     observer: &mut dyn ProcessObserver,
+    env: &[(&str, &str)],
 ) -> Result<BoundedRun, CommandError> {
     let label = format!("git {}", subcommand(args));
     let mut cmd = git_command(None, args);
+    for (name, value) in env {
+        cmd.env(name, value);
+    }
     run_observed(&mut cmd, &label, timeout, None, MAX_OUTPUT_BYTES, observer)
 }
 

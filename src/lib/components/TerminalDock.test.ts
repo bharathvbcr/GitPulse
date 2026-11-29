@@ -208,7 +208,11 @@ describe("App hosts the terminal as a dock, not a view", () => {
 
   it("binds the chord every terminal-hosting editor uses", () => {
     // Control, not Command, on macOS too: ⌘` is the OS window cycler.
-    expect(app).toContain('e.key === "`"');
+    const keymap = readFileSync(join(here, "..", "keyboard", "keymap.ts"), "utf8");
+    expect(keymap).toContain('id: "dock.toggle"');
+    expect(keymap).toContain('defaultMac: "⌃`"');
+    expect(keymap).toContain('defaultOther: "Ctrl+`"');
+    expect(app).toContain('case "dock.toggle":');
     expect(app).toContain("repoStore.toggleTerminal()");
   });
 

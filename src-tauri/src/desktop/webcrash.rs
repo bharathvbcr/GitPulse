@@ -137,6 +137,15 @@ pub fn on_terminated<R: Runtime>(webview: &Webview<R>) {
     start_attribution(label.clone(), at, at_ms, ring, sessions);
     if label == "main" {
         super::exit::disarm(webview.app_handle(), "the main window's page crashed");
+        if count > FREE {
+            crate::mods::set_safe_mode(
+                true,
+                Some(format!(
+                    "Auto-enabled Safe Mode after {count} crashes of '{label}' within {}s",
+                    WINDOW.as_secs()
+                )),
+            );
+        }
     }
     if delay.is_zero() {
         reload(webview);

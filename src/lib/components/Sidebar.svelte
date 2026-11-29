@@ -102,6 +102,7 @@
     Search,
   } from "@lucide/svelte";
   import ScrollCue from "./ScrollCue.svelte";
+  import { interfaceStore } from "../stores/interfaceStore";
   import { prefersReducedMotion } from "../motion/easing";
   import { onDestroy, tick, untrack } from "svelte";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -1069,10 +1070,12 @@
      over the workspace, sliding on transform and opacity. -->
 <svelte:window onkeydown={escapeCloses} />
 
-{#if overlay}
+  {#if overlay}
   <aside
     class="gp-glass gp-sidebar relative bg-surface flex flex-col font-sans select-none text-xs shrink-0 h-full gp-pane"
     style="width:{SIDEBAR_COLLAPSED_WIDTH}px"
+    data-waylode-moddable="true"
+    data-waylode-region="sidebar"
     data-sidebar-mode="overlay"
     data-sidebar-rail-slot
     inert={!collapsed}
@@ -1082,7 +1085,9 @@
   {#if !collapsed}
     <aside
       class="gp-glass gp-sidebar bg-surface flex flex-col font-sans select-none text-xs h-full gp-pane shadow-float"
-      style="position:absolute; top:0; bottom:0; left:0; width:{$layoutStore.width}px; z-index:{LAYERS.STICKY}"
+      style="position:absolute; top:0; bottom:0; {$interfaceStore.sidebarSide === 'right' ? 'right:0' : 'left:0'}; width:{$layoutStore.width}px; z-index:{LAYERS.STICKY}"
+      data-waylode-moddable="true"
+      data-waylode-region="sidebar"
       data-sidebar-mode="overlay"
       data-sidebar-panel
       use:popover={panelDismissOptions}
@@ -1098,6 +1103,8 @@
     bind:this={dockedAside}
     class="gp-glass gp-sidebar relative bg-surface flex flex-col font-sans select-none text-xs shrink-0 h-full gp-pane"
     style="width:{shownCollapsed ? SIDEBAR_COLLAPSED_WIDTH : $layoutStore.width}px"
+    data-waylode-moddable="true"
+    data-waylode-region="sidebar"
     data-sidebar-mode="docked"
   >
     {#if !shownCollapsed}

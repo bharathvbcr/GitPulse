@@ -49,6 +49,14 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
     { reason: "internally tagged enum, not a struct; parseSavedTranscript in src/lib/terminal/savedTranscript.ts refuses any shape but the known states (found, missing, unreadable, reused, unavailable), pinned by savedTranscript.test.ts and the Rust proto round-trip test" },
   ],
   [
+    "ToolConfig",
+    { reason: "returned by cmd_config_import, whose only caller (importToolsConfig in src/lib/mods/modStore.ts) discards it: the Profiles pane reports success or the thrown message, and re-reads settings through their own typed commands" },
+  ],
+  [
+    "Value",
+    { reason: "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored" },
+  ],
+  [
     "AutoFetchOutcome",
     { reason: "internally tagged enum, not a struct; parseAutoFetchOutcome in src/lib/repos/autoFetch.ts refuses any shape but the two variants, pinned by autoFetch.test.ts and the Rust auto_fetch test" },
   ],

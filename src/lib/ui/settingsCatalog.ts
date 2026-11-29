@@ -2,6 +2,7 @@ import {
   SETTINGS_SECTIONS,
   type SettingsSectionId,
 } from "./settingsSections";
+import type { InterfacePrefs } from "../stores/interfaceStore";
 
 /**
  * A host capability a setting cannot work without.
@@ -347,6 +348,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "disable enable turn off remote tasks map diff coverage health storage section lens chord",
   },
   {
+    id: "features-surfaces",
+    section: "features",
+    label: "Turn surfaces off",
+    keywords: "disable enable turn off fleet tasks agents plane surface header palette menu shortcut",
+  },
+  {
+    id: "features-hide",
+    section: "features",
+    label: "Hide interface elements",
+    keywords: "hide terminal dock manvi badge host load gauge status bar interface element",
+  },
+  {
     id: "features-background",
     section: "features",
     label: "Turn background work off",
@@ -579,12 +592,143 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "update beta prerelease pre-release channel preview early release version",
   },
   {
+    id: "workspace-chrome",
+    section: "layout",
+    label: "Workspace layout & status bar widgets",
+    keywords: "sidebar left right zen mode focus distraction free status bar widgets language cadence host load manvi palette shortcuts",
+  },
+  {
+    id: "view-sections",
+    section: "views",
+    label: "View order, sections & global surfaces",
+    keywords: "reorder header tabs hide sections fleet agents tasks work remote code map insights pulse coverage health storage",
+  },
+  {
+    id: "mods-manager",
+    section: "mods",
+    label: "Installed mods & Safe Mode",
+    keywords: "mods plugin extension safe mode css palette command slot sha256 consent enable install bundle",
+  },
+  {
+    id: "terminal-settings",
+    section: "terminal",
+    label: "Terminal dock & runtime preferences",
+    keywords: "terminal dock bottom right scrollback font size launcher option meta webgl copy select screen reader",
+  },
+  {
+    id: "profiles-presets",
+    section: "profiles",
+    label: "Workspace presets & portable config",
+    keywords: "preset full agentic pure git minimal export import profile json tools.json backup restore",
+  },
+  {
     id: "update-now",
     section: "updates",
     label: "Check now",
     keywords: "update manual check release version now",
   },
 ];
+
+export const SECTION_RESET_FIELDS: Partial<
+  Record<SettingsSectionId, ReadonlyArray<keyof InterfacePrefs>>
+> = {
+  appearance: [
+    "accent",
+    "customAccent",
+    "fontUi",
+    "fontMono",
+    "uiFontScale",
+    "density",
+    "radiusScale",
+    "materialIntensity",
+    "floatBlur",
+    "fieldLevel",
+    "fieldHue",
+    "reduceMotion",
+    "reduceTransparency",
+    "backdrop",
+    "wallpaperIntensity",
+    "wallpaperMotion",
+    "logoStyle",
+    "logoPalette",
+    "customTheme",
+    "customThemeByAppearance",
+    "timestampStyle",
+  ],
+  layout: [
+    "showStatusIcon",
+    "hideDockWhenClosed",
+    "statusIconCounts",
+    "headerLabels",
+    "diagnosticsButton",
+    "statusBarMode",
+    "showLanguageBar",
+    "codePercentageMode",
+    "showHarnessBadges",
+    "autoHideRepoTabs",
+    "stackWorktreeTabs",
+    "collapseInactiveGroupTabs",
+    "collapseInactiveIncludeShells",
+    "sidebarSide",
+    "zenMode",
+    "statusBarWidgets",
+  ],
+  views: ["hiddenViews", "hiddenSections", "hiddenSurfaces", "viewOrder"],
+  terminal: [
+    "terminalDockPosition",
+    "terminalFontSize",
+    "terminalScrollback",
+    "terminalAgentScrollback",
+    "terminalLauncher",
+    "terminalOptionAsMeta",
+    "terminalCopyOnSelect",
+    "terminalSmoothWheel",
+    "terminalGpu",
+    "terminalScreenReader",
+  ],
+  graph: ["graphWidthMode", "graphRefScope", "showGraphAvatars", "showGithubAvatars"],
+  diff: ["diffLayout", "diffWordWrap", "diffSyntaxHighlight", "diffIgnoreWhitespace", "tabWidth"],
+  analysis: ["autoRunCoverage", "autoScanGithubAlerts"],
+  updates: ["checkForUpdates", "includeBetaUpdates"],
+};
+
+export function isSectionModified(
+  section: SettingsSectionId,
+  prefs: InterfacePrefs,
+): boolean {
+  switch (section) {
+    case "views":
+      return (
+        prefs.hiddenViews.length > 0 ||
+        prefs.hiddenSections.length > 0 ||
+        prefs.hiddenSurfaces.length > 0 ||
+        prefs.viewOrder.join(",") !== "work,mavi,code,history,insights"
+      );
+    case "layout":
+      return (
+        prefs.sidebarSide !== "left" ||
+        prefs.zenMode ||
+        prefs.statusBarMode !== "full" ||
+        !prefs.statusBarWidgets.language ||
+        !prefs.statusBarWidgets.cadence ||
+        !prefs.statusBarWidgets.host_load ||
+        !prefs.statusBarWidgets.manvi
+      );
+    case "terminal":
+      return prefs.terminalDockPosition !== "bottom" || !prefs.terminalGpu;
+    case "appearance":
+      return (
+        prefs.accent !== "blue" ||
+        prefs.customAccent !== "" ||
+        prefs.uiFontScale !== 1 ||
+        prefs.density !== "comfortable" ||
+        prefs.backdrop !== "none" ||
+        prefs.customTheme !== null
+      );
+    default:
+      return false;
+  }
+}
 
 /**
  * Ids the host cannot support, given which capabilities it has.

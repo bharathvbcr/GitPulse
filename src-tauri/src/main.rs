@@ -62,6 +62,9 @@ fn main() {
         }
         waylode_lib::procguard::exit(if outcome.is_ok() { 0 } else { 1 });
     }
+    if let Some(reason) = waylode_lib::mods::safe_mode_requested_in_env_or_args(&args) {
+        waylode_lib::mods::set_safe_mode(true, Some(reason));
+    }
     waylode_lib::run();
     // The window closing is a normal return, but a `kill` or a logout is not:
     // exiting through `procguard` is what stops that return from overtaking a

@@ -1,4 +1,5 @@
 import type { DensityMode } from "../stores/densityStore";
+import type { Density } from "./appearance/density";
 
 /**
  * Row heights for every fixed-row surface, per density.
@@ -49,9 +50,24 @@ const ROW_HEIGHTS: Record<DensitySurface, Record<DensityMode, number>> = {
  * returning undefined: a NaN row height silently collapses a virtual list to
  * an empty window, which reads as "this file has no content".
  */
+const ROW_HEIGHTS_3STEP: Record<DensitySurface, Record<Density, number>> = {
+  diff: { compact: 17, comfortable: 20, spacious: 23 },
+  code: { compact: 17, comfortable: 20, spacious: 23 },
+  fileTree: { compact: 22, comfortable: 26, spacious: 30 },
+  blame: { compact: 20, comfortable: 24, spacious: 28 },
+  coverageFile: { compact: 22, comfortable: 26, spacious: 30 },
+  coverageSource: { compact: 20, comfortable: 24, spacious: 28 },
+};
+
 export function rowHeight(surface: DensitySurface, density: DensityMode): number {
   const row = ROW_HEIGHTS[surface];
   return row[density] ?? row.spacious;
+}
+
+/** 3-step row height (`compact` / `comfortable` / `spacious`). */
+export function rowHeightFor(surface: DensitySurface, density: Density): number {
+  const row = ROW_HEIGHTS_3STEP[surface];
+  return row[density] ?? row.comfortable;
 }
 
 /** Zoom stops the code viewer’s own controls already enforce. */

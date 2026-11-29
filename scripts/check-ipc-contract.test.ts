@@ -382,11 +382,12 @@ describe("annotated but unregistered commands", () => {
     // 378 with cmd_features and cmd_features_save (feature enablement, spec 005).
     // 382 after merging feat/transparent-logs, which adds
     // cmd_diagnostic_log_files, cmd_diagnostic_log_forward,
-    // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs. 386 with the
-    // four trusted-folder commands (inspect, grant, list, revoke) of the folder
-    // trust record.
+    // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs.
+    // The scan of train/remote-wave2-20261129 finds 378, not the 382 above.
+    // 390 with the four trusted-folder commands (inspect, grant,
+    // list, revoke), cmd_mods_* (6) and cmd_config_{export,import} (2).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(386);
+    expect(found.size).toBe(390);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

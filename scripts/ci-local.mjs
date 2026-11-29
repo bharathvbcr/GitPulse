@@ -76,6 +76,8 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 // Its own workspace, Cargo.lock and target dir: not a member of src-tauri.
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
+// Likewise its own workspace, Cargo.lock and target dir.
+const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -296,6 +298,27 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", WORKTREE_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${WORKTREE_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "gate-proxy-fmt",
+    name: "Gate proxy crate format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", GATE_PROXY_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${GATE_PROXY_MANIFEST} -- --check`],
+  },
+  {
+    id: "gate-proxy-clippy",
+    name: "Gate proxy crate lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${GATE_PROXY_MANIFEST} --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "gate-proxy-tests",
+    name: "Gate proxy crate tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

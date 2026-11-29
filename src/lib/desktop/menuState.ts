@@ -2,7 +2,9 @@ import type { OpenRepoTab, RepoState } from "../stores/repoStore";
 import type { InterfacePrefs } from "../stores/interfaceStore";
 import type { ThemePreference } from "../stores/themeStore";
 import { REGISTERED_VIEWS, resolveSection } from "../views/viewRegistry";
-import { sectionDisabled, viewDisabled } from "../features/clamp";
+import { sectionDisabled, surfaceDisabled, viewDisabled, elementHidden } from "../features/clamp";
+import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
+import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
 import { jumpTargetIndex } from "../repos/stripNav";
@@ -134,11 +136,12 @@ export interface MenuState {
   agentRequestsHidden: number;
   agentsRunning: number;
   agentsInformational: number;
+  accelerators?: Record<string, string>;
   status: StatusCard;
 }
 
 const GLOBAL_ACTIONS = ["open", "clone", "settings", "shortcuts", "diagnostics", "documentation",
-  "release-notes", "report-issue", "setup-tools", "walkthrough", "permissions", "toggle-theme",
+  "release-notes", "report-issue", "setup-tools", "safe-mode", "walkthrough", "permissions", "toggle-theme",
   "theme-system", "theme-light", "theme-dark", "fleet", "agents", "palette"];
 
 /** Menu titles must not turn path control characters into accelerators or extra rows. */
@@ -522,8 +525,18 @@ export function buildMenuState(
   // subtracted from `enabled`, so the native item greys and its accelerator
   // does nothing.
   disabledFeatures: readonly string[] = [],
+  // The host the keymap is judged on. Passed in, not read from a store here:
+  // this module is also in the status popover's import graph, which may call
+  // only the commands it is granted.
+  os: HostOS = "macos",
 ): MenuState {
-  const enabled = new Set(GLOBAL_ACTIONS);
+  const enabled = new Set(
+    GLOBAL_ACTIONS.filter((id) => {
+      if (id === "fleet") return !surfaceDisabled("fleet", disabledFeatures);
+      if (id === "agents") return !surfaceDisabled("agents", disabledFeatures);
+      return true;
+    }),
+  );
   const checked = new Set([`theme-${theme}`]);
   // Keyed by id: state.rs rejects a payload that labels the same item twice,
   // and `apply_presentation` would silently honour only the first row anyway.
@@ -557,7 +570,8 @@ export function buildMenuState(
   // ⌘9 needs any, because it selects the last. `jumpStops` counts stops as the
   // strip draws them (a folded worktree stack is one), never open tabs.
   REPO_TAB_JUMP_IDS.forEach((id, index) => allow(id, jumpTargetIndex(index + 1, jumpStops) !== null));
-  for (const id of ["copy-repo-path", "reveal-repo", "terminal-dock", "focus-filter"]) allow(id, hasRepo);
+  for (const id of ["copy-repo-path", "reveal-repo", "focus-filter"]) allow(id, hasRepo);
+  allow("terminal-dock", hasRepo && !elementHidden("terminal", disabledFeatures));
   allow("copy-branch", loaded && !!repo.currentBranch);
   allow("copy-commit", loaded);
   allow("open-remote", idle);
@@ -725,6 +739,14 @@ export function buildMenuState(
   const agentsInformational = agentState
     ? (clampCount(agentState.agentsInformational, MENU_LIMITS.agentsWaiting) ?? 0)
     : 0;
+  const accelerators: Record<string, string> = {};
+  // Only overrides the keymap accepts reach the native menu: a refused chord
+  // (a bare key, a reserved chord, a conflict) never becomes an accelerator.
+  for (const binding of resolveKeymap(prefs.keymapOverrides ?? {}, os)) {
+    if (!binding.nativeMenuId || !binding.overridden) continue;
+    const accel = chordToTauriAccelerator(binding.chord, os);
+    if (accel) accelerators[binding.nativeMenuId] = accel;
+  }
   return {
     // Every list is capped on the way out. The counts below sit well inside
     // their ceilings today, but the ceilings belong to state.rs, and a payload
@@ -778,6 +800,7 @@ export function buildMenuState(
     agentRequestsHidden,
     agentsRunning,
     agentsInformational,
+    ...(Object.keys(accelerators).length > 0 ? { accelerators } : {}),
   };
 }
 

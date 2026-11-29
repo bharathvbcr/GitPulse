@@ -335,9 +335,17 @@ export function presetById(id: string): ThemePreset | undefined {
  * with the accent reset so the theme's own accent draws (a leftover preset or
  * custom accent would override it in `planAppearance`).
  */
-export function themeSelectionPatch(theme: GitPulseTheme): Partial<AppearancePrefs> {
+export function themeSelectionPatch(
+  theme: GitPulseTheme,
+  current?: Pick<AppearancePrefs, "customThemeByAppearance">,
+): Partial<AppearancePrefs> {
   return {
     customTheme: theme,
+    customThemeByAppearance: {
+      dark: current?.customThemeByAppearance?.dark ?? null,
+      light: current?.customThemeByAppearance?.light ?? null,
+      [theme.appearance]: theme,
+    },
     customAccent: "",
     accent: DEFAULT_ACCENT,
     ...(theme.shape === undefined ? {} : { radiusScale: theme.shape.radiusScale }),
@@ -347,39 +355,40 @@ export function themeSelectionPatch(theme: GitPulseTheme): Partial<AppearancePre
 /** Everything applying `preset` changes. The caller also switches the window to `preset.theme.appearance`. */
 export function presetPatch(
   preset: ThemePreset,
-  current: Pick<AppearancePrefs, "materialIntensity">,
+  current: Pick<AppearancePrefs, "materialIntensity" | "customThemeByAppearance">,
 ): Partial<AppearancePrefs> {
   const appearance: Appearance = preset.theme.appearance;
   return {
-    ...themeSelectionPatch(preset.theme),
+    ...themeSelectionPatch(preset.theme, current),
     backdrop: preset.backdrop,
     materialIntensity: { ...current.materialIntensity, [appearance]: preset.material },
   };
 }
 
-type ClearableFields = "customTheme" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
+type ClearableFields = "customTheme" | "customThemeByAppearance" | "backdrop" | "materialIntensity" | "radiusScale" | "fontUi" | "fontMono";
 
-/**
- * The inverse of putting a theme in force: clears the theme and puts back each
- * value it stamped, but only where that value is still the stamped one, so a
- * wallpaper, material, corner scale or font chosen afterwards is kept.
- *
- * Any theme may have stamped a corner scale and fonts (`themeToPatch` is the
- * superset of what applying one writes). A built-in preset also stamped its
- * wallpaper and its material; a saved or imported theme never touched the
- * wallpaper, so removing one leaves it alone. With no theme in force this is
- * an empty patch.
- */
-export function clearThemePatch(current: Pick<AppearancePrefs, ClearableFields>): Partial<AppearancePrefs> {
-  const theme = current.customTheme;
+export function clearThemePatch(
+  current: Pick<AppearancePrefs, ClearableFields>,
+  appearanceToClear?: Appearance,
+): Partial<AppearancePrefs> {
+  const targetAppearance = appearanceToClear ?? current.customTheme?.appearance;
+  const theme =
+    (targetAppearance ? current.customThemeByAppearance?.[targetAppearance] : null) ??
+    current.customTheme;
   if (theme === null) return {};
   const stamped = themeToPatch(theme);
   const keptUnless = <K extends "radiusScale" | "fontUi" | "fontMono">(key: K): Partial<AppearancePrefs> =>
     stamped[key] !== undefined && current[key] === stamped[key] ? { [key]: APPEARANCE_DEFAULTS[key] } : {};
   const preset = THEME_PRESETS.find((candidate) => sameTheme(candidate.theme, theme));
   const appearance: Appearance | null = preset ? preset.theme.appearance : null;
+  const nextByApp = {
+    dark: current.customThemeByAppearance?.dark ?? null,
+    light: current.customThemeByAppearance?.light ?? null,
+    [theme.appearance]: null,
+  };
   return {
-    customTheme: null,
+    customTheme: current.customTheme && sameTheme(current.customTheme, theme) ? null : current.customTheme,
+    customThemeByAppearance: nextByApp,
     ...keptUnless("radiusScale"),
     ...keptUnless("fontUi"),
     ...keptUnless("fontMono"),

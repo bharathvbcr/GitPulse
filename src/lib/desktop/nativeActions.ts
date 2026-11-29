@@ -58,6 +58,8 @@ export interface NativeMenuHandlers {
 
   open: () => void;
   clone: () => void;
+  /** Help → Enable Safe Mode: every mod off until the person turns it back on. */
+  enterSafeMode: () => void;
   settings: () => void;
   refresh: () => void;
   toggleTheme: () => void;
@@ -177,6 +179,9 @@ export function dispatchNativeMenu(
       return true;
     case "setup-tools":
       handlers.setupTools();
+      return true;
+    case "safe-mode":
+      handlers.enterSafeMode();
       return true;
     case "walkthrough":
       handlers.openWalkthrough();

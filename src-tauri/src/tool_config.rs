@@ -1411,6 +1411,16 @@ where
 /// Mirrored by the frontend's background catalog (a parity test pins both).
 pub const KNOWN_BACKGROUND_FEATURES: &[&str] = &["bg:ci-watch", "bg:devmap-live-refresh"];
 
+/// Whole surfaces the person can turn off (`surface:<name>`): the planes
+/// beside the repository views. Mirrored by the frontend's catalog (a parity
+/// test pins both).
+pub const KNOWN_SURFACE_FEATURES: &[&str] = &["surface:fleet", "surface:tasks", "surface:agents"];
+
+/// Interface elements the person can hide (`hide:<name>`). These only change
+/// what is drawn: no protection, policy or background work is switched off by
+/// them. Mirrored by the frontend's catalog (a parity test pins both).
+pub const KNOWN_HIDE_FEATURES: &[&str] = &["hide:terminal", "hide:manvi", "hide:host-load"];
+
 /// Ids that can never be turned off: Work and each view's landing section, so
 /// an enabled view always has a pane. A hand-edited file may still list them:
 /// they are left out of what is reported as off, because no door honours them,
@@ -1429,7 +1439,7 @@ const MAX_FEATURE_IDS: usize = 64;
 const MAX_FEATURE_ID_BYTES: usize = 64;
 
 /// Which features the person has turned off (spec 005): `view:<id>`,
-/// `section:<view>:<id>` and `bg:<id>`. Enablement only narrows; an absent
+/// `section:<view>:<id>`, `bg:<id>`, `surface:<id>` and `hide:<id>`. Enablement only narrows; an absent
 /// block means everything is enabled.
 ///
 /// Read leniently like [`ReviewGateSettings`], but a block this cannot read
@@ -1456,17 +1466,27 @@ impl FeatureSettings {
     }
 }
 
-/// Whether `id` has the shape `^(view:[a-z]+|section:[a-z]+:[a-z]+|bg:[a-z-]+)$`
-/// within the byte bound.
+/// Whether `id` has the shape
+/// `^(view:[a-z]+|section:[a-z]+:[a-z]+|(bg|surface|hide):-*[a-z][a-z-]*)$` within the
+/// byte bound.
 fn validate_feature_id(id: &str) -> Result<(), String> {
     let word = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_lowercase());
+    // At least one letter, so `hide:-` and `surface:--` are not names.
+    let name = |part: &str| {
+        part.bytes().any(|b| b.is_ascii_lowercase())
+            && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    };
     let shaped = if let Some(rest) = id.strip_prefix("view:") {
         word(rest)
     } else if let Some(rest) = id.strip_prefix("section:") {
         rest.split_once(':')
             .is_some_and(|(view, section)| word(view) && word(section))
-    } else if let Some(rest) = id.strip_prefix("bg:") {
-        !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+    } else if let Some(rest) = id
+        .strip_prefix("bg:")
+        .or_else(|| id.strip_prefix("surface:"))
+        .or_else(|| id.strip_prefix("hide:"))
+    {
+        name(rest)
     } else {
         false
     };
@@ -2014,11 +2034,78 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    #[serde(default)]
+    pub desktop_chrome: DesktopChromeSettings,
+    #[serde(default)]
+    pub notifications: NotificationPreferences,
+    #[serde(default)]
+    pub mcp: McpFamilySettings,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
     #[serde(flatten)]
     pub unknown: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct DesktopChromeSettings {
+    #[serde(default)]
+    pub show_status_icon: bool,
+    #[serde(default = "bool_true")]
+    pub hide_dock_when_closed: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NotificationPreferences {
+    #[serde(default = "bool_true")]
+    pub desktop_banners: bool,
+    #[serde(default = "bool_true")]
+    pub sound: bool,
+    #[serde(default)]
+    pub quiet_hours: bool,
+}
+
+impl Default for NotificationPreferences {
+    fn default() -> Self {
+        Self {
+            desktop_banners: true,
+            sound: true,
+            quiet_hours: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpFamilySettings {
+    #[serde(default = "bool_true")]
+    pub devmap: bool,
+    #[serde(default = "bool_true")]
+    pub tasks: bool,
+    #[serde(default = "bool_true")]
+    pub terminal: bool,
+    #[serde(default = "bool_true")]
+    pub worktrees: bool,
+    #[serde(default = "bool_true")]
+    pub insights: bool,
+    #[serde(default = "bool_true")]
+    pub browser: bool,
+}
+
+impl Default for McpFamilySettings {
+    fn default() -> Self {
+        Self {
+            devmap: true,
+            tasks: true,
+            terminal: true,
+            worktrees: true,
+            insights: true,
+            browser: true,
+        }
+    }
+}
+
+fn bool_true() -> bool {
+    true
 }
 
 impl Default for ToolConfig {
@@ -2048,6 +2135,9 @@ impl Default for ToolConfig {
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            desktop_chrome: DesktopChromeSettings::default(),
+            notifications: NotificationPreferences::default(),
+            mcp: McpFamilySettings::default(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -2915,6 +3005,264 @@ fn read_disk(path: &Path) -> Result<ToolConfig, String> {
     } else {
         Ok(ToolConfig::default())
     }
+}
+
+pub fn load_or_default() -> ToolConfig {
+    load().unwrap_or_default()
+}
+
+/// A tool family a person can switch off in the `mcp` block of `tools.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpFamily {
+    Devmap,
+    Terminal,
+    Worktrees,
+    Browser,
+    Tasks,
+    Insights,
+}
+
+impl McpFamily {
+    /// The key in the `mcp` block.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Devmap => "devmap",
+            Self::Terminal => "terminal",
+            Self::Worktrees => "worktrees",
+            Self::Browser => "browser",
+            Self::Tasks => "tasks",
+            Self::Insights => "insights",
+        }
+    }
+
+    fn allowed(self, mcp: &McpFamilySettings) -> bool {
+        match self {
+            Self::Devmap => mcp.devmap,
+            Self::Terminal => mcp.terminal,
+            Self::Worktrees => mcp.worktrees,
+            Self::Browser => mcp.browser,
+            Self::Tasks => mcp.tasks,
+            Self::Insights => mcp.insights,
+        }
+    }
+}
+
+/// How a tool or resource facet answers to the `mcp` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpGate {
+    /// Refused when ANY of these families is off: a tool that does the work
+    /// of two families (it starts a terminal in a new worktree) needs both.
+    Families(&'static [McpFamily]),
+    /// Never gated, with the reason. Every entry is deliberate; the contract
+    /// test in `mcp/mod.rs` fails for a tool that is in neither list.
+    Ungated(&'static str),
+}
+
+use McpFamily::{Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+
+/// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
+const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
+    ("waylode_land_proposals", &[Worktrees]),
+    ("waylode_checkpoint_restore", &[Worktrees]),
+    ("waylode_turn_checkpoints", &[Worktrees]),
+    ("waylode_stack_restack", &[Worktrees]),
+    ("waylode_stack_info", &[Worktrees]),
+    ("waylode_claim_transfer", &[Worktrees]),
+    ("waylode_kickoff_agent", &[Terminal, Worktrees]),
+    ("waylode_session_teardown", &[Terminal, Worktrees]),
+    ("waylode_add_task", &[Tasks]),
+    ("waylode_import_tasks", &[Tasks]),
+    ("waylode_list_tasks", &[Tasks]),
+    ("waylode_get_task", &[Tasks]),
+    ("waylode_complete_task", &[Tasks]),
+    ("waylode_delete_task", &[Tasks]),
+    ("waylode_merge_tasks", &[Tasks]),
+    ("waylode_task_view", &[Tasks]),
+    ("waylode_insights", &[Insights]),
+    ("waylode_active_changes", &[Insights]),
+    ("waylode_collision_risk", &[Insights]),
+    ("waylode_merge_conflicts", &[Insights]),
+    ("waylode_change_context", &[Insights]),
+    ("waylode_provenance", &[Insights]),
+    ("waylode_ledger_events", &[Insights]),
+    ("waylode_campaign_audit", &[Insights]),
+    ("waylode_landed", &[Insights]),
+];
+
+/// Tools no family covers, each with why.
+const UNGATED_TOOLS: &[(&str, &str)] = &[
+    (
+        "waylode_status",
+        "reports what is switched off, so an agent can see why a call was refused",
+    ),
+    (
+        "waylode_host_load",
+        "host protection: an agent must always be able to see memory pressure",
+    ),
+    (
+        "waylode_sessions",
+        "the session registry every agent coordinates through",
+    ),
+    (
+        "waylode_agent_register",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_deregister",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_send",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_inbox",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_wait",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_peek",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_peers",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_handoff",
+        "agent-to-agent messaging: it records a handoff, it starts nothing",
+    ),
+    (
+        "waylode_agent_result",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_agent_status",
+        "agent-to-agent messaging, not a repository capability",
+    ),
+    (
+        "waylode_inbox_post",
+        "the attention inbox, not a repository capability",
+    ),
+    (
+        "waylode_inbox_read",
+        "the attention inbox, not a repository capability",
+    ),
+    (
+        "waylode_inbox_answer",
+        "the attention inbox, not a repository capability",
+    ),
+    (
+        "waylode_inbox_withdraw",
+        "the attention inbox, not a repository capability",
+    ),
+];
+
+/// The gate for `tool_name`, or None for a name nobody has classified (a new
+/// tool: the contract test fails until it is added to a list above).
+pub fn mcp_tool_gate(tool_name: &str) -> Option<McpGate> {
+    const DEVMAP: &[McpFamily] = &[Devmap];
+    const TERMINAL: &[McpFamily] = &[Terminal];
+    const WORKTREES: &[McpFamily] = &[Worktrees];
+    const BROWSER: &[McpFamily] = &[Browser];
+    if tool_name.starts_with("waylode_codeintel_") || tool_name.starts_with("devmap_") {
+        return Some(McpGate::Families(DEVMAP));
+    }
+    if tool_name.starts_with("waylode_terminal_") {
+        return Some(McpGate::Families(TERMINAL));
+    }
+    if tool_name.starts_with("waylode_worktree_") {
+        return Some(McpGate::Families(WORKTREES));
+    }
+    if tool_name.starts_with("waylode_browser_") {
+        return Some(McpGate::Families(BROWSER));
+    }
+    if let Some((_, families)) = TOOL_FAMILIES.iter().find(|(name, _)| *name == tool_name) {
+        return Some(McpGate::Families(families));
+    }
+    UNGATED_TOOLS
+        .iter()
+        .find(|(name, _)| *name == tool_name)
+        .map(|(_, why)| McpGate::Ungated(why))
+}
+
+/// Names of the tools that are deliberately ungated, for the contract test.
+pub fn mcp_ungated_tool_names() -> impl Iterator<Item = &'static str> {
+    UNGATED_TOOLS.iter().map(|(name, _)| *name)
+}
+
+/// The gate for a resource facet (`waylode://<facet>{+repo_path}`). A facet
+/// answers to the family whose tool serves the same document.
+pub fn mcp_resource_gate(facet: &str) -> Option<McpGate> {
+    const INSIGHTS: &[McpFamily] = &[Insights];
+    const TASKS: &[McpFamily] = &[Tasks];
+    const DEVMAP: &[McpFamily] = &[Devmap];
+    const WORKTREES: &[McpFamily] = &[Worktrees];
+    match facet {
+        "insights" | "collisions" | "elsewhere" | "changes" | "context" | "ledger" | "campaign" => {
+            Some(McpGate::Families(INSIGHTS))
+        }
+        "tasks" => Some(McpGate::Families(TASKS)),
+        "codeintel" | "blast" => Some(McpGate::Families(DEVMAP)),
+        "radar" => Some(McpGate::Families(WORKTREES)),
+        "status" => Some(McpGate::Ungated("the same document as waylode_status")),
+        "peers" | "threads" | "handoffs" => Some(McpGate::Ungated(
+            "agent-to-agent messaging, not a repository capability",
+        )),
+        _ => None,
+    }
+}
+
+/// The family that refuses `gate` under `mcp`, if any.
+fn mcp_gate_refusal(gate: McpGate, mcp: &McpFamilySettings) -> Option<McpFamily> {
+    match gate {
+        McpGate::Families(families) => families.iter().copied().find(|f| !f.allowed(mcp)),
+        McpGate::Ungated(_) => None,
+    }
+}
+
+fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
+    let key = family.key();
+    format!(
+        "MCP {what} '{name}' is turned off: the '{key}' tool family is disabled by \"mcp\": {{\"{key}\": false}} in tools.json. Set it to true to allow it."
+    )
+}
+
+/// Why an MCP tool call is refused because a family it needs is turned off in
+/// the `mcp` block of `tools.json`, or `None` when the call may proceed. A
+/// config that cannot be read refuses nothing: turning a family off is an opt-in.
+pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
+    let gate = mcp_tool_gate(tool_name)?;
+    let family = mcp_gate_refusal(gate, &load_or_default().mcp)?;
+    Some(refusal_message("tool", tool_name, family))
+}
+
+/// Whether completion may list the repository's worktree paths: that listing is
+/// the worktrees family's data, so it is withheld while the family is off.
+pub fn mcp_worktree_listing_allowed() -> bool {
+    McpFamily::Worktrees.allowed(&load_or_default().mcp)
+}
+
+/// [`mcp_tool_refusal`] for reading a resource facet.
+pub fn mcp_resource_refusal(facet: &str) -> Option<String> {
+    mcp_resource_refusal_with(facet, &load_or_default().mcp)
+}
+
+fn mcp_resource_refusal_with(facet: &str, mcp: &McpFamilySettings) -> Option<String> {
+    let gate = mcp_resource_gate(facet)?;
+    let family = mcp_gate_refusal(gate, mcp)?;
+    Some(refusal_message("resource", facet, family))
+}
+
+pub fn save_desktop_chrome_boot(show_status_icon: bool, hide_dock_when_closed: bool) {
+    let _ = update(|cfg| {
+        cfg.desktop_chrome.show_status_icon = show_status_icon;
+        cfg.desktop_chrome.hide_dock_when_closed = hide_dock_when_closed;
+        Ok(())
+    });
 }
 
 /// Load the config from disk (or default). Does not refuse on missing file.
@@ -4031,6 +4379,142 @@ mod tests {
             set_features(ids(64)).unwrap();
             assert_eq!(features_view().disabled.len(), 64);
         });
+    }
+
+    #[test]
+    fn features_surface_and_hide_ids_have_their_own_shape() {
+        with_temp_config(|_path| {
+            set_features(vec![
+                "surface:fleet".into(),
+                "hide:host-load".into(),
+                "bg:ci-watch".into(),
+            ])
+            .unwrap();
+            assert_eq!(
+                features_view().disabled,
+                ["surface:fleet", "hide:host-load", "bg:ci-watch"]
+            );
+            for known in KNOWN_SURFACE_FEATURES.iter().chain(KNOWN_HIDE_FEATURES) {
+                validate_feature_id(known).unwrap();
+            }
+            for bad in [
+                "surface:",
+                "hide:",
+                "hide:host_load",
+                "surface:Fleet",
+                "surface:fleet:x",
+                "hide:-",
+                "surface:--",
+                "bg:-",
+                "hide:1",
+                "Hide:terminal",
+                "surfaces:fleet",
+            ] {
+                assert!(set_features(vec![bad.to_string()]).is_err(), "{bad}");
+            }
+        });
+    }
+
+    fn refused(tool: &str, mcp: &McpFamilySettings) -> Option<&'static str> {
+        mcp_gate_refusal(mcp_tool_gate(tool)?, mcp).map(McpFamily::key)
+    }
+
+    #[test]
+    fn mcp_refusal_names_the_family_and_ignores_ungated_tools() {
+        let mut mcp = McpFamilySettings::default();
+        assert_eq!(refused("devmap_search", &mcp), None);
+        mcp.devmap = false;
+        mcp.terminal = false;
+        assert_eq!(refused("devmap_search", &mcp), Some("devmap"));
+        assert_eq!(refused("waylode_codeintel_status", &mcp), Some("devmap"));
+        assert_eq!(refused("waylode_terminal_spawn", &mcp), Some("terminal"));
+        assert_eq!(refused("waylode_worktree_create", &mcp), None);
+        assert_eq!(refused("waylode_status", &mcp), None);
+        assert_eq!(refused("waylode_agent_send", &mcp), None);
+    }
+
+    #[test]
+    fn tools_that_do_a_switched_off_familys_work_are_refused_with_it() {
+        let mcp = McpFamilySettings {
+            worktrees: false,
+            ..McpFamilySettings::default()
+        };
+        for tool in [
+            "waylode_kickoff_agent",
+            "waylode_session_teardown",
+            "waylode_checkpoint_restore",
+            "waylode_stack_restack",
+            "waylode_claim_transfer",
+            "waylode_land_proposals",
+            "waylode_worktree_merge",
+        ] {
+            assert_eq!(refused(tool, &mcp), Some("worktrees"), "{tool}");
+        }
+        // A tool that needs two families is refused when either one is off.
+        let terminal_off = McpFamilySettings {
+            terminal: false,
+            ..McpFamilySettings::default()
+        };
+        assert_eq!(
+            refused("waylode_kickoff_agent", &terminal_off),
+            Some("terminal")
+        );
+        assert_eq!(
+            refused("waylode_session_teardown", &terminal_off),
+            Some("terminal")
+        );
+        let tasks_off = McpFamilySettings {
+            tasks: false,
+            ..McpFamilySettings::default()
+        };
+        assert_eq!(refused("waylode_add_task", &tasks_off), Some("tasks"));
+        assert_eq!(refused("waylode_kickoff_agent", &tasks_off), None);
+    }
+
+    #[test]
+    fn a_refused_facet_says_which_family_to_switch_back_on_and_ungated_ones_never_refuse() {
+        let mut mcp = McpFamilySettings::default();
+        assert_eq!(mcp_resource_refusal_with("insights", &mcp), None);
+        mcp.insights = false;
+        let message = mcp_resource_refusal_with("insights", &mcp).unwrap();
+        assert!(
+            message.contains("'insights'") && message.contains("tools.json"),
+            "{message}"
+        );
+        assert_eq!(mcp_resource_refusal_with("status", &mcp), None);
+        assert_eq!(mcp_resource_refusal_with("tasks", &mcp), None);
+    }
+
+    #[test]
+    fn resource_facets_answer_to_the_family_that_serves_the_same_document() {
+        let mcp = McpFamilySettings {
+            insights: false,
+            tasks: false,
+            devmap: false,
+            worktrees: false,
+            ..McpFamilySettings::default()
+        };
+        for (facet, family) in [
+            ("insights", "insights"),
+            ("collisions", "insights"),
+            ("ledger", "insights"),
+            ("tasks", "tasks"),
+            ("codeintel", "devmap"),
+            ("blast", "devmap"),
+            ("radar", "worktrees"),
+        ] {
+            let gate = mcp_resource_gate(facet).expect(facet);
+            assert_eq!(
+                mcp_gate_refusal(gate, &mcp).map(McpFamily::key),
+                Some(family),
+                "{facet}"
+            );
+        }
+        for facet in ["status", "peers", "threads", "handoffs"] {
+            let gate = mcp_resource_gate(facet).expect(facet);
+            assert_eq!(mcp_gate_refusal(gate, &mcp), None, "{facet}");
+        }
+        assert_eq!(mcp_resource_gate("not_a_facet"), None);
     }
 
     #[test]

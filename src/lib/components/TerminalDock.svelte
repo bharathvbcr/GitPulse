@@ -417,10 +417,15 @@
     bind:this={host}
     use:popover={dockDismissOptions}
     class="flex flex-col {overlay ? 'absolute inset-x-0 bottom-0' : 'shrink-0'}"
+    class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
+    class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
     class:hidden={!open && !leaving}
-    style="height: {height}px; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${height}px`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    data-waylode-moddable="true"
+    data-waylode-region="terminal-dock"
     data-terminal-dock
     data-dock-mode={overlay ? "overlay" : "docked"}
+    data-dock-position={overlay ? "overlay" : $interfaceStore.terminalDockPosition}
   >
   <div
     bind:this={sheet}

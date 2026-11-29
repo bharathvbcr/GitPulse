@@ -356,6 +356,28 @@ export function discoverCrateLocks(root) {
 }
 
 /**
+ * Crates under `crates/` that ship beside the app and report its version but
+ * do not depend on the app crate, so their lock never records it and the
+ * lock-based discovery cannot see them. Named here instead.
+ */
+export const APP_VERSIONED_CRATES = Object.freeze(["waylode-gate-proxy"]);
+
+/**
+ * Whether a `crates/<name>/` crate must track the app version: its lock
+ * records the app crate, or its manifest names one of APP_VERSIONED_CRATES.
+ *
+ * @param {string} lockText
+ * @param {string | null} manifestText `null` when the crate has no manifest
+ * @returns {boolean}
+ */
+export function crateFollowsAppVersion(lockText, manifestText) {
+  if (parseCargoLockVersion(lockText, CRATE_NAME) !== null) return true;
+  if (manifestText === null) return false;
+  const name = parseCargoTomlName(manifestText);
+  return name !== null && APP_VERSIONED_CRATES.includes(name);
+}
+
+/**
  * Every `src-tauri/crates/<name>/Cargo.toml`, in a stable order.
  *
  * @param {string} root
@@ -521,7 +543,8 @@ export function collectVersions(sources) {
   // copy lags. Its own `[package]` version and lock entry must also track the
   // app version so companion CLIs (e.g. `waylode-worktree`, `waylode-rustc`)
   // do not report a stale pre-reset release version. A lock with no entry for
-  // the app crate is not a version source.
+  // the app crate is not a version source unless its manifest names a crate in
+  // APP_VERSIONED_CRATES (e.g. `waylode-gate-proxy`, which never depends on it).
   for (const lock of discoverCrateLocks(sources.root)) {
     const rel = path.relative(sources.root, lock).split(path.sep).join("/");
     let text;
@@ -531,10 +554,22 @@ export function collectVersions(sources) {
       found.push({ label: `${rel} (${CRATE_NAME})`, file: lock, version: null, error: /** @type {Error} */ (err).message });
       continue;
     }
-    if (parseCargoLockVersion(text, CRATE_NAME) === null) continue;
-    add(`${rel} (${CRATE_NAME})`, lock, () => parseCargoLockVersion(text, CRATE_NAME));
-
     const manifest = path.join(path.dirname(lock), "Cargo.toml");
+    let manifestSource = null;
+    try {
+      manifestSource = existsSync(manifest) ? readFileSync(manifest, "utf8") : null;
+    } catch (err) {
+      // Whether this crate tracks the app version cannot be told, so the
+      // unreadable manifest is itself a failing source, never a skipped crate.
+      const manifestRel = path.relative(sources.root, manifest).split(path.sep).join("/");
+      found.push({ label: manifestRel, file: manifest, version: null, error: /** @type {Error} */ (err).message });
+      continue;
+    }
+    if (!crateFollowsAppVersion(text, manifestSource)) continue;
+    if (parseCargoLockVersion(text, CRATE_NAME) !== null) {
+      add(`${rel} (${CRATE_NAME})`, lock, () => parseCargoLockVersion(text, CRATE_NAME));
+    }
+
     if (existsSync(manifest)) {
       const manifestRel = path.relative(sources.root, manifest).split(path.sep).join("/");
       let manifestText = "";

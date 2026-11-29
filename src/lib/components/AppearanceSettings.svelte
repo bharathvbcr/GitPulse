@@ -494,7 +494,7 @@
         label="Text size"
         value={prefs.uiFontScale}
         min={0.75}
-        max={1.4}
+        max={1.5}
         step={0.05}
         format={(n) => `${Math.round(n * 100)}%`}
         oninput={(next) => interfaceStore.setFontScale(next)}

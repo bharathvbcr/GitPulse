@@ -13,6 +13,9 @@ export const SETTINGS_SECTION_IDS = [
   "layout",
   "views",
   "features",
+  "mods",
+  "terminal",
+  "profiles",
   "graph",
   "diff",
   "analysis",
@@ -52,6 +55,21 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "features",
     label: "Features",
     summary: "Turn views, sections and background work off. Unlike Views, this closes every door.",
+  },
+  {
+    id: "mods",
+    label: "Mods",
+    summary: "Install declarative mods: scoped CSS, palette commands and status-bar slots. A mod stays off until you enable it.",
+  },
+  {
+    id: "terminal",
+    label: "Terminal",
+    summary: "Dock placement, fonts, scrollback buffers, input, and WebGL rendering.",
+  },
+  {
+    id: "profiles",
+    label: "Profiles & Sync",
+    summary: "Switch workspace presets or export and import portable settings.",
   },
   {
     id: "graph",

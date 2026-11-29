@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -133,6 +133,8 @@ describe("release version gate", () => {
       `crates/waylode-worktree/Cargo.lock (${CRATE_NAME})`,
       "crates/waylode-worktree/Cargo.toml",
       "crates/waylode-worktree/Cargo.lock (waylode-worktree)",
+      "crates/waylode-gate-proxy/Cargo.toml",
+      "crates/waylode-gate-proxy/Cargo.lock (waylode-gate-proxy)",
       "plugins/waylode/plugin.json",
       "plugins/waylode/.claude-plugin/plugin.json",
       "plugins/waylode/.codex-plugin/plugin.json",
@@ -209,6 +211,44 @@ describe("release version gate", () => {
     expect(stdout).toMatch(/crates\/waylode-worktree\/Cargo\.toml = "9\.9\.9"/);
     expect(stdout).toMatch(/crates\/waylode-worktree\/Cargo\.lock \(waylode-worktree\) = "9\.9\.9"/);
   });
+
+  it("fails when waylode-gate-proxy drifts from the app version although its lock never records the app crate", async () => {
+    // The gate proxy depends on nothing in the app, so lock-based discovery
+    // alone skipped it and it shipped at a stale 1.5.0.
+    const dir = await scratchTree("gate-proxy-drift");
+    await mkdir(path.join(dir, "crates", "waylode-gate-proxy"), { recursive: true });
+    await writeFile(
+      path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml"),
+      `[package]\nname = "waylode-gate-proxy"\nversion = "1.5.0"\n`,
+    );
+    await writeFile(
+      path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"),
+      `version = 4\n\n[[package]]\nname = "waylode-gate-proxy"\nversion = "1.5.0"\n`,
+    );
+    const { code, stdout } = await runScript(["--root", dir]);
+    expect(code).toBe(1);
+    expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.toml = "1\.5\.0"/);
+    expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.lock \(waylode-gate-proxy\) = "1\.5\.0"/);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    "fails, rather than skipping the crate, when a crates/<name>/Cargo.toml exists but cannot be read",
+    async () => {
+      const dir = await scratchTree("unreadable-manifest");
+      await mkdir(path.join(dir, "crates", "waylode-gate-proxy"), { recursive: true });
+      const manifest = path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml");
+      await writeFile(manifest, `[package]\nname = "waylode-gate-proxy"\nversion = "0.4.2"\n`);
+      await writeFile(
+        path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"),
+        `version = 4\n\n[[package]]\nname = "waylode-gate-proxy"\nversion = "0.4.2"\n`,
+      );
+      await chmod(manifest, 0o000);
+      const { code, stdout } = await runScript(["--root", dir]);
+      expect(code).toBe(1);
+      expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.toml/);
+      expect(stdout).toMatch(/EACCES|permission denied/i);
+    },
+  );
 
   it("fails when an internal crate under src-tauri/crates/ disagrees with its lockfile or src-tauri/Cargo.lock", async () => {
     const dir = await scratchTree("internal-crate-lock-drift");

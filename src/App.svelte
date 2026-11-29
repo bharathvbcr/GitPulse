@@ -16,6 +16,8 @@
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
   import { interfaceStore } from "./lib/stores/interfaceStore";
+  import { eventMatchesBinding, resolveKeymap } from "./lib/keyboard/keymap";
+  import { hostPlatform } from "./lib/stores/platformStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
   import { preflightProblem } from "./lib/repos/gitPreflight";
@@ -63,7 +65,7 @@
   import { isImeComposition } from "./lib/keyboard/imeGuard";
   import { sectionForChord } from "./lib/views/viewShortcuts";
   import { featureStore } from "./lib/features/featureStore";
-  import { sectionDisabled } from "./lib/features/clamp";
+  import { elementHidden, featureReason, sectionDisabled, surfaceDisabled, viewDisabled } from "./lib/features/clamp";
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
@@ -75,6 +77,11 @@
   import CoachMark from "./lib/components/CoachMark.svelte";
   // The gate loads the tour's component only while the tour is open.
   import ProductTour from "./lib/components/onboarding/ProductTourGate.svelte";
+  // The mods store (and the palette-action table it brings) is not needed for
+  // first paint: it loads after mount, and again on demand for the Help menu.
+  const loadModsBoot = () => import("./lib/mods/boot");
+  import { modsFailureMessage } from "./lib/mods/failure";
+  const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
   import {
     dismissFirstRun,
@@ -92,7 +99,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
@@ -310,6 +317,13 @@
   );
   let fleetMounted = $state(false);
   let tasksMounted = $state(false);
+  // A surface turned off in Settings → Features cannot stay the one on screen.
+  $effect(() => {
+    const surface = $interfaceStore.globalSurface;
+    if (surface !== "repository" && surfaceDisabled(surface, $featureStore.disabled)) {
+      interfaceStore.setGlobalSurface("repository");
+    }
+  });
   let agentsMounted = $state(false);
   let fleetShed = $state(false);
   let tasksShed = $state(false);
@@ -793,44 +807,86 @@
         e.target instanceof HTMLInputElement ||
         e.target instanceof HTMLTextAreaElement ||
         (e.target as HTMLElement | null)?.isContentEditable;
+      const os = get(hostPlatform).os;
+      const disabledFeatures = get(featureStore).disabled;
+      const matched = resolveKeymap(get(interfaceStore).keymapOverrides, os).find((b) => {
+        if (!b.allowInInput && isInput) return false;
+        if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
+        return eventMatchesBinding(e, b, os);
+      });
 
-      if ((e.metaKey || e.ctrlKey) && (e.key === "=" || e.key === "+")) {
-        e.preventDefault();
-        interfaceStore.zoomIn();
-        return;
+      if (matched) {
+        switch (matched.id) {
+          case "zoom.in":
+          case "zoom.out":
+          case "zoom.reset":
+            e.preventDefault();
+            if (matched.id === "zoom.in") interfaceStore.zoomIn();
+            else if (matched.id === "zoom.out") interfaceStore.zoomOut();
+            else interfaceStore.resetZoom();
+            return;
+          case "palette.open":
+            if (!paletteMounted) {
+              e.preventDefault();
+              openCommandPalette();
+              return;
+            }
+            break;
+          case "shortcuts.open":
+          case "settings.open":
+            e.preventDefault();
+            if (matched.id === "shortcuts.open") isShortcutsOpen = true;
+            else isSettingsModalOpen = true;
+            return;
+          case "dock.toggle":
+            if ($repoStore.currentPath) {
+              e.preventDefault();
+              repoStore.toggleTerminal();
+              return;
+            }
+            break;
+          case "zen.toggle":
+            e.preventDefault();
+            interfaceStore.toggleZenMode();
+            return;
+          case "surface.fleet":
+            e.preventDefault();
+            interfaceStore.toggleFleet();
+            return;
+          case "surface.agents":
+            e.preventDefault();
+            interfaceStore.setAgentsOpen(true);
+            return;
+          case "view.work":
+          case "view.code":
+          case "view.history":
+          case "view.insights":
+          case "view.mavi": {
+            const tab = matched.id.slice("view.".length) as "work" | "code" | "history" | "insights" | "mavi";
+            if ($repoStore.currentPath && !viewDisabled(tab, disabledFeatures)) {
+              e.preventDefault();
+              interfaceStore.setGlobalSurface("repository");
+              repoStore.setActiveTab(tab);
+              return;
+            }
+            break;
+          }
+          case "search.find":
+            if (
+              !isImeComposition(e) &&
+              fieldOwnsFindChord({
+                hasRepository: Boolean($repoStore.currentPath),
+                defaultPrevented: e.defaultPrevented,
+              })
+            ) {
+              e.preventDefault();
+              focusPageSearch();
+              return;
+            }
+            break;
+        }
       }
-      if ((e.metaKey || e.ctrlKey) && e.key === "-") {
-        e.preventDefault();
-        interfaceStore.zoomOut();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "0") {
-        e.preventDefault();
-        interfaceStore.resetZoom();
-        return;
-      }
-      // ⌘K before the palette has ever been opened: its own listener does not
-      // exist yet, so App answers this one press and the palette takes over.
-      // Once mounted it owns the chord, including toggling closed again.
-      if (!paletteMounted && (e.metaKey || e.ctrlKey) && e.key === "k") {
-        e.preventDefault();
-        openCommandPalette();
-        return;
-      }
-      if ((e.metaKey || e.ctrlKey) && e.key === "/") {
-        e.preventDefault();
-        isShortcutsOpen = true;
-        return;
-      }
-      // ⌃` toggles the terminal dock, the chord every terminal-hosting editor
-      // uses. Deliberately Control on macOS too: ⌘` is the OS window cycler.
-      // Guarded on an open repository because the dock lives inside the
-      // repository pane and has no shell to attach to without one.
-      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === "`" && $repoStore.currentPath) {
-        e.preventDefault();
-        repoStore.toggleTerminal();
-        return;
-      }
+
       if (
         isCommitSearchChord(e) &&
         !isImeComposition(e) &&
@@ -843,10 +899,7 @@
         focusPageSearch();
         return;
       }
-      // ⌥1…⌥n selects a section of the ACTIVE view. The consolidation left
-      // fourteen sections reachable only by mouse or by typing a palette
-      // phrase; this restores a chord for each without spending more ⌘ digits.
-      // Matched on `code` because ⌥1 on a Mac produces "¡".
+      // ⌥1…⌥n selects a section of the ACTIVE view. Matched on `code` because ⌥1 on a Mac produces "¡".
       if (!isInput && $repoStore.currentPath) {
         const section = sectionForChord($repoStore.activeTab, {
           alt: e.altKey,
@@ -880,6 +933,12 @@
     );
 
     if (isTauri()) {
+      loadModsBoot()
+        .then((boot) => boot.startMods(track, reportMods))
+        .catch((error) => {
+          diagnostics.warn("boot:mods", error);
+          reportMods(modsFailureMessage("start", error));
+        });
       let notified = false;
       const sync = createMenuSync(
         (state) => invoke<void>("cmd_set_menu_state", { presentation: state }),
@@ -977,6 +1036,10 @@
       releaseNotes: () => openHelpPage("releases"),
       reportIssue: () => openHelpPage("issues/new/choose"),
       setupTools: openToolsSetup,
+      enterSafeMode: () =>
+        void loadModsBoot()
+          .then((boot) => boot.enterSafeMode(reportMods))
+          .catch((error) => reportMods(modsFailureMessage("enter Safe Mode", error))),
       openWalkthrough: () => {
         isSettingsModalOpen = false;
         window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
@@ -1418,6 +1481,9 @@
          lives on the row inside it: the tiers (1100, 1280, 1440, 1600) are then
          the window's own width, as HEADER_SPEC section 4 states them. -->
     <header
+    data-waylode-moddable="true"
+    data-waylode-region="titlebar"
+    class:hidden={$interfaceStore.zenMode}
     class="@container gp-glass gp-repo-tabs relative bg-background shrink-0 select-none min-w-0 {macos
       ? 'h-12'
       : 'h-10'}"
@@ -1438,9 +1504,12 @@
     <RepoTabBar onOpen={() => void repoStore.pickAndOpenRepo()} onClone={openCloneDialog} />
 
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
-    <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full">
-      {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
-        <HarnessBadge variant="compact" />
+    <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
+      <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      {#if !elementHidden("manvi", $featureStore.disabled)}
+        {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
+          <HarnessBadge variant="compact" />
+        {/if}
       {/if}
       <!-- "When recorded" hides this only while the log is genuinely empty,
            errors and warnings alike; the palette opens Diagnostics either way. -->
@@ -1449,6 +1518,7 @@
         onclick={() => (isDiagnosticsOpen = true)}
         title="Diagnostics — errors, warnings and crash logs"
         aria-label="Open Diagnostics"
+        data-waylode-protected="true"
         class="gp-icon-btn relative"
       >
         <Bug size={14} />
@@ -1469,8 +1539,21 @@
   <!-- Row 2 (HEADER_SPEC section 3): the lenses on the selected repository.
        Not rendered on the welcome screen. Under a global surface it stays
        mounted, inert, so the workspace never jumps. -->
-  {#if $repoStore.currentPath}
-    <ViewBar {conflictedCount} />
+  {#if !$interfaceStore.zenMode}
+    {#if $repoStore.currentPath}
+      <ViewBar {conflictedCount} />
+    {/if}
+  {/if}
+  {#if $interfaceStore.zenMode}
+    <button
+      type="button"
+      class="gp-chip fixed top-2 right-3 cursor-pointer"
+      style:z-index={LAYERS.TOOLTIP}
+      onclick={() => interfaceStore.setZenMode(false)}
+      title="Exit Zen mode"
+    >
+      Exit Zen
+    </button>
   {/if}
   </svelte:boundary>
 
@@ -1536,12 +1619,24 @@
       </div>
     </div>
   {:else}
-      <div class="flex-1 flex overflow-hidden relative">
-        <svelte:boundary failed={sidebarFailed} onerror={(error) => paneCrashes.report("sidebar", error)}>
-          <Sidebar />
-        </svelte:boundary>
+      <div
+        class="flex-1 flex overflow-hidden relative {$interfaceStore.sidebarSide === 'right' ? 'flex-row-reverse' : ''}"
+        data-waylode-sidebar-side={$interfaceStore.sidebarSide}
+      >
+        {#if !$interfaceStore.zenMode}
+          <svelte:boundary failed={sidebarFailed} onerror={(error) => paneCrashes.report("sidebar", error)}>
+            <Sidebar />
+          </svelte:boundary>
+        {/if}
         <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("workspace", error)}>
-          <main id={VIEW_PANE_ID} class="gp-workspace flex-1 flex flex-col min-w-0 bg-background gp-pane">
+          <main
+            id={VIEW_PANE_ID}
+            data-waylode-moddable="true"
+            data-waylode-region="workspace"
+            data-waylode-view={$repoStore.activeTab}
+            data-waylode-section={$repoStore.viewSections[$repoStore.activeTab] ?? ""}
+            class="gp-workspace flex-1 flex {$interfaceStore.terminalDockPosition === 'right' ? 'flex-row' : 'flex-col'} min-w-0 bg-background gp-pane"
+          >
             <!-- No {#key activeTab} and no {#key currentPath}: keying here
                  destroyed and rebuilt the entire pane on every view switch
                  (and, for currentPath, on every repository switch) and
@@ -1549,7 +1644,7 @@
                  per tab. The {#if} chain alone swaps panes; state lives in
                  stores. The per-repository leaves are keyed where they live,
                  inside ViewSectionPanel. -->
-            <div class="gp-view flex-1 flex flex-col min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
+            <div class="gp-view flex-1 flex flex-col min-w-0 min-h-0" style:visibility={viewCoveredByTerminal ? "hidden" : null} inert={viewCoveredByTerminal}>
               {#if $repoStore.activeTab === "work"}
                 <WorkspaceView
                   loadConflict={loadConflictEditor}
@@ -1598,9 +1693,11 @@
       </div>
 
       <!-- Bottom Ambient Status Bar -->
+      {#if !$interfaceStore.zenMode}
       <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("status", error)}>
       <StatusBar onOpenShortcuts={() => (isShortcutsOpen = true)} bind:shown={statusBarShown} />
       </svelte:boundary>
+      {/if}
 
     <!-- First-run coach mark onboarding tip -->
     <CoachMark
@@ -1620,7 +1717,8 @@
         <p class="text-meta text-textMuted leading-relaxed mb-2">
           Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
         </p>
-        <div class="flex items-center gap-2">
+        <LazyMount load={loadWorkspacePresetPicker} name="the workspace preset picker" />
+        <div class="flex items-center gap-2 mt-2">
           <button
             type="button"
             class="gp-btn text-meta px-2 py-0.5"
@@ -1671,9 +1769,9 @@
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
   {/if}
 
-  {#if tasksMounted}
+  {#if tasksMounted && !surfaceDisabled("tasks", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("tasks", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "tasks"} data-waylode-moddable="true" data-waylode-region="surface-tasks">
         {#if tasksShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -1683,11 +1781,11 @@
     </svelte:boundary>
   {/if}
 
-  {#if fleetMounted}
+  {#if fleetMounted && !surfaceDisabled("fleet", $featureStore.disabled)}
     <!-- Workspace-scoped, so it survives repository switches; hidden rather
          than unmounted for the same reason the terminal is. -->
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("fleet", error)}>
-      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen}>
+      <div class="flex-1 flex flex-col min-h-0" class:hidden={!fleetOpen} data-waylode-moddable="true" data-waylode-region="surface-fleet">
         {#if fleetShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -1697,9 +1795,9 @@
     </svelte:boundary>
   {/if}
 
-  {#if agentsMounted}
+  {#if agentsMounted && !surfaceDisabled("agents", $featureStore.disabled)}
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("agents", error)}>
-      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"}>
+      <div class="gp-workspace flex-1 flex flex-col min-h-0 min-w-0 bg-background gp-pane" class:hidden={$interfaceStore.globalSurface !== "agents"} data-waylode-moddable="true" data-waylode-region="surface-agents">
         {#if agentsShed}
           <Skeleton variant="pane-shell" />
         {:else}
@@ -1737,9 +1835,11 @@
     {/if}
     <Tooltip />
   </svelte:boundary>
-  <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
-    <PromptModal />
-  </svelte:boundary>
+  <div data-waylode-protected="true" class="contents">
+    <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>
+      <PromptModal />
+    </svelte:boundary>
+  </div>
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("diagnostics", error)}>
     {#if diagnosticsMounted}
       <LazyMount load={loadDiagnosticsModal} name="Diagnostics" props={{ isOpen: isDiagnosticsOpen, onClose: () => (isDiagnosticsOpen = false), onReportIssue: () => openHelpPage("issues/new/choose") }} />

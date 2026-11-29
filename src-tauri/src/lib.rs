@@ -62,6 +62,7 @@ pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
+pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
@@ -277,6 +278,7 @@ pub fn run() {
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
+        .manage(mods::ModsState::load_default())
         .setup(|app| {
             // Migrate WebView origin data before `"main"` is created on all 3 OSes.
             // On macOS `launch::establish` already ran this for bundled launches;
@@ -458,6 +460,19 @@ pub fn run() {
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
             workbench::agy_plugin::apply_from_settings();
+            if !mods::is_safe_mode() {
+                if let Ok(root) = mods::mods_root_dir() {
+                    if let Ok(w) = mods::watcher::ModWatcher::start(app.handle().clone(), &root) {
+                        use tauri::Manager as _;
+                        let mods_state = app.state::<mods::ModsState>();
+                        let mut guard = mods_state
+                            .watcher
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(w);
+                    }
+                }
+            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
@@ -929,6 +944,14 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_mods_list,
+            cmd_mods_install,
+            cmd_mods_set_enabled,
+            cmd_mods_uninstall,
+            cmd_mods_approve_consent,
+            cmd_mods_safe_mode,
+            cmd_config_export,
+            cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
         ])

@@ -1,4 +1,13 @@
-import { isPinned, sectionFeatureId, viewFeatureId, isKnownFeature } from "./catalog";
+import {
+  hideFeatureId,
+  isKnownFeature,
+  isPinned,
+  sectionFeatureId,
+  surfaceFeatureId,
+  viewFeatureId,
+  type GlobalSurfaceName,
+  type HideName,
+} from "./catalog";
 import type { ViewTab } from "../repos/persist";
 import {
   defaultSectionFor,
@@ -9,9 +18,38 @@ import {
 /** The reason every door gives for a feature that is off. */
 export const DISABLED_REASON = "Turned off in Settings → Features";
 
+/** The reason a door gives for an element hidden by a `hide:*` feature. */
+export const HIDDEN_REASON = "Hidden in Settings → Features";
+
+/** Palette items that open a global surface, by the surface they open. */
+const SURFACE_ITEMS: Readonly<Record<string, GlobalSurfaceName>> = {
+  fleet: "fleet",
+  tasks: "tasks",
+  agents: "agents",
+};
+
+/**
+ * Why a door for `id` is closed, or undefined when it is open. A `hide:*` id
+ * says "hidden"; everything else says "turned off".
+ */
+export function featureReason(id: string, disabled: readonly string[]): string | undefined {
+  if (!isFeatureDisabled(id, disabled)) return undefined;
+  return id.startsWith("hide:") ? HIDDEN_REASON : DISABLED_REASON;
+}
+
 /** A disabled list is user data and may carry pinned ids; those never count. */
 export function isFeatureDisabled(id: string, disabled: readonly string[]): boolean {
   return !isPinned(id) && disabled.includes(id);
+}
+
+/** True when a global surface (Fleet, Tasks, Agents) is turned off. */
+export function surfaceDisabled(name: GlobalSurfaceName, disabled: readonly string[]): boolean {
+  return isFeatureDisabled(surfaceFeatureId(name), disabled);
+}
+
+/** True when an interface element is hidden by a `hide:*` feature. */
+export function elementHidden(name: HideName, disabled: readonly string[]): boolean {
+  return isFeatureDisabled(hideFeatureId(name), disabled);
 }
 
 export function viewDisabled(view: ViewTab, disabled: readonly string[]): boolean {
@@ -119,13 +157,17 @@ export function withFeatureState(
  * undefined. Item ids that start with a view id belong to that view; when the
  * next segment is one of its sections they belong to the section too, so the
  * hand-added doors (`history:head-moves`, `code:blame`, `mavi:new`) follow
- * their view without a list that can drift.
+ * their view without a list that can drift. The global surfaces and the dock
+ * toggle are the only ids named here, because they belong to no view.
  */
 export function featureReasonForItem(
   itemId: string,
   disabled: readonly string[],
 ): string | undefined {
   if (disabled.length === 0) return undefined;
+  const surface = SURFACE_ITEMS[itemId];
+  if (surface !== undefined) return surfaceDisabled(surface, disabled) ? DISABLED_REASON : undefined;
+  if (itemId === "terminal-dock") return elementHidden("terminal", disabled) ? HIDDEN_REASON : undefined;
   const [head, next] = itemId.split(":");
   const view = REGISTERED_VIEWS.find((entry) => entry.id === head);
   if (!view) return undefined;

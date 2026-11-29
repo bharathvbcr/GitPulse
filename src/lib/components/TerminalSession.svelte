@@ -69,26 +69,65 @@
     return `#${parts.slice(0, 3).map(byte).join("")}${opacity}`;
   }
 
+  function hexWithAlpha(value: string, alpha: number): string {
+    const clean = hexColor(value).trim();
+    const byte = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+    const alphaHex = byte(alpha * 255);
+    if (/^#[0-9a-f]{6}$/i.test(clean)) return `${clean.toLowerCase()}${alphaHex}`;
+    if (/^#[0-9a-f]{3}$/i.test(clean)) {
+      const r = clean[1], g = clean[2], b = clean[3];
+      return `#${r}${r}${g}${g}${b}${b}${alphaHex}`.toLowerCase();
+    }
+    const triplet = clean.match(/^(\d{1,3})\s+(\d{1,3})\s+(\d{1,3})$/);
+    if (triplet) {
+      return `#${byte(Number(triplet[1]))}${byte(Number(triplet[2]))}${byte(Number(triplet[3]))}${alphaHex}`;
+    }
+    return "#809eff52";
+  }
+
   /**
    * The palette xterm is given, from a reader of CSS tokens.
    *
    * Every value that can be translucent is spelled in a form xterm parses on
-   * its own (`hexColor`). The selection colour used to be written as
-   * `rgb(128 158 255 / 0.32)`, which is neither hex nor the comma form xterm's
-   * parser accepts: it went to the canvas probe, which throws for alpha below
-   * 255, the parser swallowed the throw, and every terminal selected in
-   * xterm's default translucent white instead. The other colours are opaque
-   * by construction (`--c-*` channel triplets), which the probe reads.
+   * its own (`hexColor`). Derives selectionBackground from `--accent-color`
+   * and populates all 16 ANSI colors from derived theme tokens (or optional
+   * `--gp-ansi-*` overrides).
    */
   export function buildTermTheme(v: (name: string, fallback: string) => string): Record<string, string> {
+    const accent = v("--accent-color", "#809eff");
+    const fg = v("--text-primary", "#e9edf8");
+    const bg = hexColor(v("--bg-terminal", "#141a29"));
+    const muted = v("--text-muted", "#8b949e");
+    const red = v("--gp-ansi-red", v("--color-danger", "#f87171"));
+    const green = v("--gp-ansi-green", v("--color-ok", "#34d399"));
+    const yellow = v("--gp-ansi-yellow", v("--color-warn", "#fbbf24"));
+    const blue = v("--gp-ansi-blue", v("--color-info", "#60a5fa"));
+    const magenta = v("--gp-ansi-magenta", v("--c-syntax-keyword", "#c084fc"));
+    const cyan = v("--gp-ansi-cyan", v("--c-syntax-type", "#22d3ee"));
     return {
-      background: hexColor(v("--bg-terminal", "#141a29")),
-      foreground: v("--text-primary", "#e9edf8"),
-      cursor: v("--accent-color", "#809eff"),
+      background: bg,
+      foreground: fg,
+      cursor: accent,
       // The glyph drawn INSIDE a block cursor, so it is a foreground and stays
       // opaque even when the surface behind it does not.
       cursorAccent: v("--bg-surface", "#141a29"),
-      selectionBackground: hexColor("rgb(128 158 255 / 0.32)"),
+      selectionBackground: hexWithAlpha(accent, 0.32),
+      black: v("--gp-ansi-black", v("--bg-surface", "#1e293b")),
+      red,
+      green,
+      yellow,
+      blue,
+      magenta,
+      cyan,
+      white: v("--gp-ansi-white", fg),
+      brightBlack: v("--gp-ansi-bright-black", muted),
+      brightRed: v("--gp-ansi-bright-red", red),
+      brightGreen: v("--gp-ansi-bright-green", green),
+      brightYellow: v("--gp-ansi-bright-yellow", yellow),
+      brightBlue: v("--gp-ansi-bright-blue", blue),
+      brightMagenta: v("--gp-ansi-bright-magenta", magenta),
+      brightCyan: v("--gp-ansi-bright-cyan", cyan),
+      brightWhite: v("--gp-ansi-bright-white", fg),
     };
   }
 
@@ -574,10 +613,33 @@
    * would rebuild the colour set and the glyph atlas of every session, the
    * hidden ones included.
    */
+  const DEFAULT_TERM_FONT_STACK =
+    "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace";
+
+  function resolvedTermFontFamily(): string {
+    if (typeof document === "undefined" || typeof getComputedStyle !== "function") {
+      return DEFAULT_TERM_FONT_STACK;
+    }
+    const css = getComputedStyle(document.documentElement);
+    return (
+      css.getPropertyValue("--gp-font-mono").trim() ||
+      css.getPropertyValue("--font-mono").trim() ||
+      DEFAULT_TERM_FONT_STACK
+    );
+  }
+
   function applyTheme() {
     if (!term) return;
+    const nextFont = resolvedTermFontFamily();
+    const fontChanged = term.options.fontFamily !== nextFont;
+    if (fontChanged) {
+      term.options.fontFamily = nextFont;
+    }
     const next = termTheme();
-    if (sameTheme(appliedTheme, next)) return;
+    if (sameTheme(appliedTheme, next)) {
+      if (fontChanged) gpu?.clearAtlas();
+      return;
+    }
     appliedTheme = next;
     term.options.theme = next;
     gpu?.clearAtlas();
@@ -810,8 +872,7 @@
   function ensureTerm(): XTerm | null {
     if (term) return term;
     const created = new XTerm({
-      fontFamily:
-        "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+      fontFamily: resolvedTermFontFamily(),
       fontSize,
       lineHeight: 1.15,
       ...macOptionOptions(get(hostPlatform).os, get(interfaceStore).terminalOptionAsMeta),

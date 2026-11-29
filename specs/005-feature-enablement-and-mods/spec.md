@@ -25,7 +25,7 @@ Three failures follow if nothing changes:
 | --- | --- | --- |
 | **Owns** | The `features` block of `tools.json` and its lenient reader (`src-tauri/src/tool_config.rs`). `cmd_features` / `cmd_features_save`. Rust enforcement of `bg:*` ids in `workbench/ci_watch.rs` and `devmap/live.rs` (`workbench/verification_driver.rs` is deferred with `bg:verification-sweep`). The `features` field of `waylode_status`. The TypeScript feature catalog derived from `VIEW_REGISTRY` (`src/lib/features/`), the pure clamp that maps a disabled view or section to an enabled one, the Settings → Features section, and the door filters (palette, native menu state, header, section bar, shortcut rows, tray, product tour). | `/Users/bharath/Code/devtools/GitPulse` |
 | **Delegates To** | Paid and hosted capabilities → the edition gate of spec 003 (`src-tauri/src/remote/config.rs`). Enablement can only narrow what that gate allows; it never grants. Repository authorization → the guarded Git commands and repository trust. Policy decisions → **Manvi**. | spec 003, `Manvi` |
-| **Non-Goals / Forbidden Overlaps** | Never let enablement widen a capability, open a socket, or touch the Keychain. Never make Work → Overview, the minimal status-bar alert strip, Settings or the command palette disableable. Never auto-convert `hiddenViews` into disabled features. Never expose a feature write path over MCP. Never run mod code in the `main` webview (Phase 3 and 4). | `data-model.md`, `research.md` |
+| **Non-Goals / Forbidden Overlaps** | Never let enablement widen a capability, open a socket, or touch the Keychain. Never make Work → Overview, the minimal status-bar alert strip, Settings or the command palette disableable. Never auto-convert `hiddenViews` into disabled features. Never expose a feature write path over MCP. Never run mod code in the `main` webview: a mod contributes sanitized theme CSS (a property allowlist, scoped under the moddable root, never matching recovery doors), palette commands bound to registered actions and UI slots, nothing executable. | `data-model.md`, `research.md` |
 
 ## 3. User Stories & Acceptance Scenarios
 
@@ -103,23 +103,24 @@ So that the app is laid out the way I work. These remain cosmetic and never clos
 
 ### US5: Declarative Mods (Priority: P2, Phase 3)
 As a user who wants to share a setup,
-I want to install a `waylode-mod/1` file carrying themes, key bindings, layout and feature profiles, palette commands bound to registered action ids, and terminal or agent recipes,
-So that I can customize Waylode without running anyone's code. A recipe that spawns a process needs exact-content consent, as `src-tauri/src/engine/worktree_hooks.rs` does today.
+I want to install a `waylode-mod/1` package carrying sanitized theme CSS, palette commands bound to registered action ids, and UI slot contributions,
+So that I can customize Waylode without running anyone's code. On 2026-11-29 the owner approved CSS-carrying mods; key bindings, themes, saved queries and recipes are not mod content (manifests naming them are refused).
 
 **Acceptance Scenarios**:
-- **Scenario: A mod carries no code**
-  - **Given** a `waylode-mod/1` file with a CSS string, a `url()` or a script field
-  - **When** it is installed
-  - **Then** it is refused with the offending paths listed, as the theme validator refuses them.
-- **Scenario: A recipe change revokes consent**
-  - **Given** an approved terminal recipe
-  - **When** one byte of the mod file changes
-  - **Then** the recipe will not run until the new content is approved.
+- **Scenario: A mod's CSS can only theme**
+  - **Given** a mod whose CSS uses a property outside the theming allowlist, an escaped property name, `url()`, `@import`, a custom-property definition, a substring attribute selector or a forbidden pseudo-class
+  - **When** it is installed or refreshed
+  - **Then** the declaration is dropped or the sheet is refused with the reason listed, every remaining selector is scoped under the moddable root, and recovery doors (`data-waylode-protected`) are never matched.
+- **Scenario: Consent is bound to content**
+  - **Given** an installed mod
+  - **When** it has not been enabled, or one byte of its manifest or CSS changes after enabling
+  - **Then** none of its CSS, palette commands or slots apply until the user enables it again from a card showing the full CSS, commands and slots, and an enable carrying a stale content hash is refused.
 
-### US6: Sandboxed And Executable Mods (Priority: P3, Phase 4)
+
+### US6: Sandboxed And Executable Mods (Priority: P3, Phase 4, not built)
 As an advanced user,
 I want panels contributed by a mod,
-So that Waylode can grow surfaces it does not ship. This runs only in a separate webview with its own capability file (no `allow-cmd-*` grants) or as an MCP-backed panel. Executable mods run only out of process. Both need a security review before they are built.
+So that Waylode can grow surfaces it does not ship. Not built: the agy branch's `mods/webview.rs` and `mods/runtime.rs` were stubs (no webview was created, and nothing called the runtime), so on 2026-11-29 the owner chose to drop them. A future panel runs only in a separate webview with its own capability file (no `allow-cmd-*` grants) or as an MCP-backed panel; executable mods run only out of process. Both need a security review first, and manifests naming `sandboxed_panel` or `executable` are refused until then.
 
 **Acceptance Scenarios**:
 - **Scenario: A panel cannot reach app commands**
@@ -148,3 +149,11 @@ So that Waylode can grow surfaces it does not ship. This runs only in a separate
 - **Verification sweep (deferred):** `bg:verification-sweep` is not in Phase 1. The driver settles held done claims without a visible trace, so switching it off would leave cards waiting for verification with no sign of why. It ships in a later lane, once those cards can say "turned off".
 - **Open question:** should Phase 3 mods carry a signature, or only an exact-content hash approved per install? Phase 3 starts with the hash, as `worktree_hooks.rs` does.
 - **Security impact (Phase 1):** two new webview commands read and write the user's own preference in `tools.json`, granted to the `main` window only. MCP gains one read-only field. Enablement only narrows behaviour, and no access widens.
+- **Security impact (customizability and mods port, 2026-11-29):** The owner signed off on mods and the related security items ("Everything, I sign off"), then narrowed the scope to the parts that work ("Real parts only"). What ships:
+  - **Mods:** mods install from a local directory, `.json`, `.wmod` or zip, or from an `https://` git URL. The git clone goes through the guarded seam, with submodules off and LFS smudge skipped. Installs are atomic and size-capped, and symlinks, `.gitmodules` and LFS filters are refused.
+  - **Consent:** mod CSS, palette commands and slots apply only after an explicit enable that is bound to the content hash.
+  - **Settings import and export:** these cannot write protection modes (`shared_checkout_guard`, `host_load_hook_mode`, `idle_memory_mode`, `mcp`).
+  - **MCP switches:** per-family switches in `tools.json` (`mcp`) can refuse MCP tools and resources. Every tool and facet is classified, or allow-listed with a reason.
+  - **Hide switches:** `hide:*` ids only hide UI.
+  - **Not shipped:** no new capability file and no webview scope change (`default.json` stays `windows`).
+ 

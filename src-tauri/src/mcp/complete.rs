@@ -95,7 +95,12 @@ pub fn complete(params: &Value) -> Result<Value, CompleteError> {
     }
 
     let matches: Vec<String> = match argument_name {
-        "repo_path" => repo_path_suggestions(prefix),
+        // The worktree list is the worktrees family's data: withheld while it is off.
+        "repo_path" => repo_path_matches(
+            prefix,
+            crate::tool_config::mcp_worktree_listing_allowed(),
+            cached_worktrees,
+        ),
         // Reachable only if a prompt gains an argument with no source here; an
         // empty list is the truthful answer, not an error.
         _ => Vec::new(),
@@ -126,6 +131,10 @@ fn template_arguments(uri: &str) -> Result<Vec<&'static str>, CompleteError> {
         .map(|rest| rest.split(['/', '{']).next().unwrap_or_default())
         .unwrap_or_default();
     if super::resources::facet_names().contains(&facet) {
+        // A facet whose family is off is not completed, as it is not read.
+        if let Some(refusal) = crate::tool_config::mcp_resource_refusal(facet) {
+            return Err(CompleteError::InvalidParams(refusal));
+        }
         Ok(vec!["repo_path"])
     } else {
         Err(CompleteError::InvalidParams(format!(
@@ -199,9 +208,27 @@ fn scan_worktrees() -> Vec<String> {
 }
 
 /// Repository paths worth suggesting: the repository containing this process's
-/// working directory, and every worktree attached to it.
+/// working directory, and every worktree attached to it. Production goes
+/// through [`repo_path_matches`], which also honours the worktrees family.
+#[cfg(test)]
 fn repo_path_suggestions(prefix: &str) -> Vec<String> {
-    let mut found = cached_worktrees();
+    rank_suggestions(cached_worktrees(), prefix)
+}
+
+/// The suggestions, or none at all while the worktrees family is off: the
+/// listing is not even scanned then.
+fn repo_path_matches(
+    prefix: &str,
+    worktrees_allowed: bool,
+    scan: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
+    if !worktrees_allowed {
+        return Vec::new();
+    }
+    rank_suggestions(scan(), prefix)
+}
+
+fn rank_suggestions(mut found: Vec<String>, prefix: &str) -> Vec<String> {
     found.sort();
     found.dedup();
 
@@ -438,5 +465,14 @@ mod tests {
         assert_eq!(result["completion"]["values"], json!([]));
         assert_eq!(result["completion"]["total"], 0);
         assert_eq!(result["completion"]["hasMore"], false);
+    }
+
+    #[test]
+    fn worktree_paths_are_not_offered_while_the_worktrees_family_is_off() {
+        let found = || vec!["/r".to_string(), "/r/wt-a".to_string()];
+        assert_eq!(repo_path_matches("", true, found), vec!["/r", "/r/wt-a"]);
+        let never_scanned = || -> Vec<String> { panic!("the worktree list must not be scanned") };
+        assert!(repo_path_matches("", false, never_scanned).is_empty());
+        assert!(repo_path_matches("/r", false, never_scanned).is_empty());
     }
 }

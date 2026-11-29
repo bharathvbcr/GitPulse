@@ -17,6 +17,7 @@ import { promptQuickCommit } from "../commit/quickCommit";
 import { buildMenuState } from "./menuState";
 import { themeStore } from "../stores/themeStore";
 import { disabledFeatures } from "../features/featureStore";
+import { hostPlatform } from "../stores/platformStore";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 
 /** Repository identity folds case on Windows and macOS, not on Linux. */
@@ -44,7 +45,7 @@ export interface MenuCommandDeps {
 export function defaultMenuCommandDeps(): MenuCommandDeps {
   return {
     repo: repoStore, state: () => get(repoStore), enabled: (id) => menuActionEnabled(get(nativeMenuState), id),
-    ready: (id) => menuActionEnabled(buildMenuState(get(repoStore), get(interfaceStore), themeStore.preference(), get(repoStore.mutationActivity), false, undefined, undefined, undefined, repoStore.jumpStopCount(), undefined, disabledFeatures()), id),
+    ready: (id) => menuActionEnabled(buildMenuState(get(repoStore), get(interfaceStore), themeStore.preference(), get(repoStore.mutationActivity), false, undefined, undefined, undefined, repoStore.jumpStopCount(), undefined, disabledFeatures(), get(hostPlatform).os), id),
     quickCommit: () => promptQuickCommit(),
     askText, askConfirm, copy: copyText, reveal: revealRepository, open: openExternal,
     commitId: async (repoPath, ref) => ref === "HEAD" ? invoke<string>("cmd_get_head_id", { repoPath }) : ref,

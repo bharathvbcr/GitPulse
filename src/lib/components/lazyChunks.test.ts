@@ -34,9 +34,17 @@ function sourceFiles(dir: string): string[] {
 // was 656 KB against the 640 KB budget, and `bun run build` failed. The strip is
 // on screen at startup, so LazyMount fetches it as the status bar mounts; the
 // browser opens from a tab's menu and is warmed after first paint.
+//
+// The customizability port added three more. Mod slots and the mods store only
+// matter once a mod is installed, and the language mix is a status-bar readout,
+// so none is needed to paint: the slot hosts load as the bars mount, the mods
+// store after the first paint (lib/mods/boot, below).
 const DEFERRED = [
   "HostLoadSegment",
+  "LanguageSegment",
+  "mods/SlotHost",
   "RepoLogoBrowser",
+  "onboarding/WorkspacePresetPicker",
   "onboarding/ProductTour",
   "MergeBranchDialog",
   "ViewGuideArt",
@@ -63,4 +71,17 @@ describe("entry-chunk budget: components kept out of the startup bundle", () => 
       expect(files.some((file) => dynamic.test(file.text))).toBe(true);
     });
   }
+});
+
+describe("entry-chunk budget: the mods store stays off the startup path", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  it("App.svelte never imports the mods store or its action table statically", () => {
+    expect(app).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/mods\/modStore["']/m);
+    expect(app).not.toMatch(/^\s*import\s+(?!type\b)[^;]*from\s+["'][^"']*\/palette\/actionRegistry["']/m);
+    expect(app).toContain('import("./lib/mods/boot")');
+  });
+  it("lib/mods/boot is only reached through a dynamic import", () => {
+    const staticImport = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mods\/boot["']/m;
+    expect(files.filter((file) => staticImport.test(file.text)).map((file) => file.path)).toEqual([]);
+  });
 });

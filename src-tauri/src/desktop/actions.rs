@@ -30,6 +30,7 @@ pub const DOCUMENTATION: &str = "documentation";
 pub const RELEASE_NOTES: &str = "release-notes";
 pub const REPORT_ISSUE: &str = "report-issue";
 pub const SETUP_TOOLS: &str = "setup-tools";
+pub const SAFE_MODE: &str = "safe-mode";
 pub const ZOOM_IN: &str = "zoom-in";
 pub const ZOOM_OUT: &str = "zoom-out";
 pub const RESET_ZOOM: &str = "reset-zoom";
@@ -164,6 +165,7 @@ pub enum NativeAction {
     ReleaseNotes,
     ReportIssue,
     SetupTools,
+    SafeMode,
     ZoomIn,
     ZoomOut,
     ResetZoom,
@@ -248,6 +250,7 @@ impl NativeAction {
             RELEASE_NOTES => Self::ReleaseNotes,
             REPORT_ISSUE => Self::ReportIssue,
             SETUP_TOOLS => Self::SetupTools,
+            SAFE_MODE => Self::SafeMode,
             ZOOM_IN => Self::ZoomIn,
             ZOOM_OUT => Self::ZoomOut,
             RESET_ZOOM => Self::ResetZoom,
@@ -321,6 +324,7 @@ impl NativeAction {
             Self::ReleaseNotes => RELEASE_NOTES,
             Self::ReportIssue => REPORT_ISSUE,
             Self::SetupTools => SETUP_TOOLS,
+            Self::SafeMode => SAFE_MODE,
             Self::ZoomIn => ZOOM_IN,
             Self::ZoomOut => ZOOM_OUT,
             Self::ResetZoom => RESET_ZOOM,

@@ -2,7 +2,10 @@
   import { tick, untrack } from "svelte";
   import { fade, scale } from "svelte/transition";
   import { themeStore, type ThemePreference } from "../stores/themeStore";
-  import { interfaceStore } from "../stores/interfaceStore";
+  import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
+  import LazyMount from "./LazyMount.svelte";
+  import { REGISTERED_VIEWS } from "../views/viewRegistry";
+  import type { GlobalSurfaceName } from "../features/catalog";
   import {
     backdropFade,
     backdropFadeOut,
@@ -32,7 +35,17 @@
     RotateCcw,
     Search,
     X,
+    Puzzle,
+    SquareTerminal,
+    Sliders,
+    ArrowUp,
+    ArrowDown,
+    EyeOff,
   } from "@lucide/svelte";
+
+  const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
+  const loadTerminalSection = () => import("./settings/TerminalSettingsSection.svelte");
+  const loadProfilesSection = () => import("./settings/ProfilesSettingsSection.svelte");
   import { getMcpInfo } from "../insights/client";
   import type { McpInfo } from "../insights/types";
   import { copyText } from "../desktop/clipboard";
@@ -59,7 +72,12 @@
     isSettingsSectionId,
     type SettingsSectionId,
   } from "../ui/settingsSections";
-  import { matchSettings, unsupportedSettingIds } from "../ui/settingsCatalog";
+  import {
+    matchSettings,
+    unsupportedSettingIds,
+    SECTION_RESET_FIELDS,
+    isSectionModified,
+  } from "../ui/settingsCatalog";
   import { hostPlatform } from "../stores/platformStore";
   import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
   import {
@@ -231,7 +249,10 @@
   // grouping alone finds one: knowing that "wrap" lives under Diff & code
   // means already knowing the taxonomy. The catalog answers that instead.
   let query = $state("");
+  let modifiedOnly = $state(false);
+  let peekPreview = $state(false);
   let railEl = $state<HTMLElement>();
+  let searchInputEl = $state<HTMLInputElement>();
 
   // Settings whose implementing code does not exist on this host. Excluded from
   // the catalog search too, so typing "dock" on Windows cannot open a section
@@ -264,7 +285,11 @@
   const filter = $derived(matchSettings(query, unsupported));
   const matchedSettings = $derived(new Set(filter.settings));
   const railSections = $derived(
-    SETTINGS_SECTIONS.filter((entry) => filter.sections.includes(entry.id)),
+    SETTINGS_SECTIONS.filter(
+      (entry) =>
+        filter.sections.includes(entry.id) &&
+        (!modifiedOnly || isSectionModified(entry.id, $interfaceStore)),
+    ),
   );
   const noMatches = $derived(!filter.all && railSections.length === 0);
 
@@ -572,7 +597,7 @@
       confirmLabel: "Restore defaults",
     });
     if (!confirmed) return;
-    interfaceStore.reset();
+    interfaceStore.restoreUserDefaults();
     setTheme("system");
   }
 
@@ -581,6 +606,9 @@
     layout: PanelsTopLeft,
     views: Eye,
     features: ToggleRight,
+    mods: Puzzle,
+    terminal: SquareTerminal,
+    profiles: Sliders,
     graph: GitBranch,
     diff: FileCode,
     analysis: FlaskConical,
@@ -589,6 +617,35 @@
     hygiene: ShieldCheck,
     updates: RefreshCw,
   };
+
+  const SIDEBAR_SIDE_OPTIONS = [
+    { value: "left" as const, label: "Left", title: "Dock sidebar on the left edge" },
+    { value: "right" as const, label: "Right", title: "Dock sidebar on the right edge" },
+  ];
+
+  const STATUS_WIDGET_LABELS: readonly { id: StatusBarWidgetId; label: string }[] = [
+    { id: "language", label: "Language bar" },
+    { id: "cadence", label: "Commit cadence" },
+    { id: "host_load", label: "Host load meter" },
+    { id: "manvi", label: "Manvi badge" },
+    { id: "palette", label: "Palette button" },
+    { id: "shortcuts", label: "Shortcuts button" },
+  ];
+
+  const SURFACE_VISIBILITY_OPTIONS: readonly { id: GlobalSurfaceName; label: string }[] = [
+    { id: "fleet", label: "Fleet" },
+    { id: "agents", label: "Agents" },
+    { id: "tasks", label: "Tasks" },
+  ];
+
+  function moveViewOrder(index: number, delta: -1 | 1) {
+    const order = [...$interfaceStore.viewOrder];
+    const target = index + delta;
+    if (target < 0 || target >= order.length) return;
+    const [moved] = order.splice(index, 1);
+    order.splice(target, 0, moved);
+    interfaceStore.setViewOrder(order);
+  }
 
   const GRAPH_WIDTH_OPTIONS: readonly { value: GraphWidthMode; label: string; title: string }[] = [
     { value: "balanced", label: "Balanced", title: "Balanced width keeps commit messages prominent" },
@@ -685,17 +742,25 @@
     aria-labelledby="settings-modal-title"
     tabindex="-1"
     onclick={(e) => e.target === e.currentTarget && onClose?.()}
-    onkeydown={(e) => isDialogEscape(e) && onClose?.()}
+    onkeydown={(e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        searchInputEl?.focus();
+        searchInputEl?.select();
+        return;
+      }
+      return isDialogEscape(e) && onClose?.();
+    }}
     in:fade={backdropFade()}
     out:fade={backdropFadeOut()}
-    class="gp-scrim bg-black/40 flex items-center justify-center p-4 select-none gp-gpu"
+    class="gp-scrim {peekPreview ? 'bg-black/5' : 'bg-black/40'} flex items-center justify-center p-4 select-none gp-gpu transition-colors"
     style="z-index: {LAYERS.MODAL}"
   >
     <div
       use:trapFocus
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
-      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu"
+      class="w-full max-w-5xl h-184 max-h-[calc(100vh-2rem)] min-h-0 gp-card shadow-float rounded-2xl overflow-hidden flex flex-col font-sans text-xs gp-gpu transition-opacity {peekPreview ? 'opacity-25 hover:opacity-95' : ''}"
     >
       <div class="px-6 pt-5 pb-4 flex items-center justify-between gap-4 shrink-0">
         <div
@@ -706,39 +771,71 @@
           <span>Settings</span>
         </div>
 
-        <!-- Search narrows the rail AND the rows inside each panel, so a hit
-             is visible without hunting down the category it landed in. -->
-        <div class="relative min-w-0 flex-1 max-w-72">
-          <Search
-            size={13}
-            class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
-          />
-          <input
-            type="search"
-            bind:value={query}
-            onkeydown={(e) => {
-              // Escape with text in the field clears it; the dialog stays open.
-              // On an empty field it bubbles up and closes Settings.
-              if (escapeClearsSearch(e, query)) {
-                e.preventDefault();
-                e.stopPropagation();
-                query = "";
-              }
-            }}
-            placeholder="Search settings"
-            aria-label="Search settings"
-            class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
-          />
-          {#if query}
-            <button
-              type="button"
-              onclick={() => (query = "")}
-              aria-label="Clear settings search"
-              class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-textMuted hover:text-textPrimary"
-            >
-              <X size={12} />
-            </button>
-          {/if}
+        <div class="flex items-center gap-2 flex-1 justify-end min-w-0">
+          <!-- Search narrows the rail AND the rows inside each panel, so a hit
+               is visible without hunting down the category it landed in. -->
+          <div class="relative min-w-0 flex-1 max-w-64">
+            <Search
+              size={13}
+              class="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted"
+            />
+            <input
+              bind:this={searchInputEl}
+              type="search"
+              bind:value={query}
+              onkeydown={(e) => {
+                // Escape with text in the field clears it; the dialog stays open.
+                // On an empty field it bubbles up and closes Settings.
+                if (escapeClearsSearch(e, query)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  query = "";
+                }
+              }}
+              placeholder={`Search settings ${shortcutTextLabel("(⌘F)", $hostPlatform.os)}`}
+              aria-label="Search settings"
+              class="w-full rounded-lg border border-edge bg-surfaceHover/40 py-1.5 pl-8 pr-7 text-xs text-textPrimary placeholder:text-textMuted focus:border-(--field-focus-edge) focus:outline-hidden"
+            />
+            {#if query}
+              <button
+                type="button"
+                onclick={() => (query = "")}
+                aria-label="Clear settings search"
+                class="absolute right-2 top-1/2 -translate-y-1/2 rounded p-0.5 text-textMuted hover:text-textPrimary"
+              >
+                <X size={12} />
+              </button>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-btn {modifiedOnly ? 'border-accent text-accent' : ''}"
+            data-size="sm"
+            aria-pressed={modifiedOnly}
+            title="Show only sections modified from defaults"
+            onclick={() => (modifiedOnly = !modifiedOnly)}
+          >
+            Modified
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn {peekPreview ? 'text-accent' : ''}"
+            data-size="sm"
+            aria-pressed={peekPreview}
+            title="Peek workspace & wallpaper behind Settings"
+            onclick={() => (peekPreview = !peekPreview)}
+          >
+            {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
+          </button>
+          <button
+            type="button"
+            class="gp-icon-btn"
+            data-size="sm"
+            aria-label="Close settings"
+            onclick={onClose}
+          >
+            <X size={15} />
+          </button>
         </div>
       </div>
 
@@ -755,6 +852,7 @@
           {#each railSections as entry (entry.id)}
             {@const Icon = SECTION_ICONS[entry.id]}
             {@const active = activeSection === entry.id}
+            {@const modified = isSectionModified(entry.id, $interfaceStore)}
             <button
               type="button"
               role="tab"
@@ -769,7 +867,10 @@
                 : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
             >
               <Icon size={14} class="shrink-0" />
-              <span class="truncate">{entry.label}</span>
+              <span class="truncate flex-1">{entry.label}</span>
+              {#if modified}
+                <span class="w-1.5 h-1.5 rounded-full bg-accent shrink-0" title="Modified from default"></span>
+              {/if}
             </button>
           {/each}
           {#if noMatches}
@@ -793,8 +894,23 @@
               aria-labelledby="settings-tab-{entry.id}"
               hidden={noMatches || activeSection !== entry.id}
             >
-              <h2 class="gp-surface-title">{entry.label}</h2>
-              <p class="text-textMuted text-xs mt-1 mb-6">{entry.summary}</p>
+              <div class="flex items-start justify-between gap-4 mb-6">
+                <div>
+                  <h2 class="gp-surface-title">{entry.label}</h2>
+                  <p class="text-textMuted text-xs mt-1">{entry.summary}</p>
+                </div>
+                {#if SECTION_RESET_FIELDS[entry.id] && isSectionModified(entry.id, $interfaceStore)}
+                  <button
+                    type="button"
+                    class="gp-btn shrink-0"
+                    data-size="sm"
+                    onclick={() => interfaceStore.resetSection(SECTION_RESET_FIELDS[entry.id]!)}
+                  >
+                    <RotateCcw size={11} />
+                    <span>Reset section</span>
+                  </button>
+                {/if}
+              </div>
 
               {#if entry.id === "appearance"}
                 <AppearanceSettings
@@ -993,9 +1109,51 @@
                       />
                     </div>
                   </section>
+
+                  <section
+                    class="gp-card p-4 flex flex-col gap-3"
+                    hidden={!shown("workspace-chrome")}
+                  >
+                    <h3 class="gp-label">Workspace frame &amp; status bar widgets</h3>
+                    <div data-setting="workspace-chrome" hidden={!shown("workspace-chrome")} class="flex flex-col gap-3">
+                      <div class="flex items-center justify-between gap-4">
+                        <div>
+                          <div class="text-xs font-medium text-textPrimary">Sidebar placement</div>
+                          <p class="text-micro text-textMuted">Dock the primary sidebar on the left or right side.</p>
+                        </div>
+                        <SettingSegment
+                          ariaLabel="Sidebar placement"
+                          options={SIDEBAR_SIDE_OPTIONS}
+                          value={$interfaceStore.sidebarSide}
+                          onselect={(side) => interfaceStore.setSidebarSide(side)}
+                        />
+                      </div>
+                      <SettingToggle
+                        label="Zen focus mode"
+                        description={`Hide header, sidebar, and status bar chrome for focused code or diff reading ${shortcutTextLabel("(⌥⇧Z)", $hostPlatform.os)}.`}
+                        ariaLabel="Toggle Zen focus mode"
+                        checked={$interfaceStore.zenMode}
+                        onchange={(next) => interfaceStore.setZenMode(next)}
+                      />
+                      <div>
+                        <div class="text-textPrimary text-meta font-medium mb-1.5">Status bar widgets</div>
+                        <div class="grid grid-cols-2 sm:grid-cols-3 gap-x-4 gap-y-1">
+                          {#each STATUS_WIDGET_LABELS as w (w.id)}
+                            <Checkbox
+                              label={w.label}
+                              ariaLabel="Show {w.label} in status bar"
+                              checked={$interfaceStore.statusBarWidgets[w.id]}
+                              onchange={(next) => interfaceStore.setStatusBarWidget(w.id, next)}
+                            />
+                          {/each}
+                        </div>
+                      </div>
+                    </div>
+                  </section>
                 </div>
               {:else if entry.id === "views"}
-                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility">
+                <div class="flex flex-col gap-4">
+                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-visibility" hidden={!shown("view-visibility")}>
                   <p class="text-textMuted text-micro leading-relaxed">
                     Unchecking a view removes it from the header only. It stays reachable from
                     the command palette ({shortcutTextLabel("⌘K", $hostPlatform.os)}) and the View menu, the view you are currently in
@@ -1008,11 +1166,11 @@
                        be describing a distinction that no longer exists. -->
                   <div class="grid grid-cols-2 gap-x-6 gap-y-1">
                     {#each VIEW_NAV as item (item.id)}
-                      {@const shown = !hiddenViews.includes(item.id)}
+                      {@const isShown = !hiddenViews.includes(item.id)}
                       <Checkbox
                         label={item.label}
                         ariaLabel="Show {item.label} in the header"
-                        checked={shown}
+                        checked={isShown}
                         onchange={(picked) => interfaceStore.setViewHidden(item.id, !picked)}
                       />
                     {/each}
@@ -1034,6 +1192,62 @@
                     </button>
                   </div>
                 </div>
+                <div class="gp-card p-4 flex flex-col gap-4" data-setting="view-sections" hidden={!shown("view-sections")}>
+                  <div>
+                    <h3 class="gp-label mb-1">Header view order</h3>
+                    <div class="flex flex-col gap-1">
+                      {#each $interfaceStore.viewOrder as tab, idx (tab)}
+                        {@const label = VIEW_NAV.find((v) => v.id === tab)?.label ?? tab}
+                        <div class="flex items-center justify-between py-1 px-2 rounded-lg bg-background/40 border border-edge">
+                          <span class="text-xs text-textPrimary">{label}</span>
+                          <div class="flex items-center gap-1">
+                            <button type="button" class="gp-icon-btn" disabled={idx === 0} onclick={() => moveViewOrder(idx, -1)} aria-label="Move {label} earlier">
+                              <ArrowUp size={12} />
+                            </button>
+                            <button type="button" class="gp-icon-btn" disabled={idx === $interfaceStore.viewOrder.length - 1} onclick={() => moveViewOrder(idx, 1)} aria-label="Move {label} later">
+                              <ArrowDown size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      {/each}
+                    </div>
+                  </div>
+                  <div>
+                    <h3 class="gp-label mb-1">Global surfaces in header</h3>
+                    <div class="grid grid-cols-3 gap-2">
+                      {#each SURFACE_VISIBILITY_OPTIONS as surf (surf.id)}
+                        <Checkbox
+                          label={surf.label}
+                          ariaLabel="Show {surf.label} in header"
+                          checked={!$interfaceStore.hiddenSurfaces.includes(surf.id)}
+                          onchange={(picked) => interfaceStore.setSurfaceHidden(surf.id, !picked)}
+                        />
+                      {/each}
+                    </div>
+                  </div>
+                  <div>
+                    <div class="flex items-center justify-between mb-1">
+                      <h3 class="gp-label">Hidden view sections</h3>
+                      {#if $interfaceStore.hiddenSections.length > 0}
+                        <button type="button" class="gp-btn" data-size="sm" onclick={() => interfaceStore.showAllSections()}>Show all sections</button>
+                      {/if}
+                    </div>
+                    <div class="grid grid-cols-2 gap-x-6 gap-y-1">
+                      {#each Object.values(REGISTERED_VIEWS) as view (view.id)}
+                        {#each view.sections ?? [] as section (section.id)}
+                          {@const key = `${view.id}:${section.id}`}
+                          <Checkbox
+                            label="{view.label} → {section.label}"
+                            ariaLabel="Show {view.label} {section.label}"
+                            checked={!$interfaceStore.hiddenSections.includes(key)}
+                            onchange={(picked) => interfaceStore.setSectionHidden(view.id, section.id, !picked)}
+                          />
+                        {/each}
+                      {/each}
+                    </div>
+                  </div>
+                </div>
+                </div>
               {:else if entry.id === "features"}
                 <div class="flex flex-col gap-4">
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-views" hidden={!shown("features-views")}>
@@ -1042,9 +1256,33 @@
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-sections" hidden={!shown("features-sections")}>
                     <FeatureSettings group="sections" />
                   </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-surfaces" hidden={!shown("features-surfaces")}>
+                    <FeatureSettings group="surfaces" />
+                  </div>
+                  <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-hide" hidden={!shown("features-hide")}>
+                    <FeatureSettings group="hide" />
+                  </div>
                   <div class="gp-card p-4 flex flex-col gap-4" data-setting="features-background" hidden={!shown("features-background")}>
                     <FeatureSettings group="background" />
                   </div>
+                </div>
+              {:else if entry.id === "mods"}
+                <div data-setting="mods-manager" hidden={!shown("mods-manager")}>
+                  {#if isOpen && activeSection === "mods"}
+                    <LazyMount load={loadModsSection} name="Mods manager" />
+                  {/if}
+                </div>
+              {:else if entry.id === "terminal"}
+                <div data-setting="terminal-settings" hidden={!shown("terminal-settings")}>
+                  {#if isOpen && activeSection === "terminal"}
+                    <LazyMount load={loadTerminalSection} name="Terminal settings" />
+                  {/if}
+                </div>
+              {:else if entry.id === "profiles"}
+                <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
+                  {#if isOpen && activeSection === "profiles"}
+                    <LazyMount load={loadProfilesSection} name="Profiles & sync" />
+                  {/if}
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">

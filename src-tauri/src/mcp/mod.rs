@@ -5451,6 +5451,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
     // later would let an aliased call past it.
     let canonical = canonical_tool_name(requested);
     let name = canonical.as_ref();
+    if let Some(refusal) = crate::tool_config::mcp_tool_refusal(name) {
+        return Err(refusal);
+    }
     let arguments = &*with_current_board_status(name, arguments);
     // The schema refuses what it can say (bounds, enums, unknown keys); `parse`
     // then reads the accepted call into the tool's struct, and refuses what the
@@ -11563,6 +11566,57 @@ mod tests {
                     .unwrap_or_default()
                     .is_empty(),
                 "{name}: {payload}"
+            );
+        }
+    }
+
+    /// Switching a tool family off in the `mcp` block must close every tool that
+    /// does that family's work. A tool added later is in neither list until
+    /// someone decides, and that decision is forced here.
+    #[test]
+    fn every_registered_tool_is_in_a_family_or_on_the_ungated_allow_list() {
+        let mut unclassified = Vec::new();
+        for tool in tools() {
+            let name = tool["name"].as_str().unwrap();
+            if crate::tool_config::mcp_tool_gate(name).is_none() {
+                unclassified.push(name.to_string());
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "tools with no family and no entry in tool_config::UNGATED_TOOLS: {unclassified:?}"
+        );
+        // The allow-list names only tools that exist, and none that a family also covers.
+        let all = tools();
+        let registered: std::collections::BTreeSet<&str> =
+            all.iter().filter_map(|t| t["name"].as_str()).collect();
+        for name in crate::tool_config::mcp_ungated_tool_names() {
+            assert!(
+                registered.contains(name),
+                "{name} is allow-listed but not a tool"
+            );
+        }
+        // Every mutating or spawning tool named in the security review is gated.
+        for name in [
+            "waylode_kickoff_agent",
+            "waylode_session_teardown",
+            "waylode_checkpoint_restore",
+            "waylode_stack_restack",
+            "waylode_claim_transfer",
+        ] {
+            assert!(matches!(
+                crate::tool_config::mcp_tool_gate(name),
+                Some(crate::tool_config::McpGate::Families(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn every_resource_facet_is_in_a_family_or_explicitly_ungated() {
+        for facet in resources::facet_names() {
+            assert!(
+                crate::tool_config::mcp_resource_gate(facet).is_some(),
+                "resource facet {facet} has no family and no ungated entry in tool_config::mcp_resource_gate"
             );
         }
     }

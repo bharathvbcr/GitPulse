@@ -225,7 +225,14 @@ impl From<UriError> for ReadError {
 pub fn read(target_uri: &str) -> Result<Vec<Value>, ReadError> {
     let payload = match uri::parse(target_uri)? {
         Target::Server(name) => server_document(&name)?,
-        Target::Repo { facet, path } => repo_facet(&facet, &path)?,
+        Target::Repo { facet, path } => {
+            // A facet answers to the same `mcp` family as the tool that serves
+            // the document, so switching a family off closes both doors.
+            if let Some(refusal) = crate::tool_config::mcp_resource_refusal(&facet) {
+                return Err(ReadError::NotFound(refusal));
+            }
+            repo_facet(&facet, &path)?
+        }
     };
     Ok(vec![text_content(target_uri, payload)])
 }

@@ -9,7 +9,7 @@
  *   - src-tauri/tauri.conf.json (`version`, `bundle.windows.wix.version`, `bundle.targets`)
  *   - src-tauri/Cargo.toml (`[package].version`)
  *   - src-tauri/Cargo.lock (`waylode` entry)
- *   - crates/<name>/Cargo.toml & Cargo.lock for companion crates that depend on `waylode`
+ *   - crates/<name>/Cargo.toml & Cargo.lock for companion crates that depend on `waylode`, plus APP_VERSIONED_CRATES
  *   - every discovered plugin manifest under `plugins/<name>/`
  *   - any root marketplace manifest carrying a `version` field
  *   - optionally `CHANGELOG.md` (`--promote-changelog`)
@@ -25,6 +25,7 @@ import {
   MARKETPLACE_MANIFESTS,
   OPTIONAL_PLUGIN_MANIFESTS,
   REQUIRED_PLUGIN_MANIFEST,
+  crateFollowsAppVersion,
   defaultSources,
   discoverCrateLocks,
   discoverPluginPackages,
@@ -355,20 +356,18 @@ export function bumpReleaseVersion(options) {
   plan(sources.cargoTomlPath, (src) => rewriteCargoTomlVersion(src, version));
   plan(sources.cargoLockPath, (src) => rewriteCargoLockVersion(src, CRATE_NAME, version));
 
-  // 4. Companion crates under crates/<name>/ whose Cargo.lock tracks the app crate
+  // 4. Companion crates under crates/<name>/ that track the app version: their
+  // Cargo.lock records the app crate, or they are named in APP_VERSIONED_CRATES
   for (const lock of discoverCrateLocks(root)) {
     const lockText = readFileSync(lock, "utf8");
-    if (parseCargoLockVersion(lockText, CRATE_NAME) === null) continue;
     const manifest = path.join(path.dirname(lock), "Cargo.toml");
-    /** @type {string | null} */
-    let companionName = null;
-    if (existsSync(manifest)) {
-      const manifestText = readFileSync(manifest, "utf8");
-      companionName = parseCargoTomlName(manifestText);
-      plan(manifest, (src) => rewriteCargoTomlVersion(src, version));
-    }
+    const manifestText = existsSync(manifest) ? readFileSync(manifest, "utf8") : null;
+    if (!crateFollowsAppVersion(lockText, manifestText)) continue;
+    const companionName = manifestText === null ? null : parseCargoTomlName(manifestText);
+    if (manifestText !== null) plan(manifest, (src) => rewriteCargoTomlVersion(src, version));
     plan(lock, (src) => {
-      let next = rewriteCargoLockVersion(src, CRATE_NAME, version);
+      let next = src;
+      if (parseCargoLockVersion(next, CRATE_NAME) !== null) next = rewriteCargoLockVersion(next, CRATE_NAME, version);
       if (companionName && companionName !== CRATE_NAME && parseCargoLockVersion(next, companionName) !== null) {
         next = rewriteCargoLockVersion(next, companionName, version);
       }
