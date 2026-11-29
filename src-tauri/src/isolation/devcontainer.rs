@@ -415,7 +415,8 @@ fn audit_container_flags(
                     severity: FindingSeverity::Block,
                     field: field.into(),
                     value: format!("{arg}={net_val}"),
-                    reason: "host or sibling container network namespace bypasses egress isolation".into(),
+                    reason: "host or sibling container network namespace bypasses egress isolation"
+                        .into(),
                 });
                 i += if consumed_next { 2 } else { 1 };
                 continue;
@@ -500,7 +501,8 @@ fn audit_container_flags(
 
         if let Some(vol_val) = flag_val(&["-v", "--volume", "--mount"], i, &mut consumed_next) {
             if let Some((source, mtype)) = extract_mount_source(&MountSpec::Str(vol_val.clone())) {
-                if let Some((sev, reason)) = classify_mount_source(&source, mtype.as_deref(), strict)
+                if let Some((sev, reason)) =
+                    classify_mount_source(&source, mtype.as_deref(), strict)
                 {
                     findings.push(DevcontainerFinding {
                         severity: sev,
@@ -554,7 +556,9 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
             severity: FindingSeverity::Block,
             field: "initializeCommand".into(),
             value: "<present>".into(),
-            reason: "initializeCommand executes arbitrary commands on the host before container start".into(),
+            reason:
+                "initializeCommand executes arbitrary commands on the host before container start"
+                    .into(),
         });
     }
 
@@ -659,7 +663,8 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
     if let Some(wm) = &spec.workspace_mount {
         if !wm.trim().is_empty() {
             if let Some((source, mtype)) = extract_mount_source(&MountSpec::Str(wm.clone())) {
-                if let Some((sev, reason)) = classify_mount_source(&source, mtype.as_deref(), strict)
+                if let Some((sev, reason)) =
+                    classify_mount_source(&source, mtype.as_deref(), strict)
                 {
                     findings.push(DevcontainerFinding {
                         severity: sev,
@@ -686,7 +691,10 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
     }
 
     if has_non_empty_value(&spec.docker_compose_file)
-        || spec.service.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || spec
+            .service
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
     {
         findings.push(DevcontainerFinding {
             severity: strict_sev,
@@ -712,11 +720,7 @@ pub fn evaluate_devcontainer(spec: &DevcontainerSpec, strict: bool) -> Devcontai
         }
     }
 
-    if spec
-        .container_env
-        .as_ref()
-        .is_some_and(|m| !m.is_empty())
-    {
+    if spec.container_env.as_ref().is_some_and(|m| !m.is_empty()) {
         findings.push(DevcontainerFinding {
             severity: strict_sev,
             field: "containerEnv".into(),

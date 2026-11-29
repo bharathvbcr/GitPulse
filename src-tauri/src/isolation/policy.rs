@@ -498,9 +498,7 @@ fn path_conflicts_with_deny_read(writable: &str, mandatory_deny_read: &[String])
     mandatory_deny_read.iter().any(|d| {
         let d = d.trim().trim_end_matches('/');
         !d.is_empty()
-            && (w == d
-                || w.starts_with(&format!("{d}/"))
-                || d.starts_with(&format!("{w}/")))
+            && (w == d || w.starts_with(&format!("{d}/")) || d.starts_with(&format!("{w}/")))
     })
 }
 
@@ -721,7 +719,9 @@ pub fn protected_git_admin_rel_paths() -> &'static [&'static str] {
 
 /// Walks up from `start_dir` to find the actual git repository/worktree root (containing `.git`).
 pub fn resolve_git_toplevel(start_dir: &Path) -> Option<PathBuf> {
-    let mut cur = start_dir.canonicalize().unwrap_or_else(|_| start_dir.to_path_buf());
+    let mut cur = start_dir
+        .canonicalize()
+        .unwrap_or_else(|_| start_dir.to_path_buf());
     loop {
         if cur.join(".git").exists() {
             return Some(cur);
@@ -810,9 +810,7 @@ fn expand_tilde_path(raw: &str) -> Option<PathBuf> {
 pub fn resolve_core_hooks_path(repo_root: &Path, git_common_dir: Option<&Path>) -> Option<PathBuf> {
     let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
     let (worktree_gitdir, detected_common) = resolve_gitdir_and_common_from_dot_git(&toplevel);
-    let effective_common = git_common_dir
-        .map(Path::to_path_buf)
-        .or(detected_common);
+    let effective_common = git_common_dir.map(Path::to_path_buf).or(detected_common);
 
     // Worktree-specific `config.worktree` overrides shared `config`.
     let mut candidate_configs = Vec::new();
@@ -836,7 +834,9 @@ pub fn resolve_core_hooks_path(repo_root: &Path, git_common_dir: Option<&Path>) 
                 continue;
             }
             if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                in_core = trimmed[1..trimmed.len() - 1].trim().eq_ignore_ascii_case("core");
+                in_core = trimmed[1..trimmed.len() - 1]
+                    .trim()
+                    .eq_ignore_ascii_case("core");
                 continue;
             }
             if in_core {
@@ -871,10 +871,7 @@ pub fn expand_protected_home_paths(home_dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Resolves the write-protected git administrative paths for a checkout (or subdir) and optional common-dir.
-pub fn expand_protected_git_paths(
-    repo_root: &Path,
-    git_common_dir: Option<&Path>,
-) -> Vec<PathBuf> {
+pub fn expand_protected_git_paths(repo_root: &Path, git_common_dir: Option<&Path>) -> Vec<PathBuf> {
     let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
     let dot_git = toplevel.join(".git");
     let mut paths = Vec::new();
@@ -936,8 +933,7 @@ pub fn expand_protected_git_paths(
 /// Persists `IsolationPolicy` atomically to `<config_dir>/isolation-policy.json`
 /// using a PID + atomic-sequence temp filename to avoid intra-process races.
 pub fn save_policy(config_dir: &Path, policy: &IsolationPolicy) -> Result<(), String> {
-    std::fs::create_dir_all(config_dir)
-        .map_err(|e| format!("failed to create config dir: {e}"))?;
+    std::fs::create_dir_all(config_dir).map_err(|e| format!("failed to create config dir: {e}"))?;
     let target = config_dir.join("isolation-policy.json");
     let seq = POLICY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = config_dir.join(format!(
@@ -985,17 +981,44 @@ mod tests {
 
     #[test]
     fn monotonic_tier_enforcement_blocks_weaker_child_spawns() {
-        assert!(can_spawn_child(IsolationPosture::Native, IsolationPosture::Native));
-        assert!(can_spawn_child(IsolationPosture::Native, IsolationPosture::Contained));
-        assert!(can_spawn_child(IsolationPosture::Native, IsolationPosture::Container));
+        assert!(can_spawn_child(
+            IsolationPosture::Native,
+            IsolationPosture::Native
+        ));
+        assert!(can_spawn_child(
+            IsolationPosture::Native,
+            IsolationPosture::Contained
+        ));
+        assert!(can_spawn_child(
+            IsolationPosture::Native,
+            IsolationPosture::Container
+        ));
 
-        assert!(!can_spawn_child(IsolationPosture::Contained, IsolationPosture::Native));
-        assert!(can_spawn_child(IsolationPosture::Contained, IsolationPosture::Contained));
-        assert!(can_spawn_child(IsolationPosture::Contained, IsolationPosture::Container));
+        assert!(!can_spawn_child(
+            IsolationPosture::Contained,
+            IsolationPosture::Native
+        ));
+        assert!(can_spawn_child(
+            IsolationPosture::Contained,
+            IsolationPosture::Contained
+        ));
+        assert!(can_spawn_child(
+            IsolationPosture::Contained,
+            IsolationPosture::Container
+        ));
 
-        assert!(!can_spawn_child(IsolationPosture::Container, IsolationPosture::Native));
-        assert!(!can_spawn_child(IsolationPosture::Container, IsolationPosture::Contained));
-        assert!(can_spawn_child(IsolationPosture::Container, IsolationPosture::Container));
+        assert!(!can_spawn_child(
+            IsolationPosture::Container,
+            IsolationPosture::Native
+        ));
+        assert!(!can_spawn_child(
+            IsolationPosture::Container,
+            IsolationPosture::Contained
+        ));
+        assert!(can_spawn_child(
+            IsolationPosture::Container,
+            IsolationPosture::Container
+        ));
     }
 
     #[test]
@@ -1026,11 +1049,15 @@ mod tests {
         assert!(effective
             .deny_read
             .contains(&"~/.corporate-secrets".to_string()));
-        assert!(violations.iter().any(|v| v.rule == "enterprise.posture_below_floor"));
+        assert!(violations
+            .iter()
+            .any(|v| v.rule == "enterprise.posture_below_floor"));
         assert!(violations
             .iter()
             .any(|v| v.rule == "enterprise.writable_root_conflicts_mandatory_deny_read"));
-        assert!(violations.iter().any(|v| v.rule == "enterprise.domain_not_in_cap"));
+        assert!(violations
+            .iter()
+            .any(|v| v.rule == "enterprise.domain_not_in_cap"));
         assert!(violations
             .iter()
             .any(|v| v.rule == "enterprise.break_glass_devcontainer_forbidden"));
@@ -1075,11 +1102,7 @@ mod tests {
         let schema_required = |def_name: &str| -> BTreeSet<String> {
             defs[def_name]["required"]
                 .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .map(|v| v.as_str().unwrap().to_owned())
-                        .collect()
-                })
+                .map(|arr| arr.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
                 .unwrap_or_default()
         };
         let schema_enum = |def_name: &str| -> Vec<String> {
@@ -1098,7 +1121,13 @@ mod tests {
             IsolationPosture::Container,
         ]
         .iter()
-        .map(|p| serde_json::to_value(p).unwrap().as_str().unwrap().to_owned())
+        .map(|p| {
+            serde_json::to_value(p)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
         assert_eq!(postures, schema_enum("isolationPosture"));
 
@@ -1114,7 +1143,13 @@ mod tests {
             SandboxOwner::RemoteContainer,
         ]
         .iter()
-        .map(|o| serde_json::to_value(o).unwrap().as_str().unwrap().to_owned())
+        .map(|o| {
+            serde_json::to_value(o)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
         assert_eq!(owners, schema_enum("sandboxOwner"));
 
@@ -1130,14 +1165,27 @@ mod tests {
             ContainerRuntimeKind::RemoteSsh,
         ]
         .iter()
-        .map(|r| serde_json::to_value(r).unwrap().as_str().unwrap().to_owned())
+        .map(|r| {
+            serde_json::to_value(r)
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
         .collect();
         assert_eq!(runtimes, schema_enum("containerRuntimeKind"));
 
-        let egress_modes: Vec<String> = [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll]
-            .iter()
-            .map(|m| serde_json::to_value(m).unwrap().as_str().unwrap().to_owned())
-            .collect();
+        let egress_modes: Vec<String> =
+            [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll]
+                .iter()
+                .map(|m| {
+                    serde_json::to_value(m)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
         assert_eq!(egress_modes, schema_enum("egressMode"));
 
         // Struct property + required parity against $defs
@@ -1166,8 +1214,7 @@ mod tests {
         assert_eq!(limits_keys, schema_props("resourceLimits"));
 
         let floor_val = serde_json::to_value(EnterprisePostureFloor::default()).unwrap();
-        let floor_keys: BTreeSet<String> =
-            floor_val.as_object().unwrap().keys().cloned().collect();
+        let floor_keys: BTreeSet<String> = floor_val.as_object().unwrap().keys().cloned().collect();
         assert_eq!(floor_keys, schema_props("enterprisePostureFloor"));
         assert!(schema_required("enterprisePostureFloor").is_subset(&floor_keys));
 
@@ -1177,12 +1224,8 @@ mod tests {
             message: "too low".into(),
         })
         .unwrap();
-        let violation_keys: BTreeSet<String> = violation_val
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
+        let violation_keys: BTreeSet<String> =
+            violation_val.as_object().unwrap().keys().cloned().collect();
         assert_eq!(violation_keys, schema_props("floorViolation"));
         assert_eq!(violation_keys, schema_required("floorViolation"));
 
@@ -1277,11 +1320,7 @@ mod tests {
         let wt = tmp.path().join("wt1");
         std::fs::create_dir_all(&gd).unwrap();
         std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(
-            wt.join(".git"),
-            format!("gitdir: {}\n", gd.display()),
-        )
-        .unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", gd.display())).unwrap();
         std::fs::write(gd.join("commondir"), "../..\n").unwrap();
         std::fs::write(
             common.join("config"),

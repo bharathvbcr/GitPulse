@@ -101,8 +101,8 @@ pub async fn cmd_terminal_spawn(
                 return Err(CommandError::plain(message));
             }
         };
-        let isolation_policy = crate::commands::effective_isolation_policy()
-            .map_err(CommandError::plain)?;
+        let isolation_policy =
+            crate::commands::effective_isolation_policy().map_err(CommandError::plain)?;
         let (args, isolation) = crate::workbench::terminal_command::apply_isolation_posture(
             program.as_deref(),
             permission_mode.as_deref(),

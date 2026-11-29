@@ -18,8 +18,8 @@ pub use backend::{
     ContainerLaunchConfig, ManagedContainerInfo,
 };
 pub use devcontainer::{
-    audit_devcontainer_in_repo, evaluate_devcontainer, parse_devcontainer_jsonc,
-    DevcontainerAudit, DevcontainerFinding, DevcontainerSpec, FindingSeverity,
+    audit_devcontainer_in_repo, evaluate_devcontainer, parse_devcontainer_jsonc, DevcontainerAudit,
+    DevcontainerFinding, DevcontainerSpec, FindingSeverity,
 };
 pub use egress_proxy::{
     sanitized_child_env, start_egress_proxy, start_egress_proxy_with_audit, EgressAuditEntry,
@@ -34,9 +34,9 @@ pub use policy::{
     can_execute_host_mutation, can_spawn_child, default_protected_home_rel_paths,
     enforce_posture_floor, expand_protected_git_paths, expand_protected_home_paths, load_policy,
     protected_git_admin_rel_paths, recommend_container_limits, resolve_core_hooks_path,
-    resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding,
-    EffectiveIsolation, EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation,
-    IsolationPolicy, IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+    resolve_git_toplevel, save_policy, ContainerRuntimeKind, CredentialBinding, EffectiveIsolation,
+    EgressMode, EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy,
+    IsolationPosture, IsolationSpawnSpec, ResourceLimits, SandboxOwner,
     SignedEnterpriseFloorBundle,
 };
 pub use provider_sandbox::{

@@ -672,14 +672,20 @@ mod tests {
         .expect("claude strategy");
 
         assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
-        let raw = strategy.claude_settings_json.as_deref().expect("settings json");
+        let raw = strategy
+            .claude_settings_json
+            .as_deref()
+            .expect("settings json");
         let parsed: Value = serde_json::from_str(raw).expect("valid json");
         assert_eq!(parsed["sandbox"]["enabled"], true);
         assert_eq!(parsed["sandbox"]["failIfUnavailable"], true);
         assert_eq!(parsed["sandbox"]["allowUnsandboxedCommands"], false);
 
         // Built-in tool permissions.deny (double leading `//` for absolute paths!) + disableBypassPermissionsMode
-        assert_eq!(parsed["permissions"]["disableBypassPermissionsMode"], "disable");
+        assert_eq!(
+            parsed["permissions"]["disableBypassPermissionsMode"],
+            "disable"
+        );
         let perm_deny: Vec<&str> = parsed["permissions"]["deny"]
             .as_array()
             .unwrap()
@@ -694,11 +700,14 @@ mod tests {
         assert!(perm_deny.contains(&"Edit(//tmp/main-repo/.git/config)"));
         assert!(perm_deny.contains(&"Write(//tmp/main-repo/.git/config)"));
         assert!(perm_deny.contains(&"WebFetch"));
-        assert!(!perm_deny.iter().any(|r| {
-            r.starts_with("Read(/Users/")
-                || r.starts_with("Edit(/tmp/")
-                || r.starts_with("Write(/tmp/")
-        }), "single-slash absolute paths must never be emitted in permissions.deny: {perm_deny:?}");
+        assert!(
+            !perm_deny.iter().any(|r| {
+                r.starts_with("Read(/Users/")
+                    || r.starts_with("Edit(/tmp/")
+                    || r.starts_with("Write(/tmp/")
+            }),
+            "single-slash absolute paths must never be emitted in permissions.deny: {perm_deny:?}"
+        );
 
         let deny_write: Vec<&str> = parsed["sandbox"]["filesystem"]["denyWrite"]
             .as_array()
@@ -749,12 +758,21 @@ mod tests {
         for flag_list in [
             vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()],
             vec!["--dangerously-skip-permissions".to_owned()],
-            vec!["--permission-mode".to_owned(), "bypassPermissions".to_owned()],
+            vec![
+                "--permission-mode".to_owned(),
+                "bypassPermissions".to_owned(),
+            ],
             vec!["--permission-mode=bypassPermissions".to_owned()],
             vec!["--sandbox".to_owned(), "danger-full-access".to_owned()],
             vec!["--sandbox=danger-full-access".to_owned()],
-            vec!["-c".to_owned(), "sandbox_mode=danger-full-access".to_owned()],
-            vec!["--config".to_owned(), "sandbox_mode=\"danger-full-access\"".to_owned()],
+            vec![
+                "-c".to_owned(),
+                "sandbox_mode=danger-full-access".to_owned(),
+            ],
+            vec![
+                "--config".to_owned(),
+                "sandbox_mode=\"danger-full-access\"".to_owned(),
+            ],
             vec!["--config=sandbox_mode=danger-full-access".to_owned()],
             vec!["--yolo".to_owned()],
         ] {
