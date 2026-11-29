@@ -58,6 +58,9 @@ const MAX_KEPT: usize = 48;
 /// `bypassPermissions` at runtime via `control_request` `set_permission_mode`;
 /// the session still starts in whatever `--permission-mode` `apply_permission_mode`
 /// prepends (default `manual`), and Mavi never forwards `updatedPermissions`.
+/// The flag that lets a running Claude Code be switched into bypass.
+const ALLOW_BYPASS_SWITCH: &str = "--allow-dangerously-skip-permissions";
+
 const CLAUDE_STRUCTURED: [&str; 10] = [
     "-p",
     "--input-format",
@@ -214,7 +217,16 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
         "--append-system-prompt".to_owned(),
         wire::AGENT_GUIDANCE.to_owned(),
     ];
-    args.extend(CLAUDE_STRUCTURED.iter().map(|s| (*s).to_owned()));
+    // A remote agent never gets the switch that lets a live control request
+    // move it into bypass: the mode refusal is Waylode's, this is the agent's
+    // own second wall (spec 004 [T-06]).
+    let remote = request.host.is_some();
+    args.extend(
+        CLAUDE_STRUCTURED
+            .iter()
+            .filter(|flag| !(remote && **flag == ALLOW_BYPASS_SWITCH))
+            .map(|s| (*s).to_owned()),
+    );
     if let Some(id) = request
         .resume
         .as_deref()
@@ -357,7 +369,7 @@ fn start(
                 host,
                 &ssh::remote_command(&dir, "claude", &args),
             ));
-            ssh::strip_sent_env(&mut command, &program, host)?;
+            ssh::confine_env(&mut command);
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
@@ -737,7 +749,7 @@ pub async fn cmd_mavi_file_diff(
                     None,
                     Duration::from_secs(30),
                     worktree::MAX_DIFF_BYTES,
-                    |command| ssh::strip_sent_env(command, &program, host),
+                    ssh::confine_env,
                 )?;
                 if !ok && bytes.is_empty() {
                     return Err(CommandError::plain(
@@ -944,6 +956,16 @@ mod tests {
         // This Mac keeps every mode, bypass still behind its acknowledgement.
         assert!(claude_args(&request("bypass", true)).is_ok());
         assert!(claude_args(&request("preapproved", false)).is_ok());
+        // A remote agent is not given the switch into bypass; a local one is.
+        let mut remote = request("ask", false);
+        remote.host = Some("devbox".into());
+        let remote_args = claude_args(&remote).unwrap();
+        assert!(!remote_args.iter().any(|a| a == ALLOW_BYPASS_SWITCH));
+        assert!(remote_args.iter().any(|a| a == "--permission-prompt-tool"));
+        assert!(claude_args(&request("ask", false))
+            .unwrap()
+            .iter()
+            .any(|a| a == ALLOW_BYPASS_SWITCH));
     }
 
     #[test]

@@ -36,6 +36,9 @@ describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () =
     expect(picker).not.toContain("{#each MAVI_MODES as m");
     const view = read("..", "components", "mavi", "MaviView.svelte");
     expect(view.match(/remote=\{record\.target\.kind === "ssh"\}/g)?.length).toBe(3);
+    // A remote thread saved in bypass is not offered bypass's acknowledgement on resume.
+    expect(view).not.toContain('{#if record.mode === "bypass"}');
+    expect(view).toContain('{#if record.mode === "bypass" && record.target.kind !== "ssh"}');
     expect(read("..", "components", "mavi", "MaviComposer.svelte")).toContain("{remote}");
     const start = read("..", "components", "mavi", "MaviNewThread.svelte");
     expect(start).toContain('remote={where === "ssh"}');

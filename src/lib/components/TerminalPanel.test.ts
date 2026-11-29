@@ -763,6 +763,7 @@ describe("TerminalPanel reads a failed listing as failed, not empty", () => {
     const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"), "utf8");
     expect(bridge).toContain("retryListing(() => adoptDetachedSessions(");
   });
+});
 
 describe("gate posture on the tab strip (spec 004 T-05)", () => {
   it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
@@ -771,5 +772,4 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain('data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>');
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);
   });
-});
 });
