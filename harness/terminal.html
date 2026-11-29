@@ -379,7 +379,18 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             copyBtn.focus();
             await wait(250);
             const g2 = geometry();
-            check("keyboard focus reveals the actions leftward, still one row at the right edge", () => g2.width > g0.width + 20 && Math.abs(g2.right - g0.right) < 1 && g2.height === g0.height && g2.left - g2.screenLeft > 40, () => JSON.stringify({ g0, g2 }));
+            check("the copy action takes keyboard focus", () => document.activeElement === copyBtn, () => JSON.stringify({ active: document.activeElement?.outerHTML?.slice(0, 120) }));
+            // WebKit matches :focus / :focus-within only while the window is key,
+            // and the local WebKit runner is key on some runs and not others. A
+            // person cannot keyboard-focus the chip in a window that is not key,
+            // so there the reveal is unobservable rather than broken; Chromium
+            // measures it on every run.
+            const webkitOnly = /AppleWebKit/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent);
+            if (!webkitOnly || chipEl()?.matches(":focus-within")) {
+              check("keyboard focus reveals the actions leftward, still one row at the right edge", () => g2.width > g0.width + 20 && Math.abs(g2.right - g0.right) < 1 && g2.height === g0.height && g2.left - g2.screenLeft > 40, () => JSON.stringify({ g0, g2 }));
+            } else {
+              report.skipped.push(`keyboard focus reveals the chip's actions (window not key: hasFocus=${document.hasFocus()}, :focus-within does not match)`);
+            }
             copyBtn.blur();
           }
           // ---- xterm options that only the real renderer can show.
