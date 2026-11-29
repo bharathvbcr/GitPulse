@@ -99,22 +99,7 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
  * quietly grow. Stale entries (handler removed from the registry) also fail,
  * keeping the list honest.
  */
-export const ORPHAN_ALLOWLIST = Object.freeze({
-  // Word-diff engine exposed for future parity/perf work.
-  cmd_compute_word_diff: "frontend computes word diffs client-side; Rust engine reserved",
-  // Language LOC endpoint without a UI surface yet.
-  cmd_count_loc: "utility endpoint; no LOC display wired yet",
-  // The commit-type filter is parsed inside cmd_get_commit_graph itself
-  // (analyzer/filter.rs CommitFilter::parse); this parser endpoint is unused.
-  cmd_parse_conventional_commit: "commit-type filtering happens inside cmd_get_commit_graph",
-  // The canvas renderer solves connector geometry internally; endpoint kept
-  // in case layout moves back to Rust.
-  cmd_get_bezier_connector: "canvas draws connectors internally; geometry endpoint reserved",
-
-  // Direct policy verdicts flow through runMutating()'s gate; this explicit
-  // per-command check is reserved for harness diagnostics surfaces.
-  cmd_policy_check_command: "policy gate reached via store mutations; direct endpoint reserved",
-});
+export const ORPHAN_ALLOWLIST = Object.freeze({});
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke
 // sites, while vitest's coverage/ output lives at the repo root, which is

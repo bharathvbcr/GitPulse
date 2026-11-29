@@ -326,10 +326,18 @@ describe("command catalog and context", () => {
   it("dispatches each supported overlay event and the optional tools wizard", async () => {
     const dispatchEvent = vi.fn(); vi.stubGlobal("window", { dispatchEvent });
     const commands = buildCommands(ready(), () => {});
-    for (const [id, event] of [["settings", "gitpulse:settings"], ["mcp_setup", "gitpulse:settings"], ["shortcuts", "gitpulse:shortcuts"], ["diagnostics", "gitpulse:diagnostics"], ["clean_branches", "gitpulse:branch-cleanup"]]) {
+    for (const [id, event] of [["settings", "gitpulse:settings"], ["mcp_setup", "gitpulse:settings"], ["shortcuts", "gitpulse:shortcuts"], ["diagnostics", "gitpulse:diagnostics"], ["walkthrough", "waylode:open-walkthrough"], ["clean_branches", "gitpulse:branch-cleanup"]]) {
       await commands.find(command => command.id === id)?.action();
       expect(dispatchEvent.mock.lastCall?.[0].type).toBe(event);
     }
+    const permissionsCmd = commands.find(command => command.id === "permissions");
+    expect(permissionsCmd?.label).toBe("Open Privacy & Permissions");
+    expect(permissionsCmd?.closeBefore).toBe(true);
+    await permissionsCmd?.action();
+    expect(dispatchEvent.mock.lastCall?.[0].type).toBe("waylode:open-settings");
+    expect((dispatchEvent.mock.lastCall?.[0] as CustomEvent).detail).toEqual({
+      section: "permissions",
+    });
     await helpCommands(() => {}).find(command => command.id === "help_shortcuts")?.action();
     expect(dispatchEvent.mock.lastCall?.[0].type).toBe("gitpulse:shortcuts");
     await commands.find(command => command.id === "optional_tools_setup")?.action();

@@ -530,8 +530,9 @@ pub fn status() -> HostLoadStatus {
         );
     }
     match crate::tool_config::default_config_dir() {
-        Some(dir) => reader_status(
+        Some(dir) => reader_status_with_fallback(
             &dir,
+            legacy_host_load_dir(&dir).as_deref(),
             Role::NotSampling,
             Vec::new(),
             TickStats::default(),
@@ -575,6 +576,54 @@ fn stored_profile_choice() -> ProfileChoice {
 /// itself failed.
 pub fn profile() -> ResourceProfile {
     current_profile(stored_profile_choice())
+}
+
+/// Legacy `GitPulse/` directory for read-only `host-load.v1` fallback when
+/// `Waylode/host-load.v1` is absent or dead/stale while legacy `GitPulse.app` /
+/// `GitPulse-Labs.app` is still the live sampler. Disabled in tests and under
+/// explicit config env overrides so tests stay hermetic.
+fn legacy_host_load_dir(primary: &Path) -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        let _ = primary;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        if crate::env_compat::var_os_compat(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+        )
+        .is_some()
+            || std::env::var_os("WAYLODE_CONFIG_DIR").is_some()
+        {
+            return None;
+        }
+        crate::tool_config::legacy_config_dir().filter(|dir| dir != primary)
+    }
+}
+
+fn reader_status_with_fallback(
+    primary: &Path,
+    legacy: Option<&Path>,
+    role: Role,
+    problems: Vec<String>,
+    tick: TickStats,
+    choice: ProfileChoice,
+) -> HostLoadStatus {
+    let primary_status = reader_status(primary, role, problems.clone(), tick, choice);
+    if primary_status.sensor.state.governs() {
+        return primary_status;
+    }
+    if let Some(legacy_dir) = legacy.filter(|d| *d != primary && d.is_dir()) {
+        let legacy_status = reader_status(legacy_dir, role, problems, tick, choice);
+        if legacy_status.sensor.state.governs()
+            || (primary_status.snapshot.is_none() && legacy_status.snapshot.is_some())
+        {
+            return legacy_status;
+        }
+    }
+    primary_status
 }
 
 fn reader_status(
@@ -2392,5 +2441,69 @@ mod tests {
 
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn reader_status_with_fallback_uses_fresh_legacy_when_primary_absent_and_stays_hermetic_when_none()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let primary = root.path().join("Waylode");
+        let legacy = root.path().join("GitPulse");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&legacy).unwrap();
+
+        let mut snap = Snapshot::empty(Clock::now(), own_identity(), true);
+        snap.cadence_ms = 5_000;
+        snap.host.pressure = Reading::Value(super::super::Level::Normal);
+        let mut legacy_writer = snapshot::Writer::elect(&legacy).unwrap().unwrap();
+        legacy_writer.publish(&snap).unwrap();
+
+        // Primary absent, legacy fresh -> falls back read-only to legacy fresh snapshot.
+        let status = reader_status_with_fallback(
+            &primary,
+            Some(&legacy),
+            Role::NotSampling,
+            Vec::new(),
+            TickStats::default(),
+            ProfileChoice::Auto,
+        );
+        assert_eq!(status.sensor.state, SensorState::Fresh);
+        assert!(status.snapshot.is_some());
+
+        // Hermetic mode (legacy = None) -> stays Dead/absent, never reads outside primary.
+        let hermetic = reader_status_with_fallback(
+            &primary,
+            None,
+            Role::NotSampling,
+            Vec::new(),
+            TickStats::default(),
+            ProfileChoice::Auto,
+        );
+        assert_eq!(hermetic.sensor.state, SensorState::Dead);
+        assert!(hermetic.snapshot.is_none());
+
+        // Once primary has its own fresh snapshot, primary wins over legacy.
+        let mut primary_snap = Snapshot::empty(Clock::now(), own_identity(), true);
+        primary_snap.cadence_ms = 5_000;
+        primary_snap.host.pressure = Reading::Value(super::super::Level::Warn);
+        let mut primary_writer = snapshot::Writer::elect(&primary).unwrap().unwrap();
+        primary_writer.publish(&primary_snap).unwrap();
+
+        let from_primary = reader_status_with_fallback(
+            &primary,
+            Some(&legacy),
+            Role::NotSampling,
+            Vec::new(),
+            TickStats::default(),
+            ProfileChoice::Auto,
+        );
+        assert_eq!(from_primary.sensor.state, SensorState::Fresh);
+        assert_eq!(
+            from_primary
+                .snapshot
+                .as_ref()
+                .and_then(|s| s.host.pressure.value()),
+            Some(super::super::Level::Warn)
+        );
     }
 }

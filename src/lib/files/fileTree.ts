@@ -199,18 +199,6 @@ export function flattenFileTree(
   return rows;
 }
 
-/** Case-insensitive match on basename or full path; empty query keeps all. */
-export function filterPathsByQuery(paths: readonly string[], query: string): string[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return [...paths];
-  return paths.filter((path) => {
-    const lower = path.toLowerCase();
-    if (lower.includes(needle)) return true;
-    const base = lower.slice(lower.lastIndexOf("/") + 1);
-    return base.includes(needle);
-  });
-}
-
 /**
  * Joins a repository root and a repo-relative path for desktop openers.
  * Returns null instead of coercing a traversal escape into a clickable path.

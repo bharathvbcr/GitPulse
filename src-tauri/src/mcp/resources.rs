@@ -106,6 +106,31 @@ const FACETS: &[Facet] = &[
         title: "Verified campaign audit",
         description: "Formal multi-agent campaign invariant audit over <git-common-dir>/gitpulse/campaign.json: single-writer file/directory leases, SHA-256 hash-chained BULLETIN entries, sole-committer Integrator target-branch commits, 0600 CSPRNG HMAC-SHA256 authentication, and refs/gitpulse/campaign/state Git ODB anchoring.",
     },
+    Facet {
+        name: "peers",
+        title: "Registered A2A peers",
+        description: "Registered and reconciled agent peers, live/resumable/exited liveness, capabilities, and active task summaries for this repository.",
+    },
+    Facet {
+        name: "threads",
+        title: "Agent inbox threads",
+        description: "Persistent agent inbox threads, open structured asks, and active lane claims for this repository.",
+    },
+    Facet {
+        name: "handoffs",
+        title: "Agent work handoffs",
+        description: "Durable structured work handoffs persisted in <git-common-dir>/gitpulse/lanes/handoffs.json.",
+    },
+    Facet {
+        name: "radar",
+        title: "Parallel worktree radar",
+        description: "Live cross-worktree awareness matrix combining claim conflicts, semantic CSR overlaps, and git merge conflicts.",
+    },
+    Facet {
+        name: "blast",
+        title: "Change blast radius",
+        description: "Bounded static blast-radius report for repository changes including impacted symbols, files, affected tests, and unattributed ranges.",
+    },
 ];
 
 /// Server documents that need no repository. These are the whole of
@@ -274,15 +299,26 @@ fn server_document(name: &str) -> Result<Value, ReadError> {
             // while a tool writes. It said `true` after the task-board tools
             // began writing the GitPulse task profile.
             "readOnly": super::tools().iter().all(|tool| tool["annotations"]["readOnlyHint"] == true),
-            // True of `waylode_merge_conflicts` and `waylode_landed` read tools: a
-            // merge-tree writes its objects to a quarantined directory that is
-            // deleted afterwards. Derived dynamically so the manifest reports
-            // `true` whenever policy-gated `waylode_worktree_*` tools are advertised.
+            // True whenever any advertised mutating tool writes to Git refs,
+            // index, or worktrees (excluding lane-bus/overlay metadata tools
+            // such as claim, release, send_message, and overlay_sync).
             "gitWrites": super::tools().iter().any(|tool| {
                 tool["annotations"]["readOnlyHint"] != true
-                    && tool["name"]
-                        .as_str()
-                        .is_some_and(|n| n.starts_with("waylode_worktree_"))
+                    && tool["name"].as_str().is_some_and(|n| {
+                        matches!(
+                            n,
+                            "waylode_worktree_create"
+                                | "waylode_worktree_switch"
+                                | "waylode_worktree_isolate"
+                                | "waylode_worktree_prune"
+                                | "waylode_worktree_merge"
+                                | "waylode_worktree_merge_batch"
+                                | "waylode_worktree_commit"
+                                | "waylode_land_proposals"
+                                | "waylode_stack_restack"
+                                | "waylode_checkpoint_restore"
+                        )
+                    })
             }),
             "writes": super::tools().iter()
                 .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
@@ -596,6 +632,44 @@ pub(super) fn repo_facet(facet: &str, repo: &str) -> Result<Value, ReadError> {
         "campaign" => crate::engine::campaign_formal::audit_repo_campaign(repo, None, None)
             .map(|report| json!(report))
             .map_err(|error| ReadError::Internal(error.into_message())),
+        "peers" => {
+            let peers = crate::engine::agent_bus::list_reconciled_peers(repo)
+                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            Ok(json!({
+                "repo_path": repo,
+                "total": peers.len(),
+                "peers": peers,
+            }))
+        }
+        "threads" => {
+            let threads = crate::engine::agent_bus::list_inbox_threads(repo, None, None)
+                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            let lanes = crate::engine::agent_bus::list_lanes(repo)
+                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            Ok(json!({
+                "repo_path": repo,
+                "total": threads.len(),
+                "threads": threads,
+                "lanes": lanes,
+            }))
+        }
+        "handoffs" => {
+            let handoffs = crate::engine::agent_bus::list_work_handoffs(repo, None, None)
+                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            Ok(json!({
+                "repo_path": repo,
+                "total": handoffs.len(),
+                "handoffs": handoffs,
+            }))
+        }
+        "radar" => {
+            let report = crate::engine::agent_bus::scan_parallel_agent_radar(repo)
+                .map_err(|error| ReadError::Internal(error.into_message()))?;
+            Ok(json!(report))
+        }
+        "blast" => Ok(json!(crate::codeintel::blast::blast_report(
+            repo, None, None, None
+        ))),
         other => Err(ReadError::NotFound(format!(
             "no facet named {other:?}; known: [{}]",
             facet_names().join(", ")
@@ -870,14 +944,26 @@ mod tests {
                 "waylode_terminal_open_file",
                 "waylode_terminal_send",
                 "waylode_terminal_close",
+                "waylode_terminal_adopt_pool",
                 "waylode_inbox_post",
                 "waylode_inbox_withdraw",
+                "waylode_inbox_answer",
                 "waylode_kickoff_agent",
                 "waylode_agent_register",
+                "waylode_agent_deregister",
                 "waylode_agent_send",
+                "waylode_agent_handoff",
+                "waylode_agent_result",
                 "waylode_agent_inbox",
                 "waylode_agent_wait",
-                "waylode_worktree_overlay_sync"
+                "waylode_claim_transfer",
+                "waylode_worktree_overlay_sync",
+                "waylode_session_teardown",
+                "waylode_worktree_merge_batch",
+                "waylode_land_proposals",
+                "waylode_stack_restack",
+                "waylode_checkpoint_restore",
+                "waylode_worktree_commit"
             ])
         );
         assert_eq!(

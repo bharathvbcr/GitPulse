@@ -613,22 +613,6 @@ export function createSessionActivity(clock: () => number = Date.now) {
       }
       return hadAttention;
     },
-    /** Clears `dirtyPrompt` and `fullyIdle` when a prompt boundary (`PreInvocation`) fires. */
-    markPromptSubmitted(session: string): boolean {
-      const now = clock();
-      if (
-        !update(session, (current) => ({
-          ...current,
-          dirtyPrompt: false,
-          fullyIdle: false,
-          lastPromptSubmittedAt: now,
-        }))
-      ) {
-        return false;
-      }
-      publish();
-      return true;
-    },
     /** An announcement from the native notifier, as received. */
     announce(raw: unknown) {
       const now = clock();

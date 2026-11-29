@@ -90,6 +90,13 @@ const SLASH_COMMANDS: readonly SlashCommandItem[] = [
     kind: "action",
   },
   {
+    id: "attach",
+    command: "/attach",
+    label: "Attach files",
+    description: "Pick files or images to attach to this message",
+    kind: "action",
+  },
+  {
     id: "end",
     command: "/end",
     label: "End session",

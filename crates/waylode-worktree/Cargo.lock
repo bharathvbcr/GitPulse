@@ -6908,7 +6908,7 @@ dependencies = [
 
 [[package]]
 name = "waylode-worktree"
-version = "1.5.0"
+version = "0.2.0-beta.1"
 dependencies = [
  "devmap-extract",
  "devmap-query",

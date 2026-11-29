@@ -3013,12 +3013,6 @@ pub(crate) fn bundled_binary_compat(
     }
 }
 
-#[cfg(unix)]
-#[allow(dead_code)]
-pub(crate) fn bundled_binary(env_var: &str, stem: &str) -> Result<std::path::PathBuf, String> {
-    bundled_binary_compat(env_var, env_var, stem)
-}
-
 /// Single-quotes `text` for a POSIX shell.
 fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))

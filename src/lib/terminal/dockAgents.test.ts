@@ -5,7 +5,6 @@ import {
   filterDockAgents,
   filterDockAgentsByStatus,
   groupDockAgentsByRepo,
-  hasDockAttentionOrDone,
   isDockAgentRunning,
   sortDockTriageRows,
   type DockAgentRow,
@@ -134,17 +133,6 @@ describe("collectDockAttentionAndDone", () => {
   });
 });
 
-describe("hasDockAttentionOrDone", () => {
-  it("returns false when all agents are running or idle", () => {
-    expect(hasDockAttentionOrDone([baseHere], [baseElse])).toBe(false);
-  });
-
-  it("returns true when any row has attention or done", () => {
-    expect(hasDockAttentionOrDone([{ ...baseHere, attention: "Waiting" }], [baseElse])).toBe(true);
-    expect(hasDockAttentionOrDone([baseHere], [{ ...baseElse, done: true }])).toBe(true);
-  });
-});
-
 describe("sortDockTriageRows", () => {
   it("orders failed -> attention -> done -> running -> idle while preserving tier order", () => {
     const idle: DockAgentRow = { id: "idle", launcher: "claude", title: "Idle" };
@@ -232,5 +220,17 @@ describe("groupDockAgentsByRepo", () => {
     expect(groups[0].isCurrent).toBe(true);
     expect(groups[0].repoName).toBe("main");
     expect(groups[1].items).toHaveLength(2);
+  });
+
+  it("matches childAlias in filterDockAgents queries", () => {
+    const child: DockAgentRow = {
+      ...baseHere,
+      id: "child-1",
+      title: "Antigravity",
+      parentSessionId: "parent-sid",
+      childAlias: "schema-migrator",
+    };
+    expect(filterDockAgents([baseHere, child], "schema-migrator")).toEqual([child]);
+    expect(filterDockAgents([baseHere, child], "nonexistent-alias")).toEqual([]);
   });
 });

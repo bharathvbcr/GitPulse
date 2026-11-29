@@ -436,4 +436,32 @@ describe("retired views", () => {
     expect(cleared.tabs.every((tab) => tab.color == null)).toBe(true);
     expect(cleared.groupColors).toEqual([]);
   });
+
+  it("never overwrites a workspace blob written by a newer schema version", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const futureRaw = JSON.stringify({
+      version: 99,
+      epoch: 10,
+      tabs: [{ path: "/r/future", pinned: true, viewTab: "work", searchQuery: "", selectedBranch: null }],
+      activePath: "/r/future",
+      recents: ["/r/future"],
+      lastClosed: [],
+      futureOnlyField: { keep: true },
+    });
+    const storage = memoryStorage({
+      [STORAGE_KEY_WORKSPACE]: futureRaw,
+      [STORAGE_KEY_RECENT]: JSON.stringify(["/r/legacy"]),
+    });
+
+    const first = openTab(emptyWorkspace(), "/r/downgraded", opts);
+    if (!first.ok) throw new Error("open");
+    const ok = savePersistedWorkspace(storage, workspaceToPersisted(first.workspace, {}, 1), [], opts);
+
+    expect(ok).toBe(true);
+    expect(storage.getItem(STORAGE_KEY_WORKSPACE)).toBe(futureRaw);
+    expect(storage.getItem(STORAGE_KEY_WORKSPACE_BACKUP)).toBeNull();
+    expect(storage.getItem(STORAGE_KEY_LAST_PATH)).toBe("/r/downgraded");
+    expect(JSON.parse(storage.getItem(STORAGE_KEY_RECENT) ?? "[]")).toEqual(["/r/downgraded"]);
+    warn.mockRestore();
+  });
 });

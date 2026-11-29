@@ -1,6 +1,6 @@
 use super::a2a::{
-    clamp_wait_timeout_ms, handle_agent_wait_with_counter, WaitCallSlot, MAX_WAIT_CALLS,
-    MAX_WAIT_TIMEOUT_MS,
+    clamp_wait_timeout_ms, deposit_outcome_for_liveness, handle_agent_wait_with_counter,
+    WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
 use super::{handle_tool_call, AgentWaitArgs};
 use crate::agent_mailbox::{Delivery, Mailbox};
@@ -63,16 +63,28 @@ fn register_and_peers_reconcile_live_and_exited_sessions() {
     assert_eq!(reg_live["peer"]["auto_wake"], true);
     assert_eq!(reg_live["peer"]["role"], "implementer");
 
-    // Updating role/wake_mode without repeating `provider` infers it from the live session.
-    let updated_live = handle_tool_call(
-        "waylode_agent_register",
-        &json!({
-            "repo_path": repo,
-            "role": "lead-implementer",
-            "wake_mode": "boundary",
-        }),
-    )
-    .expect("update live peer without explicit provider");
+    // Updating role/wake_mode without repeating `provider` infers it from the live session. The
+    // caller is that session, as a hosted session's environment says. Without that, the
+    // provider falls back to whichever agent this test process happens to run under (a
+    // Claude shell reads as `claude`), which has no live peer in this worktree, so the
+    // update would register a new peer instead of updating the agy one.
+    let updated_live = {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_SESSION_ID", live_sid)
+            .set("GITPULSE_SESSION_ID", live_sid)
+            .remove("WAYLODE_TERMINAL_SESSION")
+            .remove("GITPULSE_TERMINAL_SESSION");
+        handle_tool_call(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": repo,
+                "role": "lead-implementer",
+                "wake_mode": "boundary",
+            }),
+        )
+        .expect("update live peer without explicit provider")
+    };
     assert_eq!(updated_live["peer"]["provider"], "agy");
     assert_eq!(updated_live["peer"]["role"], "lead-implementer");
     assert_eq!(updated_live["peer"]["auto_wake"], false);
@@ -342,6 +354,9 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
             include_broadcasts: None,
             timeout_ms: Some(100),
             ack: None,
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: None,
         },
         &counter,
@@ -374,6 +389,9 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
             include_broadcasts: None,
             timeout_ms: Some(500),
             ack: Some(true),
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: Some(10),
         },
         &counter,
@@ -425,6 +443,9 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
             include_broadcasts: Some(false),
             timeout_ms: Some(5_000),
             ack: Some(true),
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: Some(10),
         },
         &counter,
@@ -509,6 +530,48 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
 
     drop(owner);
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn cursor_provider_registers_lists_and_fans_out() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "77777777-7777-4777-8777-777777777777";
+
+    let reg = handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "cursor",
+            "surface": "terminal",
+            "provider_session_id": sid,
+            "role": "cursor-peer",
+            "pid": std::process::id(),
+        }),
+    )
+    .expect("register with provider=cursor");
+    assert_eq!(reg["peer"]["provider"], "cursor", "{reg}");
+    assert_eq!(reg["peer"]["peer_id"], format!("cursor:{sid}"), "{reg}");
+
+    let listed = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "provider": "cursor", "include_exited": true }),
+    )
+    .expect("list peers filtered to cursor");
+    let peers = listed["peers"].as_array().unwrap();
+    assert!(
+        peers
+            .iter()
+            .any(|p| p["peer_id"] == format!("cursor:{sid}")),
+        "the cursor peer is listed under its provider filter: {listed}"
+    );
+
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:cursor", "body": "cursor peers, sync",
+                "msg_id": "cursor-fan-1" }),
+    )
+    .expect("provider:cursor fan-out");
+    assert_eq!(sent["delivered_count"], 1, "{sent}");
 }
 
 #[test]
@@ -833,12 +896,14 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     assert_eq!(sent["hop"], 1);
     assert_eq!(sent["delivery_outcome"], "paused_hop_limit");
 
-    // At its limit the envelope is not deposited: the bus row is the record.
+    // At its limit the envelope is deposited (the peer-inbox hook shows it) but never wakes.
     let mb = Mailbox::at_default().expect("mailbox");
-    assert!(mb
-        .peek_pending(sid, 16, SystemTime::now())
-        .expect("peek mailbox")
-        .is_empty());
+    assert_eq!(
+        mb.peek_pending(sid, 16, SystemTime::now())
+            .expect("peek mailbox")
+            .len(),
+        1
+    );
 
     // Under the limit the same caller's message is deposited with peer provenance.
     let sent = handle_tool_call(
@@ -857,14 +922,24 @@ fn an_mcp_send_is_always_a_peer_message_at_a_non_zero_hop_that_the_limit_pauses(
     let pending = mb
         .peek_pending(sid, 16, SystemTime::now())
         .expect("peek mailbox");
-    assert_eq!(pending.len(), 1);
+    assert_eq!(
+        pending.len(),
+        2,
+        "the at-limit message and this one: {pending:?}"
+    );
     assert!(
-        matches!(
-            pending[0].provenance,
+        pending.iter().all(|p| matches!(
+            p.provenance,
             crate::agent_mailbox::EnvelopeProvenance::PeerAgent { hop: 1, .. }
-        ),
-        "an MCP send must deposit peer provenance, got {:?}",
-        pending[0].provenance
+        )),
+        "an MCP send must deposit peer provenance, got {pending:?}"
+    );
+    assert!(
+        pending.iter().any(|p| matches!(
+            p.provenance,
+            crate::agent_mailbox::EnvelopeProvenance::PeerAgent { max_hops: 8, .. }
+        )),
+        "{pending:?}"
     );
 }
 
@@ -1454,7 +1529,7 @@ fn a_failed_acknowledgement_is_reported_beside_the_messages_it_could_not_ack() {
         .expect("lanes dir")
         .to_path_buf();
     let _restore = Restore(lanes.clone());
-    std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o555))
+    std::fs::set_permissions(&lanes, std::fs::Permissions::from_mode(0o500))
         .expect("make the bus directory read-only");
 
     let read = handle_tool_call(
@@ -1488,6 +1563,9 @@ fn a_wait_reports_has_more_and_dropped_before_seq_like_the_inbox() {
                 include_broadcasts: None,
                 timeout_ms: Some(timeout_ms),
                 ack: Some(false),
+                kinds: None,
+                from_peer: None,
+                reply_to: None,
                 limit: Some(limit),
             },
             &counter,
@@ -1654,6 +1732,9 @@ fn an_inbox_and_a_wait_list_only_the_returned_rows_below_dropped_before_seq() {
             include_broadcasts: None,
             timeout_ms: Some(0),
             ack: Some(false),
+            kinds: None,
+            from_peer: None,
+            reply_to: None,
             limit: Some(10),
         },
         &counter,
@@ -1901,7 +1982,7 @@ fn paging_an_inbox_by_next_since_seq_returns_every_bus_row_when_the_page_is_cut(
 }
 
 #[test]
-fn a_send_at_its_hop_limit_is_not_deposited_and_says_why() {
+fn a_send_at_its_hop_limit_is_deposited_but_never_auto_wakes_and_says_so() {
     let (_dir, repo) = trusted_git_repo();
     let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03";
     register_inbox_peer(&repo, sid, "limit-target");
@@ -1911,16 +1992,47 @@ fn a_send_at_its_hop_limit_is_not_deposited_and_says_why() {
     )
     .expect("send at the limit");
     assert_eq!(sent["delivery_outcome"], "paused_hop_limit", "{sent}");
-    assert_eq!(sent["mailbox"]["deposited"], false, "{sent}");
-    assert_eq!(sent["mailbox"]["reason"], "hop_limit", "{sent}");
+    assert_eq!(sent["mailbox"]["deposited"], true, "{sent}");
+    assert_eq!(sent["auto_wake_suppressed"], true, "{sent}");
     let pending = Mailbox::at_default()
         .expect("mailbox")
         .peek_pending(sid, 16, SystemTime::now())
         .expect("peek mailbox");
-    assert!(
-        pending.is_empty(),
-        "the mailbox must stay empty: {pending:?}"
+    assert_eq!(
+        pending.len(),
+        1,
+        "the peer-inbox hook must be able to show it: {pending:?}"
     );
+    assert!(
+        !crate::hooks::deliver::wake_filter(&pending[0].provenance),
+        "an at-limit message must never auto-wake a Stop waiter"
+    );
+    // A retry of the same message does not deposit a second copy.
+    let retry = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "limit-target", "body": "last hop", "max_hops": 1,
+                "msg_id": sent["msg_id"] }),
+    )
+    .expect("retry at the limit");
+    assert_eq!(retry["auto_wake_suppressed"], true, "{retry}");
+    let pending = Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(sid, 16, SystemTime::now())
+        .expect("peek mailbox");
+    assert_eq!(pending.len(), 1, "{pending:?}");
+}
+
+#[test]
+fn a_send_under_its_hop_limit_does_not_report_auto_wake_suppressed() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa13";
+    register_inbox_peer(&repo, sid, "room-target");
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "room-target", "body": "plenty of room", "max_hops": 8 }),
+    )
+    .expect("send with room");
+    assert_eq!(sent["auto_wake_suppressed"], false, "{sent}");
 }
 
 #[test]
@@ -2290,4 +2402,902 @@ fn paging_terminates_when_a_mailbox_envelope_names_a_bus_row_outside_the_page_re
         cursor = page["mailbox_cursor_ms"].clone();
     }
     assert_eq!(seen, ["x-3", "seed-10", "seed-11"]);
+}
+
+/// Registers a sender and a recipient, sends one threaded message between them and returns the
+/// sender's peer id, the recipient's session id and the message's msg_id.
+fn send_one_unread(repo: &str, tag: &str) -> (String, String, String) {
+    // One session pair per tag: the default mailbox is shared by every test in the process.
+    let hash = tag.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let sender_sid = format!(
+        "cccccccc-cccc-4ccc-8ccc-{:012x}",
+        (hash & 0xffff_ffff_fff0) | 1
+    );
+    let target_sid = format!(
+        "cccccccc-cccc-4ccc-8ccc-{:012x}",
+        (hash & 0xffff_ffff_fff0) | 2
+    );
+    register_inbox_peer(repo, &sender_sid, &format!("{tag}-sender"));
+    register_inbox_peer(repo, &target_sid, &format!("{tag}-target"));
+    let msg_id = format!("{tag}-msg");
+    send_json(
+        repo,
+        json!({ "from_peer": format!("claude:{sender_sid}"), "to_peer": format!("{tag}-target"),
+                "body": "please review", "thread_key": format!("{tag}-thread"),
+                "msg_id": msg_id, "max_hops": 8 }),
+    )
+    .expect("send");
+    (format!("claude:{sender_sid}"), target_sid, msg_id)
+}
+
+fn expire_pending(session: &str) {
+    let late = SystemTime::now() + crate::agent_mailbox::PENDING_TTL + Duration::from_secs(60);
+    let pending = Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(session, 16, late)
+        .expect("sweep the session");
+    assert!(
+        pending.is_empty(),
+        "the message must have expired: {pending:?}"
+    );
+}
+
+#[test]
+fn a_sender_blocked_in_wait_wakes_with_a_notice_when_its_message_expires_unread() {
+    let (_dir, repo) = trusted_git_repo();
+    let (sender, target_sid, msg_id) = send_one_unread(&repo, "waking");
+    let waiter = {
+        let (repo, sender) = (repo.clone(), sender.clone());
+        std::thread::spawn(move || {
+            handle_tool_call(
+                "waylode_agent_wait",
+                &json!({ "repo_path": repo, "for_peer": sender, "thread_key": "waking-thread",
+                         "timeout_ms": crate::test_support::coverage_relaxed(Duration::from_secs(10)).as_millis() as u64 }),
+            )
+        })
+    };
+    expire_pending(&target_sid);
+    let woke = waiter.join().expect("waiter thread").expect("wait");
+    assert_eq!(woke["timed_out"], false, "{woke}");
+    let messages = woke["messages"].as_array().expect("messages");
+    assert_eq!(messages.len(), 1, "{woke}");
+    let notice = &messages[0];
+    assert_eq!(notice["kind"], "delivery_expired", "{notice}");
+    assert_eq!(notice["to_agent"], sender, "{notice}");
+    assert_eq!(notice["thread_key"], "waking-thread", "{notice}");
+    let body = notice["body"].as_str().expect("body");
+    assert!(
+        body.contains(&msg_id) && body.contains(&target_sid),
+        "{body}"
+    );
+}
+
+#[test]
+fn an_expiry_notice_is_posted_once_however_often_the_inbox_is_read() {
+    let (_dir, repo) = trusted_git_repo();
+    let (sender, target_sid, _msg_id) = send_one_unread(&repo, "once");
+    expire_pending(&target_sid);
+    for _ in 0..3 {
+        handle_tool_call(
+            "waylode_agent_inbox",
+            &json!({ "repo_path": repo, "for_peer": sender, "ack": false }),
+        )
+        .expect("inbox");
+    }
+    let bus = crate::engine::agent_bus::read_messages(&repo, None, 0).expect("bus");
+    let notices: Vec<_> = bus
+        .messages
+        .iter()
+        .filter(|m| m.kind == "delivery_expired")
+        .collect();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+}
+
+#[test]
+fn a_delivery_notice_is_idempotent_on_its_id_and_does_not_climb_the_thread_hop() {
+    let (_dir, repo) = trusted_git_repo();
+    let (sender, _target_sid, _msg_id) = send_one_unread(&repo, "idem");
+    let post = || {
+        crate::engine::agent_bus::post_delivery_notice(
+            &repo,
+            &sender,
+            Some("idem-thread"),
+            "notice body",
+            "exp-idem-msg",
+        )
+        .expect("notice")
+    };
+    let first = post();
+    let again = post();
+    assert_eq!(first.seq, again.seq);
+    assert_eq!(
+        first.hop,
+        Some(1),
+        "a notice must not use up the thread's hops: {first:?}"
+    );
+    let bus = crate::engine::agent_bus::read_messages(&repo, None, 0).expect("bus");
+    assert_eq!(
+        bus.messages
+            .iter()
+            .filter(|m| m.kind == "delivery_expired")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn status_reports_the_bus_row_the_mailbox_state_and_who_read_it() {
+    let (_dir, repo) = trusted_git_repo();
+    let (sender, target_sid, msg_id) = send_one_unread(&repo, "recv");
+    let recipient = format!("claude:{target_sid}");
+
+    let before = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "msg_id": msg_id }),
+    )
+    .expect("status");
+    assert_eq!(before["total"], 1, "{before}");
+    let row = &before["messages"][0];
+    assert_eq!(row["msg_id"], msg_id, "{row}");
+    assert_eq!(row["from"], sender, "{row}");
+    assert_eq!(row["to"], recipient, "{row}");
+    assert_eq!(row["kind"], "note", "{row}");
+    assert_eq!(row["hop"], 1, "{row}");
+    assert_eq!(row["max_hops"], 8, "{row}");
+    assert_eq!(row["read_by"], json!([]), "{row}");
+    assert_eq!(row["recipients"][0]["session_id"], target_sid, "{row}");
+    assert_eq!(row["recipients"][0]["mailbox"], "pending", "{row}");
+    assert_eq!(row["recipients"][0]["read"], false, "{row}");
+    assert!(row["delivery_expired"].is_null(), "{row}");
+
+    handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": recipient, "ack": true }),
+    )
+    .expect("recipient reads and acknowledges");
+    let after = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "thread_key": "recv-thread", "for_peer": "recv-target" }),
+    )
+    .expect("status by thread and recipient role");
+    let row = &after["messages"][0];
+    assert_eq!(row["recipients"][0]["read"], true, "{row}");
+    assert_eq!(row["recipients"][0]["mailbox"], "claimed", "{row}");
+    assert_eq!(row["read_by"], json!([recipient]), "{row}");
+
+    let other = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "thread_key": "recv-thread", "for_peer": "recv-sender" }),
+    )
+    .expect("status filtered to another peer");
+    assert_eq!(other["total"], 0, "{other}");
+
+    let refused = handle_tool_call("waylode_agent_status", &json!({ "repo_path": repo }))
+        .expect_err("a selector is required");
+    assert!(refused.contains("missing_selector"), "{refused}");
+}
+
+#[test]
+fn status_says_expired_and_shows_the_notice_for_a_message_deleted_unread() {
+    let (_dir, repo) = trusted_git_repo();
+    let (sender, target_sid, msg_id) = send_one_unread(&repo, "gone");
+    expire_pending(&target_sid);
+    handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": sender, "ack": false }),
+    )
+    .expect("the sender's inbox read posts the notice");
+    let status = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "thread_key": "gone-thread" }),
+    )
+    .expect("status");
+    assert_eq!(
+        status["total"], 1,
+        "the notice is not a message of its own: {status}"
+    );
+    let row = &status["messages"][0];
+    assert_eq!(row["msg_id"], msg_id, "{row}");
+    assert_eq!(row["recipients"][0]["mailbox"], "expired", "{row}");
+    assert_eq!(row["delivery_expired"]["kind"], "delivery_expired", "{row}");
+    assert_eq!(row["delivery_expired"]["to_agent"], sender, "{row}");
+}
+
+#[test]
+fn status_marks_an_at_limit_message_as_never_auto_waking() {
+    let (_dir, repo) = trusted_git_repo();
+    register_inbox_peer(
+        &repo,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa23",
+        "limit-status",
+    );
+    send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "limit-status", "body": "last hop",
+                "max_hops": 1, "msg_id": "limit-status-1" }),
+    )
+    .expect("send");
+    let status = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "msg_id": "limit-status-1" }),
+    )
+    .expect("status");
+    assert_eq!(
+        status["messages"][0]["auto_wake_suppressed"], true,
+        "{status}"
+    );
+    assert_eq!(
+        status["messages"][0]["recipients"][0]["mailbox"], "pending",
+        "{status}"
+    );
+}
+
+#[test]
+fn peers_explains_an_empty_answer_and_counts_registered_peers() {
+    let (_dir, repo) = trusted_git_repo();
+    let empty = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "provider": "agy" }),
+    )
+    .expect("peers");
+    assert_eq!(empty["total"], 0, "{empty}");
+    let discovery = &empty["discovery"];
+    assert_eq!(discovery["returned"], 0, "{discovery}");
+    assert!(
+        discovery["antigravity_plugin"]["staged"].is_boolean(),
+        "{discovery}"
+    );
+    assert!(
+        discovery["hints"]
+            .as_array()
+            .expect("hints")
+            .iter()
+            .any(|h| h
+                .as_str()
+                .is_some_and(|h| h.contains("No peers are registered"))),
+        "{discovery}"
+    );
+
+    register_inbox_peer(&repo, "dddddddd-dddd-4ddd-8ddd-dddddddddd01", "disco");
+    let listed = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "provider": "agy" }),
+    )
+    .expect("peers");
+    assert_eq!(listed["total"], 0, "{listed}");
+    assert_eq!(
+        listed["discovery"]["providers"]["claude"]["hook_registered"], 1,
+        "{listed}"
+    );
+    assert_eq!(
+        listed["discovery"]["providers"]["claude"]["scan_only"], 0,
+        "{listed}"
+    );
+    assert!(
+        listed["discovery"]["hints"]
+            .as_array()
+            .expect("hints")
+            .iter()
+            .any(|h| h.as_str().is_some_and(|h| h.contains("No agy peer"))),
+        "{listed}"
+    );
+}
+
+#[test]
+fn registering_again_updates_model_skills_and_note_and_peers_can_filter_by_skill() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01";
+    let reg = |extra: serde_json::Value| {
+        let mut args = json!({ "repo_path": repo, "provider": "claude", "surface": "terminal",
+            "provider_session_id": sid, "role": "presence", "pid": std::process::id() });
+        for (k, v) in extra.as_object().expect("object") {
+            args[k] = v.clone();
+        }
+        handle_tool_call("waylode_agent_register", &args)
+    };
+    let first = reg(
+        json!({ "model": "claude-opus-4", "skills": ["Rust", "review", "rust"],
+                            "status_note": "reading  the\nbus" }),
+    )
+    .expect("register with presence");
+    assert_eq!(first["peer"]["model"], "claude-opus-4", "{first}");
+    assert_eq!(
+        first["peer"]["skills"],
+        json!(["review", "rust"]),
+        "{first}"
+    );
+    assert_eq!(first["peer"]["status_note"], "reading the bus", "{first}");
+
+    // A re-registration that sends only a note leaves the model and capabilities alone.
+    let second = reg(json!({ "status_note": "implementing the status tool" })).expect("update");
+    assert_eq!(second["peer"]["model"], "claude-opus-4", "{second}");
+    assert_eq!(
+        second["peer"]["skills"],
+        json!(["review", "rust"]),
+        "{second}"
+    );
+    assert_eq!(
+        second["peer"]["status_note"], "implementing the status tool",
+        "{second}"
+    );
+
+    let by_skill = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "skill": "RUST" }),
+    )
+    .expect("peers by skill");
+    assert_eq!(by_skill["total"], 1, "{by_skill}");
+    assert_eq!(by_skill["peers"][0]["model"], "claude-opus-4", "{by_skill}");
+    assert_eq!(
+        by_skill["peers"][0]["skills"],
+        json!(["review", "rust"]),
+        "{by_skill}"
+    );
+    let none = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "skill": "gpu" }),
+    )
+    .expect("peers by a skill nobody has");
+    assert_eq!(none["total"], 0, "{none}");
+    assert!(
+        none["discovery"]["hints"]
+            .as_array()
+            .expect("hints")
+            .iter()
+            .any(|h| h.as_str().is_some_and(|h| h.contains("skill 'gpu'"))),
+        "{none}"
+    );
+
+    // An empty value clears a field.
+    let cleared = reg(json!({ "status_note": "", "skills": [] })).expect("clear");
+    assert!(cleared["peer"].get("status_note").is_none(), "{cleared}");
+    assert!(cleared["peer"].get("skills").is_none(), "{cleared}");
+    assert_eq!(cleared["peer"]["model"], "claude-opus-4", "{cleared}");
+}
+
+#[test]
+fn presence_is_bounded_and_a_bad_value_registers_nothing() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee02";
+    let args = |extra: serde_json::Value| {
+        let mut args = json!({ "repo_path": repo, "provider": "claude", "surface": "terminal",
+            "provider_session_id": sid, "role": "bounded", "pid": std::process::id() });
+        for (k, v) in extra.as_object().expect("object") {
+            args[k] = v.clone();
+        }
+        args
+    };
+    let long = "x".repeat(1000);
+    let note = handle_tool_call(
+        "waylode_agent_register",
+        &args(json!({ "status_note": long })),
+    )
+    .expect("an over-long note is cut, not refused");
+    assert_eq!(
+        note["peer"]["status_note"]
+            .as_str()
+            .expect("note")
+            .chars()
+            .count(),
+        crate::engine::agent_bus::MAX_STATUS_NOTE_CHARS,
+        "{note}"
+    );
+
+    for bad in [
+        json!({ "skills": ["has space"] }),
+        json!({ "skills": ["ok", "UPPER\u{0}"] }),
+        json!({ "skills": (0..40).map(|i| format!("cap{i}")).collect::<Vec<_>>() }),
+        json!({ "skills": ["y".repeat(33)] }),
+        json!({ "model": "bad\u{7}model" }),
+    ] {
+        let refused = handle_tool_call("waylode_agent_register", &args(bad.clone()));
+        assert!(refused.is_err(), "{bad} must be refused, got {refused:?}");
+    }
+    let listed =
+        handle_tool_call("waylode_agent_peers", &json!({ "repo_path": repo })).expect("peers");
+    let peer = &listed["peers"][0];
+    assert!(
+        peer.get("skills").is_none() && peer.get("model").is_none(),
+        "{peer}"
+    );
+}
+
+#[test]
+fn a_peers_file_written_before_presence_existed_still_reads_and_writes_clean() {
+    let (_dir, repo) = trusted_git_repo();
+    let messages = crate::engine::agent_bus::lanes_messages_path(&repo, true).expect("lanes dir");
+    let peers_path = messages.parent().expect("lanes dir").join("peers.json");
+    let sid = "ffffffff-ffff-4fff-8fff-ffffffffff01";
+    std::fs::write(
+        &peers_path,
+        serde_json::to_vec_pretty(&json!({ "peers": [{
+            "peer_id": format!("claude:{sid}"), "provider": "claude", "surface": "terminal",
+            "provider_session_id": sid, "worktree_path": repo, "turn_state": "running",
+            "auto_wake": false, "updated_at_ms": 1
+        }]}))
+        .expect("json"),
+    )
+    .expect("write an old peers.json");
+    let stored = crate::engine::agent_bus::list_stored_peers(&repo).expect("read old file");
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].model, None);
+    assert!(stored[0].skills.is_empty());
+    assert_eq!(stored[0].status_note, None);
+
+    // Updating the record writes the new fields, and a record without them writes none.
+    let updated = crate::engine::agent_bus::update_peer_presence(
+        &repo,
+        &stored[0].peer_id,
+        crate::engine::agent_bus::PeerPresence {
+            model: Some("m".into()),
+            skills: Some(vec!["a".into()]),
+            status_note: None,
+        },
+    )
+    .expect("update presence");
+    assert_eq!(updated.skills, ["a"]);
+    let text = std::fs::read_to_string(&peers_path).expect("read back");
+    assert!(
+        text.contains("\"skills\"") && !text.contains("status_note"),
+        "{text}"
+    );
+    let missing = crate::engine::agent_bus::update_peer_presence(
+        &repo,
+        "claude:nobody",
+        crate::engine::agent_bus::PeerPresence::default(),
+    );
+    assert!(missing.is_err());
+}
+
+#[test]
+fn a_delivery_notice_can_neither_reset_nor_lower_the_hop_climb_of_its_thread() {
+    let (_dir, repo) = trusted_git_repo();
+    register_inbox_peer(
+        &repo,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa33",
+        "climb-target",
+    );
+    let at_limit = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "climb-target", "body": "third bounce",
+                "thread_key": "climb-thread", "hop": 3, "max_hops": 3, "msg_id": "climb-1" }),
+    )
+    .expect("send at the limit");
+    assert_eq!(
+        at_limit["delivery_outcome"], "paused_hop_limit",
+        "{at_limit}"
+    );
+
+    crate::engine::agent_bus::post_delivery_notice(
+        &repo,
+        "claude:a",
+        Some("climb-thread"),
+        "notice",
+        "exp-climb-0",
+    )
+    .expect("notice on the thread");
+
+    let next = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "climb-target", "body": "after the notice",
+                "thread_key": "climb-thread", "msg_id": "climb-2" }),
+    )
+    .expect("next send on the thread");
+    assert_eq!(
+        next["hop"], 4,
+        "the notice must not reset the climb: {next}"
+    );
+    assert_eq!(next["delivery_outcome"], "paused_hop_limit", "{next}");
+}
+
+#[test]
+fn an_agent_cannot_post_the_delivery_notice_kind_or_sender() {
+    let (_dir, repo) = trusted_git_repo();
+    register_inbox_peer(
+        &repo,
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa43",
+        "forge-target",
+    );
+    let forged_kind = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "forge-target", "body": "x",
+                "kind": "delivery_expired" }),
+    )
+    .expect_err("the notice kind is reserved");
+    assert!(forged_kind.contains("reserved"), "{forged_kind}");
+    let forged_sender = send_json(
+        &repo,
+        json!({ "from_peer": "gitpulse:delivery", "to_peer": "forge-target", "body": "x" }),
+    )
+    .expect_err("the notice sender is reserved");
+    assert!(forged_sender.contains("reserved"), "{forged_sender}");
+}
+
+fn register_agy_peer(repo: &str, sid: &str, role: &str, surface: &str) {
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "agy",
+            "surface": surface,
+            "provider_session_id": sid,
+            "role": role,
+            "pid": std::process::id(),
+        }),
+    )
+    .expect("register agy peer");
+}
+
+fn pending_for(sid: &str) -> usize {
+    Mailbox::at_default()
+        .expect("mailbox")
+        .peek_pending(sid, 16, SystemTime::now())
+        .expect("peek mailbox")
+        .len()
+}
+
+/// Rewrites the stored record of `sid` as last updated `age_ms` ago.
+fn age_peer_record(repo: &str, sid: &str, age_ms: u64) {
+    let path = std::path::Path::new(repo).join(".git/gitpulse/lanes/peers.json");
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let now_ms = crate::engine::agent_bus::now_epoch_ms();
+    for peer in doc["peers"].as_array_mut().unwrap() {
+        if peer["provider_session_id"] == sid {
+            peer["updated_at_ms"] = json!(now_ms - age_ms);
+        }
+    }
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+#[test]
+fn a_reply_past_the_hop_limit_stays_on_the_bus_and_is_not_deposited() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa41";
+    register_inbox_peer(&repo, sid, "past-limit-target");
+    let last = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "past-limit-target", "body": "the last turn",
+                "thread_key": "past-limit", "hop": 2, "max_hops": 2, "msg_id": "past-1" }),
+    )
+    .expect("send at the limit");
+    assert_eq!(last["mailbox"]["deposited"], true, "{last}");
+    assert_eq!(pending_for(sid), 1);
+
+    let beyond = send_json(
+        &repo,
+        json!({ "from_peer": "claude:a", "to_peer": "past-limit-target", "body": "one more",
+                "thread_key": "past-limit", "msg_id": "past-2" }),
+    )
+    .expect("send past the limit");
+    assert_eq!(beyond["hop"], 3, "{beyond}");
+    assert_eq!(beyond["delivery_outcome"], "paused_hop_limit", "{beyond}");
+    assert_eq!(beyond["mailbox"]["deposited"], false, "{beyond}");
+    assert_eq!(beyond["mailbox"]["reason"], "hop_limit", "{beyond}");
+    assert_eq!(
+        pending_for(sid),
+        1,
+        "nothing was deposited for the past-limit row"
+    );
+    let on_bus = crate::engine::agent_bus::get_message_by_id(&repo, "past-2").expect("bus");
+    assert!(on_bus.is_some(), "the row is still on the bus");
+}
+
+#[test]
+fn provider_fan_out_reaches_every_live_peer_of_the_provider_and_nobody_else() {
+    let (_dir, repo) = trusted_git_repo();
+    let (agy_one, agy_two, claude) = (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa51",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa52",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa53",
+    );
+    register_agy_peer(&repo, agy_one, "agy-one", "terminal");
+    register_agy_peer(&repo, agy_two, "agy-two", "terminal");
+    register_inbox_peer(&repo, claude, "claude-one");
+
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:agy", "body": "all agy, please sync",
+                "msg_id": "fan-1" }),
+    )
+    .expect("provider fan-out");
+    assert_eq!(sent["to_peer"], "provider:agy", "{sent}");
+    assert_eq!(sent["delivered_count"], 2, "{sent}");
+    assert_eq!(sent["delivery_outcome"], "fanout_delivered", "{sent}");
+    assert_eq!(pending_for(agy_one), 1, "{sent}");
+    assert_eq!(pending_for(agy_two), 1, "{sent}");
+    assert_eq!(pending_for(claude), 0, "{sent}");
+
+    let none = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:cursor", "body": "anyone?" }),
+    )
+    .expect_err("no live peer of that provider fails closed");
+    assert!(none.contains("cursor"), "{none}");
+
+    // `provider:` is a prefix only: an id that merely contains a colon is a plain selector.
+    let colon = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "remote:alice", "body": "hi" }),
+    )
+    .expect_err("an unknown remote id is not found");
+    assert!(!colon.contains("provider"), "{colon}");
+}
+
+#[test]
+fn a_dormant_ide_conversation_is_hidden_counted_and_never_fanned_out_to() {
+    let (_dir, repo) = trusted_git_repo();
+    let (live, dormant) = (
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa61",
+        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa62",
+    );
+    register_agy_peer(&repo, live, "agy-live", "terminal");
+    register_agy_peer(&repo, dormant, "agy-ide-old", "ide");
+    age_peer_record(&repo, dormant, 50 * 60 * 60 * 1000);
+
+    let listed = handle_tool_call("waylode_agent_peers", &json!({ "repo_path": repo }))
+        .expect("default listing");
+    let ids: Vec<&str> = listed["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["provider_session_id"].as_str())
+        .collect();
+    assert_eq!(ids, vec![live], "{listed}");
+    assert_eq!(listed["discovery"]["dormant_hidden"], 1, "{listed}");
+
+    let everything = handle_tool_call(
+        "waylode_agent_peers",
+        &json!({ "repo_path": repo, "include_exited": true }),
+    )
+    .expect("full listing");
+    let dormant_row = everything["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["provider_session_id"] == dormant)
+        .expect("dormant listed when asked for");
+    assert_eq!(dormant_row["liveness"], "dormant", "{everything}");
+
+    let fanned = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": "provider:agy", "body": "sync" }),
+    )
+    .expect("fan-out");
+    assert_eq!(fanned["delivered_count"], 1, "{fanned}");
+    assert_eq!(
+        pending_for(dormant),
+        0,
+        "never fanned out to a dormant conversation"
+    );
+
+    // Named exactly, it is still reachable on its next human turn.
+    let direct = send_json(
+        &repo,
+        json!({ "from_peer": "claude:lead", "to_peer": format!("agy:{dormant}"), "body": "when you are back" }),
+    )
+    .expect("direct send");
+    assert_eq!(direct["liveness"], "dormant", "{direct}");
+    assert_eq!(
+        direct["delivery_outcome"], "queued_for_next_turn",
+        "{direct}"
+    );
+    assert_eq!(pending_for(dormant), 1, "{direct}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
+    use crate::desktop::instance::{claim, Claim};
+    let (_dir, repo) = trusted_git_repo();
+    let profile = tempfile::Builder::new()
+        .prefix("gpko")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary socket"),
+    };
+    owner.attach_agent_deliver(std::sync::Arc::new(move |_req| Ok(json!({ "ok": true }))));
+
+    let res = handle_tool_call(
+        "waylode_kickoff_agent",
+        &json!({
+            "repo_path": repo,
+            "from_agent": "claude:lead",
+            "to_agent": "agy:worker",
+            "task_id": "gp-a2a-no-outcome",
+            "provider": "agy",
+            "branch": "main",
+            "spawn": "terminal",
+            "instructions": "Do the thing.",
+        }),
+    )
+    .expect("kickoff with spawn=terminal");
+    assert_eq!(res["spawn_outcome"], "queued_for_hook_boundary", "{res}");
+
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn the_default_listing_hides_dormant_exited_and_day_old_resumable_peers_and_names_why() {
+    use super::a2a::{default_hide_reason, HideReason};
+    let now_ms = crate::engine::agent_bus::now_epoch_ms();
+    let day_ms = crate::engine::agent_bus::PEER_PRUNE_AFTER_MS;
+    let peer = |liveness: &str, idle_ms: u64| -> crate::engine::agent_bus::ReconciledPeer {
+        serde_json::from_value(json!({
+            "peer_id": "agy:x", "provider": "agy", "surface": "ide", "worktree_path": "/w",
+            "turn_state": "idle", "updated_at_ms": now_ms - idle_ms, "liveness": liveness,
+        }))
+        .unwrap()
+    };
+    assert_eq!(default_hide_reason(&peer("live", 0), now_ms), None);
+    assert_eq!(
+        default_hide_reason(&peer("unknown", day_ms * 3), now_ms),
+        None
+    );
+    assert_eq!(
+        default_hide_reason(&peer("dormant", 0), now_ms),
+        Some(HideReason::Dormant)
+    );
+    assert_eq!(
+        default_hide_reason(&peer("exited", 0), now_ms),
+        Some(HideReason::Exited)
+    );
+    assert_eq!(
+        default_hide_reason(&peer("resumable", day_ms - 60_000), now_ms),
+        None
+    );
+    assert_eq!(
+        default_hide_reason(&peer("resumable", day_ms + 60_000), now_ms),
+        Some(HideReason::StaleResumable)
+    );
+}
+
+#[test]
+fn a_deposit_to_a_peer_that_is_not_live_names_how_it_will_be_read() {
+    assert_eq!(deposit_outcome_for_liveness("resumable"), "requires_resume");
+    assert_eq!(
+        deposit_outcome_for_liveness("dormant"),
+        "queued_for_next_turn"
+    );
+    for other in ["exited", "unknown", ""] {
+        assert_eq!(
+            deposit_outcome_for_liveness(other),
+            "queued_for_hook_boundary"
+        );
+    }
+}
+
+#[test]
+fn status_reads_delivery_and_read_state_from_the_delivery_receipts() {
+    let (_dir, repo) = trusted_git_repo();
+    let (_sender, _target_sid, msg_id) = send_one_unread(&repo, "rcpt");
+    let status = || {
+        handle_tool_call(
+            "waylode_agent_status",
+            &json!({ "repo_path": repo, "msg_id": msg_id }),
+        )
+        .expect("status")
+    };
+    let receipts = || {
+        crate::engine::agent_bus::get_delivery_receipts(&repo, Some(&msg_id), None)
+            .expect("receipts")
+    };
+
+    let first = status();
+    let before = &first["messages"][0]["recipients"][0];
+    let stored = receipts();
+    assert_eq!(stored.len(), 1, "the send recorded one receipt: {stored:?}");
+    assert_eq!(before["receipt"], true, "{before}");
+    assert_eq!(
+        before["delivery_outcome"],
+        stored[0].delivery_outcome.as_str(),
+        "{before}"
+    );
+    assert_eq!(
+        before["delivered_at_ms"],
+        json!(stored[0].delivered_at_ms),
+        "{before}"
+    );
+    assert_eq!(before["read"], false, "{before}");
+    assert!(before["read_at_ms"].is_null(), "{before}");
+
+    handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": "rcpt-target", "ack": true }),
+    )
+    .expect("the recipient reads it");
+    let second = status();
+    let after = &second["messages"][0]["recipients"][0];
+    assert_eq!(after["read"], true, "{after}");
+    assert!(after["read_at_ms"].is_u64(), "{after}");
+    assert_eq!(
+        after["read_at_ms"],
+        json!(receipts()[0].read_at_ms),
+        "the receipt's own stamp: {after}"
+    );
+}
+
+#[test]
+fn status_falls_back_to_the_message_read_by_when_no_receipt_exists() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "cccccccc-cccc-4ccc-8ccc-0000000000f1";
+    register_inbox_peer(&repo, sid, "nofb-target");
+    let peer = format!("claude:{sid}");
+    // Posted straight to the bus, so nothing delivered it and no receipt exists.
+    crate::engine::agent_bus::post_peer_message(
+        &repo,
+        crate::engine::agent_bus::MessageOrigin::Agent,
+        "claude:poster",
+        Some(&peer),
+        Some("nofb-thread"),
+        "note",
+        "hello",
+        None,
+        Some("nofb-msg"),
+        1,
+        6,
+    )
+    .expect("post");
+    let status = || {
+        handle_tool_call(
+            "waylode_agent_status",
+            &json!({ "repo_path": repo, "msg_id": "nofb-msg" }),
+        )
+        .expect("status")
+    };
+    let unread = status();
+    assert_eq!(
+        unread["messages"][0]["recipients"][0]["receipt"], false,
+        "{unread}"
+    );
+    assert_eq!(
+        unread["messages"][0]["recipients"][0]["read"], false,
+        "{unread}"
+    );
+    crate::engine::agent_bus::ack_messages(&repo, &peer, &["nofb-msg".to_string()]).expect("ack");
+    let read = status();
+    let recipient = &read["messages"][0]["recipients"][0];
+    assert_eq!(
+        recipient["read"], true,
+        "the bus row's read_by answers: {recipient}"
+    );
+    assert_eq!(recipient["receipt"], false, "{recipient}");
+    assert!(recipient["delivery_outcome"].is_null(), "{recipient}");
+}
+
+#[test]
+fn status_of_a_broadcast_names_the_peers_its_receipts_say_it_reached() {
+    let (_dir, repo) = trusted_git_repo();
+    let sender_sid = "cccccccc-cccc-4ccc-8ccc-0000000000b1";
+    let target_sid = "cccccccc-cccc-4ccc-8ccc-0000000000b2";
+    register_inbox_peer(&repo, sender_sid, "bc-sender");
+    register_inbox_peer(&repo, target_sid, "bc-target");
+    let sent = send_json(
+        &repo,
+        json!({ "from_peer": format!("claude:{sender_sid}"), "to_peer": "all",
+                "body": "hello everyone", "msg_id": "bc-msg", "thread_key": "bc-thread" }),
+    )
+    .expect("broadcast");
+    assert_eq!(sent["broadcast"], true, "{sent}");
+    let status = handle_tool_call(
+        "waylode_agent_status",
+        &json!({ "repo_path": repo, "msg_id": "bc-msg" }),
+    )
+    .expect("status");
+    let message = &status["messages"][0];
+    assert_eq!(message["broadcast"], true, "{status}");
+    let recipients = message["recipients"].as_array().expect("recipients");
+    let reached = recipients
+        .iter()
+        .find(|r| r["peer_id"] == format!("claude:{target_sid}"))
+        .unwrap_or_else(|| panic!("the receipted peer is a recipient: {status}"));
+    assert_eq!(reached["receipt"], true, "{reached}");
+    assert!(reached["delivery_outcome"].is_string(), "{reached}");
 }

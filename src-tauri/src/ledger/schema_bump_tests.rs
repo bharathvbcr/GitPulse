@@ -648,3 +648,59 @@ fn a_racing_duplicate_reflog_row_is_refused_by_the_index_and_is_not_a_dropped_ap
     })
     .unwrap();
 }
+
+#[test]
+fn readonly_opens_refuse_newer_writer_generation_with_writer_too_old() {
+    let (_dir, repo) = repo_dir();
+    append(reflog_draft(&repo, Some("2026-03-04T05:06:07.000Z"))).unwrap();
+    let db_path = ledger_path(&repo);
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.pragma_update(None, "user_version", WRITER_VERSION + 1)
+            .unwrap();
+    }
+    let err = open_readonly(&db_path).expect_err("open_readonly must refuse newer user_version");
+    assert_eq!(err.code, "writer_too_old", "{err:?}");
+    assert!(err.message.contains("Update Waylode"), "{err:?}");
+
+    let init_err = open_readonly_initialised(&db_path)
+        .expect_err("open_readonly_initialised must refuse newer user_version");
+    assert_eq!(init_err.code, "writer_too_old", "{init_err:?}");
+
+    let status = status_readonly(&repo);
+    assert_eq!(status.error_code, "writer_too_old", "{status:?}");
+    assert!(status.error.contains("Update Waylode"), "{status:?}");
+
+    let tail_err = tail_readonly(&repo, 0, 10)
+        .expect_err("tail_readonly must refuse newer ledger");
+    assert_eq!(tail_err.code, "writer_too_old", "{tail_err:?}");
+}
+
+#[test]
+fn writer_2_ledger_missing_land_identities_upgrades_transactionally_and_fast_paths_after() {
+    let (_dir, repo) = repo_dir();
+    let db_path = ledger_path(&repo);
+    // Create a valid writer-2 ledger via `open` (not cached in `with_conn`),
+    // then drop `land_identities` to simulate a pre-land_identities writer-2 DB.
+    drop(open(&db_path).unwrap());
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TABLE IF EXISTS land_identities;")
+            .unwrap();
+        assert!(!has_land_identities_schema(&conn).unwrap());
+    }
+    // Cold `with_conn` open at WRITER_VERSION == 2 must atomically recreate
+    // `land_identities` and both of its indexes.
+    with_conn(&repo, |conn| {
+        assert!(has_land_identities_schema(conn)?);
+        let stamped: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(stamped, WRITER_VERSION);
+        Ok(())
+    })
+    .unwrap();
+    // Subsequent fresh open takes the read-only fast path cleanly.
+    let reopened = open(&db_path).unwrap();
+    assert!(has_land_identities_schema(&reopened).unwrap());
+}

@@ -343,7 +343,7 @@ fn a_send_whose_mailbox_deposit_fails_says_so() {
     assert_eq!(pending, 8, "seven peer envelopes plus one overflow notice");
     let notice = mailbox_text(sid);
     assert!(
-        notice.contains("gitpulse_agent_inbox"),
+        notice.contains("waylode_agent_inbox"),
         "the overflow notice tells the recipient how to read the rest"
     );
     // The inbox needs for_peer, and a read only peeks: the notice must give both.

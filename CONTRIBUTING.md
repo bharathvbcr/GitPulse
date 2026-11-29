@@ -269,8 +269,9 @@ flowchart TD
 | `bun run check:vendor-edits` | The gate CI and `ci:local` run: `vendor:check` with `--allow-drift`, so a vendored file edited here fails while upstream drift is printed but does not. Bare `vendor:check` fails on drift alone by design — it is the check to run right after `bun run vendor`, not a gate |
 | `bun run check:vendor-schema` | Pins vendored `CURRENT_SCHEMA_VERSION` against the installed `devmap` CLI (when present) so an incompatible store is reported explicitly |
 | `bun run check:schema-parity` | Asks every reader of DevCouncil's schemas which ones it reads, and compares each answer with what DevCouncil's checkout writes: devmap store, dc-store and workbench. The readers are the vendored crates, `devmap` and `dcstore` on PATH, the `gitpulse-mcp` on PATH, the one bundled in `/Applications/GitPulse.app` (`--app` for another), and the DevCouncil commits Manvi and Jarvis pin. Pins are judged by the constants at the pinned commit. The check also compares Waylode's copy of Manvi's serve contract with Manvi's. Each row ends `match`, `stale`, `unverifiable` or `absent`. Only `match` and `absent` pass, and a run where nothing was checked fails. Not in `ci:local`: hosted runners have none of these binaries or sibling checkouts |
-| `bun run check:types` | Verifies that Rust serde structs match their TypeScript interfaces field-for-field and wire-type-for-wire-type, across 147 contracts (386 structs, 2716 fields) |
-| `bun run check:release` | Asserts all version manifests are in sync: `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, plus every plugin manifest *discovered* under `plugins/<name>/` — the per-client manifests are found rather than listed, so a package added for a new agent client is covered the moment it exists |
+| `bun run check:types` | Verifies that Rust serde structs match their TypeScript interfaces field-for-field and wire-type-for-wire-type, across 149 contracts (397 structs, 2861 fields) |
+| `bun run check:release` | Asserts all version manifests are in sync: `package.json`, `tauri.conf.json`, `Cargo.toml`, `Cargo.lock`, companion crate manifests/locks under `crates/` and internal crate locks under `src-tauri/crates/`, plus every plugin manifest *discovered* under `plugins/<name>/` — the per-client manifests are found rather than listed, so a package added for a new agent client is covered the moment it exists |
+| `bun run release:bump -- <version>` | Bumps every app, crate, lockfile, and plugin manifest to `<version>` (`X.Y.Z` or `X.Y.Z-beta.N`), toggles `bundle.windows.wix.version` and `bundle.targets` for beta vs stable, optionally promotes `CHANGELOG.md` (`--promote-changelog`), supports `--dry-run`, and verifies the tree with `check-release-version.mjs` |
 | `bun run mcp:install` | Installs `waylode-mcp` and `waylode-hook` onto PATH via `cargo install`, so both binaries agent clients spawn are tracked and refreshable rather than hand-placed copies. The hook is not optional: `plugins/waylode/hooks/hooks.json` spawns it by bare name, and a host that cannot start a hook records a non-blocking error and proceeds, so an absent one disables the collision guard and command gate silently |
 | `bun run mcp:doctor` | Handshakes the `waylode-mcp` on PATH and asks the `waylode-hook` who it is, asserting both report this tree's version and that the hook serves every subcommand `hooks/hooks.json` declares. A third verdict asks what *source* they were built from: version is a release identity and does not move between releases, so a hook built before a fix reports a matching version and once passed this check while still running the pre-fix code. `mcp:install` records a digest of the compiled sources and this re-derives it. Each half carries its own verdict — *absent*, *unresponsive*, *stale*, *unverifiable* or *matching* — because a healthy server reporting a clean pass over silently disabled hooks is the substitution this check exists to refuse, and an install nobody recorded must not read the same as one that was checked and matched. Not in `ci:local`: CI does not install either binary, and a check that cannot run must not look like one that passed |
 | `bun run check:coverage` | Validates both LCOV reports structurally and enforces the coverage floors (frontend 90% lines / 85% branches, Rust 80% lines); a report that cannot be parsed fails loudly rather than passing by default. `--json` emits the same verdict for a machine |
@@ -391,7 +392,7 @@ both MSIs and both NSIS installers to confirm each holds every `[[bin]]` in
 because RPM forbids the `-` in its version.
 
 The opt-in update check (`src-tauri/src/updates`) announces a version only
-once its `GitPulse_X.Y.Z_SHA256SUMS.txt` asset answers an anonymous request,
+once its `Waylode_X.Y.Z_SHA256SUMS.txt` asset answers an anonymous request,
 which a draft's assets do not. That decides how to take a release back:
 
 - **Delete the release, or revert it to a draft.** Its assets stop answering
@@ -428,7 +429,7 @@ repository does not model.
 
 The update check announces a version only once its release is published from
 1.4.0 on (`release_is_published` in `src-tauri/src/updates/mod.rs` asks for the
-release's `GitPulse_X.Y.Z_SHA256SUMS.txt` anonymously). Every build before 1.4.0,
+release's `Waylode_X.Y.Z_SHA256SUMS.txt` anonymously). Every build before 1.4.0,
 which includes every release published up to 1.3.1, announces the newest `v*`
 tag on origin whether or not its release is published. Those users see a version
 from the moment its tag is pushed, so publish the draft promptly, or delete the

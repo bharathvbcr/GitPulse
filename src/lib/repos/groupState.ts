@@ -77,17 +77,6 @@ export function setGroupExplicitlyExpanded(group: string, expanded: boolean): vo
   }
 }
 
-export function toggleGroupInactiveCollapsed(group: string): void {
-  const name = typeof group === "string" ? group.trim() : "";
-  if (!name) return;
-  let currently = false;
-  const unsubscribe = collapsedInactive.subscribe((s) => {
-    currently = s.has(name);
-  });
-  unsubscribe();
-  setGroupInactiveCollapsed(name, !currently);
-}
-
 export function clearGroupState(): void {
   collapsedInactive.set(new Set());
   explicitlyExpanded.set(new Set());

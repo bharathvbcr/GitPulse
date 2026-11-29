@@ -8,7 +8,7 @@
  * - edits are never invisible: the group carries the files it edited.
  */
 import { isQuestionTool } from "./questions";
-import type { ThinkingItem, TimelineItem, ToolItem } from "./types";
+import type { TimelineItem, ToolItem } from "./types";
 
 export type Row =
   | { readonly kind: "item"; readonly key: string; readonly item: Exclude<TimelineItem, ToolItem> }
@@ -221,9 +221,4 @@ export function toRows(items: readonly TimelineItem[], root: string | null): Row
   }
   close();
   return rows;
-}
-
-/** Whether a thinking item is the live "Thinking…" row. */
-export function isLiveThinking(item: ThinkingItem): boolean {
-  return item.streaming;
 }

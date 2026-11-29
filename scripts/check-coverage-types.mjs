@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 147 contracts over
- * 386 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 149 contracts over
+ * 397 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -360,8 +360,8 @@ export const CONTRACTS = Object.freeze([
   { label: "degraded-subsystems", rustPath: rust("supervisor.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["Degraded"] },
   { label: "daemon-status", rustPath: rust("daemon_lock.rs"), tsPath: ts("diagnostics", "types.ts"), structs: ["DaemonStatus"] },
   // Agent Inbox & Coordination Bus IPC contracts.
-  { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread"] },
-  { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt"] },
+  { label: "agent-bus", rustPath: rust("engine", "agent_bus.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["AgentLaneClaim", "AgentBusMessage", "AgentInboxThread", "PeerCapabilities", "ReconciledPeer", "AgentWorkHandoff", "ClaimTransferResult"] },
+  { label: "agent-inbox-ipc", rustPath: rust("commands", "worktrees.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxSnapshot", "InboxMessageReceipt", "AgentPeersSnapshot", "AgentHandoffReceipt"] },
   { label: "agent-inbox-decompose", rustPath: rust("workbench.rs"), tsPath: ts("agents", "inboxTypes.ts"), structs: ["InboxDecomposeSubtask", "InboxDecomposeReceipt"] },
   { label: "browser", rustPath: rust("browser", "mod.rs"), tsPath: ts("browser", "browserSession.ts"), structs: ["BrowserSnapshotPreview", "BrowserElementRect", "BrowserElementPick"] },
   // The browser pane's empty state offers these servers and the run script's preview
@@ -385,6 +385,8 @@ export const CONTRACTS = Object.freeze([
   { label: "conflict-proposal-request", rustPath: rust("commands", "conflict.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ProposalFileResolutionInput", "BuildProposalTreeInput"] },
   { label: "conflict-file-key", rustPath: rust("engine", "land_proposals.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictFileKey"] },
   { label: "non-standard-ref-inventory", rustPath: rust("ops.rs"), tsPath: ts("ops", "model.ts"), structs: ["NonStandardRefSample", "NonStandardRefNamespaceSummary", "NonStandardRefInventory"] },
+  { label: "system-permissions", rustPath: rust("desktop", "permissions.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["AppBundleTrustInfo", "SystemPermissionEntry", "NeverRequestedPermission", "SystemPermissionsSnapshot"] },
+  { label: "trusted-repositories", rustPath: rust("repository_trust.rs"), tsPath: ts("desktop", "permissions.ts"), structs: ["TrustedRepositoryEntry"] },
 ]);
 
 /**

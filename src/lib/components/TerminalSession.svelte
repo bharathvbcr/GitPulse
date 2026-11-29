@@ -173,7 +173,16 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, clean, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, sessionActivity } from "../terminal/sessionActivity";
+  import {
+    fetchPeerInboxPending,
+    newestWakeFor,
+    parsePeerWake,
+    peerWakeMatchesTab,
+    peerWakeSender,
+    persistPeerAutoWake,
+    type PeerWake,
+  } from "../terminal/peerInbox";
   import { bindTerminalRunThread } from "../workbench/client";
   import { attachWebglAddon, createGpuRenderer, type GpuRenderer, type GpuState } from "../terminal/gpuRenderer";
   import { xtermLogger } from "../terminal/xtermLogger";
@@ -293,6 +302,9 @@
     isActive = false,
     splitSlot = null,
     attentionLabel = null,
+    initialPermissionMode = null,
+    parentSessionId = null,
+    childAlias = null,
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
     repoPath: string;
@@ -315,6 +327,9 @@
     resume?: ResumeLaunch;
     /** Take over this still-running session (left by a reloaded page) instead of starting one. */
     attachSessionId?: string;
+    initialPermissionMode?: PermissionMode | null;
+    parentSessionId?: string | null;
+    childAlias?: string | null;
     active: boolean;
     /**
      * Whether the user can actually see this session right now — the selected
@@ -1290,6 +1305,7 @@
     // A resumed conversation continues the attempt, so it keeps that
     // attempt's mode rather than taking the host-wide default.
     if (resume) return resume.mode;
+    if (initialPermissionMode) return initialPermissionMode;
     const view = agentDefaults();
     return effectiveMode(view.defaults, launcher, view.launchers);
   }
@@ -1408,6 +1424,8 @@
       reveal: revealSelf,
       confirmClose: confirmCloseSelf,
       title,
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(childAlias ? { childAlias } : {}),
       taskRunId,
       continuesRunId: resume?.runId,
       transport: {
@@ -2434,29 +2452,21 @@
     let unlistenPeerInbox: (() => void) | null = null;
     if (isTauri()) {
       void listen("gitpulse-peer-inbox", (event) => {
-        if (disposed || launcher !== "agy") return;
-        const raw =
-          event.payload && typeof event.payload === "object"
-            ? (event.payload as Record<string, unknown>)
-            : null;
-        if (!raw) return;
-        const targetSession = typeof raw.session_id === "string" ? raw.session_id : null;
-        const targetProviderSession =
-          typeof raw.provider_session_id === "string" ? raw.provider_session_id.toLowerCase() : null;
+        if (disposed || !launcher) return;
+        const wake = parsePeerWake(event.payload);
+        if (!wake) return;
         const currentProvider =
           (nativeSessionId ? get(sessionActivity).get(nativeSessionId)?.providerSessionId : null) ??
           hostedId;
-        const matchesTerminal = Boolean(nativeSessionId && targetSession === nativeSessionId);
-        const matchesConversation = Boolean(
-          currentProvider &&
-            targetProviderSession &&
-            currentProvider.toLowerCase() === targetProviderSession,
-        );
-        if (!matchesTerminal && !matchesConversation) return;
-        peerInboxGeneration += 1;
-        peerInboxArrivedAt = Date.now();
-        peerInboxPending = true;
-        peerInboxSender = clean(raw.from_peer ?? raw.peer_id, 64);
+        if (
+          !peerWakeMatchesTab(wake, {
+            sessionId: nativeSessionId || null,
+            providerSessionId: currentProvider ?? null,
+          })
+        ) {
+          return;
+        }
+        showPeerWake(wake);
       })
         .then((stop) => {
           if (disposed) stop();
@@ -2844,6 +2854,54 @@
     liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL ? hostedId : null),
   );
 
+  /** Raises the pill for `wake` and re-arms the single-shot auto-wake. */
+  function showPeerWake(wake: PeerWake) {
+    peerInboxGeneration += 1;
+    peerInboxArrivedAt = Date.now();
+    peerInboxPending = true;
+    peerInboxSender = peerWakeSender(wake);
+  }
+
+  /**
+   * The wake event is transient: a tab that was unmounted, or a window that was
+   * hibernated, never saw it. The backend keeps each wake until the mailbox
+   * claims it, so ask for what is waiting once this tab knows its terminal id,
+   * and again when its conversation id arrives.
+   */
+  $effect(() => {
+    if (launcher !== "agy") return;
+    const sessionId = activePtyId;
+    const providerSessionId = effectiveProviderSessionId;
+    if (!sessionId || !isTauri()) return;
+    untrack(() => {
+      void fetchPeerInboxPending(sessionId, providerSessionId, workPath)
+        .then((pending) => {
+          if (disposed) return;
+          // Only ever turns the toggle on: a kickoff session starts armed even
+          // when its record has not caught up.
+          if (pending.autoWake === true) peerAutoWake = true;
+          const wake = newestWakeFor(pending, { sessionId, providerSessionId });
+          if (wake && !peerInboxPending && !peerDelivering) showPeerWake(wake);
+        })
+        .catch(() => {});
+    });
+  });
+
+  /** A person's click: flip the toggle and store it on the peer record, or put it back. */
+  async function togglePeerAutoWake(): Promise<void> {
+    const sessionId = activePtyId;
+    const next = !peerAutoWake;
+    peerAutoWake = next;
+    if (!sessionId) return;
+    try {
+      await persistPeerAutoWake(workPath, sessionId, next);
+    } catch (err: unknown) {
+      if (disposed) return;
+      peerAutoWake = !next;
+      warning = describeError(err, "terminal");
+    }
+  }
+
   function dismissPeerInbox() {
     peerInboxPending = false;
     if (peerFallbackTimer) { clearTimeout(peerFallbackTimer); peerFallbackTimer = null; }
@@ -2931,12 +2989,12 @@
 
   /**
    * Verdict 2 5-invariant quiescent auto-wake: armed only when toggled On or
-   * spawned unattended via `gitpulse_kickoff_agent`.
+   * spawned unattended via `waylode_kickoff_agent`.
    */
   $effect(() => {
     if (peerWakeTimer) { clearTimeout(peerWakeTimer); peerWakeTimer = null; }
     if (
-      launcher !== "agy" ||
+      !launcher ||
       !peerInboxPending ||
       !peerAutoWake ||
       exited ||
@@ -3042,15 +3100,15 @@
     {#if scrolledBack}
       <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
     {/if}
-    {#if peerInboxPending && launcher === "agy" && !exited}
+    {#if peerInboxPending && launcher && !exited}
       <div
         role="status"
         data-testid="terminal-peer-inbox-pill"
         style="z-index: {LAYERS.SCROLL_CUE}"
         class="gp-card absolute top-3 right-5 flex items-center gap-1.5 bg-surface/95 px-2.5 py-1.5 text-xs text-textPrimary shadow-lg"
       >
-        <span class="truncate max-w-48">
-          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}
+        <span class="truncate max-w-56">
+          {peerInboxSender ? `Peer message from ${peerInboxSender}` : "Peer message waiting"}{peerInboxGeneration > 1 ? ` · ${peerInboxGeneration} unread` : ""}
         </span>
         <button
           type="button"
@@ -3064,7 +3122,7 @@
           type="button"
           class="gp-btn py-0.5! px-2! text-xs!"
           aria-pressed={peerAutoWake}
-          onclick={() => (peerAutoWake = !peerAutoWake)}
+          onclick={() => void togglePeerAutoWake()}
         >
           {peerAutoWake ? "Auto-wake: On" : "Auto-wake: Off"}
         </button>

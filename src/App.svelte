@@ -168,6 +168,7 @@
   } from "./lib/boot/bootSequence";
   import { createListenerTracker } from "./lib/dom/listenerTracker";
   import {
+    REPOSITORY_URL,
     checkForAppUpdate,
     describeUpdateCheck,
     maybeNotifyUpdate,
@@ -202,10 +203,12 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
+  import type { SettingsSectionId } from "./lib/ui/settingsSections";
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
   let isSettingsModalOpen = $state(false);
+  let requestedSettingsSection = $state<SettingsSectionId | null>(null);
   let isShortcutsOpen = $state(false);
   let isDiagnosticsOpen = $state(false);
   let isBranchCleanupOpen = $state(false);
@@ -234,6 +237,15 @@
   function openCommandPalette() {
     paletteMounted = true;
     paletteOpenSignal += 1;
+  }
+
+  /** Opens Settings directly to a section, waiting for the lazy chunk on first open. */
+  async function openSettingsSection(section: SettingsSectionId) {
+    requestedSettingsSection = section;
+    isSettingsModalOpen = true;
+    await loadSettingsModal();
+    await tick();
+    window.dispatchEvent(new CustomEvent("waylode:open-settings", { detail: { section } }));
   }
   $effect(() => {
     if (isRebaseModalOpen) rebaseMounted = true;
@@ -739,6 +751,18 @@
     };
     window.addEventListener("gitpulse:settings", openSettings);
     track(() => window.removeEventListener("gitpulse:settings", openSettings));
+
+    const openSettingsWithSection = (event: Event) => {
+      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      if (typeof section !== "string" || section.length === 0) return;
+      const typed = section as SettingsSectionId;
+      requestedSettingsSection = typed;
+      if (!isSettingsModalOpen) {
+        void openSettingsSection(typed);
+      }
+    };
+    window.addEventListener("waylode:open-settings", openSettingsWithSection);
+    track(() => window.removeEventListener("waylode:open-settings", openSettingsWithSection));
     window.addEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog);
     track(() => window.removeEventListener("gitpulse:branch-cleanup", openBranchCleanupDialog));
     // The view bar's search runs the palette inline, outside this component:
@@ -846,7 +870,7 @@
     );
 
     const openHelpPage = (path: string) => {
-      void openExternal(`https://github.com/bharathvbcr/GitPulse/${path}`).catch((error) => {
+      void openExternal(`${REPOSITORY_URL}/${path}`).catch((error) => {
         toastStore.error(`Couldn't open help. ${formatError(error)}`);
       });
     };
@@ -949,6 +973,11 @@
       releaseNotes: () => openHelpPage("releases"),
       reportIssue: () => openHelpPage("issues/new/choose"),
       setupTools: openToolsSetup,
+      openWalkthrough: () => {
+        isSettingsModalOpen = false;
+        window.dispatchEvent(new CustomEvent("waylode:open-walkthrough"));
+      },
+      openPermissions: () => void openSettingsSection("permissions"),
       zoomIn: () => interfaceStore.zoomIn(),
       zoomOut: () => interfaceStore.zoomOut(),
       resetZoom: () => interfaceStore.resetZoom(),
@@ -1147,32 +1176,75 @@
     // the preference is off, so the default build never contacts the network
     // about itself. Detached from the boot sequence deliberately: a slow or
     // unreachable remote must not delay the workspace restoring.
-    void maybeNotifyUpdate({
-      prefs: {
-        checkForUpdates: $interfaceStore.checkForUpdates,
-        lastUpdateCheckAt: $interfaceStore.lastUpdateCheckAt,
-        dismissedUpdateVersion: $interfaceStore.dismissedUpdateVersion,
-      },
-      now: Date.now(),
-      check: () => checkForAppUpdate(),
-      markChecked: (at) => interfaceStore.markUpdateChecked(at),
-      notify: (result) => {
-        toastStore.action(
-          describeUpdateCheck(result).message,
-          "View release",
-          () => {
-            // Dismiss this version whether or not the browser hand-off
-            // works; the user has seen and acted on the notice.
-            interfaceStore.dismissUpdateVersion(result.latestVersion);
-            void openExternal(result.releaseUrl).catch((err) =>
-              diagnostics.warn("update:open", err),
-            );
-          },
-          12000,
-        );
-      },
-      onError: (message) => diagnostics.warn("update:check", message),
-    });
+    const runBackgroundUpdateCheck = (bypassThrottle = false) => {
+      if (listeners.disposed) return;
+      const prefs = get(interfaceStore);
+      const expectedChannel = prefs.includeBetaUpdates ? "beta" : "stable";
+      const stillValid = () => {
+        if (listeners.disposed) return false;
+        const current = get(interfaceStore);
+        const currentChannel = current.includeBetaUpdates ? "beta" : "stable";
+        return current.checkForUpdates && currentChannel === expectedChannel;
+      };
+      void maybeNotifyUpdate({
+        prefs: {
+          checkForUpdates: prefs.checkForUpdates,
+          lastUpdateCheckAt: bypassThrottle ? 0 : prefs.lastUpdateCheckAt,
+          dismissedUpdateVersion: prefs.dismissedUpdateVersion,
+        },
+        now: Date.now(),
+        check: () => checkForAppUpdate(),
+        markChecked: (at) => {
+          if (stillValid()) interfaceStore.markUpdateChecked(at);
+        },
+        notify: (result) => {
+          if (!stillValid()) return;
+          toastStore.action(
+            describeUpdateCheck(result).message,
+            "View release",
+            async () => {
+              try {
+                await openExternal(result.releaseUrl);
+                // Dismiss only after the browser hand-off actually succeeds.
+                if (!listeners.disposed) {
+                  interfaceStore.dismissUpdateVersion(result.latestVersion);
+                }
+              } catch (err) {
+                diagnostics.warn("update:open", err);
+                toastStore.error(`Couldn't open release page. ${formatError(err)}`);
+                return false;
+              }
+            },
+            12000,
+          );
+        },
+        onError: (message) => {
+          if (!listeners.disposed) diagnostics.warn("update:check", message);
+        },
+      });
+    };
+
+    runBackgroundUpdateCheck();
+
+    let prevCheckForUpdates = $interfaceStore.checkForUpdates;
+    let prevIncludeBetaUpdates = $interfaceStore.includeBetaUpdates;
+    track(
+      interfaceStore.subscribe((prefs) => {
+        const turnedOn = prefs.checkForUpdates && !prevCheckForUpdates;
+        const channelChanged =
+          prefs.checkForUpdates && prefs.includeBetaUpdates !== prevIncludeBetaUpdates;
+        prevCheckForUpdates = prefs.checkForUpdates;
+        prevIncludeBetaUpdates = prefs.includeBetaUpdates;
+        if (turnedOn || channelChanged) {
+          runBackgroundUpdateCheck(channelChanged);
+        }
+      }),
+    );
+
+    const updateCheckTimer = setInterval(() => {
+      if (!listeners.disposed) runBackgroundUpdateCheck();
+    }, 60 * 60 * 1000);
+    track(() => clearInterval(updateCheckTimer));
 
     return () => {
       listeners.dispose();
@@ -1527,11 +1599,9 @@
         style:z-index={LAYERS.TOUR} class="gp-pop gp-card fixed bottom-10 left-6 max-w-sm rounded-2xl border border-accent/35 bg-surface p-3 shadow-float"
         role="status"
       >
-        <div class="text-xs font-semibold text-textPrimary mb-1">Optional tools</div>
+        <div class="text-xs font-semibold text-textPrimary mb-1">DevCouncil &amp; Manvi setup</div>
         <p class="text-meta text-textMuted leading-relaxed mb-2">
-          Set up the code map (Code → Map) and
-          Manvi (policy) when you want them — Waylode works without either.
-          Connect Claude Code or Codex to Waylode's MCP server too.
+          Install DevCouncil (DevMap + Analysis suite) and Manvi in one step, or connect Claude Code, Codex, and Cursor to Waylode's MCP server — core Git works without either.
         </p>
         <div class="flex items-center gap-2">
           <button
@@ -1539,7 +1609,7 @@
             class="gp-btn text-meta px-2 py-0.5"
             onclick={() => openSetupWizard("devmap", "explain")}
           >
-            Set up
+            Install DevCouncil &amp; Manvi
           </button>
           <button
             type="button"
@@ -1567,9 +1637,19 @@
     onSettings={() => (isSettingsModalOpen = true)} onTools={() => openSetupWizard("devmap", "explain")}
     onTasks={() => interfaceStore.setTasksOpen(true)}
     onView={(view) => { interfaceStore.setGlobalSurface("repository"); repoStore.setActiveTab(view); }}
+    onFleet={() => interfaceStore.setFleetOpen(true)}
+    onAgents={() => interfaceStore.setAgentsOpen(true)}
+    onToggleTerminal={() => { if ($repoStore.currentPath) repoStore.toggleTerminal(); }}
+    onPalette={openCommandPalette}
+    onShortcuts={() => (isShortcutsOpen = true)}
+    onPermissions={() => void openSettingsSection("permissions")}
+    onAgentSettings={() => void openSettingsSection("agents")}
     repositoryPath={$repoStore.currentPath} activeView={$repoStore.activeTab}
     repositoryVisible={$interfaceStore.globalSurface === "repository"}
-    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen} />
+    tasksOpen={$interfaceStore.globalSurface === "tasks"} settingsOpen={isSettingsModalOpen}
+    {fleetOpen}
+    agentsOpen={$interfaceStore.globalSurface === "agents"}
+    terminalOpen={terminalDockOpen} />
   {#if setupWizardMounted}
     <LazyMount load={loadSetupWizard} name="The setup wizard" />
   {/if}
@@ -1627,7 +1707,7 @@
       <LazyMount load={loadCloneModal} name="The clone dialog" props={{ isOpen: isCloneModalOpen, onClose: () => (isCloneModalOpen = false) }} />
     {/if}
     {#if settingsMounted}
-      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, onClose: () => (isSettingsModalOpen = false) }} />
+      <LazyMount load={loadSettingsModal} name="Settings" props={{ isOpen: isSettingsModalOpen, requestedSection: requestedSettingsSection, onClose: () => { isSettingsModalOpen = false; requestedSettingsSection = null; } }} />
     {/if}
     {#if shortcutsMounted}
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />

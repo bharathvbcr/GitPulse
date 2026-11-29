@@ -51,10 +51,27 @@ pub(crate) struct RepoMutationGuard<'a> {
     _in_proc: std::sync::MutexGuard<'a, ()>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+const STACKS_SCHEMA_VERSION: u32 = 1;
+
+fn default_stacks_schema_version() -> u32 {
+    STACKS_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct StacksFile {
+    #[serde(default = "default_stacks_schema_version")]
+    version: u32,
     #[serde(default)]
     branches: HashMap<String, StackFileEntry>,
+}
+
+impl Default for StacksFile {
+    fn default() -> Self {
+        Self {
+            version: STACKS_SCHEMA_VERSION,
+            branches: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2261,18 +2278,48 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(StacksFile::default());
         }
-        serde_json::from_slice(&buf).map_err(|e| {
+        let value: serde_json::Value = serde_json::from_slice(&buf).map_err(|e| {
             CommandError::from(format!(
                 "Failed to parse stack metadata {}: {e}",
                 path.display()
             ))
-        })
+        })?;
+        if let Some(raw_version) = value.get("version") {
+            let Some(version) = raw_version.as_u64() else {
+                return Err(CommandError::from(format!(
+                    "Stack metadata {} has invalid schema version field",
+                    path.display()
+                )));
+            };
+            if version > u64::from(STACKS_SCHEMA_VERSION) {
+                return Err(CommandError::from(format!(
+                    "Stack metadata {} uses schema version {version}, which is newer than this build supports ({STACKS_SCHEMA_VERSION}). Update Waylode before modifying stacks.",
+                    path.display()
+                )));
+            }
+            if version == 0 {
+                return Err(CommandError::from(format!(
+                    "Stack metadata {} has unsupported schema version 0",
+                    path.display()
+                )));
+            }
+        }
+        let mut parsed: StacksFile = serde_json::from_value(value).map_err(|e| {
+            CommandError::from(format!(
+                "Failed to parse stack metadata {}: {e}",
+                path.display()
+            ))
+        })?;
+        parsed.version = STACKS_SCHEMA_VERSION;
+        Ok(parsed)
     }
 
     fn write_stacks_file_atomic(path: &Path, data: &StacksFile) -> Result<(), CommandError> {
         use std::io::Write;
         static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let bytes = serde_json::to_vec_pretty(data)
+        let mut stamped = data.clone();
+        stamped.version = STACKS_SCHEMA_VERSION;
+        let bytes = serde_json::to_vec_pretty(&stamped)
             .map_err(|e| CommandError::from(format!("Failed to serialize stack metadata: {e}")))?;
         if bytes.len() > Self::STACKS_FILE_CAP {
             return Err(
@@ -12436,6 +12483,38 @@ mod move_path_leftovers {
         let dir = repo();
         mv(&dir, "a/b/t.txt", |_| Ok(())).expect("move");
         assert!(dir.path().join("a/b/t.txt").exists());
+    }
+
+    #[test]
+    fn stacks_file_reads_legacy_unversioned_stamps_v1_and_refuses_v2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stacks.json");
+        // Legacy unversioned file (no `version` key).
+        std::fs::write(
+            &path,
+            r#"{"branches":{"feat/a":{"parent":"main","base_oid":null}}}"#,
+        )
+        .unwrap();
+        let loaded = GitWriter::read_stacks_file(&path).unwrap();
+        assert_eq!(loaded.version, STACKS_SCHEMA_VERSION);
+        assert_eq!(loaded.branches["feat/a"].parent, "main");
+
+        // Writing stamps `"version": 1`.
+        GitWriter::write_stacks_file_atomic(&path, &loaded).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["version"], serde_json::json!(STACKS_SCHEMA_VERSION));
+
+        // Newer version 2 is refused without modifying the file.
+        let future = r#"{"version":2,"branches":{"feat/a":{"parent":"main","future_field":true}}}"#;
+        std::fs::write(&path, future).unwrap();
+        let err = GitWriter::read_stacks_file(&path)
+            .expect_err("future stacks.json version must be refused");
+        assert!(
+            err.message().contains("newer than this build supports"),
+            "{err:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
     }
 }
 

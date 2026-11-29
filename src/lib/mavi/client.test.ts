@@ -26,10 +26,17 @@ beforeEach(() => {
 describe("maviClient", () => {
   it("sends every command under its cmd_mavi_ name with the host's argument names", async () => {
     const request = { repoPath: "/r", mode: "ask" as const };
+    const attachment = { path: "/r/a.png", name: "a.png", kind: "image" as const, mimeType: "image/png", sizeBytes: 42 };
     await maviClient.start(request);
     await maviClient.send("s", "hi");
+    await maviClient.send("s", "look", [attachment]);
+    await maviClient.pickFiles();
+    await maviClient.pickFiles("/r");
+    await maviClient.inspectAttachments(["/r/a.png", "/r/dir"]);
     await maviClient.answer("s", "r1", "allow");
     await maviClient.answer("s", "r2", "deny", "no");
+    await maviClient.setMode("s", "edit");
+    await maviClient.setMode("s", "bypass", true);
     await maviClient.interrupt("s");
     await maviClient.stop("s");
     await maviClient.list();
@@ -41,9 +48,15 @@ describe("maviClient", () => {
     expect(calls.invoke).toEqual([
       ["cmd_mavi_start", { request }],
       ["cmd_mavi_send", { id: "s", text: "hi" }],
+      ["cmd_mavi_send", { id: "s", text: "look", attachments: [attachment] }],
+      ["cmd_mavi_pick_files", { defaultDir: null }],
+      ["cmd_mavi_pick_files", { defaultDir: "/r" }],
+      ["cmd_mavi_inspect_attachments", { paths: ["/r/a.png", "/r/dir"] }],
       // The host reads an absent message as null, never as undefined.
       ["cmd_mavi_answer", { id: "s", requestId: "r1", decision: "allow", message: null }],
       ["cmd_mavi_answer", { id: "s", requestId: "r2", decision: "deny", message: "no" }],
+      ["cmd_mavi_set_mode", { id: "s", mode: "edit", acknowledged: false }],
+      ["cmd_mavi_set_mode", { id: "s", mode: "bypass", acknowledged: true }],
       ["cmd_mavi_interrupt", { id: "s" }],
       ["cmd_mavi_stop", { id: "s" }],
       ["cmd_mavi_list", undefined],

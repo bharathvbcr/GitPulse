@@ -223,7 +223,7 @@ impl std::fmt::Display for LandError {
 impl std::error::Error for LandError {}
 
 /// Context passed to an optional pre-CAS batch update hook/gate.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BatchUpdateContext<'a> {
     pub repo: &'a Path,
     pub target_branch: &'a str,
@@ -234,7 +234,7 @@ pub(crate) struct BatchUpdateContext<'a> {
 }
 
 /// Verdict returned by an optional pre-CAS batch update hook/gate.
-#[allow(dead_code)]
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BatchUpdateDecision {
     Allow,
@@ -2478,12 +2478,61 @@ fn acquire_single_ticket(
     Ok(Some(guard))
 }
 
+const TICKETS_SCHEMA_VERSION: i64 = 1;
+
+fn validate_tickets_db_paths(db_path: &Path) -> Result<(), LandError> {
+    if let Some(parent) = db_path.parent() {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(LandError::Failed {
+                    message: format!(
+                        "refusing symlinked or non-directory land_tickets state dir {}",
+                        parent.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LandError::Failed {
+                    message: format!("failed to stat {}: {err}", parent.display()),
+                });
+            }
+        }
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut os = db_path.as_os_str().to_os_string();
+        os.push(suffix);
+        let candidate = PathBuf::from(os);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+                return Err(LandError::Failed {
+                    message: format!(
+                        "refusing symlinked or non-regular land_tickets file {}",
+                        candidate.display()
+                    ),
+                });
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(LandError::Failed {
+                    message: format!("failed to stat {}: {err}", candidate.display()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
+    validate_tickets_db_paths(db_path)?;
     if let Some(parent) = db_path.parent() {
         ensure_private_dir(parent).map_err(|e| LandError::Failed {
             message: format!("failed creating {}: {e}", parent.display()),
         })?;
     }
+    validate_tickets_db_paths(db_path)?;
     let conn = Connection::open(db_path).map_err(|e| LandError::Failed {
         message: format!("failed opening {}: {e}", db_path.display()),
     })?;
@@ -2491,6 +2540,19 @@ fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
         .map_err(|e| LandError::Failed {
             message: format!("land_tickets busy_timeout: {e}"),
         })?;
+    let stamped: i64 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(|e| LandError::Failed {
+            message: format!("land_tickets user_version pragma: {e}"),
+        })?;
+    if stamped > TICKETS_SCHEMA_VERSION {
+        return Err(LandError::Failed {
+            message: format!(
+                "{} uses land_tickets schema version {stamped}, which is newer than this build supports ({TICKETS_SCHEMA_VERSION}). Update Waylode before landing.",
+                db_path.display()
+            ),
+        });
+    }
     enter_wal(&conn, LEDGER_WAL_PATIENCE).map_err(|e| LandError::Failed {
         message: format!("land_tickets WAL setup: {e}"),
     })?;
@@ -2498,10 +2560,36 @@ fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
         .map_err(|e| LandError::Failed {
             message: format!("land_tickets synchronous pragma: {e}"),
         })?;
-    conn.execute_batch(TICKETS_SCHEMA)
-        .map_err(|e| LandError::Failed {
-            message: format!("land_tickets schema: {e}"),
+    if stamped < TICKETS_SCHEMA_VERSION {
+        let tx = begin_immediate(&conn)?;
+        let locked_version: i64 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| LandError::Failed {
+                message: format!("land_tickets user_version pragma: {e}"),
+            })?;
+        if locked_version > TICKETS_SCHEMA_VERSION {
+            return Err(LandError::Failed {
+                message: format!(
+                    "{} uses land_tickets schema version {locked_version}, which is newer than this build supports ({TICKETS_SCHEMA_VERSION}). Update Waylode before landing.",
+                    db_path.display()
+                ),
+            });
+        }
+        if locked_version < TICKETS_SCHEMA_VERSION {
+            tx.execute_batch(TICKETS_SCHEMA)
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_tickets schema: {e}"),
+                })?;
+            tx.pragma_update(None, "user_version", TICKETS_SCHEMA_VERSION)
+                .map_err(|e| LandError::Failed {
+                    message: format!("land_tickets stamp user_version: {e}"),
+                })?;
+        }
+        tx.commit().map_err(|e| LandError::Failed {
+            message: format!("land_tickets schema commit: {e}"),
         })?;
+    }
+    validate_tickets_db_paths(db_path)?;
     Ok(conn)
 }
 
@@ -3489,5 +3577,63 @@ mod tests {
         );
         assert_eq!(git(repo, &["show", "main:a.txt"]), "alpha");
         assert_eq!(git(repo, &["show", "main:b.txt"]), "beta");
+    }
+
+    #[test]
+    fn tickets_db_migrates_legacy_v0_stamps_v1_and_refuses_newer_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("gitpulse").join("land_tickets.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        // Simulate legacy unversioned DB (user_version == 0 with existing table).
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(TICKETS_SCHEMA).unwrap();
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, 0);
+        }
+        // Opening upgrades in-place to TICKETS_SCHEMA_VERSION (1).
+        {
+            let conn = open_tickets_db(&db_path).unwrap();
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, TICKETS_SCHEMA_VERSION);
+        }
+        // Reopening is idempotent.
+        {
+            let conn = open_tickets_db(&db_path).unwrap();
+            let v: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, TICKETS_SCHEMA_VERSION);
+            // Bump to future version 2.
+            conn.pragma_update(None, "user_version", TICKETS_SCHEMA_VERSION + 1)
+                .unwrap();
+        }
+        let err = open_tickets_db(&db_path).expect_err("newer user_version must be refused");
+        assert!(
+            err.to_string().contains("newer than this build supports"),
+            "{err:?}"
+        );
+        // Verify version was not modified by the refused open.
+        let conn = Connection::open(&db_path).unwrap();
+        let still: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(still, TICKETS_SCHEMA_VERSION + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tickets_db_refuses_symlinked_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.sqlite");
+        std::fs::write(&real, b"").unwrap();
+        let link = dir.path().join("land_tickets.sqlite");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let err = open_tickets_db(&link).expect_err("symlinked db must be refused");
+        assert!(err.to_string().contains("symlink"), "{err:?}");
     }
 }

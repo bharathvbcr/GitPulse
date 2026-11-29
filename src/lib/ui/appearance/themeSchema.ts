@@ -14,7 +14,6 @@ import { formatHex, parseHex } from "../color/oklch";
 
 export const THEME_SCHEMA_ID = "waylode-theme/1";
 export const LEGACY_THEME_SCHEMA_ID = "gitpulse-theme/1";
-export const ACCEPTED_THEME_SCHEMA_IDS = [THEME_SCHEMA_ID, LEGACY_THEME_SCHEMA_ID] as const;
 
 /** Longest accepted `name` or font family. */
 export const MAX_NAME_LENGTH = 64;

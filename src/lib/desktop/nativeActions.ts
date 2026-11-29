@@ -71,6 +71,8 @@ export interface NativeMenuHandlers {
   releaseNotes: () => void;
   reportIssue: () => void;
   setupTools: () => void;
+  openWalkthrough: () => void;
+  openPermissions: () => void;
   zoomIn: () => void;
   zoomOut: () => void;
   resetZoom: () => void;
@@ -175,6 +177,12 @@ export function dispatchNativeMenu(
       return true;
     case "setup-tools":
       handlers.setupTools();
+      return true;
+    case "walkthrough":
+      handlers.openWalkthrough();
+      return true;
+    case "permissions":
+      handlers.openPermissions();
       return true;
     case "zoom-in":
       handlers.zoomIn();

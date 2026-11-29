@@ -162,6 +162,31 @@ impl Executor {
             .unwrap_or_else(|| Err(dropped_unrun(operation)))
     }
 
+    /// Runs `body` synchronously on this executor's worker queue, preserving FIFO
+    /// call ordering without requiring a Tokio runtime on the caller thread.
+    pub(crate) fn run_blocking<T, F>(&self, operation: &'static str, body: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, String> + Send + 'static,
+    {
+        let (reply, answer) = std::sync::mpsc::sync_channel::<Result<T, String>>(1);
+        let mut timing = CommandTiming::queue(operation);
+        self.submit(Box::new(move || {
+            timing.start();
+            let result = catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+                Err(format!(
+                    "{operation} panicked: {}",
+                    crate::supervisor::payload_text(payload.as_ref())
+                ))
+            });
+            timing.finish(&result);
+            let _ = reply.send(result);
+        }))?;
+        answer
+            .recv()
+            .unwrap_or_else(|_| Err(dropped_unrun(operation)))
+    }
+
     /// Queues `body` with nobody awaiting it: it reports its own result. For
     /// the terminal host, whose replies go back over a socket rather than to a
     /// future. Queued in call order, refused at once when the queue is full,

@@ -3,7 +3,7 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
-/// Checks whether a newer GitPulse release has been published.
+/// Checks whether a newer Waylode release has been published.
 ///
 /// Opt-in at the call site: the frontend invokes this only when the user has
 /// enabled the preference or pressed "Check now". Nothing here reaches the
@@ -20,13 +20,24 @@ use crate::ipc_error::CommandError;
 /// `include_betas` is the user's "include beta releases" preference. Absent
 /// means stable only, so a caller that predates the preference never offers
 /// a beta. It filters the tag list locally and is never sent anywhere.
+/// `manual` is true for user-initiated "Check now" / menu actions and bypasses
+/// the 24h fail-closed backoff cache so a newly published release is detected
+/// immediately.
 #[tauri::command(async)]
-pub async fn cmd_check_app_update(include_betas: Option<bool>) -> crate::updates::UpdateCheck {
+pub async fn cmd_check_app_update(
+    include_betas: Option<bool>,
+    manual: Option<bool>,
+) -> crate::updates::UpdateCheck {
     let channel = crate::updates::Channel::from_include_betas(include_betas.unwrap_or(false));
-    off_thread(move || Ok(crate::updates::check_for_update(channel)))
-        .await
-        .map_err(|e| e.message)
-        .unwrap_or_else(crate::updates::UpdateCheck::failed)
+    let manual = manual.unwrap_or(false);
+    off_thread(move || {
+        Ok(crate::updates::check_for_update_with_options(
+            channel, manual,
+        ))
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
 }
 
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
@@ -58,13 +69,21 @@ pub async fn cmd_external_tools_status() -> Result<crate::tool_install::ToolsSta
     off_thread(|| Ok(crate::tool_install::status_all())).await
 }
 
-/// Install or force-update `devmap` or `manvi` via the install ladder.
+/// Install or force-update `devmap` (optionally with its analysis suite) or `manvi` via the install ladder.
 #[tauri::command(async)]
 pub async fn cmd_external_tool_install(
     tool: crate::tool_install::ExternalTool,
     rung: Option<crate::tool_install::InstallRung>,
+    preset: Option<crate::tool_install::DevcouncilInstallPreset>,
 ) -> Result<crate::tool_install::InstallOutcome, IpcError> {
-    off_thread(move || Ok(crate::tool_install::install_with_rung(tool, rung))).await
+    off_thread(move || {
+        Ok(crate::tool_install::install_with_options(
+            tool,
+            rung,
+            preset.unwrap_or_default(),
+        ))
+    })
+    .await
 }
 
 /// Cancel an in-flight [`cmd_external_tool_install`]. Best-effort: kills the

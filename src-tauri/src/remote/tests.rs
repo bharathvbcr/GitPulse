@@ -1566,3 +1566,55 @@ fn drain_race_matches_both_the_current_and_the_pre_rename_ptyd_refusal() {
     ));
     assert!(!is_drain_race_error("protocol version mismatch"));
 }
+
+#[test]
+fn remote_config_reads_legacy_unversioned_and_refuses_future_version_and_oversized_and_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join(crate::remote::config::REMOTE_CONFIG_FILE);
+
+    // Legacy unversioned file defaults to version 1.
+    std::fs::write(&cfg_path, r#"{"tier":"pro","remote_control_enabled":true}"#).unwrap();
+    let loaded = RemoteControlConfig::load_from_dir(dir.path()).unwrap();
+    assert_eq!(
+        loaded.version,
+        crate::remote::config::REMOTE_CONFIG_SCHEMA_VERSION
+    );
+    assert_eq!(loaded.tier, Tier::Pro);
+
+    // Future schema version 2 is refused with actionable error.
+    std::fs::write(
+        &cfg_path,
+        r#"{"version":2,"tier":"pro","future_policy":"strict"}"#,
+    )
+    .unwrap();
+    let err = RemoteControlConfig::load_from_dir(dir.path())
+        .expect_err("future remote-control.json version must be refused");
+    assert!(err.contains("newer than this build supports"), "{err}");
+
+    // Oversized (> 1 MiB) is refused.
+    let big = format!(
+        r#"{{"version":1,"relay_url":"{}"}}"#,
+        "a".repeat(1024 * 1024 + 64)
+    );
+    std::fs::write(&cfg_path, big).unwrap();
+    let big_err = RemoteControlConfig::load_from_dir(dir.path())
+        .expect_err("oversized remote-control.json must be refused");
+    assert!(big_err.contains("exceeds"), "{big_err}");
+
+    #[cfg(unix)]
+    {
+        let sym_dir = tempfile::tempdir().unwrap();
+        let target = sym_dir.path().join("target.json");
+        std::fs::write(&target, r#"{"version":1}"#).unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            sym_dir
+                .path()
+                .join(crate::remote::config::REMOTE_CONFIG_FILE),
+        )
+        .unwrap();
+        let sym_err = RemoteControlConfig::load_from_dir(sym_dir.path())
+            .expect_err("symlinked remote-control.json must be refused");
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+    }
+}

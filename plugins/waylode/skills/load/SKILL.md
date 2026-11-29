@@ -1,47 +1,69 @@
 ---
 name: load
-description: Check host load before heavy builds and tests, and know what to do when Waylode refuses one. Use before running cargo, go, npm/bun/pnpm test, vitest or jest, before an unbounded grep, rg or go test, and whenever a command was refused for host load or the session brief says host load is elevated, severe or UNKNOWN.
+description: Check host load before heavy builds, tests, or parallel agent fan-out, and handle load refusals or deferred MCP reads. Use before cargo/go/vitest/pytest runs, before spawning multiple parallel workers, or whenever host load is elevated, severe, or UNKNOWN.
+argument-hint: "[check | budget]"
 license: MIT
-compatibility: The refusal and the advice come from the waylode-hook command-gate (any Claude Code session with the Waylode plugin). It reads what the Waylode app publishes, so it speaks only while the app is running.
+compatibility: Cross-host (Claude Code, Antigravity, Codex, Cursor, Manvi). Uses waylode_host_load over MCP (all hosts) and waylode-hook command-gate (Claude Code) while Waylode is running.
 metadata:
+  mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"
 ---
 
-# Waylode host load
+# Waylode host load and concurrency budgeting
 
-On 2026-11-14 a Mac hung with swap at 0.9x RAM and a load of 120 on 18 cores, under agent sessions that were each running a build or a test. Waylode's app measures the machine and publishes one verdict. Your `command-gate` hook reads that verdict, never samples the machine itself, and acts on it before a heavy command runs.
+Waylode's desktop app continuously measures host pressure (memory pressure, swap, memory compressor, CPU load, thermal state, battery, and free disk) and publishes one authoritative verdict. Both the `waylode_host_load` MCP tool (available to every host) and `waylode-hook command-gate` read that verdict without independently hammering the machine.
 
-## Before heavy work
+## Before heavy builds or parallel fan-out
 
-1. Read the **`host load:`** line in the session brief. It names the tier (clear, elevated or severe), what is binding it (memory pressure, swap, the memory compressor, CPU load, heat, battery, free disk), and how many Claude and Codex sessions are running (launched by Waylode, observed elsewhere).
-2. `UNKNOWN` means Waylode could not read a verdict (the app is not running, it is too old, or measurement is switched off). Heavy commands are then **not load-checked**: treat the host as possibly overloaded and keep them small.
-3. Run one heavy command at a time. Do not start a build while another of yours is still running, and do not start parallel test runs.
+1. **Query `waylode_host_load`** (`repo_path` optional) — or read the **`host load:`** line in your SessionStart brief:
+   - Inspect `tier` (`clear` | `elevated` | `severe`), `level`, `binding` (what resource is constraining the host), `defer_background`, `recommended_max_workers`, `sensor_state`, `disk_free_bytes`, `relief`, and `governor`.
+2. **`UNKNOWN` / `ok: false`** means Waylode could not read a live verdict (the desktop app is not running, is too old, or measurement is disabled). Heavy commands are then **not load-checked**: treat the host as potentially loaded and keep builds and worker counts conservative.
+3. **Run one heavy build/test per session at a time.** Do not overlap `cargo`, `go test`, or full test suites within one agent, and respect Waylode's build-lease wrapper when active.
 
-## Keep it capped
+## Parallel agent session budgets
+
+When fanning out workers (`waylode:parallel-tasks`, `waylode_kickoff_agent`, `waylode_terminal_spawn`):
+
+| Host load `tier` | `defer_background` | Recommended parallel workers | Heavy builds |
+| --- | --- | --- | --- |
+| `clear` | `false` | Up to `min(recommended_max_workers, MAX_CHILDREN_PER_PARENT)` (typically 2–4; hard cap `8`) | Normal capped jobs below |
+| `elevated` | `false` / `true` | At most `min(recommended_max_workers, 2)` — finish active workers before spawning new ones | Cap parallelism tightly; serialize builds |
+| `severe` | `true` | **0 new workers** — pause fan-out, let active lanes finish, and run `waylode:wrap-up --sessions-only` if idle sessions are parked | Defer all non-essential heavy runs |
+
+## Keep heavy commands capped
 
 | Work | Smaller form |
 | --- | --- |
 | `cargo build`, `check`, `clippy`, `test` | `CARGO_BUILD_JOBS=2 cargo …`; for tests also `-- --test-threads=2` |
 | `go build`, `go test` | `GOMAXPROCS=4 go test -p 2 …`; always `-timeout` and `GOMEMLIMIT` for `go test ./...` or `-fuzz` |
-| `jest` | `--maxWorkers=2` |
-| `grep -r` | add `--exclude-dir` for build and dependency directories; never `-z`, `-a` or `--null-data` over a tree |
-| `rg` | keep the ignore rules; if you need `-uu` or `--no-ignore`, add `-g '!target*'` and `--max-filesize 1M` |
-| Python training or benchmark runs | bound memory first (a smaller batch or sample, or a `ulimit`) |
+| `vitest` / `jest` | `--maxWorkers=2` (or targeted test files first) |
+| `grep -r` | add `--exclude-dir` for build/dependency dirs; never `-z`, `-a`, or `--null-data` over a tree |
+| `rg` | keep ignore rules; if `-uu` or `--no-ignore` is needed, add `-g '!target*'` and `--max-filesize 1M` |
+| Python training / benchmarks | bound memory first (smaller batch/sample or `ulimit`) |
 
-Pipe into a bounded reader (`head`, `tail`) rather than letting a command's whole output sit in memory. When you are finished with Podman, a VM or a dev server you started, stop it.
+Pipe long output into a bounded reader (`head`, `tail`). Stop any dev server, VM, or container you started once finished.
 
-## When a command is refused
+## Handling deferred MCP reads (`deferred: true`)
 
-The reply says what is refusing (the tier and the resource), and that Waylode refused it. That is a fact about the machine, not a permission question.
+Under host pressure, read-only MCP calls (and `waylode-mcp call`, which exits `3`) may return `deferred: true` with `retry_after_ms`:
 
-- **Wait, then run it once.** A few minutes is the right time scale.
-- **Never retry in a loop.** The fifth identical refusal in ten minutes becomes `STOP: you are looping`. Stop running heavy commands and tell the user the host is overloaded.
-- **Never switch tools to dodge it.** Running the same work through another build tool, a wrapper script, a subshell or `bash -c` is the failure this prevents.
-- Do what does not need the build in the meantime: read code, write the change, plan the tests.
-- If the work cannot wait, tell the user. They can set **Settings → Agents → Host load → Command gate** to Advise (the same message, nothing refused) or Off.
+- **Back off for `retry_after_ms`** rather than retrying in a tight loop.
+- Do not interpret a deferred empty list as "clean" or "zero items" — it is an incomplete answer until a non-deferred read completes.
+- If reads remain deferred after 2–3 backed-off retries, pause heavy work and report the binding load condition from `waylode_host_load`.
 
-`advise` mode and a verdict that could not be read never refuse: you only get a line saying so.
+## When `command-gate` refuses a command
 
-## Duplicate servers waste memory
+The reply names the tier and binding resource. That is a fact about the machine, not a permission prompt:
 
-Each session starts its own copy of every MCP server it is configured with. Several sessions each running a copy of the same server (desktop-commander and a PDF server were about 1.2 GB at five sessions) cost memory the builds need. Prefer a project-scoped configuration, and say so to the user instead of starting another copy.
+- **Wait, then run it once** (on the order of a few minutes, or until `waylode_host_load` drops out of `severe`).
+- **Never retry in a loop.** Five identical refusals in ten minutes escalate to `STOP: you are looping`. Stop running heavy commands and tell the user the host is overloaded.
+- **Never dodge the gate** by switching build tools, wrapping in `bash -c`, or running through another script.
+- Use the wait time for non-heavy work (reading code, editing, reviewing plans).
+- If urgent, tell the user — they can set **Settings → Agents → Host load → Command gate** to **Advise** or **Off**.
+
+## Avoid duplicate MCP servers
+
+Every agent session starts its own copy of every configured MCP server, consuming RAM that builds and tests need:
+
+- If you load standalone `devmap mcp` alongside `waylode-mcp`, set **`WAYLODE_MCP_NO_DEVMAP=1`** on `waylode-mcp` so the 11 embedded `devmap_*` tools are not duplicated.
+- Never register **both** the Waylode plugin and a separate direct `waylode` MCP entry in the same host profile (run `bun run mcp:doctor` and `devmap doctor` to spot duplicates).

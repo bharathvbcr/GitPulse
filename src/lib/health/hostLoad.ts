@@ -289,6 +289,7 @@ const AGENT_LABEL: Record<AgentKind, string> = {
   claude: "Claude",
   codex: "Codex",
   antigravity: "Antigravity",
+  cursor: "Cursor",
   dev_council: "DevCouncil",
   manvi: "Manvi",
 };

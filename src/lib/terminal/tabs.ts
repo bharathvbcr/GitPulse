@@ -118,6 +118,10 @@ export interface TerminalTab {
    * spawned via `gitpulse_terminal_spawn` / `gitpulse-hook term spawn`.
    */
   parentSessionId?: string;
+  /** Optional parent-scoped alias (`name`) assigned at spawn/grant time. */
+  childAlias?: string;
+  /** Explicit permission mode forwarded from unattended agent kickoff. */
+  permissionMode?: import("./agentDefaults").PermissionMode;
   /**
    * A browser tab's address: the one it was opened on, then whatever its page
    * last loaded (`setTabUrl`). What an agent's or a link's request for the
@@ -613,6 +617,8 @@ export function openAttachedChildTab(
     parentSessionId?: string | null;
     launcher?: string | null;
     title?: string | null;
+    name?: string | null;
+    checkout?: string | null;
     startDir?: string | null;
     focus?: boolean;
   },
@@ -620,14 +626,23 @@ export function openAttachedChildTab(
   const sessionId = options.sessionId.trim();
   if (!sessionId) return { state, id: null, opened: false };
   const parentId = options.parentSessionId?.trim() || undefined;
+  const alias = options.name?.trim() || undefined;
   const existing = state.tabs.find((tab) => tab.attachSessionId === sessionId);
   if (existing) {
-    const updatedTabs =
-      parentId && existing.parentSessionId !== parentId
-        ? state.tabs.map((tab) =>
-            tab.id === existing.id ? { ...tab, parentSessionId: parentId } : tab,
-          )
-        : state.tabs;
+    const needsUpdate =
+      (parentId && existing.parentSessionId !== parentId) ||
+      (alias && existing.childAlias !== alias);
+    const updatedTabs = needsUpdate
+      ? state.tabs.map((tab) =>
+          tab.id === existing.id
+            ? {
+                ...tab,
+                ...(parentId ? { parentSessionId: parentId } : {}),
+                ...(alias ? { childAlias: alias } : {}),
+              }
+            : tab,
+        )
+      : state.tabs;
     const nextBase = updatedTabs === state.tabs ? state : { ...state, tabs: updatedTabs };
     return {
       state: options.focus ? activateTab(nextBase, existing.id) : nextBase,
@@ -643,8 +658,11 @@ export function openAttachedChildTab(
   const tab = createTab(kind);
   tab.attachSessionId = sessionId;
   if (parentId) tab.parentSessionId = parentId;
-  if (options.title) {
-    const cleaned = cleanTabName(options.title, 120);
+  if (alias) tab.childAlias = alias;
+  if (options.checkout?.trim()) tab.checkout = options.checkout.trim();
+  const displaySeed = options.title || options.name;
+  if (displaySeed) {
+    const cleaned = cleanTabName(displaySeed, 120);
     if (cleaned) {
       tab.name = cleaned;
       tab.launchName = cleaned;
@@ -898,6 +916,16 @@ export function setTabAutoWake(state: TabState, id: string, autoWake: boolean): 
 export function setTabPurpose(state: TabState, id: string, purpose: "commit"): TabState {
   if (!state.tabs.some((tab) => tab.id === id)) return state;
   return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, purpose } : tab)) };
+}
+
+/** Records an explicit permission mode requested before tab spawn (e.g. kickoff). */
+export function setTabPermissionMode(
+  state: TabState,
+  id: string,
+  permissionMode: import("./agentDefaults").PermissionMode,
+): TabState {
+  if (!state.tabs.some((tab) => tab.id === id)) return state;
+  return { ...state, tabs: state.tabs.map((tab) => (tab.id === id ? { ...tab, permissionMode } : tab)) };
 }
 
 /** Sets typed resume metadata (and optional display name) on a newly opened tab. */
@@ -1426,11 +1454,3 @@ export function renameTab(state: TabState, id: string, name: string): TabState {
   };
 }
 
-export function moveTab(state: TabState, id: string, step: -1 | 1): TabState {
-  const from = state.tabs.findIndex((tab) => tab.id === id);
-  const to = from + step;
-  if (from < 0 || to < 0 || to >= state.tabs.length) return state;
-  const tabs = [...state.tabs];
-  [tabs[from], tabs[to]] = [tabs[to], tabs[from]];
-  return { ...state, tabs };
-}

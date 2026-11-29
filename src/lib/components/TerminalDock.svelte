@@ -20,7 +20,8 @@
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
-  import { isCaseInsensitiveFs } from "../repos/paths";
+  import { pendingChildSpawns } from "../terminal/agentEvents";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { focusTerminalSession } from "../terminal/sessionFocus";
   import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { requestReveal } from "../files/revealRequests";
@@ -79,9 +80,19 @@
    * with the dock closed, so an agent launched from a task sheet starts
    * without taking the reader to the repository surface.
    */
-  const awaited = $derived(
-    awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
-  );
+  const openTabs = $derived($repoStore.openTabs);
+  const awaited = $derived.by(() => {
+    const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
+    const next = new Set(
+      awaitedTabIds($repoStore.openTabs, $taskTerminalRequests, { caseInsensitive: isCaseInsensitiveFs() }),
+    );
+    for (const spawn of $pendingChildSpawns) {
+      for (const tab of openTabs) {
+        if (sameRepo(tab.path, spawn.repo_path, pathOpts)) next.add(tab.id);
+      }
+    }
+    return next;
+  });
   $effect(() => {
     if (open || awaited.size > 0) mounted = true;
   });

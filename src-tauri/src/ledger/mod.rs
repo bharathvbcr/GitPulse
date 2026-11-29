@@ -366,10 +366,26 @@ fn writer_too_old(db_path: &Path, stamped: i64) -> LedgerError {
     LedgerError::new(
         "writer_too_old",
         format!(
-            "{} was written by a newer GitPulse (writer generation {stamped}; this build is {WRITER_VERSION}). Update GitPulse, or restart the old gitpulsed, before writing to it.",
+            "{} was written by a newer Waylode (writer generation {stamped}; this build is {WRITER_VERSION}). Update Waylode, or restart the old wayloded, before using it.",
             db_path.display()
         ),
     )
+}
+
+/// Whether the additive `land_identities` table and both of its indexes
+/// already exist in `conn`. Used as a read-only fast path when
+/// `user_version == WRITER_VERSION` so normal opens acquire no write lock.
+fn has_land_identities_schema(conn: &Connection) -> Result<bool, LedgerError> {
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master \
+             WHERE (type = 'table' AND name = 'land_identities') \
+                OR (type = 'index' AND name IN ('idx_land_identities_lookup', 'idx_land_identities_invocation'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| LedgerError::new("schema_failed", e.to_string()))?;
+    Ok(count == 3)
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -387,10 +403,8 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
     if stamped > WRITER_VERSION {
         return Err(writer_too_old(db_path, stamped));
     }
-    if stamped == WRITER_VERSION {
-        return conn
-            .execute_batch(SCHEMA)
-            .map_err(|e| LedgerError::new("schema_failed", e.to_string()));
+    if stamped == WRITER_VERSION && has_land_identities_schema(conn)? {
+        return Ok(());
     }
     let failed = |e: rusqlite::Error| LedgerError::new("migration_failed", e.to_string());
     // Another process may be migrating this very ledger. Waiting for its write
@@ -415,6 +429,8 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
         migrate_to_writer_2(&tx).map_err(failed)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
+    } else if !has_land_identities_schema(&tx)? {
+        tx.execute_batch(SCHEMA).map_err(failed)?;
     }
     tx.commit().map_err(failed)
 }
@@ -1624,6 +1640,41 @@ pub(crate) fn read_checked_state_file(
     Ok(Some(raw))
 }
 
+/// The exclude line for the ledger's machine files: the database and its
+/// `-wal`, `-shm` and `-journal` companions, and nothing else in
+/// `.devcouncil/`. `.devcouncil/config.yaml` is user-authored and must stay
+/// visible, exactly as `engine::worktree::is_runtime_state_artifact_path`
+/// treats it (a test keeps the two in step).
+const LEDGER_EXCLUDE_PATTERN: &str = "/.devcouncil/ledger.sqlite*";
+/// One path the pattern must make git ignore, asked of `git check-ignore`.
+const LEDGER_EXCLUDE_QUERY: &str = ".devcouncil/ledger.sqlite";
+
+/// A ledger created in a checkout must not show up there as untracked files.
+/// The first open of a repository's ledger is the one place those files come
+/// into being for Waylode, so the exclude rule is written here, through the
+/// same verified owner `devmap init` uses
+/// (`devmap::init::ensure_glob_excluded`: the git common directory's
+/// `info/exclude`, shared by linked worktrees, idempotent). Only the ledger's
+/// files are excluded, never the whole `.devcouncil/` directory.
+///
+/// Best effort by design: a read-only `.git`, a repository git cannot read, or
+/// a checkout that is not a git work tree must not fail the caller's write.
+fn keep_state_directory_out_of_git_status(repo: &Path) {
+    let outcome = crate::devmap::init::ensure_glob_excluded(
+        repo,
+        LEDGER_EXCLUDE_QUERY,
+        LEDGER_EXCLUDE_PATTERN,
+        "# GitPulse: ledger state (machine-generated, never committed)",
+    );
+    if !outcome.is_clean() {
+        log::warn!(
+            target: "ledger",
+            "could not keep {}/.devcouncil/ledger.sqlite* out of git status: {outcome:?}",
+            repo.display()
+        );
+    }
+}
+
 fn open(db_path: &Path) -> Result<Connection, LedgerError> {
     #[cfg(test)]
     tests::LEDGER_WRITE_OPENS.with(|opens| opens.set(opens.get() + 1));
@@ -1642,7 +1693,11 @@ fn open(db_path: &Path) -> Result<Connection, LedgerError> {
             ),
         )
     })?;
+    let first_open = std::fs::symlink_metadata(db_path).is_err();
     checked_state_directory(dir, Some(repo), true)?;
+    if first_open {
+        keep_state_directory_out_of_git_status(repo);
+    }
     secure_ledger_directory(dir, repo)?;
     validate_ledger_files(db_path, repo)?;
     precreate_private_ledger(db_path, repo)?;
@@ -1719,6 +1774,12 @@ fn open_readonly(db_path: &Path) -> Result<Option<Connection>, LedgerError> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|e| LedgerError::new("open_failed", format!("{}: {e}", db_path.display())))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| LedgerError::new("pragma_failed", format!("busy_timeout: {e}")))?;
+    let stamped = stamped_writer_version(&conn)?;
+    if stamped > WRITER_VERSION {
+        return Err(writer_too_old(db_path, stamped));
+    }
     checked_state_directory(dir, Some(repo), false)?;
     validate_ledger_files(db_path, repo)?;
     Ok(Some(conn))
@@ -6950,6 +7011,128 @@ mod tests {
             .expect("run git init");
         assert!(status.success(), "git init failed");
         dir
+    }
+
+    #[cfg(unix)]
+    fn porcelain_status(repo: &Path) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .output_locked()
+            .expect("run git status");
+        assert!(out.status.success(), "git status failed");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The first write into a repository that was never set up creates
+    /// `.devcouncil/ledger.sqlite`; that must not leave an untracked directory
+    /// in the user's checkout, and a second write must change nothing.
+    #[cfg(unix)]
+    #[test]
+    fn creating_the_ledger_dir_in_a_fresh_repo_leaves_git_status_clean() {
+        let dir = real_repo();
+        let repo = dir.path().to_str().unwrap();
+        // Git runs only in a repository the user has trusted, as in a real
+        // call: the policy gate refuses a mutating call in any other.
+        crate::test_support::trust_repo(dir.path());
+        assert_eq!(porcelain_status(dir.path()), "");
+
+        append(draft(repo, "a.b")).expect("append");
+        assert!(dir
+            .path()
+            .join(".devcouncil")
+            .join("ledger.sqlite")
+            .exists());
+        assert_eq!(
+            porcelain_status(dir.path()),
+            "",
+            "ledger dir shows in git status"
+        );
+
+        let exclude = std::fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap();
+        append(draft(repo, "a.c")).expect("append again");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(".git/info/exclude")).unwrap(),
+            exclude,
+            "the exclude rule is written once"
+        );
+        assert_eq!(porcelain_status(dir.path()), "");
+    }
+
+    /// Only the ledger's machine files are hidden. A user's own
+    /// `.devcouncil/config.yaml` in the same directory stays visible.
+    #[cfg(unix)]
+    #[test]
+    fn the_ledger_exclude_hides_ledger_files_and_not_user_config() {
+        let dir = real_repo();
+        let repo = dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(dir.path());
+        append(draft(repo, "a.b")).expect("append");
+        std::fs::write(dir.path().join(".devcouncil/config.yaml"), "a: 1\n").unwrap();
+        for suffix in ["-wal", "-shm", "-journal"] {
+            std::fs::write(
+                dir.path()
+                    .join(format!(".devcouncil/ledger.sqlite{suffix}")),
+                b"x",
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            porcelain_status(dir.path()),
+            "?? .devcouncil/config.yaml\n",
+            "config.yaml must be visible and every ledger file hidden"
+        );
+    }
+
+    /// The exclude pattern and the worktree guard's notion of ledger machine
+    /// state must name the same files.
+    #[cfg(unix)]
+    #[test]
+    fn the_ledger_exclude_pattern_agrees_with_the_runtime_state_artifact_list() {
+        let dir = real_repo();
+        crate::test_support::trust_repo(dir.path());
+        append(draft(dir.path().to_str().unwrap(), "a.b")).expect("append");
+        for path in [
+            ".devcouncil/ledger.sqlite",
+            ".devcouncil/ledger.sqlite-wal",
+            ".devcouncil/ledger.sqlite-shm",
+            ".devcouncil/ledger.sqlite-journal",
+            ".devcouncil/config.yaml",
+        ] {
+            let ignored = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["check-ignore", "-q", path])
+                .output_locked()
+                .expect("git check-ignore")
+                .status
+                .success();
+            assert_eq!(
+                ignored,
+                crate::engine::worktree::is_runtime_state_artifact_path(path),
+                "{path}: git ignore and is_runtime_state_artifact_path disagree"
+            );
+        }
+    }
+
+    /// A `.git/info` that cannot be written is the user's configuration, not a
+    /// reason to refuse their call.
+    #[cfg(unix)]
+    #[test]
+    fn an_unwritable_exclude_file_does_not_fail_the_ledger_write() {
+        let dir = real_repo();
+        let repo = dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(dir.path());
+        let info = dir.path().join(".git/info");
+        let _ = std::fs::remove_dir_all(&info);
+        std::fs::write(&info, b"not a directory").expect("block info dir");
+
+        append(draft(repo, "a.b")).expect("append must succeed");
+        assert!(dir
+            .path()
+            .join(".devcouncil")
+            .join("ledger.sqlite")
+            .exists());
     }
 
     #[test]

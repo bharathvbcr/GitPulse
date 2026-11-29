@@ -6,11 +6,8 @@ import {
   stashEntryKey,
   isDestructiveStashAction,
   isStaleStackError,
-  stackMatches,
   stashActionConsequence,
   stashActionLabel,
-  stashActionPayload,
-  stashEmptyMessage,
   stashSubtitle,
   stashTitle,
   type StashEntry,
@@ -100,58 +97,6 @@ describe("titles", () => {
   });
 });
 
-describe("stackMatches", () => {
-  it("accepts an identical stack", () => {
-    const a = [entry(), entry({ index: 1, oid: "1111", selector: "stash@{1}" })];
-    const b = [entry(), entry({ index: 1, oid: "1111", selector: "stash@{1}" })];
-    expect(stackMatches(a, b)).toBe(true);
-  });
-
-  it("rejects a stack whose entries shifted under the same indices", () => {
-    // The exact hazard: indices look identical, but entry 0 is now somebody
-    // else's stash. Every action computed from the old list is wrong.
-    const before = [entry({ index: 0, oid: "aaaa" })];
-    const after = [entry({ index: 0, oid: "bbbb" })];
-    expect(stackMatches(before, after)).toBe(false);
-  });
-
-  it("rejects a stack that grew or shrank", () => {
-    expect(stackMatches([entry()], [])).toBe(false);
-    expect(stackMatches([], [entry()])).toBe(false);
-  });
-
-  it("treats two empty stacks as matching", () => {
-    expect(stackMatches([], [])).toBe(true);
-  });
-});
-
-describe("stashActionPayload", () => {
-  it("returns the index and object id together, never one without the other", () => {
-    expect(stashActionPayload(entry({ index: 3, oid: "abc123" }))).toEqual({
-      index: 3,
-      expectedOid: "abc123",
-    });
-  });
-
-  it("refuses an entry with no usable object id", () => {
-    // Without an oid the backend cannot verify the index, so the action would
-    // fall back to trusting a number that may have shifted.
-    expect(stashActionPayload(entry({ oid: "" }))).toBeNull();
-    expect(stashActionPayload(entry({ oid: "not-hex!" }))).toBeNull();
-  });
-
-  it("refuses a nonsensical index", () => {
-    expect(stashActionPayload(entry({ index: -1 }))).toBeNull();
-    expect(stashActionPayload(entry({ index: 1.5 }))).toBeNull();
-    expect(stashActionPayload(entry({ index: Number.NaN }))).toBeNull();
-  });
-
-  it("refuses a missing entry rather than throwing", () => {
-    expect(stashActionPayload(null)).toBeNull();
-    expect(stashActionPayload(undefined)).toBeNull();
-  });
-});
-
 describe("isStaleStackError", () => {
   const stale = (message: string) => new IpcError("stale_stash", message);
 
@@ -174,12 +119,5 @@ describe("isStaleStackError", () => {
     expect(isStaleStackError(text)).toBe(false);
     expect(isStaleStackError(new Error(text))).toBe(false);
     expect(isStaleStackError(new IpcError("unclassified", text))).toBe(false);
-  });
-});
-
-describe("stashEmptyMessage", () => {
-  it("separates an empty stack from an unloaded one", () => {
-    expect(stashEmptyMessage(true)).toBe("No stashed changes.");
-    expect(stashEmptyMessage(false)).toContain("not loaded");
   });
 });

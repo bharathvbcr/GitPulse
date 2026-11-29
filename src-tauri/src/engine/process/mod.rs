@@ -71,7 +71,7 @@ pub(in crate::engine::process) use gate::SpawnPermit;
 pub(crate) use gate::{
     background_deferral_cause, check_in_process_admission, current_admission,
     deferred_under_load_error, grant_post_action_credit_now, is_deferred_under_load,
-    is_slot_wait_timeout, mark_user_action, production_spawn_rate, run_command_scope,
+    is_slot_wait_timeout, load_warning, mark_user_action, production_spawn_rate, run_command_scope,
     with_admission, with_background_processes, with_disk_relief, with_spawn_source,
     with_unmetered_spawn_rate, Admission, SPAWN_QUEUE_BUDGET, TIMEOUT_MARKER,
 };

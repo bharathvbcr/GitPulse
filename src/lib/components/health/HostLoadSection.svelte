@@ -39,6 +39,7 @@
   import { openManviFocus } from "../../ui/openManviFocus";
   import {
     admissionLine,
+    execLatencyLine,
     fillRateLine,
     governorLine,
     bytes,
@@ -294,6 +295,7 @@
     <div class="rounded-2xl border border-edge bg-surface p-3 shadow-card space-y-1" data-testid="host-load-governor">
       <p class="text-textPrimary font-medium" data-testid="host-load-governor-shedding">{governorLine(status.governor)}</p>
       <p class="{status.governor.verdict.admit ? 'text-textMuted' : 'text-warn'}" data-testid="host-load-governor-admission">{admissionLine(status.governor)}</p>
+      <p class="text-textMuted" data-testid="host-load-exec-latency">{execLatencyLine(status.governor)}</p>
       {#if fillLine}
         <p class="{status.governor.disk_fill?.tier === 'severe' ? 'text-warn' : 'text-textMuted'}" data-testid="host-load-disk-fill">{fillLine}</p>
       {/if}

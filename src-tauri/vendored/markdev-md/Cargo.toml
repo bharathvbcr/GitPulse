@@ -3,7 +3,7 @@ name = "markdev-md"
 version = "0.1.0"
 edition = "2021"
 description = "MarkDev's Markdown dialect: the flat, UTF-16-indexed parse model the editor renders from"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 
 [dependencies]

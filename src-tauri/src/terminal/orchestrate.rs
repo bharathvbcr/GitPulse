@@ -20,7 +20,8 @@
 use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
 use crate::terminal::{
-    bounded_pty_size, detach_session, is_session_id, spawn_at, write_input, OutputSink, Place,
+    bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
+    is_session_id, spawn_at, write_input, write_input_with_origin, InputOrigin, OutputSink, Place,
     SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
@@ -29,7 +30,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -49,8 +50,17 @@ pub const OPEN_FILE_REQUEST_EVENT: &str = "terminal-open-file-request";
 /// Emitted when an authenticated parent session closes one of its spawned children.
 pub const CHILD_CLOSED_EVENT: &str = "terminal-child-closed";
 
-pub const MAX_WAIT_TIMEOUT_MS: u64 = 25_000;
+pub const MAX_WAIT_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_CHILD_NAME_BYTES: usize = 64;
+pub const MAX_CHILD_LABELS: usize = 16;
+pub const MAX_CHILD_LABEL_KEY_BYTES: usize = 64;
+pub const MAX_CHILD_LABEL_VAL_BYTES: usize = 128;
+pub const MAX_FANIN_CHILDREN: usize = 16;
+pub const DEFAULT_QUIESCE_MS: u64 = 1_500;
+pub const MAX_QUIESCE_MS: u64 = 30_000;
+pub const HUMAN_TYPING_GRACE_MS: u64 = 2_000;
+pub const DEFAULT_PASTE_SETTLE_MS: u64 = 40;
 pub const MAX_READ_LINES: usize = 1_000;
 pub const DEFAULT_READ_LINES: usize = 80;
 pub const MAX_READ_BYTES: usize = 64 * 1024;
@@ -60,6 +70,8 @@ pub const MAX_PATTERN_BYTES: usize = 512;
 pub const MAX_CHILD_TITLE_BYTES: usize = 120;
 pub const MAX_CHILDREN_PER_PARENT: usize = 8;
 pub const MAX_EXTERNAL_ORCHESTRATED_CHILDREN: usize = 16;
+pub const MAX_ORCHESTRATE_DEPTH: usize = 2;
+pub const MAX_TOTAL_ORCHESTRATED_CHILDREN: usize = 24;
 const PARSER_SCROLLBACK_ROWS: usize = MAX_READ_LINES * 2;
 const MAX_ENDED_CHILDREN: usize = 32;
 /// How long a `Read`, `Send` or `Exec` waits for the screen to catch up with
@@ -298,6 +310,11 @@ pub(crate) struct ChildSpawnMeta {
     pub parent_session_id: String,
     pub launcher: String,
     pub title: Option<String>,
+    pub name: Option<String>,
+    pub labels: BTreeMap<String, String>,
+    pub outlive_parent: bool,
+    pub pool_id: Option<String>,
+    pub pool_token_hash: Option<[u8; 32]>,
 }
 
 /// Event payload emitted on [`CHILD_SPAWNED_EVENT`]. Matches
@@ -311,6 +328,10 @@ pub struct TerminalChildSpawnedPayload {
     pub shell: String,
     pub launcher: String,
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
     pub split: bool,
 }
 
@@ -356,15 +377,17 @@ impl<R: tauri::Runtime> AppOrchestrateUiSink<R> {
 
 impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
     fn child_spawned(&self, payload: TerminalChildSpawnedPayload) {
-        use tauri::Emitter as _;
-        if let Err(error) = self.app.emit(CHILD_SPAWNED_EVENT, payload) {
+        if let Err(error) =
+            crate::desktop::deliver_to_main(&self.app, CHILD_SPAWNED_EVENT, payload, false)
+        {
             log::warn!(target: "terminal", "could not announce spawned child terminal: {error}");
         }
     }
 
     fn child_closed(&self, payload: TerminalChildClosedPayload) {
-        use tauri::Emitter as _;
-        if let Err(error) = self.app.emit(CHILD_CLOSED_EVENT, payload) {
+        if let Err(error) =
+            crate::desktop::deliver_to_main(&self.app, CHILD_CLOSED_EVENT, payload, false)
+        {
             log::warn!(target: "terminal", "could not announce closed child terminal: {error}");
         }
     }
@@ -382,6 +405,57 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
             state.incidents.clone(),
             state.session_ledger.clone(),
         ))
+    }
+}
+
+/// Headless [`OrchestrateUiSink`] used when MCP calls `orchestrate` without a
+/// running desktop GUI (backed directly by `waylode-ptyd`).
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) struct HeadlessOrchestrateUiSink;
+
+#[cfg_attr(test, allow(dead_code))]
+struct HeadlessSessionEvents {
+    orchestration: Arc<OrchestrationRegistry>,
+    session_ledger: Arc<crate::terminal::session_ledger::SessionLedger>,
+}
+
+impl SessionEvents for HeadlessSessionEvents {
+    fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
+
+    fn notice(&self, notice: crate::alerts::Notice) {
+        self.orchestration.note_hook_lifecycle(&notice);
+    }
+
+    fn scan_drops(&self, _dropped: u64) {}
+
+    fn exit(&self, ended: crate::terminal::SessionEnded) {
+        self.orchestration
+            .mark_ended(&ended.payload.id, ended.payload.exit_code);
+        let _ = self.session_ledger.record_exit(
+            &ended.payload.id,
+            crate::terminal::session_ledger::ExitFacts {
+                ended_by_gitpulse: ended.ended_by_gitpulse,
+                exit_code: ended.payload.exit_code,
+                signal: None,
+                error: None,
+                reaped: false,
+            },
+        );
+    }
+}
+
+impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
+    fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {}
+
+    fn child_closed(&self, _payload: TerminalChildClosedPayload) {}
+
+    fn open_file_requested(&self, _payload: TerminalOpenFileRequestPayload) {}
+
+    fn session_events(&self, state: &TerminalSessions) -> std::sync::Arc<dyn SessionEvents> {
+        Arc::new(HeadlessSessionEvents {
+            orchestration: state.orchestration.clone(),
+            session_ledger: state.session_ledger.clone(),
+        })
     }
 }
 
@@ -525,6 +599,8 @@ pub(crate) fn scrub_screen_text(raw: &str) -> String {
     scrub_session_tokens(&scrubbed)
 }
 
+const MIN_SCRUB_SESSION_TOKEN_HEX: usize = 16;
+
 fn scrub_session_tokens(input: &str) -> String {
     if !input.contains(SESSION_TOKEN_PREFIX) {
         return input.to_owned();
@@ -534,13 +610,14 @@ fn scrub_session_tokens(input: &str) -> String {
     while let Some(pos) = rest.find(SESSION_TOKEN_PREFIX) {
         out.push_str(&rest[..pos]);
         let after_prefix = &rest[pos + SESSION_TOKEN_PREFIX.len()..];
-        let hex_ok = after_prefix.len() >= HEX_TOKEN_LEN
-            && after_prefix.as_bytes()[..HEX_TOKEN_LEN]
-                .iter()
-                .all(u8::is_ascii_hexdigit);
-        if hex_ok {
+        let hex_len = after_prefix
+            .bytes()
+            .take(HEX_TOKEN_LEN)
+            .take_while(u8::is_ascii_hexdigit)
+            .count();
+        if hex_len >= MIN_SCRUB_SESSION_TOKEN_HEX {
             out.push_str("<redacted>");
-            rest = &after_prefix[HEX_TOKEN_LEN..];
+            rest = &after_prefix[hex_len..];
         } else {
             out.push_str(SESSION_TOKEN_PREFIX);
             rest = after_prefix;
@@ -801,6 +878,16 @@ struct OrchestratedRecord {
     cwd: String,
     launcher: String,
     title: Option<String>,
+    name: Option<String>,
+    labels: BTreeMap<String, String>,
+    outlive_parent: bool,
+    pool_id: Option<String>,
+    pool_token_hash: Option<[u8; 32]>,
+    provider_session_id: Option<String>,
+    last_human_input_ms: Option<u64>,
+    human_dirty_prompt: bool,
+    last_agent_input_ms: Option<u64>,
+    needs_transcript_refresh: bool,
     rows: u16,
     cols: u16,
     ended: bool,
@@ -849,6 +936,7 @@ fn apply_scanner_telemetry(
 struct RegistryInner {
     sessions: HashMap<String, OrchestratedRecord>,
     ended_children: VecDeque<String>,
+    pool_hashes: HashMap<(String, String), [u8; 32]>,
 }
 
 /// Thread-safe registry of session capability tokens, Option A parent->child
@@ -862,6 +950,8 @@ struct RegistryInner {
 /// [`Self::sync_screen`] to wait, bounded, for the screen to reach the bytes
 /// already delivered, and `Read`/`Wait`/`Exec` replies carry a `screen` object
 /// saying whether it is complete.
+pub(crate) type ParentExitCloser = Arc<dyn Fn(&str, Vec<String>) + Send + Sync>;
+
 #[derive(Default)]
 pub struct OrchestrationRegistry {
     inner: Arc<Mutex<RegistryInner>>,
@@ -870,6 +960,8 @@ pub struct OrchestrationRegistry {
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     /// Where `mavi-child-state` goes; set once the app exists.
     child_emitter: Arc<ChildEmitterSlot>,
+    /// Triggered out-of-band when a PTY parent exits with `!outlive_parent` children.
+    parent_exit_closer: Mutex<Option<ParentExitCloser>>,
 }
 
 /// What a reader got from [`OrchestrationRegistry::sync_screen`].
@@ -935,6 +1027,11 @@ fn apply_screen_batch(inner: &Mutex<RegistryInner>, feed: &ScreenFeed, batch: &B
                 .observed_bytes
                 .saturating_add(batch.dropped_before)
                 .saturating_add(batch.bytes.len() as u64);
+            if !batch.bytes.is_empty() {
+                if let Ok(mut tel) = record.telemetry.0.lock() {
+                    tel.last_output_ms = clock_ms();
+                }
+            }
             #[cfg(unix)]
             {
                 if batch.scan {
@@ -966,6 +1063,9 @@ fn run_screen_worker(inner: &Mutex<RegistryInner>, changed: &Condvar, feed: &Scr
         changed.notify_all();
     }
 }
+
+/// `(parent_session_id, name, labels)` of a registered session.
+pub(crate) type ListingMeta = (Option<String>, Option<String>, BTreeMap<String, String>);
 
 impl OrchestrationRegistry {
     fn lock(&self) -> std::sync::MutexGuard<'_, RegistryInner> {
@@ -1063,9 +1163,36 @@ impl OrchestrationRegistry {
             .to_string_lossy()
             .into_owned();
         let size = bounded_pty_size(rows, cols);
-        let (parent_session_id, effective_launcher, title) = match child_meta {
-            Some(meta) => (Some(meta.parent_session_id), meta.launcher, meta.title),
-            None => (None, launcher.to_owned(), None),
+        let (
+            parent_session_id,
+            effective_launcher,
+            title,
+            name,
+            labels,
+            outlive_parent,
+            pool_id,
+            pool_token_hash,
+        ) = match child_meta {
+            Some(meta) => (
+                Some(meta.parent_session_id),
+                meta.launcher,
+                meta.title,
+                meta.name,
+                meta.labels,
+                meta.outlive_parent,
+                meta.pool_id,
+                meta.pool_token_hash,
+            ),
+            None => (
+                None,
+                launcher.to_owned(),
+                None,
+                None,
+                BTreeMap::new(),
+                false,
+                None,
+                None,
+            ),
         };
         let track_screen = parent_session_id.is_some() || effective_launcher == "shell";
         let parser = track_screen.then(|| {
@@ -1083,6 +1210,16 @@ impl OrchestrationRegistry {
                 cwd: cwd.to_string_lossy().into_owned(),
                 launcher: effective_launcher,
                 title,
+                name,
+                labels,
+                outlive_parent,
+                pool_id,
+                pool_token_hash,
+                provider_session_id: None,
+                last_human_input_ms: None,
+                human_dirty_prompt: false,
+                last_agent_input_ms: None,
+                needs_transcript_refresh: false,
                 rows: size.rows,
                 cols: size.cols,
                 ended: false,
@@ -1202,6 +1339,16 @@ impl OrchestrationRegistry {
                     cwd: snap.cwd.clone(),
                     launcher: effective_launcher,
                     title: snap.child_title.clone(),
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                    provider_session_id: None,
+                    last_human_input_ms: None,
+                    human_dirty_prompt: false,
+                    last_agent_input_ms: None,
+                    needs_transcript_refresh: false,
                     rows: size.rows,
                     cols: size.cols,
                     ended: snap.telemetry.ended,
@@ -1226,6 +1373,19 @@ impl OrchestrationRegistry {
             self.ensure_worker();
         }
         self.changed.notify_all();
+    }
+
+    /// Returns the [`ListingMeta`] stored for `session_id` so UI session
+    /// listings reflect granted parentage and aliases.
+    pub(crate) fn listing_meta(&self, session_id: &str) -> Option<ListingMeta> {
+        let inner = self.lock();
+        inner.sessions.get(session_id).map(|r| {
+            (
+                r.parent_session_id.clone(),
+                r.name.clone(),
+                r.labels.clone(),
+            )
+        })
     }
 
     pub(crate) fn telemetry_for(&self, session_id: &str) -> Option<SharedSessionTelemetry> {
@@ -1322,9 +1482,48 @@ impl OrchestrationRegistry {
             inner.sessions.remove(session_id);
             self.feed.forget(session_id);
         }
+        let children_to_close: Vec<String> = inner
+            .sessions
+            .iter()
+            .filter(|(_, rec)| {
+                !rec.ended
+                    && !rec.outlive_parent
+                    && rec.parent_session_id.as_deref() == Some(session_id)
+            })
+            .map(|(cid, _)| cid.clone())
+            .collect();
         drop(inner);
         self.changed.notify_all();
         emit_child_state(&self.child_emitter, announce);
+        if !children_to_close.is_empty() {
+            let closer = self
+                .parent_exit_closer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(closer) = closer {
+                closer(session_id, children_to_close);
+            }
+        }
+    }
+
+    /// Registers an out-of-band teardown handler run when a PTY parent exits
+    /// with active `!outlive_parent` children.
+    pub(crate) fn set_parent_exit_closer(&self, closer: ParentExitCloser) {
+        *self
+            .parent_exit_closer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(closer);
+    }
+
+    /// Marks `session_id` so the next reader refreshes its screen from the host
+    /// transcript even if the session was re-attached mid-session.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn mark_needs_transcript_refresh(&self, session_id: &str) {
+        let mut inner = self.lock();
+        if let Some(rec) = inner.sessions.get_mut(session_id) {
+            rec.needs_transcript_refresh = true;
+        }
     }
 
     /// Where `mavi-child-state` events go. Called once, when the app exists.
@@ -1335,18 +1534,304 @@ impl OrchestrationRegistry {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(emitter);
     }
 
-    /// Keystrokes written to `session_id`'s PTY. Anything but cursor
-    /// navigation answers or dismisses a standing dialog.
-    // Called by the hosted-session client, which is Unix-only.
-    #[cfg_attr(not(unix), allow(dead_code))]
-    pub(crate) fn note_input(&self, session_id: &str, bytes: &[u8]) {
-        if crate::terminal::input_answers_prompt(bytes) {
+    /// Keystrokes written to `session_id`'s PTY with explicit input origin.
+    /// Only human input dismisses a standing prompt dialog or activates the
+    /// active-human-typing guard.
+    pub(crate) fn note_input_with_origin(
+        &self,
+        session_id: &str,
+        bytes: &[u8],
+        origin: InputOrigin,
+    ) {
+        let now = clock_ms();
+        {
+            let mut inner = self.lock();
+            if let Some(rec) = inner.sessions.get_mut(session_id) {
+                match origin {
+                    InputOrigin::Human => {
+                        rec.last_human_input_ms = Some(now);
+                        if bytes.contains(&b'\r')
+                            || bytes.contains(&b'\n')
+                            || bytes.contains(&0x03)
+                            || bytes.contains(&0x15)
+                        {
+                            rec.human_dirty_prompt = false;
+                        } else if crate::terminal::input_answers_prompt(bytes) {
+                            rec.human_dirty_prompt = true;
+                        }
+                    }
+                    InputOrigin::Orchestrator | InputOrigin::PeerWake => {
+                        rec.last_agent_input_ms = Some(now);
+                    }
+                }
+            }
+        }
+        if origin == InputOrigin::Human && crate::terminal::input_answers_prompt(bytes) {
             self.clear_prompt(session_id, true);
         }
     }
 
+    /// Keystrokes written to `session_id`'s PTY by a human. Production callers
+    /// name their origin through [`Self::note_input_with_origin`]; this is the
+    /// human-typed shorthand the unit tests drive.
+    #[cfg(test)]
+    pub(crate) fn note_input(&self, session_id: &str, bytes: &[u8]) {
+        self.note_input_with_origin(session_id, bytes, InputOrigin::Human);
+    }
+
+    /// Returns `false` if a human is actively typing, the prompt line is dirty,
+    /// the child ended, or an interactive agent prompt is blocking input.
+    pub(crate) fn can_deliver_peer_wake(&self, session_id: &str) -> bool {
+        let now = clock_ms();
+        let inner = self.lock();
+        let Some(rec) = inner.sessions.get(session_id) else {
+            return false;
+        };
+        if rec.ended || rec.human_dirty_prompt {
+            return false;
+        }
+        if rec
+            .last_human_input_ms
+            .is_some_and(|ms| now.saturating_sub(ms) < HUMAN_TYPING_GRACE_MS)
+        {
+            return false;
+        }
+        let tel = rec
+            .telemetry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        !tel.ended && tel.agent_prompt.is_none()
+    }
+
+    /// Records the agent's canonical conversation UUID (e.g. Claude/Agy session
+    /// UUID) when emitted via hook/meta.
+    pub(crate) fn note_agent_meta(
+        &self,
+        session_id: &str,
+        meta: &crate::terminal::AgentSessionMeta,
+    ) {
+        if !crate::workbench::terminal_command::is_canonical_uuid(&meta.conversation_id) {
+            return;
+        }
+        let canonical = meta.conversation_id.trim().to_ascii_lowercase();
+        let changed = {
+            let mut inner = self.lock();
+            if let Some(rec) = inner.sessions.get_mut(session_id) {
+                if rec.provider_session_id.as_deref() != Some(canonical.as_str()) {
+                    rec.provider_session_id = Some(canonical);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.changed.notify_all();
+        }
+    }
+
+    /// Updates prompt + lifecycle telemetry from all hook events emitted on
+    /// [`crate::alerts::bridge::HOOK_CHANNEL`] and prompt scanner notices.
+    pub(crate) fn note_hook_lifecycle(&self, notice: &crate::alerts::Notice) {
+        self.note_prompt_notice(notice);
+        if notice.channel != crate::alerts::bridge::HOOK_CHANNEL {
+            return;
+        }
+        let Some(event_name) = notice.event else {
+            return;
+        };
+        let mut events = Vec::new();
+        let set_boot_ready = true;
+        let mut clear_dirty_prompt = false;
+        match event_name {
+            "session_start" => {}
+            "prompt_submitted" => {
+                clear_dirty_prompt = true;
+                events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
+                    crate::alerts::scan::HerdrStatus {
+                        state: crate::alerts::scan::HerdrState::Working,
+                        detail: notice.detail.clone(),
+                    },
+                ));
+            }
+            "turn_finished" | "agent_completed" => {
+                events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
+                    crate::alerts::scan::HerdrStatus {
+                        state: crate::alerts::scan::HerdrState::Done,
+                        detail: notice.detail.clone(),
+                    },
+                ));
+            }
+            "idle_prompt" => {
+                events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
+                    crate::alerts::scan::HerdrStatus {
+                        state: crate::alerts::scan::HerdrState::Idle,
+                        detail: notice.detail.clone(),
+                    },
+                ));
+            }
+            "agent_needs_input" | "elicitation_dialog" | "elicitation_url_dialog" => {
+                events.push(crate::alerts::scan::TelemetryEvent::AgentPrompt {
+                    detail: notice.detail.clone().unwrap_or_default(),
+                });
+            }
+            "permission_prompt" | "permission_request" => {}
+            "error" => {
+                events.push(crate::alerts::scan::TelemetryEvent::Osc7501(
+                    crate::alerts::scan::HerdrStatus {
+                        state: crate::alerts::scan::HerdrState::Error,
+                        detail: notice.detail.clone(),
+                    },
+                ));
+            }
+            _ => return,
+        }
+        {
+            let mut inner = self.lock();
+            let Some(rec) = inner.sessions.get_mut(&notice.key) else {
+                return;
+            };
+            if rec.ended {
+                return;
+            }
+            if clear_dirty_prompt {
+                rec.human_dirty_prompt = false;
+            }
+            let (lock, cvar) = &*rec.telemetry;
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if set_boot_ready {
+                state.boot_ready = true;
+            }
+            if !events.is_empty() {
+                crate::terminal::apply_telemetry_events(&mut state, events);
+            }
+            cvar.notify_all();
+        }
+        self.changed.notify_all();
+    }
+
+    /// Explicitly grants an existing user-opened terminal session to a live
+    /// parent session inside the same repository family (with optional alias).
+    pub(crate) fn grant_session_to_parent(
+        &self,
+        session_id: &str,
+        parent_session_id: &str,
+        canonical_repo: &str,
+        alias: Option<&str>,
+    ) -> Result<(), String> {
+        if !is_session_id(session_id) || !is_session_id(parent_session_id) {
+            return Err("invalid session id".into());
+        }
+        if session_id == parent_session_id {
+            return Err("cannot grant a session to itself".into());
+        }
+        let clean_alias = match alias.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                if !is_valid_child_name(name) {
+                    return Err(format!(
+                        "invalid child alias '{name}'; expected 1..={MAX_CHILD_NAME_BYTES} chars of [A-Za-z0-9_-] and not 'all' or a session id"
+                    ));
+                }
+                Some(name.to_owned())
+            }
+            None => None,
+        };
+        let mut track_screen = false;
+        {
+            let mut inner = self.lock();
+            let Some(parent) = inner.sessions.get(parent_session_id) else {
+                return Err(format!("parent session '{parent_session_id}' not found"));
+            };
+            if parent.ended || !same_repo_family(&parent.repo_path, canonical_repo) {
+                return Err("parent session is ended or belongs to another repository".into());
+            }
+            // Prevent cycles and excessive depth.
+            let mut depth = 1usize;
+            let mut cursor = parent.parent_session_id.clone();
+            let mut seen = BTreeSet::new();
+            while let Some(key) = cursor {
+                if key == session_id {
+                    return Err("granting would create a parent/child cycle".into());
+                }
+                if !seen.insert(key.clone()) || depth >= MAX_ORCHESTRATE_DEPTH {
+                    return Err(format!(
+                        "child terminal nesting depth limit ({MAX_ORCHESTRATE_DEPTH}) reached"
+                    ));
+                }
+                depth += 1;
+                cursor = inner
+                    .sessions
+                    .get(&key)
+                    .and_then(|r| r.parent_session_id.clone());
+            }
+            let active_children = inner
+                .sessions
+                .values()
+                .filter(|r| {
+                    !r.ended
+                        && r.parent_session_id.as_deref() == Some(parent_session_id)
+                        && !r.parent_session_id.as_deref().is_some_and(owner_is_dead)
+                })
+                .count();
+            if active_children >= MAX_CHILDREN_PER_PARENT {
+                return Err(format!(
+                    "parent session already has {active_children} active children (limit {MAX_CHILDREN_PER_PARENT})"
+                ));
+            }
+            if let Some(ref name) = clean_alias {
+                let clash = inner.sessions.iter().any(|(cid, r)| {
+                    cid != session_id
+                        && !r.ended
+                        && r.parent_session_id.as_deref() == Some(parent_session_id)
+                        && r.name.as_deref() == Some(name.as_str())
+                });
+                if clash {
+                    return Err(format!(
+                        "child name '{name}' is already in use under parent session"
+                    ));
+                }
+            }
+            let Some(rec) = inner.sessions.get_mut(session_id) else {
+                return Err(format!("target session '{session_id}' not found"));
+            };
+            if rec.ended || !same_repo_family(&rec.repo_path, canonical_repo) {
+                return Err("target session is ended or belongs to another repository".into());
+            }
+            rec.parent_session_id = Some(parent_session_id.to_owned());
+            if let Some(name) = clean_alias {
+                rec.name = Some(name);
+            }
+            if rec.parser.is_none() {
+                let size = bounded_pty_size(rec.rows, rec.cols);
+                rec.parser = Some(vt100::Parser::new(
+                    nz_u16(size.rows),
+                    nz_u16(size.cols),
+                    PARSER_SCROLLBACK_ROWS,
+                ));
+                rec.host_scanner = Some(host_scanner());
+                rec.blocks = Some(CommandBlockRecorder::default());
+                rec.needs_transcript_refresh = true;
+                self.feed.register(session_id);
+                track_screen = true;
+            }
+        }
+        if track_screen {
+            self.ensure_worker();
+        }
+        self.changed.notify_all();
+        Ok(())
+    }
+
     /// A hook reported the agent working again in `session_id`: a dialog read
-    /// off its screen is no longer open.
+    /// off its screen is no longer open. Live hook traffic reaches
+    /// [`Self::clear_prompt`] through [`Self::note_hook_lifecycle`]'s
+    /// `prompt_submitted` arm; this names the banner-resolving form for tests.
+    #[cfg(test)]
     pub(crate) fn note_hook_resolution(&self, session_id: &str) {
         self.clear_prompt(session_id, true);
     }
@@ -1478,11 +1963,25 @@ pub struct AgentLaunchOptions {
     /// `claude` and `agy` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<String>,
+    /// Canonical native conversation UUID to resume (`claude --resume <uuid>`
+    /// or `agy --conversation <uuid>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_conversation_id: Option<String>,
+    /// Waylode session ledger row id whose bound native conversation UUID
+    /// should be resumed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_row_id: Option<String>,
 }
 
 /// Wire request carried inside `desktop::instance::Request::TerminalOrchestrate`.
+///
+/// `Spawn` carries every launch option inline, which is what makes the enum
+/// large. The value is built once per request and moved, never stored in bulk,
+/// and boxing a variant of an internally tagged enum would change the call
+/// sites of every constructor and every match arm for no saving.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum OrchestrateCall {
     Spawn {
         repo_path: String,
@@ -1510,6 +2009,18 @@ pub enum OrchestrateCall {
         cols: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<AgentLaunchOptions>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        labels: Option<BTreeMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outlive_parent: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        isolate_worktree: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree_branch: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pool_id: Option<String>,
     },
     Exec {
         repo_path: String,
@@ -1561,6 +2072,8 @@ pub enum OrchestrateCall {
         external_caller_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_repo_shells: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
     },
     Wait {
         repo_path: String,
@@ -1570,7 +2083,16 @@ pub enum OrchestrateCall {
         caller_token: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         external_caller_id: Option<String>,
-        child_session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child_session_ids: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wait_for_ready: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiesce_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1607,9 +2129,18 @@ pub enum OrchestrateCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         external_caller_id: Option<String>,
         child_session_id: String,
+        #[serde(default)]
         input: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         append_newline: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        submit: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        if_idle: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_raw_multiline: Option<bool>,
     },
     Close {
         repo_path: String,
@@ -1621,6 +2152,168 @@ pub enum OrchestrateCall {
         external_caller_id: Option<String>,
         child_session_id: String,
     },
+    AdoptPool {
+        repo_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caller_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        external_caller_id: Option<String>,
+        pool_id: String,
+        pool_token: String,
+    },
+}
+
+pub(crate) fn is_valid_child_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_CHILD_NAME_BYTES
+        && name != "all"
+        && !is_session_id(name)
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+fn validate_labels(labels: &BTreeMap<String, String>) -> Result<(), String> {
+    if labels.len() > MAX_CHILD_LABELS {
+        return Err(format!(
+            "orchestrate labels exceed limit ({MAX_CHILD_LABELS})"
+        ));
+    }
+    for (k, v) in labels {
+        let kt = k.trim();
+        if kt.is_empty() || kt.len() > MAX_CHILD_LABEL_KEY_BYTES || k.chars().any(char::is_control)
+        {
+            return Err("orchestrate label key is empty, too long, or has control chars".into());
+        }
+        if v.len() > MAX_CHILD_LABEL_VAL_BYTES || v.chars().any(char::is_control) {
+            return Err("orchestrate label value is too long or has control chars".into());
+        }
+    }
+    Ok(())
+}
+
+fn validate_pool_id(pool_id: &str) -> Result<(), String> {
+    if pool_id.is_empty()
+        || pool_id.len() > MAX_CHILD_NAME_BYTES
+        || !pool_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err("orchestrate pool_id must be 1..=64 chars of [A-Za-z0-9_-]".into());
+    }
+    Ok(())
+}
+
+fn validate_pool_token(pool_token: &str) -> Result<(), String> {
+    if pool_token.len() < 16 || pool_token.len() > 128 || pool_token.chars().any(char::is_control) {
+        return Err("orchestrate pool_token is invalid".into());
+    }
+    Ok(())
+}
+
+fn validate_worktree_branch(branch: &str) -> Result<(), String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 120
+        || trimmed.contains("..")
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.starts_with('-')
+    {
+        return Err("orchestrate worktree_branch is invalid".into());
+    }
+    Ok(())
+}
+
+fn send_key_bytes(key: &str) -> Result<&'static [u8], String> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "ctrl+c" | "ctrl-c" => Ok(b"\x03"),
+        "ctrl+d" | "ctrl-d" => Ok(b"\x04"),
+        "enter" | "return" => Ok(b"\r"),
+        "escape" | "esc" => Ok(b"\x1b"),
+        "tab" => Ok(b"\t"),
+        "shift+tab" | "shift-tab" | "backtab" => Ok(b"\x1b[Z"),
+        "up" => Ok(b"\x1b[A"),
+        "down" => Ok(b"\x1b[B"),
+        "right" => Ok(b"\x1b[C"),
+        "left" => Ok(b"\x1b[D"),
+        other => Err(format!(
+            "unsupported key {other:?}; expected one of ctrl+c, ctrl+d, enter, escape, tab, shift+tab, up, down, left, right"
+        )),
+    }
+}
+
+fn resolve_child_target(
+    inner: &RegistryInner,
+    caller_key: &str,
+    target: &str,
+    canonical_repo: &str,
+) -> Result<String, String> {
+    if is_session_id(target) {
+        return Ok(target.to_owned());
+    }
+    let mut active_matches: Vec<&str> = Vec::new();
+    let mut ended_matches: Vec<&str> = Vec::new();
+    for (cid, rec) in &inner.sessions {
+        if rec.parent_session_id.as_deref() == Some(caller_key)
+            && same_repo_family(&rec.repo_path, canonical_repo)
+            && rec.name.as_deref() == Some(target)
+        {
+            if rec.ended {
+                ended_matches.push(cid.as_str());
+            } else {
+                active_matches.push(cid.as_str());
+            }
+        }
+    }
+    if active_matches.len() == 1 {
+        return Ok(active_matches[0].to_owned());
+    }
+    if active_matches.len() > 1 {
+        return Err(format!(
+            "ambiguous child alias '{target}'; pass explicit child_session_id"
+        ));
+    }
+    if ended_matches.len() == 1 {
+        return Ok(ended_matches[0].to_owned());
+    }
+    if ended_matches.len() > 1 {
+        return Err(format!(
+            "ambiguous ended child alias '{target}'; pass explicit child_session_id"
+        ));
+    }
+    Err(LINEAGE_REFUSAL.to_string())
+}
+
+pub(crate) fn close_children_on_parent_exit(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    parent_session_id: &str,
+    child_ids: &[String],
+) {
+    for child_id in child_ids {
+        let info = {
+            let inner = state.orchestration.lock();
+            inner.sessions.get(child_id).and_then(|rec| {
+                (!rec.ended
+                    && !rec.outlive_parent
+                    && rec.parent_session_id.as_deref() == Some(parent_session_id))
+                .then(|| rec.repo_path.clone())
+            })
+        };
+        if let Some(repo_path) = info {
+            let _ = close_child_internal(
+                state,
+                ui,
+                parent_session_id,
+                child_id,
+                &repo_path,
+                KillOrigin::StopChildren,
+            );
+        }
+    }
 }
 
 impl OrchestrateCall {
@@ -1698,6 +2391,11 @@ impl OrchestrateCall {
                 command,
                 prompt,
                 title,
+                agent,
+                name,
+                labels,
+                worktree_branch,
+                pool_id,
                 ..
             } => {
                 check_common(
@@ -1733,6 +2431,30 @@ impl OrchestrateCall {
                     if t.len() > MAX_CHILD_TITLE_BYTES || t.chars().any(char::is_control) {
                         return Err(
                             "orchestrate title exceeds 120 bytes or has control chars".into()
+                        );
+                    }
+                }
+                if let Some(n) = name {
+                    if !is_valid_child_name(n.trim()) {
+                        return Err(format!(
+                            "orchestrate name '{n}' is invalid; expected 1..={MAX_CHILD_NAME_BYTES} chars of [A-Za-z0-9_-] and not 'all' or a session id"
+                        ));
+                    }
+                }
+                if let Some(lmap) = labels {
+                    validate_labels(lmap)?;
+                }
+                if let Some(branch) = worktree_branch {
+                    validate_worktree_branch(branch)?;
+                }
+                if let Some(pid) = pool_id {
+                    validate_pool_id(pid)?;
+                }
+                if let Some(opts) = agent {
+                    if opts.resume_conversation_id.is_some() && opts.resume_row_id.is_some() {
+                        return Err(
+                            "specify at most one of agent.resume_conversation_id or agent.resume_row_id"
+                                .into(),
                         );
                     }
                 }
@@ -1851,6 +2573,9 @@ impl OrchestrateCall {
                 caller_token,
                 external_caller_id,
                 child_session_id,
+                child_session_ids,
+                mode,
+                quiesce_ms,
                 timeout_ms,
                 pattern,
                 ..
@@ -1861,7 +2586,39 @@ impl OrchestrateCall {
                     caller_token.as_deref(),
                     external_caller_id.as_deref(),
                 )?;
-                check_child(child_session_id)?;
+                match (child_session_id.as_deref(), child_session_ids.as_deref()) {
+                    (Some(cid), None) => check_child(cid)?,
+                    (None, Some(cids)) => {
+                        if cids.is_empty() || cids.len() > MAX_FANIN_CHILDREN {
+                            return Err(format!(
+                                "orchestrate child_session_ids must contain 1..={MAX_FANIN_CHILDREN} entries"
+                            ));
+                        }
+                        for cid in cids {
+                            check_child(cid)?;
+                        }
+                    }
+                    (Some(_), Some(_)) => {
+                        return Err(
+                            "specify either child_session_id or child_session_ids, not both".into(),
+                        );
+                    }
+                    (None, None) => {
+                        return Err("wait requires child_session_id or child_session_ids".into());
+                    }
+                }
+                if let Some(m) = mode {
+                    if !matches!(m.as_str(), "any" | "all" | "ready") {
+                        return Err(format!(
+                            "unsupported wait mode {m:?}; expected 'any', 'all', or 'ready'"
+                        ));
+                    }
+                }
+                if quiesce_ms.is_some_and(|ms| ms > MAX_QUIESCE_MS) {
+                    return Err(format!(
+                        "orchestrate quiesce_ms must be in 0..={MAX_QUIESCE_MS}"
+                    ));
+                }
                 if timeout_ms.is_some_and(|ms| ms == 0 || ms > MAX_WAIT_TIMEOUT_MS) {
                     return Err(format!(
                         "orchestrate timeout_ms must be in 1..={MAX_WAIT_TIMEOUT_MS}"
@@ -1912,6 +2669,7 @@ impl OrchestrateCall {
                 external_caller_id,
                 child_session_id,
                 input,
+                key,
                 ..
             } => {
                 check_common(
@@ -1921,7 +2679,12 @@ impl OrchestrateCall {
                     external_caller_id.as_deref(),
                 )?;
                 check_child(child_session_id)?;
-                if input.is_empty() || input.len() > MAX_SEND_BYTES {
+                if let Some(k) = key {
+                    let _ = send_key_bytes(k)?;
+                    if !input.is_empty() {
+                        return Err("send accepts either input or key, not both".into());
+                    }
+                } else if input.is_empty() || input.len() > MAX_SEND_BYTES {
                     return Err("orchestrate input is empty or exceeds 16 KiB".into());
                 }
                 Ok(())
@@ -1941,6 +2704,23 @@ impl OrchestrateCall {
                 )?;
                 check_child(child_session_id)
             }
+            Self::AdoptPool {
+                repo_path,
+                caller_session_id,
+                caller_token,
+                external_caller_id,
+                pool_id,
+                pool_token,
+            } => {
+                check_common(
+                    repo_path,
+                    caller_session_id.as_deref(),
+                    caller_token.as_deref(),
+                    external_caller_id.as_deref(),
+                )?;
+                validate_pool_id(pool_id)?;
+                validate_pool_token(pool_token)
+            }
         }
     }
 }
@@ -1951,18 +2731,31 @@ fn validate_child_input_bytes(input: &str) -> Result<(), String> {
             "child terminal input must be 1..={MAX_SEND_BYTES} bytes"
         ));
     }
-    for byte in input.bytes() {
-        match byte {
-            0x00 => return Err("NUL bytes are not permitted in child terminal input".into()),
-            0x1b => {
-                return Err(
-                    "ANSI/OSC escape bytes (0x1b) are not permitted in child terminal input".into(),
-                )
-            }
-            0x1a => {
-                return Err("Ctrl+Z suspend (0x1a) is not permitted in child terminal input".into())
-            }
-            _ => {}
+    if input == "\x03" {
+        return Ok(());
+    }
+    for ch in input.chars() {
+        let code = ch as u32;
+        if code == 0x00 {
+            return Err("NUL bytes are not permitted in child terminal input".into());
+        }
+        if code == 0x1b {
+            return Err(
+                "ANSI/OSC escape bytes (0x1b) are not permitted in child terminal input".into(),
+            );
+        }
+        if code == 0x1a {
+            return Err("Ctrl+Z suspend (0x1a) is not permitted in child terminal input".into());
+        }
+        if (code < 0x20 && !matches!(code, 0x09 | 0x0a | 0x0d)) || code == 0x7f {
+            return Err(format!(
+                "control byte (0x{code:02x}) is not permitted in child terminal input"
+            ));
+        }
+        if (0x80..=0x9f).contains(&code) {
+            return Err(format!(
+                "C1 control character (U+{code:04X}) is not permitted in child terminal input"
+            ));
         }
     }
     Ok(())
@@ -1998,6 +2791,84 @@ fn canonical_trusted_repo(repo_path: &str) -> Result<std::path::PathBuf, String>
     crate::repository_trust::require(Path::new(repo_path)).map_err(|e| e.into_message())?;
     let validated = validate_repo(repo_path).map_err(|e| e.into_message())?;
     Ok(std::fs::canonicalize(&validated).unwrap_or(validated))
+}
+
+/// Returns `true` when two checkout paths are identical or belong to the same
+/// Git repository family (identical canonical `git-common-dir`).
+fn same_repo_family(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let common = |p: &str| {
+        crate::engine::git_cli::resolve_git_common_dir(Path::new(p))
+            .ok()
+            .map(|c| std::fs::canonicalize(&c).unwrap_or(c))
+    };
+    match (common(a), common(b)) {
+        (Some(ca), Some(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Resolves a requested child `cwd` against `repo_buf` OR any registered git
+/// worktree belonging to the same repository family (including `layout: "sibling"`
+/// worktrees outside `repo_buf`). Returns `(worktree_root, optional_rel_subpath, resolved_cwd)`.
+fn resolve_repo_family_cwd(
+    repo_buf: &Path,
+    requested: &str,
+) -> Result<(std::path::PathBuf, Option<String>, std::path::PathBuf), String> {
+    if let Ok(resolved) = sandbox_join_canonical(repo_buf, requested) {
+        if resolved.is_dir() {
+            let rel = resolved
+                .strip_prefix(repo_buf)
+                .ok()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| p.to_string_lossy().into_owned());
+            return Ok((repo_buf.to_path_buf(), rel, resolved));
+        }
+    }
+    let raw = Path::new(requested);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        repo_buf.join(raw)
+    };
+    let canonical = std::fs::canonicalize(&candidate).map_err(|_| {
+        "requested child cwd is not an existing directory inside repo_path or a registered worktree of this repository".to_string()
+    })?;
+    if !canonical.is_dir() {
+        return Err(
+            "requested child cwd is not an existing directory inside repo_path or a registered worktree of this repository"
+                .into(),
+        );
+    }
+    let repo_common = crate::engine::git_cli::resolve_git_common_dir(repo_buf)
+        .ok()
+        .map(|c| std::fs::canonicalize(&c).unwrap_or(c));
+    let repo_str = repo_buf.to_string_lossy();
+    if let Ok(worktrees) = crate::engine::worktree::list_worktrees_lite(&repo_str) {
+        for wt in worktrees {
+            let wt_canon = std::fs::canonicalize(Path::new(&wt.path))
+                .unwrap_or_else(|_| std::path::PathBuf::from(&wt.path));
+            if canonical == wt_canon || canonical.starts_with(&wt_canon) {
+                let wt_common = crate::engine::git_cli::resolve_git_common_dir(&wt_canon)
+                    .ok()
+                    .map(|c| std::fs::canonicalize(&c).unwrap_or(c));
+                if repo_common.is_some() && wt_common == repo_common {
+                    let rel = canonical
+                        .strip_prefix(&wt_canon)
+                        .ok()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.to_string_lossy().into_owned());
+                    return Ok((wt_canon, rel, canonical));
+                }
+            }
+        }
+    }
+    Err(
+        "requested child cwd escapes repo_path and does not target a registered git worktree of this repository"
+            .into(),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -2037,7 +2908,7 @@ fn authorize_caller(
         let Some(record) = inner.sessions.get(sid) else {
             return Err(CREDENTIAL_REFUSAL.to_string());
         };
-        if record.ended || record.repo_path != canonical_repo {
+        if record.ended || !same_repo_family(&record.repo_path, canonical_repo) {
             return Err(CREDENTIAL_REFUSAL.to_string());
         }
         let Some(stored) = &record.token_hash else {
@@ -2070,7 +2941,8 @@ fn authorize_child<'a>(
     let Some(record) = inner.sessions.get(child_session_id) else {
         return Err(LINEAGE_REFUSAL.to_string());
     };
-    if record.parent_session_id.as_deref() != Some(caller_key) || record.repo_path != canonical_repo
+    if record.parent_session_id.as_deref() != Some(caller_key)
+        || !same_repo_family(&record.repo_path, canonical_repo)
     {
         return Err(LINEAGE_REFUSAL.to_string());
     }
@@ -2090,7 +2962,7 @@ fn authorize_readable_session<'a>(
     let Some(record) = inner.sessions.get(target_session_id) else {
         return Err(LINEAGE_REFUSAL.to_string());
     };
-    if record.repo_path != canonical_repo {
+    if !same_repo_family(&record.repo_path, canonical_repo) {
         return Err(LINEAGE_REFUSAL.to_string());
     }
     if record.parent_session_id.as_deref() == Some(caller_key) {
@@ -2166,6 +3038,7 @@ fn build_agent_child_args(
     launcher: &str,
     prompt: Option<&str>,
     options: &AgentLaunchOptions,
+    resolved_resume_id: Option<&str>,
     repo_root: &Path,
 ) -> Result<Option<Vec<String>>, String> {
     // The mode is validated against the shared table here, and `bypass` is not
@@ -2205,6 +3078,11 @@ fn build_agent_child_args(
         Some(relative) => settings_flags(launcher, relative, repo_root)?,
         None => Vec::new(),
     };
+    if let Some(resume_id) = resolved_resume_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let resume_flags =
+            crate::workbench::terminal_command::resume(launcher, resume_id, repo_root)?;
+        leading.extend(resume_flags);
+    }
     let prompt_args = match prompt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(text) => {
             match launcher {
@@ -2281,6 +3159,17 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
             merged.agent_prompt = local_tel.agent_prompt.clone();
             merged.last_prompt_event_seq = local_tel.last_prompt_event_seq;
             merged.ended = local_tel.ended || merged.ended;
+            merged.boot_ready = local_tel.boot_ready || merged.boot_ready;
+            merged.last_output_ms = merged.last_output_ms.max(local_tel.last_output_ms);
+            if local_tel.last_herdr_event_seq > merged.last_herdr_event_seq {
+                merged.herdr_status = local_tel.herdr_status.clone();
+                merged.last_herdr_event_seq = local_tel.last_herdr_event_seq;
+                merged.event_seq = merged.event_seq.max(local_tel.event_seq);
+            }
+            if local_tel.event_seq > merged.event_seq || local_tel.bracketed_paste_mode {
+                merged.bracketed_paste_mode =
+                    local_tel.bracketed_paste_mode || merged.bracketed_paste_mode;
+            }
             if merged != *local_tel {
                 *local_tel = merged;
                 cvar.notify_all();
@@ -2288,7 +3177,15 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
         }
     }
     if host.is_attached(child_session_id) && seen_bytes > 0 {
-        return;
+        let needs_refresh = state
+            .orchestration
+            .lock()
+            .sessions
+            .get(child_session_id)
+            .is_some_and(|rec| rec.needs_transcript_refresh);
+        if !needs_refresh {
+            return;
+        }
     }
     if let Ok(crate::terminal::TranscriptRead::Found(tail)) = host.transcript(
         child_session_id,
@@ -2302,11 +3199,16 @@ fn refresh_detached_host_screen(state: &TerminalSessions, child_session_id: &str
             tail.retained
         };
         if stream_pos <= seen_bytes && (seen_bytes > 0 || tail.bytes == 0) && tail.live {
+            let mut inner = state.orchestration.lock();
+            if let Some(rec) = inner.sessions.get_mut(child_session_id) {
+                rec.needs_transcript_refresh = false;
+            }
             return;
         }
         if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(&tail.data_b64) {
             let mut inner = state.orchestration.lock();
             if let Some(rec) = inner.sessions.get_mut(child_session_id) {
+                rec.needs_transcript_refresh = false;
                 let current_seen = rec.observed_bytes;
                 if !raw.is_empty() && stream_pos >= current_seen {
                     let delta = stream_pos - current_seen;
@@ -2512,6 +3414,12 @@ struct SpawnParams {
     split: Option<bool>,
     rows: Option<u16>,
     cols: Option<u16>,
+    name: Option<String>,
+    labels: Option<BTreeMap<String, String>>,
+    outlive_parent: Option<bool>,
+    isolate_worktree: Option<bool>,
+    worktree_branch: Option<String>,
+    pool_id: Option<String>,
 }
 
 struct SpawnResult {
@@ -2522,6 +3430,15 @@ struct SpawnResult {
     split: bool,
     gate_checked: bool,
     gate_notice: Option<String>,
+    name: Option<String>,
+    labels: BTreeMap<String, String>,
+    outlive_parent: bool,
+    pool_id: Option<String>,
+    pool_token: Option<String>,
+    ledger_row_id: Option<String>,
+    provider_session_id: Option<String>,
+    load_warning: Option<String>,
+    shared_cwd_warning: Option<String>,
 }
 
 fn spawn_child_internal(
@@ -2552,6 +3469,42 @@ fn spawn_child_internal(
                     !dead
                 })
         };
+        let nesting_depth = {
+            let mut depth = 0usize;
+            let mut cursor = Some(caller.parent_key().to_owned());
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = cursor {
+                if !seen.insert(key.clone()) || depth >= MAX_ORCHESTRATE_DEPTH {
+                    break;
+                }
+                if let Some(parent) = inner
+                    .sessions
+                    .get(&key)
+                    .and_then(|rec| rec.parent_session_id.clone())
+                {
+                    depth += 1;
+                    cursor = Some(parent);
+                } else {
+                    break;
+                }
+            }
+            depth
+        };
+        if nesting_depth >= MAX_ORCHESTRATE_DEPTH {
+            return Err(format!(
+                "child terminal nesting depth limit ({MAX_ORCHESTRATE_DEPTH}) reached; cannot spawn nested grandchild sessions"
+            ));
+        }
+        let active_total_children = inner
+            .sessions
+            .values()
+            .filter(|rec| rec.parent_session_id.is_some() && counts_toward_caps(rec))
+            .count();
+        if active_total_children >= MAX_TOTAL_ORCHESTRATED_CHILDREN {
+            return Err(format!(
+                "orchestrated terminal children already reached global limit ({active_total_children}/{MAX_TOTAL_ORCHESTRATED_CHILDREN}); close an existing child before spawning another"
+            ));
+        }
         let active_children = inner
             .sessions
             .values()
@@ -2595,20 +3548,124 @@ fn spawn_child_internal(
         return Err(format!("unsupported child launcher '{launcher}'"));
     }
 
-    let start_dir = params
-        .cwd
+    let clean_name = params
+        .name
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let resolved_cwd = match &start_dir {
-        Some(sub) => sandbox_join_canonical(repo_buf, sub)?,
-        None => repo_buf.to_path_buf(),
+    if let Some(ref name) = clean_name {
+        let inner = state.orchestration.lock();
+        let conflict = inner.sessions.values().any(|rec| {
+            !rec.ended
+                && rec.parent_session_id.as_deref() == Some(caller.parent_key())
+                && rec.name.as_deref() == Some(name.as_str())
+        });
+        if conflict {
+            return Err(format!(
+                "child terminal name '{name}' is already in use by an active child"
+            ));
+        }
+    }
+
+    let labels = params.labels.unwrap_or_default();
+    let outlive_parent = params.outlive_parent.unwrap_or(false);
+    let clean_pool_id = params
+        .pool_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let (pool_token_hash, minted_pool_token) = if let Some(ref pid) = clean_pool_id {
+        let mut inner = state.orchestration.lock();
+        let key = (canonical_repo.to_owned(), pid.clone());
+        if let Some(existing_hash) = inner.pool_hashes.get(&key) {
+            (Some(*existing_hash), None)
+        } else {
+            let raw = mint_session_token()?;
+            let digest = hash_token(&raw)?;
+            inner.pool_hashes.insert(key, digest);
+            (Some(digest), Some(raw))
+        }
+    } else {
+        (None, None)
+    };
+
+    let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
+    let base_wt_buf = if want_isolate {
+        let branch = match params
+            .worktree_branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(b) => b.to_owned(),
+            None => {
+                let prefix = clean_name.as_deref().unwrap_or(launcher.as_str());
+                let suffix: String = mint_session_token()
+                    .unwrap_or_else(|_| format!("{:x}", clock_ms()))
+                    .trim_start_matches(SESSION_TOKEN_PREFIX)
+                    .chars()
+                    .take(6)
+                    .collect();
+                format!("agent/{prefix}-{suffix}")
+            }
+        };
+        let wt_path = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
+            canonical_repo,
+            &branch,
+            crate::engine::worktree::WorktreeLayout::Lane,
+        )
+        .map_err(|e| e.into_message())?;
+        if !wt_path.exists() {
+            let wt_str = wt_path.to_string_lossy().into_owned();
+            crate::engine::worktree::add_worktree(
+                canonical_repo,
+                &wt_str,
+                Some(&branch),
+                None,
+                false,
+            )
+            .map_err(|e| e.into_message())?;
+        }
+        std::fs::canonicalize(&wt_path).unwrap_or(wt_path)
+    } else {
+        repo_buf.to_path_buf()
+    };
+
+    let requested_cwd = params
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (target_wt_root, start_dir, resolved_cwd) = match requested_cwd {
+        Some(sub) => resolve_repo_family_cwd(&base_wt_buf, sub)?,
+        None => (base_wt_buf.clone(), None, base_wt_buf),
     };
     if !resolved_cwd.is_dir() {
         return Err("requested child cwd is not an existing directory inside repo_path".into());
     }
     let resolved_cwd_str = resolved_cwd.to_string_lossy().into_owned();
+    let spawn_repo_str = target_wt_root.to_string_lossy().into_owned();
+
+    let shared_cwd_warning = if !want_isolate && launcher != "shell" {
+        let inner = state.orchestration.lock();
+        let peers: Vec<&str> = inner
+            .sessions
+            .iter()
+            .filter(|(_, rec)| !rec.ended && rec.cwd == resolved_cwd_str && rec.launcher != "shell")
+            .map(|(sid, _)| sid.as_str())
+            .collect();
+        (!peers.is_empty()).then(|| {
+            format!(
+                "another active session ({}) shares cwd {}; pass isolate_worktree: true to isolate edits",
+                peers.join(", "),
+                resolved_cwd_str
+            )
+        })
+    } else {
+        None
+    };
 
     let (program, args, initial_shell_cmd, gate_checked, gate_notice) = if launcher == "shell" {
         if params.prompt.is_some() {
@@ -2633,11 +3690,32 @@ fn spawn_child_internal(
                 "command applies only to shell launcher; pass prompt for agent launchers".into(),
             );
         }
+        let agent_opts = params.agent.clone().unwrap_or_default();
+        let resolved_resume_id = if let Some(cid) = agent_opts.resume_conversation_id.as_deref() {
+            Some(cid.trim().to_owned())
+        } else if let Some(row_id) = agent_opts.resume_row_id.as_deref() {
+            let reopen = state.session_ledger.check_reopen(row_id.trim())?;
+            if !same_repo_family(&reopen.offer.repo_path, canonical_repo) {
+                return Err("resume_row_id belongs to another repository".into());
+            }
+            if reopen.offer.launcher != launcher {
+                return Err(format!(
+                    "resume_row_id launcher '{}' does not match '{launcher}'",
+                    reopen.offer.launcher
+                ));
+            }
+            Some(reopen.offer.native_id.ok_or_else(|| {
+                format!("session ledger row '{row_id}' has no bound conversation_id")
+            })?)
+        } else {
+            None
+        };
         let agent_args = build_agent_child_args(
             &launcher,
             params.prompt.as_deref(),
-            &params.agent.clone().unwrap_or_default(),
-            repo_buf,
+            &agent_opts,
+            resolved_resume_id.as_deref(),
+            &target_wt_root,
         )?;
         (Some(launcher.clone()), agent_args, None, true, None)
     };
@@ -2654,7 +3732,7 @@ fn spawn_child_internal(
     let spawned = spawn_at(
         state,
         Place::Repo {
-            repo_path: canonical_repo.to_owned(),
+            repo_path: spawn_repo_str,
             start_dir,
         },
         pty_rows,
@@ -2669,6 +3747,11 @@ fn spawn_child_internal(
             parent_session_id: caller.parent_key().to_owned(),
             launcher: launcher.clone(),
             title: clean_title.clone(),
+            name: clean_name.clone(),
+            labels: labels.clone(),
+            outlive_parent,
+            pool_id: clean_pool_id.clone(),
+            pool_token_hash,
         }),
     )
     .map_err(|e| e.into_message())?;
@@ -2693,8 +3776,19 @@ fn spawn_child_internal(
         shell: spawned.shell.clone(),
         launcher: launcher.clone(),
         title: clean_title,
+        name: clean_name.clone(),
+        labels: labels.clone(),
         split: want_split,
     });
+
+    let ledger_row_id = state.session_ledger.row_id_for_terminal(&spawned.id);
+    let provider_session_id = state
+        .orchestration
+        .lock()
+        .sessions
+        .get(&spawned.id)
+        .and_then(|rec| rec.provider_session_id.clone());
+    let load_warning = crate::engine::process::load_warning();
 
     Ok(SpawnResult {
         canonical_repo: canonical_repo.to_owned(),
@@ -2704,9 +3798,19 @@ fn spawn_child_internal(
         split: want_split,
         gate_checked,
         gate_notice,
+        name: clean_name,
+        labels,
+        outlive_parent,
+        pool_id: clean_pool_id,
+        pool_token: minted_pool_token,
+        ledger_row_id,
+        provider_session_id,
+        load_warning,
+        shared_cwd_warning,
     })
 }
 
+#[derive(Debug)]
 struct WaitOutcome {
     matched: bool,
     timed_out: bool,
@@ -2718,8 +3822,198 @@ struct WaitOutcome {
     last_exit_code: Option<i32>,
     herdr_status: Option<String>,
     dev_server_url: Option<String>,
+    boot_ready: bool,
     /// The dialog the child is blocked on, when one is open.
     agent_prompt: Option<crate::terminal::AgentPrompt>,
+}
+
+fn check_read_cancelled() -> Result<(), String> {
+    if crate::engine::process::read_cancel::current().is_some_and(|flag| flag.is_cancelled()) {
+        return Err(crate::engine::process::read_cancel::CANCELLED_MESSAGE.into());
+    }
+    Ok(())
+}
+
+/// One evaluation of a child wait: the outcome if it resolved, the telemetry
+/// it read, whether the child ended, its exit code, and a herdr detail.
+type ChildWaitStep = (
+    Option<WaitOutcome>,
+    crate::terminal::SessionTelemetry,
+    bool,
+    Option<i32>,
+    Option<String>,
+);
+
+#[allow(clippy::too_many_arguments)]
+fn eval_child_wait_once(
+    state: &TerminalSessions,
+    caller_key: &str,
+    child_session_id: &str,
+    canonical_repo: &str,
+    pattern: Option<&str>,
+    wait_idle: bool,
+    wait_ready: bool,
+    quiesce_ms: u64,
+    effective_since: u64,
+    required_exec_tag: Option<&str>,
+    allow_repo_shells: bool,
+    behind: bool,
+    last_port_probe: &mut Option<Instant>,
+) -> Result<ChildWaitStep, String> {
+    if required_exec_tag.is_none()
+        && wait_idle
+        && last_port_probe.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+    {
+        *last_port_probe = Some(Instant::now());
+        let needs_port = {
+            let inner = state.orchestration.lock();
+            inner.sessions.get(child_session_id).is_some_and(|rec| {
+                !rec.ended
+                    && rec
+                        .telemetry
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .dev_server_url
+                        .is_none()
+            })
+        };
+        if needs_port {
+            if let Ok(ports) = crate::terminal::session_listening_ports(state, child_session_id) {
+                if let Some(&port) = ports.first() {
+                    let inner = state.orchestration.lock();
+                    if let Some(rec) = inner.sessions.get(child_session_id) {
+                        let mut guard = rec
+                            .telemetry
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if guard.dev_server_url.is_none() {
+                            guard.dev_server_url = Some(format!("http://localhost:{port}"));
+                            guard.event_seq = guard.event_seq.saturating_add(1);
+                            guard.last_dev_event_seq = guard.event_seq;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut inner = state.orchestration.lock();
+    let (rec, owned) = authorize_readable_session(
+        &inner,
+        caller_key,
+        child_session_id,
+        canonical_repo,
+        allow_repo_shells,
+    )?;
+    let tel = rec
+        .telemetry
+        .0
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let ended = rec.ended || tel.ended;
+    let exit_code = rec.exit_code.or(tel.last_exit_code);
+    let herdr = herdr_state_str(&tel.herdr_status);
+
+    let exit_known = ended && !behind;
+    let now_ms = clock_ms();
+    let mut matched_reason = if let Some(tag) = required_exec_tag {
+        if let Some(pat) = pattern {
+            let (screen, _, _, _) = render_redacted_screen(rec, MAX_READ_LINES);
+            if screen.contains(pat) {
+                Some("pattern")
+            } else if rec.blocks.as_ref().is_some_and(|b| b.has_tag(tag)) {
+                Some("command_finished")
+            } else if exit_known {
+                Some("ended")
+            } else {
+                None
+            }
+        } else if rec.blocks.as_ref().is_some_and(|b| b.has_tag(tag)) {
+            Some("command_finished")
+        } else if exit_known {
+            Some("ended")
+        } else {
+            None
+        }
+    } else if let Some(pat) = pattern {
+        let (screen, _, _, _) = render_redacted_screen(rec, MAX_READ_LINES);
+        if screen.contains(pat) {
+            Some("pattern")
+        } else if exit_known {
+            Some("ended")
+        } else {
+            None
+        }
+    } else if exit_known {
+        Some("ended")
+    } else if wait_ready {
+        let quiesced = if tel.last_output_ms > 0 {
+            now_ms.saturating_sub(tel.last_output_ms) >= quiesce_ms
+        } else {
+            quiesce_ms == 0
+        };
+        let ready = (tel.boot_ready && quiesced)
+            || (rec.observed_bytes > 0
+                && tel.last_output_ms > 0
+                && now_ms.saturating_sub(tel.last_output_ms) >= quiesce_ms);
+        if ready {
+            Some("ready")
+        } else {
+            None
+        }
+    } else if tel.last_herdr_event_seq > effective_since
+        && matches!(
+            herdr.as_deref(),
+            Some("done" | "idle" | "blocked" | "error")
+        )
+    {
+        Some("herdr_status")
+    } else if wait_idle && tel.last_command_event_seq > effective_since && !tel.command_running {
+        Some("command_finished")
+    } else if wait_idle && tel.last_dev_event_seq > effective_since && tel.dev_server_url.is_some()
+    {
+        Some("dev_server_ready")
+    } else {
+        None
+    };
+
+    if tel.agent_prompt.is_some() && matched_reason != Some("ended") {
+        matched_reason = Some("needs_input");
+    }
+
+    if let Some(reason) = matched_reason {
+        if owned {
+            if let Some(rec_mut) = inner.sessions.get_mut(child_session_id) {
+                rec_mut.baseline_event_seq = rec_mut.baseline_event_seq.max(tel.event_seq);
+            }
+        }
+        let matched = pattern.is_none_or(|_| reason == "pattern");
+        return Ok((
+            Some(WaitOutcome {
+                matched,
+                timed_out: false,
+                matched_reason: reason,
+                event_seq: tel.event_seq,
+                ended,
+                exit_code,
+                command_running: tel.command_running,
+                last_exit_code: tel.last_exit_code,
+                herdr_status: herdr.clone(),
+                dev_server_url: tel.dev_server_url.clone(),
+                boot_ready: tel.boot_ready,
+                agent_prompt: tel.agent_prompt.clone(),
+            }),
+            tel,
+            ended,
+            exit_code,
+            herdr,
+        ));
+    }
+
+    Ok((None, tel, ended, exit_code, herdr))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2735,7 +4029,40 @@ fn wait_child_internal(
     required_exec_tag: Option<&str>,
     allow_repo_shells: bool,
 ) -> Result<WaitOutcome, String> {
+    wait_child_internal_with_ready(
+        state,
+        caller_key,
+        child_session_id,
+        canonical_repo,
+        timeout_ms,
+        pattern,
+        wait_for_idle,
+        None,
+        None,
+        since_seq,
+        required_exec_tag,
+        allow_repo_shells,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_child_internal_with_ready(
+    state: &TerminalSessions,
+    caller_key: &str,
+    child_session_id: &str,
+    canonical_repo: &str,
+    timeout_ms: Option<u64>,
+    pattern: Option<&str>,
+    wait_for_idle: Option<bool>,
+    wait_for_ready: Option<bool>,
+    quiesce_ms: Option<u64>,
+    since_seq: Option<u64>,
+    required_exec_tag: Option<&str>,
+    allow_repo_shells: bool,
+) -> Result<WaitOutcome, String> {
     let wait_idle = wait_for_idle.unwrap_or(true);
+    let wait_ready = wait_for_ready.unwrap_or(false);
+    let eff_quiesce = quiesce_ms.unwrap_or(DEFAULT_QUIESCE_MS).min(MAX_QUIESCE_MS);
     let bounded_ms = timeout_ms
         .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
         .clamp(1, MAX_WAIT_TIMEOUT_MS);
@@ -2755,149 +4082,30 @@ fn wait_child_internal(
 
     let mut last_port_probe: Option<Instant> = None;
     loop {
+        check_read_cancelled()?;
         let wait_slice = deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_millis(50));
         let screen = settle_screen(state, child_session_id, wait_slice);
-        // A match on what the screen has is a match. Only the exit verdict waits
-        // for the screen to catch up: an exit seen before its last output is on
-        // the screen would end a pattern wait that output is about to satisfy.
         let behind = !screen.caught_up && Instant::now() < deadline;
 
-        if required_exec_tag.is_none()
-            && wait_idle
-            && last_port_probe.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
-        {
-            last_port_probe = Some(Instant::now());
-            let needs_port = {
-                let inner = state.orchestration.lock();
-                inner.sessions.get(child_session_id).is_some_and(|rec| {
-                    !rec.ended
-                        && rec
-                            .telemetry
-                            .0
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .dev_server_url
-                            .is_none()
-                })
-            };
-            if needs_port {
-                if let Ok(ports) = crate::terminal::session_listening_ports(state, child_session_id)
-                {
-                    if let Some(&port) = ports.first() {
-                        let inner = state.orchestration.lock();
-                        if let Some(rec) = inner.sessions.get(child_session_id) {
-                            let mut guard = rec
-                                .telemetry
-                                .0
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if guard.dev_server_url.is_none() {
-                                guard.dev_server_url = Some(format!("http://localhost:{port}"));
-                                guard.event_seq = guard.event_seq.saturating_add(1);
-                                guard.last_dev_event_seq = guard.event_seq;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut inner = state.orchestration.lock();
-        let (rec, owned) = authorize_readable_session(
-            &inner,
+        let (hit, tel, ended, exit_code, herdr) = eval_child_wait_once(
+            state,
             caller_key,
             child_session_id,
             canonical_repo,
+            pattern,
+            wait_idle,
+            wait_ready,
+            eff_quiesce,
+            effective_since,
+            required_exec_tag,
             allow_repo_shells,
+            behind,
+            &mut last_port_probe,
         )?;
-        let tel = rec
-            .telemetry
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        let ended = rec.ended || tel.ended;
-        let exit_code = rec.exit_code.or(tel.last_exit_code);
-        let herdr = herdr_state_str(&tel.herdr_status);
-
-        let exit_known = ended && !behind;
-        let mut matched_reason = if let Some(tag) = required_exec_tag {
-            if let Some(pat) = pattern {
-                let (screen, _, _, _) = render_redacted_screen(rec, MAX_READ_LINES);
-                if screen.contains(pat) {
-                    Some("pattern")
-                } else if rec.blocks.as_ref().is_some_and(|b| b.has_tag(tag)) {
-                    Some("command_finished")
-                } else if exit_known {
-                    Some("ended")
-                } else {
-                    None
-                }
-            } else if rec.blocks.as_ref().is_some_and(|b| b.has_tag(tag)) {
-                Some("command_finished")
-            } else if exit_known {
-                Some("ended")
-            } else {
-                None
-            }
-        } else if let Some(pat) = pattern {
-            let (screen, _, _, _) = render_redacted_screen(rec, MAX_READ_LINES);
-            if screen.contains(pat) {
-                Some("pattern")
-            } else if exit_known {
-                Some("ended")
-            } else {
-                None
-            }
-        } else if exit_known {
-            Some("ended")
-        } else if tel.last_herdr_event_seq > effective_since
-            && matches!(
-                herdr.as_deref(),
-                Some("done" | "idle" | "blocked" | "error")
-            )
-        {
-            Some("herdr_status")
-        } else if wait_idle && tel.last_command_event_seq > effective_since && !tel.command_running
-        {
-            Some("command_finished")
-        } else if wait_idle
-            && tel.last_dev_event_seq > effective_since
-            && tel.dev_server_url.is_some()
-        {
-            Some("dev_server_ready")
-        } else {
-            None
-        };
-        // A child blocked on a dialog is not progressing, whatever else its
-        // screen says: that outranks every reason but its exit. A dialog still
-        // open answers every wait, since it still holds.
-        if tel.agent_prompt.is_some() && matched_reason != Some("ended") {
-            matched_reason = Some("needs_input");
-        }
-
-        if let Some(reason) = matched_reason {
-            if owned {
-                if let Some(rec_mut) = inner.sessions.get_mut(child_session_id) {
-                    rec_mut.baseline_event_seq = rec_mut.baseline_event_seq.max(tel.event_seq);
-                }
-            }
-            let matched = pattern.is_none_or(|_| reason == "pattern");
-            return Ok(WaitOutcome {
-                matched,
-                timed_out: false,
-                matched_reason: reason,
-                event_seq: tel.event_seq,
-                ended,
-                exit_code,
-                command_running: tel.command_running,
-                last_exit_code: tel.last_exit_code,
-                herdr_status: herdr,
-                dev_server_url: tel.dev_server_url,
-                agent_prompt: tel.agent_prompt,
-            });
+        if let Some(outcome) = hit {
+            return Ok(outcome);
         }
 
         let now = Instant::now();
@@ -2913,11 +4121,184 @@ fn wait_child_internal(
                 last_exit_code: tel.last_exit_code,
                 herdr_status: herdr,
                 dev_server_url: tel.dev_server_url,
+                boot_ready: tel.boot_ready,
                 agent_prompt: tel.agent_prompt,
             });
         }
 
+        let inner = state.orchestration.lock();
         let idle_slice = (deadline - now).min(Duration::from_millis(50));
+        let _ = state
+            .orchestration
+            .changed
+            .wait_timeout(inner, idle_slice)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wait_children_fanin(
+    state: &TerminalSessions,
+    caller_key: &str,
+    child_ids: &[String],
+    canonical_repo: &str,
+    mode: &str,
+    timeout_ms: Option<u64>,
+    pattern: Option<&str>,
+    wait_for_idle: Option<bool>,
+    wait_for_ready: Option<bool>,
+    quiesce_ms: Option<u64>,
+    since_seq: Option<u64>,
+    allow_repo_shells: bool,
+) -> Result<Value, String> {
+    let wait_idle = wait_for_idle.unwrap_or(true);
+    let wait_ready = wait_for_ready.unwrap_or(false) || mode == "ready";
+    let eff_quiesce = quiesce_ms.unwrap_or(DEFAULT_QUIESCE_MS).min(MAX_QUIESCE_MS);
+    let wait_all = mode == "all" || mode == "ready";
+    let bounded_ms = timeout_ms
+        .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
+        .clamp(1, MAX_WAIT_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(bounded_ms);
+
+    let mut baselines: Vec<u64> = Vec::with_capacity(child_ids.len());
+    {
+        let inner = state.orchestration.lock();
+        for cid in child_ids {
+            let (rec, _) = authorize_readable_session(
+                &inner,
+                caller_key,
+                cid,
+                canonical_repo,
+                allow_repo_shells,
+            )?;
+            baselines.push(since_seq.unwrap_or(rec.baseline_event_seq));
+        }
+    }
+
+    let mut settled_map: Vec<Option<WaitOutcome>> = (0..child_ids.len()).map(|_| None).collect();
+    let mut last_probes: Vec<Option<Instant>> = vec![None; child_ids.len()];
+    let mut last_snapshots: Vec<(
+        crate::terminal::SessionTelemetry,
+        bool,
+        Option<i32>,
+        Option<String>,
+    )> = Vec::new();
+
+    loop {
+        check_read_cancelled()?;
+        last_snapshots.clear();
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(25));
+        for (idx, cid) in child_ids.iter().enumerate() {
+            if settled_map[idx].is_some() {
+                last_snapshots.push((
+                    crate::terminal::SessionTelemetry::default(),
+                    false,
+                    None,
+                    None,
+                ));
+                continue;
+            }
+            let screen = settle_screen(state, cid, slice);
+            let behind = !screen.caught_up && Instant::now() < deadline;
+            let (hit, tel, ended, exit_code, herdr) = eval_child_wait_once(
+                state,
+                caller_key,
+                cid,
+                canonical_repo,
+                pattern,
+                wait_idle,
+                wait_ready,
+                eff_quiesce,
+                baselines[idx],
+                None,
+                allow_repo_shells,
+                behind,
+                &mut last_probes[idx],
+            )?;
+            if let Some(outcome) = hit {
+                settled_map[idx] = Some(outcome);
+            }
+            last_snapshots.push((tel, ended, exit_code, herdr));
+        }
+
+        let any_done = settled_map.iter().any(Option::is_some);
+        let all_done = settled_map.iter().all(Option::is_some);
+        if (wait_all && all_done) || (!wait_all && any_done) || Instant::now() >= deadline {
+            let timed_out = if wait_all { !all_done } else { !any_done };
+            let mut results = Vec::with_capacity(child_ids.len());
+            let mut completed_ids = Vec::new();
+            let mut pending_ids = Vec::new();
+            for (idx, cid) in child_ids.iter().enumerate() {
+                let outcome = match settled_map[idx].take() {
+                    Some(o) => {
+                        completed_ids.push(cid.clone());
+                        o
+                    }
+                    None => {
+                        pending_ids.push(cid.clone());
+                        let (tel, ended, exit_code, herdr) = last_snapshots[idx].clone();
+                        WaitOutcome {
+                            matched: false,
+                            timed_out: true,
+                            matched_reason: "timeout",
+                            event_seq: tel.event_seq,
+                            ended,
+                            exit_code,
+                            command_running: tel.command_running,
+                            last_exit_code: tel.last_exit_code,
+                            herdr_status: herdr,
+                            dev_server_url: tel.dev_server_url,
+                            boot_ready: tel.boot_ready,
+                            agent_prompt: tel.agent_prompt,
+                        }
+                    }
+                };
+                results.push(json!({
+                    "child_session_id": cid,
+                    "matched": outcome.matched,
+                    "timed_out": outcome.timed_out,
+                    "matched_reason": outcome.matched_reason,
+                    "event_seq": outcome.event_seq,
+                    "ended": outcome.ended,
+                    "exit_code": outcome.exit_code,
+                    "command_running": outcome.command_running,
+                    "last_exit_code": outcome.last_exit_code,
+                    "herdr_status": outcome.herdr_status,
+                    "dev_server_url": outcome.dev_server_url,
+                    "boot_ready": outcome.boot_ready,
+                    "agent_prompt": outcome.agent_prompt,
+                    "screen": state.orchestration.screen_status(cid),
+                }));
+            }
+            let matched = !timed_out;
+            let matched_reason = if timed_out {
+                "timeout"
+            } else if wait_ready {
+                "ready"
+            } else if wait_all {
+                "all_matched"
+            } else {
+                "any_matched"
+            };
+            return Ok(json!({
+                "ok": true,
+                "mode": mode,
+                "matched": matched,
+                "timed_out": timed_out,
+                "matched_reason": matched_reason,
+                "completed_child_session_id": completed_ids.first().cloned(),
+                "completed_child_session_ids": completed_ids,
+                "pending_child_session_ids": pending_ids,
+                "results": results,
+            }));
+        }
+
+        let inner = state.orchestration.lock();
+        let idle_slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
         let _ = state
             .orchestration
             .changed
@@ -2969,6 +4350,175 @@ fn close_child_internal(
     Ok(already_ended)
 }
 
+/// Closes a terminal session in the same trusted Git repository family during
+/// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
+/// `waylode_session_teardown`). Never closes the caller itself, respects
+/// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
+/// non-child sessions unless `force_busy` is `true`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn close_repo_session(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    repo_path: &str,
+    target_session_id: &str,
+    caller_session_id: Option<&str>,
+    force_busy: bool,
+) -> Result<Value, String> {
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    if !is_session_id(target_session_id) {
+        return Err("target terminal session id is invalid".into());
+    }
+    if caller_session_id == Some(target_session_id) {
+        return Err("refusing to close the caller's own terminal session".into());
+    }
+    let (already_ended, is_busy, parent_key, session_repo) = {
+        let inner = state.orchestration.lock();
+        let Some(rec) = inner.sessions.get(target_session_id) else {
+            return Err("terminal session not found in this repository".into());
+        };
+        if !same_repo_family(&rec.repo_path, &canonical_repo) {
+            return Err("terminal session does not belong to this repository".into());
+        }
+        let tel = rec
+            .telemetry
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ended = rec.ended || tel.ended;
+        let owned =
+            caller_session_id.is_some() && rec.parent_session_id.as_deref() == caller_session_id;
+        let busy = !ended && !owned && tel.command_running;
+        (
+            ended,
+            busy,
+            rec.parent_session_id
+                .clone()
+                .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned()),
+            rec.repo_path.clone(),
+        )
+    };
+    if is_busy && !force_busy {
+        return Err(format!(
+            "terminal session {target_session_id} has a command currently running; pass force_busy: true to terminate it anyway"
+        ));
+    }
+    if !already_ended {
+        let actor = caller_session_id.unwrap_or("teardown");
+        match crate::terminal::kill_session_as(
+            state,
+            target_session_id,
+            KillOrigin::AgentClose,
+            Some(actor),
+        )? {
+            KillOutcome::Killed => {}
+            KillOutcome::SkippedProtected => {
+                return Err(crate::terminal::lifecycle::skipped_protected_message(
+                    target_session_id,
+                    KillOrigin::AgentClose,
+                ));
+            }
+        }
+        state.orchestration.mark_ended(target_session_id, None);
+    }
+    ui.child_closed(TerminalChildClosedPayload {
+        id: target_session_id.to_owned(),
+        parent_session_id: parent_key,
+        repo_path: session_repo,
+    });
+    Ok(json!({
+        "ok": true,
+        "child_session_id": target_session_id,
+        "already_ended": already_ended,
+        "allow_repo_session": true,
+    }))
+}
+
+/// Closes idle or ended non-protected terminal sessions in the same trusted Git
+/// repository family (never closing `caller_session_id` itself). Used by
+/// `waylode_session_teardown(mode: "idle_repo_sessions")`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn teardown_idle_repo_sessions(
+    state: &TerminalSessions,
+    ui: &dyn OrchestrateUiSink,
+    repo_path: &str,
+    caller_session_id: Option<&str>,
+    force_busy: bool,
+    dry_run: bool,
+) -> Result<Value, String> {
+    let repo_buf = canonical_trusted_repo(repo_path)?;
+    let canonical_repo = repo_buf.to_string_lossy().into_owned();
+    let candidates: Vec<(String, bool, bool, String, String)> = {
+        let inner = state.orchestration.lock();
+        inner
+            .sessions
+            .iter()
+            .filter_map(|(id, rec)| {
+                if !same_repo_family(&rec.repo_path, &canonical_repo) {
+                    return None;
+                }
+                let tel = rec
+                    .telemetry
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let ended = rec.ended || tel.ended;
+                let busy = !ended && tel.command_running;
+                let parent = rec
+                    .parent_session_id
+                    .clone()
+                    .unwrap_or_else(|| caller_session_id.unwrap_or("teardown").to_owned());
+                Some((id.clone(), ended, busy, parent, rec.repo_path.clone()))
+            })
+            .collect()
+    };
+    let mut closed = Vec::new();
+    let mut skipped = Vec::new();
+    let actor = caller_session_id.unwrap_or("teardown");
+    for (id, ended, busy, parent, session_repo) in candidates {
+        if caller_session_id == Some(id.as_str()) {
+            skipped.push(json!({ "session_id": id, "reason": "caller_self" }));
+            continue;
+        }
+        if busy && !force_busy {
+            skipped.push(json!({ "session_id": id, "reason": "command_running" }));
+            continue;
+        }
+        if dry_run {
+            closed.push(id);
+            continue;
+        }
+        if !ended {
+            match crate::terminal::kill_session_as(state, &id, KillOrigin::AgentClose, Some(actor))
+            {
+                Ok(KillOutcome::Killed) => {
+                    state.orchestration.mark_ended(&id, None);
+                }
+                Ok(KillOutcome::SkippedProtected) => {
+                    skipped.push(json!({ "session_id": id, "reason": "protected" }));
+                    continue;
+                }
+                Err(err) => {
+                    skipped.push(json!({ "session_id": id, "reason": err }));
+                    continue;
+                }
+            }
+        }
+        ui.child_closed(TerminalChildClosedPayload {
+            id: id.clone(),
+            parent_session_id: parent,
+            repo_path: session_repo,
+        });
+        closed.push(id);
+    }
+    Ok(json!({
+        "ok": true,
+        "dry_run": dry_run,
+        "closed_terminals": closed,
+        "skipped_terminals": skipped,
+    }))
+}
+
 /// Executes one [`OrchestrateCall`] against `state` under Option A lineage
 /// rules (with optional external MCP/hook callers and opt-in user shell reads).
 pub fn execute(
@@ -3002,6 +4552,12 @@ pub(crate) fn execute_with_shell_reads(
             rows,
             cols,
             agent,
+            name,
+            labels,
+            outlive_parent,
+            isolate_worktree,
+            worktree_branch,
+            pool_id,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -3028,6 +4584,12 @@ pub(crate) fn execute_with_shell_reads(
                     rows,
                     cols,
                     agent,
+                    name,
+                    labels,
+                    outlive_parent,
+                    isolate_worktree,
+                    worktree_branch,
+                    pool_id,
                 },
             )?;
             Ok(json!({
@@ -3040,6 +4602,15 @@ pub(crate) fn execute_with_shell_reads(
                 "baseline_seq": 0,
                 "gate_checked": res.gate_checked,
                 "gate_notice": res.gate_notice,
+                "name": res.name,
+                "labels": res.labels,
+                "outlive_parent": res.outlive_parent,
+                "pool_id": res.pool_id,
+                "pool_token": res.pool_token,
+                "ledger_row_id": res.ledger_row_id,
+                "provider_session_id": res.provider_session_id,
+                "load_warning": res.load_warning,
+                "shared_cwd_warning": res.shared_cwd_warning,
             }))
         }
 
@@ -3071,9 +4642,14 @@ pub(crate) fn execute_with_shell_reads(
             let keep = keep_open.unwrap_or(true);
 
             let (target_id, spawned_new, effective_cwd) = if let Some(cid) = child_session_id {
-                let _ = settle_screen(state, &cid, SCREEN_SYNC_BUDGET);
+                let resolved_cid = {
+                    let inner = state.orchestration.lock();
+                    resolve_child_target(&inner, caller.parent_key(), &cid, &canonical_repo)?
+                };
+                let _ = settle_screen(state, &resolved_cid, SCREEN_SYNC_BUDGET);
                 let inner = state.orchestration.lock();
-                let rec = authorize_child(&inner, caller.parent_key(), &cid, &canonical_repo)?;
+                let rec =
+                    authorize_child(&inner, caller.parent_key(), &resolved_cid, &canonical_repo)?;
                 if rec.ended {
                     return Err("child terminal session has already ended".into());
                 }
@@ -3089,7 +4665,7 @@ pub(crate) fn execute_with_shell_reads(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let dir = tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone());
-                (cid, false, dir)
+                (resolved_cid, false, dir)
             } else {
                 let res = spawn_child_internal(
                     state,
@@ -3107,6 +4683,12 @@ pub(crate) fn execute_with_shell_reads(
                         rows: None,
                         cols: None,
                         agent: None,
+                        name: None,
+                        labels: None,
+                        outlive_parent: None,
+                        isolate_worktree: None,
+                        worktree_branch: None,
+                        pool_id: None,
                     },
                 )?;
                 (res.child_session_id, true, res.cwd)
@@ -3308,6 +4890,7 @@ pub(crate) fn execute_with_shell_reads(
             caller_token,
             external_caller_id,
             include_repo_shells,
+            label,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -3319,6 +4902,14 @@ pub(crate) fn execute_with_shell_reads(
                 &canonical_repo,
             )?;
             let want_shells = include_repo_shells.unwrap_or(false) && allow_repo_shells;
+            let label_filter = label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| match s.split_once('=') {
+                    Some((k, v)) => (k.trim().to_owned(), Some(v.trim().to_owned())),
+                    None => (s.to_owned(), None),
+                });
 
             let mut children: Vec<(bool, String, Value)> = {
                 let inner = state.orchestration.lock();
@@ -3326,7 +4917,7 @@ pub(crate) fn execute_with_shell_reads(
                     .sessions
                     .iter()
                     .filter_map(|(cid, rec)| {
-                        if rec.repo_path != canonical_repo {
+                        if !same_repo_family(&rec.repo_path, &canonical_repo) {
                             return None;
                         }
                         let owned = rec.parent_session_id.as_deref() == Some(caller.parent_key());
@@ -3337,6 +4928,15 @@ pub(crate) fn execute_with_shell_reads(
                         if !owned && !readable_user_shell {
                             return None;
                         }
+                        if let Some((ref fk, ref fv)) = label_filter {
+                            match rec.labels.get(fk) {
+                                None => return None,
+                                Some(val) if fv.as_ref().is_some_and(|want| val != want) => {
+                                    return None;
+                                }
+                                Some(_) => {}
+                            }
+                        }
                         let tel = rec
                             .telemetry
                             .0
@@ -3346,11 +4946,19 @@ pub(crate) fn execute_with_shell_reads(
                         let active_cwd = tel.cwd.unwrap_or_else(|| rec.cwd.clone());
                         let ended = rec.ended || tel.ended;
                         let exit_code = rec.exit_code.or(tel.last_exit_code);
+                        let ledger_row_id = state.session_ledger.row_id_for_terminal(cid);
                         Some((
                             owned,
                             cid.clone(),
                             json!({
                                 "child_session_id": cid,
+                                "name": rec.name,
+                                "labels": rec.labels,
+                                "outlive_parent": rec.outlive_parent,
+                                "pool_id": rec.pool_id,
+                                "provider_session_id": rec.provider_session_id,
+                                "ledger_row_id": ledger_row_id,
+                                "boot_ready": tel.boot_ready,
                                 "launcher": rec.launcher,
                                 "cwd": active_cwd,
                                 "title": rec.title,
@@ -3389,6 +4997,10 @@ pub(crate) fn execute_with_shell_reads(
             caller_token,
             external_caller_id,
             child_session_id,
+            child_session_ids,
+            mode,
+            wait_for_ready,
+            quiesce_ms,
             timeout_ms,
             pattern,
             wait_for_idle,
@@ -3403,21 +5015,55 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
-            let outcome = wait_child_internal(
+            let mode_str = mode.as_deref().unwrap_or("any");
+            if let Some(targets) = child_session_ids {
+                let resolved_ids: Vec<String> = {
+                    let inner = state.orchestration.lock();
+                    targets
+                        .iter()
+                        .map(|t| {
+                            resolve_child_target(&inner, caller.parent_key(), t, &canonical_repo)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                return wait_children_fanin(
+                    state,
+                    caller.parent_key(),
+                    &resolved_ids,
+                    &canonical_repo,
+                    mode_str,
+                    timeout_ms,
+                    pattern.as_deref(),
+                    wait_for_idle,
+                    wait_for_ready,
+                    quiesce_ms,
+                    since_seq,
+                    allow_repo_shells,
+                );
+            }
+            let target = child_session_id.ok_or_else(|| "missing child_session_id".to_string())?;
+            let resolved_id = {
+                let inner = state.orchestration.lock();
+                resolve_child_target(&inner, caller.parent_key(), &target, &canonical_repo)?
+            };
+            let eff_ready = wait_for_ready.unwrap_or(false) || mode_str == "ready";
+            let outcome = wait_child_internal_with_ready(
                 state,
                 caller.parent_key(),
-                &child_session_id,
+                &resolved_id,
                 &canonical_repo,
                 timeout_ms,
                 pattern.as_deref(),
                 wait_for_idle,
+                Some(eff_ready),
+                quiesce_ms,
                 since_seq,
                 None,
                 allow_repo_shells,
             )?;
             Ok(json!({
                 "ok": true,
-                "child_session_id": child_session_id,
+                "child_session_id": resolved_id,
                 "matched": outcome.matched,
                 "timed_out": outcome.timed_out,
                 "matched_reason": outcome.matched_reason,
@@ -3428,8 +5074,9 @@ pub(crate) fn execute_with_shell_reads(
                 "last_exit_code": outcome.last_exit_code,
                 "herdr_status": outcome.herdr_status,
                 "dev_server_url": outcome.dev_server_url,
+                "boot_ready": outcome.boot_ready,
                 "agent_prompt": outcome.agent_prompt,
-                "screen": state.orchestration.screen_status(&child_session_id),
+                "screen": state.orchestration.screen_status(&resolved_id),
             }))
         }
 
@@ -3453,14 +5100,23 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
+            let resolved_id = {
+                let inner = state.orchestration.lock();
+                resolve_child_target(
+                    &inner,
+                    caller.parent_key(),
+                    &child_session_id,
+                    &canonical_repo,
+                )?
+            };
 
-            let _ = settle_screen(state, &child_session_id, SCREEN_SYNC_BUDGET);
+            let _ = settle_screen(state, &resolved_id, SCREEN_SYNC_BUDGET);
 
             let inner = state.orchestration.lock();
             let (rec, owned) = authorize_readable_session(
                 &inner,
                 caller.parent_key(),
-                &child_session_id,
+                &resolved_id,
                 &canonical_repo,
                 allow_repo_shells,
             )?;
@@ -3505,9 +5161,18 @@ pub(crate) fn execute_with_shell_reads(
                 };
             let ended = rec.ended || tel.ended;
             let exit_code = rec.exit_code.or(tel.last_exit_code);
+            let provider_session_id = rec.provider_session_id.clone();
+            let child_name = rec.name.clone();
+            let child_labels = rec.labels.clone();
+            let ledger_row_id = state.session_ledger.row_id_for_terminal(&resolved_id);
             Ok(json!({
                 "ok": true,
-                "child_session_id": child_session_id,
+                "child_session_id": resolved_id,
+                "name": child_name,
+                "labels": child_labels,
+                "provider_session_id": provider_session_id,
+                "ledger_row_id": ledger_row_id,
+                "boot_ready": tel.boot_ready,
                 "owned": owned,
                 "text": text,
                 "lines_returned": lines_returned,
@@ -3523,7 +5188,7 @@ pub(crate) fn execute_with_shell_reads(
                 "herdr_status": herdr_state_str(&tel.herdr_status),
                 "dev_server_url": tel.dev_server_url,
                 "agent_prompt": tel.agent_prompt,
-                "screen": state.orchestration.screen_status(&child_session_id),
+                "screen": state.orchestration.screen_status(&resolved_id),
             }))
         }
 
@@ -3535,6 +5200,10 @@ pub(crate) fn execute_with_shell_reads(
             child_session_id,
             input,
             append_newline,
+            submit,
+            key,
+            if_idle,
+            allow_raw_multiline,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -3545,29 +5214,48 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
-            validate_child_input_bytes(&input)?;
+            let key_bytes = match key.as_deref() {
+                Some(k) => Some(send_key_bytes(k)?),
+                None => {
+                    validate_child_input_bytes(&input)?;
+                    None
+                }
+            };
 
-            // An interrupt is for a session that may be flooding: it does not
-            // wait for that session's screen.
-            let interrupt = matches!(input.as_str(), "\x03" | "\x04");
+            let resolved_id = {
+                let inner = state.orchestration.lock();
+                resolve_child_target(
+                    &inner,
+                    caller.parent_key(),
+                    &child_session_id,
+                    &canonical_repo,
+                )?
+            };
+
+            let is_pure_interrupt = matches!(input.as_str(), "\x03" | "\x04")
+                || matches!(key_bytes, Some(b"\x03" | b"\x04"));
             let _ = settle_screen(
                 state,
-                &child_session_id,
-                if interrupt {
+                &resolved_id,
+                if is_pure_interrupt {
                     Duration::ZERO
                 } else {
                     SCREEN_SYNC_BUDGET
                 },
             );
 
-            let effective_cwd = {
+            let (
+                launcher,
+                effective_cwd,
+                bracketed_paste_mode,
+                needs_input_open,
+                human_busy,
+                child_busy,
+            ) = {
+                let now_ms = clock_ms();
                 let inner = state.orchestration.lock();
-                let rec = authorize_child(
-                    &inner,
-                    caller.parent_key(),
-                    &child_session_id,
-                    &canonical_repo,
-                )?;
+                let rec =
+                    authorize_child(&inner, caller.parent_key(), &resolved_id, &canonical_repo)?;
                 if rec.ended {
                     return Err("child terminal session has already ended".into());
                 }
@@ -3576,21 +5264,69 @@ pub(crate) fn execute_with_shell_reads(
                     .0
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone())
+                let human_busy = rec.human_dirty_prompt
+                    || rec
+                        .last_human_input_ms
+                        .is_some_and(|ms| now_ms.saturating_sub(ms) < HUMAN_TYPING_GRACE_MS);
+                let busy = tel.command_running
+                    || matches!(
+                        tel.herdr_status.as_ref().map(|h| h.state),
+                        Some(crate::alerts::scan::HerdrState::Working)
+                    )
+                    || (tel.last_output_ms > 0 && now_ms.saturating_sub(tel.last_output_ms) < 500);
+                (
+                    rec.launcher.clone(),
+                    tel.cwd.clone().unwrap_or_else(|| rec.cwd.clone()),
+                    tel.bracketed_paste_mode,
+                    tel.agent_prompt.is_some(),
+                    human_busy,
+                    busy,
+                )
             };
 
-            let is_pure_interrupt = matches!(input.as_str(), "\x03" | "\x04");
-            let (gate_checked, gate_notice) = if is_pure_interrupt {
-                (true, None)
-            } else {
-                gate_lines(&effective_cwd, &input)?
-            };
+            if !is_pure_interrupt {
+                if needs_input_open {
+                    return Err(
+                        "child_needs_human_input: child session is blocked waiting on a human approval or prompt dialog"
+                            .into(),
+                    );
+                }
+                if human_busy {
+                    return Err(
+                        "human_typing_active: a human user is actively typing in this child terminal"
+                            .into(),
+                    );
+                }
+                if if_idle.unwrap_or(false) && child_busy {
+                    return Err(
+                        "child_not_idle: child session is currently active; retry once idle".into(),
+                    );
+                }
+                if launcher != "shell" {
+                    if let Ok(fg) = foreground_fast(state, &resolved_id) {
+                        if let Some(ref proc_name) = fg.process {
+                            if is_interactive_shell_or_editor(proc_name) {
+                                return Err(format!(
+                                    "child agent '{launcher}' is not in foreground (foreground process is '{proc_name}')"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (gate_checked, gate_notice) =
+                if is_pure_interrupt || key_bytes.is_some() || launcher != "shell" {
+                    (true, None)
+                } else {
+                    gate_lines(&effective_cwd, &input)?
+                };
 
             let baseline_seq = {
                 let mut inner = state.orchestration.lock();
                 let rec = inner
                     .sessions
-                    .get_mut(&child_session_id)
+                    .get_mut(&resolved_id)
                     .ok_or_else(|| LINEAGE_REFUSAL.to_string())?;
                 let seq = rec
                     .telemetry
@@ -3602,20 +5338,85 @@ pub(crate) fn execute_with_shell_reads(
                 seq
             };
 
-            let mut wire = input;
-            if append_newline.unwrap_or(true) && !is_pure_interrupt && !wire.ends_with('\n') {
-                wire.push('\n');
+            let want_submit = submit.or(append_newline).unwrap_or(key_bytes.is_none());
+            let allow_raw = allow_raw_multiline.unwrap_or(false);
+
+            let (payload_bytes, submit_tail): (Vec<u8>, Option<&'static [u8]>) = if let Some(
+                kbytes,
+            ) = key_bytes
+            {
+                (kbytes.to_vec(), want_submit.then_some(b"\r".as_slice()))
+            } else if is_pure_interrupt {
+                (input.into_bytes(), None)
+            } else if bracketed_paste_mode && !allow_raw {
+                let clean_body = input.trim_end_matches(&['\r', '\n'][..]);
+                let mut framed = Vec::with_capacity(clean_body.len() + 12);
+                framed.extend_from_slice(b"\x1b[200~");
+                framed.extend_from_slice(clean_body.as_bytes());
+                framed.extend_from_slice(b"\x1b[201~");
+                (framed, want_submit.then_some(b"\r".as_slice()))
+            } else if launcher != "shell"
+                && (input.contains('\n') || input.contains('\r'))
+                && !allow_raw
+            {
+                return Err(
+                        "child agent has not enabled bracketed paste mode (?2004h); send single-line input or pass allow_raw_multiline: true"
+                            .into(),
+                    );
+            } else if launcher != "shell" {
+                let clean_body = input.trim_end_matches(&['\r', '\n'][..]);
+                (
+                    clean_body.as_bytes().to_vec(),
+                    want_submit.then_some(b"\r".as_slice()),
+                )
+            } else {
+                let mut wire = input;
+                if want_submit && !wire.ends_with('\n') && !wire.ends_with('\r') {
+                    wire.push('\n');
+                }
+                (wire.into_bytes(), None)
+            };
+
+            let bytes_sent = payload_bytes.len() + submit_tail.map_or(0, <[u8]>::len);
+            let run_write = {
+                let state_cloned = state.clone();
+                let target_id = resolved_id.clone();
+                let body = payload_bytes;
+                let tail = submit_tail;
+                move || -> Result<(), String> {
+                    write_input_with_origin(
+                        &state_cloned,
+                        &target_id,
+                        &body,
+                        InputOrigin::Orchestrator,
+                    )?;
+                    if let Some(submit_bytes) = tail {
+                        std::thread::sleep(Duration::from_millis(DEFAULT_PASTE_SETTLE_MS));
+                        write_input_with_origin(
+                            &state_cloned,
+                            &target_id,
+                            submit_bytes,
+                            InputOrigin::Orchestrator,
+                        )?;
+                    }
+                    Ok(())
+                }
+            };
+
+            if let Ok(lane) = state.input_lane(&resolved_id) {
+                lane.run_blocking("terminal_orchestrate_send", run_write)?;
+            } else {
+                run_write()?;
             }
-            let bytes_sent = wire.len();
-            write_input(state, &child_session_id, wire.as_bytes())?;
 
             Ok(json!({
                 "ok": true,
-                "child_session_id": child_session_id,
+                "child_session_id": resolved_id,
                 "bytes_sent": bytes_sent,
                 "baseline_seq": baseline_seq,
                 "gate_checked": gate_checked,
                 "gate_notice": gate_notice,
+                "bracketed_paste": bracketed_paste_mode && !allow_raw && key_bytes.is_none() && !is_pure_interrupt,
             }))
         }
 
@@ -3635,20 +5436,90 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
+            let resolved_id = {
+                let inner = state.orchestration.lock();
+                resolve_child_target(
+                    &inner,
+                    caller.parent_key(),
+                    &child_session_id,
+                    &canonical_repo,
+                )?
+            };
 
             let already_ended = close_child_internal(
                 state,
                 ui,
                 caller.parent_key(),
-                &child_session_id,
+                &resolved_id,
                 &canonical_repo,
                 KillOrigin::AgentClose,
             )?;
 
             Ok(json!({
                 "ok": true,
-                "child_session_id": child_session_id,
+                "child_session_id": resolved_id,
                 "already_ended": already_ended,
+            }))
+        }
+
+        OrchestrateCall::AdoptPool {
+            repo_path,
+            caller_session_id,
+            caller_token,
+            external_caller_id,
+            pool_id,
+            pool_token,
+        } => {
+            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let canonical_repo = repo_buf.to_string_lossy().into_owned();
+            let caller = authorize_caller(
+                &state.orchestration,
+                caller_session_id.as_deref(),
+                caller_token.as_deref(),
+                external_caller_id.as_deref(),
+                &canonical_repo,
+            )?;
+            let presented_hash = hash_token(&pool_token)?;
+            let mut adopted = Vec::new();
+            {
+                let mut inner = state.orchestration.lock();
+                let mut pool_matched = false;
+                for ((repo_key, pid), expected_hash) in &inner.pool_hashes {
+                    if pid == &pool_id
+                        && same_repo_family(repo_key, &canonical_repo)
+                        && ct_eq_32(expected_hash, &presented_hash)
+                    {
+                        pool_matched = true;
+                        break;
+                    }
+                }
+                for (cid, rec) in inner.sessions.iter_mut() {
+                    if rec.pool_id.as_deref() == Some(pool_id.as_str())
+                        && same_repo_family(&rec.repo_path, &canonical_repo)
+                        && rec
+                            .pool_token_hash
+                            .as_ref()
+                            .is_some_and(|h| ct_eq_32(h, &presented_hash))
+                    {
+                        pool_matched = true;
+                        if cid != caller.parent_key() {
+                            rec.parent_session_id = Some(caller.parent_key().to_owned());
+                            adopted.push(cid.clone());
+                        }
+                    }
+                }
+                if !pool_matched {
+                    return Err(CREDENTIAL_REFUSAL.to_string());
+                }
+            }
+            adopted.sort();
+            state.orchestration.notify_changed();
+            Ok(json!({
+                "ok": true,
+                "repo_path": canonical_repo,
+                "pool_id": pool_id,
+                "adopted_count": adopted.len(),
+                "adopted_session_ids": adopted,
             }))
         }
     }
@@ -3841,6 +5712,7 @@ pub(crate) mod tests {
                 caller_token: Some(bad_tok),
                 external_caller_id: None,
                 include_repo_shells: None,
+                label: None,
             },
         )
         .unwrap_err();
@@ -3864,6 +5736,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("parent_a spawns child");
@@ -3879,6 +5757,7 @@ pub(crate) mod tests {
                 caller_token: Some(token_a.clone()),
                 external_caller_id: None,
                 include_repo_shells: None,
+                label: None,
             },
         )
         .expect("list_a");
@@ -3916,6 +5795,10 @@ pub(crate) mod tests {
                     child_session_id: forbidden.into(),
                     input: "echo nope".into(),
                     append_newline: Some(true),
+                    submit: None,
+                    key: None,
+                    if_idle: None,
+                    allow_raw_multiline: None,
                 },
             )
             .unwrap_err();
@@ -3952,6 +5835,7 @@ pub(crate) mod tests {
                 caller_token: Some(token_a),
                 external_caller_id: None,
                 include_repo_shells: None,
+                label: None,
             },
         )
         .unwrap_err();
@@ -3989,6 +5873,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         );
         assert!(
@@ -4013,6 +5903,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("clean child spawn")["child_session_id"]
@@ -4032,6 +5928,10 @@ pub(crate) mod tests {
                 child_session_id: child.clone(),
                 input: unsafe_signal,
                 append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
             },
         );
         assert!(refused_send.is_err(), "{refused_send:?}");
@@ -4049,6 +5949,10 @@ pub(crate) mod tests {
                     child_session_id: child.clone(),
                     input: raw.into(),
                     append_newline: Some(true),
+                    submit: None,
+                    key: None,
+                    if_idle: None,
+                    allow_raw_multiline: None,
                 },
             );
             assert!(err.is_err(), "expected refusal for {raw:?}: {err:?}");
@@ -4118,6 +6022,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(100),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("spawn child");
@@ -4138,6 +6048,10 @@ pub(crate) mod tests {
                 child_session_id: child.clone(),
                 input: "printf 'DRAFT\\rFINAL_GRID_OK\\nKEY=sk-ant-api03-1234567890abcdefghijklmnopqrstuvwxyz\\nTOK=%s\\nREADY_MARKER_42\\n' \"$GITPULSE_SESSION_TOKEN\"".into(),
                 append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
             },
         )
         .expect("send printf");
@@ -4150,11 +6064,15 @@ pub(crate) mod tests {
                 caller_session_id: Some(parent.into()),
                 caller_token: Some(token.clone()),
                 external_caller_id: None,
-                child_session_id: child.clone(),
+                child_session_id: Some(child.clone()),
                 timeout_ms: Some(8_000),
                 pattern: Some("READY_MARKER_42".into()),
                 wait_for_idle: Some(false),
                 since_seq: None,
+                child_session_ids: None,
+                mode: None,
+                wait_for_ready: None,
+                quiesce_ms: None,
             },
         )
         .expect("wait pattern");
@@ -4217,6 +6135,11 @@ pub(crate) mod tests {
                     parent_session_id: parent.into(),
                     launcher: "shell".into(),
                     title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
                 }),
             )
             .unwrap();
@@ -4288,6 +6211,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("spawn child");
@@ -4307,6 +6236,10 @@ pub(crate) mod tests {
                 input: r#"printf '\033]7501;status;idle;Ready\007http://%s:4321/\n' localhost"#
                     .into(),
                 append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
             },
         )
         .expect("send turn 1");
@@ -4319,11 +6252,15 @@ pub(crate) mod tests {
                 caller_session_id: Some(parent.into()),
                 caller_token: Some(token.clone()),
                 external_caller_id: None,
-                child_session_id: child.clone(),
+                child_session_id: Some(child.clone()),
                 timeout_ms: Some(5_000),
                 pattern: None,
                 wait_for_idle: Some(true),
                 since_seq: None,
+                child_session_ids: None,
+                mode: None,
+                wait_for_ready: None,
+                quiesce_ms: None,
             },
         )
         .expect("first wait");
@@ -4342,6 +6279,10 @@ pub(crate) mod tests {
                 child_session_id: child.clone(),
                 input: r#"sleep 0.5; printf '\033]7501;status;done;Finished\007'"#.into(),
                 append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
             },
         )
         .expect("send turn 2");
@@ -4354,11 +6295,15 @@ pub(crate) mod tests {
                 caller_session_id: Some(parent.into()),
                 caller_token: Some(token.clone()),
                 external_caller_id: None,
-                child_session_id: child.clone(),
+                child_session_id: Some(child.clone()),
                 timeout_ms: Some(80),
                 pattern: None,
                 wait_for_idle: Some(true),
                 since_seq: None,
+                child_session_ids: None,
+                mode: None,
+                wait_for_ready: None,
+                quiesce_ms: None,
             },
         )
         .expect("early wait");
@@ -4400,6 +6345,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(100),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("spawn child");
@@ -4411,11 +6362,15 @@ pub(crate) mod tests {
                 caller_session_id: Some(parent.into()),
                 caller_token: Some(token.clone()),
                 external_caller_id: None,
-                child_session_id: child.clone(),
+                child_session_id: Some(child.clone()),
                 timeout_ms: Some(ms),
                 pattern: None,
                 wait_for_idle: Some(true),
                 since_seq: None,
+                child_session_ids: None,
+                mode: None,
+                wait_for_ready: None,
+                quiesce_ms: None,
             })
         };
         let read = || {
@@ -4442,6 +6397,10 @@ pub(crate) mod tests {
             input: r#"printf 'Requesting permission for:\r\n   git status\r\n\r\nRun this command?\r\n> 1. Yes, run command\r\n  4. No, cancel\r\n'; sleep 30"#
                 .into(),
             append_newline: Some(true),
+            submit: None,
+            key: None,
+            if_idle: None,
+            allow_raw_multiline: None,
         });
         let first = wait(8_000);
         assert_eq!(
@@ -4460,16 +6419,32 @@ pub(crate) mod tests {
         let seen = read();
         assert_eq!(seen["agent_prompt"]["kind"], "permission", "{seen}");
 
+        // Programmatic OrchestrateCall::Send cannot answer a permission dialog.
+        let blocked_send = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                input: "1".into(),
+                append_newline: Some(true),
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            blocked_send.contains("child_needs_human_input"),
+            "{blocked_send}"
+        );
+
         // The user answers in the tab: the question is no longer open.
-        call(OrchestrateCall::Send {
-            repo_path: repo.clone(),
-            caller_session_id: Some(parent.into()),
-            caller_token: Some(token.clone()),
-            external_caller_id: None,
-            child_session_id: child.clone(),
-            input: "1".into(),
-            append_newline: Some(true),
-        });
+        crate::terminal::write_input(&state, &child, b"1\n").expect("human input");
         let after = read();
         assert!(after["agent_prompt"].is_null(), "{after}");
 
@@ -4508,6 +6483,11 @@ pub(crate) mod tests {
                     parent_session_id: parent.into(),
                     launcher: "shell".into(),
                     title: Some("audit".into()),
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
                 }),
             )
             .unwrap();
@@ -4692,6 +6672,7 @@ pub(crate) mod tests {
                 caller_token: Some(parent_token),
                 external_caller_id: None,
                 include_repo_shells: None,
+                label: None,
             },
         )
         .expect("list adopted children");
@@ -4753,6 +6734,12 @@ pub(crate) mod tests {
                     rows: Some(24),
                     cols: Some(80),
                     agent: None,
+                    name: None,
+                    labels: None,
+                    outlive_parent: None,
+                    isolate_worktree: None,
+                    worktree_branch: None,
+                    pool_id: None,
                 },
             )
             .expect("spawn child within cap");
@@ -4777,6 +6764,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .unwrap_err();
@@ -4858,6 +6851,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("spawn replacement in freed slot");
@@ -4921,6 +6920,11 @@ pub(crate) mod tests {
                 parent_session_id: parent.into(),
                 launcher: "claude".into(),
                 title: None,
+                name: None,
+                labels: BTreeMap::new(),
+                outlive_parent: false,
+                pool_id: None,
+                pool_token_hash: None,
             }),
         )
         .expect("agent child");
@@ -4965,6 +6969,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("spawn child");
@@ -5010,6 +7020,12 @@ pub(crate) mod tests {
                 rows: Some(24),
                 cols: Some(80),
                 agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
             },
         )
         .expect("spawn child");
@@ -5054,8 +7070,14 @@ pub(crate) mod tests {
         options: AgentLaunchOptions,
         repo: &Path,
     ) -> Result<Vec<String>, String> {
-        build_agent_child_args(launcher, Some("do the audit"), &options, repo)
-            .map(Option::unwrap_or_default)
+        build_agent_child_args(
+            launcher,
+            Some("do the audit"),
+            &options,
+            options.resume_conversation_id.as_deref(),
+            repo,
+        )
+        .map(Option::unwrap_or_default)
     }
 
     fn flag_values<'a>(args: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -5071,6 +7093,8 @@ pub(crate) mod tests {
             model: model.map(str::to_owned),
             mode: mode.map(str::to_owned),
             settings: settings.map(str::to_owned),
+            resume_conversation_id: None,
+            resume_row_id: None,
         }
     }
 
@@ -5282,6 +7306,11 @@ pub(crate) mod tests {
                     parent_session_id: owner.into(),
                     launcher: "shell".into(),
                     title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
                 }),
             )
             .unwrap();
@@ -5302,6 +7331,12 @@ pub(crate) mod tests {
             rows: Some(24),
             cols: Some(80),
             agent: None,
+            name: None,
+            labels: None,
+            outlive_parent: None,
+            isolate_worktree: None,
+            worktree_branch: None,
+            pool_id: None,
         }
     }
 
@@ -5364,6 +7399,7 @@ pub(crate) mod tests {
                     caller_token: None,
                     external_caller_id: Some(owner.into()),
                     include_repo_shells: None,
+                    label: None,
                 },
             )
             .expect("list")
@@ -5454,6 +7490,11 @@ pub(crate) mod tests {
                     parent_session_id: parent.into(),
                     launcher: "shell".into(),
                     title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
                 }),
             )
             .unwrap();
@@ -5550,6 +7591,7 @@ pub(crate) mod tests {
             caller_token: None,
             external_caller_id: None,
             include_repo_shells: None,
+            label: None,
         }
         .validate()
         .is_err());
@@ -5559,6 +7601,7 @@ pub(crate) mod tests {
             caller_token: None,
             external_caller_id: Some("badcaller".into()),
             include_repo_shells: None,
+            label: None,
         }
         .validate()
         .is_err());
@@ -5677,6 +7720,7 @@ pub(crate) mod tests {
                 caller_token: None,
                 external_caller_id: ext.clone(),
                 include_repo_shells: None,
+                label: None,
             },
         )
         .expect("list external shells");
@@ -5739,6 +7783,7 @@ pub(crate) mod tests {
                 caller_token: None,
                 external_caller_id: ext.clone(),
                 include_repo_shells: Some(true),
+                label: None,
             },
             false,
         )
@@ -5776,6 +7821,7 @@ pub(crate) mod tests {
                 caller_token: None,
                 external_caller_id: ext.clone(),
                 include_repo_shells: Some(true),
+                label: None,
             },
             true,
         )
@@ -5821,6 +7867,10 @@ pub(crate) mod tests {
                     child_session_id: user_shell.id.clone(),
                     input: "echo nope".into(),
                     append_newline: Some(true),
+                    submit: None,
+                    key: None,
+                    if_idle: None,
+                    allow_raw_multiline: None,
                 },
                 true,
             )
@@ -5867,6 +7917,11 @@ pub(crate) mod tests {
                     parent_session_id: parent,
                     launcher: "shell".into(),
                     title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
                 }),
             )
             .unwrap();
@@ -6086,6 +8141,598 @@ pub(crate) mod tests {
             )))
             .is_ok(),
             "dropping the registry did not stop its worker"
+        );
+    }
+
+    #[test]
+    fn security_limits_and_input_validation_enforced() {
+        assert!(validate_child_input_bytes("\x03").is_ok());
+        assert!(validate_child_input_bytes("line1\nline2").is_ok());
+        assert!(validate_child_input_bytes("bad\u{0085}c1").is_err());
+        assert!(validate_child_input_bytes("bad\x1b[200~").is_err());
+        assert!(validate_child_input_bytes("bad\x1a").is_err());
+        assert!(validate_child_input_bytes("bad\x7f").is_err());
+
+        let token_16 = "gpst_0123456789abcdef";
+        let scrubbed = scrub_screen_text(&format!("secret={token_16}"));
+        assert!(
+            !scrubbed.contains(token_16),
+            "expected 16-hex gpst_ redacted: {scrubbed}"
+        );
+
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let root_id = "term-91001-1";
+        let root = state.orchestration.register_test_parent(root_id, repo_path);
+        let tok_c1 = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                "term-91001-2",
+                &tok_c1,
+                repo_path,
+                repo_path,
+                "claude",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: root_id.into(),
+                    launcher: "claude".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        let tok_c2 = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                "term-91001-3",
+                &tok_c2,
+                repo_path,
+                repo_path,
+                "agy",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: "term-91001-2".into(),
+                    launcher: "agy".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        let depth_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some("term-91001-3".into()),
+                caller_token: Some(tok_c2),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(depth_err.contains("nesting depth limit"), "{depth_err}");
+
+        // Global child cap across distinct parents.
+        for i in 0..22 {
+            let p_id = format!("term-92{i:03}-1");
+            let c_id = format!("term-92{i:03}-2");
+            let _ = state.orchestration.register_test_parent(&p_id, repo_path);
+            let t = mint_session_token().unwrap();
+            state
+                .orchestration
+                .register_session(
+                    &c_id,
+                    &t,
+                    repo_path,
+                    repo_path,
+                    "shell",
+                    24,
+                    80,
+                    crate::terminal::new_shared_telemetry(),
+                    Some(ChildSpawnMeta {
+                        parent_session_id: p_id,
+                        launcher: "shell".into(),
+                        title: None,
+                        name: None,
+                        labels: BTreeMap::new(),
+                        outlive_parent: false,
+                        pool_id: None,
+                        pool_token_hash: None,
+                    }),
+                )
+                .unwrap();
+        }
+        let cap_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo,
+                caller_session_id: Some(root_id.into()),
+                caller_token: Some(root),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(cap_err.contains("global limit"), "{cap_err}");
+    }
+
+    #[test]
+    fn send_safety_guards_bracketed_paste_and_keys() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91002-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+
+        let mut labels = BTreeMap::new();
+        labels.insert("role".into(), "reviewer".into());
+        let spawned = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: Some("worker-1".into()),
+                labels: Some(labels),
+                outlive_parent: Some(false),
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+            },
+        )
+        .expect("spawn named child");
+        let cid = spawned["child_session_id"].as_str().unwrap().to_string();
+        assert_eq!(spawned["name"], "worker-1");
+
+        // Label filtering matches.
+        let filtered = execute(
+            &state,
+            &ui,
+            OrchestrateCall::List {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                include_repo_shells: None,
+                label: Some("role=reviewer".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(filtered["total"], 1);
+
+        // Human typing blocks programmatic send, while interrupt still works.
+        state
+            .orchestration
+            .note_input_with_origin(&cid, b"partial draft", InputOrigin::Human);
+        assert!(!state.orchestration.can_deliver_peer_wake(&cid));
+        let human_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: "worker-1".into(),
+                input: "echo hi".into(),
+                append_newline: None,
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .unwrap_err();
+        assert!(human_err.contains("human_typing_active"), "{human_err}");
+
+        // Clear human draft & test agent_prompt refusal + bracketed paste + key.
+        {
+            let mut inner = state.orchestration.lock();
+            let rec = inner.sessions.get_mut(&cid).unwrap();
+            rec.human_dirty_prompt = false;
+            rec.last_human_input_ms = None;
+            let mut tel = rec.telemetry.0.lock().unwrap();
+            tel.agent_prompt = Some(crate::terminal::AgentPrompt {
+                kind: "permission_prompt".into(),
+                detail: Some("Run rm?".into()),
+                since_ms: clock_ms(),
+            });
+        }
+        let prompt_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: "worker-1".into(),
+                input: "y".into(),
+                append_newline: None,
+                submit: None,
+                key: None,
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            prompt_err.contains("child_needs_human_input"),
+            "{prompt_err}"
+        );
+
+        // Non-human Orchestrator/PeerWake input MUST NOT clear agent_prompt.
+        state
+            .orchestration
+            .note_input_with_origin(&cid, b"x", InputOrigin::PeerWake);
+        assert!(state
+            .orchestration
+            .telemetry_for(&cid)
+            .unwrap()
+            .0
+            .lock()
+            .unwrap()
+            .agent_prompt
+            .is_some());
+
+        // Wait briefly for initial shell startup, then simulate busy + bracketed paste.
+        let _ = wait_child_internal_with_ready(
+            &state,
+            parent,
+            &cid,
+            &repo,
+            Some(500),
+            None,
+            Some(false),
+            Some(true),
+            Some(50),
+            None,
+            None,
+            false,
+        );
+        state
+            .orchestration
+            .observe_output_from_host(&cid, b"\x1b[?2004h");
+        let _ = settle_screen(&state, &cid, Duration::from_millis(200));
+        {
+            let tel = state.orchestration.telemetry_for(&cid).unwrap();
+            let mut guard = tel.0.lock().unwrap();
+            guard.agent_prompt = None;
+            guard.event_seq = guard.event_seq.saturating_add(1);
+            guard.last_herdr_event_seq = guard.event_seq;
+            guard.herdr_status = Some(crate::alerts::scan::HerdrStatus {
+                state: crate::alerts::scan::HerdrState::Working,
+                detail: None,
+            });
+            guard.bracketed_paste_mode = true;
+        }
+        let busy_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: "worker-1".into(),
+                input: "echo test".into(),
+                append_newline: None,
+                submit: None,
+                key: None,
+                if_idle: Some(true),
+                allow_raw_multiline: None,
+            },
+        )
+        .unwrap_err();
+        assert!(busy_err.contains("child_not_idle"), "{busy_err}");
+
+        {
+            let tel = state.orchestration.telemetry_for(&cid).unwrap();
+            let mut guard = tel.0.lock().unwrap();
+            guard.command_running = false;
+            guard.event_seq = guard.event_seq.saturating_add(1);
+            guard.last_herdr_event_seq = guard.event_seq;
+            guard.herdr_status = Some(crate::alerts::scan::HerdrStatus {
+                state: crate::alerts::scan::HerdrState::Idle,
+                detail: None,
+            });
+            guard.last_output_ms = 0;
+        }
+        let paste_res = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: "worker-1".into(),
+                input: "line a\nline b".into(),
+                append_newline: None,
+                submit: Some(true),
+                key: None,
+                if_idle: Some(true),
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("bracketed paste via alias");
+        assert_eq!(paste_res["bracketed_paste"], true);
+
+        let key_res = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Send {
+                repo_path: repo,
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                child_session_id: "worker-1".into(),
+                input: String::new(),
+                append_newline: None,
+                submit: Some(false),
+                key: Some("ctrl+c".into()),
+                if_idle: None,
+                allow_raw_multiline: None,
+            },
+        )
+        .expect("key ctrl+c via alias");
+        assert_eq!(key_res["bytes_sent"], 1);
+    }
+
+    #[test]
+    fn ready_wait_fanin_read_cancel_pool_adoption_grant_and_parent_exit() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent_a = "term-91003-1";
+        let tok_a = state
+            .orchestration
+            .register_test_parent(parent_a, repo_path);
+        let parent_b = "term-91003-2";
+        let tok_b = state
+            .orchestration
+            .register_test_parent(parent_b, repo_path);
+
+        let s1 = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_a.into()),
+                caller_token: Some(tok_a.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: Some("c1".into()),
+                labels: None,
+                outlive_parent: Some(true),
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: Some("workers".into()),
+            },
+        )
+        .unwrap();
+        let c1 = s1["child_session_id"].as_str().unwrap().to_string();
+        let pool_token = s1["pool_token"].as_str().unwrap().to_string();
+
+        let s2 = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_a.into()),
+                caller_token: Some(tok_a.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: Some("c2".into()),
+                labels: None,
+                outlive_parent: Some(false),
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: Some("workers".into()),
+            },
+        )
+        .unwrap();
+        let c2 = s2["child_session_id"].as_str().unwrap().to_string();
+
+        // Mark both boot_ready + quiesced (no output timestamp with quiesce_ms=0).
+        for cid in [&c1, &c2] {
+            let tel = state.orchestration.telemetry_for(cid).unwrap();
+            tel.0.lock().unwrap().boot_ready = true;
+        }
+        let fanin = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Wait {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_a.into()),
+                caller_token: Some(tok_a),
+                external_caller_id: None,
+                child_session_id: None,
+                child_session_ids: Some(vec!["c1".into(), "c2".into()]),
+                mode: Some("ready".into()),
+                wait_for_ready: Some(true),
+                quiesce_ms: Some(0),
+                timeout_ms: Some(2_000),
+                pattern: None,
+                wait_for_idle: None,
+                since_seq: None,
+            },
+        )
+        .expect("fan-in ready wait");
+        assert_eq!(fanin["matched"], true);
+        assert_eq!(
+            fanin["completed_child_session_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // read_cancel aborts Wait cleanly.
+        let cancel = crate::engine::process::read_cancel::ReadCancel::new();
+        cancel.cancel();
+        let _guard = crate::engine::process::read_cancel::enter(Some(&cancel));
+        let cancel_err = wait_child_internal_with_ready(
+            &state,
+            parent_a,
+            &c1,
+            &repo,
+            Some(1_000),
+            Some("NEVER_PRESENT"),
+            Some(false),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        drop(_guard);
+        assert_eq!(
+            cancel_err,
+            crate::engine::process::read_cancel::CANCELLED_MESSAGE
+        );
+
+        // Parent A exits: closer fires ONLY for outlive_parent=false (c2), NOT c1!
+        let closed_by_exit: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let closed_capture = closed_by_exit.clone();
+        state
+            .orchestration
+            .set_parent_exit_closer(Arc::new(move |_p, ids| {
+                *closed_capture.lock().unwrap() = ids;
+            }));
+        state.orchestration.mark_ended(parent_a, Some(0));
+        assert_eq!(*closed_by_exit.lock().unwrap(), vec![c2.clone()]);
+
+        // Parent B adopts pool and can see c1 & c2.
+        let adopted = execute(
+            &state,
+            &ui,
+            OrchestrateCall::AdoptPool {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent_b.into()),
+                caller_token: Some(tok_b),
+                external_caller_id: None,
+                pool_id: "workers".into(),
+                pool_token,
+            },
+        )
+        .expect("adopt pool");
+        assert_eq!(adopted["adopted_count"], 2);
+
+        // Grant a manually opened session to parent_b.
+        let tok_manual = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                "term-91003-99",
+                &tok_manual,
+                repo_path,
+                repo_path,
+                "agy",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                None,
+            )
+            .unwrap();
+        state
+            .orchestration
+            .grant_session_to_parent("term-91003-99", parent_b, &repo, Some("manual-agy"))
+            .expect("grant manual session");
+        assert_eq!(
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get("term-91003-99")
+                .unwrap()
+                .parent_session_id
+                .as_deref(),
+            Some(parent_b)
+        );
+
+        // resume_conversation_id generates resume flags cleanly.
+        let mut r_opts = opts(None, None, None);
+        r_opts.resume_conversation_id = Some("0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b".into());
+        let args = child_args("claude", r_opts, repo_path).unwrap();
+        assert_eq!(
+            flag_values(&args, "--resume"),
+            vec!["0f8e2b9a-1c3d-4e5f-8a6b-7c8d9e0f1a2b"]
         );
     }
 }

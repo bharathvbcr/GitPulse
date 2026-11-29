@@ -37,7 +37,11 @@ import { isTaskId } from "../workbench/taskOpen";
 import { startPreparedAttempt } from "../workbench/taskTerminal";
 import type {
   AgentBusMessage,
+  AgentHandoffReceipt,
   AgentInboxThread,
+  AgentPeersSnapshot,
+  ClaimTransferResult,
+  HandoffStatus,
   InboxDecomposeReceipt,
   InboxMessageReceipt,
   InboxSnapshot,
@@ -252,7 +256,7 @@ export function buildInboxHandoffPrompt(
   ask: StructuredAsk | null
 ): string {
   const lines: string[] = [
-    `GitPulse Inbox Handoff (${thread.thread_key})`,
+    `Waylode Inbox Handoff (${thread.thread_key})`,
     `Title: ${thread.title}`,
     `From: ${thread.from_agent}`,
   ];
@@ -873,4 +877,93 @@ export function parseMobileTaskBreakdown(content: string): MobileTaskBreakdown |
 
   return null;
 }
+
+export async function answerInboxAsk(params: {
+  repoPath: string;
+  fromAgent?: string;
+  threadKey: string;
+  body: string;
+}): Promise<InboxMessageReceipt> {
+  return invoke<InboxMessageReceipt>("cmd_inbox_answer", {
+    repoPath: params.repoPath,
+    fromAgent: params.fromAgent?.trim() || "developer",
+    threadKey: params.threadKey,
+    body: params.body,
+  });
+}
+
+export async function fetchAgentPeers(repoPath: string): Promise<AgentPeersSnapshot> {
+  return invoke<AgentPeersSnapshot>("cmd_agent_peers", { repoPath });
+}
+
+export async function handoffWork(params: {
+  repoPath: string;
+  action:
+    | "list"
+    | "offer"
+    | "accept"
+    | "decline"
+    | "progress"
+    | "complete"
+    | "fail"
+    | "cancel";
+  actorPeer?: string | null;
+  handoffId?: string | null;
+  toPeer?: string | null;
+  title?: string | null;
+  summary?: string | null;
+  files?: string[] | null;
+  symbols?: string[] | null;
+  worktreePath?: string | null;
+  branch?: string | null;
+  baseCommit?: string | null;
+  headCommit?: string | null;
+  acceptanceCriteria?: string[] | null;
+  verificationCommands?: string[] | null;
+  taskId?: string | null;
+  transferClaims?: boolean | null;
+  resultSummary?: string | null;
+  status?: HandoffStatus | "all" | null;
+}): Promise<AgentHandoffReceipt> {
+  return invoke<AgentHandoffReceipt>("cmd_agent_handoff", {
+    repoPath: params.repoPath,
+    action: params.action,
+    actorPeer: params.actorPeer ?? null,
+    handoffId: params.handoffId ?? null,
+    toPeer: params.toPeer ?? null,
+    title: params.title ?? null,
+    summary: params.summary ?? null,
+    files: params.files ?? null,
+    symbols: params.symbols ?? null,
+    worktreePath: params.worktreePath ?? null,
+    branch: params.branch ?? null,
+    baseCommit: params.baseCommit ?? null,
+    headCommit: params.headCommit ?? null,
+    acceptanceCriteria: params.acceptanceCriteria ?? null,
+    verificationCommands: params.verificationCommands ?? null,
+    taskId: params.taskId ?? null,
+    transferClaims: params.transferClaims ?? null,
+    resultSummary: params.resultSummary ?? null,
+    status: params.status ?? null,
+  });
+}
+
+export async function transferPeerClaims(params: {
+  repoPath: string;
+  fromPeer: string;
+  toPeer: string;
+  files?: string[] | null;
+  symbols?: string[] | null;
+  worktreePath?: string | null;
+}): Promise<ClaimTransferResult> {
+  return invoke<ClaimTransferResult>("cmd_claim_transfer", {
+    repoPath: params.repoPath,
+    fromPeer: params.fromPeer,
+    toPeer: params.toPeer,
+    files: params.files ?? null,
+    symbols: params.symbols ?? null,
+    worktreePath: params.worktreePath ?? null,
+  });
+}
+
 

@@ -74,21 +74,6 @@ export function uniqueDeletable(tasks: readonly unknown[]): DeletableTask[] {
   return out;
 }
 
-export function deleteRefusal(state: {
-  moving?: boolean;
-  opening?: boolean;
-  deleting?: boolean;
-  enhancing?: boolean;
-  selected?: number;
-}): string | null {
-  if (state.deleting) return "A delete is already running.";
-  if (state.moving) return "Finish moving the card before deleting.";
-  if (state.opening) return "Wait for the task to finish opening.";
-  if (state.enhancing) return "Finish the Manvi enhancement before deleting.";
-  if ((state.selected ?? 0) <= 0) return "Select a task to delete.";
-  return null;
-}
-
 export function deleteConfirmCopy(tasks: readonly DeletableTask[]): {
   title: string;
   message: string;
@@ -135,11 +120,6 @@ export function isRetryableDelete(error: unknown): boolean {
   return classifyDeleteError(error).retryable;
 }
 
-/** `not_found` means the board is already consistent — count it as deleted. */
-export function deleteAlreadyGone(error: unknown): boolean {
-  return classifyDeleteError(error).code === "not_found";
-}
-
 export async function runBoundedSerial<T>(
   items: readonly T[],
   each: (item: T) => Promise<void>,
@@ -164,17 +144,8 @@ export async function runBoundedSerial<T>(
   return { done, failed, skipped };
 }
 
-/** A pass's per-attempt bound: the caller's, within reason; anything unusable falls back to the default. */
-function deleteTimeout(ms: number | undefined): number {
+function writeTimeout(ms: number | undefined): number {
   return ms !== undefined && Number.isFinite(ms) && ms > 0 ? Math.min(ms, 120_000) : DELETE_ATTEMPT_TIMEOUT_MS;
-}
-
-export async function deleteTasks(
-  tasks: readonly DeletableTask[],
-  run: (attempt: DeleteAttempt) => Promise<void>,
-  options: { newID: () => string; limit?: number; cancelled?: () => boolean; timeout?: number },
-): Promise<DeleteBatchResult> {
-  return writeEach(tasks, run, { ...options, settled: deleteAlreadyGone, timeoutMessage: "Delete timed out. Try again to confirm its result." });
 }
 
 /**
@@ -199,7 +170,7 @@ export async function restoreTasks(
   });
 }
 
-/** Restore's counterpart of `deleteSummary`. */
+/** Format a human-readable summary for a restore pass. */
 export function restoreSummary(result: DeleteBatchResult): string {
   const parts: string[] = [];
   if (result.deleted.length) parts.push(`Restored ${result.deleted.length === 1 ? "1 task" : `${result.deleted.length} tasks`}.`);
@@ -225,7 +196,7 @@ async function writeEach(
       return attempt ? { task, attempt } : null;
     })
     .filter((row): row is { task: DeletableTask; attempt: DeleteAttempt } => row !== null);
-  const exec = (attempt: DeleteAttempt) => bounded(run(attempt), deleteTimeout(options.timeout), options.timeoutMessage ?? "Delete timed out. Try again to confirm its result.");
+  const exec = (attempt: DeleteAttempt) => bounded(run(attempt), writeTimeout(options.timeout), options.timeoutMessage ?? "Restore timed out. Try again to confirm its result.");
 
   const serial = await runBoundedSerial(attempts, async (row) => {
     try {
@@ -277,24 +248,4 @@ export function removeFromColumns(
     };
   }
   return next;
-}
-
-export function deleteSummary(result: DeleteBatchResult): string {
-  const parts: string[] = [];
-  if (result.deleted.length === 1) parts.push("Deleted 1 task.");
-  else if (result.deleted.length > 1) parts.push(`Deleted ${result.deleted.length} tasks.`);
-  if (result.failed.length) {
-    const first = result.failed[0];
-    const extra = result.failed.length - 1;
-    parts.push(
-      extra > 0
-        ? `${result.failed.length} failed (${first.code}: ${first.message}).`
-        : `Couldn't delete “${first.title}” (${first.code}: ${first.message}).`,
-    );
-  }
-  if (result.skipped > 0) {
-    parts.push(`Held ${result.skipped} more — confirm again to continue (cap ${MAX_DELETE_BATCH} per pass).`);
-  }
-  if (parts.length === 0) return "Nothing was deleted.";
-  return parts.join(" ");
 }

@@ -215,10 +215,6 @@ export async function loadIdleMemoryStatus(
   return await invokeFn<IdleMemoryStatus>("cmd_idle_memory_status");
 }
 
-export function getActiveIdleShedder(): IdleShedder | null {
-  return activeShedder;
-}
-
 export function stopIdleShedder(): void {
   stopSubscriptions?.();
   stopSubscriptions = null;

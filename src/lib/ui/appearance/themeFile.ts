@@ -108,7 +108,7 @@ export function importThemeText(text: string): ThemeImport {
   };
 }
 
-/** Imports a user-picked `.gitpulse-theme.json`, VS Code `.json`/`.jsonc`, or `.vsix` file. */
+/** Imports a user-picked `.waylode-theme.json`, legacy `.gitpulse-theme.json`, VS Code `.json`/`.jsonc`, or `.vsix` file. */
 export async function importThemeFile(
   file: File,
   options?: { preferredAppearance?: Appearance },
@@ -156,7 +156,7 @@ export function themeFileName(theme: GitPulseTheme): string {
     .toLowerCase()
     .replace(/[^\p{L}\p{N}]+/gu, "-")
     .replace(/^-+|-+$/g, "");
-  return `${slug === "" ? "gitpulse-theme" : slug}.gitpulse-theme.json`;
+  return `${slug === "" ? "waylode-theme" : slug}.waylode-theme.json`;
 }
 
 export type ThemeExportResult =

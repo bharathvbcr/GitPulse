@@ -32,27 +32,34 @@
     XCircle,
     AlertCircle,
     ChevronRight,
+    Users,
   } from "@lucide/svelte";
   import type {
     AgentInboxThread,
     AgentLaneClaim,
+    AgentWorkHandoff,
     BusMessage,
     InboxDecomposeReceipt,
     InboxMessageReceipt,
     InboxSnapshot,
+    ReconciledPeer,
     StructuredAsk,
   } from "../agents/inboxTypes";
   import {
     KICKOFF_PROVIDERS,
+    answerInboxAsk,
     batchResolveThreadsWithNote,
     batchWithdrawOpenThreads,
     extractTaskIdFromThreadKey,
+    fetchAgentPeers,
+    handoffWork,
     isMobileOriginated,
     kickOffAgentFromInboxThread,
     parseMobileKickoffDirective,
     parseMobileTaskBreakdown,
     selectVisibleThreads,
     toggleThreadSelection,
+    transferPeerClaims,
     type KickoffMode,
     type KickoffProvider,
     type MobileKickoffDirective,
@@ -151,6 +158,8 @@
       inFlightRefreshRepo = null;
       threads = [];
       lanes = [];
+      peers = [];
+      handoffs = [];
       selectedKeys = new Set();
       error = "";
       notice = "";
@@ -206,8 +215,19 @@
   let isWithdrawing = $state<boolean>(false);
   let withdrawReason = $state<string>("");
 
-  // Composer drawer modes: New Ask / Handoff (`cmd_inbox_post`) and Task Breakdown (`cmd_inbox_decompose_task`)
-  let activeDrawer = $state<"none" | "ask" | "decompose">("none");
+  // Composer drawer modes: New Ask (`cmd_inbox_post`), Task Breakdown (`cmd_inbox_decompose_task`), and Peers/Handoffs
+  let activeDrawer = $state<"none" | "ask" | "decompose" | "peers">("none");
+  let peers = $state<ReconciledPeer[]>([]);
+  let handoffs = $state<AgentWorkHandoff[]>([]);
+  let handoffTitle = $state<string>("");
+  let handoffToPeer = $state<string>("");
+  let handoffSummary = $state<string>("");
+  let handoffFilesText = $state<string>("");
+  let handoffSymbolsText = $state<string>("");
+  let handoffTransferClaims = $state<boolean>(false);
+  let transferFromPeer = $state<string>("");
+  let transferToPeer = $state<string>("");
+  let transferFilesText = $state<string>("");
   let newAskType = $state<"decide" | "do" | "answer" | "review">("decide");
   let newAskTitle = $state<string>("");
   let newAskToAgent = $state<string>("");
@@ -272,6 +292,8 @@
       if (res?.lanes) {
         lanes = res.lanes;
       }
+      peers = res?.peers ?? [];
+      handoffs = res?.handoffs ?? [];
     } catch (err: unknown) {
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
         return;
@@ -368,17 +390,22 @@
       let persistedMsg: BusMessage | null = null;
 
       if (targetRepo) {
-        const receipt = await invoke<InboxMessageReceipt>(
-          "cmd_worktree_send_message",
-          {
-            repoPath: targetRepo,
-            fromAgent: "developer",
-            toAgent: targetAgent,
-            threadKey: targetKey,
-            kind: "reply",
-            body,
-          }
-        );
+        const receipt =
+          targetThread.ask_type !== null && targetThread.status === "open"
+            ? await answerInboxAsk({
+                repoPath: targetRepo,
+                fromAgent: "developer",
+                threadKey: targetKey,
+                body,
+              })
+            : await invoke<InboxMessageReceipt>("cmd_worktree_send_message", {
+                repoPath: targetRepo,
+                fromAgent: "developer",
+                toAgent: targetAgent,
+                threadKey: targetKey,
+                kind: "reply",
+                body,
+              });
         persistedMsg = receipt?.message ?? null;
       }
 
@@ -885,7 +912,7 @@
     if (targetRepo) {
       await handleKickOffAgent();
     } else {
-      notice = `Prepared ${directive.provider} (${directive.mode}) session from Graft Mobile`;
+      notice = `Prepared ${directive.provider} (${directive.mode}) session from mobile companion`;
     }
   }
 
@@ -909,7 +936,7 @@
         breakdownAssignee = breakdown.assignAgent ?? "";
         breakdownBranch = breakdown.branch ?? "";
         activeDrawer = "decompose";
-        notice = `Loaded ${breakdown.steps.length} subtasks from Graft Mobile`;
+        notice = `Loaded ${breakdown.steps.length} subtasks from mobile companion`;
         return;
       }
       await invoke<InboxDecomposeReceipt>("cmd_inbox_decompose_task", {
@@ -928,15 +955,113 @@
       if (targetRepo !== repoPath || refreshEpoch !== expectedPostRefreshEpoch) {
         return;
       }
-      notice = `Applied ${breakdown.steps.length} subtasks from Graft Mobile`;
+      notice = `Applied ${breakdown.steps.length} subtasks from mobile companion`;
     } catch (err: unknown) {
       if (targetRepo === repoPath && startEpoch === refreshEpoch) {
-        error = failure("apply", "the subtasks from Graft Mobile", err);
+        error = failure("apply", "the subtasks from mobile companion", err);
       }
     } finally {
       if (startEpoch === refreshEpoch) {
         busy = false;
       }
+    }
+  }
+
+  async function refreshPeersPanel() {
+    if (!repoPath) return;
+    try {
+      const snap = await fetchAgentPeers(repoPath);
+      peers = snap.peers;
+      handoffs = snap.handoffs;
+    } catch (err: unknown) {
+      error = failure("load", "live peers", err);
+    }
+  }
+
+  async function handleOfferHandoff() {
+    if (!repoPath || !handoffTitle.trim() || !handoffToPeer.trim()) {
+      error = "Target peer and handoff title are required";
+      return;
+    }
+    busy = true;
+    error = "";
+    notice = "";
+    try {
+      const files = handoffFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const symbols = handoffSymbolsText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const res = await handoffWork({
+        repoPath,
+        action: "offer",
+        actorPeer: "developer",
+        toPeer: handoffToPeer.trim(),
+        title: handoffTitle.trim(),
+        summary: handoffSummary.trim() || handoffTitle.trim(),
+        files,
+        symbols,
+        transferClaims: handoffTransferClaims,
+      });
+      handoffs = res.handoffs;
+      handoffTitle = "";
+      handoffSummary = "";
+      handoffFilesText = "";
+      handoffSymbolsText = "";
+      notice = "Work handoff offered";
+      await refreshInbox();
+    } catch (err: unknown) {
+      error = failure("offer", "work handoff", err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleTransitionHandoff(
+    handoffId: string,
+    action: "accept" | "decline" | "progress" | "complete" | "fail" | "cancel",
+  ) {
+    if (!repoPath) return;
+    busy = true;
+    error = "";
+    notice = "";
+    try {
+      const res = await handoffWork({
+        repoPath,
+        action,
+        actorPeer: "developer",
+        handoffId,
+      });
+      handoffs = res.handoffs;
+      notice = `Handoff ${action} updated`;
+      await refreshInbox();
+    } catch (err: unknown) {
+      error = failure("update", "work handoff", err);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleClaimTransfer() {
+    if (!repoPath || !transferFromPeer.trim() || !transferToPeer.trim()) {
+      error = "Source peer and destination peer are required to transfer claims";
+      return;
+    }
+    busy = true;
+    error = "";
+    notice = "";
+    try {
+      const files = transferFilesText.split(/[,\n]+/).map((s) => s.trim()).filter(Boolean);
+      const res = await transferPeerClaims({
+        repoPath,
+        fromPeer: transferFromPeer.trim(),
+        toPeer: transferToPeer.trim(),
+        files,
+      });
+      notice = `Transferred ${res.transferred_files.length} file(s) and ${res.transferred_symbols.length} symbol claim(s)`;
+      transferFilesText = "";
+      await refreshInbox();
+    } catch (err: unknown) {
+      error = failure("transfer", "peer claims", err);
+    } finally {
+      busy = false;
     }
   }
 </script>
@@ -1013,6 +1138,21 @@
 
       <button
         type="button"
+        class="gp-btn aria-pressed:bg-accent/12 aria-pressed:text-accent"
+        data-size="sm"
+        aria-pressed={activeDrawer === "peers"}
+        onclick={() => {
+          activeDrawer = activeDrawer === "peers" ? "none" : "peers";
+          if (activeDrawer === "peers") void refreshPeersPanel();
+        }}
+        data-testid="peers-handoffs-btn"
+        title="Inspect live peers, structured handoffs, and claim transfers"
+      >
+        <Users class="w-3.5 h-3.5" /> Peers{peers.length + handoffs.length > 0 ? ` (${peers.length}/${handoffs.length})` : ""}
+      </button>
+
+      <button
+        type="button"
         class="gp-icon-btn"
         data-size="sm"
         onclick={() => refreshInbox()}
@@ -1025,18 +1165,144 @@
     </div>
   </header>
 
-  {#if lanes.length > 0}
-    <div class="lanes-strip" data-testid="active-lanes-strip" aria-label="Active agent worktrees">
-      <span class="lanes-label">Active worktrees ({lanes.length}):</span>
-      {#each lanes as lane (lane.agent_id)}
-        <span class="gp-chip" data-tone="accent" data-kind="label" title={lane.worktree_path || lane.branch}>
-          <Bot class="w-3 h-3" />
-          <span class="font-medium">{lane.agent_id}</span>
-          <GitBranch class="w-2.5 h-2.5 opacity-70" />
-          <span class="font-mono">{lane.branch}</span>
-        </span>
-      {/each}
+  {#if lanes.length > 0 || peers.length > 0}
+    <div class="lanes-strip" data-testid="active-lanes-strip" aria-label="Active agent worktrees and peers">
+      {#if lanes.length > 0}
+        <span class="lanes-label">Active worktrees ({lanes.length}):</span>
+        {#each lanes as lane (lane.agent_id)}
+          <span class="gp-chip" data-tone="accent" data-kind="label" title={lane.worktree_path || lane.branch}>
+            <Bot class="w-3 h-3" />
+            <span class="font-medium">{lane.agent_id}</span>
+            <GitBranch class="w-2.5 h-2.5 opacity-70" />
+            <span class="font-mono">{lane.branch}</span>
+          </span>
+        {/each}
+      {/if}
+      {#if peers.length > 0}
+        <span class="lanes-label">Live peers ({peers.length}):</span>
+        {#each peers as peer (peer.peer_id)}
+          <span
+            class="gp-chip"
+            data-tone={peer.liveness === "live" ? "ok" : "neutral"}
+            data-kind="label"
+            title={`${peer.provider} · ${peer.surface} · ${peer.turn_state} · ${peer.liveness}`}
+          >
+            <Users class="w-3 h-3" />
+            <span class="font-medium">{peer.peer_id}</span>
+            <span class="opacity-80">{peer.turn_state}</span>
+          </span>
+        {/each}
+      {/if}
     </div>
+  {/if}
+
+  {#if activeDrawer === "peers"}
+    <section class="composer-drawer space-y-3" data-testid="peers-handoffs-drawer" aria-label="Live peers, structured handoffs, and claim transfers">
+      <div class="drawer-header">
+        <span class="font-semibold text-xs">Live peers, structured handoffs &amp; claim transfer</span>
+        <div class="flex items-center gap-1.5">
+          <button type="button" class="gp-btn" data-size="sm" disabled={busy || !repoPath} onclick={() => void refreshPeersPanel()}>
+            Refresh peers
+          </button>
+          <button type="button" class="gp-icon-btn" data-size="sm" onclick={() => (activeDrawer = "none")} aria-label="Close peers panel">
+            <X class="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+        <div class="space-y-1.5">
+          <div class="font-medium text-textPrimary">Live peers ({peers.length})</div>
+          {#if peers.length === 0}
+            <p class="text-micro text-textMuted">No live local peers registered yet.</p>
+          {:else}
+            <ul class="space-y-1 max-h-36 overflow-y-auto">
+              {#each peers as peer (peer.peer_id)}
+                <li class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2">
+                  <div class="min-w-0">
+                    <span class="font-mono font-medium">{peer.peer_id}</span>
+                    <span class="text-textMuted"> · {peer.provider} ({peer.surface})</span>
+                    {#if peer.branch}<span class="font-mono text-textMuted"> · {peer.branch}</span>{/if}
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <span class="gp-chip" data-kind="label" data-tone={peer.liveness === "live" ? "ok" : "neutral"}>{peer.liveness}</span>
+                    <span class="gp-chip" data-kind="label">{peer.turn_state}</span>
+                    {#if peer.capabilities?.supports_idle_wake}
+                      <span class="gp-chip" data-kind="label" data-tone={peer.auto_wake ? "accent" : "neutral"}>wake:{peer.auto_wake ? "on" : "off"}</span>
+                    {/if}
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+
+          <div class="pt-1 font-medium text-textPrimary">Atomic claim transfer</div>
+          <div class="grid grid-cols-2 gap-1.5">
+            <input type="text" class="gp-field" placeholder="From peer" bind:value={transferFromPeer} />
+            <input type="text" class="gp-field" placeholder="To peer" bind:value={transferToPeer} />
+          </div>
+          <div class="flex gap-1.5">
+            <input type="text" class="gp-field flex-1" placeholder="Files (comma-separated, optional = all)" bind:value={transferFilesText} />
+            <button type="button" class="gp-btn" data-size="sm" disabled={busy || !repoPath} onclick={() => void handleClaimTransfer()}>
+              Transfer claims
+            </button>
+          </div>
+        </div>
+
+        <div class="space-y-1.5">
+          <div class="font-medium text-textPrimary">Structured handoffs ({handoffs.length})</div>
+          {#if handoffs.length > 0}
+            <ul class="space-y-1 max-h-36 overflow-y-auto">
+              {#each handoffs as h (h.handoff_id)}
+                <li class="rounded border border-edgeSoft px-2 py-1 space-y-1">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="font-medium truncate">{h.title}</span>
+                    <span class="gp-chip" data-kind="label" data-tone={h.status === "completed" ? "ok" : h.status === "failed" || h.status === "declined" ? "warn" : "accent"}>
+                      {h.status}
+                    </span>
+                  </div>
+                  <div class="text-micro text-textMuted font-mono truncate">
+                    {h.from_peer} → {h.to_peer} · {h.files.length} file(s) · {h.symbols.length} symbol(s)
+                  </div>
+                  <div class="flex flex-wrap gap-1">
+                    {#if h.status === "offered"}
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "accept")}>Accept</button>
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "decline")}>Decline</button>
+                    {:else if h.status === "accepted"}
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "progress")}>Start</button>
+                    {:else if h.status === "in_progress"}
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "complete")}>Complete</button>
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "fail")}>Fail</button>
+                    {/if}
+                    {#if h.status === "offered" || h.status === "accepted" || h.status === "in_progress"}
+                      <button type="button" class="gp-btn" data-size="sm" disabled={busy} onclick={() => void handleTransitionHandoff(h.handoff_id, "cancel")}>Cancel</button>
+                    {/if}
+                  </div>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+          <div class="grid grid-cols-2 gap-1.5">
+            <input type="text" class="gp-field" placeholder="To peer (e.g. codex-1)" bind:value={handoffToPeer} />
+            <input type="text" class="gp-field" placeholder="Handoff title" bind:value={handoffTitle} />
+          </div>
+          <input type="text" class="gp-field w-full" placeholder="Summary / context" bind:value={handoffSummary} />
+          <div class="grid grid-cols-2 gap-1.5">
+            <input type="text" class="gp-field" placeholder="Files (comma-separated)" bind:value={handoffFilesText} />
+            <input type="text" class="gp-field" placeholder="Symbols (comma-separated)" bind:value={handoffSymbolsText} />
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <label class="inline-flex items-center gap-1.5 text-micro">
+              <input type="checkbox" bind:checked={handoffTransferClaims} />
+              Transfer claims with handoff
+            </label>
+            <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={busy || !repoPath} onclick={() => void handleOfferHandoff()}>
+              Offer handoff
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
   {/if}
 
   {#if activeDrawer === "ask"}
@@ -1412,7 +1678,7 @@
                 onclick={() => currentMobileBreakdown && void handleApplyMobileBreakdown(currentMobileBreakdown)}
                 disabled={busy}
                 data-testid="mobile-apply-subtasks-btn"
-                title="Apply {currentMobileBreakdown.steps.length} subtasks from Graft Mobile"
+                title="Apply {currentMobileBreakdown.steps.length} subtasks from mobile companion"
               >
                 <Layers class="w-3.5 h-3.5" /> Apply subtasks
               </button>

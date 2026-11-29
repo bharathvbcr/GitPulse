@@ -358,6 +358,60 @@ impl WorkbenchState {
         }
     }
 
+    /// Resolves a board task for `waylode_kickoff_agent(spawn: "managed")` by
+    /// either its external `gp-*` key (hashed via `intake::item_id`) or its raw
+    /// board item id (`ft-*` / UUID), returning `(item_id, item_revision, repo_id, repo_revision)`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn resolve_task_for_kickoff(
+        &self,
+        repo_path: &str,
+        task_ref: &str,
+    ) -> Result<(String, u64, String, u64), WorkbenchError> {
+        self.with_store(|store| {
+            let (item_id, task_item) = match intake::get_task(store, repo_path, task_ref) {
+                Ok(found) => {
+                    let id = found["item_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            WorkbenchError::new("not_found", "resolved task has no item_id")
+                        })?
+                        .to_string();
+                    (id, found["task"].clone())
+                }
+                Err(_) => {
+                    // Fallback to direct board item id lookup if the task belongs to
+                    // another linked repo or was specified by raw UUID.
+                    let raw = query(store, "items.get", &json!({ "id": task_ref }).to_string())?;
+                    let id = raw["item"]["id"]
+                        .as_str()
+                        .unwrap_or(task_ref)
+                        .to_string();
+                    (id, raw["item"].clone())
+                }
+            };
+            let source_revision = task_item["revision"]
+                .as_u64()
+                .ok_or_else(|| WorkbenchError::new("invalid_state", "task item has no revision"))?;
+            let repo_id = task_item["primary_repository_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    WorkbenchError::new("invalid_state", "task item has no primary_repository_id")
+                })?
+                .to_string();
+            let repo_row = query(
+                store,
+                "repositories.get",
+                &json!({ "id": repo_id }).to_string(),
+            )?;
+            let repo_revision = repo_row["item"]["revision"]
+                .as_u64()
+                .ok_or_else(|| WorkbenchError::new("invalid_state", "repository has no revision"))?;
+            Ok((item_id, source_revision, repo_id, repo_revision))
+        })
+    }
+
     pub(crate) fn shutdown(&self) {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
         // The external-changes loop may be waiting out a hidden window.
@@ -509,6 +563,56 @@ impl WorkbenchState {
                 .as_ref()
                 .ok_or_else(|| WorkbenchError::new("store_error", "Task storage did not open."))?,
         )
+    }
+
+    /// Runs the desktop host's single backed-up schema upgrade gate when the
+    /// profile already exists on disk. Never creates a new profile file.
+    pub(crate) fn ensure_existing_profile_upgraded(&self) -> Result<bool, WorkbenchError> {
+        self.check_open()?;
+        let path = self.profile_path()?;
+        if !path.exists() {
+            return Ok(false);
+        }
+        self.with_store(|_| Ok(()))?;
+        Ok(true)
+    }
+
+    /// Opens an independent read-write handle to an existing profile after
+    /// ensuring the host's single backed-up upgrade gate has run. The returned
+    /// handle refuses workbench schema upgrades so background threads can never
+    /// race or bypass [`upgrade_owned_profile`]. Returns `Ok(None)` when no
+    /// profile file exists yet.
+    pub(crate) fn open_existing_upgraded(&self) -> Result<Option<Store>, WorkbenchError> {
+        if !self.ensure_existing_profile_upgraded()? {
+            return Ok(None);
+        }
+        let path = self.profile_path()?;
+        let mut store = Store::open_existing(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        store.refuse_workbench_upgrades();
+        Ok(Some(store))
+    }
+
+    /// Opens an independent read-only handle after running the upgrade gate if
+    /// the profile already exists, preventing first-launch `schema_upgrade_required`
+    /// races on read-only IPC surfaces (`verifications.board`, `items.lineage`,
+    /// `verifications.status`).
+    pub(crate) fn open_readonly_upgraded(&self) -> Result<Store, WorkbenchError> {
+        self.ensure_existing_profile_upgraded()?;
+        let path = self.profile_path()?;
+        Store::open_readonly(&path).map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+    }
+
+    /// Opens an independent writable handle after running the single backed-up
+    /// upgrade gate (creating the profile if absent). The returned handle
+    /// refuses workbench schema upgrades.
+    pub(crate) fn open_writable_upgraded(&self) -> Result<Store, WorkbenchError> {
+        self.with_store(|_| Ok(()))?;
+        let path = self.profile_path()?;
+        let mut store = Store::open_existing(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        store.refuse_workbench_upgrades();
+        Ok(store)
     }
 
     /// Only the native observer of an already claimed process uses this path.
@@ -675,9 +779,9 @@ impl WorkbenchState {
                 .collect::<Option<_>>()
                 .ok_or_else(|| WorkbenchError::new("invalid_input", "ids are strings."))?;
             // Read-only: a view the board takes on every refresh runs no DDL
-            // and can never contend for the profile's write lock.
-            let store = Store::open_readonly(&self.profile_path()?)
-                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            // and can never contend for the profile's write lock, after the
+            // single backed-up upgrade gate has run if the profile exists.
+            let store = self.open_readonly_upgraded()?;
             return verification_driver::status_batch(
                 &store,
                 &verification_driver::HostBackend(self.clone()),
@@ -689,8 +793,7 @@ impl WorkbenchState {
         // opens read-only, so a view the board takes on every refresh commits
         // nothing and cannot contend for the profile's write lock.
         if method == "items.lineage" {
-            let store = Store::open_readonly(&self.profile_path()?)
-                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+            let store = self.open_readonly_upgraded()?;
             return lineage::read(&store, input);
         }
         if method == "verifications.status" || method == "verifications.run" {
@@ -706,13 +809,11 @@ impl WorkbenchState {
             // The status read is polled while a verification runs. A
             // read-write open commits (it re-applies the schema), and each
             // commit woke every open surface as a change, so it reads only.
-            let path = self.profile_path()?;
             let store = if method == "verifications.status" {
-                Store::open_readonly(&path)
+                self.open_readonly_upgraded()?
             } else {
-                Store::open(&path)
-            }
-            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+                self.open_writable_upgraded()?
+            };
             let backend = verification_driver::HostBackend(self.clone());
             return if method == "verifications.status" {
                 verification_driver::status(&store, &backend, id)
@@ -794,6 +895,35 @@ impl WorkbenchState {
             return self.worker_call(&format!("work.{method}"), params, selection);
         }
         let result = self.with_store(|store| query(store, method, input));
+        // When `runs.get` or `runs.list` observes a managed run that Manvi has
+        // moved to `ready` with a `provider_thread_id`, refresh `peers.json` so
+        // A2A callers learn its real `provider_session_id` without waiting.
+        if let Ok(ref payload) = result {
+            if method == "runs.get" {
+                let item = &payload["item"];
+                if item["kind"] == "managed"
+                    && matches!(item["state"].as_str(), Some("starting" | "running"))
+                    && item["provider_thread_id"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+                {
+                    let _ = managed_run::sync_peer_from_run_item(item, None, None);
+                }
+            } else if method == "runs.list" {
+                if let Some(items) = payload["items"].as_array() {
+                    for item in items {
+                        if item["kind"] == "managed"
+                            && matches!(item["state"].as_str(), Some("starting" | "running"))
+                            && item["provider_thread_id"]
+                                .as_str()
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            let _ = managed_run::sync_peer_from_run_item(item, None, None);
+                        }
+                    }
+                }
+            }
+        }
         // An inbox read, dismiss or snooze, or answering the agent's request in
         // the inspector, may resolve a banner still on screen; the wake lets
         // the coordinator withdraw it now rather than on its next timer, which

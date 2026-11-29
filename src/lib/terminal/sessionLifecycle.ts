@@ -98,6 +98,8 @@ export function createSessionLifecycle(options: {
   title?: string;
   taskRunId?: string;
   continuesRunId?: string;
+  parentSessionId?: string;
+  childAlias?: string;
   /**
    * Whether this session is positively idle — a plain shell at its prompt —
    * so a view going away may end it. Anything else, including "could not
@@ -297,6 +299,8 @@ export function createSessionLifecycle(options: {
           ...(currentPlacement.attention ? { attention: currentPlacement.attention } : {}),
           ...(options.taskRunId ? { taskRunId: options.taskRunId } : {}),
           ...(options.continuesRunId ? { continuesRunId: options.continuesRunId } : {}),
+          ...(options.parentSessionId ? { parentSessionId: options.parentSessionId } : {}),
+          ...(options.childAlias ? { childAlias: options.childAlias } : {}),
         };
         try {
           slot = options.adopting?.() ? registry.adopt(record) : registry.reserve(record);

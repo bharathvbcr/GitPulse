@@ -400,6 +400,40 @@
               }] : [],
             };
           }
+          if (cmd === "cmd_system_permissions_status") {
+            return {
+              os: "macos",
+              bundle: {
+                is_bundled: true,
+                bundle_id: "dev.waylode.app",
+                executable_path: "/Applications/Waylode.app/Contents/MacOS/Waylode",
+                in_applications: true,
+                translocated: false,
+                signing_kind: "developer_id",
+                signing_detail: "Developer ID Application",
+              },
+              permissions: [
+                {
+                  id: "files_and_folders",
+                  title: "Files and Folders",
+                  required: true,
+                  status: "on_demand",
+                  summary: "macOS asks when you open a repository in a protected folder.",
+                  why_needed: "Needed only for Desktop, Documents, or Downloads repositories.",
+                  settings_path: "Privacy & Security → Files and Folders",
+                  settings_pane: "files_and_folders",
+                  can_request_in_app: false,
+                  requires_relaunch: false,
+                  detail: null,
+                },
+              ],
+              never_requested: [
+                { id: "camera", label: "Camera", reason: "Waylode never captures video or photos." },
+              ],
+            };
+          }
+          if (cmd === "cmd_list_trusted_repositories") return [];
+          if (cmd === "cmd_open_system_settings_pane" || cmd === "cmd_revoke_repository_trust") return null;
           return null;
         },
       };
@@ -494,8 +528,14 @@
           await until(() => document.querySelector('[role="dialog"]'));
           await harnessStore.refresh();
           check("the settings dialog opens", document.querySelector('[role="dialog"]'));
-          check("the rail lists nine categories", document.querySelectorAll('[id^="settings-tab-"]').length === 9);
+          check("the rail lists ten categories", document.querySelectorAll('[id^="settings-tab-"]').length === 10);
+          check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
+
+          tab("permissions").click();
+          await wait(60);
+          check("selecting Privacy & Permissions shows its panel and all four cards", !panel("permissions").hidden
+            && ["permissions-environment", "permissions-macos", "permissions-repo-trust", "permissions-privacy-label"].every((id) => Boolean(row(id))));
 
           tab("agents").click();
           await wait(60);

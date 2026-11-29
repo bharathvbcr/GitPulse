@@ -103,12 +103,47 @@ export type ToolStatus = "running" | "ok" | "error" | "denied" | "interrupted";
 
 export type ApprovalState = "open" | "allowed" | "denied" | "void";
 
+export type MaviAttachmentKind = "image" | "file" | "directory";
+
+export interface MaviAttachmentInput {
+  readonly path?: string | null;
+  readonly name: string;
+  readonly kind: MaviAttachmentKind;
+  readonly mimeType?: string | null;
+  readonly dataBase64?: string | null;
+  readonly sizeBytes?: number | null;
+}
+
+export interface MaviAttachmentInfo {
+  readonly path: string | null;
+  readonly name: string;
+  readonly kind: MaviAttachmentKind;
+  readonly mimeType: string | null;
+  readonly sizeBytes: number | null;
+  readonly previewDataUrl?: string | null;
+  readonly warning?: string | null;
+}
+
+export interface MaviAttachmentDraft {
+  readonly id: string;
+  readonly path: string | null;
+  readonly relativePath: string | null;
+  readonly name: string;
+  readonly kind: MaviAttachmentKind;
+  readonly mimeType: string | null;
+  readonly sizeBytes: number | null;
+  readonly previewDataUrl?: string | null;
+  readonly dataBase64?: string | null;
+  readonly warning?: string | null;
+}
+
 export interface UserItem {
   readonly kind: "user";
   readonly id: string;
   readonly turn: number;
   text: string;
   at: number | null;
+  attachments?: readonly MaviAttachmentInfo[];
 }
 
 export interface AssistantItem {

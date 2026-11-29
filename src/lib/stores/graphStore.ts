@@ -1279,7 +1279,5 @@ export function createGraphStore(
   return { ...api, decodeCounters: (): GraphDecodeCounters => ({ ...decodeCounters }) };
 }
 
-export type GraphStoreApi = ReturnType<typeof createGraphStore>;
-
 /** Starts at the compact limit and follows the resource profile (`applyResourceBudgets`). */
 export const graphStore = createGraphStore({ cacheLimit: COMPACT_BUDGETS.graph_cache_repositories });

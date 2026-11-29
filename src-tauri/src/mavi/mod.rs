@@ -32,6 +32,8 @@ pub mod summary;
 pub(crate) mod wire;
 pub(crate) mod worktree;
 
+pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
+
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
@@ -50,7 +52,12 @@ const MAX_LIVE: usize = 12;
 const MAX_KEPT: usize = 48;
 
 /// The arguments that put Claude Code in Mavi's structured mode.
-const CLAUDE_STRUCTURED: [&str; 9] = [
+///
+/// `--allow-dangerously-skip-permissions` only enables switching into
+/// `bypassPermissions` at runtime via `control_request` `set_permission_mode`;
+/// the session still starts in whatever `--permission-mode` `apply_permission_mode`
+/// prepends (default `manual`), and Mavi never forwards `updatedPermissions`.
+const CLAUDE_STRUCTURED: [&str; 10] = [
     "-p",
     "--input-format",
     "stream-json",
@@ -58,6 +65,7 @@ const CLAUDE_STRUCTURED: [&str; 9] = [
     "stream-json",
     "--verbose",
     "--include-partial-messages",
+    "--allow-dangerously-skip-permissions",
     "--permission-prompt-tool",
     "stdio",
 ];
@@ -163,6 +171,10 @@ fn owner_key_for(request: &StartRequest) -> Option<String> {
 }
 
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
+    let mode = request.mode.trim();
+    if mode.is_empty() {
+        return Err("Unsupported provider permission mode.".into());
+    }
     // An unanswered question is not consent, and a terminal agent waiting on
     // the person must be named to them: said to the agent up front.
     let mut args: Vec<String> = vec![
@@ -195,7 +207,7 @@ fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
     }
     let expanded = crate::workbench::terminal_command::apply_permission_mode(
         Some("claude"),
-        Some(&request.mode),
+        Some(mode),
         request.acknowledged,
         Some(args),
     )?;
@@ -394,13 +406,14 @@ fn start(
         session::now_ms(),
         state.counter.fetch_add(1, Ordering::Relaxed)
     );
+    let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     let mut history = earlier_turns(&request, &target)?;
     history.resumed = resume_id;
     let session = Session::spawn(
         id.clone(),
         target,
-        request.mode.clone(),
+        mode,
         model,
         command,
         emit,
@@ -488,9 +501,48 @@ pub async fn cmd_mavi_send(
     state: tauri::State<'_, MaviState>,
     id: String,
     text: String,
+    attachments: Option<Vec<MaviAttachmentInput>>,
 ) -> Result<u64, IpcError> {
     let state = state.inner().clone();
-    off_thread(move || Ok(state.get(&id)?.send(&text)?)).await
+    let attachments = attachments.unwrap_or_default();
+    off_thread(move || Ok(state.get(&id)?.send_with_attachments(&text, &attachments)?)).await
+}
+
+/// Opens the native multi-file picker and inspects the selected files/folders.
+#[tauri::command(async)]
+pub async fn cmd_mavi_pick_files(
+    default_dir: Option<String>,
+) -> Result<Vec<MaviAttachmentInfo>, IpcError> {
+    let mut dialog = rfd::AsyncFileDialog::new().set_title("Attach files");
+    if let Some(dir) = default_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !dir.chars().any(char::is_control) {
+            let path = Path::new(dir);
+            if path.is_dir() {
+                dialog = dialog.set_directory(path);
+            }
+        }
+    }
+    let Some(handles) = dialog.pick_files().await else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = handles
+        .into_iter()
+        .map(|h| h.path().to_string_lossy().into_owned())
+        .collect();
+    off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
+}
+
+/// Inspects local paths and returns attachment metadata (with bounded base64
+/// preview data URLs for valid images <= 5 MiB).
+#[tauri::command(async)]
+pub async fn cmd_mavi_inspect_attachments(
+    paths: Vec<String>,
+) -> Result<Vec<MaviAttachmentInfo>, IpcError> {
+    off_thread(move || Ok(wire::inspect_attachment_paths(paths)?)).await
 }
 
 /// Answers one permission request with `allow` or `deny`.
@@ -527,6 +579,26 @@ pub async fn cmd_mavi_interrupt(
 ) -> Result<(), IpcError> {
     let state = state.inner().clone();
     off_thread(move || Ok(state.get(&id)?.interrupt()?)).await
+}
+
+/// Changes a running thread's permission mode live over the control stream.
+#[tauri::command(async)]
+pub async fn cmd_mavi_set_mode(
+    state: tauri::State<'_, MaviState>,
+    id: String,
+    mode: String,
+    acknowledged: Option<bool>,
+) -> Result<MaviSummary, IpcError> {
+    let state = state.inner().clone();
+    off_thread(move || {
+        let trimmed = mode.trim().to_owned();
+        let wire_mode = crate::workbench::terminal_command::claude_control_permission_mode(
+            &trimmed,
+            acknowledged.unwrap_or(false),
+        )?;
+        Ok(state.get(&id)?.set_mode(trimmed, wire_mode)?)
+    })
+    .await
 }
 
 /// Ends a thread's agent.
@@ -766,6 +838,7 @@ mod tests {
     fn the_mode_comes_from_the_shared_policy_table() {
         let args = claude_args(&request("ask", false)).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
+        assert!(args.iter().any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
             claude_args(&request("bypass", false)).is_err(),
@@ -776,6 +849,10 @@ mod tests {
             "only bypass takes one"
         );
         assert!(claude_args(&request("yolo", false)).is_err());
+        assert!(claude_args(&request("", false)).is_err());
+        assert!(claude_args(&request("   ", false)).is_err());
+        let trimmed = claude_args(&request(" ask ", false)).unwrap();
+        assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
     }
 
     #[test]
@@ -798,5 +875,64 @@ mod tests {
         assert_eq!(relative_to(root, "/r/app/src/a.rs"), "src/a.rs");
         assert_eq!(relative_to(root, "src/a.rs"), "src/a.rs");
         assert_eq!(relative_to(root, "/elsewhere/x"), "/elsewhere/x");
+    }
+
+    #[test]
+    fn attachment_types_use_camel_case_and_reject_unknown_fields() {
+        let parsed: MaviAttachmentInput = serde_json::from_value(serde_json::json!({
+            "path": "/repo/shot.png",
+            "name": "shot.png",
+            "kind": "image",
+            "mimeType": "image/png",
+            "sizeBytes": 42
+        }))
+        .expect("camelCase attachment input parses");
+        assert_eq!(parsed.mime_type.as_deref(), Some("image/png"));
+        assert_eq!(parsed.size_bytes, Some(42));
+        assert_eq!(parsed.data_base64, None);
+
+        let unknown = serde_json::from_value::<MaviAttachmentInput>(serde_json::json!({
+            "name": "a.txt",
+            "kind": "file",
+            "unexpected": true
+        }));
+        assert!(unknown.is_err(), "deny_unknown_fields rejects extra keys");
+
+        let info = MaviAttachmentInfo {
+            path: Some("/repo/a.txt".into()),
+            name: "a.txt".into(),
+            kind: "file".into(),
+            mime_type: Some("text/plain".into()),
+            size_bytes: Some(12),
+            preview_data_url: None,
+            warning: None,
+        };
+        let serialized = serde_json::to_value(&info).unwrap();
+        assert_eq!(serialized["mimeType"], "text/plain");
+        assert_eq!(serialized["sizeBytes"], 12);
+        assert!(serialized.get("previewDataUrl").is_none());
+        assert!(serialized.get("warning").is_none());
+    }
+
+    #[test]
+    fn inspect_attachments_round_trips_real_files_and_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hello.md");
+        let sub = dir.path().join("nested");
+        std::fs::write(&file, "# hi\n").unwrap();
+        std::fs::create_dir(&sub).unwrap();
+
+        let infos = wire::inspect_attachment_paths(vec![
+            file.to_string_lossy().into_owned(),
+            sub.to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].kind, "file");
+        assert_eq!(infos[0].name, "hello.md");
+        assert_eq!(infos[0].mime_type.as_deref(), Some("text/markdown"));
+        assert_eq!(infos[0].size_bytes, Some(5));
+        assert_eq!(infos[1].kind, "directory");
+        assert_eq!(infos[1].name, "nested");
     }
 }

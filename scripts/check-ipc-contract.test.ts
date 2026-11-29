@@ -370,7 +370,16 @@ describe("annotated but unregistered commands", () => {
     // cmd_host_relief_request_pause (a person's request to end a paused tree,
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
-    // terminal children). 371 with cmd_mavi_summarize.
+    // terminal children). 371 with cmd_mavi_summarize. 374 after removing
+    // the 5 dead uninvoked commands from lib.rs/commands. 376 with
+    // cmd_peer_inbox_pending and cmd_peer_set_auto_wake (an agy tab pulls the
+    // wakes kept for it, and stores its Auto-wake choice). 366 after removing
+    // the 10 uncalled codeintel/devmap/workspace IPC slices. 370 after the
+    // Antigravity lane's cmd_inbox_answer, cmd_agent_peers, cmd_agent_handoff
+    // and cmd_claim_transfer, without its Labs cloud commands. 376 after
+    // merging main-dirty-snapshot-3, which adds cmd_mavi_set_mode,
+    // cmd_terminal_grant_to_parent and the terminal console/pool commands.
+    // This is the annotated-command count `bun run check:ipc` reports.
     expect(found.size).toBe(376);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
@@ -386,6 +395,7 @@ describe("annotated but unregistered commands", () => {
       expect(found.has(idleCmd)).toBe(true);
     }
     expect(found.has("cmd_mavi_start")).toBe(true);
+    expect(found.has("cmd_mavi_set_mode")).toBe(true);
     expect(found.has("cmd_mavi_summarize")).toBe(true);
     expect(found.has("cmd_terminal_set_title")).toBe(true);
     for (const steward of ["status", "save", "set_repo", "run_now"]) {

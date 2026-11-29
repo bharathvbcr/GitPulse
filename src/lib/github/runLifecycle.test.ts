@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isSettled, isVerdict } from "../delivery/phase";
-import { runPhase, runStateClass, runStateLabel, runTimelineRow } from "./runLifecycle";
+import { runPhase, runStateLabel, runTimelineRow } from "./runLifecycle";
 import { outcomeFor } from "./runOutcomeFixtures";
 import { RUN_OUTCOMES, type WorkflowRunInfo } from "./types";
 
@@ -194,27 +194,6 @@ describe("malformed input is judged, not trusted", () => {
     expect(() => runPhase(broken)).not.toThrow();
     expect(runPhase(broken)).toBe("unknown");
     expect(() => runStateLabel(broken)).not.toThrow();
-    expect(() => runStateClass(broken)).not.toThrow();
-  });
-});
-
-describe("colour", () => {
-  it("gives every verdict a status role, themed for both schemes", () => {
-    // A bare palette shade is tuned for one theme and sits near 2:1 on the
-    // other's card — on exactly the labels a reader opened the panel to check.
-    // The status roles are defined per theme, so no `dark:` pairing is needed.
-    const expected: Array<[WorkflowRunInfo, string]> = [
-      [makeRun({ conclusion: "success" }), "text-ok"],
-      [makeRun({ conclusion: "failure" }), "text-danger"],
-      [makeRun({ status: "in_progress", conclusion: "" }), "text-warn"],
-    ];
-    for (const [run, role] of expected) {
-      expect(runStateClass(run), `${run.status}/${run.conclusion}`).toBe(role);
-    }
-  });
-
-  it("gives an unjudgeable run no verdict colour", () => {
-    expect(runStateClass(makeRun({ conclusion: "" }))).toBe("text-textMuted");
   });
 });
 

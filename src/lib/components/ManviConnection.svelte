@@ -130,7 +130,8 @@
           <div class="font-medium">Manvi is not installed</div>
           <p class="text-textMuted leading-relaxed">
             {harnessPermissionSummary(harness)} Install Manvi from External CLIs below, or point
-            <span class="font-mono">GITPULSE_MANVI_BIN</span> at the binary, then press Reconnect.
+            <span class="font-mono">WAYLODE_MANVI_BIN</span> (or legacy
+            <span class="font-mono">GITPULSE_MANVI_BIN</span>) at the binary, then press Reconnect.
           </p>
           <button
             type="button"

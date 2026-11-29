@@ -24,6 +24,7 @@
     TriangleAlert,
   } from "@lucide/svelte";
   import MarkdownBody from "../MarkdownBody.svelte";
+  import MaviAttachmentBar from "./MaviAttachmentBar.svelte";
   import MaviToolGroup from "./MaviToolGroup.svelte";
   import MaviApproval from "./MaviApproval.svelte";
   import MaviSessionSummary from "./MaviSessionSummary.svelte";
@@ -66,6 +67,7 @@
     onAnswer,
     onShowTurn,
     onOpenFile,
+    onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
   }: {
@@ -84,6 +86,7 @@
     onAnswer: (requestId: string, decision: "allow" | "deny", message?: string) => Promise<void>;
     onShowTurn: (turn: number) => void;
     onOpenFile: (path: string) => void;
+    onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
   } = $props();
@@ -343,10 +346,24 @@
           <div class="mavi-row"><MaviQuestion tool={row.tool} /></div>
         {:else if row.item.kind === "user"}
           {#if messageStyle === "editorial"}
-            <div class="mavi-row mavi-user-editorial {textClass} text-textPrimary whitespace-pre-wrap select-text">{row.item.text}</div>
+            <div class="mavi-row mavi-user-editorial flex flex-col gap-2 {textClass} text-textPrimary">
+              {#if row.item.attachments?.length}
+                <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
+              {/if}
+              {#if row.item.text}
+                <div class="whitespace-pre-wrap select-text">{row.item.text}</div>
+              {/if}
+            </div>
           {:else}
             <div class="mavi-row mavi-user-row">
-              <div class="mavi-user {textClass} text-textPrimary whitespace-pre-wrap select-text">{row.item.text}</div>
+              <div class="mavi-user flex flex-col gap-2 {textClass} text-textPrimary">
+                {#if row.item.attachments?.length}
+                  <MaviAttachmentBar attachments={row.item.attachments} readonly {root} onOpenFile={onOpenAttachment ?? onOpenFile} />
+                {/if}
+                {#if row.item.text}
+                  <div class="whitespace-pre-wrap select-text">{row.item.text}</div>
+                {/if}
+              </div>
             </div>
           {/if}
         {:else if row.item.kind === "assistant"}

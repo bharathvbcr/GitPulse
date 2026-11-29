@@ -15,8 +15,11 @@
  * - `result.total_cost_usd` is cumulative; a turn's cost is the difference.
  * - Unknown line types are skipped, never an error.
  */
+import { MAVI_MODES } from "./client";
 import type {
   AssistantItem,
+  MaviAttachmentInfo,
+  MaviAttachmentKind,
   MaviHunk,
   ThinkingItem,
   ThreadState,
@@ -470,6 +473,35 @@ function onSystem(state: ThreadState, line: Json, s: Scratch): void {
   }
 }
 
+function parseUserAttachments(raw: unknown): MaviAttachmentInfo[] {
+  const out: MaviAttachmentInfo[] = [];
+  for (const entry of arr(raw)) {
+    const item = obj(entry);
+    if (!item) continue;
+    const name = str(item.name)?.trim();
+    if (!name) continue;
+    const kindRaw = str(item.kind);
+    const kind: MaviAttachmentKind =
+      kindRaw === "image" || kindRaw === "file" || kindRaw === "directory" ? kindRaw : "file";
+    const rawPath = str(item.path);
+    const path = rawPath && rawPath.length > 0 ? rawPath : null;
+    const rawMime = str(item.mimeType);
+    const mimeType = rawMime && rawMime.length > 0 ? rawMime : null;
+    const rawSize = num(item.sizeBytes);
+    const sizeBytes = rawSize !== null && rawSize >= 0 ? Math.trunc(rawSize) : null;
+    const rawWarning = str(item.warning)?.trim();
+    out.push({
+      path,
+      name,
+      kind,
+      mimeType,
+      sizeBytes,
+      ...(rawWarning ? { warning: rawWarning } : {}),
+    });
+  }
+  return out;
+}
+
 function onMavi(state: ThreadState, line: Json): void {
   switch (line.type) {
     case "mavi_user": {
@@ -482,7 +514,15 @@ function onMavi(state: ThreadState, line: Json): void {
         push(state, { kind: "notice", id: `auto:${turn}:${uid(state)}`, turn, tone: "info", text: "A background task reported back, and the agent continued." });
         break;
       }
-      push(state, { kind: "user", id: `u${turn}:${uid(state)}`, turn, text: str(line.text) ?? "", at: num(line.at) });
+      const attachments = parseUserAttachments(line.attachments);
+      push(state, {
+        kind: "user",
+        id: `u${turn}:${uid(state)}`,
+        turn,
+        text: str(line.text) ?? "",
+        at: num(line.at),
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
       if (line.baseline === "unavailable") {
         push(state, { kind: "notice", id: `n${uid(state)}`, turn, tone: "warn", text: "Couldn't read the worktree's state before this turn, so changes made outside the agent's edit tools will not be listed." });
       }
@@ -495,6 +535,20 @@ function onMavi(state: ThreadState, line: Json): void {
           item.approval.state = line.decision === "allow" ? "allowed" : "denied";
         }
       }
+      break;
+    }
+    case "mavi_mode": {
+      const mode = str(line.mode);
+      if (!mode) break;
+      state.permissionMode = mode;
+      const label = MAVI_MODES.find((m) => m.id === mode)?.label ?? mode;
+      push(state, {
+        kind: "notice",
+        id: `mode:${uid(state)}`,
+        turn: state.turn,
+        tone: "info",
+        text: `Permission mode changed to ${label}.`,
+      });
       break;
     }
     case "mavi_interrupt":

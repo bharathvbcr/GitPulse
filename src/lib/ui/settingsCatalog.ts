@@ -519,6 +519,30 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "devmap manvi install update cargo go checks harness code map cli binary toolchain",
   },
   {
+    id: "permissions-environment",
+    section: "permissions",
+    label: "App install & signing identity",
+    keywords: "applications bundle translocation quarantine code signing developer id ad-hoc unsigned persistence",
+  },
+  {
+    id: "permissions-macos",
+    section: "permissions",
+    label: "Operating system permissions",
+    keywords: "privacy security macos tcc files folders desktop documents downloads notifications full disk access automation login items system settings",
+  },
+  {
+    id: "permissions-repo-trust",
+    section: "permissions",
+    label: "Trusted repositories",
+    keywords: "repository trust revoke worktree checkout protected folder desktop documents downloads git safety",
+  },
+  {
+    id: "permissions-privacy-label",
+    section: "permissions",
+    label: "What Waylode never requests",
+    keywords: "privacy label nutrition camera microphone screen recording accessibility input monitoring keylogging contacts calendar photos telemetry analytics local-first",
+  },
+  {
     id: "update-check",
     section: "updates",
     label: "Check for new releases",

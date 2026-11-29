@@ -436,6 +436,13 @@ export function coalescePersistedWorkspace(
   };
 }
 
+function readStoredWorkspaceVersion(storage: StorageLike, key: string): number | null {
+  const parsed = readJsonObject(storage.getItem(key));
+  if (!parsed || typeof parsed.version !== "number") return null;
+  const version = Math.trunc(parsed.version);
+  return Number.isInteger(version) ? version : null;
+}
+
 function readStoredWorkspace(
   storage: StorageLike,
   key: string,
@@ -492,7 +499,11 @@ export function savePersistedWorkspace(
 ): boolean {
   if (!storage) return false;
   try {
-    const existing = readStoredWorkspace(storage, STORAGE_KEY_WORKSPACE, options);
+    const storedVersion = readStoredWorkspaceVersion(storage, STORAGE_KEY_WORKSPACE);
+    const hasFutureBlob = storedVersion !== null && storedVersion > WORKSPACE_VERSION;
+    const existing = hasFutureBlob
+      ? null
+      : readStoredWorkspace(storage, STORAGE_KEY_WORKSPACE, options);
     const next = existing
       ? coalescePersistedWorkspace(existing, data, options, droppedPaths)
       : data;
@@ -505,6 +516,12 @@ export function savePersistedWorkspace(
       storage.setItem(STORAGE_KEY_LAST_PATH, next.activePath);
     } else {
       storage.removeItem(STORAGE_KEY_LAST_PATH);
+    }
+    // Never overwrite a workspace blob written by a newer schema version:
+    // downgrading keeps legacy recents/last-repo updated while preserving the
+    // future vN+1 blob intact for when the user upgrades back.
+    if (hasFutureBlob) {
+      return true;
     }
     if (existing) {
       try {

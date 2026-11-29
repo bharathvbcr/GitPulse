@@ -139,7 +139,9 @@ export function parseListing(raw: unknown): TerminalListing | null {
   if (!optional(row.launcher) || !optional(row.run_id) || typeof row.detached !== "boolean") return null;
   if (row.parent_session_id !== undefined && row.parent_session_id !== null && !text(row.parent_session_id, 128)) return null;
   if (row.title !== undefined && row.title !== null && !text(row.title, 512)) return null;
+  if (row.name !== undefined && row.name !== null && !text(row.name, 128)) return null;
   const parsedTitle = typeof row.title === "string" ? row.title.trim() : "";
+  const parsedName = typeof row.name === "string" ? row.name.trim() : "";
   return {
     id: row.id as string, shell: row.shell as string, cwd: row.cwd as string, repo: row.repo as string,
     launcher: (row.launcher as string | null) ?? null, run_id: (row.run_id as string | null) ?? null,
@@ -147,6 +149,7 @@ export function parseListing(raw: unknown): TerminalListing | null {
     ...(row.ending === true ? { ending: true } : {}),
     ...(typeof row.parent_session_id === "string" ? { parent_session_id: row.parent_session_id } : {}),
     ...(parsedTitle ? { title: parsedTitle } : {}),
+    ...(parsedName ? { name: parsedName } : {}),
     ...(row.protected === true ? { protected: true } : {}),
   };
 }
@@ -193,6 +196,8 @@ function listDetached(
     label,
     launcher,
     ...(resolvedTitle ? { title: resolvedTitle } : {}),
+    ...(listing.parent_session_id ? { parentSessionId: listing.parent_session_id } : {}),
+    ...(listing.name ? { childAlias: listing.name } : {}),
     ...(listing.run_id ? { taskRunId: listing.run_id } : {}),
     ...(family ? { family } : {}),
     status: listing.ending ? ENDING_STATUS : DETACHED_STATUS,

@@ -583,21 +583,39 @@ fn template(label: String) -> LeaseRecord {
     .bounded()
 }
 
-/// The nearest agent session above `pid`, by walking parents (bounded) and
-/// looking each up among the sessions the scan sees.
+/// The nearest agent session above `pid`, looked up among the sessions the scan sees.
 fn agent_ancestor(pid: i32) -> Option<(i32, u64)> {
-    let sessions = crate::sysload::observe_sessions().ok()?;
-    let mut at = crate::sysload::procscan::probe_one(pid)?.ppid;
-    for _ in 0..32 {
-        if at <= 1 {
-            return None;
-        }
-        if let Some(found) = sessions.iter().find(|s| s.pid == at) {
-            return Some((found.pid, found.start_us));
-        }
-        at = crate::sysload::procscan::probe_one(at)?.ppid;
-    }
-    None
+    let sessions: Vec<(i32, u64)> = crate::sysload::observe_sessions()
+        .ok()?
+        .iter()
+        .map(|s| (s.pid, s.start_us))
+        .collect();
+    let me = crate::sysload::procscan::probe_one(pid)?;
+    agent_ancestor_among(
+        pid,
+        (me.ppid, me.start_us),
+        &|at| crate::sysload::procscan::probe_one(at).map(|f| (f.ppid, f.start_us)),
+        &sessions,
+    )
+}
+
+/// [`agent_ancestor`] over injected process links and sessions: the one ancestor walk
+/// ([`crate::sysload::procscan::agent_ancestor_of`]), so a recycled pid or a cycle ends it here as
+/// it does for every other caller.
+fn agent_ancestor_among(
+    pid: i32,
+    (ppid, start_us): (i32, u64),
+    parent_of: &dyn Fn(i32) -> Option<(i32, u64)>,
+    sessions: &[(i32, u64)],
+) -> Option<(i32, u64)> {
+    let found =
+        crate::sysload::procscan::agent_ancestor_of(pid, ppid, start_us, parent_of, &|at| {
+            sessions.iter().any(|(session, _)| *session == at)
+        })?;
+    sessions
+        .iter()
+        .copied()
+        .find(|(session, _)| *session == found)
 }
 
 /// What a person reads as the label of a build: the program and its verb.

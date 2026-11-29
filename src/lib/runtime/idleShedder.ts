@@ -136,8 +136,6 @@ export interface IdleShedder {
   metrics: Readable<IdleShedderMetrics>;
   setMode(mode: IdleMemoryMode): void;
   setPressure(pressure: PressureInput): void;
-  /** Notify explicitly (e.g. when Rust hides the main window to the tray). */
-  noteWindowHidden(hidden: boolean): void;
   /** Manually re-evaluate timers against current visibility & focus. */
   evaluate(): void;
   /** Manually trigger hibernation attempt if safe (for testing or Diagnostics). */
@@ -160,7 +158,6 @@ export function createIdleShedder(
 
   let mode: IdleMemoryMode = deps.initialMode ?? "balanced";
   let pressure: PressureInput = "unavailable";
-  let forcedHidden = false;
   let stopped = false;
 
   let stage: IdleStage = "active";
@@ -205,7 +202,7 @@ export function createIdleShedder(
     }
   };
 
-  const isHidden = () => forcedHidden || isHiddenDocument(doc);
+  const isHidden = () => isHiddenDocument(doc);
   const isUnfocused = () => isHidden() || isBackgroundDocument(doc);
 
   const enterActive = () => {
@@ -389,7 +386,6 @@ export function createIdleShedder(
 
   const onFocus = () => {
     noteForegroundFocus(true);
-    forcedHidden = false;
     evaluate();
   };
   const onBlur = () => {
@@ -397,7 +393,6 @@ export function createIdleShedder(
     evaluate();
   };
   const onVisibility = () => {
-    if (!isHiddenDocument(doc)) forcedHidden = false;
     evaluate();
   };
 
@@ -422,11 +417,6 @@ export function createIdleShedder(
     setPressure(next) {
       if (next === pressure) return;
       pressure = next;
-      evaluate();
-    },
-    noteWindowHidden(hidden) {
-      if (forcedHidden === hidden) return;
-      forcedHidden = hidden;
       evaluate();
     },
     evaluate,

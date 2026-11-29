@@ -1,10 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   activateEditorTab,
-  closeAllEditorTabs,
   closeEditorTabs,
   closeEditorTab,
-  closeOtherEditorTabs,
   dirtyEditorTabPaths,
   emptyEditorTabs,
   openPinned,
@@ -50,9 +48,6 @@ describe("editorTabs", () => {
     state = closeEditorTab(state, "b.ts");
     expect(state.tabs.map((t) => t.path)).toEqual(["a.ts", "c.ts"]);
     expect(state.active).toBe("c.ts");
-    state = closeOtherEditorTabs(state, "a.ts");
-    expect(state.tabs).toEqual([{ path: "a.ts", name: "a.ts", preview: false }]);
-    expect(closeAllEditorTabs().tabs).toEqual([]);
   });
 
   it("activates an open tab without pinning it", () => {
@@ -93,9 +88,7 @@ describe("editorTabs", () => {
     expect(dirtyEditorTabPaths(state, ["b.ts", "clean.ts", "a.ts"], dirty)).toEqual(["a.ts", "b.ts"]);
     // A path with no tab is not a tab to close, dirty or not.
     expect(dirtyEditorTabPaths(state, ["gone.ts"], () => true)).toEqual([]);
-    expect(closeOtherEditorTabs(state, "a.ts").tabs.map((tab) => tab.path)).toEqual(["a.ts"]);
     expect(closeEditorTab(state, "a.ts").tabs.map((tab) => tab.path)).toEqual(["b.ts", "clean.ts"]);
-    expect(closeAllEditorTabs()).toEqual({ tabs: [], active: null });
   });
 
   it("closes only the paths captured by an asynchronous tab operation", () => {

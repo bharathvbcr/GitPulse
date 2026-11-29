@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import {
   clearReveal,
-  colonLineJump,
   consumeReveal,
   goToLineTarget,
   parseColonLineJump,
@@ -183,23 +182,21 @@ describe("parseGoToLineInput", () => {
   });
 });
 
-describe("colonLineJump / parseColonLineJump", () => {
+describe("parseColonLineJump", () => {
   it("recognizes :line and :line:col queries and clamps to file length", () => {
-    expect(colonLineJump(":42", 100)).toBe(42);
-    expect(colonLineJump("  :42:10  ", 100)).toBe(42);
-    expect(colonLineJump(":500", 100)).toBe(100);
     expect(parseColonLineJump(":42", 100)).toEqual({ line: 42, column: null });
-    expect(parseColonLineJump(" :42:10 ", 100)).toEqual({ line: 42, column: 10 });
+    expect(parseColonLineJump("  :42:10  ", 100)).toEqual({ line: 42, column: 10 });
+    expect(parseColonLineJump(":500", 100)).toEqual({ line: 100, column: null });
     expect(parseColonLineJump(":42:0", 100)).toBeNull();
   });
 
   it("ignores non-colon queries, invalid lines, regex mode, and queries with text matches", () => {
-    expect(colonLineJump("42", 100)).toBeNull();
-    expect(colonLineJump(":", 100)).toBeNull();
-    expect(colonLineJump(":0", 100)).toBeNull();
-    expect(colonLineJump(":abc", 100)).toBeNull();
-    expect(colonLineJump(":42", 0)).toBeNull();
-    expect(colonLineJump(":42", 100, { regex: true })).toBeNull();
-    expect(colonLineJump(":42", 100, { hasMatches: true })).toBeNull();
+    expect(parseColonLineJump("42", 100)).toBeNull();
+    expect(parseColonLineJump(":", 100)).toBeNull();
+    expect(parseColonLineJump(":0", 100)).toBeNull();
+    expect(parseColonLineJump(":abc", 100)).toBeNull();
+    expect(parseColonLineJump(":42", 0)).toBeNull();
+    expect(parseColonLineJump(":42", 100, { regex: true })).toBeNull();
+    expect(parseColonLineJump(":42", 100, { hasMatches: true })).toBeNull();
   });
 });

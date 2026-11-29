@@ -16,6 +16,12 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Default token budget for in-process query operations.
+pub mod blast;
+pub use blast::{
+    blast_report, blast_since, CodeintelBlastFile, CodeintelBlastImpactedSymbol,
+    CodeintelBlastModule, CodeintelBlastOwner, CodeintelBlastPayload, CodeintelBlastScope,
+    CodeintelBlastSeed, CodeintelBlastTest, CodeintelBlastUnattributed, MAX_BLAST_DEPTH,
+};
 pub mod suspects;
 pub use suspects::{
     suspects, CodeintelSuspect, CodeintelSuspectScope, CodeintelSuspectsPayload,
@@ -271,7 +277,8 @@ pub fn devmap_db_path(repo_path: &str) -> PathBuf {
 }
 
 /// Locates the zero-copy mmap CSR graph sidecar (`<db_path>.csr`) for a repository.
-pub fn devmap_csr_path(repo_path: &str) -> PathBuf {
+#[cfg(test)]
+fn devmap_csr_path(repo_path: &str) -> PathBuf {
     Store::csr_sidecar_path(&map_path(Path::new(repo_path)))
 }
 

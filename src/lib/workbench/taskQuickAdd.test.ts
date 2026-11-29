@@ -7,7 +7,6 @@ import {
   parseQuickAdd,
   parseQuickAddDue,
   quickAddAssistPlan,
-  isQuickAddMode,
   quickAddDraft,
 } from "./taskQuickAdd";
 import { wallClockBudget } from "../testing/wallClock";
@@ -497,14 +496,6 @@ describe("quickAddAssistPlan", () => {
       expect(result.asks, line).toEqual(parsed.usable ? ["title", "description"] : []);
       for (const field of result.asks) expect(result.sentence, line).toContain(`a ${field}`);
     }
-  });
-});
-
-describe("isQuickAddMode", () => {
-  it("accepts the two modes and nothing else", () => {
-    expect(isQuickAddMode("manual")).toBe(true);
-    expect(isQuickAddMode("assist")).toBe(true);
-    for (const value of ["", "ai", null, undefined, 0, {}, "constructor"]) expect(isQuickAddMode(value)).toBe(false);
   });
 });
 

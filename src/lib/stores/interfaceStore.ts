@@ -468,9 +468,14 @@ export interface InterfacePrefs extends AppearancePrefs {
    * as `auto`, so a preference can never become something Rust has not named.
    */
   preferredEditor: EditorChoice;
+  /** Schema version stamped on every persisted interface-preferences blob. */
+  schemaVersion: number;
 }
 
 const STORAGE_KEY = "gitpulse_interface_prefs";
+
+/** Current persisted schema version for `gitpulse_interface_prefs`. */
+export const INTERFACE_PREFS_SCHEMA_VERSION = 1;
 
 /**
  * Revision of the branch row layout default. Bumped to 1 when the default
@@ -593,7 +598,36 @@ const DEFAULTS: InterfacePrefs = {
   bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
   watchScope: "narrow",
   preferredEditor: DEFAULT_EDITOR_CHOICE,
+  schemaVersion: INTERFACE_PREFS_SCHEMA_VERSION,
 };
+
+const KNOWN_PREF_KEYS = new Set<string>(Object.keys(DEFAULTS));
+/** Retired or migrated keys that must never be resurrected in storage. */
+const RETIRED_PREF_KEYS = new Set<string>([
+  "showWalkthroughButton",
+  "showHeaderActionLabels",
+  "fleetOpen",
+]);
+const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
+const MAX_PRESERVED_UNKNOWN_KEYS = 64;
+
+/**
+ * Unknown top-level keys from storage (e.g. written by a newer Waylode build)
+ * preserved across downgrade read -> write cycles without polluting typed
+ * `InterfacePrefs` state.
+ */
+let preservedUnknownKeys: Record<string, unknown> = {};
+let preservedSchemaVersion: number = INTERFACE_PREFS_SCHEMA_VERSION;
+
+function sanitizeCoachMarks(value: unknown): Record<string, boolean> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(key)) continue;
+    if (typeof entry === "boolean") out[key] = entry;
+  }
+  return out;
+}
 
 /**
  * A copy no caller can use to mutate DEFAULTS. The nested array and record
@@ -661,13 +695,43 @@ function readLegacyDensity(): Density {
 }
 
 function readPrefs(): InterfacePrefs {
+  preservedUnknownKeys = {};
+  preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
   if (typeof window === "undefined" || !window.localStorage) return freshDefaults();
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     // No stored preferences yet: a reader who only ever changed the old
     // density setting still has it under its own key.
     if (!raw) return { ...freshDefaults(), density: readLegacyDensity() };
-    const parsed = JSON.parse(raw) as Partial<InterfacePrefs> & { fleetOpen?: unknown };
+    const rawParsed: unknown = JSON.parse(raw);
+    if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+      return freshDefaults();
+    }
+    const parsed = rawParsed as Partial<InterfacePrefs> & {
+      fleetOpen?: unknown;
+      [key: string]: unknown;
+    };
+    if (
+      typeof parsed.schemaVersion === "number" &&
+      Number.isInteger(parsed.schemaVersion) &&
+      parsed.schemaVersion >= INTERFACE_PREFS_SCHEMA_VERSION
+    ) {
+      preservedSchemaVersion = parsed.schemaVersion;
+    }
+    let keptUnknown = 0;
+    for (const [key, value] of Object.entries(parsed)) {
+      if (
+        KNOWN_PREF_KEYS.has(key) ||
+        RETIRED_PREF_KEYS.has(key) ||
+        UNSAFE_OBJECT_KEYS.has(key) ||
+        value === undefined
+      ) {
+        continue;
+      }
+      if (keptUnknown >= MAX_PRESERVED_UNKNOWN_KEYS) break;
+      preservedUnknownKeys[key] = value;
+      keptUnknown += 1;
+    }
     return {
       ...sanitizeAppearance({
         ...parsed,
@@ -785,10 +849,7 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.commitPaneHeight === "number"
           ? clampPaneHeight(parsed.commitPaneHeight, COMMIT_PANE_BOUNDS)
           : DEFAULTS.commitPaneHeight,
-      seenCoachMarks:
-        parsed.seenCoachMarks && typeof parsed.seenCoachMarks === "object"
-          ? parsed.seenCoachMarks
-          : {},
+      seenCoachMarks: sanitizeCoachMarks(parsed.seenCoachMarks),
       // Anything other than an explicit `true` leaves the check off. A
       // corrupt or partially-written value must never opt a user in.
       checkForUpdates: parsed.checkForUpdates === true,
@@ -823,6 +884,7 @@ function readPrefs(): InterfacePrefs {
         typeof parsed.dismissedUpdateVersion === "string"
           ? parsed.dismissedUpdateVersion
           : DEFAULTS.dismissedUpdateVersion,
+      schemaVersion: INTERFACE_PREFS_SCHEMA_VERSION,
     };
   } catch {
     /* corrupt or unavailable storage falls back to defaults */
@@ -833,7 +895,12 @@ function readPrefs(): InterfacePrefs {
 function persist(prefs: InterfacePrefs) {
   if (typeof window === "undefined" || !window.localStorage) return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    const payload = {
+      ...preservedUnknownKeys,
+      ...prefs,
+      schemaVersion: Math.max(INTERFACE_PREFS_SCHEMA_VERSION, preservedSchemaVersion),
+    };
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
   } catch {
     /* ignore quota / private-mode failures */
   }
@@ -1032,7 +1099,6 @@ function createInterfaceStore() {
     showAllFleetColumns: () => patch({ fleetHiddenColumns: [] }),
     toggleFleetCompact: () => patch((prefs) => ({ fleetCompact: !prefs.fleetCompact })),
     setAgentsOpen: (open: boolean) => patch({ globalSurface: open ? "agents" : "repository" }),
-    toggleAgents: () => patch((prefs) => ({ globalSurface: prefs.globalSurface === "agents" ? "repository" : "agents" })),
     toggleAgentsColumn: (key: string) =>
       patch((prefs) => ({
         agentsHiddenColumns: prefs.agentsHiddenColumns.includes(key)
@@ -1151,11 +1217,15 @@ function createInterfaceStore() {
       })),
     /**
      * Switches the release check between stable releases only and stable
-     * plus betas. The dismissal is cleared, since it was made about the other
-     * channel's answer.
+     * plus betas. The dismissal and last-check timestamp are cleared, since
+     * both were recorded for the other channel's answer.
      */
     setIncludeBetaUpdates: (enabled: boolean) =>
-      patch({ includeBetaUpdates: enabled, dismissedUpdateVersion: "" }),
+      patch({
+        includeBetaUpdates: enabled,
+        dismissedUpdateVersion: "",
+        lastUpdateCheckAt: 0,
+      }),
     /** Records that an automatic check completed, restarting the throttle. */
     markUpdateChecked: (at: number) => patch({ lastUpdateCheckAt: at }),
     /** Silences the notice for one specific version only. */
@@ -1167,7 +1237,11 @@ function createInterfaceStore() {
     setWatchScope: (scope: WatchScope) => patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
     setPreferredEditor: (editor: EditorChoice) =>
       patch({ preferredEditor: isEditorChoice(editor) ? editor : DEFAULT_EDITOR_CHOICE }),
-    reset: () => commit(freshDefaults()),
+    reset: () => {
+      preservedUnknownKeys = {};
+      preservedSchemaVersion = INTERFACE_PREFS_SCHEMA_VERSION;
+      commit(freshDefaults());
+    },
   };
 }
 

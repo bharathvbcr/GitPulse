@@ -59,10 +59,6 @@ export function motionDuration(ms: number, media?: MediaMatch | null): number {
   return prefersReducedMotion(media) ? 0 : ms;
 }
 
-export function fadeParams(media?: MediaMatch | null): { duration: number } {
-  return { duration: motionDuration(140, media) };
-}
-
 export function scaleParams(media?: MediaMatch | null): { duration: number; start: number } {
   return { duration: motionDuration(180, media), start: 0.97 };
 }

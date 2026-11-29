@@ -1,13 +1,6 @@
 import { writable } from "svelte/store";
-import {
-  isResumableSessionRef,
-  isSessionId,
-  normalizePaneFilePath,
-  type LauncherKind,
-  type ResumeLaunch,
-  type SessionKind,
-  type TabKind,
-} from "./tabs";
+import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
+import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { AGENT_PROMPT_MAX_BYTES } from "./agentPromptText";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
@@ -105,6 +98,8 @@ interface LaunchRequest {
   name?: string;
   /** What the launch is for; selects the model it starts on and nothing else. */
   purpose?: LaunchPurpose;
+  /** Explicit permission mode from unattended kickoff requests (`waylode_kickoff_agent`). */
+  permissionMode?: PermissionMode;
   complete(error?: string): void;
 }
 
@@ -173,7 +168,7 @@ export function createTerminalLaunchRequests() {
       launcher: SessionKind,
       prompt?: string,
       signal?: AbortSignal,
-      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose },
+      options?: { autoWake?: boolean; resume?: ResumeLaunch; name?: string; purpose?: LaunchPurpose; permissionMode?: PermissionMode },
     ): Promise<void> {
       // Validates here, at the boundary, so a bad prompt is refused before a
       // panel is asked to open a tab for it. A promptless launch returns null
@@ -347,6 +342,9 @@ export interface AgentKickoffRequest {
   provider: PromptLauncher;
   prompt: string;
   autoWake: boolean;
+  branch?: string;
+  worktreePath?: string;
+  permissionMode?: PermissionMode;
 }
 
 export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest | null {
@@ -360,15 +358,36 @@ export function parseAgentKickoffRequest(payload: unknown): AgentKickoffRequest 
   } catch {
     return null;
   }
+  const branch =
+    typeof raw.branch === "string"
+      ? raw.branch.trim()
+      : undefined;
+  if (branch !== undefined && (branch.length > 256 || /[\0\r\n]/.test(branch))) {
+    return null;
+  }
+  const worktreePath =
+    typeof raw.worktree_path === "string"
+      ? raw.worktree_path.trim()
+      : undefined;
+  if (worktreePath !== undefined && (worktreePath.length > 4096 || worktreePath.includes("\0"))) {
+    return null;
+  }
+  const permissionMode =
+    typeof raw.permission_mode === "string"
+      ? PERMISSION_MODES.find((mode) => mode === raw.permission_mode)
+      : undefined;
   return {
     repo: raw.repo,
     provider: raw.provider,
     prompt: raw.prompt,
     autoWake: raw.auto_wake === true,
+    ...(branch ? { branch } : {}),
+    ...(worktreePath ? { worktreePath } : {}),
+    ...(permissionMode ? { permissionMode } : {}),
   };
 }
 
-/** Listens for unattended `gitpulse_kickoff_agent` (`spawn: "terminal"`) requests. */
+/** Listens for unattended `waylode_kickoff_agent` (`spawn: "terminal"`) requests. */
 export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
   const [{ repoStore }, { toastStore }] = await Promise.all([
     import("../stores/repoStore"),
@@ -384,13 +403,14 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
     try {
       for (let next = waiting.shift(); next; next = waiting.shift()) {
         try {
+          const checkoutPath = next.worktreePath ?? next.repo;
           let canonical: string | null = null;
-          const opened = await repoStore.openRepo(next.repo, {
+          const opened = await repoStore.openRepo(checkoutPath, {
             activate: true,
             onReady: (path) => (canonical = path),
           });
-          const targetRepo = opened ? (canonical ?? next.repo) : null;
-          if (!targetRepo) throw new Error(`${next.repo} couldn't be opened`);
+          const targetRepo = opened ? (canonical ?? checkoutPath) : null;
+          if (!targetRepo) throw new Error(`${checkoutPath} couldn't be opened`);
           repoStore.setTerminalOpen(true);
           for (let waited = 0; terminalLaunchRequests.busy; waited += 100) {
             if (waited >= KICKOFF_WAIT_MS) throw new Error(TERMINAL_SESSION_PENDING);
@@ -398,6 +418,8 @@ export async function installAgentKickoffRequests(): Promise<UnlistenFn> {
           }
           await terminalLaunchRequests.request(targetRepo, next.provider, next.prompt, undefined, {
             autoWake: next.autoWake,
+            ...(next.branch ? { name: next.branch } : {}),
+            ...(next.permissionMode ? { permissionMode: next.permissionMode } : {}),
           });
         } catch (cause) {
           toastStore.error(`An agent kickoff session did not open: ${formatError(cause)}`);

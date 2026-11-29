@@ -18,7 +18,7 @@
    *   trusted repository to run in; without one the warnings section says so
    *   instead of showing an empty, reassuring list.
    */
-  import { AlertTriangle, Check, RefreshCw } from "@lucide/svelte";
+  import { AlertTriangle, Check, RefreshCw, Wrench } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
   import { getDevcouncilSuite } from "../codeintel/client";
@@ -29,6 +29,7 @@
     presetSummary,
     versionText,
   } from "../tools/devcouncilSuite";
+  import { openSetupWizard, setWizardPreset } from "../tools/onboardingStore";
   import type { SuiteReport } from "../codeintel/types";
 
   let {
@@ -75,15 +76,31 @@
 <div class="space-y-2" data-testid="devcouncil-suite">
   <div class="flex items-center justify-between gap-2">
     <h4 class="text-textPrimary text-meta font-medium">DevCouncil components</h4>
-    <button
-      type="button"
-      class="gp-btn" data-size="sm"
-      disabled={loading}
-      onclick={() => void refresh()}
-    >
-      <RefreshCw size={10} class={loading ? "animate-spin" : undefined} />
-      Rescan
-    </button>
+    <div class="flex items-center gap-1.5">
+      {#if report && !report.suite.complete}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={() => {
+            openSetupWizard("devmap", "install");
+            setWizardPreset("analysis");
+          }}
+        >
+          <Wrench size={10} />
+          Set up missing
+        </button>
+      {/if}
+      <button
+        type="button"
+        class="gp-btn" data-size="sm"
+        disabled={loading}
+        onclick={() => void refresh()}
+      >
+        <RefreshCw size={10} class={loading ? "animate-spin" : undefined} />
+        Rescan
+      </button>
+    </div>
   </div>
 
   {#if loadError}

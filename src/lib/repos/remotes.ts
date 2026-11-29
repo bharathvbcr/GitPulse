@@ -91,11 +91,6 @@ export function parseRemoteList(value: unknown): {
   return { remotes, truncated: rec.truncated, failed: false };
 }
 
-/** The URL pushes actually go to: the push URL when set, else the fetch URL. */
-export function effectivePushUrl(remote: RemoteInfo): string | null {
-  return remote.push_url ?? remote.fetch_url;
-}
-
 /**
  * True when this remote fetches from one place and pushes to another.
  *

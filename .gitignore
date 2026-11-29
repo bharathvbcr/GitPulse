@@ -421,6 +421,10 @@ blob-report/
 /src-tauri/crates/waylode-protocol/target/
 /crates/waylode-worktree/target/
 
+# DevCouncil local state
+.devcouncil/*
+!/.devcouncil/
+!.devcouncil/config.yaml
 # Launch plans and copy, the rename plan, a one-off verification record and the
 # social banner are local-only: untracked 2026-11-28, and history up to 33c6e0862
 # still has them. The two user-facing launch guides stay tracked.

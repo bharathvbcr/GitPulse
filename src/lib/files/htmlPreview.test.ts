@@ -5,7 +5,6 @@ import {
   clearHtmlViewMode,
   clearHtmlViewModeIfMatches,
   clearRememberedHtmlViewModes,
-  consumeHtmlViewMode,
   extractTerminalTokenAtCell,
   extractTerminalTokenAtColumn,
   HTML_MODE_TTL_MS,
@@ -62,7 +61,7 @@ describe("isHtmlFile", () => {
 });
 
 describe("htmlViewModeRequest one-shot store", () => {
-  it("records, matches, and consumes mode requests once", () => {
+  it("records, matches, and clears mode requests by target", () => {
     expect(requestHtmlViewMode("/repo/", "./docs/index.html", "split", 1000)).toBe(true);
     const current = get(htmlViewModeRequest);
     expect(current?.mode).toBe("split");
@@ -70,14 +69,16 @@ describe("htmlViewModeRequest one-shot store", () => {
     expect(peekHtmlViewModeMatch(current, "/other", "docs/index.html", 1050)).toBe(false);
     expect(peekHtmlViewModeMatch(current, "/repo", "docs/other.html", 1050)).toBe(false);
 
-    expect(consumeHtmlViewMode("/other", "docs/index.html", 1050)).toBeNull();
-    expect(consumeHtmlViewMode("/repo", "docs/index.html", 1050)).toBe("split");
-    expect(consumeHtmlViewMode("/repo", "docs/index.html", 1050)).toBeNull();
+    expect(matchHtmlViewMode(current, "/other", "docs/index.html", 1050)).toBeNull();
+    expect(matchHtmlViewMode(current, "/repo", "docs/index.html", 1050)?.mode).toBe("split");
+    clearHtmlViewModeIfMatches("/repo", "docs/index.html", 1050);
+    expect(get(htmlViewModeRequest)).toBeNull();
   });
 
   it("expires stale requests past TTL", () => {
     requestHtmlViewMode("/repo", "index.html", "preview", 1000);
-    expect(consumeHtmlViewMode("/repo", "index.html", 1000 + HTML_MODE_TTL_MS + 1)).toBeNull();
+    expect(matchHtmlViewMode(get(htmlViewModeRequest), "/repo", "index.html", 1000 + HTML_MODE_TTL_MS + 1)).toBeNull();
+    clearHtmlViewModeIfMatches("/repo", "index.html", 1000 + HTML_MODE_TTL_MS + 1);
     expect(get(htmlViewModeRequest)).toBeNull();
   });
 
@@ -92,8 +93,10 @@ describe("htmlViewModeRequest one-shot store", () => {
 
   it("matches fallbackPath when a subdir terminal link resolves to repository root", () => {
     expect(requestHtmlViewMode("/repo", "sub/index.html", "split", 1000, "index.html")).toBe(true);
-    expect(consumeHtmlViewMode("/repo", "index.html", 1010)).toBe("split");
-    expect(consumeHtmlViewMode("/repo", "sub/index.html", 1010)).toBeNull();
+    const req = get(htmlViewModeRequest);
+    expect(matchHtmlViewMode(req, "/repo", "index.html", 1010)?.mode).toBe("split");
+    clearHtmlViewModeIfMatches("/repo", "index.html", 1010);
+    expect(get(htmlViewModeRequest)).toBeNull();
   });
 
   it("supports non-destructive multi-host matching via matchHtmlViewMode and clears only matching file", () => {

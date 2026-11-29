@@ -1,5 +1,7 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import { TOUR_STEPS } from "../../tools/productTour";
+import { TOUR_CHAPTERS } from "../../tools/productTourContent";
 
 const source = readFileSync(new URL("./ProductTour.svelte", import.meta.url), "utf8");
 
@@ -23,5 +25,24 @@ describe("ProductTour scroll edge", () => {
     expect(source).not.toMatch(/\btext-xl\b/);
     expect(source).toContain(">Open Tasks</button>");
     expect(source).toContain(">Open Settings</button>");
+    expect(source).toContain(">Open Privacy &amp; Permissions</button>");
+  });
+
+  it("covers all 9 steps with interactive chapter pills", () => {
+    expect(TOUR_STEPS).toHaveLength(9);
+    for (const step of TOUR_STEPS) {
+      expect(TOUR_CHAPTERS[step].title.length).toBeGreaterThan(0);
+    }
+    expect(source).toContain("tour.goTo(index)");
+    expect(source).toContain('aria-label={`Step ${index + 1} of ${TOUR_STEPS.length}: ${meta.title}`}');
+    expect(source).toContain('aria-current={index === $tour.step ? "step" : undefined}');
+    expect(source).toContain("readSystemPermissions");
+    expect(source).toContain("Open System Settings");
+  });
+
+  it("offers direct DevCouncil & Manvi quick install in the Agents & Tools walkthrough step", () => {
+    expect(source).toContain('data-testid="tour-tools-install"');
+    expect(source).toContain("runInstallStack");
+    expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
 });

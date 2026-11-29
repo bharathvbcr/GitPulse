@@ -6,7 +6,6 @@ import {
   collectAttentionAndDoneRows,
   countAgentFilters,
   groupAgentTreeByRepo,
-  hasAttentionOrDone,
   isAgentGroupMode,
   isRowActivelyRunning,
   isRowDone,
@@ -146,38 +145,6 @@ describe("searchMaviRows", () => {
     expect(searchMaviRows(rows, "gitpulse auth")).toEqual([rows[0]]);
     expect(searchMaviRows(rows, "gpu:~/app needs")).toEqual([rows[1]]);
     expect(searchMaviRows(rows, "unknown-query")).toEqual([]);
-  });
-});
-
-describe("hasAttentionOrDone", () => {
-  it("returns false for quiet, dirty, and unread-only rows", () => {
-    const clean = makeRow({ presence: "live" });
-    const dirty = makeRow({ id: "r2", attention: ["dirty"], attentionLabel: "Uncommitted changes" });
-    const unread = makeRow({ id: "r3", attention: ["unmeasured"], attentionLabel: "Changes not read" });
-    expect(hasAttentionOrDone([clean, dirty, unread], [makeMavi()])).toBe(false);
-  });
-
-  it("returns true for any blocking, error, done, idle-waiting, or notice row or descendant", () => {
-    expect(hasAttentionOrDone([makeRow({ attention: ["needs-you"], attentionUrgency: "blocking" })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["error"], attentionUrgency: "error" })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["blocked"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["collision"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["disconnected"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["unstarted"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["pending"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["signalled"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["finished"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["idle-waiting"] })])).toBe(true);
-    expect(hasAttentionOrDone([makeRow({ attention: ["notice"] })])).toBe(true);
-    const parentWithAskingChild = makeRow({
-      children: [makeRow({ id: "c1", parentId: "row-1", attention: ["finished"] })],
-    });
-    expect(hasAttentionOrDone([parentWithAskingChild])).toBe(true);
-  });
-
-  it("returns true when a Mavi row needs action or is ready for review", () => {
-    expect(hasAttentionOrDone([], [makeMavi({ needsAction: true, status: "needs_you" })])).toBe(true);
-    expect(hasAttentionOrDone([], [makeMavi({ needsAction: false, status: "review" })])).toBe(true);
   });
 });
 

@@ -145,6 +145,18 @@ const NO_TS_MIRROR = new Map<string, string>([
     "internal ladder probe; the wizard sees RungStatus.available / block, never this enum",
   ],
   [
+    "SigningKind",
+    "part of `cmd_system_permissions_status`'s snapshot, which no frontend code calls yet (the command is among the orphaned permission commands); when a permissions view consumes it, it needs the named union",
+  ],
+  [
+    "PermissionStatus",
+    "part of `cmd_system_permissions_status`'s snapshot, which no frontend code calls yet (the command is among the orphaned permission commands); when a permissions view branches on a status, it needs the named union",
+  ],
+  [
+    "SystemSettingsPane",
+    "the `settings_pane` hint in `cmd_system_permissions_status`'s snapshot, which no frontend code calls yet (the command is among the orphaned permission commands); when a view opens a pane from it, it needs the named union",
+  ],
+  [
     "ConfigPathStaleReason",
     "ToolConfigView.stale.reason is typed as string in TS; the UI does not branch on the variant",
   ],

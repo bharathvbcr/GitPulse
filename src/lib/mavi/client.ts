@@ -5,6 +5,8 @@
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { invoke } from "../ipc/invoke";
 import type {
+  MaviAttachmentInfo,
+  MaviAttachmentInput,
   MaviConversationCheck,
   MaviEntry,
   MaviEventPayload,
@@ -47,9 +49,16 @@ export type Probe = MaviProbe;
 
 export const maviClient = {
   start: (request: StartRequest) => invoke<MaviSummary>("cmd_mavi_start", { request }),
-  send: (id: string, text: string) => invoke<number>("cmd_mavi_send", { id, text }),
+  send: (id: string, text: string, attachments?: readonly MaviAttachmentInput[]) =>
+    invoke<number>("cmd_mavi_send", attachments?.length ? { id, text, attachments } : { id, text }),
+  pickFiles: (defaultDir?: string | null) =>
+    invoke<MaviAttachmentInfo[]>("cmd_mavi_pick_files", { defaultDir: defaultDir ?? null }),
+  inspectAttachments: (paths: readonly string[]) =>
+    invoke<MaviAttachmentInfo[]>("cmd_mavi_inspect_attachments", { paths }),
   answer: (id: string, requestId: string, decision: "allow" | "deny", message?: string) =>
     invoke<void>("cmd_mavi_answer", { id, requestId, decision, message: message ?? null }),
+  setMode: (id: string, mode: MaviModeId, acknowledged = false) =>
+    invoke<MaviSummary>("cmd_mavi_set_mode", { id, mode, acknowledged }),
   interrupt: (id: string) => invoke<void>("cmd_mavi_interrupt", { id }),
   stop: (id: string) => invoke<void>("cmd_mavi_stop", { id }),
   list: () => invoke<MaviSummary[]>("cmd_mavi_list"),

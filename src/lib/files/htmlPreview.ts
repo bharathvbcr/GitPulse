@@ -215,23 +215,6 @@ export function matchHtmlViewMode(
   return { mode: request.mode, nonce: request.nonce };
 }
 
-/** Consumes the pending mode request if it matches `(repo, path)` and has not expired. */
-export function consumeHtmlViewMode(
-  repo: string | null | undefined,
-  path: string,
-  now: number = Date.now(),
-): HtmlViewMode | null {
-  const current = get(pendingMode);
-  if (!current) return null;
-  if (now - current.at > HTML_MODE_TTL_MS) {
-    pendingMode.set(null);
-    return null;
-  }
-  if (!peekHtmlViewModeMatch(current, repo, path, now)) return null;
-  pendingMode.set(null);
-  return current.mode;
-}
-
 /**
  * Clears the pending mode request when it targets `(repo, path)`.
  * Called when the user explicitly selects a mode button or a line-reveal

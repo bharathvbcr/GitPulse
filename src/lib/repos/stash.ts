@@ -134,36 +134,6 @@ export function stashSubtitle(entry: StashEntry): string {
 }
 
 /**
- * Whether a list the UI is holding still matches what the backend reported.
- *
- * Compared by `(index, oid)` pairs, which is exactly the tuple every action is
- * addressed by: if any pair moved, every action the user could take from the
- * old list is now suspect and the list must be redrawn before acting.
- */
-export function stackMatches(a: readonly StashEntry[], b: readonly StashEntry[]): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i].index !== b[i].index || a[i].oid !== b[i].oid) return false;
-  }
-  return true;
-}
-
-/**
- * The arguments an action must send, or null when the entry cannot be acted on.
- *
- * Returning the pair as one object makes it structurally impossible to send an
- * index without its object id — the mistake this whole module guards against.
- */
-export function stashActionPayload(
-  entry: StashEntry | null | undefined,
-): { index: number; expectedOid: string } | null {
-  if (!entry) return null;
-  if (!Number.isInteger(entry.index) || entry.index < 0) return null;
-  if (!entry.oid || !/^[0-9a-fA-F]+$/.test(entry.oid)) return null;
-  return { index: entry.index, expectedOid: entry.oid };
-}
-
-/**
  * Recognizes the backend's stale-stack refusal, so the UI can respond by
  * refreshing rather than by showing a raw error the user cannot act on.
  *
@@ -173,11 +143,4 @@ export function stashActionPayload(
  */
 export function isStaleStackError(cause: unknown): boolean {
   return ipcErrorKind(cause) === "stale_stash";
-}
-
-/** Empty-state wording that distinguishes "no stashes" from "not loaded". */
-export function stashEmptyMessage(loaded: boolean): string {
-  return loaded
-    ? "No stashed changes."
-    : "Stash list not loaded yet.";
 }

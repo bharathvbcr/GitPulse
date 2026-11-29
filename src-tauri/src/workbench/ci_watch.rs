@@ -960,6 +960,44 @@ impl Backend for HostBackend {
     }
 }
 
+/// The watcher's own connection to the profile owned by `host`, kept only as
+/// long as the file at `host.profile_path()` is still the same inode it opened.
+/// If `workbench.sqlite` is restored or replaced on disk, the stale handle is
+/// dropped and reopened cleanly through `host.open_existing_upgraded()`.
+pub(crate) fn watcher_store<'a>(
+    host: &WorkbenchState,
+    held: &'a mut Option<(Store, super::store_probe::FileId)>,
+) -> Option<&'a Store> {
+    let current = host
+        .profile_path()
+        .ok()
+        .as_deref()
+        .and_then(super::store_probe::FileId::at);
+    if held.as_ref().is_some_and(|(_, opened)| {
+        current
+            .as_ref()
+            .is_none_or(|current| opened.replaced_by(current))
+    }) {
+        *held = None;
+    }
+    if held.is_none() {
+        let identity = current?;
+        match host.open_existing_upgraded() {
+            Ok(Some(store)) => *held = Some((store, identity)),
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!(
+                    target: "workbench",
+                    "ci watch could not open profile: {}: {}",
+                    error.code,
+                    error.message
+                );
+            }
+        }
+    }
+    held.as_ref().map(|(store, _)| store)
+}
+
 /// Start the watcher thread. A thread that fails to start costs automatic CI
 /// news only: the Remote panel still shows runs.
 pub(crate) fn install(host: WorkbenchState) {
@@ -968,16 +1006,9 @@ pub(crate) fn install(host: WorkbenchState) {
         let mut watcher = Watcher::default();
         // Its own connection, like the verification driver's: a sweep waits on
         // `gh`, and the board's reads must not queue behind that.
-        let mut store: Option<Store> = None;
+        let mut held: Option<(Store, super::store_probe::FileId)> = None;
         while host.check_open().is_ok() {
-            if store.is_none() {
-                store = host
-                    .profile_path()
-                    .ok()
-                    .filter(|path| path.exists())
-                    .and_then(|path| Store::open(&path).ok());
-            }
-            if let Some(open) = &store {
+            if let Some(open) = watcher_store(&host, &mut held) {
                 let report = watcher.sweep(open, &backend);
                 watcher.report_health();
                 if report != Report::default() {
@@ -994,3 +1025,52 @@ pub(crate) fn install(host: WorkbenchState) {
 #[cfg(test)]
 #[path = "ci_watch_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod watcher_store_tests {
+    use super::*;
+
+    #[test]
+    fn watcher_store_reopens_when_profile_inode_is_replaced_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.sqlite");
+        let host = WorkbenchState::for_profile(&path);
+        // Seed initial profile and verify watcher opens it.
+        host.board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+        let mut held = None;
+        assert!(watcher_store(&host, &mut held).is_some());
+        let first_id = held.as_ref().unwrap().1;
+
+        // Replace profile on disk with a freshly created database (distinct inode).
+        let replacement = dir.path().join("replacement.sqlite");
+        let replacement_host = WorkbenchState::for_profile(&replacement);
+        replacement_host
+            .board_request("items.list", r#"{"limit":1,"query":""}"#)
+            .unwrap();
+        drop(replacement_host);
+        for suffix in ["-wal", "-shm"] {
+            let mut companion = path.clone().into_os_string();
+            companion.push(suffix);
+            let _ = std::fs::remove_file(companion);
+        }
+        if cfg!(windows) {
+            held = None;
+        }
+        std::fs::rename(&replacement, &path).unwrap();
+
+        assert!(watcher_store(&host, &mut held).is_some());
+        let second_id = held.as_ref().unwrap().1;
+        #[cfg(unix)]
+        assert!(
+            first_id.replaced_by(&second_id),
+            "watcher_store must track and reopen the replacement inode"
+        );
+        let _ = (first_id, second_id);
+
+        // Removing the profile drops the held handle cleanly.
+        std::fs::remove_file(&path).unwrap();
+        assert!(watcher_store(&host, &mut held).is_none());
+        assert!(held.is_none());
+    }
+}

@@ -4,6 +4,7 @@ import { mount } from "svelte";
 import { applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
+import { installChildSpawnListener } from "./lib/terminal/agentEvents";
 import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
@@ -91,10 +92,15 @@ if (isTauri()) {
     console.warn("[terminal] agent kickoff session requests are not being heard:", error);
     return null;
   });
-  registerBootListenersPromise(Promise.all([stopBrowseRequests, stopKickoffRequests]));
+  const stopChildSpawnListener = installChildSpawnListener().catch((error: unknown) => {
+    console.warn("[terminal] child spawn boot listener is not active:", error);
+    return null;
+  });
+  registerBootListenersPromise(Promise.all([stopBrowseRequests, stopKickoffRequests, stopChildSpawnListener]));
   import.meta.hot?.dispose(() => {
     void stopBrowseRequests.then((stop) => stop?.());
     void stopKickoffRequests.then((stop) => stop?.());
+    void stopChildSpawnListener.then((stop) => stop?.());
   });
 }
 

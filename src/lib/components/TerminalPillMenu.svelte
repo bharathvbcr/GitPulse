@@ -522,9 +522,15 @@
     >
       <span class="flex w-full min-w-0 items-center gap-1.5">
         <LauncherIcon kind={session.launcherKind} size={14} />
+        {#if session.parentSessionId}
+          <span class="text-accent shrink-0 text-micro" title="Child session spawned by parent agent" data-testid="terminal-pill-session-child">↳</span>
+        {/if}
         <span class="min-w-0 flex-1 truncate font-medium text-textPrimary" data-testid="terminal-pill-session-title">
           <span class="sr-only">Switch to {" "}</span>{@render highlightedText(session.displayTitle ?? session.agentLabel)}
         </span>
+        {#if session.childAlias}
+          <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-testid="terminal-pill-session-alias">{session.childAlias}</span>
+        {/if}
         {#if session.splitSlot}
           <span class="gp-chip shrink-0 tabular-nums" data-tone={session.isActive ? "accent" : "neutral"} data-testid="terminal-pill-session-split">#{session.splitSlot}</span>
         {/if}

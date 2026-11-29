@@ -1,6 +1,11 @@
 import { describe, expect, it } from "vitest";
+import { get } from "svelte/store";
 import {
+  consumePendingChildSpawns,
   createAgentEventBus,
+  installChildSpawnListener,
+  pendingChildSpawns,
+  resetPendingChildSpawnsForTests,
   type TerminalAgentMetaPayload,
   type TerminalAgentTouchedFilePayload,
   type TerminalChildClosedPayload,
@@ -193,5 +198,65 @@ describe("dispatchTouchedFile", () => {
     expect(bus.dispatchTouchedFile({ id: "mavi:k", repo_path: "relative", path: "a", artifact: false })).toBe(false);
     stop();
     expect(seen).toEqual(["/r:src/a.ts"]);
+  });
+});
+
+describe("pendingChildSpawns boot listener", () => {
+  it("buffers pre-mount child spawns per repo, deduplicates, prunes closes, and drains once", async () => {
+    resetPendingChildSpawnsForTests();
+    const harness = makeHarness();
+    const stop = await installChildSpawnListener(harness.listenFn);
+
+    harness.emit("terminal-child-spawned", {
+      id: "c1",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+      cwd: "/repo/a",
+      shell: "/bin/zsh",
+      launcher: "agy",
+      name: "worker-1",
+      split: true,
+    });
+    harness.emit("terminal-child-spawned", {
+      id: "c1",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+      cwd: "/repo/a",
+      shell: "/bin/zsh",
+      launcher: "agy",
+      name: "worker-1-updated",
+      split: true,
+    });
+    harness.emit("terminal-child-spawned", {
+      id: "c2",
+      parent_session_id: "p2",
+      repo_path: "/repo/b",
+      cwd: "/repo/b",
+      shell: "/bin/zsh",
+      launcher: "claude",
+      split: false,
+    });
+    harness.emit("terminal-child-spawned", {
+      id: "c3",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+      cwd: "/repo/a",
+      shell: "/bin/zsh",
+      launcher: "agy",
+      split: false,
+    });
+    harness.emit("terminal-child-closed", {
+      id: "c3",
+      parent_session_id: "p1",
+      repo_path: "/repo/a",
+    });
+
+    const consumedA = consumePendingChildSpawns("/repo/a/", { caseInsensitive: false });
+    expect(consumedA.map((item) => [item.id, item.name])).toEqual([["c1", "worker-1-updated"]]);
+    expect(consumePendingChildSpawns("/repo/a", { caseInsensitive: false })).toEqual([]);
+    expect(get(pendingChildSpawns).map((item) => item.id)).toEqual(["c2"]);
+
+    stop();
+    resetPendingChildSpawnsForTests();
   });
 });

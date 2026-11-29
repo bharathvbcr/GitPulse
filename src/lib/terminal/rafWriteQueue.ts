@@ -35,8 +35,6 @@ export interface RafWriteQueue {
   flushSync(): void;
   /** Cancel pending timers and settle all queued callbacks without writing (teardown). */
   discard(): void;
-  /** Bytes currently waiting for the next frame. */
-  queuedBytes(): number;
 }
 
 interface QueuedChunk {
@@ -182,6 +180,5 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
       totalBytes = 0;
       for (const item of rest) settleChunk(item);
     },
-    queuedBytes: () => totalBytes,
   };
 }

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import {
   ancestorsOf,
   buildFileTree,
-  filterPathsByQuery,
   flattenFileTree,
   isValidRelativePath,
   joinWorktreePath,
@@ -114,27 +113,6 @@ describe("flattenFileTree", () => {
     const rows = rowsOf(["m/alpha/x.txt", "beta.txt", "m/zeta.txt"]);
     // Root level: beta.txt < m. Inside m: alpha(dir) < zeta.txt(file).
     expect(rows.map((r) => r.name)).toEqual(["beta.txt", "m", "alpha", "x.txt", "zeta.txt"]);
-  });
-});
-
-describe("filterPathsByQuery", () => {
-  const paths = ["src/lib/main.ts", "src/App.svelte", "README.md"];
-
-  it("keeps everything on empty or whitespace queries", () => {
-    expect(filterPathsByQuery(paths, "")).toEqual(paths);
-    expect(filterPathsByQuery(paths, "  ")).toEqual(paths);
-  });
-
-  it("matches basename OR full path, case-insensitively", () => {
-    expect(filterPathsByQuery(paths, "MAIN")).toEqual(["src/lib/main.ts"]);
-    expect(filterPathsByQuery(paths, "src/app")).toEqual(["src/App.svelte"]);
-    expect(filterPathsByQuery(paths, ".md")).toEqual(["README.md"]);
-  });
-
-  it("returns a new array even when nothing is filtered out", () => {
-    const out = filterPathsByQuery(paths, "");
-    expect(out).not.toBe(paths);
-    expect(out).toEqual(paths);
   });
 });
 

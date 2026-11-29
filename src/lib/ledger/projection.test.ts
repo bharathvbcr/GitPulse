@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   eventToAction,
-  isGateRow,
   kindForAction,
   labelFor,
   mergeEvents,
@@ -75,21 +74,6 @@ describe("verdictOf", () => {
     // A verdict we cannot parse is not a verdict that passed. Returning null
     // renders it as "no policy decision", which is the honest reading.
     expect(verdictOf(event({ verdict_json: "{not json" }))).toBeNull();
-  });
-});
-
-describe("isGateRow", () => {
-  it("recognises a gate decision", () => {
-    expect(isGateRow(event({ detail_json: '{"phase":"gate"}' }))).toBe(true);
-  });
-
-  it("does not treat a completion row as a gate row", () => {
-    expect(isGateRow(event({ detail_json: '{"files_changed":3}' }))).toBe(false);
-    expect(isGateRow(event({ detail_json: null }))).toBe(false);
-  });
-
-  it("does not guess when the detail is unreadable", () => {
-    expect(isGateRow(event({ detail_json: "{oops" }))).toBe(false);
   });
 });
 

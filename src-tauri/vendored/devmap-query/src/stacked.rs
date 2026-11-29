@@ -1754,6 +1754,7 @@ pub struct StackedStore {
     /// creates or migrates it: a missing delta reads as an empty one.
     delta: Option<DeltaStore>,
     delta_writable: bool,
+    delta_extraction_schema_version: Option<String>,
     overlay: WorktreeOverlay,
     /// The base edge index merged with the delta's edges, built on first use and
     /// dropped whenever the overlay is rebuilt. Unused while the delta is empty.
@@ -1829,7 +1830,7 @@ impl StackedStore {
             // fresh one.
             delta.limit_wait(deadline.saturating_duration_since(Instant::now()))?;
         }
-        let overlay =
+        let (overlay, delta_extraction_schema_version) =
             build_overlay_from_delta(&wt_root_str, lease.generation_id, &base, delta.as_ref())?;
 
         Ok(Self {
@@ -1840,6 +1841,7 @@ impl StackedStore {
             base,
             delta,
             delta_writable: false,
+            delta_extraction_schema_version,
             overlay,
             merged_edges: Mutex::new(None),
         })
@@ -2304,6 +2306,11 @@ impl StackedStore {
     /// tombstone for a path that is gone, or the hash of the bytes on disk.
     /// Identity by content, not by path: a second edit of a synced path differs.
     fn delta_covers(&self, rel_path: &str) -> bool {
+        if self.delta_extraction_schema_version.as_deref()
+            != Some(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION)
+        {
+            return false;
+        }
         let path = Path::new(rel_path);
         let full = self.worktree_root.join(rel_path);
         if self.overlay.is_file_tombstoned(path) {
@@ -3200,12 +3207,14 @@ impl StackedStore {
 
     fn reload_overlay(&mut self) -> Result<()> {
         let wt_str = self.worktree_root.to_string_lossy().into_owned();
-        self.overlay = build_overlay_from_delta(
+        let (overlay, delta_extraction_schema_version) = build_overlay_from_delta(
             &wt_str,
             self.lease.generation_id,
             &self.base,
             self.delta.as_ref(),
         )?;
+        self.overlay = overlay;
+        self.delta_extraction_schema_version = delta_extraction_schema_version;
         // The merged edge index was built from the overlay just replaced.
         *self
             .merged_edges
@@ -3674,11 +3683,12 @@ fn build_overlay_from_delta(
     generation_id: u32,
     base: &Store,
     delta: Option<&DeltaStore>,
-) -> Result<WorktreeOverlay> {
+) -> Result<(WorktreeOverlay, Option<String>)> {
     let snap = match delta {
         Some(delta) => delta.load_snapshot()?,
         None => Default::default(),
     };
+    let extraction_schema_version = snap.extraction_schema_version.clone();
     let mut overlay = WorktreeOverlay::new(worktree_id.to_string(), u64::from(generation_id));
     overlay.dirty_nodes = RoaringBitmap::new();
 
@@ -3719,7 +3729,7 @@ fn build_overlay_from_delta(
         });
     }
 
-    Ok(overlay)
+    Ok((overlay, extraction_schema_version))
 }
 
 fn extract_delta_edges(rel_path: &str, extraction: &Extraction) -> Vec<DeltaEdgeRecord> {
@@ -7414,14 +7424,60 @@ mod tests {
         (root, wt, lane, store)
     }
 
+    /// The `devmap` binary of the build that produced this test executable.
+    ///
+    /// A unit test gets no `CARGO_BIN_EXE_*`, and the workspace `target/` is
+    /// only where a build lands when nothing redirects it (`CARGO_TARGET_DIR`,
+    /// `--target-dir`, `build.target-dir`, a `--target` triple). The test
+    /// executable lives under the active `<target>/<profile>/` (in `deps/`, or
+    /// `build/<pkg>/<hash>/out/` under cargo's newer layout), so the nearest
+    /// ancestor directory that holds a `devmap` file is the binary of the same
+    /// build, wherever the target directory was pointed.
+    #[cfg(all(feature = "parse", unix))]
+    fn a3_devmap_bin_in(test_exe: &Path) -> Result<PathBuf, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let is_executable = |bin: &Path| {
+            fs::metadata(bin).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        };
+        let mut found = None;
+        for dir in test_exe.ancestors().skip(1) {
+            let bin = dir.join("devmap");
+            if is_executable(&bin) {
+                found = Some(bin);
+                break;
+            }
+            // The profile directory (`target/debug`) holds `deps` or `build`;
+            // nothing above it belongs to this build.
+            if dir.join("deps").is_dir() || dir.join("build").is_dir() {
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            format!(
+                "no devmap binary in any directory above the test executable {}",
+                test_exe.display()
+            )
+        })
+    }
+
+    /// The binary for a test that spawns it. A missing binary means the gate
+    /// could not run, which is neither a pass nor evidence the code is wrong, so
+    /// it stops with a message that says exactly that and how to cover it.
+    #[cfg(all(feature = "parse", unix))]
+    fn a3_require_devmap_bin() -> PathBuf {
+        let exe = std::env::current_exe().expect("the test executable path is readable");
+        a3_devmap_bin_in(&exe).unwrap_or_else(|why| {
+            panic!(
+                "NOT COVERED (the gate could not run; this is not a code failure): {why}. \
+                 Build it into the same target directory first: \
+                 `cargo build -p devmap-cli` with the same CARGO_TARGET_DIR / --target-dir"
+            )
+        })
+    }
+
     #[cfg(all(feature = "parse", unix))]
     fn a3_run_sync_delta(wt: &Path) -> (Option<i32>, String) {
-        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/devmap");
-        assert!(
-            bin.is_file(),
-            "build the devmap binary first: {}",
-            bin.display()
-        );
+        let bin = a3_require_devmap_bin();
         let out = Command::new(&bin)
             .arg("--root")
             .arg(wt)
@@ -7436,6 +7492,40 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             ),
         )
+    }
+
+    /// The locator follows the test executable's own target directory (not the
+    /// workspace `rust/target`) and reports a missing binary as such.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn a3_devmap_bin_is_found_beside_the_test_executable_in_any_target_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_repo_dir("a3-bin-locator");
+        let deps = root.join("custom-target/debug/deps");
+        let new_layout = root.join("custom-target/debug/build/devmap-query/0b2c/out");
+        fs::create_dir_all(&deps).unwrap();
+        fs::create_dir_all(&new_layout).unwrap();
+        let exe = deps.join("devmap_query-0123abcd");
+        let exe_new = new_layout.join("devmap_query-0123abcd");
+        let err = a3_devmap_bin_in(&exe).expect_err("no binary yet");
+        assert!(err.contains("no devmap binary"), "{err}");
+        // Above the profile directory belongs to no build of this target.
+        let above = root.join("custom-target/devmap");
+        fs::write(&above, b"").unwrap();
+        fs::set_permissions(&above, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            a3_devmap_bin_in(&exe).is_err(),
+            "a file above the profile dir"
+        );
+        // A file that is not executable is not the binary.
+        let want = root.join("custom-target/debug/devmap");
+        fs::write(&want, b"").unwrap();
+        fs::set_permissions(&want, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(a3_devmap_bin_in(&exe).is_err(), "a non-executable file");
+        fs::set_permissions(&want, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(a3_devmap_bin_in(&exe).unwrap(), want);
+        assert_eq!(a3_devmap_bin_in(&exe_new).unwrap(), want);
+        let _ = remove_readonly_tree(&root);
     }
 
     /// The recovery a read prints for "a store beside a stale lease" must
@@ -7520,8 +7610,7 @@ mod tests {
     fn a3_sync_delta_racing_a_reader_never_refuses_or_serves_a_torn_delta() {
         let (root, _anchor, lane) = a3_lane("a3-race");
         let wt = lane.canonicalize().unwrap();
-        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/debug/devmap");
-        assert!(bin.is_file(), "build the devmap binary first");
+        let bin = a3_require_devmap_bin();
         for i in 0..4 {
             fs::write(
                 wt.join(format!("src/extra{i}.go")),
@@ -9247,6 +9336,106 @@ mod tests {
             open_lane_base_store(&lease.base_sqlite_path()).is_err(),
             "a stat-identity tamper must still be refused by open_lane_base_store"
         );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn delta_covers_requires_matching_extraction_schema_version() {
+        let root = temp_repo_dir("delta-covers-extract-ver");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let rel = "src/limits.rs";
+        fs::write(
+            lane.join(rel),
+            "pub const MAX_BATCH: usize = 128;\npub fn within_cap(v: usize) -> bool { v < MAX_BATCH }\n",
+        )
+        .unwrap();
+
+        // 1. Syncing writes extraction_schema_version == EXTRACTION_SCHEMA_VERSION -> delta_covers is true.
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        drop(stacked);
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert!(
+            stacked.delta_covers(rel),
+            "delta_covers must be true when extraction_schema_version matches"
+        );
+        assert!(
+            !stacked.unsynced_paths().unwrap().contains(rel),
+            "synced file with matching extraction version must not be reported unsynced"
+        );
+        drop(stacked);
+
+        // 2. Mismatched extraction_schema_version -> delta_covers is false.
+        let delta_path = stack_delta_path(&lane);
+        {
+            let conn = rusqlite::Connection::open(&delta_path).unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO delta_meta (key, value) VALUES ('extraction_schema_version', '0')",
+                [],
+            )
+            .unwrap();
+        }
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert!(
+            !stacked.delta_covers(rel),
+            "delta_covers must be false when extraction_schema_version mismatches"
+        );
+        assert!(
+            stacked.unsynced_paths().unwrap().contains(rel),
+            "mismatched extraction version must mark the file unsynced"
+        );
+        drop(stacked);
+
+        // 3. Missing delta_meta row -> delta_covers is false.
+        {
+            let conn = rusqlite::Connection::open(&delta_path).unwrap();
+            conn.execute(
+                "DELETE FROM delta_meta WHERE key = 'extraction_schema_version'",
+                [],
+            )
+            .unwrap();
+        }
+        let stacked = StackedStore::open(&lane).unwrap();
+        assert!(
+            !stacked.delta_covers(rel),
+            "delta_covers must be false when extraction_schema_version row is missing"
+        );
+        drop(stacked);
+
+        // 4. Pre-existing read-only delta.sqlite without delta_meta table -> opens cleanly without
+        //    `no such table` and delta_covers returns false.
+        {
+            let conn = rusqlite::Connection::open(&delta_path).unwrap();
+            conn.execute_batch("DROP TABLE delta_meta;").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let state_dir = delta_path.parent().unwrap();
+            fs::set_permissions(&delta_path, fs::Permissions::from_mode(0o444)).unwrap();
+            fs::set_permissions(state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let stacked = StackedStore::open(&lane).expect(
+            "pre-existing read-only delta.sqlite without delta_meta must open without no-such-table error",
+        );
+        assert!(
+            !stacked.delta_covers(rel),
+            "delta_covers must be false when delta_meta table is absent"
+        );
+        drop(stacked);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let state_dir = delta_path.parent().unwrap();
+            fs::set_permissions(state_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&delta_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
         let _ = remove_readonly_tree(&root);
     }
 }

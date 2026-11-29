@@ -26,13 +26,10 @@ pub const SCHEME: &str = "waylode://";
 /// Legacy scheme accepted by [`parse`] during the GitPulse -> Waylode transition.
 pub const LEGACY_SCHEME: &str = "gitpulse://";
 
-/// Compatibility alias for [`LEGACY_SCHEME`].
-pub const ALIAS_SCHEME: &str = LEGACY_SCHEME;
-
 /// What a well-formed `gitpulse://` URI addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// A fixed server document: `gitpulse://server/<name>`.
+    /// A fixed server document: `waylode://server/<name>`.
     Server(String),
     /// One facet of one repository.
     Repo { facet: String, path: String },

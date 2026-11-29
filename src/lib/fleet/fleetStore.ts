@@ -93,8 +93,6 @@ export interface FleetStore extends Readable<FleetState> {
   scanAll(family: ScanFamily, targets: readonly RepoTarget[]): Promise<BulkRunReport | null>;
   /** Stops the sweep in flight before its next repository. */
   cancelScan(): void;
-  /** Forgets a recorded failure, so a retry starts from a clean cell. */
-  clearFailure(repoPath: string, family: ScanFamily): void;
   reset(): void;
 }
 
@@ -314,8 +312,6 @@ export function createFleetStore(deps: FleetStoreDeps = {}): FleetStore {
     scanOne,
     scanAll,
     cancelScan,
-    clearFailure: (repoPath, family) =>
-      update((s) => ({ ...s, scanFailures: withoutFailure(s.scanFailures, repoPath, family) })),
     reset: () => {
       inflight?.cancel();
       inflight = null;

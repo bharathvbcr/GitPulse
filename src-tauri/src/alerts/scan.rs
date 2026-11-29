@@ -196,6 +196,8 @@ pub enum TelemetryEvent {
     Osc7501Clear,
     Osc7501Probe,
     LoopbackUrl(String),
+    /// Sticky DECSET/DECRST `?2004h` / `?2004l` bracketed paste mode state.
+    BracketedPasteMode(bool),
     /// An interactive agent dialog is waiting on the user (see
     /// [`Scanner::observe_prompt_line`]); `detail` is the command it names.
     AgentPrompt {
@@ -261,13 +263,33 @@ pub struct Scanner {
     /// A "Requesting permission for:" line was seen and its question has not
     /// been: the command lines collected so far, and how many lines passed.
     prompt_arm: Option<PromptArm>,
+    /// Bounded CSI parameter/intermediate accumulator (only used to detect
+    /// DECSET/DECRST `?2004h`/`?2004l` bracketed paste mode).
+    csi_buf: [u8; 16],
+    csi_len: u8,
 }
 
-/// Marker lines of agy's command permission dialog, as the CLI renders it
-/// (ANSI stripped): a request line, the command, the question, numbered options.
+/// Marker lines of agy's command permission / confirmation dialogs, as the CLI
+/// renders them (ANSI stripped): a request line, the command/action, the
+/// question, numbered options.
 const PROMPT_REQUEST: &str = "Requesting permission for:";
+const PROMPT_REQUEST_PREFIXES: [&str; 5] = [
+    PROMPT_REQUEST,
+    "Do you trust the files in this folder?",
+    "Trust this workspace",
+    "Allow tool call:",
+    "Confirm overwrite:",
+];
 const PROMPT_QUESTION: &str = "Run this command?";
 const PROMPT_OPTION: &str = "1. Yes, run command";
+const PROMPT_CONFIRM_PREFIXES: [&str; 6] = [
+    PROMPT_QUESTION,
+    PROMPT_OPTION,
+    "1. Yes,",
+    "1. Allow",
+    "Allow once",
+    "Yes, I trust this folder",
+];
 /// Lines between the request and its question before the request is dropped.
 const MAX_PROMPT_LINES: u8 = 16;
 /// Bytes of command text kept for a prompt's detail.
@@ -302,6 +324,8 @@ impl Scanner {
             last_osc_title: None,
             agent_prompts: true,
             prompt_arm: None,
+            csi_buf: [0; 16],
+            csi_len: 0,
         }
     }
 
@@ -324,9 +348,17 @@ impl Scanner {
         }
         let line = String::from_utf8_lossy(&self.line_buf);
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix(PROMPT_REQUEST) {
+        if let Some(rest) = PROMPT_REQUEST_PREFIXES
+            .iter()
+            .find_map(|prefix| line.strip_prefix(prefix))
+        {
             let mut arm = PromptArm::default();
-            push_prompt_detail(&mut arm.detail, rest.trim());
+            let detail = if line.starts_with(PROMPT_REQUEST) {
+                rest.trim()
+            } else {
+                line
+            };
+            push_prompt_detail(&mut arm.detail, detail);
             self.prompt_arm = Some(arm);
             return;
         }
@@ -334,7 +366,10 @@ impl Scanner {
             return;
         };
         let option = line.trim_start_matches('>').trim_start();
-        if line == PROMPT_QUESTION || option.starts_with(PROMPT_OPTION) {
+        if PROMPT_CONFIRM_PREFIXES
+            .iter()
+            .any(|p| line == *p || option.starts_with(p))
+        {
             let detail = std::mem::take(&mut arm.detail);
             self.prompt_arm = None;
             self.record_telemetry(TelemetryEvent::AgentPrompt { detail });
@@ -458,7 +493,10 @@ impl Scanner {
                     self.payload.clear();
                     self.overflowed = false;
                 }
-                b'[' => self.state = State::Csi,
+                b'[' => {
+                    self.state = State::Csi;
+                    self.csi_len = 0;
+                }
                 // DCS, SOS, PM, APC: string sequences whose payload may contain
                 // anything, including bytes that would otherwise read as a bell.
                 b'P' | b'X' | b'^' | b'_' => self.state = State::Ignored,
@@ -470,7 +508,24 @@ impl Scanner {
                 // Parameter and intermediate bytes are 0x20-0x3F; a final byte
                 // in 0x40-0x7E ends the sequence.
                 if (0x40..=0x7e).contains(&byte) {
+                    let len = usize::from(self.csi_len);
+                    if len <= self.csi_buf.len() && &self.csi_buf[..len] == b"?2004" {
+                        if byte == b'h' {
+                            self.record_telemetry(TelemetryEvent::BracketedPasteMode(true));
+                        } else if byte == b'l' {
+                            self.record_telemetry(TelemetryEvent::BracketedPasteMode(false));
+                        }
+                    }
+                    self.csi_len = 0;
                     self.state = State::Ground;
+                } else {
+                    let idx = usize::from(self.csi_len);
+                    if idx < self.csi_buf.len() {
+                        self.csi_buf[idx] = byte;
+                        self.csi_len += 1;
+                    } else {
+                        self.csi_len = u8::MAX;
+                    }
                 }
             }
             State::OscIdent => match byte {
