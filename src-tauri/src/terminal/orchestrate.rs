@@ -3634,6 +3634,18 @@ fn spawn_child_internal(
         }
     }
 
+    // Posture checks run before anything that records or creates state for the
+    // child (the pool hash, a lane worktree and its branch), so a refused spawn
+    // leaves the host as it found it.
+    let parent_posture = caller.isolation_posture();
+    let effective_policy = crate::commands::effective_isolation_policy()?;
+    enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
+    let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
+    if want_isolate {
+        // A lane worktree is a host Git mutation outside any sandbox.
+        authorize_host_mutation(parent_posture, "create_worktree")?;
+    }
+
     let labels = params.labels.unwrap_or_default();
     let outlive_parent = params.outlive_parent.unwrap_or(false);
     let clean_pool_id = params
@@ -3657,7 +3669,6 @@ fn spawn_child_internal(
         (None, None)
     };
 
-    let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
     let base_wt_buf = if want_isolate {
         let branch = match params
             .worktree_branch
@@ -3787,9 +3798,6 @@ fn spawn_child_internal(
         (Some(launcher.clone()), agent_args, None, true, None)
     };
 
-    let parent_posture = caller.isolation_posture();
-    let effective_policy = crate::commands::effective_isolation_policy()?;
-    enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let resolved_agent_mode = agent_mode.or_else(|| {
         matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok").then(|| "ask".to_owned())
     });
@@ -5586,6 +5594,29 @@ pub(crate) fn execute_with_shell_reads(
                         pool_matched = true;
                         break;
                     }
+                }
+                // Adopting a child makes the caller its parent, so the same
+                // monotonic rule as a spawn applies: a contained caller may not
+                // take over a less contained child. Checked for the whole pool
+                // before anything is reparented.
+                let caller_posture = caller.isolation_posture();
+                if let Some((cid, rec)) = inner.sessions.iter().find(|(_, rec)| {
+                    rec.pool_id.as_deref() == Some(pool_id.as_str())
+                        && same_repo_family(&rec.repo_path, &canonical_repo)
+                        && rec
+                            .pool_token_hash
+                            .as_ref()
+                            .is_some_and(|h| ct_eq_32(h, &presented_hash))
+                        && !crate::isolation::policy::can_spawn_child(
+                            caller_posture,
+                            rec.isolation_posture,
+                        )
+                }) {
+                    return Err(format!(
+                        "monotonic isolation violation: session at '{}' posture cannot adopt pool child {cid} at '{}' posture",
+                        caller_posture.as_str(),
+                        rec.isolation_posture.as_str()
+                    ));
                 }
                 for (cid, rec) in inner.sessions.iter_mut() {
                     if rec.pool_id.as_deref() == Some(pool_id.as_str())
@@ -8940,6 +8971,131 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn contained_caller_is_refused_before_a_lane_worktree_is_created() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91100-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+        state
+            .orchestration
+            .set_session_isolation_posture(parent, IsolationPosture::Contained);
+        let branch = "agent/contained-refused";
+        let wt_path = crate::engine::worktree::resolve_worktree_path_for_branch_with_layout(
+            &repo,
+            branch,
+            crate::engine::worktree::WorktreeLayout::Lane,
+        )
+        .map_err(|e| e.into_message())
+        .unwrap();
+
+        let err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: Some(true),
+                worktree_branch: Some(branch.into()),
+                pool_id: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("isolation violation"), "{err}");
+        assert!(
+            !wt_path.exists(),
+            "a refused spawn must not create {}",
+            wt_path.display()
+        );
+    }
+
+    #[test]
+    fn contained_caller_cannot_adopt_a_less_contained_pool_child() {
+        use crate::isolation::policy::IsolationPosture;
+
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let owner = "term-91101-1";
+        let _ = state.orchestration.register_test_parent(owner, repo_path);
+        let pool_token = mint_session_token().unwrap();
+        let pool_hash = hash_token(&pool_token).unwrap();
+        let child_token = mint_session_token().unwrap();
+        state
+            .orchestration
+            .register_session(
+                "term-91101-2",
+                &child_token,
+                repo_path,
+                repo_path,
+                "shell",
+                24,
+                80,
+                crate::terminal::new_shared_telemetry(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: owner.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: true,
+                    pool_id: Some("workers".into()),
+                    pool_token_hash: Some(pool_hash),
+                }),
+            )
+            .unwrap();
+        let adopter = "term-91101-3";
+        let adopter_token = state.orchestration.register_test_parent(adopter, repo_path);
+        state
+            .orchestration
+            .set_session_isolation_posture(adopter, IsolationPosture::Contained);
+
+        let err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::AdoptPool {
+                repo_path: repo.clone(),
+                caller_session_id: Some(adopter.into()),
+                caller_token: Some(adopter_token),
+                external_caller_id: None,
+                pool_id: "workers".into(),
+                pool_token,
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("monotonic isolation violation"), "{err}");
+        assert_eq!(
+            state
+                .orchestration
+                .lock()
+                .sessions
+                .get("term-91101-2")
+                .unwrap()
+                .parent_session_id
+                .as_deref(),
+            Some(owner)
+        );
+    }
+
+    #[test]
     fn corrupt_isolation_policy_and_codex_default_mode_do_not_degrade_or_duplicate_sandbox() {
         use crate::isolation::policy::{IsolationPolicy, IsolationPosture};
 
@@ -8957,6 +9113,7 @@ pub(crate) mod tests {
             "codex",
             Some("check status"),
             &AgentLaunchOptions::default(),
+            None,
             repo_dir.path(),
         )
         .unwrap();
