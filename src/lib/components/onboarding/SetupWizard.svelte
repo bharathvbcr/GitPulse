@@ -51,6 +51,8 @@
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
   import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
+  import { hostPlatform } from "../../stores/platformStore";
+  import { bundleInstallTip } from "../../ui/platformCopy";
   import { t } from "../../i18n/translate";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../../ui/transitions";
@@ -474,7 +476,10 @@
           </div>
           <div class="rounded-xl border border-edge/70 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
             <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
-            <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>, and run Waylode from <span class="font-mono">/Applications</span> on macOS.</p>
+            <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
+            {#if bundleInstallTip($hostPlatform.os)}
+              <p>{bundleInstallTip($hostPlatform.os)}</p>
+            {/if}
           </div>
 
         {:else if $wizard.step === "source"}

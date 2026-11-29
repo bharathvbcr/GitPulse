@@ -315,6 +315,16 @@ export function bundleLocationGuidance(inApplications: boolean, isBundled: boole
     : "Running outside /Applications. Move Waylode.app to /Applications so macOS privacy approvals and updates stay consistent.";
 }
 
+/**
+ * Setup-wizard install tip about launching from a translocated disk image, or
+ * null on hosts that have no such thing, so the wizard renders nothing there.
+ */
+export function bundleInstallTip(os: HostOS): string | null {
+  return os === "macos"
+    ? "macOS tip: run Waylode from /Applications rather than a translocated DMG so permissions and CLI links persist."
+    : null;
+}
+
 /** Signing-kind summary and macOS TCC persistence guidance. */
 export function signingGuidanceCopy(kind: "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown"): {
   readonly label: string;

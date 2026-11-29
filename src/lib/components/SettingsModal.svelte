@@ -1729,7 +1729,7 @@
                             onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
                           >
                             {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Antigravity mcp_config.json
+                            Antigravity MCP config
                           </button>
                           <button
                             type="button"
