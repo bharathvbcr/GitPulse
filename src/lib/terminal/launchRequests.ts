@@ -139,6 +139,13 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
   const sessions = writable<AgentTerminal[]>([]);
   let pending: LaunchRequest | null = null;
   let busy = false;
+  // Launches whose trust question is still open. Every caller requests first
+  // and shows the dock second, and a panel mounted in between decides from
+  // `awaiting` whether a launch will open its first tab: without this marker a
+  // launch held at the question was invisible to it, so the panel opened a
+  // shell of its own beside the requested session (or, after a decline, a
+  // shell the backend then refused).
+  const awaitingTrust: string[] = [];
 
   /** Hands one launch to the panel for `fields.repoPath`; resolves once it is claimed and opened. */
   function enqueue(
@@ -214,9 +221,16 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
       // without an approval. Asking here, before a panel is handed anything,
       // means a declined prompt starts nothing; waiting for the backend to
       // refuse instead left a red line naming the very app the person was in.
-      if (deps.ensureTrusted && repoPath.trim()) {
+      // A browser pane runs nothing of the repository's, so it never asks.
+      if (deps.ensureTrusted && repoPath.trim() && launcher !== "browser") {
         if (signal?.aborted) throw new Error(TERMINAL_SESSION_CANCELED);
-        const trusted = await deps.ensureTrusted(repoPath);
+        awaitingTrust.push(repoPath);
+        let trusted: string | null;
+        try {
+          trusted = await deps.ensureTrusted(repoPath);
+        } finally {
+          awaitingTrust.splice(awaitingTrust.indexOf(repoPath), 1);
+        }
         if (trusted === null) throw new Error(TERMINAL_NOT_TRUSTED);
       }
       const trimmedName = options?.name?.trim();
@@ -295,6 +309,15 @@ export function createTerminalLaunchRequests(deps: LaunchRequestDeps = {}) {
     /** Whether a launch is waiting to be claimed; a caller with its own queue waits for this. */
     get busy(): boolean {
       return busy;
+    },
+    /**
+     * Whether a launch for `repoPath`'s checkout is held at its trust question.
+     * It is published synchronously by `request`, so a panel mounted right
+     * after the request treats it like a queued launch and opens no tab of
+     * its own; a decline or an error clears it.
+     */
+    awaiting(repoPath: string, options: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() }): boolean {
+      return awaitingTrust.some((held) => sameRepo(held, repoPath, options));
     },
     /**
      * Claims the pending launch when it is for `repoPath`'s checkout, by

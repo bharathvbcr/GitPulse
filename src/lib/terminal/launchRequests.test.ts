@@ -406,6 +406,52 @@ describe("a session start in a repository that is not trusted", () => {
     expect(ensureTrusted).not.toHaveBeenCalled();
   });
 
+  it("is visible as awaiting the moment request() returns, so a panel mounted right after it opens no tab of its own", async () => {
+    let answer: (path: string | null) => void = () => {};
+    const requests = createTerminalLaunchRequests({
+      ensureTrusted: () => new Promise<string | null>((resolve) => { answer = resolve; }),
+    });
+    expect(requests.awaiting("/inert")).toBe(false);
+    const launched = requests.request("/inert", "shell");
+    // Synchronously, before any microtask turn: what the panel reads at mount.
+    expect(requests.awaiting("/inert")).toBe(true);
+    expect(requests.awaiting("/elsewhere")).toBe(false);
+    answer("/inert");
+    await vi.waitFor(() => expect(get(requests)?.repoPath).toBe("/inert"));
+    expect(requests.awaiting("/inert")).toBe(false);
+    requests.take("/inert")?.complete();
+    await launched;
+  });
+
+  it("clears the awaiting mark on a decline and on an error, leaving nothing queued", async () => {
+    const declined = createTerminalLaunchRequests({ ensureTrusted: async () => null });
+    const first = declined.request("/inert", "shell");
+    expect(declined.awaiting("/inert")).toBe(true);
+    await expect(first).rejects.toThrow(TERMINAL_NOT_TRUSTED);
+    expect(declined.awaiting("/inert")).toBe(false);
+    expect(get(declined)).toBeNull();
+
+    const failing = createTerminalLaunchRequests({ ensureTrusted: async () => { throw new Error("read failed"); } });
+    const second = failing.request("/inert", "shell");
+    expect(failing.awaiting("/inert")).toBe(true);
+    await expect(second).rejects.toThrow("read failed");
+    expect(failing.awaiting("/inert")).toBe(false);
+  });
+
+  it("is consulted by the panel when it decides whether a launch will open its first tab", () => {
+    const panel = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalPanel.svelte"), "utf8");
+    expect(panel).toMatch(/function requestWillOpenFirstTab[\s\S]*terminalLaunchRequests\.awaiting\(repoPath, pathOpts\)/);
+  });
+
+  it("does not ask for a browser pane, which runs nothing of the repository's", async () => {
+    const ensureTrusted = vi.fn(async (path: string) => path);
+    const requests = createTerminalLaunchRequests({ ensureTrusted });
+    const launched = requests.request("/inert", "browser");
+    requests.take("/inert")?.complete();
+    await launched;
+    expect(ensureTrusted).not.toHaveBeenCalled();
+  });
+
   it("does not ask for a launch that was canceled before it began", async () => {
     const ensureTrusted = vi.fn(async (path: string) => path);
     const requests = createTerminalLaunchRequests({ ensureTrusted });

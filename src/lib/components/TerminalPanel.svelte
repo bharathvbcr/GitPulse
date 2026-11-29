@@ -519,6 +519,8 @@
         get(terminalSessions).length < get(terminalSessionLimit);
       if (!needsAnchorShell) return true;
     }
+    // A launch still at its trust question will queue itself on approval.
+    if (repoPath && terminalLaunchRequests.awaiting(repoPath, pathOpts)) return true;
     // A panel mounted for a queued request starts empty: the request opener
     // below opens its tab, through the same admission as every other.
     return Boolean(requestFor(get(taskTerminalRequests), repoPath, pathOpts, checkouts));

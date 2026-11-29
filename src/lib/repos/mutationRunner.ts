@@ -7,6 +7,7 @@ import { clampSession } from "../features/clamp";
 import { disabledFeatures } from "../features/featureStore";
 import type { ViewTab } from "./persist";
 import type { HydrationFacet } from "./hydration";
+import { isCaseInsensitiveFs, sameRepo } from "./paths";
 import type { MutationOutcome, MutationTarget, RepoSession } from "./storeTypes";
 
 /**
@@ -154,7 +155,12 @@ export function createMutationRunner(deps: MutationRunnerDeps) {
       const refusal = readIpcError(first);
       if (refusal?.kind !== "repository_trust_required" || !deps.requestTrust) throw first;
       const named = refusal.detail && typeof refusal.detail === "object" ? (refusal.detail as { path?: unknown }).path : undefined;
-      const trusted = await deps.requestTrust(typeof named === "string" && named ? named : path);
+      // The refusal's path is asked about only when it belongs to the acting
+      // tab (the tab's own checkout or a folder inside it); a refusal about
+      // another repository never raises a prompt for it from this tab's action.
+      const options = { caseInsensitive: isCaseInsensitiveFs() };
+      const belongs = typeof named === "string" && named !== "" && (sameRepo(named, path, options) || named.startsWith(`${path.replace(/[\\/]+$/, "")}/`));
+      const trusted = await deps.requestTrust(belongs ? (named as string) : path);
       if (trusted === null) throw new IpcError("repository_trust_required", MUTATION_NOT_TRUSTED, refusal.detail);
       return await action(path);
     }

@@ -75,6 +75,18 @@ describe("a mutation the backend refuses because the repository is not trusted",
     expect(requestTrust).toHaveBeenCalledWith("/repo/sub");
   });
 
+  it("asks about the acting tab's own checkout when the refusal names another repository", async () => {
+    const requestTrust = vi.fn(async (path: string) => path);
+    const { run } = runner(requestTrust);
+    const action = vi
+      .fn()
+      .mockRejectedValueOnce(new IpcError("repository_trust_required", "refused", { path: "/other" }))
+      .mockResolvedValueOnce(undefined);
+    await run("stage", "a.txt", action);
+    expect(requestTrust).toHaveBeenCalledTimes(1);
+    expect(requestTrust).toHaveBeenCalledWith("/repo");
+  });
+
   it("does not ask for any other failure, including one that only says the same words", async () => {
     const requestTrust = vi.fn(async (path: string) => path);
     const { run } = runner(requestTrust);
