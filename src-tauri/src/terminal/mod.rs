@@ -36,6 +36,8 @@ mod screen_feed;
 pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
+#[cfg(unix)]
+mod sync_scan;
 mod transcript;
 pub use events::{AppEvents, SessionEnded, SessionEvents};
 use executor::Executor;
@@ -4676,13 +4678,38 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             };
             // Sends what has been gathered, unless the session is being torn
             // down: then the bytes are only drained, as `dead_flag` always did.
+            // Where DEC 2026 blocks open and close in what is gathered: a
+            // visible session does not send a message that ends inside one.
+            #[cfg(unix)]
+            let mut sync = sync_scan::SyncScan::new(Instant::now());
             macro_rules! flush {
                 () => {
                     if filled > 0 && !dead_flag.load(Ordering::Relaxed) {
                         deliver(&buf[..filled], &mut failure);
                     }
+                    #[cfg(unix)]
+                    sync.consumed(filled);
                     filled = 0;
                 };
+            }
+            // Sends the first `cut` gathered bytes (the frames that are whole)
+            // and keeps the rest, an open block, to be sent with its closer.
+            #[cfg(unix)]
+            macro_rules! flush_prefix {
+                ($cut:expr) => {{
+                    let cut: usize = $cut;
+                    if cut >= filled {
+                        flush!();
+                    } else if cut > 0 {
+                        if !dead_flag.load(Ordering::Relaxed) {
+                            deliver(&buf[..cut], &mut failure);
+                        }
+                        buf.copy_within(cut..filled, 0);
+                        filled -= cut;
+                        sync.consumed(cut);
+                        gathering_since = Instant::now();
+                    }
+                }};
             }
             // A panic anywhere in the loop (the scanner, an event listener) is
             // contained here: the thread must not end with the child alive and
@@ -4707,11 +4734,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if filled == 0 {
                             gathering_since = Instant::now();
                         }
+                        #[cfg(unix)]
+                        sync.feed(&buf[filled..filled + n], filled, Instant::now());
                         filled += n;
                         // On close, drain kernel output until EOF. Leaving a
                         // full tty queue undrained can prevent a killed writer
                         // from completing on macOS, stranding its process slot.
                         if dead_flag.load(Ordering::Relaxed) {
+                            #[cfg(unix)]
+                            sync.consumed(filled);
                             filled = 0;
                             continue;
                         }
@@ -4722,8 +4753,30 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         // has been gathered once the tty is dry. Off Unix the
                         // read blocks and never says WouldBlock, so each read
                         // is its own message there.
+                        //
+                        // A visible session's message does not end inside an
+                        // open DEC 2026 block: the whole frames before it go
+                        // and the open one waits for its closer (at most
+                        // `SYNC_MAX_HOLD`). A full buffer with no whole frame
+                        // in it is sent as it is: a message is never larger
+                        // than `OUTPUT_CHUNK_BYTES`.
                         if filled == buf.len() || cfg!(not(unix)) {
-                            flush!();
+                            #[cfg(unix)]
+                            {
+                                let cut = if hidden.load(Ordering::Relaxed) {
+                                    filled
+                                } else {
+                                    match sync.sendable(filled, Instant::now()) {
+                                        0 => filled,
+                                        whole => whole,
+                                    }
+                                };
+                                flush_prefix!(cut);
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                flush!();
+                            }
                         } else {
                             // A stream that never goes dry still reaches the
                             // view this often: a visible one at frame rate, a
@@ -4734,7 +4787,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 if held >= GATHER_MAX_HOLD
                                     && !(held < HIDDEN_MAX_HOLD && hidden.load(Ordering::Relaxed))
                                 {
-                                    flush!();
+                                    let cut = if hidden.load(Ordering::Relaxed) {
+                                        filled
+                                    } else {
+                                        sync.sendable(filled, Instant::now())
+                                    };
+                                    flush_prefix!(cut);
                                 }
                             }
                         }
@@ -4751,6 +4809,32 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if filled > 0 {
                             let held = gathering_since.elapsed();
                             let hidden = hidden.load(Ordering::Relaxed);
+                            // A visible session with a DEC 2026 block open
+                            // sends the frames that are whole and waits for
+                            // the closer, bounded by `SYNC_MAX_HOLD`; what
+                            // follows the closer is gathered as usual.
+                            #[cfg(unix)]
+                            if !hidden {
+                                let now = Instant::now();
+                                if sync.holding(now) {
+                                    // The frames before the open block keep
+                                    // gathering for `GATHER_MAX_HOLD` like any
+                                    // other output, then go without it.
+                                    let mut wait = sync.hold_remaining(now);
+                                    if held >= GATHER_MAX_HOLD {
+                                        flush_prefix!(sync.sendable(filled, now));
+                                    } else {
+                                        wait = wait.min(GATHER_MAX_HOLD - held);
+                                    }
+                                    if matches!(
+                                        input::wait_for_output_within(reader_fd, wait),
+                                        Ok(true)
+                                    ) || sync.holding(Instant::now())
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
                             let (limit, quiet) = if hidden {
                                 (HIDDEN_MAX_HOLD, HIDDEN_MAX_HOLD)
                             } else if filled >= GATHER_MIN_BYTES {

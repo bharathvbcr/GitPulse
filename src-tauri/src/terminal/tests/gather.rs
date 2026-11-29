@@ -25,10 +25,6 @@ struct Measured {
 /// Spawns a child printing `frames` frames, `hz` per second (0: as fast as it
 /// can), and returns what the view was sent and what the session counted.
 fn run(frames: usize, hz: u32, writes: usize) -> Measured {
-    let dir = tempfile::tempdir().unwrap();
-    init_test_repo(dir.path());
-    let app = tauri::test::mock_builder().build(crate::context()).unwrap();
-    let state = TerminalSessions::default();
     let pace = if hz == 0 {
         String::new()
     } else {
@@ -46,6 +42,16 @@ fn run(frames: usize, hz: u32, writes: usize) -> Measured {
          my $body = \"x\" x 80; \
          for (1..{frames}) {{ {print} {pace} }}'; exec cat"
     );
+    run_script(script, frames * FRAME_LEN)
+}
+
+/// Runs `script` (which must end in `exec cat`, so the session outlives its
+/// output) until the view has been sent `total` bytes.
+fn run_script(script: String, total: usize) -> Measured {
+    let dir = tempfile::tempdir().unwrap();
+    init_test_repo(dir.path());
+    let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+    let state = TerminalSessions::default();
     let (view, log) = recording();
     let spawned = spawn_session_inner(
         app.handle(),
@@ -61,7 +67,6 @@ fn run(frames: usize, hz: u32, writes: usize) -> Measured {
         None,
     )
     .unwrap();
-    let total = frames * FRAME_LEN;
     let seen = |log: &Arc<Mutex<Vec<Vec<u8>>>>| -> usize {
         log.lock().unwrap().iter().map(Vec::len).sum()
     };
@@ -190,6 +195,38 @@ fn message_stats_do_not_change_the_wire_form_until_something_is_sent() {
     assert_eq!(busy["output_messages"]["messages"], 1);
     let parsed: SessionTelemetry = serde_json::from_value(empty).unwrap();
     assert_eq!(parsed, SessionTelemetry::default());
+}
+
+/// The defect: a renderer that pauses between its opener and the rest of its
+/// frame (20 ms here, well inside the hold) had the opener sent alone, because
+/// a read under `GATHER_MIN_BYTES` was sent at once. Every block was cut.
+#[test]
+fn a_frame_paused_between_its_opener_and_its_closer_is_sent_whole() {
+    let frames = 20;
+    let script = format!(
+        "perl -e 'use Time::HiRes qw(sleep); $|=1; my $body = \"x\" x 80; \
+         for (1..{frames}) {{ print \"\\e[?2026h\\e[H\"; sleep(0.02); \
+         print $body . \"\\e[?2026l\"; sleep(0.02); }}'; exec cat"
+    );
+    let m = run_script(script, frames * FRAME_LEN);
+    report("paused-20ms-inside-block", &m);
+    assert_eq!(m.blocks, frames);
+    assert_eq!(m.split_blocks, 0, "blocks cut across messages");
+}
+
+/// Guards the bound (this passes without the hold too): a block that is never
+/// closed is sent once `SYNC_MAX_HOLD` has run out, and what the program prints
+/// afterwards is not held for a closer it will never send.
+#[test]
+fn a_block_that_is_never_closed_is_sent_at_its_bound_and_later_output_is_not_held() {
+    let script = "perl -e 'use Time::HiRes qw(sleep); $|=1; print \"\\e[?2026hstuck\"; \
+                  sleep(0.3); print \"after\";'; exec cat"
+        .to_string();
+    let m = run_script(script, 8 + 5 + 5);
+    assert_eq!(
+        m.messages,
+        vec![b"\x1b[?2026hstuck".to_vec(), b"after".to_vec()]
+    );
 }
 
 /// The measurement the stage plan asks for: 2000 frames at 60 Hz, then 2000
