@@ -58,7 +58,11 @@ workspace tabs.
   SSH session, say so once in your reply (name the missing command), skip
   the `devmap paths`/`status`/`build` steps above, and navigate by source
   inspection. That is the declared fallback, not a silent one.
-  `waylode-mcp` refuses a repository the desktop app has not trusted.
+  `waylode-mcp` refuses a repository that is neither approved, inside a
+  trusted folder, nor inert (its own Git setup names no program to run). Trust
+  is the person's step: in the app on macOS, or with `waylode-mcp trust <path>`
+  in their own terminal on a headless Linux host (built from source: no Linux
+  build is published). Never run `waylode-mcp trust` yourself.
   `scripts/cloud/setup.sh` installs `devmap`. See
   [docs/CLOUD_SESSIONS.md](docs/CLOUD_SESSIONS.md).
 

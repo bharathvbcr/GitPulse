@@ -102,7 +102,8 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
     const text = context(r.stdout);
     expect(text).toMatch(/DevMap is available \(devmap 9\.9\.9\)/);
     expect(text).toMatch(/at the repo's pin/);
-    expect(text).toMatch(/gitpulse-mcp .* not available/);
+    expect(text).toMatch(/waylode-mcp .*not installed/);
+    expect(text).not.toMatch(/desktop-only trust|is not available in remote sessions/);
   });
 
   it("does not call a binary from an old pin, or an unstamped one, available", () => {
@@ -178,6 +179,88 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
   });
 });
 
+/**
+ * What the hook says about `waylode-mcp`, from what is on PATH and what one
+ * bounded read-only probe of this repository really did. The hook never runs
+ * `trust`, never says the repository is trusted, and never lets a probe that
+ * could not run read as available.
+ */
+describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh and waylode-mcp", () => {
+  /** A sandbox with a devmap that builds, and a `waylode-mcp` stub that logs every call. */
+  function withMcp(name: string, body: string, env: Record<string, string> = {}) {
+    const s = sandbox();
+    const log = path.join(s.dir, "mcp.log");
+    s.installDevmap("true", `source ${PIN}`);
+    s.stub(name, `echo "$*" >> "${log}"\nif [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\n${body}`);
+    const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", ...env });
+    const calls = existsSync(log) ? readFileSync(log, "utf8").trim().split("\n") : [];
+    return { r, text: context(r.stdout), calls };
+  }
+
+  it("says it is not installed when neither name is on PATH, without a stale reason", () => {
+    const s = sandbox();
+    s.installDevmap("true", `source ${PIN}`);
+    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+    expect(text).toMatch(/waylode-mcp .*not installed/);
+    expect(text).toMatch(/no Linux build is published/);
+    expect(text).not.toMatch(/desktop-only|not available in remote sessions/);
+  });
+
+  it("reports the version and the probe's answer, and does not call that trusted", () => {
+    const { r, text, calls } = withMcp("waylode-mcp", `echo '{"ok":true}'`);
+    expect(r.status).toBe(0);
+    expect(text).toMatch(/waylode-mcp 9\.9\.9/);
+    expect(text).toMatch(/answered a read-only probe/);
+    expect(text).toMatch(/not (a claim|proof)[^.]*trusted/);
+    expect(calls).toContain(`call waylode_status repo_path=${root} --compact --timeout-ms 15000`);
+  });
+
+  it("never runs trust, in any form, and never names the flag that skips the prompt", () => {
+    for (const body of [`echo '{"ok":true}'`, `echo "REPOSITORY_TRUST_REQUIRED: x"; exit 1`]) {
+      const { text, calls } = withMcp("waylode-mcp", body);
+      expect(calls.some((call) => /(^|\s)trust(\s|$)/.test(call)), calls.join("|")).toBe(false);
+      expect(text).not.toMatch(/--yes/);
+    }
+  });
+
+  it("reports a refusal as the person's step, naming the command and telling the agent not to run it", () => {
+    const { text } = withMcp("waylode-mcp", `echo "REPOSITORY_TRUST_REQUIRED: not yet" >&2; exit 1`);
+    expect(text).toMatch(/refuses this repository \(REPOSITORY_TRUST_REQUIRED\)/);
+    expect(text).toMatch(/`waylode-mcp trust <path>`/);
+    expect(text).toMatch(/never run `waylode-mcp trust`/);
+    expect(text).not.toMatch(/answered a read-only probe/);
+  });
+
+  it("reports a probe that timed out as unavailable, not as a refusal or an answer", () => {
+    const { text } = withMcp("waylode-mcp", "sleep 20", { WAYLODE_MCP_PROBE_TIMEOUT: "1" });
+    expect(text).toMatch(/did not answer a read-only probe within 1s/);
+    expect(text).toMatch(/UNAVAILABLE/);
+    expect(text).not.toMatch(/answered a read-only probe|refuses this repository/);
+  });
+
+  it("reports a probe that failed with its exit status, not as an answer", () => {
+    const { text } = withMcp("waylode-mcp", `echo "boom" >&2; exit 2`);
+    expect(text).toMatch(/probe failed \(exit 2/);
+    expect(text).toMatch(/UNAVAILABLE/);
+    expect(text).not.toMatch(/answered a read-only probe/);
+  });
+
+  it("falls back to the legacy name and says which one it found", () => {
+    const { text, calls } = withMcp("gitpulse-mcp", `echo '{"ok":true}'`);
+    expect(text).toMatch(/gitpulse-mcp 9\.9\.9|waylode-mcp 9\.9\.9/);
+    expect(text).toMatch(/\(legacy gitpulse-mcp\)/);
+    expect(calls.length).toBeGreaterThan(1);
+  });
+
+  it("still reports waylode-mcp when devmap is missing", () => {
+    const s = sandbox();
+    s.stub("waylode-mcp", `if [ "$1" = --version ]; then echo "waylode-mcp 9.9.9"; exit 0; fi\necho '{"ok":true}'`);
+    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
+    expect(text).toMatch(/UNAVAILABLE/);
+    expect(text).toMatch(/answered a read-only probe/);
+  });
+});
+
 describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
   const pin = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1];
 
@@ -190,7 +273,8 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo not found/);
     expect(r.stdout).not.toMatch(/devmap: AVAILABLE/);
-    expect(r.stdout).toMatch(/gitpulse-mcp: not available on Linux/);
+    expect(r.stdout).toMatch(/waylode-mcp \(legacy gitpulse-mcp\): no published Linux build; not installed by this script/);
+    expect(r.stdout).not.toMatch(/desktop-only trust/);
     expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
     expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
   });

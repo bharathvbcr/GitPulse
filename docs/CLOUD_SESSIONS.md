@@ -1,7 +1,10 @@
 # Cloud, SSH and Remote Control sessions
 
 What a Claude Code session can use of Waylode when it is not running on your
-Mac. Short version: DevMap yes (if installed), Waylode Insights no.
+Mac. Short version: DevMap yes (if installed). Waylode Insights only on a host
+where you built the headless `waylode-mcp` from source and a person trusted the
+repository there ([Headless host](#headless-host-build-from-source-unpublished));
+no Linux build is published, so nothing installs it for you.
 
 Platform facts below are cited to the Claude Code documentation as read on
 2026-11-23 (`cloud-environments`, `settings`, `hooks`, `claude-code-on-the-web`
@@ -12,8 +15,8 @@ under `https://code.claude.com/docs/en/`). Anything not cited is under
 
 | Surface | Runs on | DevMap | `waylode-mcp` / Insights |
 | --- | --- | --- | --- |
-| Cloud session (claude.ai/code) | Anthropic VM, Ubuntu 24.04 x86_64 ([cloud-environments, What's available in cloud sessions](https://code.claude.com/docs/en/cloud-environments.md#whats-available-in-cloud-sessions)) | Yes, if the environment setup script installed it | No |
-| SSH session | Your Linux host, its own `~/.claude` | Yes, after running `scripts/cloud/setup.sh` there | No |
+| Cloud session (claude.ai/code) | Anthropic VM, Ubuntu 24.04 x86_64 ([cloud-environments, What's available in cloud sessions](https://code.claude.com/docs/en/cloud-environments.md#whats-available-in-cloud-sessions)) | Yes, if the environment setup script installed it | No: the setup script does not install it |
+| SSH session | Your Linux host, its own `~/.claude` | Yes, after running `scripts/cloud/setup.sh` there | Only if you built the headless `waylode-mcp` from source on that host and a person trusted the repository there |
 | Remote Control | Your Mac; the phone/web is only a window ([claude-code-on-the-web](https://code.claude.com/docs/en/claude-code-on-the-web.md)) | Yes (it is your local session) | Yes (it is your local session) |
 
 A cloud session reads the repository's committed `.claude/settings.json` (in a
@@ -47,6 +50,14 @@ those and the agent will find it on PATH
   - Does nothing unless `CLAUDE_CODE_REMOTE=true` or `GITPULSE_SESSION_BOOTSTRAP=1`.
   - Never downloads or installs anything.
   - Runs `devmap build --manifest` (bounded to 120 s).
+  - Says what `waylode-mcp` (or the legacy `gitpulse-mcp`) is on this host,
+    from what is on `PATH`: absent, it says it is not installed; present, it
+    reports the bounded `--version` and the real outcome of one bounded
+    read-only probe of this repository (`waylode_status`): it answered, it
+    refused with `REPOSITORY_TRUST_REQUIRED`, it timed out, or it failed. An
+    answer is not a claim that the repository is trusted: a repository whose
+    own Git setup runs nothing answers reads without approval. A probe that
+    could not run is never reported as available. The hook never runs `trust`.
   - Compares the installed build's stamp with the pin in the repo's own `ci.yml`
     and tells the agent when it is NOT at the pin, is the stale release, or has
     no stamp. When devmap is missing it says DevMap and Waylode tools are
@@ -115,17 +126,56 @@ The hook comes from the repository's committed `.claude/settings.json`, so the
 checkout on the host needs it, and Claude Code asks you to trust that folder
 first.
 
-## Not available, and why
+## Headless host (build from source, unpublished)
 
-`waylode-mcp` (or legacy `gitpulse-mcp` — the `waylode_*` / legacy `gitpulse_*` tools: insights, collision risk, ledger, task
-board) is not provided in cloud or SSH sessions:
+A host with no desktop (a Linux cloud VM or an SSH machine) can run the
+headless `waylode-mcp` and `waylode-hook`. This is a manual procedure: no Linux
+build is published (the only release, v0.2.0-beta.1, shipped macOS assets
+only, although `release.yml` has Ubuntu legs), `scripts/cloud/setup.sh` does not
+install them, and nothing here is downloadable until the version-locked bundle
+(T-27) and its toolchain probe (T-45) exist. Run these as the user the agent
+sessions run as:
 
-- no Linux build is published (the only release, v0.2.0-beta.1, shipped macOS
-  assets only, although `release.yml` has Ubuntu legs), and
-- it refuses repositories that have not been trusted, and that trust grant is
-  made in the desktop app on the machine that holds it.
+1. Build from a checkout of this repository, on the host or on one of the same
+   architecture:
+   `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
+   `--no-default-features` leaves out the desktop (the `gui` feature), so no
+   Tauri, GTK or WebKit is built. `bun run check:headless` compiles the same
+   four binaries in CI on Linux. The last end-to-end run was on 2026-11-28, on
+   an x86_64 Ubuntu 24.04 VM and in an arm64 container, before `waylode-ptyd`
+   joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
+2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
+   `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
+3. Add the plugin with Claude Code's own commands, again as that user:
+   `claude plugin marketplace add <checkout>` and
+   `claude plugin install waylode@waylode`.
+4. Trust each repository, in a terminal, by the person who owns the host:
+   `waylode-mcp trust <path>` shows the repository and asks them to type its
+   folder name (over ssh: `ssh -t <host> waylode-mcp trust <path>`).
+   `waylode-mcp trust --folder <dir>` trusts every repository inside `<dir>`,
+   including ones added later; `--list` shows each grant and who recorded it;
+   `--revoke <path>` removes one. `trust` exists only in this headless build:
+   the copy inside the desktop app says so and exits 1. Before any grant, a
+   repository whose own Git setup runs no program (an *inert* one) still
+   answers Git and the read tools; the other tools refuse and name this
+   command. [Security](SECURITY.md#explicit-repository-trust) says what the
+   command can and cannot prove on a host where the agent runs as the same
+   user.
+5. Opt the SessionStart hook in with `GITPULSE_SESSION_BOOTSTRAP=1`, as above.
 
-The setup script says so in its output and does not try to install it.
+An agent must not run `waylode-mcp trust`, and the command refuses inside an
+agent session; the person runs it. `waylode-mcp --help` lists every form.
+
+## Where `waylode-mcp` is not provided
+
+On a cloud session `waylode-mcp` is not provided at all, and on an SSH host it
+is provided only as above:
+
+- no Linux build is published, so `scripts/cloud/setup.sh` does not install it
+  and says so in its output, and
+- where it is built, it refuses repositories that are not approved, inside a
+  trusted folder, or inert. That grant is the person's: the desktop app on
+  macOS, `waylode-mcp trust` on a headless host.
 
 ## Unverified
 

@@ -45,8 +45,8 @@ bound() {
   return "$rc"
 }
 
-NOTE="gitpulse-mcp (gitpulse_* tools) is not available in remote sessions."
 SYSROOT="${DEVMAP_SYSROOT:-}"
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 # Where setup.sh may have put devmap, each with its stamp directory.
 BINS=(); STATES=()
@@ -60,12 +60,40 @@ fi
 BINS+=("$SYSROOT/usr/local/bin"); STATES+=("$SYSROOT/usr/local/share/gitpulse-devmap")
 for b in "${BINS[@]}"; do PATH="$PATH:$b"; done
 
-dm="$(command -v devmap 2>/dev/null || true)"
-if [ -z "$dm" ]; then
-  emit "DevMap and GitPulse tools are UNAVAILABLE in this session (devmap is not installed; $NOTE). Use source inspection (rg, Read) and say so instead of reporting graph answers. scripts/cloud/setup.sh installs devmap."
+# What waylode-mcp is on this host, from what is on PATH and what one bounded
+# read-only probe of this repository really did. The hook never runs `trust`
+# (a grant is a person's step and must never be repository-controlled), never
+# says the repository is trusted, and never lets a probe that could not run
+# read as available. Nothing here names the flag that skips the trust prompt.
+PROBE_TIMEOUT="${WAYLODE_MCP_PROBE_TIMEOUT:-20}"
+mcp="$(command -v waylode-mcp 2>/dev/null || true)"; mcp_legacy=""
+if [ -z "$mcp" ]; then mcp="$(command -v gitpulse-mcp 2>/dev/null || true)"; mcp_legacy=" (legacy gitpulse-mcp)"; fi
+if [ -z "$mcp" ]; then
+  NOTE="waylode-mcp (legacy gitpulse-mcp) is not installed on this host, and no Linux build is published, so the waylode_* tools are unavailable; docs/CLOUD_SESSIONS.md describes a headless build from source."
+else
+  mcp_ver="$(bound 10 "$mcp" --version 2>&1 | head -n 1)"
+  [ -n "$mcp_ver" ] || mcp_ver="$(basename "$mcp") (version unknown)"
+  mcp_label="$mcp_ver$mcp_legacy"
+  probe_out="$(bound "$PROBE_TIMEOUT" "$mcp" call waylode_status "repo_path=$root" --compact --timeout-ms 15000 2>&1)"
+  probe_rc=$?
+  if [ "$probe_rc" -eq 124 ] || [ "$probe_rc" -eq 137 ]; then
+    NOTE="$mcp_label did not answer a read-only probe within ${PROBE_TIMEOUT}s: treat the waylode_* tools as UNAVAILABLE and say so."
+  elif printf '%s' "$probe_out" | grep -Eq 'REPOSITORY_TRUST_REQUIRED|untrusted_repository'; then
+    NOTE="$mcp_label refuses this repository (REPOSITORY_TRUST_REQUIRED), so the waylode_* tools that need trust will not answer. Trusting it is the person's step, in their own terminal on this host: \`waylode-mcp trust <path>\`. You must never run \`waylode-mcp trust\` yourself; ask the person, and do not retry."
+  elif [ "$probe_rc" -eq 4 ]; then
+    NOTE="$mcp_label did not answer a read-only probe within its own 15s deadline: treat the waylode_* tools as UNAVAILABLE and say so."
+  elif [ "$probe_rc" -eq 0 ]; then
+    NOTE="$mcp_label answered a read-only probe (waylode_status) for $root. That is not a claim the repository is trusted: a repository whose own Git setup runs nothing answers reads without approval, and anything that runs code or writes still needs the person's trust (never run \`waylode-mcp trust\` yourself)."
+  else
+    probe_tail="$(printf '%s' "$probe_out" | tail -n 3 | tr '\n' '|' | cut -c1-300)"
+    NOTE="$mcp_label probe failed (exit $probe_rc: ${probe_tail:-no output}): treat the waylode_* tools as UNAVAILABLE and say so."
+  fi
 fi
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+dm="$(command -v devmap 2>/dev/null || true)"
+if [ -z "$dm" ]; then
+  emit "DevMap is UNAVAILABLE in this session (devmap is not installed). Use source inspection (rg, Read) and say so instead of reporting graph answers. scripts/cloud/setup.sh installs devmap. $NOTE"
+fi
 
 # The pin the repo builds against, from the local ci.yml only (no network).
 pin=""
