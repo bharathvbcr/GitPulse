@@ -739,12 +739,17 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source).toContain("{:else if !deferredTabs.has(tab.id)}");
     expect(source).toContain("if (attach) reclaimAdoptedSession(attach);");
   });
-  it("warms restored background tabs ahead of their first show, one at a time while idle", () => {
-    const effect = source.slice(source.indexOf("const prewarmed = new Set<string>();"), source.indexOf("const prewarmed = new Set<string>();") + 1400);
-    expect(effect).toContain("nextPrewarm({");
-    expect(effect).toContain("whenIdle(");
-    expect(effect).toContain('tabStatuses[id] === "starting"');
-    expect(effect).toContain("takeOverDeferred([next])");
+  it("warms through the ledger, only into a laid-out panes area, and lays the pane out until the session starts", () => {
+    const at = source.indexOf("const prewarm = createPrewarmLedger();");
+    const effect = source.slice(at, at + 3200);
+    expect(effect).toContain("prewarm.plan({");
+    expect(effect).toContain("prewarm.begin(next, performance.now()");
+    expect(effect).toContain("hasRenderedBox(panesContainerEl)");
+    expect(effect).toContain("!visible || mode !== \"shell\"");
+    expect(effect).toContain("prewarm.settle(");
+    expect(source).toContain("class:hidden={!isVisiblePane && !warming.has(tab.id)}");
+    expect(source).toContain("class:invisible={!isVisiblePane && warming.has(tab.id)}");
+    expect(source).toContain("inert={!isVisiblePane && warming.has(tab.id)}");
     // The first-show path and the warm-up share one takeover.
     expect(source).toContain("untrack(() => takeOverDeferred(due));");
   });

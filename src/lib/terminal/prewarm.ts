@@ -76,3 +76,54 @@ export function whenIdle(run: () => void, delayMs: number): () => void {
     if (idleHandle !== null && typeof cancelIdleCallback === "function") cancelIdleCallback(idleHandle);
   };
 }
+
+/** A warmed tab that has not settled by now stops counting as busy (a tab parked on a prompt never starts). */
+export const PREWARM_SETTLE_MAX_MS = 8000;
+
+/** The states of `tabStatuses` that mean a started session has finished starting, one way or another. */
+const SETTLED_STATUSES: ReadonlySet<string> = new Set(["running", "exited", "error"]);
+
+/**
+ * What this page has warmed and what is still starting.
+ *
+ * Takeover and the record of it are one call (`begin`), so a caller cannot
+ * take a tab over without it counting against the bound and the one-at-a-time
+ * gate. A warmed tab stays `settling` from its takeover until its session
+ * reports a settled status, it is gone, or `PREWARM_SETTLE_MAX_MS` passes:
+ * while it settles its pane is laid out (invisible) so the attach measures a
+ * real grid, and afterwards it is hidden again like any background tab.
+ */
+export function createPrewarmLedger(max: number = PREWARM_MAX) {
+  const warmed = new Set<string>();
+  const settling = new Map<string, number>();
+  return {
+    /** The next tab to warm, or null: bounded by `max` and one at a time. */
+    plan(input: Omit<PrewarmInput, "warmed" | "busy" | "max">): string | null {
+      return nextPrewarm({ ...input, warmed: warmed.size, busy: settling.size > 0, max });
+    },
+    /** Takes `id` over and records it, in that order, as one step. */
+    begin(id: string, now: number, takeOver: (id: string) => void): void {
+      warmed.add(id);
+      settling.set(id, now);
+      takeOver(id);
+    },
+    /**
+     * Ends the settling of every tab whose status is settled, that is gone, or
+     * that has been settling too long; returns the ids released.
+     */
+    settle(now: number, statusOf: (id: string) => string | undefined, exists: (id: string) => boolean): string[] {
+      const released: string[] = [];
+      for (const [id, since] of settling) {
+        const status = statusOf(id);
+        if (!exists(id) || (status !== undefined && SETTLED_STATUSES.has(status)) || now - since >= PREWARM_SETTLE_MAX_MS) {
+          settling.delete(id);
+          released.push(id);
+        }
+      }
+      return released;
+    },
+    isSettling: (id: string) => settling.has(id),
+    settlingIds: (): string[] => [...settling.keys()],
+    warmedCount: () => warmed.size,
+  };
+}

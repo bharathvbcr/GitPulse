@@ -106,7 +106,8 @@
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
-  import { nextPrewarm, whenIdle, PREWARM_GAP_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
+  import { createPrewarmLedger, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
+  import { hasRenderedBox } from "../terminal/viewControls";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
@@ -1027,29 +1028,52 @@
    * The same takeover for a background tab nobody has opened yet, one at a time
    * while the page is idle (`terminal/prewarm.ts`): the tab a user opens next
    * is already attached and painted instead of constructing on the show.
-   * Warmed tabs are off screen, so they draw on the DOM renderer, hold no GPU
-   * slot and take the slow output lane like any hidden tab.
+   *
+   * The attach must be told a real grid. A tab with no layout box measures
+   * nothing and attaches at 80x24, which resizes the adopted program twice
+   * (the backend's repaint nudge) and again when the tab is shown. So a tab is
+   * warmed only while the panes area is laid out, and its pane is laid out too
+   * (invisible and inert, never hidden with `display: none`) until its session
+   * has started; then it goes back to `hidden` like any background tab, so a
+   * later dock or font change refits only what is shown.
    */
-  const prewarmed = new Set<string>();
+  const prewarm = createPrewarmLedger();
+  let warming = $state<ReadonlySet<string>>(new Set());
   $effect(() => {
-    if (stripRestorePending || deferredTabs.size === 0) return;
-    const busy = [...prewarmed].some((id) => tabStatuses[id] === "starting");
-    const next = nextPrewarm({
+    // `warming` is read so the next tab is planned when the last one settles.
+    if (stripRestorePending || deferredTabs.size === 0 || !visible || mode !== "shell" || warming.size > 0) return;
+    const next = prewarm.plan({
       order: tabState.tabs.map((tab) => tab.id),
       activeId: tabState.activeId,
       deferred: deferredTabs,
-      warmed: prewarmed.size,
-      busy,
     });
     if (next === null) return;
     return whenIdle(
       () => untrack(() => {
-        if (!deferredTabs.has(next)) return;
-        prewarmed.add(next);
-        takeOverDeferred([next]);
+        if (!deferredTabs.has(next) || !panesContainerEl || !hasRenderedBox(panesContainerEl)) return;
+        prewarm.begin(next, performance.now(), (id) => {
+          warming = new Set(prewarm.settlingIds());
+          takeOverDeferred([id]);
+        });
       }),
-      prewarmed.size === 0 ? PREWARM_START_DELAY_MS : PREWARM_GAP_MS,
+      prewarm.warmedCount() === 0 ? PREWARM_START_DELAY_MS : PREWARM_GAP_MS,
     );
+  });
+  /** A warmed tab goes back to a hidden pane once its session has started, ended or failed, or it has taken too long. */
+  $effect(() => {
+    if (warming.size === 0) return;
+    const release = () => {
+      const released = prewarm.settle(
+        performance.now(),
+        (id) => tabStatuses[id],
+        (id) => tabState.tabs.some((tab) => tab.id === id),
+      );
+      if (released.length > 0) untrack(() => { warming = new Set(prewarm.settlingIds()); });
+    };
+    // Tracked: a status or a tab list that changes re-runs this and releases what has settled.
+    release();
+    const timer = setTimeout(() => untrack(release), PREWARM_SETTLE_MAX_MS);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -7365,7 +7389,9 @@
             style={paneBoxStyle(tab.id)}
             data-pane-id={tab.id}
             data-split-active={splitRoot && isFocusedPane ? "true" : "false"}
-            class:hidden={!isVisiblePane}
+            class:hidden={!isVisiblePane && !warming.has(tab.id)}
+            class:invisible={!isVisiblePane && warming.has(tab.id)}
+            inert={!isVisiblePane && warming.has(tab.id)}
             onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
             onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
             ondragover={(event) => {

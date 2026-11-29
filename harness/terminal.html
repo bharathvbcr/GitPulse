@@ -61,6 +61,18 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       let legacySessions = [];
       /** Every `cmd_terminal_resize`: which session was told which grid, in order. */
       const resizeLog = [];
+      /**
+       * The size each "warm-" fixture session's PTY has, as the host would. The
+       * host repaints an attached program with a two-step resize (a nudge, then
+       * the target) unless the replay is whole and the size is unchanged, and
+       * that happens inside `cmd_terminal_attach`, where `resizeLog` cannot see
+       * it. These are logged there as the two resizes they are. A session this
+       * page has not sized yet has the size of the first one attached.
+       */
+      const livePty = new Map();
+      let livePtyDefault = null;
+      /** Attach-time resizes the modelled host performed: `{ id, from, to }`. */
+      const attachNudges = [];
       const showReport = () => document.querySelector("#result").textContent = JSON.stringify(report);
       addEventListener("error", (event) => { report.errors.push(event.message); showReport(); });
       addEventListener("unhandledrejection", (event) => { report.errors.push(String(event.reason)); showReport(); });
@@ -145,6 +157,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // Real shells repaint the prompt after SIGWINCH. xterm deliberately
             // does not reflow the cursor line; the fixture must model that too.
             report.resizes++;
+            // A warm- session's PTY is sized, and the kernel signals a program only when its
+            // window size changes: a resize to the size it already has is not a resize.
+            if (args.sessionId.startsWith("warm-")) {
+              const was = livePty.get(args.sessionId) ?? livePtyDefault;
+              livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
+              if (was && was.rows === args.rows && was.cols === args.cols) { showReport(); return null; }
+            }
             resizeLog.push({ id: args.sessionId, rows: args.rows, cols: args.cols });
             if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
             showReport(); return null;
@@ -185,8 +204,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_terminal_attach": {
             adoptOutput(args.sessionId, args);
             report.attaches = [...(report.attaches ?? []), { sessionId: args.sessionId, rows: args.rows, cols: args.cols }];
+            if (args.sessionId.startsWith("warm-")) {
+              livePtyDefault ??= { rows: args.rows, cols: args.cols };
+              const was = livePty.get(args.sessionId) ?? livePtyDefault;
+              if (was.rows !== args.rows || was.cols !== args.cols) {
+                attachNudges.push({ id: args.sessionId, from: was, to: { rows: args.rows, cols: args.cols } });
+                resizeLog.push({ id: args.sessionId, rows: args.rows, cols: Math.max(2, args.cols - 1), attach: true }, { id: args.sessionId, rows: args.rows, cols: args.cols, attach: true });
+              }
+              livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
+              // What the ring held: delivered before the attach returns, as the host does.
+              pushOutput(args.sessionId, "replayed output\r\n");
+            }
             sessions.set(args.sessionId, "/fixture/GitPulse");
-            setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
+            if (!args.sessionId.startsWith("warm-")) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
             showReport();
             return { id: args.sessionId, cwd: "/fixture/GitPulse", shell: "/bin/zsh" };
           }
@@ -3833,6 +3863,64 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return { results, numbers };
       }
 
+      /**
+       * A reload's restored tabs, warmed ahead of their first show. The page is
+       * given a saved strip of eight sessions the host kept (the first shown, seven
+       * deferred), then watched: the dock is hidden while the page would warm, a
+       * tab must then be attached at the grid it will be shown at (the modelled
+       * host nudges the PTY in `cmd_terminal_attach` otherwise), no more than
+       * PREWARM_MAX of them may be, and showing one must tell its PTY nothing.
+       */
+      async function runWarm() {
+        const { results, check, stopped } = createChecks();
+        try {
+          const { PREWARM_MAX } = await import("../src/lib/terminal/prewarm.ts");
+          const REPO = "/fixture/Warm";
+          const ids = Array.from({ length: 8 }, (_, i) => `warm-${i + 1}`);
+          const strip = { activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: {} };
+          ids.forEach((id, i) => { sessions.set(id, REPO); detachedIds.add(id); strip.leaves[`t${i + 1}`] = { launcher: "shell", slotIndex: i, backendSessionId: id }; });
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          await adoptDetachedSessions();
+          const warmAttaches = () => (report.attaches ?? []).filter((row) => row.sessionId.startsWith("warm-"));
+          const deferredAttaches = () => warmAttaches().filter((row) => row.sessionId !== "warm-1");
+          const told = () => resizeLog.filter((row) => row.id.startsWith("warm-") && row.id !== "warm-1");
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          let deadline = performance.now() + 10000;
+          while (performance.now() < deadline && warmAttaches().length === 0) await wait(20);
+          // Away before the first warm-up is due: nothing may be warmed unseen.
+          repoStore.setTerminalOpen(false);
+          await wait(3500);
+          check("a hidden dock attaches no deferred tab", () => warmAttaches().length === 1 && warmAttaches()[0].sessionId === "warm-1", () => JSON.stringify(warmAttaches()));
+          repoStore.setTerminalOpen(true);
+          deadline = performance.now() + 20000;
+          let last = -1, stableSince = performance.now();
+          while (performance.now() < deadline) {
+            const count = deferredAttaches().length;
+            if (count !== last) { last = count; stableSince = performance.now(); }
+            else if (performance.now() - stableSince > 2500 && count > 0) break;
+            await wait(100);
+          }
+          const real = warmAttaches()[0];
+          check("the shown tab attaches at the grid it is drawn at, not the 24x80 default", () => real && !(real.rows === 24 && real.cols === 80), () => JSON.stringify(real));
+          check(`some deferred tabs were warmed, and at most PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX, () => JSON.stringify(deferredAttaches()));
+          check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
+          check("warming told no PTY a new size, counting the host's own attach nudges", () => attachNudges.length === 0 && told().length === 0, () => JSON.stringify({ attachNudges, told: told() }));
+          check("a warmed pane is hidden again once its session has started", () => [...document.querySelectorAll("[data-pane-id]")].every((pane) => !pane.classList.contains("invisible")));
+          const warmedId = deferredAttaches()[0]?.sessionId;
+          const warmedIndex = ids.indexOf(warmedId);
+          const mark = resizeLog.length;
+          visible('[role="tab"]')[warmedIndex]?.click();
+          await wait(700);
+          check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
+          check("and it does not attach a second time", () => warmAttaches().filter((row) => row.sessionId === warmedId).length === 1);
+        } catch (error) {
+          stopped(error);
+        }
+        return results;
+      }
+
       document.querySelector("#checks").onclick = async (event) => { event.currentTarget.disabled = true; await runChecks(); };
       document.querySelector("#stress").onclick = async (event) => { event.currentTarget.disabled = true; await runStress(); };
       document.querySelector("#checks").disabled = false;
@@ -3867,7 +3955,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const sync = fit.length && fit.every((row) => row.pass) ? await runSync() : { results: [], numbers: {} };
         const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await runBypass() : [];
         const splitUx = bypass.length && bypass.every((row) => row.pass) ? await runSplitUx() : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx];
+        const warm = splitUx.length && splitUx.every((row) => row.pass) ? await runWarm() : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
