@@ -62,6 +62,10 @@ pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
+// Declarative mods are a desktop customization surface: the watcher emits to the
+// Tauri webview, and every caller is the desktop shell. Headless builds have no
+// Tauri in the graph (spec 004 T-25).
+#[cfg(feature = "gui")]
 pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;

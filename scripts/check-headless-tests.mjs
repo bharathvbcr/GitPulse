@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+/**
+ * Run the headless build's own tests, and fail if none of them ran.
+ *
+ * `check:headless` only compiles the headless binaries. The behaviour that
+ * exists solely in that build (`waylode-mcp trust`, the refusal that names it,
+ * the stand-ins in `*_headless.rs`) is exercised by `mod headless_build` in
+ * `src-tauri/tests/trust_cli_process.rs`, which is `#[cfg(not(feature = "gui"))]`
+ * and so is compiled by no default-feature test run. A cfg flip that left the
+ * module empty would still print "test result: ok", so this reads the executed
+ * list and requires at least one `headless_build::` test to appear in it.
+ *
+ * Exit codes: 0 passed · 1 the tests failed, or none of the headless tests ran
+ * · 2 the check could not run (cargo missing or the child outlived its timeout)
+ */
+import { spawn } from "node:child_process";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { formatUsage, wantsHelp } from "./usage.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+/** A cold headless build plus the tests; bounded so a wedged toolchain reads as "could not run". */
+export const TIMEOUT_MS = 60 * 60 * 1000;
+
+/** The module that only exists without the `gui` feature. */
+export const HEADLESS_MODULE = "headless_build::";
+
+/** The one command, shared with the contract test that pins it against the workflow. */
+export const CARGO_ARGS = [
+  "test",
+  "--manifest-path",
+  "src-tauri/Cargo.toml",
+  "--locked",
+  "--no-default-features",
+  "--test",
+  "trust_cli_process",
+  "--",
+  "--test-threads=2",
+];
+
+/**
+ * Names of the headless-only tests that executed and passed.
+ *
+ * @param {string} output libtest output
+ * @returns {string[]}
+ */
+export function executedHeadlessTests(output) {
+  const names = [];
+  for (const line of output.split(/\r?\n/)) {
+    const match = /^test (\S+) \.\.\. ok$/.exec(line.trim());
+    if (match && match[1].includes(HEADLESS_MODULE)) names.push(match[1]);
+  }
+  return names;
+}
+
+/**
+ * @param {{ status: number | null, output: string }} run
+ * @returns {{ code: number, message: string }}
+ */
+export function judge(run) {
+  if (run.status !== 0) {
+    return { code: 1, message: `FAIL: the headless tests exited ${run.status ?? "by signal"}` };
+  }
+  const ran = executedHeadlessTests(run.output);
+  if (ran.length === 0) {
+    return {
+      code: 1,
+      message:
+        `FAIL: the run passed but executed no ${HEADLESS_MODULE} test, so nothing exercised the headless build ` +
+        "(a cfg flip or a renamed module leaves an empty pass)",
+    };
+  }
+  return { code: 0, message: `OK: ${ran.length} headless test(s) ran: ${ran.join(", ")}` };
+}
+
+/** @param {string[]} [argv] */
+export async function main(argv = process.argv.slice(2)) {
+  if (wantsHelp(argv)) {
+    console.log(
+      formatUsage({
+        name: "check-headless-tests",
+        summary: "Run the --no-default-features integration tests and require that the headless-only ones executed.",
+        flags: [],
+        exits: "0 passed · 1 failed or no headless test ran · 2 could not run",
+      }),
+    );
+    return 0;
+  }
+  if (argv.length > 0) {
+    console.error(`check-headless-tests: unknown argument: ${argv[0]}`);
+    return 2;
+  }
+  return await new Promise((resolve) => {
+    const child = spawn("cargo", CARGO_ARGS, { cwd: REPO_ROOT, stdio: ["ignore", "pipe", "inherit"] });
+    let output = "";
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      process.stdout.write(chunk);
+    });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      console.error(`check-headless-tests: could not run cargo: ${error.message}`);
+      resolve(2);
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      if (signal === "SIGKILL") {
+        console.error(`check-headless-tests: could not finish: killed after ${TIMEOUT_MS / 60000} minutes`);
+        resolve(2);
+        return;
+      }
+      const verdict = judge({ status, output });
+      (verdict.code === 0 ? console.log : console.error)(verdict.message);
+      resolve(verdict.code);
+    });
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main();
+}

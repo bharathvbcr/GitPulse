@@ -1,6 +1,6 @@
 /**
- * The headless split (spec 004 T-25): `waylode-hook`, `waylode-mcp` and
- * `wayloded` build with `--no-default-features`, which only holds while every
+ * The headless split (spec 004 T-25): `waylode-hook`, `waylode-mcp`, `wayloded`
+ * and `waylode-ptyd` build with `--no-default-features`, which only holds while every
  * GUI-only crate is optional and reachable solely through the `gui` feature.
  *
  * One non-optional `tauri` line, or one plugin that drifts out of the `gui`
@@ -113,8 +113,8 @@ describe("the gui feature owns every GUI-only crate", () => {
     expect(missing).toEqual([]);
   });
 
-  it("leaves the three headless binaries free of required-features", () => {
-    for (const name of ["wayloded", "waylode-mcp", "waylode-hook"]) {
+  it("leaves the four headless binaries free of required-features", () => {
+    for (const name of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd"]) {
       const block = new RegExp(`\\[\\[bin\\]\\]\\s*name = "${name}"\\s*path = "[^"]+"([\\s\\S]*?)(?=\\n\\[|$)`).exec(cargo)?.[1];
       expect(block, `${name} bin entry`).toBeDefined();
       expect(block).not.toContain("required-features");
@@ -173,5 +173,66 @@ describe("build.rs does not run Tauri codegen without the gui feature", () => {
 
   it("only names tauri_build where it is compiled in", () => {
     expect(buildRs).toMatch(/#\[cfg\(feature = "gui"\)\]\s*fn build_tauri/);
+  });
+});
+
+/**
+ * `check:headless` is only worth its name while it builds every binary the
+ * manifest says builds headless, and while something runs the headless tests
+ * rather than only compiling. Both were once false with every gate green: the
+ * script listed three of four binaries, and no workflow step ran
+ * `--no-default-features` with `--test`.
+ */
+describe("the headless gates cover what the manifest and workflow claim", () => {
+  const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as {
+    scripts: Record<string, string>;
+  };
+  const ci = readFileSync(path.join(REPO_ROOT, ".github", "workflows", "ci.yml"), "utf8");
+
+  /** Every [[bin]] that does not require the gui feature. */
+  function headlessBins(): string[] {
+    const names: string[] = [];
+    for (const block of cargo.split(/^\[\[bin\]\]/m).slice(1)) {
+      const body = block.split(/^\[/m)[0];
+      if (/required-features\s*=\s*\["gui"\]/.test(body)) continue;
+      const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(body)?.[1];
+      if (name) names.push(name);
+    }
+    return names.sort();
+  }
+
+  it("check:headless builds exactly the binaries that need no gui feature, locked", () => {
+    const script = pkg.scripts["check:headless"];
+    expect(script, "check:headless must exist").toBeDefined();
+    expect(script).toContain("--no-default-features");
+    expect(script).toContain("--locked");
+    const built = [...script.matchAll(/--bin\s+(\S+)/g)].map((match) => match[1]).sort();
+    expect(headlessBins().length, "the manifest must declare headless bins").toBeGreaterThanOrEqual(4);
+    expect(built).toEqual(headlessBins());
+  });
+
+  it("a workflow step runs the headless tests, not only the headless build", async () => {
+    const stepScripts = [...ci.matchAll(/run:\s*bun run (\S+)/g)].map((match) => match[1]);
+    const commands: string[] = [];
+    for (const name of stepScripts) {
+      const script = pkg.scripts[name] ?? "";
+      commands.push(script);
+      // A step may go through a wrapper that owns the cargo argv.
+      const wrapper = /node (scripts\/check-headless-tests\.mjs)/.exec(script)?.[1];
+      if (wrapper) {
+        const { CARGO_ARGS } = (await import(path.join(REPO_ROOT, wrapper))) as { CARGO_ARGS: string[] };
+        commands.push(`cargo ${CARGO_ARGS.join(" ")}`);
+      }
+    }
+    commands.push(...ci.split("\n").filter((line) => /cargo test/.test(line)));
+    const runs = commands.some((line) => line.includes("--no-default-features") && /--test\s+trust_cli_process/.test(line));
+    expect(runs, "no ci.yml step combines --no-default-features with --test trust_cli_process").toBe(true);
+  });
+
+  it("the Linux-only Headless Tests step runs a script that requires a headless test to have executed", () => {
+    const script = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
+    expect(script).toContain("--no-default-features");
+    expect(script).toContain("headless_build::");
+    expect(ci).toMatch(/name: Headless Tests\s+if: \$\{\{ !cancelled\(\) && runner\.os == 'Linux' \}\}\s+run: bun run check:headless-tests/);
   });
 });
