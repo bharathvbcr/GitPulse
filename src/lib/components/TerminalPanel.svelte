@@ -106,6 +106,7 @@
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
+  import { nextPrewarm, whenIdle, PREWARM_GAP_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
@@ -1008,15 +1009,47 @@
     const shown = splitIds ?? (tabState.activeId ? [tabState.activeId] : []);
     const due = shown.filter((id) => deferredTabs.has(id));
     if (due.length === 0) return;
-    untrack(() => {
-      for (const id of due) {
-        const attach = tabState.tabs.find((tab) => tab.id === id)?.attachSessionId;
-        if (attach) reclaimAdoptedSession(attach);
-      }
-      const next = new Set(deferredTabs);
-      for (const id of due) next.delete(id);
-      deferredTabs = next;
+    untrack(() => takeOverDeferred(due));
+  });
+
+  /** A restored tab takes its session over: reclaim the adopted record, then mount it. */
+  function takeOverDeferred(ids: readonly string[]) {
+    for (const id of ids) {
+      const attach = tabState.tabs.find((tab) => tab.id === id)?.attachSessionId;
+      if (attach) reclaimAdoptedSession(attach);
+    }
+    const next = new Set(deferredTabs);
+    for (const id of ids) next.delete(id);
+    deferredTabs = next;
+  }
+
+  /**
+   * The same takeover for a background tab nobody has opened yet, one at a time
+   * while the page is idle (`terminal/prewarm.ts`): the tab a user opens next
+   * is already attached and painted instead of constructing on the show.
+   * Warmed tabs are off screen, so they draw on the DOM renderer, hold no GPU
+   * slot and take the slow output lane like any hidden tab.
+   */
+  const prewarmed = new Set<string>();
+  $effect(() => {
+    if (stripRestorePending || deferredTabs.size === 0) return;
+    const busy = [...prewarmed].some((id) => tabStatuses[id] === "starting");
+    const next = nextPrewarm({
+      order: tabState.tabs.map((tab) => tab.id),
+      activeId: tabState.activeId,
+      deferred: deferredTabs,
+      warmed: prewarmed.size,
+      busy,
     });
+    if (next === null) return;
+    return whenIdle(
+      () => untrack(() => {
+        if (!deferredTabs.has(next)) return;
+        prewarmed.add(next);
+        takeOverDeferred([next]);
+      }),
+      prewarmed.size === 0 ? PREWARM_START_DELAY_MS : PREWARM_GAP_MS,
+    );
   });
 
   $effect(() => {

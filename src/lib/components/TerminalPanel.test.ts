@@ -739,6 +739,15 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source).toContain("{:else if !deferredTabs.has(tab.id)}");
     expect(source).toContain("if (attach) reclaimAdoptedSession(attach);");
   });
+  it("warms restored background tabs ahead of their first show, one at a time while idle", () => {
+    const effect = source.slice(source.indexOf("const prewarmed = new Set<string>();"), source.indexOf("const prewarmed = new Set<string>();") + 1400);
+    expect(effect).toContain("nextPrewarm({");
+    expect(effect).toContain("whenIdle(");
+    expect(effect).toContain('tabStatuses[id] === "starting"');
+    expect(effect).toContain("takeOverDeferred([next])");
+    // The first-show path and the warm-up share one takeover.
+    expect(source).toContain("untrack(() => takeOverDeferred(due));");
+  });
 });
 
 describe("TerminalPanel names the route of every close", () => {

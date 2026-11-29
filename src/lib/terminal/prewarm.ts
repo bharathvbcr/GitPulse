@@ -1,0 +1,78 @@
+/**
+ * Which restored background tab takes its session over next, when nobody has
+ * asked to see it yet.
+ *
+ * A reload restores every tab but the shown ones lazily (`deferredTabs`): all of
+ * them attaching at once would put a terminal, a watch and an output stream for
+ * each of 17+ sessions on a page that is still starting. The cost of laziness
+ * is paid at the first show instead: construct, attach and the replayed output
+ * all land after the tab is already on screen, which is a blank pane. This
+ * takes the same step ahead of time, one tab at a time and only while the page
+ * is idle, so the tab a user opens next is already painted.
+ *
+ * Everything here is a decision; the caller owns the timers and the takeover.
+ */
+
+/** Tabs warmed ahead of a show per page load; the rest stay lazy, so memory stays bounded. */
+export const PREWARM_MAX = 6;
+/** Quiet time before the first warm-up, so the shown tabs finish starting first. */
+export const PREWARM_START_DELAY_MS = 1500;
+/** Quiet time between two warm-ups. */
+export const PREWARM_GAP_MS = 300;
+/** How long an idle callback may be postponed before it runs anyway. */
+export const PREWARM_IDLE_TIMEOUT_MS = 2000;
+
+export interface PrewarmInput {
+  /** Every tab id in strip order. */
+  readonly order: readonly string[];
+  readonly activeId: string | null;
+  /** Restored tabs that have not taken their session over. */
+  readonly deferred: ReadonlySet<string>;
+  /** How many tabs this page has already warmed. */
+  readonly warmed: number;
+  /** A warmed tab is still starting: one at a time. */
+  readonly busy: boolean;
+  /** Warm no more than this many in a page's life. */
+  readonly max?: number;
+}
+
+/**
+ * The deferred tab to take over next: the one nearest the active tab in the
+ * strip (the one a user is likeliest to open), the earlier of two equally
+ * near. `null` when nothing should be warmed now.
+ */
+export function nextPrewarm(input: PrewarmInput): string | null {
+  const max = input.max ?? PREWARM_MAX;
+  if (input.busy || input.warmed >= max || input.deferred.size === 0) return null;
+  const anchor = input.activeId === null ? -1 : input.order.indexOf(input.activeId);
+  let best: string | null = null;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  input.order.forEach((id, index) => {
+    if (!input.deferred.has(id)) return;
+    const distance = anchor < 0 ? index : Math.abs(index - anchor);
+    if (distance < bestDistance) {
+      best = id;
+      bestDistance = distance;
+    }
+  });
+  return best;
+}
+
+/** Runs `run` once the page is idle, after at least `delayMs`; returns the cancel. */
+export function whenIdle(run: () => void, delayMs: number): () => void {
+  let idleHandle: number | null = null;
+  let cancelled = false;
+  const timer = setTimeout(() => {
+    if (cancelled) return;
+    if (typeof requestIdleCallback === "function") {
+      idleHandle = requestIdleCallback(() => { idleHandle = null; if (!cancelled) run(); }, { timeout: PREWARM_IDLE_TIMEOUT_MS });
+    } else {
+      run();
+    }
+  }, delayMs);
+  return () => {
+    cancelled = true;
+    clearTimeout(timer);
+    if (idleHandle !== null && typeof cancelIdleCallback === "function") cancelIdleCallback(idleHandle);
+  };
+}
