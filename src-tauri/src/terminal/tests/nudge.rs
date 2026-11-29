@@ -82,6 +82,31 @@ fn an_attach_at_another_size_still_makes_the_program_redraw() {
     assert!(redrew, "no SIGWINCH reached the program");
 }
 
+/// The defect: nothing recorded that the PTY had changed size during the
+/// session. Bytes drawn at 80 columns, a resize to 100 and a reattach at 100
+/// replayed the 80-column frames at 100 columns, and the nudge was skipped as
+/// "the replay is the whole output at an unchanged size", so no SIGWINCH
+/// repaired the screen.
+#[test]
+fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
+    let state = TerminalSessions::default();
+    let (_dir, spawned, first) = spawn_at_24x80(&state, "");
+    assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
+    resize_session(&state, &spawned.id, 30, 100).unwrap();
+    // The resize's own SIGWINCH, printed by the program before the detach.
+    assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("winch")));
+    assert!(detach_session(&state, &spawned.id).unwrap());
+    let (second, shown) = recording();
+    // The same size the PTY has now: only its history says it was once other.
+    attach_session(&state, &spawned.id, 30, 100, second).unwrap();
+    let replayed = seen(&shown).matches("winch").count();
+    let redrew = wait_until(Duration::from_secs(10), || {
+        seen(&shown).matches("winch").count() > replayed
+    });
+    let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
+    assert!(redrew, "no SIGWINCH reached the program after the attach");
+}
+
 /// The ring is one window long: once it has dropped output the replay is not
 /// the screen, and the program must redraw it even at an unchanged size.
 #[test]

@@ -626,6 +626,12 @@ struct SessionEntry {
     telemetry: SharedSessionTelemetry,
     rows: Arc<AtomicU16>,
     cols: Arc<AtomicU16>,
+    /// The PTY has been resized to a size other than the one it started at,
+    /// or than the one it held, at some point since it was spawned. Output
+    /// drawn before that was laid out for another width, so replaying it is
+    /// not enough to rebuild the screen at the current one (see
+    /// `Nudge::Attach`). Never cleared: the ring keeps no size history.
+    resized: Arc<AtomicBool>,
     parent_session_id: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     child_launcher: Option<String>,
@@ -3526,6 +3532,7 @@ struct Takeover {
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
+    resized: Arc<AtomicBool>,
 }
 
 impl Takeover {
@@ -3537,6 +3544,7 @@ impl Takeover {
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
+            resized: session.resized.clone(),
         }
     }
 
@@ -3581,7 +3589,7 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete;
+            replay_is_whole = replay.complete && !self.resized.load(Ordering::Acquire);
             for chunk in replay.bytes.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -3600,13 +3608,17 @@ impl Takeover {
                 }
             }
         }
-        repaint(
+        let changed_size = repaint(
             &self.master,
             &program_label(&self.spawned.shell),
             rows,
             cols,
             Nudge::Attach { replay_is_whole },
         );
+        // What the ring holds was drawn at the size the PTY had until now.
+        if changed_size {
+            self.resized.store(true, Ordering::Release);
+        }
         Ok(self.spawned)
     }
 }
@@ -3771,7 +3783,9 @@ fn repaint_current(master: &SharedMaster, program: &str) {
         open.get_size()
     };
     match size {
-        Ok(size) => repaint(master, program, size.rows, size.cols, Nudge::Resume),
+        Ok(size) => {
+            repaint(master, program, size.rows, size.cols, Nudge::Resume);
+        }
         Err(error) => {
             log::warn!(target: "terminal", "could not read a terminal's size to repaint it: {error}")
         }
@@ -3821,14 +3835,15 @@ fn program_label(shell: &str) -> String {
     )
 }
 
-fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudge) {
+/// Returns whether the PTY now has a different size from the one it had.
+fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudge) -> bool {
     let target = bounded_pty_size(rows, cols);
     let nudge = bounded_pty_size(rows, if target.cols > 1 { target.cols - 1 } else { 2 });
     let held = master
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(master) = held.as_ref() else {
-        return;
+        return false;
     };
     let current = master.get_size().ok().map(|size| (size.rows, size.cols));
     if why.is_redundant(current, target) {
@@ -3839,7 +3854,7 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
             target.cols,
             target.rows
         );
-        return;
+        return false;
     }
     log::info!(
         target: "terminal",
@@ -3857,6 +3872,7 @@ fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudg
             log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
         }
     }
+    current != Some((target.rows, target.cols))
 }
 
 /// Starts a task attempt's agent in its recorded working directory: the
@@ -4558,6 +4574,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
+        resized: Arc::new(AtomicBool::new(false)),
         parent_session_id,
         child_launcher,
         child_title,
@@ -5523,7 +5540,7 @@ pub(in crate::terminal) fn engine_resize_session(
 ) -> Result<(), String> {
     // The map is let go before the master is waited for: one session's busy
     // master must not stall list, write, kill and attach for all the others.
-    let (master, entry_rows, entry_cols) = engine
+    let (master, entry_rows, entry_cols, entry_resized) = engine
         .lock_sessions()
         .get(session_id)
         .map(|session| {
@@ -5531,6 +5548,7 @@ pub(in crate::terminal) fn engine_resize_session(
                 session.master.clone(),
                 session.rows.clone(),
                 session.cols.clone(),
+                session.resized.clone(),
             )
         })
         .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
@@ -5545,6 +5563,11 @@ pub(in crate::terminal) fn engine_resize_session(
             .resize(size)
     };
     resized.map_err(|e| format!("Failed to resize terminal: {e}"))?;
+    if entry_rows.load(Ordering::Acquire) != size.rows
+        || entry_cols.load(Ordering::Acquire) != size.cols
+    {
+        entry_resized.store(true, Ordering::Release);
+    }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
     engine.orchestration.resize(session_id, rows, cols);
