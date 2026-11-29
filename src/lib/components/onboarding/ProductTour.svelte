@@ -494,7 +494,7 @@
           <p>
             {target
               ? "Try the highlighted Open button to choose a repository, or clone one from the menu beside it. You can also drop a folder onto the window or use the button below."
-              : "Use the button below to choose a repository, or drop a folder onto the window."} Review
+              : "Use the button below to choose a repository, or drop a folder onto the window."} If a repository could run its own code, review
             <strong>Trust and Open</strong> when asked.
           </p>
           <button type="button" class="gp-btn" disabled={busy} onclick={() => openRepository()}>

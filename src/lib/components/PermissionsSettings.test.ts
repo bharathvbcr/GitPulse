@@ -43,6 +43,18 @@ describe("PermissionsSettings", () => {
     expect(body).toContain("Local-first guarantee");
   });
 
+  // Repositories admitted by a trusted folder, or because nothing in their Git
+  // setup runs code, have no stored approval, so the list never shows them. The
+  // empty state may not say that every repository without a record is asked about.
+  it("does not claim every unlisted repository needs approval", () => {
+    const { body } = render(PermissionsSettings, { props: { active: true } });
+    expect(body).toContain("No individual repository approvals are recorded.");
+    expect(body).toContain("trusted without one");
+    expect(body).not.toContain("in an untrusted repository");
+    expect(source).toContain("Waylode will stop reading and running anything in");
+    expect(source).toContain("even if a trusted folder holds it or its Git setup runs no code");
+  });
+
   it("renders the 2-column privacy nutrition label with every never-requested item", () => {
     const { body } = render(PermissionsSettings, { props: { active: true } });
     expect(body).toContain("grid-cols-1 sm:grid-cols-2");

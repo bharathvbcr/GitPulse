@@ -18,7 +18,7 @@ import { sameRepo, type PathIdentityOptions } from "./paths";
 
 const OPTIONS: PathIdentityOptions = { caseInsensitive: false };
 
-function buildHarness(paths: readonly { path: string; group?: string | null }[], terminalCounts: Record<string, number> = {}) {
+function buildHarness(paths: readonly { path: string; group?: string | null }[], terminalCounts: Record<string, number> = {}, invokeImpl?: (command: string, args?: unknown) => Promise<unknown>) {
   let internal: InternalState = {
     workspace: emptyWorkspace(),
     sessions: {},
@@ -61,7 +61,7 @@ function buildHarness(paths: readonly { path: string; group?: string | null }[],
   let openEpoch = 0;
 
   const actions = createTabActions({
-    invoke: (async () => null) as never,
+    invoke: (invokeImpl ?? (async () => null)) as never,
     storage: null,
     options: OPTIONS,
     graph: {
@@ -367,5 +367,69 @@ describe("createTabActions", () => {
       await closing;
       expect(h.getInternal().workspace.tabs.map((t) => t.path)).toEqual(["/repo/b", "/repo/c"]);
     });
+  });
+});
+
+describe("revoking trust says what it does for the repository's scope", () => {
+  const preview = (scope: string, extra: Record<string, unknown> = {}) => ({
+    path: "/code/app",
+    git_dir: "/code/app/.git",
+    common_dir: "/code/app/.git",
+    identity: "id",
+    scope,
+    worktrees: 1,
+    ...extra,
+  });
+
+  async function revoke(answer: unknown) {
+    const calls: string[] = [];
+    const harness = buildHarness([{ path: "/code/app" }], {}, async (command) => {
+      calls.push(command);
+      return command === "cmd_repository_trust" ? answer : null;
+    });
+    askConfirmMock.mockReset();
+    askConfirmMock.mockResolvedValue(true);
+    const id = harness.getInternal().workspace.tabs[0].id;
+    await harness.actions.revokeTrust(id);
+    const asked = askConfirmMock.mock.calls as unknown as Array<[{ message: string; confirmLabel: string }]>;
+    return { calls, ask: asked[0]?.[0] };
+  }
+
+  it("says a trusted folder stops covering the repository and that Git reads stop too", async () => {
+    const { calls, ask } = await revoke(preview("folder"));
+    expect(ask?.message).toMatch(/covered by a trusted folder/);
+    expect(ask?.message).toMatch(/always ask/);
+    expect(ask?.message).toMatch(/Git and Waylode's read tools stop working/);
+    expect(calls).toEqual(["cmd_repository_trust", "cmd_revoke_repository_trust"]);
+  });
+
+  it("says the automatic allowance of an inert repository ends", async () => {
+    const { ask } = await revoke(preview("inert"));
+    expect(ask?.message).toMatch(/nothing in its Git setup runs code/);
+    expect(ask?.message).toMatch(/automatic allowance ends/);
+  });
+
+  it("keeps the repository wording, and adds that Git reads stop", async () => {
+    const { ask } = await revoke(preview("repository"));
+    expect(ask?.message).toMatch(/every worktree of it/);
+    expect(ask?.message).toMatch(/Git and Waylode's read tools stop working/);
+  });
+
+  it("does not record a second revocation for a repository that already asks every time", async () => {
+    const { calls, ask } = await revoke(preview("none", { always_ask: true }));
+    expect(ask?.confirmLabel).toBe("Close Tab");
+    expect(ask?.message).toMatch(/already revoked/);
+    expect(calls).not.toContain("cmd_revoke_repository_trust");
+  });
+
+  it("revokes nothing and closes nothing when the scope cannot be read", async () => {
+    const calls: string[] = [];
+    const harness = buildHarness([{ path: "/code/app" }], {}, async (command) => {
+      calls.push(command);
+      throw new Error("unreadable");
+    });
+    await harness.actions.revokeTrust(harness.getInternal().workspace.tabs[0].id);
+    expect(calls).toEqual(["cmd_repository_trust"]);
+    expect(harness.getInternal().workspace.tabs).toHaveLength(1);
   });
 });

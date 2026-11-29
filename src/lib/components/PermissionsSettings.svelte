@@ -143,7 +143,7 @@
     if (revokingPath) return;
     const confirmed = await askConfirm({
       title: "Revoke repository trust?",
-      message: `Waylode will ask before running hooks, tools, or local commands in ${entry.path} (${entry.scope === "repository" ? "repository and all worktrees" : "this checkout only"}).`,
+      message: `Waylode will stop reading and running anything in ${entry.path} (${entry.scope === "repository" ? "repository and all worktrees" : "this checkout only"}) and ask first, even if a trusted folder holds it or its Git setup runs no code, until you trust it again.`,
       confirmLabel: "Revoke",
       destructive: true,
     });
@@ -385,7 +385,7 @@
 
     {#if trustedRepos.length === 0}
       <p class="text-micro text-textMuted" data-testid="permissions-trusted-empty">
-        No trusted repositories are currently recorded. Waylode asks for your approval before running hooks, tools, or local commands in an untrusted repository.
+        No individual repository approvals are recorded. Repositories inside a trusted folder (Settings, Agents, Trusted folders) are trusted without one. A repository whose Git setup runs no code opens for Git and read-only tools without asking; scripts, installs, agents and terminals in it still need your approval.
       </p>
     {:else}
       <div class="flex flex-col gap-2" data-testid="permissions-trusted-list">

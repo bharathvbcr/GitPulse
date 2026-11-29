@@ -24,7 +24,7 @@ import {
   type createProjectionCache,
 } from "./projection";
 import { familyFromCommonDir } from "./repoFamily";
-import { requestRepositoryTrust as defaultRequestTrust } from "./repositoryTrust";
+import { requestRepositoryTrust as defaultRequestTrust, revokeCopy, type TrustPreview } from "./repositoryTrust";
 import type { createSessionBook } from "./sessionBook";
 import { expandedStacks, lastUsedCheckouts } from "./stackState";
 import type { createStatusPoller } from "./statusPoller";
@@ -730,15 +730,25 @@ export function createTabActions(deps: TabActionsDeps) {
     revokeTrust: async (id: string) => {
       const session = deps.getInternal().sessions[id];
       if (!session) return;
+      // Read the scope first: what revoking does depends on whether the person
+      // approved this repository, a trusted folder covers it, or nothing was
+      // ever asked. An inspection that cannot run says so rather than guessing.
+      let copy: ReturnType<typeof revokeCopy>;
+      try {
+        copy = revokeCopy(await invokeFn<TrustPreview>("cmd_repository_trust", { repoPath: session.path }));
+      } catch (error: unknown) {
+        deps.setError(describeError(error, "repo"));
+        return;
+      }
       const approved = await askConfirmFn({
-        title: "Revoke repository trust?",
-        message: `${session.path}\n\nThis closes the tab and blocks new Waylode operations. Trust was granted to the repository, so this revokes it for every worktree of it, not only this checkout: any other tab open on the same repository stays open but stops working until it is trusted again. Already-running terminals and agent tasks retain their permissions; stop them separately if needed.`,
-        confirmLabel: "Revoke Trust",
-        destructive: true,
+        title: copy.alreadyAsking ? "Already asking every time" : "Revoke repository trust?",
+        message: copy.message,
+        confirmLabel: copy.alreadyAsking ? "Close Tab" : "Revoke Trust",
+        destructive: !copy.alreadyAsking,
       });
       if (!approved) return;
       try {
-        await invokeFn("cmd_revoke_repository_trust", { repoPath: session.path });
+        if (!copy.alreadyAsking) await invokeFn("cmd_revoke_repository_trust", { repoPath: session.path });
         await closeTab(id);
       } catch (error: unknown) {
         deps.setError(describeError(error, "repo"));
