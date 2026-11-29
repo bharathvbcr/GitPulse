@@ -1,8 +1,12 @@
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   createRafWriteQueue,
   FRAME_WRITE_BACKSTOP_MS,
   FRAME_WRITE_BUDGET_BYTES,
+  LEADING_WRITE_MAX_BYTES,
 } from "./rafWriteQueue";
 
 function rig(budgetBytes = FRAME_WRITE_BUDGET_BYTES) {
@@ -199,5 +203,164 @@ describe("rafWriteQueue", () => {
     r.fireFrame();
     expect(released).toBe(true);
     expect(r.errors.length).toBe(1);
+  });
+});
+
+describe("rafWriteQueue leading-edge write", () => {
+  // The shared rig builds its queue without `leadingBytes`; this one builds
+  // the same fake frame clock around a queue that has it.
+  function make(leadingBytes: number, budgetBytes = FRAME_WRITE_BUDGET_BYTES) {
+    let nextId = 1;
+    const frames = new Map<number, () => void>();
+    const timers = new Map<number, () => void>();
+    const writes: Array<{ bytes: number[]; written: () => void }> = [];
+    const queue = createRafWriteQueue({
+      leadingBytes,
+      budgetBytes,
+      write(bytes, written) {
+        writes.push({ bytes: [...bytes], written });
+      },
+      raf(cb) {
+        const id = nextId++;
+        frames.set(id, () => cb(0));
+        return id;
+      },
+      caf: (id) => void frames.delete(id),
+      setTimer(run) {
+        const id = nextId++;
+        timers.set(id, run);
+        return id;
+      },
+      clearTimer: (h) => void timers.delete(h as number),
+    });
+    return {
+      queue,
+      writes,
+      frames: () => frames.size,
+      fireFrame() {
+        for (const [id, run] of [...frames]) {
+          frames.delete(id);
+          run();
+        }
+      },
+      fireTimers() {
+        for (const [id, run] of [...timers]) {
+          timers.delete(id);
+          run();
+        }
+      },
+    };
+  }
+
+  it("writes a small chunk at once when nothing is queued", () => {
+    const r = make(8);
+    let settled = false;
+    r.queue.enqueue(Uint8Array.of(1, 2, 3), () => { settled = true; });
+    expect(r.writes.length).toBe(1);
+    expect(r.writes[0].bytes).toEqual([1, 2, 3]);
+    r.writes[0].written();
+    expect(settled).toBe(true);
+  });
+
+  it("coalesces what arrives while the cooldown frame is pending, still in order", () => {
+    const r = make(8);
+    r.queue.enqueue(Uint8Array.of(1), () => {});
+    r.queue.enqueue(Uint8Array.of(2), () => {});
+    r.queue.enqueue(Uint8Array.of(3, 4), () => {});
+    expect(r.writes.length).toBe(1);
+    r.fireFrame();
+    expect(r.writes.length).toBe(2);
+    expect(r.writes[1].bytes).toEqual([2, 3, 4]);
+  });
+
+  it("writes at most once per frame: a chunk right after a frame's write waits for the next frame", () => {
+    const r = make(8);
+    r.queue.enqueue(Uint8Array.of(1), () => {});
+    r.queue.enqueue(Uint8Array.of(2), () => {});
+    r.fireFrame(); // writes [2]
+    r.queue.enqueue(Uint8Array.of(3), () => {});
+    expect(r.writes.length).toBe(2);
+    r.fireFrame();
+    expect(r.writes.length).toBe(3);
+    expect(r.writes[2].bytes).toEqual([3]);
+  });
+
+  it("goes back to leading-edge once a quiet frame has passed", () => {
+    const r = make(8);
+    r.queue.enqueue(Uint8Array.of(1), () => {});
+    r.fireFrame(); // nothing queued: cooldown ends
+    expect(r.frames()).toBe(0);
+    r.queue.enqueue(Uint8Array.of(2), () => {});
+    expect(r.writes.length).toBe(2);
+  });
+
+  it("queues a chunk over the leading size, and the cooldown ends via the backstop when rAF is paused", () => {
+    const r = make(4);
+    r.queue.enqueue(Uint8Array.of(1, 2, 3, 4, 5), () => {});
+    expect(r.writes.length).toBe(0);
+    r.fireTimers();
+    expect(r.writes.length).toBe(1);
+    r.queue.enqueue(Uint8Array.of(9), () => {});
+    r.fireTimers(); // rAF never fires: the backstop drains [9] and reopens the cooldown
+    r.fireTimers(); // a quiet backstop tick ends the cooldown
+    r.queue.enqueue(Uint8Array.of(8), () => {});
+    expect(r.writes.map((w) => w.bytes)).toEqual([[1, 2, 3, 4, 5], [9], [8]]);
+  });
+
+  it("flushSync keeps order across a leading write and queued chunks, and discard settles the rest", () => {
+    const r = make(8);
+    const settled: string[] = [];
+    r.queue.enqueue(Uint8Array.of(1), () => settled.push("a"));
+    r.queue.enqueue(Uint8Array.of(2), () => settled.push("b"));
+    r.queue.flushSync();
+    expect(r.writes.map((w) => w.bytes)).toEqual([[1], [2]]);
+    r.queue.enqueue(Uint8Array.of(3), () => settled.push("c"));
+    expect(r.writes.length).toBe(3); // cooldown cleared by flushSync
+    r.queue.enqueue(Uint8Array.of(4), () => settled.push("d"));
+    r.queue.discard();
+    expect(settled).toEqual(["d"]);
+  });
+
+  it("leaves a chunk for the frame when leadingWhen says it is not an echo", () => {
+    let echo = false;
+    let nextId = 1;
+    const frames = new Map<number, () => void>();
+    const writes: number[][] = [];
+    const queue = createRafWriteQueue({
+      leadingBytes: 8,
+      leadingWhen: () => echo,
+      write: (b, w) => { writes.push([...b]); w(); },
+      raf(cb) { const id = nextId++; frames.set(id, () => cb(0)); return id; },
+      caf: (id) => void frames.delete(id),
+      setTimer: () => 0,
+      clearTimer() {},
+    });
+    queue.enqueue(Uint8Array.of(1), () => {});
+    expect(writes).toEqual([]);
+    for (const run of [...frames.values()]) run();
+    expect(writes).toEqual([[1]]);
+    for (const run of [...frames.values()]) run(); // quiet frame ends the cooldown
+    echo = true;
+    queue.enqueue(Uint8Array.of(2), () => {});
+    expect(writes).toEqual([[1], [2]]);
+  });
+
+  it("is off by default: the first chunk still waits for a frame", () => {
+    const r = make(0);
+    r.queue.enqueue(Uint8Array.of(1), () => {});
+    expect(r.writes.length).toBe(0);
+    r.fireFrame();
+    expect(r.writes.length).toBe(1);
+  });
+});
+
+describe("the pane's write queue", () => {
+  it("opts into the leading-edge write", () => {
+    const source = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../components/TerminalSession.svelte"),
+      "utf8",
+    );
+    expect(LEADING_WRITE_MAX_BYTES).toBeLessThanOrEqual(8192);
+    expect(source).toMatch(/createRafWriteQueue\(\{\s*leadingBytes: LEADING_WRITE_MAX_BYTES,\s*leadingWhen: \(\) => performance\.now\(\) - lastKeystrokeAt < ECHO_WINDOW_MS,/);
   });
 });

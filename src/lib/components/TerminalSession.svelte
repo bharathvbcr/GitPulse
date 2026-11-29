@@ -184,7 +184,7 @@
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
-  import { createRafWriteQueue } from "../terminal/rafWriteQueue";
+  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -973,6 +973,7 @@
       // replies (focus, cursor reports) are told apart inside. When something
       // stood, the notifier is told too, or it would replay the question and
       // leave its banner up.
+      if (data) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
     });
@@ -1236,7 +1237,11 @@
    * inside one animation frame into a single `term.write` call (with a 16 ms
    * backstop timer so hidden windows still return PTY output credit).
    */
+  /** When the reader last typed (performance.now()); output soon after it is an echo. */
+  let lastKeystrokeAt = -Infinity;
   const rafWrites = createRafWriteQueue({
+    leadingBytes: LEADING_WRITE_MAX_BYTES,
+    leadingWhen: () => performance.now() - lastKeystrokeAt < ECHO_WINDOW_MS,
     write(bytes, written) {
       if (!term || disposed) throw new Error("the terminal is closed");
       term.write(bytes, written);
