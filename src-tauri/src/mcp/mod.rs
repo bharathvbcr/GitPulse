@@ -4096,7 +4096,7 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
-fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
+pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.

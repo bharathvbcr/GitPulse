@@ -523,6 +523,8 @@ fn an_unapproved_repository_is_typed_and_its_text_is_the_trust_refusal() {
         .status_locked()
         .expect("git init");
     assert!(status.success());
+    // A plain repository is inert and opens without approval; this one names a program.
+    crate::test_support::name_a_program(dir.path());
     let path = dir.path().to_string_lossy().into_owned();
     let engine = resolve_repo(&path).expect_err("nobody approved this repository");
 
