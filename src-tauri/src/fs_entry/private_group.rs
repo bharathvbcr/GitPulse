@@ -36,15 +36,20 @@ pub(super) struct GroupFacts<'a> {
     pub members: &'a [String],
     /// The text of `/etc/passwd`.
     pub passwd: &'a str,
+    /// The text of `/etc/group`.
+    pub group: &'a str,
 }
 
 /// True only when nobody but this user can hold `facts.gid`.
 ///
-/// Three things must all hold: it is this user's primary group (the shape a
-/// user private group has), nobody else is listed as a member, and no other
-/// local account has it as a primary group. A `passwd` line that cannot be
-/// read, or a NIS compat line (`+`/`-`) that stands for accounts not written
-/// out, answers "shared".
+/// Five things must all hold: it is this user's primary group (the shape a
+/// user private group has), nobody else is listed as a member, no other local
+/// account has it as a primary group, this user is itself a local account with
+/// that primary group (a directory-service account's `getpwuid_r` answer says
+/// nothing about who else the service puts in the group), and the group is
+/// written out in the local `/etc/group`. A `passwd` line that cannot be read,
+/// or a NIS compat line (`+`/`-`) that stands for accounts not written out,
+/// answers "shared".
 #[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
 pub(super) fn holds_only_this_user(facts: &GroupFacts<'_>) -> bool {
     if facts.gid != facts.my_primary_gid {
@@ -53,6 +58,7 @@ pub(super) fn holds_only_this_user(facts: &GroupFacts<'_>) -> bool {
     if facts.members.iter().any(|member| member != facts.my_name) {
         return false;
     }
+    let mut local_account = false;
     for line in facts.passwd.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
@@ -73,8 +79,25 @@ pub(super) fn holds_only_this_user(facts: &GroupFacts<'_>) -> bool {
         if gid == facts.gid && uid != facts.my_uid {
             return false;
         }
+        if gid == facts.gid && uid == facts.my_uid {
+            local_account = true;
+        }
     }
-    true
+    local_account && local_group_line(facts.group, facts.gid)
+}
+
+/// Whether `/etc/group` itself has a line for `gid`. A group only a directory
+/// service names has members this file cannot enumerate.
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+fn local_group_line(group: &str, gid: u32) -> bool {
+    group.lines().any(|line| {
+        let line = line.trim_end_matches('\r');
+        let mut fields = line.split(':');
+        !line.starts_with('#')
+            && !line.starts_with('+')
+            && !line.starts_with('-')
+            && fields.nth(2).and_then(|f| f.parse::<u32>().ok()) == Some(gid)
+    })
 }
 
 /// The verdict for `gid` on this host, remembered briefly.
@@ -125,7 +148,7 @@ mod system {
     use std::ffi::CStr;
     use std::io::Read;
 
-    /// `/etc/passwd` larger than this is not read, and the group is "shared".
+    /// `/etc/passwd` or `/etc/group` larger than this is not read, and the group is "shared".
     const PASSWD_LIMIT: u64 = 4 * 1024 * 1024;
     /// The largest buffer `getpwuid_r`/`getgrgid_r` is offered.
     const RECORD_BUFFER_LIMIT: usize = 1024 * 1024;
@@ -141,7 +164,10 @@ mod system {
         let Some(members) = members(gid) else {
             return false;
         };
-        let Some(passwd) = passwd() else {
+        let Some(passwd) = read_limited("/etc/passwd") else {
+            return false;
+        };
+        let Some(group) = read_limited("/etc/group") else {
             return false;
         };
         super::holds_only_this_user(&super::GroupFacts {
@@ -151,6 +177,7 @@ mod system {
             my_primary_gid,
             members: &members,
             passwd: &passwd,
+            group: &group,
         })
     }
 
@@ -240,8 +267,8 @@ mod system {
         })
     }
 
-    fn passwd() -> Option<String> {
-        let file = std::fs::File::open("/etc/passwd").ok()?;
+    fn read_limited(path: &str) -> Option<String> {
+        let file = std::fs::File::open(path).ok()?;
         let mut text = String::new();
         let read = file.take(PASSWD_LIMIT + 1).read_to_string(&mut text).ok()?;
         (read as u64 <= PASSWD_LIMIT).then_some(text)
@@ -257,8 +284,11 @@ mod tests {
                           ana:x:1000:1000:Ana:/home/ana:/bin/bash\n\
                           ben:x:1001:1001:Ben:/home/ben:/bin/bash\n";
 
+    const GROUP: &str = "root:x:0:\nana:x:1000:\nben:x:1001:\n";
+
     fn facts<'a>(members: &'a [String], passwd: &'a str) -> GroupFacts<'a> {
         GroupFacts {
+            group: GROUP,
             gid: 1000,
             my_uid: 1000,
             my_name: "ana",
@@ -316,5 +346,32 @@ mod tests {
     fn comments_and_blank_lines_are_not_accounts() {
         let passwd = format!("# local accounts\n\n{PASSWD}\r\n");
         assert!(holds_only_this_user(&facts(&[], &passwd)));
+    }
+
+    #[test]
+    fn this_user_must_be_a_local_account_with_that_primary_group() {
+        // `getpwuid_r` can answer from a directory service: no local line for
+        // this uid means nothing here knows who else the service puts in it.
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nben:x:1001:1001:Ben:/home/ben:/bin/bash\n";
+        assert!(!holds_only_this_user(&facts(&[], passwd)));
+        // A local line for this uid but with another primary group is not it.
+        let passwd = PASSWD;
+        let mut other = facts(&[], passwd);
+        other.my_primary_gid = 1000;
+        other.my_uid = 1001;
+        assert!(!holds_only_this_user(&other));
+    }
+
+    #[test]
+    fn the_group_must_be_written_out_in_the_local_group_file() {
+        let mut served = facts(&[], PASSWD);
+        served.group = "root:x:0:\nben:x:1001:\n";
+        assert!(!holds_only_this_user(&served));
+        served.group = "+::::\nana:x:1000:\n# 1000\n";
+        assert!(holds_only_this_user(&served), "a later local line counts");
+        served.group = "+:::\n";
+        assert!(!holds_only_this_user(&served));
+        served.group = "ana:x:notanumber:\n";
+        assert!(!holds_only_this_user(&served));
     }
 }
