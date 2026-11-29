@@ -371,7 +371,9 @@ describe("annotated but unregistered commands", () => {
     // and to pause one of an agent GitPulse did not launch). 370 with
     // cmd_mavi_close_thread_children (forgetting a Mavi thread closes its
     // terminal children). 371 with cmd_mavi_summarize.
-    expect(found.size).toBe(376);
+    // Four trusted-folder commands (inspect, grant, list, revoke) landed with
+    // the folder trust record; the count below is what the scan finds now.
+    expect(found.size).toBe(377);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }

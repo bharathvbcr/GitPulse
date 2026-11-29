@@ -59,8 +59,10 @@ flowchart TD
 - The webview does not load external CDN scripts, styles, or telemetry trackers.
 
 ### Explicit Repository Trust
-- Opening a checkout first requires an explicit **Trust and Open** decision.
-  Path inspection does not run Git; canceled or failed approval does not start
+- Opening a checkout first requires an explicit **Trust and Open** decision,
+  except where the repository is *inert* (below), in which case Git and the
+  read tools work without one and everything that runs the repository's own
+  code still asks. Path inspection does not run Git; canceled or failed approval does not start
   watchers, status hydration, dependency scans, or code indexing. A tab whose
   open was refused for trust is marked as needing trust and is left out of live
   indexing, DevCouncil initialization, documentation refresh, metrics and status
@@ -120,7 +122,7 @@ flowchart TD
   decision to re-take, not to reinterpret, so the first approval granted after
   upgrading is the one that covers the family.
 - That re-taking is offered rather than waited for. Trust is reported as a
-  scope — none, this checkout, or the repository — not as a yes/no, because a
+  scope — none, inert, this checkout, the repository, or a trusted folder — not as a yes/no, because a
   single bit cannot distinguish a complete approval from a partial one, and a
   caller reading one reports "already trusted" for a repository whose every
   worktree is refused. Where a pre-repository approval leaves siblings
@@ -129,6 +131,64 @@ flowchart TD
   someone to grant an approval they already granted. Extending is still the
   human's decision and still goes through the same dialog; nothing is widened
   by reading it.
+- **Inert admission.** A repository whose own Git files name no program to run
+  is admitted for Git and Waylode's read tools with no approval, and the
+  desktop says "allowed automatically: nothing in its Git setup runs code".
+  The test is made without a Git process (Git is what is being kept from
+  running code) and is repeated at every admission, with nothing cached, so a
+  config edited between two calls changes the second. All of these must hold:
+  the common Git directory and `config` are owned by this user and not
+  world-writable, and `config` is a regular file (never a symlink) under 128
+  KiB that parses; it has no `include` or `includeIf`; every key is on an
+  allowlist that is case-insensitive on section and key and value-aware where
+  a value can name a program (`remote.<n>.url`, `pushurl` and
+  `submodule.<n>.url` must not start `ext::` or `fd::`, and `core.fsmonitor`
+  is allowed only as a boolean, never a path or program); every key
+  occurrence is judged, not the last one; no `config.worktree` exists in the
+  common directory or in any `worktrees/<name>/`; `hooks` is absent or a real
+  directory of regular files that all end in `.sample`; and there is no
+  `modules/` directory. Anything that cannot be read, bounded or understood is
+  not inert, and the refusal names the first key that decided it. The checkout
+  must also be a member of the repository, as for any grant, so a directory
+  that only names an inert common directory is not admitted on its say-so.
+  Inert admission covers Git and the read tools only. It never covers an
+  agent, a terminal, a script run (`ci_local`), an install, a worktree's
+  cache, `.worktreeinclude` or DevMap-seed copy, or anything else on `require`,
+  which an inert repository does not satisfy; those prompt as before. At the
+  process seam the only program covered is `git`, and only as an absolute path
+  that resolves outside the repository, because a bare `git` is resolved by
+  the child against its own `PATH`, relative entries included. Security
+  impact: this widens who can run Git in a repository without asking, but only
+  against a configuration that names no program, and a same-user process could
+  already write the trust store, so it is not a boundary against one. A
+  `core.hooksPath` in the user's own global Git configuration is not read by
+  this test and is not pinned by Waylode's Git calls; it is the user's own.
+- **Trusted folder.** One approval of a folder trusts every repository whose
+  canonical common Git directory is inside it (a component-wise prefix),
+  including repositories that appear later. It is a record in the same store,
+  written through the same lock and publish as every grant, bound to the
+  folder by path, inode and birth time and re-checked at every use, so a folder
+  replaced by another directory at the same path admits nothing. The
+  confirmation says so: every repository inside the folder, including ones
+  added later, can run its hooks, scripts and tools. A folder cannot be the
+  filesystem root, the home folder or any folder that contains it, a
+  temporary folder (`/tmp`, `/private/tmp`, `/var/folders`, `$TMPDIR`),
+  `~/Downloads`, `~/.Trash` or `/Volumes` itself, and at most 32 can be
+  trusted. Granting is the desktop's native confirmation, Settings → Agents →
+  Trusted folders, or `waylode-mcp trust --folder <dir>` under the same
+  terminal, agent and typed-name rules as a repository (`--yes --folder` for
+  a setup script, recorded as scripted); `--list` shows folders and
+  `--revoke --folder <dir>` removes one. Security impact: it fully trusts
+  repositories added to the folder later, which is the trade the owner chose
+  and the confirmation names.
+- **Revoke means "always ask".** Revoking a repository removes its grants and
+  also records, bound to its common Git directory, that it is to be asked
+  about. That record is checked after a person's explicit approval and before
+  both inert admission and a trusted folder, so it overrides both; only a later
+  explicit grant of that repository ends it, and `--list` shows it. The new
+  record kinds are named `*.trusted-folder` and `*.always-ask` and carry fields
+  that parse as neither older record shape, so an older build lists, migrates
+  and revokes around them (and, having no such rules, admits nothing on them).
 - Native Git, background analysis, DevMap, PTY startup, and MCP reads enforce
   trust. MCP cannot grant it. A refusal is an explicit error or unavailable
   result, never a successful empty scan.

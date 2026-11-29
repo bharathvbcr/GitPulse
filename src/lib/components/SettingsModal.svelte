@@ -75,6 +75,7 @@
   import SettingSegment from "./SettingSegment.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
   import ExternalToolsPanel from "./ExternalToolsPanel.svelte";
+  import TrustedFoldersSetting from "./TrustedFoldersSetting.svelte";
   import ManviConnection from "./ManviConnection.svelte";
   import LocalModelServers from "./LocalModelServers.svelte";
   import ManviStewardSettings from "./ManviStewardSettings.svelte";
@@ -1262,6 +1263,11 @@
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["watch-scope"])}>
                   <div data-setting="watch-scope" hidden={!shown("watch-scope")}>
                     <WatchScopeSetting />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["trusted-folders"])}>
+                  <div data-setting="trusted-folders" hidden={!shown("trusted-folders")}>
+                    <TrustedFoldersSetting active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["mcp-plugin"])}>
