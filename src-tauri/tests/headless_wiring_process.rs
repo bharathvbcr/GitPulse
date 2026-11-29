@@ -21,7 +21,6 @@
 #[path = "../src/test_support/env.rs"]
 mod hermetic_env;
 
-use serde_json::Value;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
@@ -201,7 +200,7 @@ fn a_kickoff_on_a_host_with_no_desktop_says_no_desktop_on_host() {
         ])
         .stdin(Stdio::null());
     let output = kickoff.output_locked().expect("run waylode-mcp call");
-    let answer: Value = serde_json::from_slice(&output.stdout)
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout)
         .unwrap_or_else(|error| panic!("not JSON ({error}): {}", text(&output)));
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
     assert_eq!(answer["spawn_outcome"], "no_desktop_on_host", "{answer}");

@@ -11,6 +11,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { CARGO_ARGS } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cargo = readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.toml"), "utf8");
@@ -211,16 +212,14 @@ describe("the headless gates cover what the manifest and workflow claim", () => 
     expect(built).toEqual(headlessBins());
   });
 
-  it("a workflow step runs the headless tests, not only the headless build", async () => {
+  it("a workflow step runs the headless tests, not only the headless build", () => {
     const stepScripts = [...ci.matchAll(/run:\s*bun run (\S+)/g)].map((match) => match[1]);
     const commands: string[] = [];
     for (const name of stepScripts) {
       const script = pkg.scripts[name] ?? "";
       commands.push(script);
       // A step may go through a wrapper that owns the cargo argv.
-      const wrapper = /node (scripts\/check-headless-tests\.mjs)/.exec(script)?.[1];
-      if (wrapper) {
-        const { CARGO_ARGS } = (await import(path.join(REPO_ROOT, wrapper))) as { CARGO_ARGS: string[] };
+      if (/node scripts\/check-headless-tests\.mjs/.test(script)) {
         commands.push(`cargo ${CARGO_ARGS.join(" ")}`);
       }
     }
