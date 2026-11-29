@@ -6037,6 +6037,22 @@ pub(crate) mod tests {
 
     pub(crate) const ME: u32 = 501;
 
+    /// `is_agent_process` judges a parent by its executable, so on Linux the
+    /// path has to come back from `/proc/<pid>/exe`, and a pid that names no
+    /// process has to come back as `None`, never as a path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_path_of_reads_this_process_executable_on_linux() {
+        let me = i32::try_from(std::process::id()).expect("pid fits in i32");
+        let expected = std::fs::canonicalize(std::env::current_exe().expect("current exe"))
+            .expect("canonical current exe");
+        let got = exec_path_of(me).expect("this process's own executable path");
+        assert_eq!(std::path::Path::new(&got), expected.as_path());
+        assert_eq!(exec_path_of(0), None);
+        assert_eq!(exec_path_of(-1), None);
+        assert_eq!(exec_path_of(i32::MAX), None);
+    }
+
     fn spinning_orphan() -> Orphan {
         Orphan {
             pid: 4242,
