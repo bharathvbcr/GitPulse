@@ -58,6 +58,8 @@ pub mod page;
 pub mod prompts;
 pub mod resources;
 #[cfg(test)]
+mod kickoff_placement_tests;
+#[cfg(test)]
 mod tool_alias_tests;
 #[cfg(test)]
 mod turn_checkpoints_tool_tests;
