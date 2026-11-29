@@ -570,18 +570,28 @@ fn session_dir(input: &HookInput) -> PathBuf {
     }
 }
 
-/// `None` when the repository is trusted; otherwise why GitPulse hands the job
+/// Why an untrusted repository's worktree is left to plain git, and how to
+/// trust it in this build: the app, or `waylode-mcp trust` on a headless host.
+pub(super) fn untrusted_note(headless: bool, root: &Path) -> String {
+    format!(
+        "{} is not trusted in Waylode, so Waylode runs nothing there; plain git will make \
+         the worktree, without post_create hooks, cache copies or .worktreeinclude. {} to \
+         have them.",
+        root.display(),
+        crate::repository_trust::how_to_trust(headless, root)
+    )
+}
+
+/// `None` when the repository is trusted; otherwise why Waylode hands the job
 /// back to plain git.
 fn untrusted(root: &Path) -> Option<String> {
     match crate::repository_trust::require(root) {
         Ok(()) => None,
-        Err(error) if crate::repository_trust::refused(error.message()) => Some(format!(
-            "{} is not trusted in GitPulse, so GitPulse runs nothing there; plain git will make \
-             the worktree, without post_create hooks, cache copies or .worktreeinclude",
-            root.display()
-        )),
+        Err(error) if crate::repository_trust::refused(error.message()) => {
+            Some(untrusted_note(crate::repository_trust::HEADLESS, root))
+        }
         Err(error) => Some(format!(
-            "GitPulse failure: could not read whether {} is trusted: {}",
+            "Waylode failure: could not read whether {} is trusted: {}",
             root.display(),
             error.into_message()
         )),

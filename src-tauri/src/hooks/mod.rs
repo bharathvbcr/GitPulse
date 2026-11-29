@@ -4681,15 +4681,36 @@ fn announce_unscoped(
     if refused || !first_notice_in_session(&input.session_id, &input.cwd, why) {
         return output;
     }
-    with_unscoped_note(output, why, what)
+    let cwd = PathBuf::from(&input.cwd);
+    let checkout = find_git_root(&cwd).unwrap_or(cwd);
+    with_unscoped_note(
+        output,
+        why,
+        what,
+        crate::repository_trust::HEADLESS,
+        &checkout,
+    )
 }
 
-/// The pure half of [`announce_unscoped`].
-fn with_unscoped_note(mut output: HookOutput, why: &str, what: Judged) -> HookOutput {
+/// The pure half of [`announce_unscoped`]. `headless` picks how the note says
+/// to trust `checkout`: in the app, or with `waylode-mcp trust` on a host that
+/// has no app.
+fn with_unscoped_note(
+    mut output: HookOutput,
+    why: &str,
+    what: Judged,
+    headless: bool,
+    checkout: &Path,
+) -> HookOutput {
+    let how = if headless {
+        crate::repository_trust::how_to_trust(true, checkout)
+    } else {
+        "Trust the repository in Waylode".to_owned()
+    };
     let note = format!(
-        "GitPulse judged this {} {why}: no task scope it could read applies here, so \
-         nothing outside a task's plan is fenced in this checkout. Trust the repository \
-         in GitPulse to have a bound task's scope enforced.",
+        "Waylode judged this {} {why}: no task scope it could read applies here, so \
+         nothing outside a task's plan is fenced in this checkout. {how} to have a bound \
+         task's scope enforced.",
         what.noun()
     );
     output.system_message = Some(match output.system_message.take() {
@@ -4828,7 +4849,7 @@ fn session_brief_with(
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "GitPulse brief ({})\nrepo: {}\n",
+        "Waylode brief ({})\nrepo: {}\n",
         if source.is_empty() {
             "session start"
         } else {
@@ -10455,6 +10476,55 @@ done
         );
     }
 
+    /// On a host with no app the unscoped note names the command that trusts
+    /// this checkout, quoted for a shell; on the desktop build it names the app.
+    #[test]
+    fn the_unscoped_note_says_how_to_trust_in_this_build() {
+        let bare = || HookOutput {
+            hook_specific_output: None,
+            system_message: None,
+        };
+        let checkout = Path::new("/home/dev/my repo");
+        let headless = with_unscoped_note(
+            bare(),
+            harness::UNSCOPED_UNTRUSTED,
+            Judged::Command,
+            true,
+            checkout,
+        )
+        .system_message
+        .unwrap_or_default();
+        assert!(
+            headless.contains("Run `waylode-mcp trust '/home/dev/my repo'` yourself"),
+            "{headless}"
+        );
+        assert!(!headless.contains("in Waylode to"), "{headless}");
+        assert!(!headless.contains("GitPulse"), "{headless}");
+
+        let desktop = with_unscoped_note(
+            bare(),
+            harness::UNSCOPED_UNTRUSTED,
+            Judged::Command,
+            false,
+            checkout,
+        )
+        .system_message
+        .unwrap_or_default();
+        assert!(
+            desktop.contains("Trust the repository in Waylode to have a bound task's scope"),
+            "{desktop}"
+        );
+        assert!(!desktop.contains("waylode-mcp trust"), "{desktop}");
+    }
+
+    /// The brief's first line names the product a person sees, on every host.
+    #[test]
+    fn the_session_brief_is_headed_waylode() {
+        let brief = session_brief(&snapshot_fixture(), "/repo", "startup");
+        assert!(brief.starts_with("Waylode brief (startup)\n"), "{brief}");
+        assert!(!brief.contains("GitPulse brief"), "{brief}");
+    }
+
     /// Every refusal reached without a scope that might exist names that, so
     /// the model and the person can tell why no task fenced it.
     #[test]
@@ -13087,7 +13157,7 @@ done
                     permission_decision: None,
                     permission_decision_reason: None,
                     additional_context: Some(
-                        "GitPulse brief (session start)\nrepo: /Users/dev/Code/repo".into(),
+                        "Waylode brief (session start)\nrepo: /Users/dev/Code/repo".into(),
                     ),
                 }),
                 system_message: None,
@@ -13100,7 +13170,7 @@ done
             .unwrap();
             assert_eq!(
                 brief_json["injectSteps"][0]["systemMessage"]["systemMessage"],
-                "GitPulse brief (session start)\nrepo: /Users/dev/Code/repo"
+                "Waylode brief (session start)\nrepo: /Users/dev/Code/repo"
             );
 
             let edit_call = parse_input(

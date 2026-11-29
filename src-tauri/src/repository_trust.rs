@@ -987,6 +987,31 @@ pub fn require_git_safe(repo: &Path) -> Result<(), CommandError> {
     require_identified(repo, true).map(|_| ())
 }
 
+/// The command that trusts `checkout` on a headless host, quoted for a shell and
+/// in backticks, so every message that sends a person there spells it the same.
+pub(crate) fn trust_command(checkout: &Path) -> String {
+    format!(
+        "`waylode-mcp trust {}`",
+        crate::harness::policy::shell_quote(&checkout.display().to_string())
+    )
+}
+
+/// How a person trusts `checkout` in this build, as the start of a sentence:
+/// the app on a desktop build, [`trust_command`] on a headless one.
+pub(crate) fn how_to_trust(headless: bool, checkout: &Path) -> String {
+    if headless {
+        format!(
+            "Run {} yourself, in a terminal on this host,",
+            trust_command(checkout)
+        )
+    } else {
+        format!("Open {} in Waylode and trust it", checkout.display())
+    }
+}
+
+/// True in the build that has no desktop app to grant trust in.
+pub(crate) const HEADLESS: bool = cfg!(not(feature = "gui"));
+
 /// The words of a [`REQUIRED`] refusal. A pure function of `headless` so both
 /// builds' text is tested in one: the desktop build points at the app, and the
 /// headless build (no desktop will ever open) at `waylode-mcp trust`. The
@@ -1003,9 +1028,9 @@ fn refusal_text(headless: bool, current: &Identity, predates: bool) -> String {
     // it.
     let mut refusal = if headless {
         format!(
-            "{REQUIRED}: Run `waylode-mcp trust {}` yourself, in a terminal on this host, to \
+            "{REQUIRED}: Run {} yourself, in a terminal on this host, to \
              trust it before running repository commands. There is no Waylode app here to open.",
-            crate::harness::policy::shell_quote(&current.checkout.path.display().to_string())
+            trust_command(&current.checkout.path)
         )
     } else {
         format!(
@@ -1075,7 +1100,9 @@ fn require_identified_with(
 ) -> Result<Identity, CommandError> {
     let current = identity(repo.to_str().ok_or("Repository path is not UTF-8")?)?;
     let resolution = resolve(&current)?;
-    if resolution.scope.runs_code() || (resolution.scope == TrustScope::Inert && inert_enough(&current)) {
+    if resolution.scope.runs_code()
+        || (resolution.scope == TrustScope::Inert && inert_enough(&current))
+    {
         return Ok(current);
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
@@ -1281,12 +1308,17 @@ fn rename_no_replace(source: &Path, dest: &Path) -> std::io::Result<()> {
 }
 
 fn save_grant(root: &Path, current: &Grant) -> Result<(), CommandError> {
-    save_record(root, &repository_record(root, &current.repository.path), current, |root| {
-        // An explicit grant of this repository is what ends an "always ask" for
-        // it. Under the same lock as the write, so no reader sees the grant
-        // gone and the ask back, or the other way round.
-        always_ask::clear_locked(root, &current.repository.path)
-    })
+    save_record(
+        root,
+        &repository_record(root, &current.repository.path),
+        current,
+        |root| {
+            // An explicit grant of this repository is what ends an "always ask" for
+            // it. Under the same lock as the write, so no reader sees the grant
+            // gone and the ask back, or the other way round.
+            always_ask::clear_locked(root, &current.repository.path)
+        },
+    )
 }
 
 /// The one writer of the trust store. A grant, a trusted folder and an "always
@@ -1755,7 +1787,9 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
     if let Some(resolved) = &resolved {
         fs::create_dir_all(root)
             .map_err(|e| format!("Cannot create repository trust storage: {e}"))?;
-        with_store_lock(root, || always_ask::write_locked(root, &resolved.common_dir))?;
+        with_store_lock(root, || {
+            always_ask::write_locked(root, &resolved.common_dir)
+        })?;
     }
     sessions()
         .lock()
