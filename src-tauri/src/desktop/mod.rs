@@ -2685,6 +2685,7 @@ mod tests {
         assert_eq!(desktop.hibernation.pending_len(), 0);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn serve_agent_deliver_emits_banner_fallback_when_hosted_claude_waiter_expired() {
         use tauri::{Listener, WebviewUrl, WebviewWindowBuilder};

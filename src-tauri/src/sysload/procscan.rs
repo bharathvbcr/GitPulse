@@ -3486,10 +3486,30 @@ pub(crate) fn all_pids() -> Result<Vec<i32>, String> {
     Ok(pids)
 }
 
-/// A process's executable path, when the OS will say. macOS only.
+/// A process's executable path, when the OS will say: `proc_pidpath` on macOS,
+/// the `/proc/<pid>/exe` link on Linux, and `None` elsewhere.
+/// [`is_agent_process`] calls this on every platform, so it must exist on each.
 #[cfg(target_os = "macos")]
 pub(crate) fn exec_path_of(pid: i32) -> Option<String> {
     os::pidpath(pid)
+}
+
+/// See the macOS [`exec_path_of`]. A link to a deleted executable reads as
+/// `<path> (deleted)`, which is still the path the process was started from.
+#[cfg(target_os = "linux")]
+pub(crate) fn exec_path_of(pid: i32) -> Option<String> {
+    if pid <= 0 {
+        return None;
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe"))
+        .ok()
+        .and_then(|path| path.into_os_string().into_string().ok())
+}
+
+/// See the macOS [`exec_path_of`]. No executable path source on this platform.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn exec_path_of(_pid: i32) -> Option<String> {
+    None
 }
 
 /// A process's phys footprint (bytes) and CPU time (ns). macOS only.
@@ -6016,6 +6036,22 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     pub(crate) const ME: u32 = 501;
+
+    /// `is_agent_process` judges a parent by its executable, so on Linux the
+    /// path has to come back from `/proc/<pid>/exe`, and a pid that names no
+    /// process has to come back as `None`, never as a path.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exec_path_of_reads_this_process_executable_on_linux() {
+        let me = i32::try_from(std::process::id()).expect("pid fits in i32");
+        let expected = std::fs::canonicalize(std::env::current_exe().expect("current exe"))
+            .expect("canonical current exe");
+        let got = exec_path_of(me).expect("this process's own executable path");
+        assert_eq!(std::path::Path::new(&got), expected.as_path());
+        assert_eq!(exec_path_of(0), None);
+        assert_eq!(exec_path_of(-1), None);
+        assert_eq!(exec_path_of(i32::MAX), None);
+    }
 
     fn spinning_orphan() -> Orphan {
         Orphan {

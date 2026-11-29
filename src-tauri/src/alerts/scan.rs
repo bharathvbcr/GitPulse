@@ -943,7 +943,9 @@ fn osc7(payload: &[u8]) -> Option<String> {
 /// and a shell started after that reports the new name.
 fn osc7_host_is_local(host: &str) -> bool {
     static NAMES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
-    let mut cached = NAMES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cached = NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     host_is_local_with(host, &mut cached, || host_names_from(local_hostname()))
 }
 
@@ -958,7 +960,11 @@ fn host_is_local_with(
     if host.is_empty() || host == "localhost" {
         return true;
     }
-    if cached.get_or_insert_with(&read).iter().any(|name| *name == host) {
+    if cached
+        .get_or_insert_with(&read)
+        .iter()
+        .any(|name| *name == host)
+    {
         return true;
     }
     let fresh = read();
@@ -1011,7 +1017,9 @@ fn local_hostname() -> Option<String> {
 
 #[cfg(not(unix))]
 fn local_hostname() -> Option<String> {
-    std::env::var("COMPUTERNAME").ok().filter(|name| !name.is_empty())
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 fn percent_decode(input: &str) -> Option<String> {
@@ -1514,7 +1522,10 @@ mod tests {
         assert_eq!(cwd_of("file://localhost.evil.example/Users/dev/repo"), none);
         assert_eq!(cwd_of("file://user@localhost/Users/dev/repo"), none);
         // A `.local` (mDNS) name is foreign unless it is this machine's own.
-        assert_eq!(cwd_of("file://not-this-mac-7f3a.local/Users/dev/repo"), none);
+        assert_eq!(
+            cwd_of("file://not-this-mac-7f3a.local/Users/dev/repo"),
+            none
+        );
         assert_eq!(cwd_of("file://localhost:22/Users/dev/repo"), none);
         // Empty, localhost (any case) and this machine's own hostname are local.
         let local = vec![TelemetryEvent::Osc7Cwd("/Users/dev/repo".into())];
@@ -1524,11 +1535,20 @@ mod tests {
         if let Some(own) = local_hostname() {
             let short = own.split('.').next().unwrap().to_owned();
             assert_eq!(cwd_of(&format!("file://{own}/Users/dev/repo")), local);
-            assert_eq!(cwd_of(&format!("file://{}/Users/dev/repo", own.to_uppercase())), local);
+            assert_eq!(
+                cwd_of(&format!("file://{}/Users/dev/repo", own.to_uppercase())),
+                local
+            );
             assert_eq!(cwd_of(&format!("file://{short}/Users/dev/repo")), local);
-            assert_eq!(cwd_of(&format!("file://{short}.local/Users/dev/repo")), local);
+            assert_eq!(
+                cwd_of(&format!("file://{short}.local/Users/dev/repo")),
+                local
+            );
             // Own name with a different domain suffix is another machine.
-            assert_eq!(cwd_of(&format!("file://{short}.evil.example/Users/dev/repo")), none);
+            assert_eq!(
+                cwd_of(&format!("file://{short}.evil.example/Users/dev/repo")),
+                none
+            );
         }
     }
 
@@ -1571,7 +1591,11 @@ mod tests {
             !host_is_local_with("old-mac", &mut cached, &read),
             "the old name is no longer this machine"
         );
-        assert!(!host_is_local_with("build-box.example.com", &mut cached, &read));
+        assert!(!host_is_local_with(
+            "build-box.example.com",
+            &mut cached,
+            &read
+        ));
         // Still local whatever the reader says.
         assert!(host_is_local_with("", &mut cached, &read));
         assert!(host_is_local_with("LocalHost", &mut cached, &read));
