@@ -179,7 +179,9 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       holdTimer = setTimer(() => {
         holdTimer = null;
         held = false;
-        if (!dragging) settle(undefined, holdCause);
+        // A drag in flight owns the fit; owe it so the drag's end settles.
+        if (dragging) dragDirty = true;
+        else settle(undefined, holdCause);
       }, quietMs);
     },
     settle,

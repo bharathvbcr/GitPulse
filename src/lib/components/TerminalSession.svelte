@@ -2530,7 +2530,7 @@
             // same task (E4: proposeDimensions answers at once), so the grid is
             // fitted to the renderer it will keep, or held through a transient one.
             // `reveal` fits itself, after this decision, so it sends one resize.
-            if (!revealingGpu && fitActionForRendererChange(state, previous, transient) === "refit") fitNow("swap");
+            if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap");
             terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
           },
           onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),

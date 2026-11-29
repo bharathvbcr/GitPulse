@@ -126,7 +126,7 @@ describe("TerminalSession fit: one show is one resize", () => {
   });
 
   it("does not fit inside the swap reveal causes; reveal fits once, after it", () => {
-    expect(source).toContain("if (!revealingGpu && fitActionForRendererChange(state, previous, transient) === \"refit\") fitNow(\"swap\")");
+    expect(source).toContain("if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === \"refit\") fitNow(\"swap\")");
     expect(revealBody()).toContain("revealingGpu = true");
   });
 

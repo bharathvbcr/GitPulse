@@ -16,6 +16,9 @@ import type { GpuState } from "./gpuRenderer";
  *  - `reset` (a lost context waiting out its recovery) and a `dom` that an
  *    attach follows (an idle shed) are transient: the grid keeps the size the
  *    WebGL metrics gave it, so the loss and the recovery are no resize at all.
+ *  - A pane nobody is looking at (`attended` false: a hold that ran out, a slot
+ *    eviction) is never re-fitted: the SIGWINCH would reach a program no one is
+ *    watching, and `reveal` fits it to the renderer it shows with.
  */
 export type RendererFitAction = "refit" | "hold";
 
@@ -23,8 +26,10 @@ export function fitActionForRendererChange(
   state: GpuState,
   previous: GpuState,
   transient: boolean,
+  attended = true,
 ): RendererFitAction {
   if (state === previous) return "hold";
+  if (!attended) return "hold";
   if (transient) return "hold";
   return "refit";
 }

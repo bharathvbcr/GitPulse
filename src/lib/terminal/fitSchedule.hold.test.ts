@@ -145,3 +145,16 @@ describe("move coalescer", () => {
     expect(r.applied).toEqual([]);
   });
 });
+
+describe("fit scheduler: a hold that expires during a drag", () => {
+  it("still owes the fit, which the end of the drag settles", () => {
+    const r = rig();
+    r.scheduler.hold("font", FIT_FONT_SETTLE_MS);
+    r.scheduler.setDragging(true);
+    r.advance(FIT_FONT_SETTLE_MS + 40);
+    expect(r.fits).toEqual([]);
+    r.scheduler.setDragging(false);
+    r.advance(60);
+    expect(r.fits).toHaveLength(1);
+  });
+});

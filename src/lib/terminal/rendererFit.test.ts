@@ -88,3 +88,12 @@ describe("which renderer changes re-fit the grid", () => {
     expect(fitActionForRendererChange("dom", "dom", false)).toBe("hold");
   });
 });
+
+describe("a pane nobody is looking at", () => {
+  it("is not re-fitted for a swap, even a settled one: reveal fits it to the renderer it shows with", () => {
+    expect(fitActionForRendererChange("dom", "webgl", false, false)).toBe("hold");
+    expect(fitActionForRendererChange("webgl", "dom", false, false)).toBe("hold");
+    expect(fitActionForRendererChange("dom", "webgl", false, true)).toBe("refit");
+    expect(fitActionForRendererChange("dom", "webgl", false)).toBe("refit");
+  });
+});
