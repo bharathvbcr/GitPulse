@@ -21,6 +21,7 @@ import { sessionIsLive } from "../terminal/sessionStatus";
 import type { TaskRun } from "../workbench/client";
 import type { PendingRequests } from "../workbench/taskSessions";
 import type { AgentInboxThread } from "../agents/inboxTypes";
+import type { AwakeSummary } from "../awake/types";
 import {
   byteLength,
   clampCount,
@@ -137,6 +138,8 @@ export interface MenuState {
   agentsRunning: number;
   agentsInformational: number;
   accelerators?: Record<string, string>;
+  /** Optional Keep Awake status projected on macOS for the tray/status popover. */
+  awake?: AwakeSummary | null;
   status: StatusCard;
 }
 

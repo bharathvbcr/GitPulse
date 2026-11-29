@@ -1478,6 +1478,58 @@
     ],
     "type": "object"
   },
+  "waylode_awake_session": {
+    "additionalProperties": false,
+    "properties": {
+      "action": {
+        "description": "Keep Awake session action: 'start', 'extend', or 'end'",
+        "enum": [
+          "start",
+          "extend",
+          "end"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "auto_agents": {
+        "description": "Use Auto-Agents mode for 'start' (ends when agents go idle after grace window)",
+        "type": "boolean"
+      },
+      "duration_secs": {
+        "description": "Session or extension duration in seconds (60..=86400)",
+        "maximum": 86400,
+        "minimum": 60,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Optional repository path (ignored; Keep Awake is host-wide) (at most 4096 bytes, UTF-8)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "screen_awake": {
+        "description": "Also prevent display sleep while open during 'start'",
+        "type": "boolean"
+      }
+    },
+    "required": [
+      "action"
+    ],
+    "type": "object"
+  },
+  "waylode_awake_status": {
+    "additionalProperties": false,
+    "properties": {
+      "repo_path": {
+        "description": "Optional repository path (ignored; Keep Awake is host-wide) (at most 4096 bytes, UTF-8)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [],
+    "type": "object"
+  },
   "waylode_browser_open": {
     "additionalProperties": false,
     "properties": {

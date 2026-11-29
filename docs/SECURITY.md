@@ -14,7 +14,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(336 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(388 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -748,3 +748,18 @@ for the commit it names and a clean worktree at that commit; anything not establ
 `error`, and a verdict that cannot be tied to the commit posts nothing. The content is a
 fixed vocabulary, counts and criterion numbers: no command output, environment, diff hunks
 or free text. The request is `gh api`; Waylode never reads, stores or logs the token.
+
+## macOS Keep Awake & Lid-Closed Power Boundary
+
+When enabled on macOS under **Settings → Keep Awake**, Waylode keeps the host awake for active work — optionally with the laptop lid closed — under strict least-privilege, crash-recovery, and hardware-safety invariants (`src-tauri/src/desktop/awake/`):
+
+- **4-command `/etc/sudoers.d/waylode-awake` boundary**: Waylode never asks for or stores an admin password and never grants blanket root access. Lid-closed sleep prevention uses an explicit, user-installed `0440` sudoers rule validated with `visudo -cf` that permits `/usr/bin/sudo -n` to run ONLY four exact `/usr/bin/pmset` invocations:
+  - `/usr/bin/pmset -a disablesleep 1`
+  - `/usr/bin/pmset -a disablesleep 0`
+  - `/usr/bin/pmset -b lowpowermode 1`
+  - `/usr/bin/pmset -b lowpowermode 0`
+- **No silent overwrites & safe uninstall**: Before enabling `disablesleep 1`, Waylode probes `pmset -g`; if `SleepDisabled 1` is already set externally (`foreign_sleep_disabled`), Waylode refuses to overwrite foreign system state. The uninstall helper verifies `SleepDisabled == 0` (restoring it first if needed) and confirms no dirty recovery journal exists before removing `/etc/sudoers.d/waylode-awake`.
+- **Serialized recovery lock & LaunchAgent backstop**: Privileged `pmset` calls require a held `flock(2)` on `<config>/awake/.recovery.lock` (`O_RDWR | O_CREAT | O_CLOEXEC`, `0600`, never unlinked, fd inherited by child), run with a 20 s timeout followed by `SIGTERM` + 3 s grace (never `SIGKILL` against a privileged `pmset` process), and journal state atomically before/after hardware mutations. A per-user LaunchAgent backstop (`dev.vbcr.waylode.awake.plist`, 60 s interval) acquires the recovery lock (`exit 75` if held) and restores `disablesleep 0`, `lowpowermode 0`, frozen processes, and `NSAppSleepDisabled` overrides if Waylode exits unexpectedly or safety floors trip.
+- **Private framework version & encoding gates**: Built-in display dimming (`DisplayServices.framework`) is gated to measured macOS major versions (`[14, 15, 26, 27]`), and keyboard backlight dimming (`CoreBrightness.framework` `KeyboardBrightnessClient`) verifies Objective-C method type encodings (`B@:Q` on arm64 and `c@:Q` on Intel) before instantiation. Unmeasured OS versions or changed encodings fail closed with a clear refusal notice rather than invoking unverified private selectors.
+- **Process freezing & App Nap isolation**: Lid-closed process pausing routes `SIGSTOP`/`SIGCONT` exclusively through `procguard::signal::signal_process` (re-checking PPID and boot session), enforces a hard denylist (`com.apple.*`, Waylode and suite binaries, `com.docker.docker`, and configured `agent_list` entries), skips processes already in `SSTOP` or recorded in `sysload::relief`'s `journal.v1.json`, and checks `NSAppSleepDisabled` bundle IDs (`is_restorable_bundle_id`, rejecting `NSGlobalDomain` and non-boolean prior values).
+- **Keychain hotspot secret & opt-in Location Services**: iPhone Hotspot failover passwords are stored and retrieved directly via macOS `Security.framework` Keychain C FFI (`SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate`, `SecItemDelete`) — never passed on command-line `argv`, never written to `tools.json`, and never echoed back to the UI. Open/unencrypted lookalike networks are refused (WPA2/WPA3 required). Reading the active Wi-Fi SSID via CoreWLAN to verify failover uses macOS's opt-in Location Services permission only when hotspot failover is enabled; no location coordinates are read, stored, or transmitted.

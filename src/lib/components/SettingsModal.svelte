@@ -41,6 +41,7 @@
     ArrowUp,
     ArrowDown,
     EyeOff,
+    Moon,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -139,6 +140,7 @@
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
+  import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
     isOpen = false,
@@ -615,6 +617,7 @@
     agents: Plug,
     permissions: Lock,
     hygiene: ShieldCheck,
+    awake: Moon,
     updates: RefreshCw,
   };
 
@@ -1817,6 +1820,12 @@
                   </div>
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
                 </div>
+              {:else if entry.id === "awake"}
+                <AwakeSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "awake"}
+                />
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"

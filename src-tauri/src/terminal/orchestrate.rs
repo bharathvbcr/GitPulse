@@ -21,8 +21,8 @@ use crate::engine::git_cli::{sandbox_join_canonical, validate_repo};
 use crate::terminal::screen_feed::{Batch, Lag, ScreenFeed};
 use crate::terminal::{
     bounded_pty_size, clock_ms, detach_session, foreground_fast, is_interactive_shell_or_editor,
-    is_session_id, spawn_at, spawn_at_with_isolation, write_input, write_input_with_origin, InputOrigin,
-    OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
+    is_session_id, spawn_at, spawn_at_with_isolation, write_input, write_input_with_origin,
+    InputOrigin, OutputSink, Place, SessionEvents, SharedSessionTelemetry, TerminalSessions,
 };
 use crate::terminal::{KillOrigin, KillOutcome};
 #[cfg(unix)]
@@ -3791,25 +3791,24 @@ fn spawn_child_internal(
     let effective_policy = crate::commands::effective_isolation_policy()?;
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let resolved_agent_mode = agent_mode.or_else(|| {
-        matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok")
-            .then(|| "ask".to_owned())
+        matches!(launcher.as_str(), "claude" | "agy" | "codex" | "grok").then(|| "ask".to_owned())
     });
-    let (args, child_isolation) = if effective_policy.posture
-        != crate::isolation::policy::IsolationPosture::Native
+    let (args, child_isolation) =
+        if effective_policy.posture != crate::isolation::policy::IsolationPosture::Native {
+            crate::workbench::terminal_command::apply_isolation_posture(
+                program.as_deref(),
+                resolved_agent_mode.as_deref(),
+                &resolved_cwd,
+                &effective_policy,
+                args,
+            )?
+        } else {
+            (args, None)
+        };
+    if child_isolation
+        .as_ref()
+        .is_none_or(|spec| spec.owner == crate::isolation::policy::SandboxOwner::None)
     {
-        crate::workbench::terminal_command::apply_isolation_posture(
-            program.as_deref(),
-            resolved_agent_mode.as_deref(),
-            &resolved_cwd,
-            &effective_policy,
-            args,
-        )?
-    } else {
-        (args, None)
-    };
-    if child_isolation.as_ref().is_none_or(|spec| {
-        spec.owner == crate::isolation::policy::SandboxOwner::None
-    }) {
         authorize_host_mutation(parent_posture, "spawn_unsandboxed_child")?;
     }
 
@@ -8876,22 +8875,50 @@ pub(crate) mod tests {
         assert_eq!(caller.isolation_posture(), IsolationPosture::Contained);
 
         // Monotonic containment: Contained cannot spawn Native; Container cannot spawn Contained/Native.
-        assert!(enforce_child_spawn_posture(IsolationPosture::Contained, IsolationPosture::Native).is_err());
-        assert!(enforce_child_spawn_posture(IsolationPosture::Contained, IsolationPosture::Contained).is_ok());
-        assert!(enforce_child_spawn_posture(IsolationPosture::Contained, IsolationPosture::Container).is_ok());
-        assert!(enforce_child_spawn_posture(IsolationPosture::Container, IsolationPosture::Contained).is_err());
-        assert!(enforce_child_spawn_posture(IsolationPosture::Container, IsolationPosture::Container).is_ok());
+        assert!(
+            enforce_child_spawn_posture(IsolationPosture::Contained, IsolationPosture::Native)
+                .is_err()
+        );
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Contained,
+            IsolationPosture::Contained
+        )
+        .is_ok());
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Contained,
+            IsolationPosture::Container
+        )
+        .is_ok());
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Container,
+            IsolationPosture::Contained
+        )
+        .is_err());
+        assert!(enforce_child_spawn_posture(
+            IsolationPosture::Container,
+            IsolationPosture::Container
+        )
+        .is_ok());
 
         // Contained / Container sessions cannot run unsandboxed host-mutating ops.
-        assert!(authorize_host_mutation(IsolationPosture::Native, "spawn_unsandboxed_child").is_ok());
-        assert!(authorize_host_mutation(IsolationPosture::Contained, "spawn_unsandboxed_child").is_err());
-        assert!(authorize_host_mutation(IsolationPosture::Container, "spawn_unsandboxed_child").is_err());
+        assert!(
+            authorize_host_mutation(IsolationPosture::Native, "spawn_unsandboxed_child").is_ok()
+        );
+        assert!(
+            authorize_host_mutation(IsolationPosture::Contained, "spawn_unsandboxed_child")
+                .is_err()
+        );
+        assert!(
+            authorize_host_mutation(IsolationPosture::Container, "spawn_unsandboxed_child")
+                .is_err()
+        );
 
         // Hosted adoption preserves isolation_posture.
         let adopted_tok = mint_session_token().unwrap();
         let adopted_hash = token_hash_hex(&adopted_tok).unwrap();
-        state.orchestration.adopt_hosted_sessions(&[
-            crate::terminal::HostedSessionMeta {
+        state
+            .orchestration
+            .adopt_hosted_sessions(&[crate::terminal::HostedSessionMeta {
                 session_id: "term-100-2".into(),
                 repo: repo_str.clone(),
                 cwd: repo_str,
@@ -8905,8 +8932,7 @@ pub(crate) mod tests {
                 agent_meta: None,
                 isolation_posture: IsolationPosture::Container,
                 telemetry: crate::terminal::SessionTelemetry::default(),
-            },
-        ]);
+            }]);
         assert_eq!(
             state.orchestration.session_isolation_posture("term-100-2"),
             Some(IsolationPosture::Container)
@@ -8920,7 +8946,9 @@ pub(crate) mod tests {
         // B3: corrupt isolation-policy.json MUST fail closed rather than defaulting to Native.
         let cfg_dir = tempfile::tempdir().unwrap();
         std::fs::write(cfg_dir.path().join("isolation-policy.json"), "{not-json").unwrap();
-        assert!(crate::commands::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err());
+        assert!(
+            crate::commands::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
+        );
 
         // #29: Codex child spawn with `mode: None` defaults to `"ask"` (`--sandbox read-only`)
         // and MUST NOT receive a duplicate `--sandbox workspace-write`.
@@ -8949,6 +8977,9 @@ pub(crate) mod tests {
             .iter()
             .filter(|a| a.as_str() == "--sandbox")
             .count();
-        assert_eq!(sandbox_flags, 1, "codex must not receive duplicate --sandbox flags: {final_args:?}");
+        assert_eq!(
+            sandbox_flags, 1,
+            "codex must not receive duplicate --sandbox flags: {final_args:?}"
+        );
     }
 }

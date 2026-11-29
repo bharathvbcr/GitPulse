@@ -261,6 +261,19 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+    /// Reads the live Keep Awake snapshot (`AwakeSnapshot`) from the running app owner.
+    AwakeStatus { id: String },
+    /// Controls (`start` | `extend` | `end`) the running app owner's Keep Awake session.
+    AwakeSession {
+        id: String,
+        action: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_agents: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        screen_awake: Option<bool>,
+    },
 }
 
 impl Request {
@@ -274,7 +287,9 @@ impl Request {
             | Request::TerminalOrchestrate { id, .. }
             | Request::AgentDeliver { id, .. }
             | Request::RecordGitOp { id, .. }
-            | Request::RecordTurnCheckpoint { id, .. } => Some(id),
+            | Request::RecordTurnCheckpoint { id, .. }
+            | Request::AwakeStatus { id }
+            | Request::AwakeSession { id, .. } => Some(id),
             _ => None,
         }
     }
@@ -563,6 +578,42 @@ impl Request {
                     .is_some_and(|l| l.len() > MAX_CHECKPOINT_LABEL_BYTES)
                 {
                     return Err("checkpoint label is too long".into());
+                }
+                Ok(())
+            }
+            Request::AwakeStatus { id } => {
+                if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
+                    return Err(
+                        "awake status request id is empty, too long or not printable".into(),
+                    );
+                }
+                Ok(())
+            }
+            Request::AwakeSession {
+                id,
+                action,
+                duration_secs,
+                ..
+            } => {
+                if id.is_empty() || id.len() > MAX_NATIVE_ID || id.chars().any(char::is_control) {
+                    return Err(
+                        "awake session request id is empty, too long or not printable".into(),
+                    );
+                }
+                if !matches!(action.as_str(), "start" | "extend" | "end") {
+                    return Err("awake session action must be start, extend, or end".into());
+                }
+                if let Some(secs) = duration_secs {
+                    if !(super::awake::model::MIN_DURATION_SECS
+                        ..=super::awake::model::MAX_DURATION_SECS)
+                        .contains(secs)
+                    {
+                        return Err(format!(
+                            "awake duration_secs must be between {} and {}",
+                            super::awake::model::MIN_DURATION_SECS,
+                            super::awake::model::MAX_DURATION_SECS
+                        ));
+                    }
                 }
                 Ok(())
             }
@@ -1030,6 +1081,30 @@ impl Secondary {
         self.answered(request, within)
     }
 
+    /// Reads the live Keep Awake snapshot from the running app owner.
+    pub fn awake_status(
+        self,
+        request: &Request,
+        within: Duration,
+    ) -> Result<serde_json::Value, String> {
+        if !matches!(request, Request::AwakeStatus { .. }) {
+            return Err("not an awake-status request".into());
+        }
+        self.answered(request, within)
+    }
+
+    /// Runs a Keep Awake session mutation (`start` | `extend` | `end`) on the running app owner.
+    pub fn awake_session(
+        self,
+        request: &Request,
+        within: Duration,
+    ) -> Result<serde_json::Value, String> {
+        if !matches!(request, Request::AwakeSession { .. }) {
+            return Err("not an awake-session request".into());
+        }
+        self.answered(request, within)
+    }
+
     fn answered(self, request: &Request, within: Duration) -> Result<serde_json::Value, String> {
         let id = request
             .answered_id()
@@ -1173,6 +1248,13 @@ pub type OpRecordSink =
 pub type TurnCheckpointSink =
     Arc<dyn Fn(&Request) -> Result<serde_json::Value, String> + Send + Sync>;
 
+/// Reads live Keep Awake status for a secondary CLI or MCP process.
+pub type AwakeStatusSink = Arc<dyn Fn() -> Result<serde_json::Value, String> + Send + Sync>;
+
+/// Controls a Keep Awake session (`start` | `extend` | `end`) for a secondary CLI or MCP process.
+pub type AwakeSessionSink =
+    Arc<dyn Fn(&Request) -> Result<serde_json::Value, String> + Send + Sync>;
+
 type Sink = Arc<dyn Fn(Request) + Send + Sync>;
 
 #[derive(Default)]
@@ -1192,6 +1274,8 @@ struct Shared {
     deliver: Mutex<Option<DeliverSink>>,
     op_record: Mutex<Option<OpRecordSink>>,
     turn_checkpoint: Mutex<Option<TurnCheckpointSink>>,
+    awake_status: Mutex<Option<AwakeStatusSink>>,
+    awake_session: Mutex<Option<AwakeSessionSink>>,
     /// Insights reads in flight, a share of `gating` of their own.
     reading: AtomicUsize,
     orchestrate: Mutex<Option<OrchestrateSink>>,
@@ -1222,6 +1306,8 @@ impl Shared {
             deliver: Mutex::new(None),
             op_record: Mutex::new(None),
             turn_checkpoint: Mutex::new(None),
+            awake_status: Mutex::new(None),
+            awake_session: Mutex::new(None),
             reading: AtomicUsize::new(0),
             orchestrate: Mutex::new(None),
             delivering: AtomicUsize::new(0),
@@ -1391,6 +1477,24 @@ impl Primary {
         *self
             .shared
             .turn_checkpoint
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Where Keep Awake status queries ([`Request::AwakeStatus`]) are answered.
+    pub fn attach_awake_status(&self, sink: AwakeStatusSink) {
+        *self
+            .shared
+            .awake_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(sink);
+    }
+
+    /// Where Keep Awake session requests ([`Request::AwakeSession`]) are answered.
+    pub fn attach_awake_session(&self, sink: AwakeSessionSink) {
+        *self
+            .shared
+            .awake_session
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(sink);
     }
@@ -1822,6 +1926,16 @@ fn answer(stream: &mut UnixStream, shared: &Shared) -> Result<(), Ended> {
             Ended::after_ask(stream, "the turn checkpoint", true, started, reason)
         });
     }
+    if let Request::AwakeStatus { id } = &request {
+        return answer_awake_status(stream, shared, id).map_err(|reason| {
+            Ended::after_ask(stream, "the awake status read", true, started, reason)
+        });
+    }
+    if let Request::AwakeSession { id, .. } = &request {
+        return answer_awake_session(stream, shared, id, &request).map_err(|reason| {
+            Ended::after_ask(stream, "the awake session request", false, started, reason)
+        });
+    }
     let verdict = admit(shared, request);
     let ack = match &verdict {
         Ok(_) => Ack::accepted(),
@@ -1929,6 +2043,28 @@ fn answer_turn_checkpoint(
         }
         attached(&shared.turn_checkpoint, "the turn checkpoint")?(request)
     })
+}
+
+fn answer_awake_status(stream: &mut UnixStream, shared: &Shared, id: &str) -> Result<(), String> {
+    answer_asked(stream, shared, id, "the awake status read", true, || {
+        attached(&shared.awake_status, "the awake status read")?()
+    })
+}
+
+fn answer_awake_session(
+    stream: &mut UnixStream,
+    shared: &Shared,
+    id: &str,
+    request: &Request,
+) -> Result<(), String> {
+    answer_asked(
+        stream,
+        shared,
+        id,
+        "the awake session request",
+        false,
+        || attached(&shared.awake_session, "the awake session request")?(request),
+    )
 }
 
 /// One of the [`MAX_CHECKPOINT_HANDLERS`] turn checkpoints in flight, released

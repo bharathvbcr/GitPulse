@@ -213,7 +213,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import type { SettingsSectionId } from "./lib/ui/settingsSections";
+  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -1168,6 +1168,16 @@
       (err) => diagnostics.warn("boot:ledger-appended", err),
     );
 
+    // The tray, the status popover and a refused quit ask for the Keep Awake
+    // section natively; route them through the one section-opening path so an
+    // already-open modal switches too.
+    const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
+      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:awake-open-settings", err),
+    );
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1179,6 +1189,7 @@
         devmapListenReady,
         repoGoneListenReady,
         ledgerListenReady,
+        awakeOpenSettingsListenReady,
         tick(),
       ])
         .then(() => {
