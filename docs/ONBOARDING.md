@@ -108,7 +108,21 @@ Repository trust is Waylode's own execution boundary, independent of macOS folde
 - **Revocation:** The **Privacy & Permissions** panel (as well as the repository tab context menu)
   lists trusted repositories and lets you revoke trust in one click. Revoking trust immediately
   stops hooks, watchers, indexing, and MCP writes for that repository and all its linked worktrees.
-- **Desktop-only authority:** `waylode-mcp` and agent hooks can never grant repository trust.
+- **Allowed automatically (inert repositories):** a repository whose own Git setup names no program to run
+  (no hooks but samples, no `include`, no submodule) opens with no prompt, and Git and the repository read
+  tools work in it. Staging, committing, stashing, scripts, installs, agents, terminals and the task board
+  still ask; the sidebar says so and offers **Trust**. This is Unix only.
+- **Trusted folders:** **Settings → Agents → Trusted folders** (or the "Trust <parent folder>" choice in the
+  trust prompt) trusts every repository inside a folder, including ones added later. The home folder and what
+  contains it, temporary and shared folders, Downloads, the Trash and drive-holding folders cannot be trusted,
+  a folder another account owns or can write is refused, and at most 32 folders can be trusted
+  ([Security](SECURITY.md) has the full rules).
+- **Revoking means "always ask":** revoking a repository also records that it is to be asked about, which
+  overrides both an inert Git setup and a trusted folder, so Git and the read tools stop working in it too,
+  until you trust it again.
+- **Person-only authority:** `waylode-mcp` and agent hooks never grant repository trust. On macOS the desktop
+  app does. On a host with no desktop (a headless Linux build from source; no Linux build is published) the
+  person runs `waylode-mcp trust <path>` in a terminal, and an agent must not.
 
 ### 4. Capabilities Waylode Does Not Request
 

@@ -31,7 +31,17 @@ repository. Read **Trust and Open** before approving it: repository hooks,
 helpers, and project tools can run under your account. Trust is not an OS
 sandbox or a guarantee about the repository's contents.
 
-Canceling the trust prompt does not open the repository. If the OS denies folder
+A repository whose own Git setup names no program to run (no hooks but samples,
+no submodule) opens with no prompt ("Allowed automatically: nothing in its Git setup runs
+code"): Git and the read tools work, the sidebar says so and offers **Trust**,
+and Waylode asks the first time something would run the repository's own code
+(staging, committing, stashing, a terminal, an agent, a script or an install). To trust many
+repositories at once, trust their folder from **Settings → Agents → Trusted
+folders** or the "Trust <parent folder>" choice in the prompt. Revoking a
+repository makes it ask every time until you trust it again.
+
+When a trust prompt is shown at open, canceling it does not open the
+repository. If the OS denies folder
 access, see [Onboarding and permissions](ONBOARDING.md). Repository trust and OS
 permissions are separate decisions. The repository tab's **Revoke repository
 trust** action closes access when you no longer want to trust it; the full scope

@@ -13,6 +13,41 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **Allowed automatically: repositories whose Git setup runs nothing.** A
+  repository whose own Git files name no program to run (no hooks but samples,
+  no `include`, no program-naming key, no submodule or embedded repository)
+  opens with no prompt on macOS and Linux, and Git and the repository read
+  tools work in it, including over MCP and the file watch. Everything that
+  runs the repository's own code still asks: staging, committing, stashing,
+  scripts, installs, agents, terminals, the task board and the agent-to-agent
+  reads. The sidebar says so and offers **Trust**; a refused terminal, stage,
+  stash or commit offers the prompt and retries. Security impact: this widens
+  who can run Git without asking, but only against a configuration that names
+  no program, and a process running as the same user could already write the
+  trust store ([Security](docs/SECURITY.md)).
+- **Trusted folders.** **Settings → Agents → Trusted folders**, the "Trust
+  <parent folder>" choice in the trust prompt, or `waylode-mcp trust --folder
+  <dir>` trusts every repository inside a folder, including ones added later.
+  The home folder and what contains it, temporary and shared folders,
+  Downloads, the Trash and the folders that hold drives cannot be trusted; a
+  folder another account owns or can write is refused; at most 32 can be
+  trusted. Security impact: a repository cloned into the folder later is
+  trusted, including its hooks and scripts, which the confirmation says.
+- **Revoking a repository means "always ask".** The repository asks every time
+  until you trust it again, even where it is inert or sits in a trusted
+  folder, so Git and the read tools stop working in it too. The prompt says why
+  a repository asks.
+- **`waylode-mcp trust` for hosts with no desktop.** In the headless build
+  (from source; no Linux build is published) the person who owns the host
+  grants trust in a terminal with `waylode-mcp trust <path>`, `--folder <dir>`,
+  `--list` and `--revoke`; it refuses inside an agent session (`--yes` for a
+  setup script included), which on a host where the agent runs as the same
+  user is a speed bump, not a gate. The MCP server still never grants trust,
+  the refusal names the command and the parent folder when it may be trusted,
+  and a kickoff with no desktop reports `no_desktop_on_host` instead of a
+  queued spawn that can never happen. [Cloud, SSH and Remote Control
+  sessions](docs/CLOUD_SESSIONS.md) says how to set a host up by hand.
+
 - **Mavi**, a chat-first view for coding agents ([docs/MAVI.md](docs/MAVI.md)).
   Claude Code runs in its structured stream-json mode, here or on an SSH host,
   and its work reads as a timeline: tool runs collapsed by what they did,
@@ -126,6 +161,21 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   the spelling its host uses.
 
 ### Fixed
+
+- **Linux: `REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory
+  under a `umask 002` home.** A group-write bit counts as private when the
+  group is one only you can be in (your own primary group, no other member, no
+  other local account), which Ubuntu's default 775 directories are. Other
+  write never counts, and every lookup that fails, every directory-service
+  account and every platform other than Linux still answers "shared".
+- **`waylode-mcp` reports a non-UTF-8 argument as a usage error** instead of
+  panicking, and its trust notice in the desktop build names this computer, not
+  this Mac.
+- **The relay's TLS roots can only come from the operating system's store**,
+  so no caller can supply different ones, and a config or cache directory taken
+  from the environment is used only when it is absolute and non-empty.
+- **Process liveness survives a clock step on Linux**: a live agent no longer
+  reads as gone after one.
 
 - File claims are no longer lost when several hooks compact or repair the claim
   store at once. A compaction recognised the file it had read by its device and
