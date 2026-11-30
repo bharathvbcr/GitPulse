@@ -388,6 +388,7 @@ describe("annotated but unregistered commands", () => {
     // terminal's OSC 7 host check, spec 004 T-04).
     // 398 with the seven cmd_isolation_* runtime isolation commands
     // (feat/isolation-tiers).
+    // 410 with the twelve cmd_awake_* Keep Awake commands (feat/mac-lid-closed).
     // 414 with the four trusted-folder commands (inspect, grant, list, revoke).
     // 415 with cmd_terminal_set_split_child_grid (term/lane-i).
     // This is the annotated-command count `bun run check:ipc` reports.
