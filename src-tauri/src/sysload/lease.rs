@@ -66,6 +66,9 @@ pub const QUEUE_DIR: &str = "queue";
 /// How many slot files exist. More than [`MAX_SLOTS`], so a build that waited
 /// too long (an overflow) still has a file to hold.
 pub const SLOT_FILES: usize = 16;
+/// The one lock file a build that waited past `wait_max` may start under,
+/// beside the numbered slots rather than among them.
+pub const OVERFLOW_SLOT: &str = "overflow-1";
 
 /// The most slots the setting may ask for.
 pub const MAX_SLOTS: u32 = 8;
@@ -1208,6 +1211,28 @@ mod unix {
             }))
         }
 
+        /// Takes the single overflow slot (`overflow-1`): the one place a build
+        /// that waited past `wait_max` may start beyond the capacity. Its file is
+        /// not one of the numbered slots, so no reader counts it as held against
+        /// the capacity. `Ok(None)` when another process holds it, `Err` when the
+        /// file cannot be used at all.
+        pub fn take_overflow(&self, record: &LeaseRecord) -> Result<Option<Grant>, String> {
+            let path = self.root.join(super::OVERFLOW_SLOT);
+            let file = fs_entry::open_private_record(&path)?;
+            match try_lock(&file) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => return Err(format!("could not lock {}: {error}", path.display())),
+            }
+            let record_error = self.write_record_as(super::OVERFLOW_SLOT, record).err();
+            Ok(Some(Grant {
+                slot: 0,
+                record: record.clone(),
+                record_error,
+                file,
+            }))
+        }
+
         /// The lowest slot file nobody holds, among the ones `board` saw and
         /// the calling process's own.
         pub fn lowest_free(board: &Board, own: &Own) -> Option<usize> {
@@ -1224,11 +1249,13 @@ mod unix {
         }
 
         fn write_record(&self, slot: usize, record: &LeaseRecord) -> Result<(), String> {
+            self.write_record_as(&slot_name(slot), record)
+        }
+
+        fn write_record_as(&self, name: &str, record: &LeaseRecord) -> Result<(), String> {
             let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-            let tmp = self
-                .root
-                .join(format!("{}.json.{}.tmp", slot_name(slot), record.pid));
-            let target = self.root.join(format!("{}.json", slot_name(slot)));
+            let tmp = self.root.join(format!("{name}.json.{}.tmp", record.pid));
+            let target = self.root.join(format!("{name}.json"));
             let _ = std::fs::remove_file(&tmp);
             let mut file = OpenOptions::new()
                 .write(true)

@@ -845,3 +845,144 @@ fn a_cargo_build_in_another_worktree_rewrites_the_scratch_owner_marker() {
     assert!(now.worktree.ends_with("worktree-b"), "{now:?}");
     assert_eq!(now.session_id.as_deref(), Some("s-b"));
 }
+
+/// A record lock is invisible to its own process, so a slot another build
+/// holds is held by another process: the lease tests' holder, run again.
+struct OtherBuild {
+    child: std::process::Child,
+}
+
+impl OtherBuild {
+    fn holding(root: &Path, what: &str) -> Self {
+        use crate::procguard::LockedSpawn;
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sysload::lease::tests::disk::hold_a_slot_or_a_ticket_process",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(
+                "GITPULSE_LEASE_TEST_HOLD",
+                format!("{}|{what}", root.display()),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(
+                lines.read_line(&mut line).unwrap() > 0,
+                "the holder exited early"
+            );
+            if line.trim() == "held" {
+                break;
+            }
+        }
+        Self { child }
+    }
+}
+
+impl Drop for OtherBuild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn one_slot_policy() -> Policy {
+    let mut one = policy();
+    one.slots = 1;
+    one.wait_max = Duration::from_secs(4);
+    one.wait_hard = Duration::from_secs(30);
+    one
+}
+
+#[test]
+fn after_the_wait_a_build_takes_the_single_overflow_slot_and_never_a_normal_one() {
+    let (_temp, dir) = dir();
+    let _busy = OtherBuild::holding(dir.root(), "1");
+    let mut ports = Fake::new(verdict(Tier::Clear, true));
+    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
+    let Acquired::Overflow { grant, waited, .. } = acquired else {
+        panic!("{acquired:?}")
+    };
+    assert!(waited >= Duration::from_secs(4));
+    let grant = grant.expect("the overflow slot was free");
+    assert!(grant.record.overflow);
+    assert!(dir.root().join("overflow-1").exists());
+    assert!(dir.root().join("overflow-1.json").exists());
+    assert!(
+        !dir.root().join("slot-2.json").exists() && !dir.root().join("slot-2").exists(),
+        "an overflow is not a second normal slot"
+    );
+    // It does not count against the capacity either.
+    assert_eq!(
+        dir.board(&crate::sysload::lease::Own::default()).occupied(),
+        1
+    );
+}
+
+#[test]
+fn a_second_overflow_keeps_waiting_and_gives_up_at_the_hard_limit() {
+    let (_temp, dir) = dir();
+    let _busy = OtherBuild::holding(dir.root(), "1");
+    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
+    let mut ports = Fake::new(verdict(Tier::Clear, true));
+    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
+    let Acquired::GaveUp { waited } = acquired else {
+        panic!("a held overflow slot means waiting, not a third way to start: {acquired:?}")
+    };
+    assert!(waited >= Duration::from_secs(30), "{waited:?}");
+    assert!(!dir.root().join("slot-2.json").exists());
+}
+
+#[test]
+fn a_refusing_verdict_takes_no_overflow_slot_either() {
+    let (_temp, dir) = dir();
+    let mut ports = Fake::new(verdict(Tier::Severe, true));
+    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
+    assert!(matches!(acquired, Acquired::GaveUp { .. }), "{acquired:?}");
+    assert!(!dir.root().join("overflow-1.json").exists());
+}
+
+#[test]
+fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
+    let preset = vec![
+        (OsString::from("CARGO_BUILD_JOBS"), OsString::from("8")),
+        (OsString::from("GOMAXPROCS"), OsString::from("1")),
+        (OsString::from("OTHER"), OsString::from("x")),
+    ];
+    let (set, note) = overflow_env(&preset);
+    assert_eq!(
+        set,
+        vec![
+            ("CARGO_BUILD_JOBS", "1".to_string()),
+            ("GOMAXPROCS", "1".to_string())
+        ]
+    );
+    let note = note.expect("overriding a preset value is said");
+    assert!(note.contains("CARGO_BUILD_JOBS=8"), "{note}");
+    assert!(
+        !note.contains("GOMAXPROCS"),
+        "already 1, nothing overridden: {note}"
+    );
+    let env = exec_env(preset, &set, &[("CARGO_BUILD_JOBS", "16".into())]);
+    let get = |k: &str| {
+        env.iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    assert_eq!(get("CARGO_BUILD_JOBS").as_deref(), Some("1"));
+    assert_eq!(get("GOMAXPROCS").as_deref(), Some("1"));
+    assert_eq!(get("OTHER").as_deref(), Some("x"));
+
+    let (_, quiet) = overflow_env(&[]);
+    assert_eq!(quiet, None);
+}

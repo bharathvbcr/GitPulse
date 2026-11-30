@@ -660,7 +660,7 @@ fn an_unusable_dir_runs_and_says_not_leased() {
 }
 
 #[test]
-fn a_build_that_waits_past_the_limit_starts_and_says_it_has_no_slot() {
+fn a_build_that_waits_past_the_limit_takes_the_single_overflow_slot_and_says_so() {
     let mut world = World::new(r#"{"slots":1,"wait_max_s":1,"wait_hard_s":30}"#);
     world.start("a");
     wait_for("a to hold the slot", || world.started() == ["a"]);
@@ -669,15 +669,23 @@ fn a_build_that_waits_past_the_limit_starts_and_says_it_has_no_slot() {
         world.started() == ["a", "b"]
     });
     let said = std::fs::read_to_string(stderr).unwrap();
-    assert!(said.contains("WITHOUT one"), "{said}");
+    assert!(said.contains("single OVERFLOW slot"), "{said}");
+    assert!(
+        said.contains("CARGO_BUILD_JOBS=1 and GOMAXPROCS=1"),
+        "it said it runs with one job: {said}"
+    );
     assert!(
         said.contains("waiting for a build slot"),
         "it said where it was: {said}"
     );
     let record: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(world.lease_dir().join("slot-2.json")).unwrap())
+        serde_json::from_slice(&std::fs::read(world.lease_dir().join("overflow-1.json")).unwrap())
             .unwrap();
     assert_eq!(record["overflow"], true, "{record}");
+    assert!(
+        !world.lease_dir().join("slot-2.json").exists(),
+        "an overflow is not a second numbered slot"
+    );
     world.release();
     world.finish();
 }

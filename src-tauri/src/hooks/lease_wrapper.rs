@@ -335,15 +335,35 @@ pub fn acquire(
                 return Ok(Acquired::GaveUp { waited });
             }
         } else if waited >= policy.wait_max {
-            // An overflow runs without a slot when none can be had; it does not
-            // fail the build over a slot file it cannot use.
-            let grant = take_any(dir, &board, &own, &granted_at(true)).unwrap_or(None);
-            ticket.withdraw();
-            return Ok(Acquired::Overflow {
-                grant,
-                waited,
-                capacity: cap,
-            });
+            // Past `wait_max` a build may use the single overflow slot, which is
+            // outside the numbered slots and the capacity. While another build
+            // holds it this one stays a waiter, and gives up at `wait_hard`
+            // like one the governor refuses. An overflow file that cannot be
+            // used at all does not fail the build: it starts unrecorded, still
+            // held to one job.
+            match dir.take_overflow(&granted_at(true)) {
+                Ok(Some(grant)) => {
+                    ticket.withdraw();
+                    return Ok(Acquired::Overflow {
+                        grant: Some(grant),
+                        waited,
+                        capacity: cap,
+                    });
+                }
+                Err(_) => {
+                    ticket.withdraw();
+                    return Ok(Acquired::Overflow {
+                        grant: None,
+                        waited,
+                        capacity: cap,
+                    });
+                }
+                Ok(None) if waited >= policy.wait_hard => {
+                    ticket.withdraw();
+                    return Ok(Acquired::GaveUp { waited });
+                }
+                Ok(None) => {}
+            }
         }
 
         let due = match last_said {
@@ -395,6 +415,29 @@ pub fn slots_in_force(acquired: Option<&Acquired>, configured: u32) -> u32 {
         }
         _ => configured,
     }
+}
+
+/// What an overflow build runs with: one job, `set` over whatever the caller
+/// exported (a preset value is overridden, not respected), and a sentence
+/// naming each preset value that was overridden, for stderr.
+pub fn overflow_env(
+    base: &[(OsString, OsString)],
+) -> (Vec<(&'static str, String)>, Option<String>) {
+    let names = ["CARGO_BUILD_JOBS", "GOMAXPROCS"];
+    let overridden: Vec<String> = names
+        .iter()
+        .filter_map(|name| {
+            let (_, value) = base.iter().find(|(k, _)| k == OsStr::new(name))?;
+            (value != OsStr::new("1")).then(|| format!("{name}={}", value.to_string_lossy()))
+        })
+        .collect();
+    let note = (!overridden.is_empty()).then(|| {
+        format!(
+            "overriding {} because an overflow build runs with one job",
+            overridden.join(" and ")
+        )
+    });
+    (names.iter().map(|n| (*n, "1".to_string())).collect(), note)
 }
 
 /// `CARGO_TARGET_DIR` when it is an absolute path inside a repository's
@@ -850,20 +893,23 @@ fn run(program: &str, args: &[OsString]) -> i32 {
             Some(grant)
         }
         Acquired::Overflow { grant, waited, .. } => {
+            let (jobs, preset) = overflow_env(&base_env());
+            set.extend(jobs);
             say_stderr(&format!(
-                "gitpulse: WARNING: no build slot freed in {}s, so this build is starting WITHOUT one{}.",
+                "gitpulse: WARNING: no build slot freed in {}s, so this build is taking the single OVERFLOW slot{} and runs with CARGO_BUILD_JOBS=1 and GOMAXPROCS=1{}.",
                 waited.as_secs(),
                 if grant.is_some() {
                     " (recorded as an overflow)"
                 } else {
-                    " and every slot file is in use, so it is not recorded either"
-                }
+                    " (the overflow slot file cannot be used, so it is not recorded either)"
+                },
+                preset.map(|p| format!("; {p}")).unwrap_or_default()
             ));
             grant
         }
         Acquired::GaveUp { waited } => {
             say_stderr(&format!(
-                "gitpulse: gave up after {}s: the host load stayed too high to start a build, and nothing was built. Try again when the load clears, or change Settings > Agents > Host load.",
+                "gitpulse: gave up after {}s: no build slot or overflow slot came free, or the host load stayed too high to start a build, and nothing was built. Try again when the load clears, or change Settings > Agents > Host load.",
                 waited.as_secs()
             ));
             return EXIT_GAVE_UP;
@@ -877,9 +923,16 @@ fn run(program: &str, args: &[OsString]) -> i32 {
             "gitpulse: holding build slot {slot}, but its record could not be written ({why}): Health shows the slot held by an unnamed process."
         ));
     }
-    let slot = grant
-        .as_ref()
-        .map_or_else(|| "overflow".to_string(), |g| g.slot.to_string());
+    let slot = grant.as_ref().map_or_else(
+        || "overflow".to_string(),
+        |g| {
+            if g.record.overflow {
+                "overflow".to_string()
+            } else {
+                g.slot.to_string()
+            }
+        },
+    );
     set.push((HELD_ENV, slot.clone()));
     set.push((LEGACY_HELD_ENV, slot));
     if let Some(grant) = &grant {
