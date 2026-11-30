@@ -1,11 +1,15 @@
 //! A measurement, not a test of behaviour: what an output acknowledgement costs
 //! the app and the host, and how often a view sends one.
 //!
-//! The view already coalesces credit to one `cmd_terminal_ack` per animation
-//! frame per session (`createAckCoalescer`), so the rate is bounded by 60 per
-//! second per active pane. What is left to price is the round trip behind each:
-//! a request on the host socket that waits for the host's answer, against the
-//! same request sent without waiting (`ack_one_way`, test-only).
+//! The view coalesces credit (`createAckCoalescer`, `outputCredit.ts`): owed
+//! credit is sent at the next animation frame, or at once when it reaches
+//! `ACK_FLUSH_THRESHOLD` (`OUTPUT_CREDIT_WINDOW / 4` = 128 KiB). So the rate per
+//! active pane is not capped at the frame rate; it is at most
+//! `frame rate + throughput / 128 KiB`, about 8 acks/s per MB/s painted on top
+//! of up to 60 frame flushes (more on a 120 Hz display; the WKWebView frame rate
+//! was not measured). What is left to price is the round trip behind each: a
+//! request on the host socket that waits for the host's answer, against the same
+//! request sent without waiting (`ack_one_way`, test-only).
 //!
 //! Run in release mode, alone:
 //! `cargo test --release --lib -- --ignored --nocapture --test-threads=1 ack_cost`
@@ -16,10 +20,19 @@
 //! Result (Apple silicon, release, 2000 acks per block, ABBA): an answered
 //! ack costs about 10.5 us of CPU, 2 voluntary context switches and 4 unix
 //! syscalls, p50 9.7 us wall; a one-way ack costs about 3.8 us of CPU, 0.2
-//! switches and 2.7 syscalls. At the view ceiling of 60 acks/s that is 0.063%
-//! of a core per active pane answered against 0.023% one-way, far under the 1%
-//! of a core that would justify changing the wire, so acknowledgements stay
-//! answered (a refused one is still reported to the view).
+//! switches and 2.7 syscalls. Those are the socket leg only (this test does not
+//! price the Tauri invoke, the tokio await or the `control_async` pool hop in
+//! `commands/terminals.rs`). Rates they were multiplied by, from the bound above:
+//! - Frame-paced output (about 60 acks/s): 0.063% of a core answered, 0.023%
+//!   one-way.
+//! - The documented 58-60 MiB/s flood (`docs/PERFORMANCE.md`, 2026-10-28): about
+//!   480 threshold flushes plus up to 60 frame flushes, about 540 acks/s, which
+//!   is about 0.57% of a core answered (inferred from the 10.5 us above, not
+//!   measured at that rate), 1.8x under the 1% that would justify changing the
+//!   wire.
+//! Acknowledgements stay answered (a refused one is still reported to the view)
+//! on the frame-paced figure. At flood rate the margin is thin and the full
+//! invoke-to-host path is unpriced, so that case is undecided, not passed.
 use super::{init_test_repo, wait_until};
 use crate::terminal::*;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
