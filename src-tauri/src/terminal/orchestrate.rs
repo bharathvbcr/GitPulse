@@ -3538,7 +3538,7 @@ fn child_spawn_grid(
     cols: Option<u16>,
 ) -> (u16, u16) {
     let parent = match caller {
-        CallerIdentity::Session(id) => state
+        CallerIdentity::Session { id, .. } => state
             .orchestration
             .lock()
             .sessions
