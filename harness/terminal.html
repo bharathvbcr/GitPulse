@@ -64,6 +64,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const resizeLog = [];
       /** The grid each session last reported for its next split child (`cmd_terminal_set_split_child_grid`); a cleared one is absent. */
       const splitHints = new Map();
+      /** The whole ordered list each session reported (`grids`); the backend gives each split child spawned the first. */
+      const splitHintLists = new Map();
+      /** Sessions whose next reports the backend refuses as unknown (`false`), by how many: the registry has not adopted them yet. */
+      const splitHintRefusals = new Map();
+      /** Every `cmd_terminal_set_split_child_grid`: what was sent and what the backend answered. */
+      const splitHintCalls = [];
+      /** What the backend does when it spawns a split child: starts it at the first grid reported for this session, which it then spends. */
+      const takeSplitHint = (sessionId) => {
+        const list = splitHintLists.get(sessionId);
+        const grid = list?.shift() ?? null;
+        if (list?.length) splitHints.set(sessionId, list[0]); else splitHints.delete(sessionId);
+        return grid;
+      };
       /**
        * The size each "warm-" fixture session's PTY has, as the host would. The
        * host repaints an attached program with a two-step resize (a nudge, then
@@ -187,8 +200,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
             showReport(); return null;
           case "cmd_terminal_set_split_child_grid":
-            if (args.grid) splitHints.set(args.sessionId, args.grid); else splitHints.delete(args.sessionId);
-            return sessions.has(args.sessionId);
+          {
+            const refused = splitHintRefusals.get(args.sessionId) ?? 0;
+            const known = sessions.has(args.sessionId) && refused === 0;
+            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, known });
+            if (refused > 0) { splitHintRefusals.set(args.sessionId, refused - 1); return false; }
+            const list = Array.isArray(args.grids) ? args.grids : args.grid ? [args.grid] : [];
+            if (list.length) { splitHintLists.set(args.sessionId, list.map((g) => ({ ...g }))); splitHints.set(args.sessionId, list[0]); }
+            else { splitHintLists.delete(args.sessionId); splitHints.delete(args.sessionId); }
+            return known;
+          }
           case "cmd_terminal_kill": sessions.delete(args.sessionId); report.killed++; (report.killOrigins ??= []).push({ sessionId: args.sessionId, origin: args.origin ?? null }); showReport(); return null;
           // A tab unmounted without Close: the host keeps the process.
           case "cmd_terminal_detach": {
@@ -4124,6 +4145,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const PARENT = "warm-adopt-parent";
           warmRingLines = 0;
           sessions.set(PARENT, REPO); detachedIds.add(PARENT);
+          // The first report is refused as for a session the registry has not adopted yet: it must be sent again.
+          splitHintRefusals.set(PARENT, 1);
           const strip = { activeId: "t1", order: ["t1"], leaves: { t1: { launcher: "shell", slotIndex: 0, backendSessionId: PARENT } } };
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
           const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
@@ -4145,25 +4168,54 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const settle = async () => { let last = JSON.stringify(splitHints.get(PARENT)); for (;;) { await wait(500); const now = JSON.stringify(splitHints.get(PARENT)); if (now === last) return; last = now; } };
           await until(() => splitHints.has(PARENT), 5000);
           await settle();
+          check("a report the backend refused as unknown is sent again", () => splitHintCalls.filter((c) => c.id === PARENT && !c.known).length === 1 && splitHintCalls.some((c) => c.id === PARENT && c.known && c.grids?.length > 0), () => JSON.stringify(splitHintCalls.filter((c) => c.id === PARENT).slice(0, 6)));
           check("the shown session tells the backend the grid its next split child will have", () => splitHints.get(PARENT) && splitHints.get(PARENT).rows > 1 && splitHints.get(PARENT).cols > 1, () => JSON.stringify({ hints: [...splitHints], parentAttaches: attachOf(PARENT), errors: report.errors.slice(-3) }));
           const seenHints = [];
-          for (const n of [1, 2, 3]) {
+          /** The backend spawns a split child at the first grid reported for its parent, else at the parent's. */
+          const spawnChild = (n) => {
             const child = `warm-adopt-child-${n}`;
-            const hint = splitHints.get(PARENT) ?? null;
-            seenHints.push(hint);
-            // The backend spawns the child at the reported grid, else at the parent's.
+            const hint = takeSplitHint(PARENT);
             livePty.set(child, hint ?? livePty.get(PARENT) ?? livePtyDefault);
             sessions.set(child, REPO);
             const before = { resizes: resizeLog.length, nudges: attachNudges.length, calls: warmResizeCalls.length };
-            await emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true });
-            await until(() => attachOf(child).length > 0, 10000);
-            await settle();
+            return { n, child, hint, before };
+          };
+          const announce = ({ n, child }) => emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true });
+          /** The oracle: the grid the real pane's terminal was fitted to once adopted (`cmd_terminal_attach`), against what was predicted before the child existed. */
+          const checkAdopted = ({ n, child, hint, before }) => {
             const told = () => resizeLog.slice(before.resizes).filter((row) => row.id === child);
             const nudged = () => attachNudges.slice(before.nudges).filter((row) => row.id === child);
             const called = () => warmResizeCalls.slice(before.calls).filter((row) => row.id === child);
             check(`child ${n} is adopted at the grid it was spawned at (${hint ? `${hint.rows}x${hint.cols}` : "no report"})`, () => hint && attachOf(child)[0] && attachOf(child)[0].rows === hint.rows && attachOf(child)[0].cols === hint.cols, () => JSON.stringify({ hint, attached: attachOf(child) }));
             check(`adopting child ${n} sends its PTY no resize and no attach nudge`, () => told().length === 0 && nudged().length === 0 && called().length === 0, () => JSON.stringify({ told: told(), nudged: nudged(), called: called() }));
+          };
+          for (const n of [1, 2, 3]) {
+            const spawned = spawnChild(n);
+            seenHints.push(spawned.hint);
+            await announce(spawned);
+            await until(() => attachOf(spawned.child).length > 0, 10000);
+            await settle();
+            checkAdopted(spawned);
+            if (n === 1) {
+              // A zoomed parent shows no other pane: its child is hidden and sized when unzoomed, so there is no grid to predict (and the zoomed box is not the pane box the prediction is taken from).
+              const shownPanels = () => [...document.querySelectorAll('[role="tabpanel"][data-pane-id]')].filter((el) => el.getClientRects().length).length;
+              const toggleZoom = async () => { button(shownPanels() === 1 ? "Restore split panes" : "Zoom active pane").click(); await wait(600); await settle(); };
+              await toggleZoom();
+              const zoomedIndicator = shownPanels() === 1;
+              check("a zoomed parent reports no grid for its next child", () => zoomedIndicator && !splitHints.has(PARENT), () => JSON.stringify({ zoomedIndicator, hint: splitHints.get(PARENT), panels: shownPanels() }));
+              await toggleZoom();
+              check("and reports one again once unzoomed", () => splitHints.has(PARENT) && shownPanels() >= 2, () => JSON.stringify({ hint: splitHints.get(PARENT), panels: shownPanels() }));
+            }
           }
+          // An agent spawns children back to back: the second is spawned before the view has laid the first out (inside its debounce), so it must start at its own pane's grid, not the first's.
+          const burst = [4, 5].map(spawnChild);
+          const burstStarted = performance.now();
+          let burstGap = 0;
+          for (const spawned of burst) { await announce(spawned); burstGap = performance.now() - burstStarted; }
+          await until(() => burst.every((spawned) => attachOf(spawned.child).length > 0), 10000);
+          await settle();
+          check(`the second child was spawned inside the report debounce (${Math.round(burstGap)} ms after the first)`, () => burstGap < 80, () => String(burstGap));
+          for (const spawned of burst) checkAdopted(spawned);
           check("the grid reported for the next child follows the layout", () => new Set(seenHints.map((h) => JSON.stringify(h))).size > 1, () => JSON.stringify(seenHints));
         } catch (error) {
           stopped(error);

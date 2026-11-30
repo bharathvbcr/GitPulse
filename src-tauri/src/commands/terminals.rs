@@ -322,21 +322,27 @@ pub struct SplitChildGrid {
     cols: u16,
 }
 
-/// Tells a session which grid its next split child will be shown at, or (no
-/// `grid`) that it will be shown at none, so a child spawned beside it starts
-/// at the size it is adopted at instead of being resized by its adoption. The
-/// view reports this whenever the layout changes. It resizes nothing: it is
-/// the app's record of a pane, so it neither takes the geometry lane nor
-/// reaches the terminal host. Answers whether the session is known.
+/// Tells a session the grids its next split children will be shown at, in
+/// spawn order (none: it will show none), so a child spawned beside it starts
+/// at the size it is adopted at instead of being resized by its adoption. A
+/// list, not one grid, because an agent spawns children back to back, faster
+/// than the view lays the first out; each split child takes one entry. The view
+/// reports this whenever the layout changes. It resizes nothing: it is the
+/// app's record of a pane, so it neither takes the geometry lane nor reaches
+/// the terminal host. Answers whether the session is known: `false` means the
+/// report did not land and the view must send it again.
 #[tauri::command(async)]
 pub async fn cmd_terminal_set_split_child_grid(
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
-    grid: Option<SplitChildGrid>,
+    grids: Option<Vec<SplitChildGrid>>,
 ) -> Result<bool, String> {
-    Ok(state
-        .orchestration()
-        .set_split_child_grid(&session_id, grid.map(|g| (g.rows, g.cols))))
+    let grids: Vec<(u16, u16)> = grids
+        .unwrap_or_default()
+        .into_iter()
+        .map(|g| (g.rows, g.cols))
+        .collect();
+    Ok(state.orchestration().set_split_child_grids(&session_id, &grids))
 }
 
 /// Leaves a session running with no view, for a tab that went away without

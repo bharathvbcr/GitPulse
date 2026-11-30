@@ -62,10 +62,27 @@ export function ownGrid(m: FitMetrics): Grid {
   return cells(m.hostWidth, m.hostHeight, m);
 }
 
+/** How many split children ahead the view predicts: an agent spawns a few back to back (`child_spawn_grid` keeps as many). */
+export const SPLIT_CHILDREN_AHEAD = 3;
+
+export interface SplitChildGridInput {
+  parentTree: SplitNode | null;
+  parentPaneId: string;
+  canvas: { width: number; height: number };
+  areaHeight: number;
+  scrollbarWidth?: number;
+  metrics: FitMetrics | null;
+  /** The parent is zoomed: it fills the pane area and its child is hidden behind it, so no pane is laid out beside it. */
+  zoomed?: boolean;
+}
+
 /**
- * The grid of the pane the next split child of `parentPaneId` will be shown in,
- * or `null` when it will not be split beside it (cramped, full) or cannot be
- * known (the parent is not laid out, or its terminal has not been measured).
+ * The grids of the panes the next split children of `parentPaneId` will be
+ * shown in, in spawn order: what each child is adopted at, assuming each
+ * lands in the layout the one before it made. The list stops at the first
+ * child that will not be split beside its parent (cramped, full) and is empty
+ * when none will, or none can be known (the parent is not laid out, its
+ * terminal has not been measured, or it is zoomed).
  *
  * `canvas` is the pane area as laid out now and `areaHeight` the height the
  * dock gives it: the canvas grows past that to give a split's panes their
@@ -73,35 +90,62 @@ export function ownGrid(m: FitMetrics): Grid {
  * width to a classic scrollbar (0 for an overlay one). `parentTree` is the
  * split tree the parent is in, `null` when it is alone.
  */
-export function nextSplitChildGrid(input: {
-  parentTree: SplitNode | null;
-  parentPaneId: string;
-  canvas: { width: number; height: number };
-  areaHeight: number;
-  scrollbarWidth?: number;
-  metrics: FitMetrics | null;
-}): Grid | null {
-  const { parentTree, parentPaneId, canvas, areaHeight, metrics, scrollbarWidth = 0 } = input;
-  if (!metrics || !(canvas.width > 0) || !(canvas.height > 0)) return null;
-  const placeholder = "\u0000split-child";
-  const next = planChildSplit(parentTree, parentPaneId, placeholder, canvas.width, canvas.height);
-  if (!next || !leafPaneIds(next).includes(placeholder)) return null;
-  const childBox = computeSplitLayout(next, parentPaneId, null).panes[placeholder];
+export function nextSplitChildGrids(input: SplitChildGridInput, count = SPLIT_CHILDREN_AHEAD): Grid[] {
+  const { parentTree, parentPaneId, areaHeight, metrics, scrollbarWidth = 0, zoomed = false } = input;
+  if (zoomed || !metrics || !(input.canvas.width > 0) || !(input.canvas.height > 0)) return [];
   const parentBox = computeSplitLayout(parentTree, parentPaneId, null).panes[parentPaneId];
-  if (!childBox || !parentBox) return null;
-  // The canvas the child is laid out on is the one after the split: never shorter than its panes need.
-  const nextHeight = Math.max(areaHeight, minimumSplitHeight(next, parentPaneId, null));
-  const nextWidth =
-    canvas.width + (canvas.height > areaHeight ? scrollbarWidth : 0) - (nextHeight > areaHeight ? scrollbarWidth : 0);
+  if (!parentBox) return [];
+  // What surrounds a pane's terminal does not change as panes are added: read it off the parent as laid out now.
   const parentHasHeader = parentTree !== null && leafPaneIds(parentTree).length > 1;
-  const frameWidth = parentBox.width * canvas.width - metrics.hostWidth;
+  const frameWidth = parentBox.width * input.canvas.width - metrics.hostWidth;
   const frameHeight =
-    parentBox.height * canvas.height - metrics.hostHeight + (parentHasHeader ? 0 : SPLIT_PANE_HEADER_PX);
-  return cells(
-    childBox.width * nextWidth - frameWidth,
-    childBox.height * nextHeight - frameHeight,
-    metrics,
-  );
+    parentBox.height * input.canvas.height - metrics.hostHeight + (parentHasHeader ? 0 : SPLIT_PANE_HEADER_PX);
+  const grids: Grid[] = [];
+  let tree = parentTree;
+  let canvas = input.canvas;
+  for (let n = 0; n < count; n++) {
+    // Each child is split in where `handleChildSpawned` puts it: by `planChildSplit`, on the canvas the one before laid out.
+    const placeholder = `\u0000split-child-${n}`;
+    const next = planChildSplit(tree, parentPaneId, placeholder, canvas.width, canvas.height);
+    if (!next || !leafPaneIds(next).includes(placeholder)) break;
+    const childBox = computeSplitLayout(next, parentPaneId, null).panes[placeholder];
+    if (!childBox) break;
+    // The canvas the child is laid out on is the one after the split: never shorter than its panes need.
+    const nextHeight = Math.max(areaHeight, minimumSplitHeight(next, parentPaneId, null));
+    const nextWidth =
+      canvas.width + (canvas.height > areaHeight ? scrollbarWidth : 0) - (nextHeight > areaHeight ? scrollbarWidth : 0);
+    grids.push(cells(childBox.width * nextWidth - frameWidth, childBox.height * nextHeight - frameHeight, metrics));
+    tree = next;
+    canvas = { width: nextWidth, height: nextHeight };
+  }
+  return grids;
+}
+
+/** The grid of the pane the very next split child of `parentPaneId` will be shown in, or `null`: see `nextSplitChildGrids`. */
+export function nextSplitChildGrid(input: SplitChildGridInput): Grid | null {
+  return nextSplitChildGrids(input, 1)[0] ?? null;
+}
+
+/**
+ * Calls `onChange` when the cell size `read` answers is not the one it last
+ * answered: a renderer swap, a display with another pixel ratio or a font that
+ * keeps the grid's rows and columns still changes how many a pane beside this
+ * one holds, and the grid's own resize event does not fire for it. The
+ * returned function is the check; call it wherever the cell size may have moved.
+ * Reading none (the terminal is not measured) is not a change to report.
+ */
+export function createCellSizeWatch(
+  read: () => { width: number; height: number } | null,
+  onChange: () => void,
+): () => void {
+  let last = "";
+  return () => {
+    const cell = read();
+    const key = cell && cell.width > 0 && cell.height > 0 ? `${cell.width}x${cell.height}` : "";
+    if (key === last) return;
+    last = key;
+    if (key) onChange();
+  };
 }
 
 /** The scrollbar width xterm's viewport uses when the options name none (`ViewportConstants.DEFAULT_SCROLL_BAR_WIDTH`). */

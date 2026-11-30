@@ -46,15 +46,19 @@ fn spawn_call(
     }
 }
 
-/// Spawns a child of a parent whose pane is `parent_size`, adopts it at
-/// `shown_at`, and returns what the adopting view was shown and kept seeing.
-fn adopt(
+/// The size a caller asks a child to start at: `(rows, cols)`, either optional.
+type ChildSize = (Option<u16>, Option<u16>);
+
+/// Spawns one child of a parent per entry of `children` back to back (the
+/// parent's pane is `parent_size` and the view has reported `hints`), then
+/// adopts each at the grid it names and returns what each adopting view was
+/// shown and kept seeing.
+fn adopt_all(
     parent_size: (u16, u16),
-    hint: Option<(u16, u16)>,
+    hints: &[(u16, u16)],
     split: bool,
-    child_size: (Option<u16>, Option<u16>),
-    shown_at: (u16, u16),
-) -> String {
+    children: &[(ChildSize, (u16, u16))],
+) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     init_test_repo(dir.path());
     let repo = std::fs::canonicalize(dir.path())
@@ -70,18 +74,15 @@ fn adopt(
     state
         .orchestration
         .resize(parent, parent_size.0, parent_size.1);
-    if let Some(grid) = hint {
-        assert!(state
-            .orchestration
-            .set_split_child_grid(parent, Some(grid)));
-    }
-    let spawned = execute(
-        &state,
-        &ui,
-        spawn_call(&repo, parent, &token, child_size, split),
-    )
-        .expect("the parent spawns a child");
-    let child = spawned["child_session_id"].as_str().unwrap().to_string();
+    assert!(state.orchestration.set_split_child_grids(parent, hints));
+    let ids: Vec<String> = children
+        .iter()
+        .map(|(size, _)| {
+            let spawned = execute(&state, &ui, spawn_call(&repo, parent, &token, *size, split))
+                .expect("the parent spawns a child");
+            spawned["child_session_id"].as_str().unwrap().to_string()
+        })
+        .collect();
     // A `rows cols` line is the child reporting the grid it was spawned at.
     // Waiting for it, not for `ready`, means the attach cannot land before
     // the first `stty` has run and leave the starting grid unprinted.
@@ -95,7 +96,7 @@ fn adopt(
             )
         })
     };
-    let read_child = || {
+    let read_child = |child: &str| {
         execute(
             &state,
             &ui,
@@ -104,7 +105,7 @@ fn adopt(
                 caller_session_id: Some(parent.into()),
                 caller_token: Some(token.clone()),
                 external_caller_id: None,
-                child_session_id: child.clone(),
+                child_session_id: child.to_string(),
                 max_lines: None,
                 offset_lines: None,
                 grep: None,
@@ -114,17 +115,35 @@ fn adopt(
         .map(|read| read["text"].as_str().unwrap_or_default().to_string())
         .unwrap_or_default()
     };
-    assert!(
-        wait_until(Duration::from_secs(20), || reported(&read_child())),
-        "the child never reported its grid: {:?}",
-        read_child()
-    );
-    let (view, shown) = recording();
-    attach_session(&state, &child, shown_at.0, shown_at.1, view).expect("the view adopts it");
-    std::thread::sleep(Duration::from_millis(800));
-    let after = seen(&shown);
-    let _ = kill_session(&state, &child, KillOrigin::Unspecified);
-    after
+    ids.iter()
+        .zip(children)
+        .map(|(child, (_, shown_at))| {
+            assert!(
+                wait_until(Duration::from_secs(20), || reported(&read_child(child))),
+                "the child never reported its grid: {:?}",
+                read_child(child)
+            );
+            let (view, shown) = recording();
+            attach_session(&state, child, shown_at.0, shown_at.1, view)
+                .expect("the view adopts it");
+            std::thread::sleep(Duration::from_millis(800));
+            let after = seen(&shown);
+            let _ = kill_session(&state, child, KillOrigin::Unspecified);
+            after
+        })
+        .collect()
+}
+
+/// One child: see `adopt_all`.
+fn adopt(
+    parent_size: (u16, u16),
+    hint: Option<(u16, u16)>,
+    split: bool,
+    child_size: ChildSize,
+    shown_at: (u16, u16),
+) -> String {
+    let hints: Vec<(u16, u16)> = hint.into_iter().collect();
+    adopt_all(parent_size, &hints, split, &[(child_size, shown_at)]).remove(0)
 }
 
 /// The defect: a child with no size of its own started at 28x100 whatever its
@@ -183,4 +202,28 @@ fn a_child_that_is_not_split_ignores_the_split_grid() {
         !after.contains("36 58") && !after.contains("36 119"),
         "a tab child started at the split pane's grid: {after:?}"
     );
+}
+
+/// An agent spawns children back to back, inside the view's debounce, so the
+/// second is spawned before the view has laid the first out. The view reported
+/// a grid per child it expects, and each child starts at its own: the second
+/// is not started at the first's pane's grid and resized when it is adopted
+/// into the three-pane stack. Pre-fix, both took the one reported grid.
+#[test]
+fn children_spawned_back_to_back_each_start_at_their_own_panes_grid() {
+    let after = adopt_all(
+        (36, 120),
+        &[(36, 58), (18, 58)],
+        true,
+        &[((None, None), (36, 58)), ((None, None), (18, 58))],
+    );
+    assert!(after[0].contains("36 58"), "the first child: {:?}", after[0]);
+    assert!(after[1].contains("18 58"), "the second child: {:?}", after[1]);
+    for (child, resized) in [(0, "36 120"), (1, "36 58"), (1, "18 57")] {
+        assert!(
+            !after[child].contains(resized),
+            "adopting child {child} resized it through {resized}: {:?}",
+            after[child]
+        );
+    }
 }
