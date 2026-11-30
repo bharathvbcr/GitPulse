@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createPrewarmLedger, nextPrewarm, PREWARM_MAX, PREWARM_SETTLE_MAX_MS, whenIdle } from "./prewarm";
+import { createPrewarmLedger, nextPrewarm, PREWARM_MAX, type PageWarmCount, PREWARM_SETTLE_MAX_MS, whenIdle } from "./prewarm";
 
 const order = ["a", "b", "c", "d", "e"];
 
@@ -97,5 +97,22 @@ describe("createPrewarmLedger", () => {
     expect(ledger.settle(1, () => "exited", () => true)).toEqual(["d"]);
     ledger.begin("e", 0, () => {});
     expect(ledger.settle(1, () => "error", () => true)).toEqual(["e"]);
+  });
+
+  it("counts a page's warm-ups across panels, so a second panel cannot warm past the bound", () => {
+    const page: PageWarmCount = { count: 0 };
+    const first = createPrewarmLedger(1, page);
+    const second = createPrewarmLedger(1, page);
+    first.begin("b", 0, () => {});
+    first.settle(1, () => "running", () => true);
+    expect(second.plan(input(["c"]))).toBeNull();
+    expect(page.count).toBe(1);
+  });
+
+  it("takes the bound from the plan when it names one, so a host that shrinks stops warming", () => {
+    const ledger = createPrewarmLedger(6);
+    expect(ledger.plan({ ...input(["b"]), max: 0 })).toBeNull();
+    expect(ledger.plan({ ...input(["b"]), max: 1 })).toBe("b");
+    expect(ledger.plan(input(["b"]))).toBe("b");
   });
 });

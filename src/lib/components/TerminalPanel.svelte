@@ -7,6 +7,8 @@
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
+  import { prewarmTabLimit } from "../resourceBudgets";
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
@@ -106,7 +108,7 @@
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
-  import { createPrewarmLedger, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
+  import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
@@ -1037,7 +1039,9 @@
    * has started; then it goes back to `hidden` like any background tab, so a
    * later dock or font change refits only what is shown.
    */
-  const prewarm = createPrewarmLedger();
+  const prewarm = createPrewarmLedger(undefined, pageWarmCount);
+  /** What this host may warm now (`prewarmTabLimit`): none on a small host, before its profile is known, or under pressure. */
+  const prewarmLimit = $derived(prewarmTabLimit($resourceProfile, $hostPressure));
   let warming = $state<ReadonlySet<string>>(new Set());
   $effect(() => {
     // `warming` is read so the next tab is planned when the last one settles.
@@ -1046,6 +1050,7 @@
       order: tabState.tabs.map((tab) => tab.id),
       activeId: tabState.activeId,
       deferred: deferredTabs,
+      max: prewarmLimit,
     });
     if (next === null) return;
     return whenIdle(

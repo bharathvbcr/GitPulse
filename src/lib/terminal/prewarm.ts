@@ -13,8 +13,14 @@
  * Everything here is a decision; the caller owns the timers and the takeover.
  */
 
-/** Tabs warmed ahead of a show per page load; the rest stay lazy, so memory stays bounded. */
-export const PREWARM_MAX = 6;
+import { PREWARM_TABS } from "../resourceBudgets";
+
+/**
+ * The most tabs warmed ahead of a show per page load on any host; the rest stay
+ * lazy, so memory stays bounded. What a given host may warm is
+ * `prewarmTabLimit` (`resourceBudgets.ts`), never more than this.
+ */
+export const PREWARM_MAX = Math.max(...Object.values(PREWARM_TABS));
 /** Quiet time before the first warm-up, so the shown tabs finish starting first. */
 export const PREWARM_START_DELAY_MS = 1500;
 /** Quiet time between two warm-ups. */
@@ -83,6 +89,14 @@ export const PREWARM_SETTLE_MAX_MS = 8000;
 /** The states of `tabStatuses` that mean a started session has finished starting, one way or another. */
 const SETTLED_STATUSES: ReadonlySet<string> = new Set(["running", "exited", "error"]);
 
+/** What a whole page has warmed, across every terminal panel it mounts: the bound is per page, not per panel. */
+export interface PageWarmCount {
+  count: number;
+}
+
+/** The count the app's panels share; a ledger made without one counts alone. */
+export const pageWarmCount: PageWarmCount = { count: 0 };
+
 /**
  * What this page has warmed and what is still starting.
  *
@@ -93,16 +107,17 @@ const SETTLED_STATUSES: ReadonlySet<string> = new Set(["running", "exited", "err
  * while it settles its pane is laid out (invisible) so the attach measures a
  * real grid, and afterwards it is hidden again like any background tab.
  */
-export function createPrewarmLedger(max: number = PREWARM_MAX) {
+export function createPrewarmLedger(max: number = PREWARM_MAX, page: PageWarmCount = { count: 0 }) {
   const warmed = new Set<string>();
   const settling = new Map<string, number>();
   return {
-    /** The next tab to warm, or null: bounded by `max` and one at a time. */
-    plan(input: Omit<PrewarmInput, "warmed" | "busy" | "max">): string | null {
-      return nextPrewarm({ ...input, warmed: warmed.size, busy: settling.size > 0, max });
+    /** The next tab to warm, or null: bounded by the page's count against `input.max` (else `max`) and one at a time. */
+    plan(input: Omit<PrewarmInput, "warmed" | "busy">): string | null {
+      return nextPrewarm({ ...input, warmed: page.count, busy: settling.size > 0, max: input.max ?? max });
     },
     /** Takes `id` over and records it, in that order, as one step. */
     begin(id: string, now: number, takeOver: (id: string) => void): void {
+      if (!warmed.has(id)) page.count += 1;
       warmed.add(id);
       settling.set(id, now);
       takeOver(id);

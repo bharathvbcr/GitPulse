@@ -10,6 +10,7 @@
       import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       import { createChecks } from "./checks.ts";
+      import { hostLoadStatusFixture } from "./hostLoadFixture";
       import "../src/app.css";
 
       const params = new URLSearchParams(location.search);
@@ -80,6 +81,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const attachNudges = [];
       /** Lines a warm- session's replay ring holds when it is attached (0: the one-line ring). */
       let warmRingLines = 0;
+      /** The resource tier `cmd_host_load_status` reports. */
+      let hostTier = "standard";
       /** A ring of `lines` numbered lines of about 112 bytes each, the last one numbered `lines`. */
       const warmRing = (id, lines) => new TextEncoder().encode(Array.from({ length: lines }, (_, i) => `${id} ring line ${i + 1} `.padEnd(110, ".") + "\r\n").join(""));
       const showReport = () => document.querySelector("#result").textContent = JSON.stringify(report);
@@ -259,6 +262,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           }
           case "cmd_list_branches": case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": case "cmd_list_worktrees": case "cmd_worktree_routes": return [];
           case "cmd_task_view": return { available: false, store_path: "", leases: [], error: "" };
+          case "cmd_host_load_status": return { ...hostLoadStatusFixture(), profile: { ...hostLoadStatusFixture().profile, tier: hostTier } };
           case "cmd_repository_trust": return { path: args?.repoPath ?? "/fixture/GitPulse", git_dir: "/fixture/GitPulse/.git", common_dir: "/fixture/GitPulse/.git", identity: "fixture", scope: "repository", worktrees: 1 };
           case "cmd_get_language_stats": return { stats: [], truncated: false };
           case "cmd_stash_list": return { entries: [], truncated: false };
@@ -3937,7 +3941,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       async function runWarm() {
         const { results, check, stopped } = createChecks();
         try {
-          const { PREWARM_MAX } = await import("../src/lib/terminal/prewarm.ts");
+          const { PREWARM_MAX, PREWARM_START_DELAY_MS: PREWARM_DELAY_MS } = await import("../src/lib/terminal/prewarm.ts");
           const REPO = "/fixture/Warm";
           warmRingLines = 4246;
           const ids = Array.from({ length: 8 }, (_, i) => `warm-${i + 1}`);
@@ -3945,6 +3949,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           ids.forEach((id, i) => { sessions.set(id, REPO); detachedIds.add(id); strip.leaves[`t${i + 1}`] = { launcher: "shell", slotIndex: i, backendSessionId: id }; });
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
           const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          const { refreshHostLoad } = await import("../src/lib/stores/hostLoadStore.ts");
+          // A small host first: the profile says compact, so nothing may be warmed until it says otherwise.
+          hostTier = "compact";
+          await refreshHostLoad();
           await adoptDetachedSessions();
           const warmAttaches = () => (report.attaches ?? []).filter((row) => row.sessionId.startsWith("warm-"));
           const deferredAttaches = () => warmAttaches().filter((row) => row.sessionId !== "warm-1");
@@ -3953,9 +3961,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           repoStore.setTerminalOpen(true);
           let deadline = performance.now() + 10000;
           while (performance.now() < deadline && warmAttaches().length === 0) await wait(20);
+          await wait(PREWARM_DELAY_MS + 2500);
+          check("a compact host warms no deferred tab, however long the page is idle", () => warmAttaches().length === 1, () => JSON.stringify(warmAttaches()));
           // Away before the first warm-up is due: nothing may be warmed unseen.
           repoStore.setTerminalOpen(false);
-          await wait(3500);
+          hostTier = "standard";
+          await refreshHostLoad();
+          await wait(PREWARM_DELAY_MS + 2000);
           check("a hidden dock attaches no deferred tab", () => warmAttaches().length === 1 && warmAttaches()[0].sessionId === "warm-1", () => JSON.stringify(warmAttaches()));
           repoStore.setTerminalOpen(true);
           deadline = performance.now() + 20000;
@@ -3968,7 +3980,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           }
           const real = warmAttaches()[0];
           check("the shown tab attaches at the grid it is drawn at, not the 24x80 default", () => real && !(real.rows === 24 && real.cols === 80), () => JSON.stringify(real));
-          check(`some deferred tabs were warmed, and at most PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX, () => JSON.stringify(deferredAttaches()));
+          check(`one deferred tab was warmed, the one nearest the shown tab, and no more than PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX && deferredAttaches()[0].sessionId === "warm-2", () => JSON.stringify(deferredAttaches()));
           check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
           check("warming told no PTY a new size, counting the host's own attach nudges", () => attachNudges.length === 0 && told().length === 0, () => JSON.stringify({ attachNudges, told: told() }));
           check("replayed output marks no warmed tab unread", () => visible('[aria-label="Unread output"]').length === 0);

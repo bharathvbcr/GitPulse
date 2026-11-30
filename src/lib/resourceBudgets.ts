@@ -41,6 +41,35 @@ export const COMPACT_BUDGETS: ResourceBudgets = {
   graph_cache_repositories: 2,
 };
 
+/**
+ * Restored background tabs a page may warm ahead of their first show
+ * (`terminal/prewarm.ts`), by tier. Measured in the terminal harness with a
+ * full 480 KiB replay ring: every warmed shell tab holds about 10.6 MB of JS
+ * heap and 125 DOM nodes whether or not it is ever opened, against about
+ * 40-70 ms saved on the final screen of one first show, so a roomy or standard
+ * host warms the one tab nearest the shown one and a compact host (8 GiB or
+ * less) none. Not a field of `ResourceBudgets`: the backend does not send it.
+ */
+export const PREWARM_TABS: Readonly<Record<"compact" | "standard" | "roomy", number>> = {
+  compact: 0,
+  standard: 1,
+  roomy: 1,
+};
+
+/**
+ * How many tabs this page may warm now. None before the profile is known
+ * (an unknown host is treated as the smallest, as `COMPACT_BUDGETS` is) and
+ * none while the host is under memory pressure; an unavailable sensor says
+ * nothing against it.
+ */
+export function prewarmTabLimit(
+  profile: { tier: keyof typeof PREWARM_TABS } | null,
+  pressure: "normal" | "warn" | "critical" | "unavailable",
+): number {
+  if (profile === null || pressure === "warn" || pressure === "critical") return 0;
+  return PREWARM_TABS[profile.tier] ?? 0;
+}
+
 /** The consumers a profile sizes, each through the one bound it already has. */
 export interface ResourceBudgetTargets {
   slots: { setCap(cap: number): void };
