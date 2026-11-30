@@ -399,6 +399,8 @@ export interface WorktreeMergeBatchOutcome {
   checkout_advanced: boolean;
   checkout_note: string | null;
   green_ref_note: string | null;
+  /** Set when the landing ran no verification and would be refused once landing fails closed. */
+  would_refuse?: string | null;
   worktree_removed: boolean;
   removal_error: string | null;
   branch_deleted: boolean;
