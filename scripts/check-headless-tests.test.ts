@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { CARGO_ARGS, executedHeadlessTests, judge, main } from "./check-headless-tests.mjs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { CARGO_ARGS, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const DEFAULT_TARGET = path.join(REPO_ROOT, "src-tauri", "target");
 
 const PASSING = [
   "running 2 tests",
@@ -52,6 +57,23 @@ describe("check-headless-tests", () => {
     expect(CARGO_ARGS).toContain("--no-default-features");
     expect(CARGO_ARGS).toContain("--locked");
     expect(CARGO_ARGS.join(" ")).toContain("--test trust_cli_process");
+  });
+
+  it("builds into its own target dir, never the one a default-feature cargo test uses", () => {
+    // Both builds uplift target/debug/waylode-mcp and waylode-hook; sharing one
+    // dir lets a concurrent headless build replace the binary a default-feature
+    // integration test is about to exec.
+    const own = headlessTargetDir({});
+    expect(own).not.toBe(DEFAULT_TARGET);
+    expect(own).toBe(path.join(DEFAULT_TARGET, "headless"));
+    expect(path.relative(DEFAULT_TARGET, own).split(path.sep)[0]).toBe("headless");
+  });
+
+  it("respects an explicit CARGO_TARGET_DIR by nesting under it, and resolves a relative one against the repo", () => {
+    const explicit = path.join(path.sep, "elsewhere", "target-x");
+    expect(headlessTargetDir({ CARGO_TARGET_DIR: explicit })).toBe(path.join(explicit, "headless"));
+    expect(headlessTargetDir({ CARGO_TARGET_DIR: "tmp/t" })).toBe(path.join(REPO_ROOT, "tmp", "t", "headless"));
+    expect(headlessTargetDir({ CARGO_TARGET_DIR: "" })).toBe(path.join(DEFAULT_TARGET, "headless"));
   });
 
   it("answers --help with 0 and refuses an unknown argument with 2", async () => {
