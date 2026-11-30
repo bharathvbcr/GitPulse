@@ -391,6 +391,43 @@ describe("TerminalSession linkification", () => {
   });
 });
 
+describe("TerminalSession prompt box", () => {
+  it("shows the prompt box for agent launchers only, behind its preference", () => {
+    expect(source).toContain('{#if launcher !== "shell" && $interfaceStore.terminalAgentComposer}');
+  });
+
+  it("renders it outside the xterm container, whose paste and key capture would take its input", () => {
+    const containerAt = source.indexOf("bind:this={container}");
+    const composerAt = source.indexOf("<AgentComposer");
+    const statusRowAt = source.indexOf('{#if error || exited || spawning || shellPath || hoveredLink');
+    expect(containerAt).toBeGreaterThan(0);
+    expect(composerAt).toBeGreaterThan(containerAt);
+    expect(statusRowAt).toBeGreaterThan(composerAt);
+    // The container's box closes before the composer opens.
+    const between = source.slice(containerAt, composerAt);
+    const opens = (between.match(/<div\b/g) ?? []).length;
+    const closes = (between.match(/<\/div>/g) ?? []).length;
+    expect(closes).toBeGreaterThanOrEqual(opens);
+  });
+
+  it("sends through the session's own input path, then Return", () => {
+    expect(source).toContain("return insertChecked(body, { focus: false });");
+    expect(source).toContain('term.input("\\r", true);');
+  });
+
+  it("holds Send while the agent is asking a question, by hook attention or OSC status", () => {
+    expect(source).toContain("blocking: isBlockingAttention(liveActivity?.attention),");
+    expect(source).toContain('oscBlocked: attentionLabel?.startsWith("Needs input") ?? false,');
+    expect(source).toContain("hold: () => composerHoldReason,");
+    expect(source).toContain("hold={composerHoldReason}");
+  });
+
+  it("sends Return only to the session that took the text", () => {
+    expect(source).toContain("target = { term, lifecycle };");
+    expect(source).toContain('if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";');
+  });
+});
+
 describe("TerminalSession accessibility", () => {
   it("takes screen reader mode from the preference and applies it live", () => {
     expect(source).toContain("screenReaderMode: get(interfaceStore).terminalScreenReader");

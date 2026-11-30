@@ -7238,6 +7238,21 @@
               >
                 Select-to-Copy: {$interfaceStore.terminalCopyOnSelect ? "On" : "Off"}
               </button>
+              {#if activeLauncher && activeLauncher !== "shell"}
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="terminal-tab-opt-agent-composer"
+                  aria-pressed={$interfaceStore.terminalAgentComposer}
+                  title="Show a prompt box under agent terminals, where dictation and proofreading tools can edit a prompt before it is sent"
+                  onclick={() => {
+                    interfaceStore.setTerminalAgentComposer(!$interfaceStore.terminalAgentComposer);
+                  }}
+                >
+                  Prompt box: {$interfaceStore.terminalAgentComposer ? "On" : "Off"}
+                </button>
+              {/if}
               <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
                 <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
               </select>
