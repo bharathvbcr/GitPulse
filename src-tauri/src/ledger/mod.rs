@@ -372,20 +372,52 @@ fn writer_too_old(db_path: &Path, stamped: i64) -> LedgerError {
     )
 }
 
-/// Whether the additive `land_identities` table and both of its indexes
-/// already exist in `conn`. Used as a read-only fast path when
-/// `user_version == WRITER_VERSION` so normal opens acquire no write lock.
-fn has_land_identities_schema(conn: &Connection) -> Result<bool, LedgerError> {
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master \
-             WHERE (type = 'table' AND name = 'land_identities') \
-                OR (type = 'index' AND name IN ('idx_land_identities_lookup', 'idx_land_identities_invocation'))",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|e| LedgerError::new("schema_failed", e.to_string()))?;
-    Ok(count == 3)
+/// The name of every table and index [`SCHEMA`] creates, read from the batch
+/// itself so the fast path in [`ensure_schema`] can never cover fewer objects
+/// than the batch would create. A line that creates something but is not
+/// recognised here would be an object the fast path never checks, so the
+/// parse is counted against the batch in a test.
+fn schema_object_names() -> &'static [&'static str] {
+    static NAMES: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| {
+        const PREFIXES: [&str; 3] = [
+            "CREATE TABLE IF NOT EXISTS ",
+            "CREATE INDEX IF NOT EXISTS ",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ",
+        ];
+        SCHEMA
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let rest = PREFIXES
+                    .iter()
+                    .find_map(|prefix| line.strip_prefix(prefix))?;
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '(')
+                    .unwrap_or(rest.len());
+                Some(&rest[..end])
+            })
+            .collect()
+    })
+}
+
+/// Whether every table and index [`SCHEMA`] creates already exists in `conn`.
+/// Used as a read-only fast path when `user_version == WRITER_VERSION` so
+/// normal opens acquire no write lock; any missing object sends the open
+/// through the (idempotent) schema batch under the write lock instead.
+fn has_current_schema(conn: &Connection) -> Result<bool, LedgerError> {
+    let failed = |e: rusqlite::Error| LedgerError::new("schema_failed", e.to_string());
+    let mut stmt = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')")
+        .map_err(failed)?;
+    let present: std::collections::HashSet<String> = stmt
+        .query_map([], |row| row.get(0))
+        .map_err(failed)?
+        .collect::<Result<_, _>>()
+        .map_err(failed)?;
+    Ok(schema_object_names()
+        .iter()
+        .all(|name| present.contains(*name)))
 }
 
 /// Refuses a ledger a newer writer has stamped, creates and migrates one an
@@ -403,7 +435,7 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
     if stamped > WRITER_VERSION {
         return Err(writer_too_old(db_path, stamped));
     }
-    if stamped == WRITER_VERSION && has_land_identities_schema(conn)? {
+    if stamped == WRITER_VERSION && has_current_schema(conn)? {
         return Ok(());
     }
     let failed = |e: rusqlite::Error| LedgerError::new("migration_failed", e.to_string());
@@ -429,7 +461,7 @@ fn ensure_schema(conn: &Connection, db_path: &Path) -> Result<(), LedgerError> {
         migrate_to_writer_2(&tx).map_err(failed)?;
         tx.pragma_update(None, "user_version", WRITER_VERSION)
             .map_err(failed)?;
-    } else if !has_land_identities_schema(&tx)? {
+    } else if !has_current_schema(&tx)? {
         tx.execute_batch(SCHEMA).map_err(failed)?;
     }
     tx.commit().map_err(failed)
