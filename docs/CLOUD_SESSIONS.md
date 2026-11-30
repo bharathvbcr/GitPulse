@@ -62,8 +62,8 @@ those and the agent will find it on PATH
     could not run is never reported as available. The hook never runs `trust`.
   - Compares the installed build's stamp with the pin in the repo's own `ci.yml`
     and tells the agent when it is NOT at the pin, is the stale release, or has
-    no stamp. When devmap is missing it says DevMap and Waylode tools are
-    unavailable and to use source inspection.
+    no stamp. When devmap is missing it says DevMap is unavailable and to use source
+    inspection; the separate `waylode-mcp` note follows and may say it answered.
 - `.devcontainer/setup.sh` calls the same installer (`--strict`).
 
 `.claude/settings.json` is un-ignored in `.gitignore` for this: it has to be
@@ -142,10 +142,11 @@ sessions run as:
    architecture:
    `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
    `--no-default-features` leaves out the desktop (the `gui` feature), so no
-   Tauri, GTK or WebKit is built. `bun run check:headless` compiles the same
-   four binaries in CI on Linux. The last end-to-end run was on 2026-11-28, on
-   an x86_64 Ubuntu 24.04 VM and in an arm64 container, before `waylode-ptyd`
-   joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
+   Tauri, GTK or WebKit is built. `bun run check:headless` compiles three of
+   them (not `waylode-ptyd`) until `fix/l3-headless-ci` lands, which adds the
+   fourth and runs the check in CI on Linux. The last end-to-end run was on
+   2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
+   `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
 2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example
    `install -m 0755 src-tauri/target/release/waylode-mcp ~/.local/bin/`.
 3. Add the plugin with Claude Code's own commands, again as that user:
@@ -165,8 +166,9 @@ sessions run as:
    user.
 5. Opt the SessionStart hook in with `GITPULSE_SESSION_BOOTSTRAP=1`, as above.
 
-An agent must not run `waylode-mcp trust`, and the command refuses inside an
-agent session; the person runs it. `waylode-mcp --help` lists every form.
+An agent must not run `waylode-mcp trust`, and its grant forms refuse inside
+an agent session (`--list` and `--revoke` are not gated: they grant nothing);
+the person runs it. `waylode-mcp --help` lists every form.
 
 ## Where `waylode-mcp` is not provided
 
@@ -199,3 +201,4 @@ is provided only as above:
 - Whether `env` in a remote `~/.claude/settings.json` reaches hook processes (it
   is documented as a settings key; the hook-environment behaviour was not
   checked). The shell-profile route does not depend on it.
+- The hook's worst case with the `waylode-mcp` note. The probe adds up to 10 s (`--version`) plus 20 s to the existing `devmap --version` (10 s) and build (120 s) bounds, about 160 s of the 180 s hook timeout in `.claude/settings.json`; not measured on a real host.

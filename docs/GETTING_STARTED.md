@@ -37,7 +37,7 @@ code"): Git and the read tools work, the sidebar says so and offers **Trust**,
 and Waylode asks the first time something would run the repository's own code
 (staging, committing, stashing, a terminal, an agent, a script or an install). To trust many
 repositories at once, trust their folder from **Settings → Agents → Trusted
-folders** or the "Trust <parent folder>" choice in the prompt. Revoking a
+folders** or the `Trust <parent folder>` choice in the prompt. Revoking a
 repository makes it ask every time until you trust it again.
 
 When a trust prompt is shown at open, canceling it does not open the

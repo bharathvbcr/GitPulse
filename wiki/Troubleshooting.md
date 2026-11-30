@@ -89,7 +89,7 @@ Doctor reports absent / unresponsive / stale / matching for **both** `waylode-mc
 
 Waylode has no approval for that repository: it is not approved, not inside a trusted folder, and not *inert* (its own Git setup names a program to run, or it holds a submodule), or you revoked it earlier, which makes it ask every time, even where a trusted folder holds it. The refusal says which step to take.
 
-- **macOS:** open the repository in Waylode and choose **Trust and Open**. The prompt says why it is asking and may offer "Trust <parent folder>" when the folder above is one that can be trusted.
+- **macOS:** open the repository in Waylode and choose **Trust and Open**. The prompt says why it is asking and may offer `Trust <parent folder>` when the folder above is one that can be trusted.
 - **A host with no desktop (headless Linux build from source):** the person who owns the host runs `waylode-mcp trust <path>` in their own terminal (over ssh: `ssh -t <host> waylode-mcp trust <path>`); `waylode-mcp trust --folder <parent>` trusts every repository inside a folder. An agent must not run it, and it refuses inside an agent session.
 - An inert repository still gets this refusal for the task board (`untrusted_repository`, reads included), the agent-to-agent reads, every write, terminals and agents; Git and the other read tools work there with no approval.
 

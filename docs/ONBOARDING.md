@@ -112,7 +112,7 @@ Repository trust is Waylode's own execution boundary, independent of macOS folde
   (no hooks but samples, no `include`, no submodule) opens with no prompt, and Git and the repository read
   tools work in it. Staging, committing, stashing, scripts, installs, agents, terminals and the task board
   still ask; the sidebar says so and offers **Trust**. This is Unix only.
-- **Trusted folders:** **Settings → Agents → Trusted folders** (or the "Trust <parent folder>" choice in the
+- **Trusted folders:** **Settings → Agents → Trusted folders** (or the `Trust <parent folder>` choice in the
   trust prompt) trusts every repository inside a folder, including ones added later. The home folder and what
   contains it, temporary and shared folders, Downloads, the Trash and drive-holding folders cannot be trusted,
   a folder another account owns or can write is refused, and at most 32 folders can be trusted

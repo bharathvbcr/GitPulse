@@ -10,8 +10,9 @@ import { describe, expect, it } from "vitest";
  * the prose to it, and the prose is what a person on a remote host reads
  * before they decide what an agent may do.
  *
- * Every assertion here failed against the text before the 2026-11-29 trust
- * lane; each one names the claim it keeps true.
+ * On base 5f181a0b9 22 of the 25 assertions here fail (the inert sentence, 'no
+ * Linux build is published' and the help-pointer test pass); each one names the
+ * claim it keeps true.
  */
 const root = path.resolve(__dirname, "..");
 const raw = (relative: string) => readFileSync(path.join(root, relative), "utf8");
@@ -45,6 +46,18 @@ const AGENT_TEXT = [
 ];
 
 describe("who can grant trust", () => {
+  it("says only the grant forms are refused under an agent marker; list and revoke are not gated", () => {
+    // trust_cli.rs gates `interactive_gate` on the two grant paths only; `--list`, `--revoke` and
+    // `--revoke --folder` go straight through. The security text must not say otherwise.
+    const security = read("docs/SECURITY.md");
+    expect(security).not.toMatch(/Every form/);
+    expect(security).toMatch(/Every grant form/);
+    expect(security).toMatch(/`--list` and `--revoke \[--folder\]` are not gated/);
+    for (const file of ["docs/AGENTS_GUIDE.md", "docs/CLOUD_SESSIONS.md", "CHANGELOG.md"]) {
+      expect(read(file), file).toMatch(/`--list` and `--revoke` (do not|are not gated)/);
+    }
+  });
+
   it("no text calls trust desktop-only: the headless build has `waylode-mcp trust`", () => {
     for (const file of [...PUBLIC_DOCS, "AGENTS.md", "CLAUDE.md", "scripts/cloud/setup.sh", "scripts/cloud/session-start.sh"]) {
       const text = read(file);
@@ -121,9 +134,9 @@ describe("what an inert repository admits", () => {
   it("names every read tool the code's own sweep says an inert repository still refuses", () => {
     // `admission_tests.rs` owns the list (`NEEDS_APPROVAL`) and a sweep over every advertised read
     // tool keeps it true; the document must name each entry, so a tool added to that list is a
-    // documentation change too. Skipped only when the Rust file is absent (an older base).
+    // documentation change too. A missing file fails: a rename must update this test, not skip it.
     const file = "src-tauri/src/repository_trust/admission_tests.rs";
-    if (!existsSync(path.join(root, file))) return;
+    expect(existsSync(path.join(root, file)), `${file} moved: update this test`).toBe(true);
     const listed = /const NEEDS_APPROVAL: &\[&str\] = &\[([^\]]*)\]/.exec(raw(file))?.[1];
     expect(listed, "NEEDS_APPROVAL not found").toBeDefined();
     const names = [...listed!.matchAll(/"([a-z_]+)"/g)].map((match) => match[1]);
@@ -201,7 +214,7 @@ describe("cloud and SSH text", () => {
     expect(cloud).toMatch(/GITPULSE_SESSION_BOOTSTRAP=1/);
   });
 
-  it("the headless build command is the one `bun run check:headless` compiles, or names the same binaries", () => {
+  it("the documented build line names every Cargo.toml bin that does not require the gui feature", () => {
     // The document lists the four binaries that do not require the `gui` feature.
     const manifest = read("src-tauri/Cargo.toml");
     const gated = [...manifest.matchAll(/\[\[bin\]\]\s*name = "([^"]+)"(?:(?!\[\[bin\]\])[\s\S])*?required-features = \["gui"\]/g)].map(
@@ -223,6 +236,8 @@ describe("specification 004", () => {
       expect(line(id), id).not.toMatch(/not merged/);
       expect(line(id), id).toMatch(/integrated on `integrate\/remote-1129` at cce033718, not on `main`/);
     }
+    // Landing note: this pins the "not on main" wording; the change that ticks these boxes on main
+    // must rewrite this test with it (the audit's tick-on-main step fails it by design).
     expect(line("T-25")).toContain("waylode-ptyd");
     // What is still on a lane branch says so, rather than borrowing the integration tip's name.
     expect(line("T-25")).toMatch(/`fix\/l3-headless-ci`/);
@@ -273,8 +288,7 @@ describe("user-facing coverage of the new trust behaviour", () => {
   });
 
   it("the trust command's own help still exists for the docs to point at", () => {
-    // Skipped when the trust CLI is absent from the tree (an older base): there is nothing to document.
-    if (!existsSync(path.join(root, "src-tauri/src/trust_cli.rs"))) return;
+    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
     expect(read("docs/AGENTS_GUIDE.md")).toMatch(/waylode-mcp trust --folder <dir>/);
   });
 });

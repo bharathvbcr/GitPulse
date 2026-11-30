@@ -254,6 +254,26 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     expect(text).not.toMatch(/UNAVAILABLE|probe failed/);
   });
 
+  it("does not call an empty exit-0 probe an answer", () => {
+    const { text } = withMcp("waylode-mcp", "exit 0");
+    expect(text).toMatch(/probe failed \(exit 0: no output\)/);
+    expect(text).toMatch(/UNAVAILABLE/);
+    expect(text).not.toMatch(/answered a read-only probe/);
+  });
+
+  it("reads the CLI's own deadline (exit 4) as unavailable", () => {
+    const { text } = withMcp("waylode-mcp", "exit 4");
+    expect(text).toMatch(/within its own 15s deadline/);
+    expect(text).toMatch(/UNAVAILABLE/);
+    expect(text).not.toMatch(/answered a read-only probe/);
+  });
+
+  it("does not read a successful answer that merely contains a refusal word as a refusal", () => {
+    const { text } = withMcp("waylode-mcp", `echo '{"title":"fix untrusted_repository REPOSITORY_TRUST_REQUIRED"}'`);
+    expect(text).toMatch(/answered a read-only probe/);
+    expect(text).not.toMatch(/refuses this repository/);
+  });
+
   it("still reports a trust refusal that arrives with exit 3 as a refusal", () => {
     const { text } = withMcp("waylode-mcp", `echo "REPOSITORY_TRUST_REQUIRED: not yet"; exit 3`);
     expect(text).toMatch(/refuses this repository/);
@@ -261,7 +281,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
   });
 
   it("names `waylode-mcp trust` in the agent files and the cloud doc once the trust CLI exists in the tree", () => {
-    if (!existsSync(path.join(root, "src-tauri/src/trust_cli.rs"))) return;
+    expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
     for (const file of ["AGENTS.md", "CLAUDE.md", "docs/CLOUD_SESSIONS.md"]) {
       const text = readFileSync(path.join(root, file), "utf8");
       expect(text, file).toMatch(/waylode-mcp trust/);

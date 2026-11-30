@@ -25,8 +25,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   who can run Git without asking, but only against a configuration that names
   no program, and a process running as the same user could already write the
   trust store ([Security](docs/SECURITY.md)).
-- **Trusted folders.** **Settings → Agents → Trusted folders**, the "Trust
-  <parent folder>" choice in the trust prompt, or `waylode-mcp trust --folder
+- **Trusted folders.** **Settings → Agents → Trusted folders**, the `Trust
+  <parent folder>` choice in the trust prompt, or `waylode-mcp trust --folder
   <dir>` trusts every repository inside a folder, including ones added later.
   The home folder and what contains it, temporary and shared folders,
   Downloads, the Trash and the folders that hold drives cannot be trusted; a
@@ -41,10 +41,10 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   (from source; no Linux build is published) the person who owns the host
   grants trust in a terminal with `waylode-mcp trust <path>`, `--folder <dir>`,
   `--list` (which shows when and by which surface each grant was made) and
-  `--revoke`, each change written to the durable log; it refuses inside an
-  agent session (`--yes` for a
-  setup script included), which on a host where the agent runs as the same
-  user is a speed bump, not a gate. The MCP server still never grants trust,
+  `--revoke`, each change written to the durable log; its grant forms
+  (`<path>` and `--folder`, `--yes` for a setup script included) refuse inside
+  an agent session, while `--list` and `--revoke` are not gated. On a host where the agent runs as the same
+  user that check is a speed bump, not a gate. The MCP server still never grants trust,
   the refusal names the command and the parent folder when it may be trusted,
   and a kickoff with no desktop reports `no_desktop_on_host` instead of a
   queued spawn that can never happen. [Cloud, SSH and Remote Control

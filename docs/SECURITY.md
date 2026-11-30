@@ -194,9 +194,10 @@ flowchart TD
     about trust. Every tool that is not read-only is refused too: the task-board
     writes, the worktree, claim, merge and landing tools, the inbox and agent
     writes, `waylode_kickoff_agent`, terminal spawn, exec, send and close,
-    `waylode_browser_open`, teardown and checkpoint restore. Two sweeps over
-    every advertised tool, one per direction, fail when a tool is added
-    without being classified.
+    `waylode_browser_open`, teardown and checkpoint restore. A sweep over
+    every advertised read tool fails when a tool is added without being
+    classified; the matching sweep over the write tools is on
+    `fix/l3-headless-ci`, not at this lane's base.
   - **On the desktop** an inert repository also gets the file watch (it only
     registers operating-system watches and runs a bounded `ls-files`) and Git
     reads. Staging, committing, stashing, scripts, agents and terminals still
@@ -225,7 +226,7 @@ flowchart TD
   mode to read, so a folder there admits on the record alone. Granting is the
   desktop's native confirmation, Settings → Agents → Trusted folders, or
   `waylode-mcp trust --folder <dir>` on a headless host. The desktop prompt
-  for a repository offers "Trust <parent folder>" when the folder above it is
+  for a repository offers `Trust <parent folder>` when the folder above it is
   one that may be trusted, and the headless refusal then names
   `waylode-mcp trust --folder <parent>` beside the command for the repository.
   Security impact: it fully trusts repositories added to the folder later,
@@ -238,10 +239,13 @@ flowchart TD
   host: it needs a terminal on stdin and stderr, shows the repository (or the
   folder) and why it asks, and has them type the folder name. `--yes` skips the
   terminal and the typed name for a setup script and records the grant as
-  `cli_scripted`. Every form, `--yes` included, is refused inside an agent
-  session, which it recognises by the environment the agent runs in (Claude
-  Code, Codex's sandbox, Antigravity, and sessions Waylode launched), and no
-  refusal an agent can read names `--yes`. That check is a
+  `cli_scripted`. Every grant form (`trust <path>` and `trust --folder <dir>`,
+  with or without `--yes`) is refused inside an agent session, which it
+  recognises by the environment the agent runs in (Claude Code, Codex's
+  sandbox, Antigravity, and sessions Waylode launched), and no refusal an
+  agent can read names `--yes`. `--list` and `--revoke [--folder]` are not
+  gated: they grant nothing, and a revoke only makes the repository ask
+  again. That check is a
   speed bump, not a boundary: an agent that clears its environment, or Codex
   run without its sandbox, is not recognised, and on such a host the trust
   store is a plain file the same user can write. So the typed name stops only

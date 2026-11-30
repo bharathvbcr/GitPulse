@@ -74,7 +74,8 @@ no desktop, the person who owns the host grants it in a terminal with `waylode-m
 repository and asks them to type its folder name; `--yes` skips the question for a setup script and is
 recorded as scripted; `--list` shows who recorded each grant; `--revoke <path>` removes one, and the
 repository is then always asked about. That command exists only in the headless build (the desktop app's copy
-says so and exits 1), refuses inside an agent session, and is a speed bump rather than a gate on a host where
+says so and exits 1). Its grant forms (`<path>` and `--folder`, `--yes` included) refuse inside an agent
+session; `--list` and `--revoke` do not (they grant nothing). It is a speed bump rather than a gate on a host where
 the agent runs as the same user: the label records how a grant was made, not who made it.
 A repository whose own Git files name no program to run (no hooks but samples, no `include`, no
 program-naming key, no submodule) is *inert*: Git and the repository read tools work in it with no approval,
@@ -82,7 +83,7 @@ on Unix. The task board, reads included (`untrusted_repository`), the agent-to-a
 agents, terminals, script runs and installs still ask.
 `waylode-mcp trust --folder <dir>` (or Settings → Agents → Trusted folders) trusts every repository inside a
 folder, including ones added later; `--list` shows folders and `--revoke --folder <dir>` removes one. A folder
-another account owns or can write is refused, and the prompt offers "Trust <parent folder>" when the folder
+another account owns or can write is refused, and the prompt offers `Trust <parent folder>` when the folder
 above a repository may be trusted.
 The MCP server refuses an untrusted repository that is not inert (`untrusted_repository` for the task
 tools, `REPOSITORY_TRUST_REQUIRED` for the others), refuses every tool that is not read-only in an inert one,
