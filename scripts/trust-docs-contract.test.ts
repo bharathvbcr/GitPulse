@@ -230,18 +230,15 @@ describe("specification 004", () => {
   const research = read("specs/004-remote-agents-and-session-posture/research.md");
   const line = (id: string) => tasks.split("\n").find((l) => l.includes(`[${id}]`)) ?? "";
 
-  it("tasks in the integrated tree say where they are, and are not ticked until they are on main", () => {
+  it("the tasks the integration landed are ticked and say they are on main", () => {
     for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) {
-      expect(line(id), id).toMatch(/^- \[ \]/);
-      expect(line(id), id).not.toMatch(/not merged/);
-      expect(line(id), id).toMatch(/integrated on `integrate\/remote-1129` at cce033718, not on `main`/);
+      expect(line(id), id).toMatch(/^- \[x\]/);
+      expect(line(id), id).toMatch(/on `main` via 5fbfccf65/);
+      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|fix\/l\d/);
     }
-    // Landing note: this pins the "not on main" wording; the change that ticks these boxes on main
-    // must rewrite this test with it (the audit's tick-on-main step fails it by design).
     expect(line("T-25")).toContain("waylode-ptyd");
-    // What is still on a lane branch says so, rather than borrowing the integration tip's name.
-    expect(line("T-25")).toMatch(/`fix\/l3-headless-ci`/);
-    for (const id of ["T-52", "T-53"]) expect(line(id), id).toMatch(/`fix\/l2-trust-core`/);
+    // T-55 is held by the owner; landing the integration does not deliver it.
+    expect(line("T-55")).toMatch(/^- \[ \]/);
   });
 
   it("T-54 says a named pipe, not that the token never touches the host", () => {
