@@ -19,6 +19,7 @@
 
 use super::flow::OUTPUT_WINDOW;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Bytes a ring keeps.
@@ -74,7 +75,39 @@ impl Taps {
     }
 }
 
+/// Where in a session's output its PTY last changed size.
+///
+/// The ring keeps no size history, but a replay can be trusted at the current
+/// size when no byte in it was drawn at another one. That holds when the PTY
+/// last changed size before the first byte was printed: every byte ever
+/// printed, and so every byte the ring holds, came after. It is atomics and not
+/// ring state because a resize must never wait on the ring's lock, which a
+/// reader waiting for a view's credit keeps for as long as it waits.
+#[derive(Default)]
+pub(super) struct SizeMark {
+    /// Every byte the ring has been given, kept or not (a copy of
+    /// `Ring::written` that can be read without the ring's lock).
+    written: AtomicU64,
+    /// `written` when the PTY last changed size.
+    changed_at: AtomicU64,
+}
+
+impl SizeMark {
+    /// The PTY has just changed size: everything printed so far was drawn at
+    /// the size it had.
+    pub(super) fn note_resize(&self) {
+        self.changed_at
+            .store(self.written.load(Ordering::Acquire), Ordering::Release);
+    }
+
+    /// No byte printed so far was drawn at a size other than the current one.
+    pub(super) fn all_drawn_at_current_size(&self) -> bool {
+        self.changed_at.load(Ordering::Acquire) == 0
+    }
+}
+
 pub(super) struct Ring {
+    mark: Arc<SizeMark>,
     bytes: VecDeque<u8>,
     capacity: usize,
     /// Every byte ever appended, kept or not.
@@ -107,6 +140,7 @@ impl Default for Ring {
 impl Ring {
     pub(super) fn with_capacity(capacity: usize) -> Self {
         Self {
+            mark: Arc::default(),
             bytes: VecDeque::with_capacity(capacity.min(64 * 1024)),
             capacity,
             written: 0,
@@ -129,10 +163,16 @@ impl Ring {
             tap.chunk(data);
         }
         self.written = self.written.saturating_add(data.len() as u64);
+        self.mark.written.store(self.written, Ordering::Release);
         let data = &data[data.len().saturating_sub(self.capacity)..];
         let overflow = (self.bytes.len() + data.len()).saturating_sub(self.capacity);
         self.bytes.drain(..overflow);
         self.bytes.extend(data);
+    }
+
+    /// Where the PTY's size changes are recorded against this ring's output.
+    pub(super) fn size_mark(&self) -> Arc<SizeMark> {
+        self.mark.clone()
     }
 
     /// The session's view went away. A second call while it is still away

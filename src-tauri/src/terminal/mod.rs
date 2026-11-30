@@ -630,12 +630,10 @@ struct SessionEntry {
     telemetry: SharedSessionTelemetry,
     rows: Arc<AtomicU16>,
     cols: Arc<AtomicU16>,
-    /// The PTY has been resized to a size other than the one it started at,
-    /// or than the one it held, at some point since it was spawned. Output
-    /// drawn before that was laid out for another width, so replaying it is
-    /// not enough to rebuild the screen at the current one (see
-    /// `Nudge::Attach`). Never cleared: the ring keeps no size history.
-    resized: Arc<AtomicBool>,
+    /// Where in the output the PTY last changed size. Output drawn before that
+    /// was laid out for another width, so replaying it is not enough to
+    /// rebuild the screen at the current one (see `Nudge::Attach`).
+    size_mark: Arc<ring::SizeMark>,
     parent_session_id: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     child_launcher: Option<String>,
@@ -3536,7 +3534,7 @@ struct Takeover {
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
-    resized: Arc<AtomicBool>,
+    size_mark: Arc<ring::SizeMark>,
 }
 
 impl Takeover {
@@ -3548,7 +3546,7 @@ impl Takeover {
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
-            resized: session.resized.clone(),
+            size_mark: session.size_mark.clone(),
         }
     }
 
@@ -3593,7 +3591,7 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
-            replay_is_whole = replay.complete && !self.resized.load(Ordering::Acquire);
+            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
             for chunk in replay.bytes.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -3621,7 +3619,7 @@ impl Takeover {
         );
         // What the ring holds was drawn at the size the PTY had until now.
         if changed_size {
-            self.resized.store(true, Ordering::Release);
+            self.size_mark.note_resize();
         }
         Ok(self.spawned)
     }
@@ -4578,7 +4576,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
-        resized: Arc::new(AtomicBool::new(false)),
+        size_mark: ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .size_mark(),
         parent_session_id,
         child_launcher,
         child_title,
@@ -5545,7 +5546,7 @@ pub(in crate::terminal) fn engine_resize_session(
 ) -> Result<(), String> {
     // The map is let go before the master is waited for: one session's busy
     // master must not stall list, write, kill and attach for all the others.
-    let (master, entry_rows, entry_cols, entry_resized) = engine
+    let (master, entry_rows, entry_cols, entry_mark) = engine
         .lock_sessions()
         .get(session_id)
         .map(|session| {
@@ -5553,7 +5554,7 @@ pub(in crate::terminal) fn engine_resize_session(
                 session.master.clone(),
                 session.rows.clone(),
                 session.cols.clone(),
-                session.resized.clone(),
+                session.size_mark.clone(),
             )
         })
         .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
@@ -5571,7 +5572,7 @@ pub(in crate::terminal) fn engine_resize_session(
     if entry_rows.load(Ordering::Acquire) != size.rows
         || entry_cols.load(Ordering::Acquire) != size.cols
     {
-        entry_resized.store(true, Ordering::Release);
+        entry_mark.note_resize();
     }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
