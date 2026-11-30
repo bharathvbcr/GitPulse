@@ -1499,15 +1499,18 @@
         spawn: () => {
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
-          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          const boxed = hasRenderedBox(container);
+          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), boxed);
           // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
-          // would leave the PTY at a grid the emulator has already left.
-          lifecycle?.startedAt(rows, cols);
+          // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
+          // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
+          // fitted to, so the queued size IS the emulator's grid and must still be sent.
+          if (boxed) lifecycle?.startedAt(rows, cols);
           // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
           // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
           // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
           // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
-          if (term && hasRenderedBox(container) && (term.cols !== cols || term.rows !== rows)) {
+          if (term && boxed && (term.cols !== cols || term.rows !== rows)) {
             startingAtGrid = true;
             try { fitNow("spawn"); } finally { startingAtGrid = false; }
           }
