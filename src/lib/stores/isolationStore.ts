@@ -38,18 +38,6 @@ export const DEFAULT_ISOLATION_POLICY: IsolationPolicy = {
   break_glass_devcontainer: false,
 };
 
-export const POSTURE_RANK: Readonly<Record<IsolationPosture, number>> = {
-  native: 0,
-  contained: 1,
-  container: 2,
-};
-
-export const EGRESS_MODE_RANK: Readonly<Record<EgressMode, number>> = {
-  open: 0,
-  allowlist: 1,
-  deny_all: 2,
-};
-
 export interface IsolationStoreState {
   savedPolicy: IsolationPolicy;
   policy: IsolationPolicy;
@@ -96,43 +84,6 @@ export function resetIsolationStore(): void {
   store.set(INITIAL_STATE);
 }
 
-export function isPostureDowngrade(from: IsolationPosture, to: IsolationPosture): boolean {
-  return POSTURE_RANK[to] < POSTURE_RANK[from];
-}
-
-export function describePolicyWeakenings(
-  current: IsolationPolicy,
-  next: IsolationPolicy,
-): string[] {
-  const reasons: string[] = [];
-  if (POSTURE_RANK[next.posture] < POSTURE_RANK[current.posture]) {
-    reasons.push(`isolation level ${current.posture} -> ${next.posture}`);
-  }
-  if (EGRESS_MODE_RANK[next.egress.mode] < EGRESS_MODE_RANK[current.egress.mode]) {
-    reasons.push(`egress ${current.egress.mode} -> ${next.egress.mode}`);
-  }
-  const nextDenyRead = new Set(next.deny_read);
-  const removedRead = current.deny_read.filter((p) => !nextDenyRead.has(p));
-  if (removedRead.length > 0) {
-    reasons.push(`stop blocking reads of ${removedRead.join(", ")}`);
-  }
-  const nextDenyWrite = new Set(next.deny_write);
-  const removedWrite = current.deny_write.filter((p) => !nextDenyWrite.has(p));
-  if (removedWrite.length > 0) {
-    reasons.push(`stop blocking writes to ${removedWrite.join(", ")}`);
-  }
-  if (!current.break_glass_devcontainer && next.break_glass_devcontainer) {
-    reasons.push("allow the devcontainer break-glass override");
-  }
-  return reasons;
-}
-
-export function isPolicyWeakening(
-  current: IsolationPolicy,
-  next: IsolationPolicy,
-): boolean {
-  return describePolicyWeakenings(current, next).length > 0;
-}
 
 export async function loadIsolationState(repoPath?: string | null): Promise<void> {
   if (!isTauri()) return;
@@ -185,9 +136,13 @@ export async function probeIsolationBackends(): Promise<BackendProbe[]> {
   }
 }
 
+/**
+ * Saves `next`. A change that weakens the saved policy is confirmed by a
+ * dialog the OS draws from Rust, which page script cannot answer; when it is
+ * refused the saved policy is unchanged and the store keeps showing it.
+ */
 export async function saveIsolationPolicy(
   next: IsolationPolicy,
-  confirmDowngrade = false,
 ): Promise<EnforcedIsolationPolicy | null> {
   if (!isTauri()) {
     store.update((s) => ({ ...s, savedPolicy: next, policy: next }));
@@ -197,7 +152,6 @@ export async function saveIsolationPolicy(
   try {
     const result = await invoke<EnforcedIsolationPolicy>("cmd_isolation_set_policy", {
       policy: next,
-      confirmDowngrade,
     });
     store.update((s) => ({
       ...s,
@@ -222,10 +176,9 @@ export async function saveIsolationPolicy(
 
 export async function setIsolationPosture(
   posture: IsolationPosture,
-  confirmDowngrade = false,
 ): Promise<EnforcedIsolationPolicy | null> {
   const saved = get(store).savedPolicy;
-  return saveIsolationPolicy({ ...saved, posture }, confirmDowngrade);
+  return saveIsolationPolicy({ ...saved, posture });
 }
 
 export async function setContainerRuntime(runtime: ContainerRuntimeKind): Promise<void> {
@@ -233,18 +186,12 @@ export async function setContainerRuntime(runtime: ContainerRuntimeKind): Promis
   await saveIsolationPolicy({ ...saved, runtime });
 }
 
-export async function setEgressMode(
-  mode: EgressMode,
-  confirmDowngrade = false,
-): Promise<EnforcedIsolationPolicy | null> {
+export async function setEgressMode(mode: EgressMode): Promise<EnforcedIsolationPolicy | null> {
   const saved = get(store).savedPolicy;
-  return saveIsolationPolicy(
-    {
-      ...saved,
-      egress: { ...saved.egress, mode },
-    },
-    confirmDowngrade,
-  );
+  return saveIsolationPolicy({
+    ...saved,
+    egress: { ...saved.egress, mode },
+  });
 }
 
 export async function auditDevcontainer(

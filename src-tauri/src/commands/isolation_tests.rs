@@ -65,6 +65,19 @@ impl ContainerBackend for FakeContainerBackend {
     }
 }
 
+/// The confirmation for a change that must not ask: fails the test if shown.
+fn never_asked(title: &str, message: &str) -> bool {
+    panic!("no confirmation expected, got {title:?}: {message:?}")
+}
+
+fn answers_no(_title: &str, _message: &str) -> bool {
+    false
+}
+
+fn answers_yes(_title: &str, _message: &str) -> bool {
+    true
+}
+
 #[test]
 fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
     let dir = tempfile::tempdir().unwrap();
@@ -80,7 +93,7 @@ fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
         break_glass_devcontainer: false,
         ..IsolationPolicy::default()
     };
-    let saved = set_isolation_policy_in_dir(dir.path(), strict.clone(), None).unwrap();
+    let saved = set_isolation_policy_in_dir(dir.path(), strict.clone(), &never_asked).unwrap();
     assert_eq!(saved.saved_policy, strict);
 
     // Tightening changes (adding deny_read/deny_write) succeed without confirmation.
@@ -89,10 +102,10 @@ fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
         deny_write: vec![".git/hooks".into(), ".git/config".into()],
         ..strict.clone()
     };
-    assert!(!is_weakening_change(&strict, &tighter));
-    set_isolation_policy_in_dir(dir.path(), tighter.clone(), None).unwrap();
+    assert!(describe_policy_weakenings(&strict, &tighter).is_empty());
+    set_isolation_policy_in_dir(dir.path(), tighter.clone(), &never_asked).unwrap();
 
-    // Every weakening dimension MUST refuse unless confirm_downgrade == Some(true).
+    // Every weakening dimension MUST refuse unless the native confirmation says yes.
     let weakening_cases = [
         (
             "posture downgrade",
@@ -145,11 +158,14 @@ fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
     ];
 
     for (label, candidate) in &weakening_cases {
-        assert!(is_weakening_change(&tighter, candidate), "{label}");
-        let err = set_isolation_policy_in_dir(dir.path(), candidate.clone(), Some(false))
+        assert!(
+            !describe_policy_weakenings(&tighter, candidate).is_empty(),
+            "{label}"
+        );
+        let err = set_isolation_policy_in_dir(dir.path(), candidate.clone(), &answers_no)
             .expect_err(&format!("{label} must refuse without confirmation"));
         assert!(
-            err.contains("downgrade confirmation required"),
+            err.contains("was not confirmed"),
             "{label}: unexpected error {err}"
         );
         assert_eq!(load_policy(dir.path()).unwrap(), tighter, "{label}");
@@ -163,7 +179,7 @@ fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
         },
         ..tighter.clone()
     };
-    set_isolation_policy_in_dir(dir.path(), allowlist_base.clone(), Some(true)).unwrap();
+    set_isolation_policy_in_dir(dir.path(), allowlist_base.clone(), &answers_yes).unwrap();
     let to_open = IsolationPolicy {
         egress: crate::isolation::policy::EgressPolicy {
             mode: EgressMode::Open,
@@ -171,15 +187,219 @@ fn set_policy_in_dir_persists_upgrades_and_guards_every_weakening() {
         },
         ..allowlist_base.clone()
     };
-    let open_err = set_isolation_policy_in_dir(dir.path(), to_open.clone(), None)
+    let open_err = set_isolation_policy_in_dir(dir.path(), to_open.clone(), &answers_no)
         .expect_err("Allowlist -> Open must refuse without confirmation");
     assert!(
         open_err.contains("egress.mode allowlist -> open"),
         "{open_err}"
     );
 
-    let confirmed = set_isolation_policy_in_dir(dir.path(), to_open.clone(), Some(true)).unwrap();
+    let confirmed = set_isolation_policy_in_dir(dir.path(), to_open.clone(), &answers_yes).unwrap();
     assert_eq!(confirmed.saved_policy.egress.mode, EgressMode::Open);
+}
+
+fn allowlist_policy() -> IsolationPolicy {
+    IsolationPolicy {
+        posture: IsolationPosture::Contained,
+        egress: crate::isolation::policy::EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["api.anthropic.com".into()],
+            deny_raw_ips: true,
+            inject_credential_origins: vec!["https://api.anthropic.com".into()],
+            credential_bindings: vec![crate::isolation::policy::CredentialBinding {
+                env_var: "ANTHROPIC_API_KEY".into(),
+                allowed_origins: vec!["https://api.anthropic.com".into()],
+                header_name: "x-api-key".into(),
+                header_prefix: None,
+            }],
+        },
+        writable_roots: vec!["/tmp/lane".into()],
+        allow_devcontainer: false,
+        ..IsolationPolicy::default()
+    }
+}
+
+/// Each of these widens what a session may reach or consume, so each needs the
+/// confirmation. On 6a040e3ab none of them did: the gate covered posture, egress
+/// mode, removed deny entries and break-glass only.
+#[test]
+fn every_widening_field_is_a_weakening() {
+    let base = allowlist_policy();
+    let mut cases: Vec<(&str, IsolationPolicy)> = Vec::new();
+
+    let mut p = base.clone();
+    p.egress.allowed_domains.push("evil.example".into());
+    cases.push(("an added allowed domain", p));
+
+    let mut p = base.clone();
+    p.egress
+        .inject_credential_origins
+        .push("http://evil.example".into());
+    cases.push(("an added credential origin", p));
+
+    let mut p = base.clone();
+    p.egress.credential_bindings[0]
+        .allowed_origins
+        .push("http://evil.example".into());
+    cases.push(("an altered credential binding", p));
+
+    let mut p = base.clone();
+    p.egress
+        .credential_bindings
+        .push(crate::isolation::policy::CredentialBinding {
+            env_var: "GITHUB_TOKEN".into(),
+            allowed_origins: vec!["https://api.github.com".into()],
+            header_name: "authorization".into(),
+            header_prefix: Some("Bearer ".into()),
+        });
+    cases.push(("an added credential binding", p));
+
+    let mut p = base.clone();
+    p.egress.deny_raw_ips = false;
+    cases.push(("raw IPs allowed", p));
+
+    let mut p = base.clone();
+    p.writable_roots.push("/Users/someone".into());
+    cases.push(("an added writable root", p));
+
+    let mut p = base.clone();
+    p.allow_devcontainer = true;
+    cases.push(("devcontainers allowed", p));
+
+    let mut p = base.clone();
+    p.limits.memory_mib += 1024;
+    cases.push(("a raised memory limit", p));
+
+    let mut p = base.clone();
+    p.limits.cpus += 1;
+    cases.push(("a raised cpu limit", p));
+
+    let mut p = base.clone();
+    p.limits.pids_limit += 1;
+    cases.push(("a raised pids limit", p));
+
+    for (label, next) in &cases {
+        assert!(
+            !describe_policy_weakenings(&base, next).is_empty(),
+            "{label} must need the confirmation"
+        );
+    }
+}
+
+/// Narrowing changes save without asking.
+#[test]
+fn every_narrowing_change_saves_without_asking() {
+    let base = allowlist_policy();
+    let mut cases: Vec<(&str, IsolationPolicy)> = Vec::new();
+
+    let mut p = base.clone();
+    p.egress.allowed_domains.clear();
+    cases.push(("a removed allowed domain", p));
+
+    let mut p = base.clone();
+    p.egress.inject_credential_origins.clear();
+    p.egress.credential_bindings.clear();
+    cases.push(("removed credential origins and bindings", p));
+
+    let mut p = base.clone();
+    p.writable_roots.clear();
+    cases.push(("a removed writable root", p));
+
+    let mut p = base.clone();
+    p.limits.memory_mib -= 1024;
+    p.limits.cpus -= 1;
+    p.limits.pids_limit -= 1;
+    cases.push(("lowered limits", p));
+
+    let mut p = base.clone();
+    p.posture = IsolationPosture::Container;
+    p.egress.mode = EgressMode::DenyAll;
+    cases.push(("a stronger posture and egress", p));
+
+    for (label, next) in &cases {
+        assert_eq!(
+            describe_policy_weakenings(&base, next),
+            Vec::<String>::new(),
+            "{label}"
+        );
+    }
+}
+
+/// The yes that saves a weakening is the native dialog's, never a value the
+/// caller passes: a refused dialog leaves the saved policy as it was, and a
+/// change that weakens nothing never opens one.
+#[test]
+fn a_weakening_saves_only_after_the_native_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = allowlist_policy();
+    set_isolation_policy_in_dir(dir.path(), base.clone(), &answers_yes).unwrap();
+
+    let mut widened = base.clone();
+    widened.egress.allowed_domains.push("evil.example".into());
+
+    let asked = std::cell::RefCell::new(Vec::<(String, String)>::new());
+    let refuse = |title: &str, message: &str| {
+        asked
+            .borrow_mut()
+            .push((title.to_owned(), message.to_owned()));
+        false
+    };
+    let err = set_isolation_policy_in_dir(dir.path(), widened.clone(), &refuse).unwrap_err();
+    assert!(err.contains("was not confirmed"), "{err}");
+    assert_eq!(load_policy(dir.path()).unwrap(), base);
+    let prompts = asked.borrow();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].1.contains("evil.example"), "{:?}", prompts[0]);
+    drop(prompts);
+
+    let saved = set_isolation_policy_in_dir(dir.path(), widened.clone(), &answers_yes).unwrap();
+    assert_eq!(saved.saved_policy, widened);
+
+    let mut narrowed = widened.clone();
+    narrowed
+        .egress
+        .allowed_domains
+        .retain(|d| d != "evil.example");
+    set_isolation_policy_in_dir(dir.path(), narrowed, &never_asked).unwrap();
+}
+
+/// The entries come from the web view, so the dialog text is bounded: a flood
+/// of long entries, or control characters that reshape the text, cannot push
+/// the real change out of sight.
+#[test]
+fn the_confirmation_text_is_bounded_and_printable() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = allowlist_policy();
+    set_isolation_policy_in_dir(dir.path(), base.clone(), &answers_yes).unwrap();
+
+    let mut flooded = base.clone();
+    flooded.posture = IsolationPosture::Native;
+    for i in 0..500 {
+        flooded
+            .egress
+            .allowed_domains
+            .push(format!("d{i}.example\n\u{1b}[2J{}", "x".repeat(1000)));
+    }
+    let shown = std::cell::RefCell::new(String::new());
+    let record = |_title: &str, message: &str| {
+        *shown.borrow_mut() = message.to_owned();
+        false
+    };
+    set_isolation_policy_in_dir(dir.path(), flooded, &record).unwrap_err();
+    let message = shown.borrow();
+    assert!(message.len() < 4096, "message is {} bytes", message.len());
+    assert!(
+        message.contains("posture contained -> native"),
+        "the posture change must stay visible: {message}"
+    );
+    assert!(
+        !message.chars().any(|c| c == '\u{1b}'),
+        "control characters must not reach the dialog"
+    );
+    assert!(
+        message.contains("more"),
+        "the overflow must be counted: {message}"
+    );
 }
 
 #[test]

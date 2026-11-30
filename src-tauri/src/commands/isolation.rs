@@ -7,7 +7,8 @@ use crate::isolation::docker_api::OciCliBackend;
 use crate::isolation::egress_proxy::{EgressAuditEntry, EgressAuditLog};
 use crate::isolation::policy::{
     enforce_posture_floor, load_policy, save_policy, ContainerRuntimeKind, EgressMode,
-    EnterprisePostureFloor, FloorViolation, IsolationPolicy, SignedEnterpriseFloorBundle,
+    EgressPolicy, EnterprisePostureFloor, FloorViolation, IsolationPolicy, ResourceLimits,
+    SignedEnterpriseFloorBundle,
 };
 use crate::isolation::reconcile::{current_boot_id, reconcile_managed_lanes, ReconcileReport};
 use base64::Engine as _;
@@ -302,69 +303,210 @@ const fn egress_mode_str(mode: EgressMode) -> &'static str {
     }
 }
 
-/// Returns human-readable descriptions of every weakening change between `current` and `next`.
+/// Entries named per weakening before the rest are counted, and the characters
+/// kept of each. Policy entries come from the web view, so the confirmation
+/// text built from them is bounded: a flood of long entries must not push the
+/// change that matters out of the dialog.
+const MAX_ENTRIES_NAMED: usize = 5;
+const MAX_ENTRY_CHARS: usize = 80;
+/// Weakenings listed in the confirmation before the rest are counted.
+const MAX_WEAKENINGS_LISTED: usize = 12;
+
+/// One policy entry as the confirmation shows it: control characters dropped
+/// (they could reshape the dialog text) and the length capped.
+fn printable_entry(entry: &str) -> String {
+    let clean: String = entry.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() <= MAX_ENTRY_CHARS {
+        return clean;
+    }
+    let mut cut: String = clean.chars().take(MAX_ENTRY_CHARS).collect();
+    cut.push('…');
+    cut
+}
+
+/// Up to [`MAX_ENTRIES_NAMED`] entries, then how many more there are.
+fn named_entries<'a>(entries: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let total = entries.len();
+    let mut named: Vec<String> = entries
+        .take(MAX_ENTRIES_NAMED)
+        .map(printable_entry)
+        .collect();
+    if total > MAX_ENTRIES_NAMED {
+        named.push(format!("and {} more", total - MAX_ENTRIES_NAMED));
+    }
+    named.join(", ")
+}
+
+/// The entries of `next` that `current` does not have.
+fn added_entries<'a>(current: &[String], next: &'a [String]) -> Vec<&'a str> {
+    let had: HashSet<&str> = current.iter().map(String::as_str).collect();
+    next.iter()
+        .map(String::as_str)
+        .filter(|entry| !had.contains(entry))
+        .collect()
+}
+
+/// Every change from `current` to `next` that widens what a session may reach,
+/// write or consume, as text for the confirmation.
+///
+/// `next` is destructured field by field, so a field added to the policy does
+/// not compile here until it is classified as a weakening or not.
 pub(crate) fn describe_policy_weakenings(
     current: &IsolationPolicy,
     next: &IsolationPolicy,
 ) -> Vec<String> {
+    let IsolationPolicy {
+        posture,
+        // The engine is not ordered by strength (an OCI bridge, a microVM and a
+        // remote host each limit different things), so changing it is not
+        // classified here. What it changes about egress is reported per session
+        // by `IsolationSpawnSpec::effective`.
+        runtime: _,
+        egress,
+        limits,
+        deny_read,
+        deny_write,
+        writable_roots,
+        allow_devcontainer,
+        break_glass_devcontainer,
+    } = next;
+    let EgressPolicy {
+        mode,
+        allowed_domains,
+        deny_raw_ips,
+        inject_credential_origins,
+        credential_bindings,
+    } = egress;
+    let ResourceLimits {
+        memory_mib,
+        cpus,
+        pids_limit,
+    } = limits;
+
     let mut reasons = Vec::new();
-    if next.posture.rank() < current.posture.rank() {
+    if posture.rank() < current.posture.rank() {
         reasons.push(format!(
             "posture {} -> {}",
             current.posture.as_str(),
-            next.posture.as_str()
+            posture.as_str()
         ));
     }
-    if egress_mode_rank(next.egress.mode) < egress_mode_rank(current.egress.mode) {
+    if egress_mode_rank(*mode) < egress_mode_rank(current.egress.mode) {
         reasons.push(format!(
             "egress.mode {} -> {}",
             egress_mode_str(current.egress.mode),
-            egress_mode_str(next.egress.mode)
+            egress_mode_str(*mode)
         ));
     }
-    let next_deny_read: HashSet<&str> = next.deny_read.iter().map(String::as_str).collect();
-    let removed_read: Vec<&str> = current
-        .deny_read
+    let added_domains = added_entries(&current.egress.allowed_domains, allowed_domains);
+    if !added_domains.is_empty() {
+        reasons.push(format!(
+            "allow egress to {}",
+            named_entries(added_domains.into_iter())
+        ));
+    }
+    if current.egress.deny_raw_ips && !deny_raw_ips {
+        reasons.push("allow egress to raw IP addresses".to_owned());
+    }
+    let added_origins = added_entries(
+        &current.egress.inject_credential_origins,
+        inject_credential_origins,
+    );
+    if !added_origins.is_empty() {
+        reasons.push(format!(
+            "inject credentials into requests to {}",
+            named_entries(added_origins.into_iter())
+        ));
+    }
+    let changed_bindings: Vec<&str> = credential_bindings
         .iter()
-        .map(String::as_str)
-        .filter(|entry| !next_deny_read.contains(entry))
+        .filter(|binding| !current.egress.credential_bindings.contains(binding))
+        .map(|binding| binding.env_var.as_str())
         .collect();
+    if !changed_bindings.is_empty() {
+        reasons.push(format!(
+            "add or change where {} is injected",
+            named_entries(changed_bindings.into_iter())
+        ));
+    }
+    let removed_read = added_entries(deny_read, &current.deny_read);
     if !removed_read.is_empty() {
-        reasons.push(format!("removed deny_read ({})", removed_read.join(", ")));
+        reasons.push(format!(
+            "removed deny_read ({})",
+            named_entries(removed_read.into_iter())
+        ));
     }
-    let next_deny_write: HashSet<&str> = next.deny_write.iter().map(String::as_str).collect();
-    let removed_write: Vec<&str> = current
-        .deny_write
-        .iter()
-        .map(String::as_str)
-        .filter(|entry| !next_deny_write.contains(entry))
-        .collect();
+    let removed_write = added_entries(deny_write, &current.deny_write);
     if !removed_write.is_empty() {
-        reasons.push(format!("removed deny_write ({})", removed_write.join(", ")));
+        reasons.push(format!(
+            "removed deny_write ({})",
+            named_entries(removed_write.into_iter())
+        ));
     }
-    if !current.break_glass_devcontainer && next.break_glass_devcontainer {
+    let added_roots = added_entries(&current.writable_roots, writable_roots);
+    if !added_roots.is_empty() {
+        reasons.push(format!(
+            "allow writes under {}",
+            named_entries(added_roots.into_iter())
+        ));
+    }
+    if !current.allow_devcontainer && *allow_devcontainer {
+        reasons.push("allow repository devcontainer configurations".to_owned());
+    }
+    if !current.break_glass_devcontainer && *break_glass_devcontainer {
         reasons.push("enabled break_glass_devcontainer".to_owned());
+    }
+    for (name, was, now) in [
+        ("memory_mib", current.limits.memory_mib, *memory_mib),
+        ("cpus", u64::from(current.limits.cpus), u64::from(*cpus)),
+        (
+            "pids_limit",
+            u64::from(current.limits.pids_limit),
+            u64::from(*pids_limit),
+        ),
+    ] {
+        if now > was {
+            reasons.push(format!("raise limits.{name} {was} -> {now}"));
+        }
     }
     reasons
 }
 
-#[allow(dead_code)]
-pub(crate) fn is_weakening_change(current: &IsolationPolicy, next: &IsolationPolicy) -> bool {
-    !describe_policy_weakenings(current, next).is_empty()
-}
-
+/// Saves `policy`, asking `confirm` first when it weakens the saved one.
+///
+/// `confirm` is [`crate::desktop::confirm::native`] in production: a dialog the
+/// OS draws, which page script cannot answer. The in-app settings are DOM, so
+/// any script that reaches the IPC bridge could call this command with a
+/// weaker policy; the decision is the dialog's, never a value the caller sends.
 fn set_isolation_policy_in_dir(
     config_dir: &Path,
     policy: IsolationPolicy,
-    confirm_downgrade: Option<bool>,
+    confirm: &dyn Fn(&str, &str) -> bool,
 ) -> Result<EnforcedIsolationPolicy, String> {
     let current = load_policy(config_dir)?;
     let weakenings = describe_policy_weakenings(&current, &policy);
-    if !weakenings.is_empty() && !confirm_downgrade.unwrap_or(false) {
-        return Err(format!(
-            "downgrade confirmation required to weaken runtime isolation policy ({})",
-            weakenings.join("; ")
-        ));
+    if !weakenings.is_empty() {
+        let mut listed: Vec<String> = weakenings
+            .iter()
+            .take(MAX_WEAKENINGS_LISTED)
+            .map(|reason| format!("• {reason}"))
+            .collect();
+        if weakenings.len() > MAX_WEAKENINGS_LISTED {
+            listed.push(format!(
+                "• and {} more changes",
+                weakenings.len() - MAX_WEAKENINGS_LISTED
+            ));
+        }
+        let message = format!(
+            "This lowers the isolation new agent and terminal sessions run under:\n\n{}\n\nOnly continue if you made this change.",
+            listed.join("\n")
+        );
+        if !confirm("Weaken runtime isolation?", &message) {
+            return Err(format!(
+                "Isolation settings were not changed: weakening them was not confirmed ({})",
+                weakenings.join("; ")
+            ));
+        }
     }
 
     // Persist the user's saved preference without overwriting it with clamped floor overrides.
@@ -425,12 +567,11 @@ fn egress_audit_snapshot(log: &EgressAuditLog, limit: Option<usize>) -> Vec<Egre
 #[tauri::command(async)]
 pub async fn cmd_isolation_set_policy(
     policy: IsolationPolicy,
-    confirm_downgrade: Option<bool>,
 ) -> Result<EnforcedIsolationPolicy, IpcError> {
     off_thread(move || {
         let config_dir = crate::tool_config::default_config_dir()
             .ok_or_else(|| CommandError::plain("unable to resolve configuration directory"))?;
-        set_isolation_policy_in_dir(&config_dir, policy, confirm_downgrade)
+        set_isolation_policy_in_dir(&config_dir, policy, &crate::desktop::confirm::native)
             .map_err(CommandError::plain)
     })
     .await

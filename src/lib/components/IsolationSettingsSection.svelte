@@ -4,7 +4,6 @@
   import SettingSegment from "./SettingSegment.svelte";
   import {
     auditDevcontainer,
-    describePolicyWeakenings,
     isolationStore,
     loadEgressAuditLog,
     loadIsolationState,
@@ -16,7 +15,6 @@
   import type {
     ContainerRuntimeKind,
     EgressMode,
-    IsolationPolicy,
     IsolationPosture,
   } from "../isolation/types";
 
@@ -31,7 +29,6 @@
   let loaded = false;
   let lastAuditedRepo: string | null = null;
   let showAuditLog = $state(false);
-  let pendingWeakening: { nextPolicy: IsolationPolicy; reasons: string[] } | null = $state(null);
 
   const view = $derived($isolationStore);
 
@@ -108,32 +105,19 @@
     return probe.available ? `Ready${probe.version ? ` (${probe.version})` : ""}` : probe.detail;
   }
 
-  async function applyPolicyChange(nextPolicy: IsolationPolicy) {
-    const reasons = describePolicyWeakenings(view.savedPolicy, nextPolicy);
-    if (reasons.length > 0) {
-      pendingWeakening = { nextPolicy, reasons };
-      return;
-    }
-    pendingWeakening = null;
-    await saveIsolationPolicy(nextPolicy, false);
-  }
-
+  // A change that weakens isolation is confirmed by a dialog the OS draws from
+  // Rust (`cmd_isolation_set_policy`), not by anything on this page: page
+  // script can reach the command directly, so a confirmation drawn here would
+  // be one it could answer.
   async function selectPosture(next: IsolationPosture) {
-    await applyPolicyChange({ ...view.savedPolicy, posture: next });
+    await saveIsolationPolicy({ ...view.savedPolicy, posture: next });
   }
 
   async function selectEgressMode(next: EgressMode) {
-    await applyPolicyChange({
+    await saveIsolationPolicy({
       ...view.savedPolicy,
       egress: { ...view.savedPolicy.egress, mode: next },
     });
-  }
-
-  async function confirmPolicyWeakening() {
-    if (!pendingWeakening) return;
-    const target = pendingWeakening.nextPolicy;
-    pendingWeakening = null;
-    await saveIsolationPolicy(target, true);
   }
 
   async function updateDomains(raw: string) {
@@ -211,35 +195,6 @@
       onselect={(next) => void selectPosture(next)}
     />
   </div>
-
-  {#if pendingWeakening}
-    <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro flex items-center justify-between gap-2">
-      <span class="text-textMain">
-        Confirm weakening isolation policy:
-        <span class="font-mono">{pendingWeakening.reasons.join("; ")}</span>?
-      </span>
-      <div class="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          onclick={() => void confirmPolicyWeakening()}
-        >
-          Confirm downgrade
-        </button>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
-          onclick={() => {
-            pendingWeakening = null;
-          }}
-        >
-          Cancel
-        </button>
-      </div>
-    </div>
-  {/if}
 
   {#if view.violations.length > 0}
     <div class="rounded border border-warn/35 bg-warn/10 px-2.5 py-2 text-micro text-textMain flex flex-col gap-1">

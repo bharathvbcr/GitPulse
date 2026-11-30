@@ -3,9 +3,6 @@ import { get } from "svelte/store";
 import {
   DEFAULT_ISOLATION_POLICY,
   auditDevcontainer,
-  describePolicyWeakenings,
-  isPolicyWeakening,
-  isPostureDowngrade,
   isolationStore,
   loadEgressAuditLog,
   loadIsolationState,
@@ -123,10 +120,9 @@ describe("isolationStore", () => {
       org_id: "local-org",
     } satisfies EnforcedIsolationPolicy);
 
-    await setIsolationPosture("native", true);
+    await setIsolationPosture("native");
     expect(invokeMock).toHaveBeenCalledWith("cmd_isolation_set_policy", {
       policy: { ...DEFAULT_ISOLATION_POLICY, posture: "native" },
-      confirmDowngrade: true,
     });
     expect(get(isolationStore).savedPolicy.posture).toBe("native");
     expect(get(isolationStore).policy.posture).toBe("container");
@@ -142,15 +138,10 @@ describe("isolationStore", () => {
     await setContainerRuntime("podman");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_isolation_set_policy", {
       policy: { ...DEFAULT_ISOLATION_POLICY, posture: "native", runtime: "podman" },
-      confirmDowngrade: false,
     });
   });
 
-  it("enforces downgrade detection and records IPC errors without corrupting policy (H12)", async () => {
-    expect(isPostureDowngrade("container", "contained")).toBe(true);
-    expect(isPostureDowngrade("contained", "native")).toBe(true);
-    expect(isPostureDowngrade("native", "contained")).toBe(false);
-
+  it("sends no confirmation of its own, and keeps the saved policy when Rust refuses (H12)", async () => {
     const strictBase = {
       ...DEFAULT_ISOLATION_POLICY,
       posture: "container" as const,
@@ -159,24 +150,6 @@ describe("isolationStore", () => {
       deny_write: [".git/hooks"],
       break_glass_devcontainer: false,
     };
-    expect(isPolicyWeakening(strictBase, { ...strictBase, posture: "contained" })).toBe(true);
-    expect(
-      isPolicyWeakening(strictBase, {
-        ...strictBase,
-        egress: { ...strictBase.egress, mode: "allowlist" },
-      }),
-    ).toBe(true);
-    expect(isPolicyWeakening(strictBase, { ...strictBase, deny_read: ["~/.ssh"] })).toBe(true);
-    expect(isPolicyWeakening(strictBase, { ...strictBase, deny_write: [] })).toBe(true);
-    expect(
-      isPolicyWeakening(strictBase, { ...strictBase, break_glass_devcontainer: true }),
-    ).toBe(true);
-    expect(
-      describePolicyWeakenings(strictBase, {
-        ...strictBase,
-        deny_read: ["~/.ssh", "~/.aws", "~/.npmrc"],
-      }),
-    ).toEqual([]);
 
     invokeMock.mockResolvedValueOnce({
       saved_policy: { ...strictBase, egress: { ...strictBase.egress, mode: "open" } },
@@ -184,14 +157,18 @@ describe("isolationStore", () => {
       violations: [],
       trust_level: "none",
     } satisfies EnforcedIsolationPolicy);
-    await setEgressMode("open", true);
+    await setEgressMode("open");
     expect(invokeMock).toHaveBeenCalledWith("cmd_isolation_set_policy", {
       policy: {
         ...DEFAULT_ISOLATION_POLICY,
         egress: { ...DEFAULT_ISOLATION_POLICY.egress, mode: "open" },
       },
-      confirmDowngrade: true,
     });
+    // The page never carries the decision: whether a weakening is allowed is
+    // the native dialog's answer in Rust.
+    for (const [, payload] of invokeMock.mock.calls) {
+      expect(payload ?? {}).not.toHaveProperty("confirmDowngrade");
+    }
 
     invokeMock.mockResolvedValueOnce({
       saved_policy: { ...DEFAULT_ISOLATION_POLICY, posture: "container" },
@@ -202,11 +179,13 @@ describe("isolationStore", () => {
     await saveIsolationPolicy({ ...DEFAULT_ISOLATION_POLICY, posture: "container" });
 
     invokeMock.mockRejectedValueOnce(
-      new Error("downgrade confirmation required to weaken runtime isolation posture"),
+      new Error(
+        "Isolation settings were not changed: weakening them was not confirmed (posture container -> native)",
+      ),
     );
-    const failed = await setIsolationPosture("native", false);
+    const failed = await setIsolationPosture("native");
     expect(failed).toBeNull();
-    expect(get(isolationStore).error).toContain("downgrade confirmation required");
+    expect(get(isolationStore).error).toContain("was not confirmed");
     expect(get(isolationStore).savedPolicy.posture).toBe("container");
 
     invokeMock.mockRejectedValueOnce(new Error("host unreachable"));
