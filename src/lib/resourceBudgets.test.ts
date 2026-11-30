@@ -6,6 +6,8 @@ import {
   applyResourceBudgets,
   bindResourceBudgets,
   COMPACT_BUDGETS,
+  PREWARM_TABS,
+  prewarmTabLimit,
   type ResourceBudgets,
   type ResourceBudgetTargets,
 } from "./resourceBudgets";
@@ -150,5 +152,24 @@ describe("the budgets the page carries are the Rust table's rows", () => {
       expect(c[field], field).toBeLessThan(s[field]);
       expect(s[field], field).toBeLessThan(r[field]);
     }
+  });
+});
+
+describe("prewarmTabLimit", () => {
+  it("warms none on a compact host, one on standard and roomy hosts", () => {
+    expect(prewarmTabLimit({ tier: "compact" }, "normal")).toBe(0);
+    expect(prewarmTabLimit({ tier: "standard" }, "normal")).toBe(1);
+    expect(prewarmTabLimit({ tier: "roomy" }, "normal")).toBe(1);
+    expect(PREWARM_TABS).toEqual({ compact: 0, standard: 1, roomy: 1 });
+  });
+
+  it("warms none before the profile is known, as the compact budgets stand in for it", () => {
+    expect(prewarmTabLimit(null, "normal")).toBe(0);
+  });
+
+  it("warms none under memory pressure, and treats an unavailable sensor as no objection", () => {
+    expect(prewarmTabLimit({ tier: "roomy" }, "warn")).toBe(0);
+    expect(prewarmTabLimit({ tier: "roomy" }, "critical")).toBe(0);
+    expect(prewarmTabLimit({ tier: "roomy" }, "unavailable")).toBe(1);
   });
 });

@@ -181,7 +181,7 @@ describe("TerminalSession PTY contracts", () => {
       source.indexOf("created.onResize("),
       source.indexOf("created.onTitleChange("),
     );
-    expect(onResizeBody).toContain("lifecycle?.resize(rows, cols)");
+    expect(onResizeBody).toContain("lifecycle?.resize(rows, cols, fitCause)");
     expect(source).toContain('resize: (sessionId, rows, cols) => invoke("cmd_terminal_resize"');
   });
 
@@ -434,8 +434,8 @@ describe("TerminalSession GPU wiring", () => {
     );
     const revealStart = source.indexOf("export function reveal()");
     const revealBody = source.slice(revealStart, source.indexOf("\n  }", revealStart));
-    expect(revealBody.indexOf("fitNow();")).toBeGreaterThan(-1);
-    expect(revealBody.indexOf("fitNow();")).toBeLessThan(revealBody.indexOf("fits.settle();"));
+    expect(revealBody.indexOf('fitNow("reveal");')).toBeGreaterThan(-1);
+    expect(revealBody.indexOf('fitNow("reveal");')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, "reveal");'));
     expect(source).toContain("scrollbackSnapshots.capture(");
     expect(source).toContain("scrollbackSnapshots.take(");
   });

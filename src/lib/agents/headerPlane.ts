@@ -60,7 +60,7 @@ export const headerAgentPlane: Readable<HeaderPlane> = readable(EMPTY, (set) => 
 
   const stops = [
     terminalSessions.subscribe((value) => { sessions = value; refresh(); }),
-    sessionActivity.subscribe((value) => { activity = value; refresh(); }),
+    sessionActivity.subscribeStructural((value) => { activity = value; refresh(); }),
     agentDirectories.subscribe((value) => { directories = value; refresh(); }),
     agentPlaneStore.subscribe((value) => { probes = value.probes; refresh(); }),
   ];

@@ -718,3 +718,89 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0].id, "legacy-v4-term");
 }
+
+/// A host that was granted a `Retire` between this app's accept and its hello
+/// answers the hello with a refusal and exits. That is not this app being
+/// refused: the connection waits for the old host to be gone, starts a fresh
+/// one and introduces itself there, and records no trouble on the way.
+#[test]
+fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
+    let dir = tempfile::Builder::new()
+        .prefix("ph")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let socket = dir.path().join(crate::terminal::host::socket_name(PROTOCOL));
+
+    // The dying host: it takes one connection, refuses its hello as a retiring
+    // host does, then lets go of its socket.
+    let dying = UnixListener::bind(&socket).unwrap();
+    let dying_socket = socket.clone();
+    let gone = std::thread::spawn(move || {
+        let (stream, _) = dying.accept().unwrap();
+        let mut input = BufReader::new(stream.try_clone().unwrap());
+        let (header, _) = read_frame(&mut input).unwrap().unwrap();
+        let Envelope { id, request } = decode::<Envelope>(&header).unwrap();
+        assert!(matches!(request, Request::Hello { .. }));
+        let refusal = HostFrame::Reply {
+            id,
+            ok: None,
+            error: Some(crate::terminal::host::server::RETIRING.to_owned()),
+        };
+        write_frame(&mut &stream, &refusal, &[]).unwrap();
+        drop(input);
+        drop(stream);
+        // The name goes before the listener does, as a real host's exit
+        // leaves it: whoever sees the refusal may bind it the moment it is
+        // free.
+        let _ = std::fs::remove_file(&dying_socket);
+        drop(dying);
+    });
+
+    let starts = Arc::new(AtomicUsize::new(0));
+    // The replacement host takes the one connection this app opens to it.
+    let starter = {
+        let starts = starts.clone();
+        move |config: &HostConfig| {
+            starts.fetch_add(1, Ordering::AcqRel);
+            let listener =
+                UnixListener::bind(config.dir.join(crate::terminal::host::socket_name(PROTOCOL)))
+                    .map_err(|e| e.to_string())?;
+            std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let writer: Writer = Arc::new(Mutex::new(stream.try_clone().unwrap()));
+                serve(
+                    PROTOCOL,
+                    stream,
+                    writer,
+                    &AtomicUsize::new(0),
+                    &AtomicBool::new(false),
+                    &AtomicUsize::new(0),
+                    &Mutex::new(Vec::new()),
+                );
+            });
+            Ok(())
+        }
+    };
+    let client = HostClient::for_unit_test_with_shared_state(
+        HostConfig {
+            dir: dir.path().to_path_buf(),
+            binary: None,
+            idle_exit: None,
+            log_dir: None,
+        },
+        Default::default(),
+        Default::default(),
+        starter,
+    );
+    let connected = client.connect();
+    gone.join().unwrap();
+    assert_eq!(connected, Ok(()), "a retiring host's refusal is not fatal");
+    assert_eq!(starts.load(Ordering::Acquire), 1, "one replacement host");
+    assert!(
+        client.trouble().is_empty(),
+        "nothing went wrong that the user should see: {:?}",
+        client.trouble()
+    );
+}

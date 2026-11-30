@@ -333,6 +333,54 @@ export function extractLoopbackServerUrl(chunk: string): string | null {
   }
 }
 
+/**
+ * Cheap byte-level pre-gate for `extractLoopbackServerUrl`: does the chunk
+ * hold a `://` at all? A loopback URL cannot be found without one, and almost
+ * no output has one (0 hits in 40 MiB of recorded agent output), so the
+ * decode, the escape strip and the regex are skipped for nearly every chunk.
+ * An escape sequence that itself splits the `://` is not seen here; the port
+ * radar finds such a server instead.
+ */
+export function chunkMayHoldUrlScheme(bytes: Uint8Array): boolean {
+  const last = bytes.length - 2;
+  let at = bytes.indexOf(0x3a);
+  while (at >= 0 && at < last) {
+    if (bytes[at + 1] === 0x2f && bytes[at + 2] === 0x2f) return true;
+    at = bytes.indexOf(0x3a, at + 1);
+  }
+  return false;
+}
+
+/** Chunks larger than this are never scanned for a URL (bulk output, not a banner). */
+export const SERVER_URL_SCAN_MAX_BYTES = 16_384;
+
+export interface ServerUrlScanGate {
+  /** The host can open a browser session at all. */
+  browserSessions: boolean;
+  /** The pane is on screen; a pane nobody is looking at is not scanned. */
+  onscreen: boolean;
+  /** Already found: nothing more to look for. */
+  devServerUrl: string | null;
+}
+
+/**
+ * Looks for a loopback server URL in one output chunk, or returns null
+ * without decoding it. The decoder is used non-streaming, so skipped chunks
+ * leave no half-decoded sequence behind to be spliced onto a later one (a
+ * multi-byte character cut at the chunk edge becomes U+FFFD, which no URL
+ * contains).
+ */
+export function scanChunkForServerUrl(
+  bytes: Uint8Array,
+  gate: ServerUrlScanGate,
+  decoder: TextDecoder,
+): string | null {
+  if (!gate.browserSessions || !gate.onscreen || gate.devServerUrl) return null;
+  if (bytes.length === 0 || bytes.length > SERVER_URL_SCAN_MAX_BYTES) return null;
+  if (!chunkMayHoldUrlScheme(bytes)) return null;
+  return extractLoopbackServerUrl(decoder.decode(bytes));
+}
+
 interface InternalBlock {
   promptMarker: BufferMarker;
   outputStartMarker: BufferMarker | null;

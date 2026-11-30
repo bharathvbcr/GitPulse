@@ -283,6 +283,42 @@ describe("terminal lifecycle races", () => {
     expect(f.owner.write("should not send")).toBe(false);
     f.owner.dispose(); await flush(); expect(f.transport.kill).not.toHaveBeenCalled();
   });
+  it("marks what a taken-over session printed before this view came as replay, and only that", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    let pending: string | null = "sess-1";
+    const owner = createSessionLifecycle({
+      key: "tab-r", repoPath: "/repo", label: "Shell", registry: createSessionRegistry(), hooks,
+      adopting: () => pending !== null,
+      transport: {
+        spawn: async () => { pending = null; return { id: "native-r", shell: "/bin/sh", cwd: "/repo" }; },
+        write: async () => {}, resize: async () => {}, kill: async () => {}, detach: async () => true,
+      },
+      // The bus holds the ring's bytes and delivers them as the subscription opens.
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; h.onOutput(new TextEncoder().encode("ring")); return () => {}; } },
+    });
+    await owner.start();
+    expect(hooks.output).toHaveBeenCalledTimes(1);
+    expect(hooks.output).toHaveBeenNthCalledWith(1, new TextEncoder().encode("ring"), "native-r", true);
+    handlers!.onOutput(new TextEncoder().encode("fresh"));
+    expect(hooks.output).toHaveBeenNthCalledWith(2, new TextEncoder().encode("fresh"), "native-r");
+    owner.dispose(); await flush();
+  });
+  it("does not call the early output of a new process replay", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    const owner = createSessionLifecycle({
+      key: "tab-n", repoPath: "/repo", label: "Shell", registry: createSessionRegistry(), hooks,
+      transport: { spawn: async () => ({ id: "native-n", shell: "/bin/sh", cwd: "/repo" }), write: async () => {}, resize: async () => {}, kill: async () => {}, detach: async () => true },
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; h.onOutput(new TextEncoder().encode("prompt")); return () => {}; } },
+    });
+    await owner.start();
+    expect(hooks.output).toHaveBeenCalledWith(new TextEncoder().encode("prompt"), "native-n");
+    expect(handlers).not.toBeNull();
+    owner.dispose(); await flush();
+  });
   it("hands the view each message's bytes with the session they belong to", async () => {
     const f = fixture();
     await f.owner.start();
@@ -333,6 +369,33 @@ describe("terminal lifecycle races", () => {
     await f.owner.start(); for (let i = 1; i <= 10000; i++) f.owner.resize(i, i);
     expect(resize).toHaveBeenCalledTimes(1); pending.resolve(); await flush();
     expect(resize).toHaveBeenCalledTimes(2); expect(resize).toHaveBeenLastCalledWith("native-a", 1000, 1000);
+    f.owner.dispose(); await flush();
+  });
+  it("a start that opens the PTY at a grid supersedes a size queued before it had an id", async () => {
+    // A fit queued grid A while no PTY existed; the grid moved to B without a fit and the start
+    // opened the PTY at B. Sending the stale A afterwards left the PTY at A and the emulator at B.
+    let owner: ReturnType<typeof fixture>["owner"] | null = null;
+    const f = fixture({ spawn: async () => { owner?.startedAt(40, 120); return { id: "native-a", shell: "/bin/sh", cwd: "/repo" }; } });
+    owner = f.owner;
+    f.owner.resize(30, 100, "observer");
+    await f.owner.start(); await flush();
+    expect(f.transport.resize).not.toHaveBeenCalled();
+    f.owner.resize(41, 121, "observer"); await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 41, 121);
+    f.owner.dispose(); await flush();
+  });
+  it("a size queued while the start is in flight still reaches the PTY", async () => {
+    const pending = deferred<{ id: string; shell: string; cwd: string }>();
+    let owner: ReturnType<typeof fixture>["owner"] | null = null;
+    const f = fixture({ spawn: () => { owner?.startedAt(40, 120); return pending.promise; } });
+    owner = f.owner;
+    const started = f.owner.start(); await flush();
+    f.owner.resize(50, 130, "observer");
+    pending.resolve({ id: "native-a", shell: "/bin/sh", cwd: "/repo" });
+    await started; await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 50, 130);
     f.owner.dispose(); await flush();
   });
   it("tells the view that typing is queued behind a slow answer, retracts it, and never fails the session", async () => {
