@@ -14311,6 +14311,11 @@ mod tests {
                 "waylode_delete_task",
                 "waylode_merge_tasks",
             ])
+            .chain(
+                super::trust_sweep_tests::REPOSITORY_INDEPENDENT_WRITES
+                    .iter()
+                    .map(|(name, _)| *name),
+            )
             .collect();
         let unprobed: Vec<String> = tools()
             .iter()

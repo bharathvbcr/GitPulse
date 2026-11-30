@@ -159,10 +159,25 @@ const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
         "a stub in this build: it never opens the repository and says the parse frontend is absent",
     ),
     (
+        "waylode_awake_status",
+        "reports the host's Keep Awake session; its repo_path is documented as ignored",
+    ),
+    (
         "waylode_host_load",
         "reports this host's load; nothing about any repository",
     ),
 ];
+
+/// Write tools that act on the host and never on a repository, so there is no
+/// repository for a trust check to refuse. Each is a decision, and each must sit
+/// behind a tool family the person turns on (checked below): without that gate
+/// an agent in an untrusted repository could drive the host with nothing at all
+/// standing in the way.
+pub(super) const REPOSITORY_INDEPENDENT_WRITES: &[(&str, &str)] = &[(
+    "waylode_awake_session",
+    "holds or releases this Mac's Keep Awake session; repo_path is documented as ignored, and the call is \
+     refused until the person enables the `awake` family in tools.json",
+)];
 
 #[test]
 fn every_read_tool_the_control_does_not_refuse_is_declared_repository_independent() {
@@ -212,6 +227,9 @@ fn every_write_tool_is_refused_for_an_inert_repository() {
     let mut admitted = Vec::new();
     for tool in advertised(false) {
         let name = tool["name"].as_str().unwrap().to_owned();
+        if REPOSITORY_INDEPENDENT_WRITES.iter().any(|(n, _)| *n == name) {
+            continue;
+        }
         if !refused(&answer(&tool, inert.path())) {
             admitted.push(name);
         }
@@ -253,6 +271,23 @@ fn the_hand_arguments_and_declared_reads_name_real_tools() {
         assert!(
             names.iter().any(|n| n == name),
             "{name} is no longer advertised"
+        );
+    }
+    let write_names: Vec<String> = advertised(false)
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap().to_owned())
+        .collect();
+    for (name, _) in REPOSITORY_INDEPENDENT_WRITES {
+        assert!(
+            write_names.iter().any(|n| n == name),
+            "{name} is no longer an advertised write tool"
+        );
+        assert!(
+            matches!(
+                crate::tool_config::mcp_tool_gate(name),
+                Some(crate::tool_config::McpGate::Families(_))
+            ),
+            "{name} skips the trust check, so it must sit behind a tool family the person enables"
         );
     }
 }
