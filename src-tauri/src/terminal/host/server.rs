@@ -80,6 +80,32 @@ fn accept_wait(idle_for: Option<Duration>, idle_exit: Duration) -> Duration {
     .max(Duration::from_millis(10))
 }
 
+/// How long the host has been idle, kept from lap to lap of the accept loop.
+#[derive(Default)]
+struct IdleClock {
+    since: Option<Instant>,
+    visits_seen: u64,
+}
+
+impl IdleClock {
+    /// One look. `visits` is `Link::visits`: an app that has connected since
+    /// the last look restarts the clock even if it has already left, because
+    /// the clock counts from its departure, not from before it. Returns how
+    /// long the host has been idle, or `None` while it is not.
+    fn look(&mut self, visits: u64, idle: bool, now: Instant) -> Option<Duration> {
+        if visits != self.visits_seen {
+            self.visits_seen = visits;
+            self.since = None;
+        }
+        self.since = match (idle, self.since) {
+            (false, _) => None,
+            (true, None) => Some(now),
+            (true, since) => since,
+        };
+        self.since.map(|since| now.saturating_duration_since(since))
+    }
+}
+
 /// Why `serve` ended, as the binary's exit code.
 pub mod exit_code {
     pub const IDLE: i32 = 0;
@@ -913,8 +939,10 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
-    let mut idle_since = Some(Instant::now());
-    let mut visits_seen = 0;
+    let mut clock = IdleClock {
+        since: Some(Instant::now()),
+        visits_seen: 0,
+    };
     let code = loop {
         if let Some(wakeups) = &config.wakeups {
             wakeups.fetch_add(1, Ordering::Relaxed);
@@ -923,24 +951,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
         }
-        let visits = host.link.visits.load(Ordering::Acquire);
-        if visits != visits_seen {
-            // An app has been here since the last look, even if it has already
-            // left: the clock counts from its departure, not from before it.
-            visits_seen = visits;
-            idle_since = None;
-        }
         let idle = host.link.is_idle() && host.session_count() == 0;
-        match (idle, idle_since) {
-            (false, _) => idle_since = None,
-            (true, None) => idle_since = Some(Instant::now()),
-            (true, Some(since)) if since.elapsed() >= config.idle_exit => {
-                log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
-                break exit_code::IDLE;
-            }
-            (true, Some(_)) => {}
+        let idle_for = clock.look(host.link.visits.load(Ordering::Acquire), idle, Instant::now());
+        if idle_for.is_some_and(|idle_for| idle_for >= config.idle_exit) {
+            log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
+            break exit_code::IDLE;
         }
-        let wait = accept_wait(idle_since.map(|since| since.elapsed()), config.idle_exit);
+        let wait = accept_wait(idle_for, config.idle_exit);
         let ready = crate::local_socket::wait_readable_or_woken_within(
             listener.as_raw_fd(),
             host.wake.reader_fd(),
@@ -1165,6 +1182,61 @@ mod tests {
         );
     }
 
+    /// The visit counter alone: a visit that began and ended between two looks
+    /// (idle on both) restarts the clock, which nothing else in the loop does
+    /// once the connection's own wakes have been and gone.
+    #[test]
+    fn a_visit_between_two_looks_restarts_the_idle_clock_on_its_own() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut clock = super::IdleClock::default();
+        assert_eq!(clock.look(0, true, start), Some(Duration::ZERO));
+        assert_eq!(
+            clock.look(0, true, start + Duration::from_secs(9)),
+            Some(Duration::from_secs(9)),
+            "no visit: the clock runs"
+        );
+        // Idle again, one visit later: the app came and went unseen.
+        assert_eq!(
+            clock.look(1, true, start + Duration::from_secs(10)),
+            Some(Duration::ZERO),
+            "a visit since the last look did not restart the idle clock"
+        );
+        assert_eq!(clock.look(1, false, start + Duration::from_secs(11)), None);
+    }
+
+    /// The departure wake alone: an app leaving must make the loop look at once
+    /// (`Finish` in `disconnected`). Without it the idle clock starts up to
+    /// `ACTIVE_LOOK` late, which a host with a long idle limit never shows.
+    #[test]
+    fn an_app_leaving_makes_the_accept_loop_look_at_once() {
+        use crate::test_support::env::wait_until;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let laps = Arc::new(AtomicU64::new(0));
+        // Long enough that the loop's own look is ACTIVE_LOOK away.
+        let host = start_host(Duration::from_secs(60), Some(laps.clone()));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut stream);
+        assert!(read_reply(&mut stream).is_some_and(|r| r.get("ok").is_some()));
+        // The laps the connection itself caused have happened by now; the next
+        // timed look is two seconds off.
+        assert!(wait_until(Duration::from_secs(5), || {
+            let before = laps.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(150));
+            laps.load(Ordering::Relaxed) == before
+        }));
+        let before = laps.load(Ordering::Relaxed);
+        drop(stream);
+        assert!(
+            wait_until(super::ACTIVE_LOOK / 2, || {
+                laps.load(Ordering::Relaxed) > before
+            }),
+            "the accept loop did not look when the app left"
+        );
+    }
+
     /// What the wait must keep: an idle host's wait ends when its exit is due,
     /// and one with an app or sessions still looks again soon enough for the
     /// idle clock to start on time.
@@ -1310,14 +1382,15 @@ mod tests {
     /// the moment it is accepted.
     #[test]
     fn a_connection_still_introducing_itself_keeps_the_host_alive_past_its_idle_exit() {
-        use crate::test_support::env::{coverage_relaxed, wait_until};
+        use crate::test_support::env::wait_until;
         use std::sync::mpsc::TryRecvError;
         use std::time::Duration;
-        let idle_exit = Duration::from_millis(500);
+        let idle_exit = Duration::from_millis(300);
         let host = start_host(idle_exit, None);
         let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
-        // Several idle limits pass between the connect and the hello.
-        std::thread::sleep(coverage_relaxed(idle_exit * 4));
+        // Several idle limits pass between the connect and the hello. Not
+        // scaled: it is a delay, and the hello must still beat HELLO_DEADLINE.
+        std::thread::sleep(Duration::from_millis(1500));
         send_hello(&mut stream);
         let reply = read_reply(&mut stream);
         assert_eq!(
