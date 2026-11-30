@@ -150,11 +150,19 @@ four times, after which the saved interval applies; a run that examined
 everything resets this. The check keeps its own admission class: it is never
 promoted to a user action to get past the governor.
 
-### Reclaim scopes (off by default)
+### Reclaim scopes (two on by default, none used before a preview)
 
-Three settings widen what the scheduled cleaner deletes. Each is off by
-default, and no run — scheduled, in-app or manual — uses any of them until a
-person has previewed the current set with **Inspect saved roots**. The preview
+Four settings widen what the scheduled cleaner deletes. Build caches in idle
+linked worktrees (`worktree_caches`) and agent scratch builds
+(`agent_scratch_builds`) are on by default; the per-directory uncommitted-work
+veto and stale-worktree removal are off. On or off, no run — scheduled, in-app,
+manual, headless or steward-driven — uses any of them until a person has
+previewed the current set with **Inspect saved roots**. A new install therefore
+shows the scopes on with the "inspect first" notice, and removes nothing until
+that preview. A state file written before the default changed (policy version 1)
+keeps the scopes it had: a scope field it omitted reads as off, in the saved
+policy and in the recorded preview alike, so an old preview never approves a
+scope it did not show. The preview
 is recorded in `hygiene/state.json` only by that command, never from the saved
 policy, and any change to the set clears it, so turning a scope off and on
 again needs a fresh preview. Changing the roots or the exclusions clears it
@@ -305,13 +313,13 @@ worktrees exceed it. It is never enforced at creation, where measuring it would
 walk every worktree.
 
 New policy fields are written to `state.json` only once they differ from their
-defaults, so a file this build writes with defaults stays readable by an older
-build. Once a scope or the clone budget is changed, an older build refuses the
-file as invalid and stops cleaning until this build is installed again. That
-includes turning on the agent scratch scope (its fields are then written), the
-preview timestamp that scope keeps, and a bring-forward still within its
-3-hour gap (the stamp is dropped afterwards): enabling the new scope makes the
-state unreadable to builds from before it existed.
+defaults. This build writes policy version 2, and an older build (version 1)
+refuses a version 2 file ("newer than this build supports") and stops cleaning
+until this build is installed again: the two scope defaults flipped from off to
+on, and an older reader would otherwise misread what an omitted field means.
+Version 2 reads a version 1 file, pins its omitted scope fields off, and writes
+it back as version 2 on the next save. A scope turned off is written explicitly
+(`false`) so it reads back off.
 
 The newest 20 runs retain exact target paths, before/after logical bytes, skips,
 errors and partial outcomes. An item is journaled before mutation; failed journal
