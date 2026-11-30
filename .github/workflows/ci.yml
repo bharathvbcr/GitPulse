@@ -1069,9 +1069,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          # Ravion keeps this job's disk between runs; keep the restored
-          # ignored files (node_modules, target) instead of git-cleaning them.
-          clean: false
+          # Default clean on purpose: the checks below rely on a missing shard
+          # report being absent, and a kept disk would still hold the last
+          # run's shards/. This job builds nothing, so a cold tree costs nothing.
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
