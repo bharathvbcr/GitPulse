@@ -269,6 +269,7 @@ describe("specification 004", () => {
     expect(ticked.sort()).toEqual([...onMain].sort());
     for (const id of onMain) {
       expect(line(id), id).toMatch(/^- \[x\] \[T-\d+\] \[US\d\] \(on `main` via [0-9a-f]{9}\b/);
+      expect(line(id), id).not.toMatch(/\(blocked:/);
       expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|\(base:|lane `remote|remote\/p\d/);
     }
     // Held, owner-blocked or runner tasks stay open: the runner source is absent on main.
