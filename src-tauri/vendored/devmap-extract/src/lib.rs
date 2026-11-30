@@ -542,6 +542,16 @@ pub fn walk_builder(root: &Path) -> ignore::WalkBuilder {
     builder
 }
 
+/// Like [`walk_builder`], while composing `filter` after the built-in
+/// `.git`-pointer exclude filter so callers can prune subtrees without
+/// replacing `GitfileExcludeFilter`.
+pub fn walk_builder_with_entry_filter<F>(root: &Path, filter: F) -> ignore::WalkBuilder
+where
+    F: Fn(&ignore::DirEntry) -> bool + Send + Sync + 'static,
+{
+    walk_builder_with_filter(root, None, filter)
+}
+
 pub(crate) fn walk_builder_with_filter<F>(
     root: &Path,
     problems: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
@@ -905,6 +915,11 @@ pub fn ignore_rule_files(root: &Path, path: &Path, _is_dir: bool) -> anyhow::Res
     Ok(files)
 }
 
+/// Path to git's configured global excludes file, if any.
+pub fn global_excludes_path() -> Option<PathBuf> {
+    ignore::gitignore::gitconfig_excludes_path()
+}
+
 /// Whether `path` names a rule or boundary file [`walk_builder`]'s walk reads:
 /// a `.gitignore`, `.ignore`, `.git`, `.jj`, `info/exclude`, or the global
 /// excludes file. What the watcher clears its verdict cache on.
@@ -912,7 +927,7 @@ pub fn is_ignore_rule_file(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
         name == ".gitignore" || name == ".ignore" || name == ".git" || name == ".jj"
     }) || path.ends_with("info/exclude")
-        || ignore::gitignore::gitconfig_excludes_path().is_some_and(|global| global == path)
+        || global_excludes_path().is_some_and(|global| global == path)
 }
 
 fn resolve_target_under_root(root: &Path, root_abs: &Path, path: &Path) -> anyhow::Result<PathBuf> {

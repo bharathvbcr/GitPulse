@@ -231,14 +231,30 @@ pub const GO_TYPE_MENTION_REASON: &str =
 /// fact directly so that failure cannot turn a used type into a confident
 /// finding. Same file only: that is the scope the same-file rung is entitled to,
 /// and the one a Go type's unqualified name is exact in.
+///
+/// A type written with a package qualifier (`a other.t`, `var a other.t`) is
+/// another package's `t`: its `Type` reference has a `TypeQualifier` sibling
+/// annotating the same binding in the same scope, and it is no mention of a
+/// same-file `t`.
 fn go_type_mentions(extractions: &[Extraction]) -> HashMap<(&str, &str), HashSet<&str>> {
     let mut mentions: HashMap<(&str, &str), HashSet<&str>> = HashMap::new();
     for ext in extractions {
         if ext.language != "go" {
             continue;
         }
+        let qualified: HashSet<(Option<&str>, &str)> = ext
+            .references
+            .iter()
+            .filter(|r| r.kind == ReferenceKind::TypeQualifier)
+            .filter_map(|r| Some((r.enclosing_symbol.as_deref(), r.assigned_to.as_deref()?)))
+            .collect();
         for reference in &ext.references {
             if reference.kind != ReferenceKind::Type {
+                continue;
+            }
+            if reference.assigned_to.as_deref().is_some_and(|binding| {
+                qualified.contains(&(reference.enclosing_symbol.as_deref(), binding))
+            }) {
                 continue;
             }
             mentions

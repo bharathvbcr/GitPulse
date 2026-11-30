@@ -883,13 +883,41 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// including unmodified local factory spreads. A v101 cache row would keep
 /// stale `Partial` outcomes, missing factory methods, and unstripped Rust
 /// line-continuation literals.
-/// v103 reflects `PathPolicy` discovery changes (tracked directory names such
+///
+/// v103 is the L-Go lane's extraction changes: a same-width repair for Go 1.26
+/// `new(expr)` (tree-sitter-go 0.23 put the enclosing declaration in an ERROR
+/// region), a package-qualified Go embedding carrying its package as
+/// `receiver_expr`, a function-local `var t pkg.T` recorded as a `Type`
+/// reference with a `TypeQualifier` sibling, a route registered with
+/// `http.HandlerFunc(fn)` naming `fn`, and `ExtractedRoute::handler_inline` for
+/// a function-literal handler (a handler named `funcX` is no longer read as a
+/// literal). A v102 row would keep the swallowed Go declarations, bind an
+/// embedded `io.Reader` to an in-repo `Reader`, and miss those references and
+/// route handlers.
+///
+/// The PathPolicy lane's v103 reflects `PathPolicy` discovery changes (tracked directory names such
 /// as `src/build/x.rs` and arbitrary tracked root dot-directories like
 /// `.github/scripts/` are now admitted while untracked policy-excluded trees
 /// are skipped as `ExcludedByPolicy`, plus Owner Decision A2 relative `gitdir:`
 /// `info/exclude` honouring in the shared walk). A v102 generation/cache
 /// predates the policy/ignore corpus boundary and must be rebuilt.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "103";
+///
+/// v104 is both lanes' v103 payloads together, under a number neither stamped
+/// (as v79 was): main's L-Go v103 and the PathPolicy lane's v103 each wrote
+/// rows stamped "103" that lack the other's changes, so neither may be read as
+/// current.
+///
+/// v105 is the TypeScript scope changes the TS checker oracle found on
+/// scholarlm. A module-level read of an import (`export const svc = { f }`,
+/// `register(f)`) is now a reference, where it was dropped as a read of a
+/// shadowing local, and so is one of a name the file also re-exports
+/// (`export { f } from`): an export specifier no longer counts as a local. A call or value use of a `const` destructured from a call
+/// (`const { goBack } = useNav()`) now carries the receiver `useNav()`, unless
+/// a parameter (an untyped JS one included) or another binding shadows it. A
+/// destructured parameter's names (`{ run = spawnSync }`, `{ poll: pollFn }`)
+/// are now parameters. A v104 row would keep the dropped references, the
+/// receiverless hook calls, and parameter calls bound to a project namesake.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "105";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

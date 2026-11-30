@@ -40,6 +40,7 @@ impl Resolver {
 
     pub(super) fn go_files_in_dir(&self, dir: &str) -> Vec<String> {
         let dir = dir.trim_end_matches('/');
+        let dir = if dir.is_empty() { "." } else { dir };
         self.files_by_dir
             .get(dir)
             .map(|files| {
@@ -77,6 +78,8 @@ impl Resolver {
             let replaced = Self::normalize_rel(base, to)?;
             if suffix.is_empty() {
                 replaced
+            } else if replaced.is_empty() {
+                suffix.to_string()
             } else {
                 format!("{replaced}/{suffix}")
             }
@@ -115,9 +118,10 @@ impl Resolver {
         }
         if let Some(module) = best_module {
             let rel = original[module.prefix.len()..].trim_start_matches('/');
+            let module_is_root = module.dir.is_empty() || module.dir == ".";
             let target_dir = if rel.is_empty() {
                 module.dir.clone()
-            } else if module.dir.is_empty() {
+            } else if module_is_root {
                 rel.to_string()
             } else {
                 format!("{}/{}", module.dir, rel)
@@ -733,6 +737,7 @@ impl Resolver {
         extensions: &[&str],
     ) -> Vec<String> {
         let dir = dir.trim_end_matches('/');
+        let dir = if dir.is_empty() { "." } else { dir };
         self.files_by_dir
             .get(dir)
             .map(|files| {

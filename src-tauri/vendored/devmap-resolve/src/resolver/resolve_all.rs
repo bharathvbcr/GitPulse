@@ -1158,6 +1158,8 @@ impl Resolver {
                     // its own initializer.
                     if resolution.is_none() && family == LangFamily::JsTs {
                         if let Some(recv) = call.receiver_expr.as_deref() {
+                            let called = Self::called_receiver(recv);
+                            let recv = called.unwrap_or(recv);
                             let first = recv.split('.').next().unwrap_or(recv);
                             let first_binding = ext.local_binding_at(call.span.start_byte, first);
                             let exact_binding = if first == recv {
@@ -1170,8 +1172,8 @@ impl Resolver {
                                 || call.caller_symbol.as_deref().is_some_and(|scope| {
                                     self.scope_declares_local(&ext.file_path, scope, first)
                                 });
-                            let chained_call =
-                                Self::is_chained_factory_receiver(ext, &call.span, recv);
+                            let chained_call = called.is_some()
+                                || Self::is_chained_factory_receiver(ext, &call.span, recv);
                             let answer = if !shadowed {
                                 let use_at = call
                                     .caller_symbol
@@ -2490,10 +2492,43 @@ impl Resolver {
                         }
                     }
 
-                    // An anonymous handler — an Express arrow function — has no
-                    // name to resolve, so there is nothing to bind and nothing
-                    // to report. Every other route names a handler, and either
-                    // binds it or fails to.
+                    // A function literal written at the registration (Go's
+                    // `mux.HandleFunc("/x", func(w, r) {…})`) has no symbol of
+                    // its own: its body is the enclosing function's code, the
+                    // same folding every call inside it already gets, so that
+                    // function handles the route. Innermost, so a method is
+                    // named rather than the file. One registered outside every
+                    // function has no such owner and binds nothing.
+                    if route.handler_name.is_empty() && route.handler_inline {
+                        let enclosing = ext
+                            .symbols
+                            .iter()
+                            .filter(|s| {
+                                matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                                    && s.span.start_byte <= route.span.start_byte
+                                    && route.span.end_byte <= s.span.end_byte
+                            })
+                            .min_by_key(|s| s.span.end_byte - s.span.start_byte);
+                        if let Some(enclosing) = enclosing {
+                            edges.push(ResolvedEdge::resolved(
+                                ext.file_path.clone(),
+                                ext.file_path.clone(),
+                                route_source,
+                                enclosing.qualified_name.clone(),
+                                EdgeKind::HandlesRoute,
+                                Arc::new(Resolution::SameFile {
+                                    target_symbol: enclosing.name.clone(),
+                                    target_file: ext.file_path.clone(),
+                                }),
+                                Some(route.framework.clone()),
+                            ));
+                        }
+                        continue;
+                    }
+                    // Any other anonymous handler — an Express arrow function —
+                    // has no name to resolve, so there is nothing to bind and
+                    // nothing to report. Every other route names a handler, and
+                    // either binds it or fails to.
                     if route.handler_name.is_empty() {
                         continue;
                     }
