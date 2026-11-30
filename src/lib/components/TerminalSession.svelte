@@ -2184,9 +2184,12 @@
       resultIndex = -1;
       return;
     }
-    // A find moves the view on purpose, from the find bar or the re-run when the tab comes back, both
+    // A find that moves the view does so on purpose, from the find bar or the re-run when the tab comes back, both
     // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
-    revealPin.gesture();
+    // A find that moves nothing (no match, or a match already on screen) is neither, so the pin stays: it is stood
+    // down for the find, which would otherwise be repinned away from its match, and restored if the view did not move.
+    const resumePin = revealPin.suspend();
+    const viewportBefore = term?.buffer.active.viewportY;
     const options = {
       caseSensitive, incremental,
       decorations: {
@@ -2194,25 +2197,33 @@
         activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
       },
     };
+    let found = false;
     suppressSelectToCopy = true;
     try {
-      if (backwards) searchAddon.findPrevious(query, options);
-      else searchAddon.findNext(query, options);
+      found = backwards ? searchAddon.findPrevious(query, options) : searchAddon.findNext(query, options);
     } finally {
       suppressSelectToCopy = false;
     }
-    clearMatchFromFindBar();
+    const cleared = clearMatchFromFindBar();
+    // The view's own scroll can be a smooth one still under way, so its position is not read as the answer: a
+    // match outside the rows shown before the find is a scroll that is coming.
+    const matchRow = found ? term?.getSelectionPosition()?.start.y : undefined;
+    const offscreen = matchRow !== undefined && viewportBefore !== undefined && term !== undefined
+      && (matchRow < viewportBefore || matchRow >= viewportBefore + term.rows);
+    if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
+    else resumePin();
   }
 
   /** The find bar floats over the top rows; scroll a match out from under it. */
-  function clearMatchFromFindBar() {
+  function clearMatchFromFindBar(): boolean {
     const t = term;
-    if (!t || !findOpen || t.rows <= 0) return;
+    if (!t || !findOpen || t.rows <= 0) return false;
     const start = t.getSelectionPosition()?.start;
-    if (!start) return;
+    if (!start) return false;
     const rows = overlayRowsFor(FIND_BAR_COVER_PX, (container?.clientHeight ?? 0) / t.rows);
     const lines = linesToClearOverlay(start.y - t.buffer.active.viewportY, rows, t.buffer.active.viewportY);
     if (lines > 0) t.scrollLines(-lines);
+    return lines > 0;
   }
 
   function handleFindKey(event: KeyboardEvent) {

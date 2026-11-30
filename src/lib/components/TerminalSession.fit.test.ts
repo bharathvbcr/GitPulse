@@ -45,6 +45,13 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
     expect(source).toContain("if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause)");
   });
 
+  it("counts a find as the reader's scroll only when it moved the view", () => {
+    const body = source.slice(source.indexOf("function runFind("), source.indexOf("function clearMatchFromFindBar"));
+    expect(body).toContain("revealPin.suspend()");
+    expect(body).not.toMatch(/^\s*revealPin\.gesture\(\);/m);
+    expect(body).toContain("resumePin()");
+  });
+
   it("has exactly one place that resizes the emulator", () => {
     expect(source.match(/fitAddon\.fit\(\)/g)?.length).toBe(1);
     expect(source.match(/\bterm\.resize\(/g)?.length).toBe(1);
