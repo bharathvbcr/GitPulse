@@ -40,6 +40,7 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
 
   await mkdir(path.join(dir, "src-tauri", "crates", "waylode-protocol"), { recursive: true });
   await mkdir(path.join(dir, "crates", "waylode-worktree"), { recursive: true });
+  await mkdir(path.join(dir, "crates", "waylode-gate-proxy"), { recursive: true });
   await mkdir(path.join(dir, "plugins", "waylode", ".claude-plugin"), { recursive: true });
   await mkdir(path.join(dir, "plugins", "waylode", ".codex-plugin"), { recursive: true });
   await mkdir(path.join(dir, "plugins", "waylode", ".cursor-plugin"), { recursive: true });
@@ -95,6 +96,15 @@ async function scratchRepo(prefix: string, initial = "0.4.0-beta.1") {
     path.join(dir, "crates", "waylode-worktree", "Cargo.lock"),
     `version = 4\n\n[[package]]\nname = "${CRATE_NAME}"\nversion = "${initial}"\n\n[[package]]\nname = "waylode-protocol"\nversion = "0.1.0"\n\n[[package]]\nname = "waylode-worktree"\nversion = "${initial}"\n`,
   );
+  // Its lock never records the app crate, so only its name finds it.
+  await writeFile(
+    path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml"),
+    `[package]\nname = "waylode-gate-proxy"\nversion = "${initial}"\nedition = "2021"\n`,
+  );
+  await writeFile(
+    path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"),
+    `version = 4\n\n[[package]]\nname = "waylode-gate-proxy"\nversion = "${initial}"\n`,
+  );
   for (const rel of [
     "plugins/waylode/plugin.json",
     "plugins/waylode/.claude-plugin/plugin.json",
@@ -148,6 +158,12 @@ describe("bump-release-version", () => {
     expect(tauri.bundle.windows.wix.upgradeCode).toBe("b6ba8858-9476-58c2-a749-8f985b9a9d0a");
     expect(tauri.bundle.targets).toEqual([...BETA_BUNDLE_TARGETS]);
 
+    expect(await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.toml"), "utf8")).toContain(
+      'version = "0.4.0-beta.2"',
+    );
+    expect(await readFile(path.join(dir, "crates", "waylode-gate-proxy", "Cargo.lock"), "utf8")).toContain(
+      'name = "waylode-gate-proxy"\nversion = "0.4.0-beta.2"',
+    );
     expect(runVersionCheck({ sources: defaultSources(dir), tag: "v0.4.0-beta.2" }).ok).toBe(true);
   });
 
