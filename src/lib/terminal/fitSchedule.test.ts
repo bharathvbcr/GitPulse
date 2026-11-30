@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createFitScheduler, FIT_DRAG_SETTLE_MS, FIT_MIN_INTERVAL_MS } from "./fitSchedule";
+import { createFitScheduler, FIT_BURST_QUIET_MS, FIT_DRAG_SETTLE_MS, FIT_MIN_INTERVAL_MS } from "./fitSchedule";
 
 /** A clock, timers and animation frames that only move when the test says so. */
 function rig(minIntervalMs?: number) {
@@ -73,6 +73,77 @@ describe("fit scheduler: layout requests", () => {
     r.scheduler.request();
     r.advance(500);
     r.scheduler.request();
+    expect(r.runs()).toBe(2);
+  });
+});
+
+describe("fit scheduler: observer-driven size changes", () => {
+  it("fits a single discrete change at once", () => {
+    const r = rig();
+    r.scheduler.observed();
+    expect(r.runs()).toBe(1);
+  });
+
+  it("fits at once again after a quiet period", () => {
+    const r = rig();
+    r.scheduler.observed();
+    r.advance(FIT_BURST_QUIET_MS + 1);
+    r.scheduler.observed();
+    expect(r.runs()).toBe(2);
+  });
+
+  it("holds a continuing burst and fits it once after it goes quiet", () => {
+    const r = rig();
+    for (let frame = 0; frame < 50; frame++) { r.scheduler.observed(); r.advance(16); r.paint(); }
+    // The first change fitted; the other 49 were held, not throttled into a run every 32 ms.
+    expect(r.runs()).toBe(1);
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    expect(r.runs()).toBe(2);
+    r.advance(1000);
+    r.paint();
+    expect(r.runs()).toBe(2);
+  });
+
+  it("measures the last size of the burst, not the first", () => {
+    const causes: string[] = [];
+    let time = 0;
+    const timers: Array<{ at: number; run: () => void }> = [];
+    let frame: (() => void) | null = null;
+    const scheduler = createFitScheduler((cause) => causes.push(cause), {
+      now: () => time,
+      setTimer: (run, ms) => { const timer = { at: time + ms, run }; timers.push(timer); return timer; },
+      clearTimer: (handle) => { timers.splice(timers.indexOf(handle as never), 1); },
+      raf: (callback) => { frame = () => callback(time); return 1; },
+      caf: () => { frame = null; },
+    });
+    scheduler.observed(); time += 16; scheduler.observed(); time += 16; scheduler.observed();
+    time += FIT_BURST_QUIET_MS;
+    for (const timer of [...timers]) timer.run();
+    (frame as (() => void) | null)?.();
+    expect(causes).toEqual(["observer", "observer"]);
+  });
+
+  it("leaves a window live-resize hold in charge of the fit", () => {
+    const r = rig();
+    r.scheduler.hold("window-resize", FIT_BURST_QUIET_MS);
+    r.scheduler.observed();
+    r.advance(16);
+    r.scheduler.observed();
+    expect(r.runs()).toBe(0);
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    expect(r.runs()).toBe(1);
+  });
+
+  it("does not let a request elsewhere (spawn, reveal) start a burst", () => {
+    const r = rig();
+    r.scheduler.request("spawn");
+    r.advance(5);
+    r.scheduler.observed();
+    expect(r.runs()).toBe(1);
+    // The throttled run, not a hold: it needs no animation frame.
+    r.advance(FIT_MIN_INTERVAL_MS);
     expect(r.runs()).toBe(2);
   });
 });

@@ -164,7 +164,7 @@
   import { platformChord } from "../ui/platformCopy";
   import { invoke } from "../ipc/invoke";
   import { Terminal as XTerm } from "@xterm/xterm";
-  import { FitAddon } from "@xterm/addon-fit";
+  import { createGridFit, type GridFit } from "../terminal/fitGrid";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -652,7 +652,7 @@
   let stopAgentMeta: (() => void) | null = null;
   /** Frame pacing on request from the program in this terminal (OSC 7700). */
   const frameProbe = createFrameProbe();
-  let fitAddon: FitAddon | null = null;
+  let fitAddon: GridFit | null = null;
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
   let searchKey: string | null = null;
@@ -989,8 +989,7 @@
     // one that is given an ended session's remembered tail.
     created.loadAddon(new Unicode11Addon());
     created.unicode.activeVersion = "11";
-    fitAddon = new FitAddon();
-    created.loadAddon(fitAddon);
+    fitAddon = createGridFit(created);
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -2686,7 +2685,7 @@
         helper.addEventListener("blur", onHelperBlur);
       }
       stopResize = observeResize(host, () => {
-        if (!disposed) refitIfResized();
+        if (!disposed) fits.observed();
       });
       refitIfResized("spawn");
     }
