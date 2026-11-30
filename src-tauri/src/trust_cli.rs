@@ -62,8 +62,47 @@ pub const USAGE: &str = "\
     waylode-mcp trust --revoke <path>   remove every grant for the repository at <path>, and always ask about it
     waylode-mcp trust --revoke --folder <dir>   stop trusting the folder <dir>";
 
-/// Parses the arguments after `trust`.
+/// The forms `trust` takes, as an error message lists them.
+const FORMS: &str = "<path>, --yes <path>, --folder <dir>, --list or --revoke <path>";
+/// The forms an agent may run: the grant forms refuse under an agent marker.
+const AGENT_FORMS: &str = "--list or --revoke <path>";
+/// What an agent is told in place of the grant forms. It names no flag.
+const AGENT_GRANT_NOTE: &str = "Granting trust is the person's step: ask the person who owns \
+this host to run `waylode-mcp trust <path>` in their own terminal. Do not retry.";
+
+/// `trust`'s usage as `agent` should read it: the full text for a person, and
+/// for a process under an agent marker only the forms it may run (the grant
+/// forms refuse there, so listing them, `--yes` above all, would hand the
+/// bypass to the reader the refusal exists for), then [`AGENT_GRANT_NOTE`].
+/// One source: the agent text is the person's list and revoke lines.
+pub fn usage(agent: bool) -> String {
+    if !agent {
+        return USAGE.to_string();
+    }
+    let mut lines: Vec<&str> = USAGE
+        .lines()
+        .filter(|line| line.contains("--list") || line.contains("--revoke"))
+        .collect();
+    lines.push(AGENT_GRANT_NOTE);
+    lines.join("\n")
+}
+
+/// The text printed after a command line `trust` refused to parse, from
+/// `waylode-mcp`: the message, then [`usage`] for this reader.
+pub fn usage_failure(message: &str, agent: bool) -> String {
+    format!("waylode-mcp: {message}\n{}", usage(agent))
+}
+
+/// Parses the arguments after `trust`, as a person reads its errors.
 pub fn parse(args: &[String]) -> Result<TrustCommand, String> {
+    parse_for(args, false)
+}
+
+/// Parses the arguments after `trust`. An `agent` reader's errors list only the
+/// forms it may run; the same arguments parse the same either way, so the
+/// grant forms still reach the gate and its refusal.
+pub fn parse_for(args: &[String], agent: bool) -> Result<TrustCommand, String> {
+    let forms = if agent { AGENT_FORMS } else { FORMS };
     let (mut yes, mut folder, mut list, mut revoke) = (false, false, false, false);
     let mut path: Option<String> = None;
     for arg in args {
@@ -73,9 +112,7 @@ pub fn parse(args: &[String]) -> Result<TrustCommand, String> {
             "--list" => list = true,
             "--revoke" => revoke = true,
             flag if flag.starts_with('-') => {
-                return Err(format!(
-                    "`trust` does not take {flag:?}; it takes <path>, --yes <path>, --folder <dir>, --list or --revoke <path>"
-                ))
+                return Err(format!("`trust` does not take {flag:?}; it takes {forms}"))
             }
             other => {
                 if path.replace(other.to_string()).is_some() {
@@ -95,15 +132,21 @@ pub fn parse(args: &[String]) -> Result<TrustCommand, String> {
             TrustCommand::Revoke { path }
         }),
         (false, false, Some(path)) => Ok(if folder {
-            TrustCommand::GrantFolder { path, scripted: yes }
+            TrustCommand::GrantFolder {
+                path,
+                scripted: yes,
+            }
         } else {
-            TrustCommand::Grant { path, scripted: yes }
+            TrustCommand::Grant {
+                path,
+                scripted: yes,
+            }
         }),
-        (false, false, None) => {
-            Err("`trust` needs a repository path, --folder <dir>, --list, or --revoke <path>".into())
-        }
+        (false, false, None) => Err(
+            "`trust` needs a repository path, --folder <dir>, --list, or --revoke <path>".into(),
+        ),
         _ => Err(format!(
-            "`trust` does not take {:?}; it takes <path>, --yes <path>, --folder <dir>, --list or --revoke <path>",
+            "`trust` does not take {:?}; it takes {forms}",
             args.join(" ")
         )),
     }
@@ -648,6 +691,48 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// The usage and the parse errors an agent reads name no flag that skips the
+    /// terminal, while a person reads every form; the parse is the same.
+    #[test]
+    fn an_agent_reads_no_form_that_skips_the_terminal() {
+        let args = |list: &[&str]| list.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+        let person = usage(false);
+        assert_eq!(person, USAGE);
+        assert!(person.contains("--yes <path>") && person.contains("--yes --folder <dir>"));
+        let agent = usage(true);
+        assert!(!agent.contains("--yes"), "{agent}");
+        assert!(
+            agent.contains("--list") && agent.contains("--revoke <path>"),
+            "{agent}"
+        );
+        assert!(agent.contains("the person's step"), "{agent}");
+        for bad in [
+            &[][..],
+            &["--nope"][..],
+            &["/a", "/b"][..],
+            &["--list", "/r"][..],
+        ] {
+            let message = parse_for(&args(bad), true).unwrap_err();
+            assert!(!message.contains("--yes"), "{bad:?}: {message}");
+            assert!(!usage_failure(&message, true).contains("--yes"), "{bad:?}");
+            assert!(
+                parse_for(&args(bad), false).is_err(),
+                "{bad:?}: the same input is refused for a person"
+            );
+        }
+        assert!(parse_for(&args(&["--nope"]), false)
+            .unwrap_err()
+            .contains("--yes <path>"));
+        // The grant forms still parse for an agent, so the gate refuses them.
+        assert_eq!(
+            parse_for(&args(&["--yes", "/r"]), true),
+            Ok(TrustCommand::Grant {
+                path: "/r".into(),
+                scripted: true
+            })
+        );
     }
 
     #[test]
