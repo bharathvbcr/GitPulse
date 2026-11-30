@@ -3695,10 +3695,10 @@ impl Drop for SplitGridClaim<'_> {
 
 /// The grid an orchestrated child is spawned at, and the report entry it took.
 /// A caller's explicit size wins. A child that will be split beside its calling
-/// session starts at the first grid the view reported for its pane, and takes
-/// that entry (so the next split child starts at the next pane's grid, and one
-/// the report no longer covers starts at its parent's, not at a pane that is
-/// already taken); every other child starts at the size its calling session's
+/// session starts at the grid of the latest report's entry after the split
+/// children that report does not yet count (so the next split child starts at
+/// the next pane's grid, and one past the reported list starts at its
+/// parent's, not at a pane that is already taken); every other child starts at the size its calling session's
 /// pane has now, the same panel at the same size. Every split child gets a
 /// claim, with an entry or not: it takes a pane in the view either way. The
 /// claim gives its place up unless spent (see `SplitGridClaim`).

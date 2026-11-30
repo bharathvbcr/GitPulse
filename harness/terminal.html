@@ -4199,7 +4199,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("once the layout changes, the refused session is reported and the backend knows it", () => parentCalls().some((c) => c.known && c.grids?.length > 0), () => JSON.stringify(parentCalls().slice(0, 8)));
           check("the shown session tells the backend the grid its next split child will have", () => splitHints.get(PARENT) && splitHints.get(PARENT).rows > 1 && splitHints.get(PARENT).cols > 1, () => JSON.stringify({ hints: [...splitHints], parentAttaches: attachOf(PARENT), errors: report.errors.slice(-3) }));
           const seenHints = [];
-          /** The backend spawns a split child at the first grid reported for its parent, else at the parent's. */
+          /** The backend spawns a split child at the reported entry after the children the report does not count, else at the parent's. */
           const spawnChild = (n) => {
             const child = `warm-adopt-child-${n}`;
             const { grid: hint, seq } = takeSplitHint(PARENT);
