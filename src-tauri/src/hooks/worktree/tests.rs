@@ -1148,9 +1148,13 @@ fn the_untrusted_note_says_how_to_trust_in_this_build() {
     let headless = untrusted_note(true, root);
     assert!(headless.contains("is not trusted in Waylode"), "{headless}");
     assert!(
-        headless.contains("Run `waylode-mcp trust /srv/checkout` yourself"),
+        headless.contains(
+            "The person who owns this host can run `waylode-mcp trust /srv/checkout` in their \
+             own terminal (an agent must not run it)"
+        ),
         "{headless}"
     );
+    assert!(!headless.contains("yourself") && !headless.contains("--yes"), "{headless}");
     assert!(!headless.contains("GitPulse"), "{headless}");
     let desktop = untrusted_note(false, root);
     assert!(

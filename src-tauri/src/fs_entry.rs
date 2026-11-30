@@ -324,6 +324,38 @@ fn held_by_a_trusted_owner(metadata: &std::fs::Metadata) -> bool {
     owner == unsafe { libc::geteuid() } || owner == 0
 }
 
+/// Whether nobody but this user can write `entry`: no other-write bit, and a
+/// group-write bit only when the entry's group is a proven user-private group
+/// ([`private_group`], the T-57 rule). Owner is the caller's question. One
+/// predicate for every "is this ours alone" decision (inert admission, trusted
+/// folders, the holder test below), so they cannot drift apart.
+#[cfg(unix)]
+pub(crate) fn writable_by_this_user_only(entry: &std::fs::Metadata) -> bool {
+    writable_by_this_user_only_with(entry, private_group::is_private)
+}
+
+/// Whether `gid` is a group only this user can be in (the T-57 verdict), for
+/// callers outside this module that state the group question themselves.
+#[cfg(unix)]
+pub(crate) fn user_private_group(gid: u32) -> bool {
+    private_group::is_private(gid)
+}
+
+/// [`writable_by_this_user_only`] with the group verdict supplied, so a test can
+/// state a group on a host whose groups cannot be arranged.
+#[cfg(unix)]
+pub(crate) fn writable_by_this_user_only_with(
+    entry: &std::fs::Metadata,
+    group_holds_only_this_user: impl FnOnce(u32) -> bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match entry.mode() & 0o022 {
+        0 => true,
+        0o020 => group_holds_only_this_user(entry.gid()),
+        _ => false,
+    }
+}
+
 /// Is `entry` beyond the reach of every principal but this user and root?
 ///
 /// Answers the question the name asks, in the direction the name asks it:
@@ -356,10 +388,8 @@ fn holder_keeps_entry_private_with(
     if !held_by_a_trusted_owner(holder) {
         return false;
     }
-    match holder.mode() & 0o022 {
-        0 => return true,
-        0o020 if group_holds_only_this_user(holder.gid()) => return true,
-        _ => {}
+    if writable_by_this_user_only_with(holder, group_holds_only_this_user) {
+        return true;
     }
     holder.mode() & 0o1000 != 0 && held_by_a_trusted_owner(entry)
 }

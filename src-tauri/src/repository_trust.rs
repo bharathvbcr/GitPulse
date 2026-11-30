@@ -69,7 +69,7 @@ pub mod always_ask;
 pub mod folder;
 mod inert;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod admission_tests;
 
 pub const REQUIRED: &str = "REPOSITORY_TRUST_REQUIRED";
@@ -212,16 +212,31 @@ struct Grant {
     /// deny unknown fields. That is why [`GRANT_VERSION`] did not move.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     granted_by: Option<GrantSource>,
+    /// When the record was written, in seconds since the Unix epoch. Optional
+    /// for the same reason as `granted_by`: a record without it still parses
+    /// and still authorizes, so [`GRANT_VERSION`] did not move. It is a label
+    /// for a person reading `--list`, never an input to whether a grant admits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    granted_at: Option<u64>,
 }
 
 const GRANT_VERSION: u32 = 2;
 
+/// Now, in seconds since the Unix epoch, for the label on a new record. A clock
+/// set before 1970 reads as 0 rather than failing a grant over a label.
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 /// Which surface recorded a grant. A label for the person reading
 /// `waylode-mcp trust --list`, never an input to whether a grant admits.
 ///
-/// `CliScripted` is `--yes`: no terminal and no agent check ran, so a process
-/// on the host could have written it as easily as a person could. The label
-/// says how the grant was made, not who made it.
+/// `CliScripted` is `--yes`: no terminal confirmed it. It is refused under any
+/// agent marker, but a marker is an environment variable, so a process that
+/// does not carry one could have written it as easily as a person could. The
+/// label says how the grant was made, not who made it.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantSource {
@@ -231,6 +246,11 @@ pub enum GrantSource {
     Cli,
     /// `waylode-mcp trust --yes <path>`.
     CliScripted,
+    /// A label a newer build wrote that this build does not know. The record
+    /// still authorizes (the label is never an input to admission) and still
+    /// lists; a reader is told the surface is not one it recognises.
+    #[serde(other)]
+    Unknown,
 }
 
 impl GrantSource {
@@ -239,6 +259,7 @@ impl GrantSource {
             GrantSource::Desktop => "desktop",
             GrantSource::Cli => "cli",
             GrantSource::CliScripted => "cli_scripted",
+            GrantSource::Unknown => "unknown",
         }
     }
 }
@@ -595,6 +616,12 @@ fn legacy_record(root: &Path, checkout: &Path) -> PathBuf {
     ))
 }
 
+/// The hermetic store a test process shares, for tests in other modules.
+#[cfg(test)]
+pub(crate) fn persistent_root_for_test() -> PathBuf {
+    persistent_root().expect("the hermetic store")
+}
+
 /// Reads a stored record, refusing anything that is not a plain regular file.
 fn stored<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, CommandError> {
     match fs::symlink_metadata(path) {
@@ -876,7 +903,28 @@ fn resolve_in(
         always_ask: false,
         not_inert: None,
     };
-    let granted = read_grant_with_fallback(root, legacy, current)?;
+    let granted = match read_grant_with_fallback(root, legacy, current) {
+        Ok(granted) => granted,
+        // A record that is there and cannot be read is not "no record": reading
+        // it again fails the same way, so propagating the error would leave the
+        // repository neither grantable (the inspect that precedes a grant is
+        // this very call) nor revocable, with no prompt to fix it. It asks
+        // instead, and nothing below it (a folder, the inert test, a legacy
+        // record) may answer for a record that could not be read. A new grant
+        // replaces the unreadable file.
+        Err(error) => {
+            log::warn!(
+                target: "trust",
+                "a repository trust record could not be read, so this repository asks: {}",
+                error.message()
+            );
+            return Ok(Resolution {
+                scope: TrustScope::None,
+                always_ask: true,
+                not_inert: None,
+            });
+        }
+    };
     if granted.runs_code() {
         return Ok(done(granted));
     }
@@ -893,14 +941,33 @@ fn resolve_in(
     if folder::covering(root, current)?.is_some() {
         return Ok(done(TrustScope::Folder));
     }
-    match inert::assess(&current.common_dir.path) {
+    match inert::assess_repository(
+        &current.common_dir.path,
+        &current.git_dir.path,
+        &current.checkout.path,
+    ) {
         Ok(()) => Ok(done(TrustScope::Inert)),
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
-            not_inert: Some(reason.0),
+            not_inert: Some(display_reason(&reason.0)),
         }),
     }
+}
+
+/// A reason a repository is not inert, made safe to show a person. It can quote
+/// a file name from inside the repository (`hooks/<name>`), and a name is
+/// whatever the repository's author made it: an escape sequence or a line break
+/// in one would repaint a terminal or forge a line of a log. Control characters
+/// are dropped and the length is bounded.
+pub(crate) fn display_reason(reason: &str) -> String {
+    const MAX_CHARS: usize = 200;
+    let mut shown: String = reason.chars().filter(|c| !c.is_control()).collect();
+    if shown.chars().count() > MAX_CHARS {
+        shown = shown.chars().take(MAX_CHARS).collect();
+        shown.push('…');
+    }
+    shown
 }
 
 /// What the trust store under `root` says about `repo_path`, read only. A
@@ -916,21 +983,57 @@ pub(crate) fn trusted_by_store_at(root: &Path, repo_path: &str) -> Result<bool, 
 /// (and, outside `#[cfg(test)]`, in-process session) repository trust grants,
 /// verified against live directory identity and birth time without spawning Git.
 pub(crate) fn approved_checkouts() -> Vec<PathBuf> {
-    let Ok(root) = persistent_root() else {
+    let Ok((effective, _)) = effective_read_root() else {
         return Vec::new();
     };
-    let effective = if root.exists() {
-        root
-    } else if let Some(legacy) = legacy_persistent_root().filter(|p| p.is_dir()) {
-        legacy
-    } else {
-        root
-    };
-    approved_checkouts_in(&effective, cfg!(not(test)))
+    let report = approved_checkouts_report_in(&effective, cfg!(not(test)));
+    if report.more || report.store_truncated || report.folders_not_enumerated > 0 {
+        // A list cut at its bound must not read as the whole set: the callers
+        // go on to act on what they were given (cleanup candidates), and what
+        // they were not given is not "clean".
+        log::warn!(
+            target: "trust",
+            "approved repositories are a partial list: {}{}{}",
+            if report.more { "more than 64 verifiable approvals exist, the rest were not examined; " } else { "" },
+            if report.store_truncated { "the store has more records than were read; " } else { "" },
+            if report.folders_not_enumerated > 0 {
+                format!(
+                    "{} trusted folder(s) are not enumerated, so repositories they cover are not listed",
+                    report.folders_not_enumerated
+                )
+            } else {
+                String::new()
+            }
+        );
+    }
+    report.checkouts
 }
 
+/// What an enumeration of approved checkouts found and what it did not look at.
+#[derive(Debug, Default)]
+pub(crate) struct ApprovedCheckouts {
+    pub(crate) checkouts: Vec<PathBuf>,
+    /// More verifiable approvals existed than the bound allows.
+    pub(crate) more: bool,
+    /// The store has more entries than were read.
+    pub(crate) store_truncated: bool,
+    /// Trusted folders in the store. A folder covers repositories without a
+    /// record of their own, and enumerating those would be a walk of the folder,
+    /// which this deliberately does not do.
+    pub(crate) folders_not_enumerated: u32,
+}
+
+#[cfg(test)]
 pub(crate) fn approved_checkouts_in(root: &Path, include_sessions: bool) -> Vec<PathBuf> {
+    approved_checkouts_report_in(root, include_sessions).checkouts
+}
+
+pub(crate) fn approved_checkouts_report_in(
+    root: &Path,
+    include_sessions: bool,
+) -> ApprovedCheckouts {
     const MAX_APPROVED_CHECKOUTS: usize = 64;
+    let mut report = ApprovedCheckouts::default();
     fn push_grant(raw_candidates: &mut std::collections::BTreeSet<PathBuf>, grant: &Grant) {
         if grant.version == GRANT_VERSION {
             raw_candidates.insert(grant.approved.path.clone());
@@ -952,11 +1055,19 @@ pub(crate) fn approved_checkouts_in(root: &Path, include_sessions: bool) -> Vec<
     }
 
     if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.take(MAX_MIGRATION_ENTRIES).flatten() {
+        for (examined, entry) in entries.flatten().enumerate() {
+            if examined >= MAX_MIGRATION_ENTRIES {
+                report.store_truncated = true;
+                break;
+            }
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if folder::is_record(name) {
+                report.folders_not_enumerated += 1;
+                continue;
+            }
             if name.starts_with('.') || !name.ends_with(".json") {
                 continue;
             }
@@ -976,6 +1087,7 @@ pub(crate) fn approved_checkouts_in(root: &Path, include_sessions: bool) -> Vec<
     let mut seen_common = std::collections::BTreeSet::new();
     for cand in raw_candidates {
         if verified.len() >= MAX_APPROVED_CHECKOUTS {
+            report.more = true;
             break;
         }
         let Some(cand_str) = cand.to_str() else {
@@ -1000,7 +1112,8 @@ pub(crate) fn approved_checkouts_in(root: &Path, include_sessions: bool) -> Vec<
             verified.push(current.checkout.path);
         }
     }
-    verified
+    report.checkouts = verified;
+    report
 }
 
 /// Pure lexical classification of `path` against `$HOME/Desktop`,
@@ -1192,12 +1305,24 @@ pub(crate) fn trust_command(checkout: &Path) -> String {
     )
 }
 
+/// The command that trusts a whole folder on a headless host, quoted like
+/// [`trust_command`].
+pub(crate) fn folder_trust_command(folder: &Path) -> String {
+    format!(
+        "`waylode-mcp trust --folder {}`",
+        crate::harness::policy::shell_quote(&folder.display().to_string())
+    )
+}
+
 /// How a person trusts `checkout` in this build, as the start of a sentence:
-/// the app on a desktop build, [`trust_command`] on a headless one.
+/// the app on a desktop build, [`trust_command`] on a headless one. Third
+/// person on purpose: this text reaches an agent through an MCP error or a hook
+/// note, and what it must say to the agent is that this is not its step.
 pub(crate) fn how_to_trust(headless: bool, checkout: &Path) -> String {
     if headless {
         format!(
-            "Run {} yourself, in a terminal on this host,",
+            "The person who owns this host can run {} in their own terminal (an agent must \
+             not run it)",
             trust_command(checkout)
         )
     } else {
@@ -1215,7 +1340,16 @@ pub(crate) const HEADLESS: bool = cfg!(not(feature = "gui"));
 ///
 /// `predates` says the repository's main checkout carries a pre-worktree
 /// approval; it is only consulted for a linked worktree.
-fn refusal_text(headless: bool, current: &Identity, predates: bool) -> String {
+///
+/// `parent` is the folder above the repository when a person could be offered to
+/// trust that instead ([`folder::parent_offer`]); only the headless text names
+/// it, because the desktop offers it as a second choice in its own prompt.
+fn refusal_text(
+    headless: bool,
+    current: &Identity,
+    predates: bool,
+    parent: Option<&Path>,
+) -> String {
     // Name the repository too when this is a linked worktree. One approval
     // covers the family, and the checkout a user can actually reach for is
     // more often the one the repository lives in than an agent's scratch
@@ -1224,8 +1358,9 @@ fn refusal_text(headless: bool, current: &Identity, predates: bool) -> String {
     // it.
     let mut refusal = if headless {
         format!(
-            "{REQUIRED}: Run {} yourself, in a terminal on this host, to \
-             trust it before running repository commands. There is no Waylode app here to open.",
+            "{REQUIRED}: Repository commands cannot run here until the person who owns this \
+             host trusts it: they run {} in their own terminal. An agent must not run it. \
+             There is no Waylode app here to open.",
             trust_command(&current.checkout.path)
         )
     } else {
@@ -1234,6 +1369,13 @@ fn refusal_text(headless: bool, current: &Identity, predates: bool) -> String {
             current.checkout.path.display()
         )
     };
+    if let Some(parent) = parent.filter(|_| headless) {
+        refusal.push_str(&format!(
+            " To cover every repository in {} at once, they can run {} instead.",
+            parent.display(),
+            folder_trust_command(parent)
+        ));
+    }
     if current.git_dir != current.common_dir {
         refusal.push_str(&format!(
             " This is a linked worktree: approving any working tree of the repository at {} covers all of them.",
@@ -1286,6 +1428,21 @@ fn require_identified(repo: &Path, inert_enough: bool) -> Result<Identity, Comma
     require_identified_with(repo, &|_| inert_enough)
 }
 
+/// The parent folder a headless refusal offers to trust, if any. Never offered
+/// where a person's always-ask is recorded: a folder grant does not end an
+/// always-ask, so the hint would send them to a command that changes nothing.
+fn folder_offer(
+    headless: bool,
+    always_ask: bool,
+    offer: &dyn Fn() -> Option<PathBuf>,
+) -> Option<PathBuf> {
+    if headless && !always_ask {
+        offer()
+    } else {
+        None
+    }
+}
+
 /// [`require_identified`], with the inert question put per repository: a person's
 /// approval always satisfies it, and an inert repository does where
 /// `inert_enough` says what is being run is covered. It is asked only for an
@@ -1302,7 +1459,10 @@ fn require_identified_with(
         return Ok(current);
     }
     let predates = current.git_dir != current.common_dir && predates_worktree_coverage(&current);
-    let mut refusal = refusal_text(cfg!(not(feature = "gui")), &current, predates);
+    let parent = folder_offer(HEADLESS, resolution.always_ask, &|| {
+        folder::parent_offer(&current.common_dir.path)
+    });
+    let mut refusal = refusal_text(HEADLESS, &current, predates, parent.as_deref());
     if resolution.scope == TrustScope::Inert {
         // Not a contradiction to be left for the reader to resolve: Git and the
         // read tools work here already, and this is the thing that does not.
@@ -1337,15 +1497,8 @@ fn require_identified_with(
 /// is then put through the same identity and membership proofs as any other
 /// checkout rather than trusted for its shape.
 fn predates_worktree_coverage(current: &Identity) -> bool {
-    let Ok(primary) = persistent_root() else {
+    let Ok((effective, _)) = effective_read_root() else {
         return false;
-    };
-    let effective = if primary.exists() {
-        primary
-    } else if let Some(legacy) = legacy_persistent_root().filter(|p| p.is_dir()) {
-        legacy
-    } else {
-        primary
     };
     approval_predates_worktree_coverage(&effective, current)
 }
@@ -1644,8 +1797,10 @@ fn grant_as(
         repository: current.common_dir,
         approved: current.checkout,
         granted_by: Some(source),
+        granted_at: Some(now_secs()),
     };
-    if remember {
+    let (source_label, repository_path) = (source.as_str(), granted.repository.path.clone());
+    let result = if remember {
         save_grant_with_fallback(
             &persistent_root()?,
             legacy_persistent_root().as_deref(),
@@ -1656,7 +1811,16 @@ fn grant_as(
             .lock()
             .map_err(|_| "Repository trust state is unavailable")?;
         admit_session_grant(&mut grants, granted)
+    };
+    if result.is_ok() {
+        // After the write, so a grant that did not land is not logged as one.
+        log::info!(
+            target: "trust",
+            "repository trust granted: source={source_label} remembered={remember} repository={}",
+            repository_path.display()
+        );
     }
+    result
 }
 
 /// Records a session grant, within [`MAX_SESSION_GRANTS`].
@@ -1723,6 +1887,9 @@ pub struct GrantListing {
     /// Who recorded it. A record without the field, and every pre-repository
     /// record, was written by the desktop, so it reads as `Desktop`.
     pub granted_by: GrantSource,
+    /// When it was recorded, in Unix seconds. `None` for a record written
+    /// before the field existed.
+    pub granted_at: Option<u64>,
     /// Whether the directories on disk are still the ones the record names. A
     /// record that is not is history: it authorizes nothing.
     pub live: bool,
@@ -1755,12 +1922,40 @@ pub struct GrantList {
     /// How many of [`Self::unreadable`] are trusted-folder records, for a
     /// listing that shows folders alone.
     pub unreadable_folders: u32,
+    /// The records came from the pre-rename store, which is read only while the
+    /// current one does not exist. Say so, so a list is not taken for the
+    /// current store's.
+    pub from_legacy_store: bool,
+}
+
+/// The store a read looks at: the current one, or the pre-rename one while the
+/// current does not exist yet. The one answer every reader shares, so a list, a
+/// checkout enumeration and a wording check cannot each look somewhere else.
+pub(crate) fn effective_read_root() -> Result<(PathBuf, bool), CommandError> {
+    Ok(effective_root_of(
+        persistent_root()?,
+        legacy_persistent_root(),
+    ))
+}
+
+/// [`effective_read_root`] over stated stores. `true` when it is the legacy one.
+fn effective_root_of(primary: PathBuf, legacy: Option<PathBuf>) -> (PathBuf, bool) {
+    if primary.exists() {
+        return (primary, false);
+    }
+    match legacy.filter(|path| *path != primary && path.is_dir()) {
+        Some(legacy) => (legacy, true),
+        None => (primary, false),
+    }
 }
 
 /// Lists the persisted approvals. Read only: it takes no lock and writes
 /// nothing, and session grants (this process's own memory) are not in it.
 pub fn list_grants() -> Result<GrantList, CommandError> {
-    list_grants_in(&persistent_root()?)
+    let (root, legacy) = effective_read_root()?;
+    let mut list = list_grants_in(&root)?;
+    list.from_legacy_store = legacy;
+    Ok(list)
 }
 
 fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
@@ -1809,6 +2004,7 @@ fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
                         repository: grant.repository.path,
                         approved: grant.approved.path,
                         granted_by: grant.granted_by.unwrap_or(GrantSource::Desktop),
+                        granted_at: grant.granted_at,
                         live,
                     }
                 }
@@ -1829,6 +2025,7 @@ fn list_grants_in(root: &Path) -> Result<GrantList, CommandError> {
                         repository: saved.common_dir.path,
                         approved: saved.checkout.path,
                         granted_by: GrantSource::Desktop,
+                        granted_at: None,
                         live,
                     }
                 }
@@ -2201,7 +2398,42 @@ fn revoke_at(root: &Path, repo_path: &str) -> Result<(), CommandError> {
         .retain(|key, grant| {
             Some(key.as_path()) != repository.as_deref() && grant.approved.path != repo
         });
-    with_store_lock(root, || forget_records(root, repository.as_deref(), &repo))
+    with_store_lock(root, || {
+        forget_records(root, repository.as_deref(), &repo)?;
+        forget_unreadable_named(root, repository.as_deref(), &repo)
+    })?;
+    log::info!(
+        target: "trust",
+        "repository trust revoked (now always asks): repository={}",
+        repository.as_deref().unwrap_or(&repo).display()
+    );
+    Ok(())
+}
+
+/// Removes a record that is at one of the exact names this repository's or
+/// checkout's record would have, and cannot be read. [`forget_records`] has to
+/// leave an unreadable file alone because it cannot tell whose it is, but a file
+/// at a name derived from this path is this path's: leaving it would keep the
+/// repository wedged on a record nothing can parse (see `resolve_in`).
+fn forget_unreadable_named(
+    root: &Path,
+    repository: Option<&Path>,
+    checkout: &Path,
+) -> Result<(), CommandError> {
+    let mut names = legacy_records(root, checkout);
+    if let Some(repository) = repository {
+        names.extend(repository_records(root, repository));
+    }
+    for path in names {
+        if stored::<serde_json::Value>(&path).is_err() {
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Cannot revoke repository trust: {error}").into()),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Deletes every stored approval that names this repository or this checkout.
@@ -2539,6 +2771,7 @@ mod tests {
             repository: repository.clone(),
             approved: repository,
             granted_by: None,
+            granted_at: None,
         }
     }
 
@@ -2670,7 +2903,7 @@ mod tests {
         let current = identity(repo.path().to_str().unwrap()).unwrap();
         let path = current.checkout.path.display().to_string();
 
-        let headless = refusal_text(true, &current, false);
+        let headless = refusal_text(true, &current, false, None);
         assert!(headless.starts_with(REQUIRED), "{headless}");
         assert!(
             headless.contains(&format!("`waylode-mcp trust {path}`")),
@@ -2678,20 +2911,44 @@ mod tests {
         );
         assert!(headless.contains("terminal"), "{headless}");
         assert!(!headless.contains("in Waylode"), "{headless}");
+        // Addressed to whoever reads the error, which is an agent: it says this
+        // is the host owner's step and never hands over the bypass.
+        assert!(headless.contains("An agent must not run it"), "{headless}");
+        assert!(
+            !headless.contains("yourself") && !headless.contains("--yes"),
+            "{headless}"
+        );
+        assert!(
+            !headless.contains("--folder"),
+            "no parent offered: {headless}"
+        );
+        let offered = refusal_text(true, &current, false, Some(Path::new("/srv/code")));
+        assert!(
+            offered.contains("`waylode-mcp trust --folder /srv/code`"),
+            "{offered}"
+        );
+        assert!(!offered.contains("--yes"), "{offered}");
+        let desktop_with_parent =
+            refusal_text(false, &current, false, Some(Path::new("/srv/code")));
+        assert!(
+            !desktop_with_parent.contains("--folder"),
+            "the desktop offers it in its own prompt: {desktop_with_parent}"
+        );
         assert!(refused(&headless), "callers match on the marker");
 
         assert_eq!(
-            refusal_text(false, &current, false),
+            refusal_text(false, &current, false, None),
             format!(
                 "{REQUIRED}: Open {path} in Waylode and trust it before running repository commands."
             )
         );
-        // This build is the one it says it is.
+        // This build is the one it says it is: stated per build as literals, not
+        // by recomputing the production expression (which could never differ).
         let live = require(repo.path()).expect_err("untrusted").into_message();
-        assert_eq!(
-            live,
-            refusal_text(cfg!(not(feature = "gui")), &current, false)
-        );
+        #[cfg(feature = "gui")]
+        assert!(live.contains("in Waylode and trust it"), "{live}");
+        #[cfg(not(feature = "gui"))]
+        assert!(live.contains("waylode-mcp trust"), "{live}");
     }
 
     #[test]
@@ -2706,7 +2963,7 @@ mod tests {
             .unwrap();
         assert!(status.success());
         let current = identity(repo.to_str().unwrap()).unwrap();
-        let text = refusal_text(true, &current, false);
+        let text = refusal_text(true, &current, false, None);
         assert!(
             text.contains(&format!(
                 "`waylode-mcp trust '{}'`",
@@ -2724,11 +2981,11 @@ mod tests {
         let current = identity(repo.path().to_str().unwrap()).unwrap();
         let mut linked = current.clone();
         linked.git_dir.path = current.common_dir.path.join("worktrees").join("w");
-        let headless = refusal_text(true, &linked, true);
+        let headless = refusal_text(true, &linked, true, None);
         assert!(headless.contains("which is why you are asked again here"));
         assert!(!headless.contains(EXTEND_TRUST_CONTROL), "{headless}");
         assert!(!headless.contains("sidebar"), "{headless}");
-        let desktop = refusal_text(false, &linked, true);
+        let desktop = refusal_text(false, &linked, true, None);
         assert!(desktop.contains(EXTEND_TRUST_CONTROL), "{desktop}");
     }
 
@@ -2795,6 +3052,158 @@ mod tests {
         assert_eq!(listed.grants[0].granted_by, GrantSource::Desktop);
         assert!(listed.grants[0].live);
         assert!(!listed.truncated && listed.unreadable == 0);
+    }
+
+    #[test]
+    fn a_recorded_always_ask_is_not_offered_a_folder_grant() {
+        let offered = || Some(PathBuf::from("/srv/code"));
+        assert_eq!(
+            folder_offer(true, false, &offered),
+            Some(PathBuf::from("/srv/code"))
+        );
+        assert_eq!(folder_offer(true, true, &offered), None);
+        assert_eq!(folder_offer(false, false, &offered), None);
+    }
+
+    #[test]
+    fn a_corrupt_stable_record_asks_instead_of_wedging_and_a_grant_recovers() {
+        let repo = fixture();
+        let path = repo.path().to_string_lossy().into_owned();
+        let current = identity(&path).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let record = repository_record(store.path(), &current.common_dir.path);
+        fs::write(&record, b"{ not json").unwrap();
+
+        // A plain repository is inert, so only a record that could not be read
+        // can be what makes this ask. Nothing below it may answer for it.
+        let resolved = resolve_in(store.path(), None, &current)
+            .expect("an unreadable record must not turn the inspect into an error");
+        assert_eq!(resolved.scope, TrustScope::None);
+        assert!(resolved.always_ask);
+
+        // A new approval replaces the unreadable file.
+        save_grant(store.path(), &approval_for(&current)).unwrap();
+        assert_eq!(
+            resolve_in(store.path(), None, &current).unwrap().scope,
+            TrustScope::Repository
+        );
+
+        // And a revoke removes one that is there again, at the exact name.
+        fs::write(&record, b"{ not json").unwrap();
+        revoke_at(store.path(), &path).unwrap();
+        assert!(!record.exists(), "the unreadable record was left behind");
+    }
+
+    #[test]
+    fn a_corrupt_record_beside_a_valid_legacy_record_does_not_fall_through() {
+        let repo = fixture();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let primary = tempfile::tempdir().unwrap();
+        let legacy = tempfile::tempdir().unwrap();
+        save_grant(legacy.path(), &approval_for(&current)).unwrap();
+        // The primary exists, so the legacy store is not read at all; its
+        // corrupt record is what the repository is judged by.
+        fs::write(
+            repository_record(primary.path(), &current.common_dir.path),
+            b"\x00\xff",
+        )
+        .unwrap();
+        let resolved = resolve_in(primary.path(), Some(legacy.path()), &current).unwrap();
+        assert_eq!(resolved.scope, TrustScope::None);
+        assert!(resolved.always_ask);
+    }
+
+    #[test]
+    fn a_source_a_newer_build_wrote_still_authorizes_and_lists() {
+        let repo = fixture();
+        let current = identity(repo.path().to_str().unwrap()).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut value = serde_json::to_value(approval_for(&current)).unwrap();
+        value["granted_by"] = serde_json::json!("something_new");
+        fs::write(
+            repository_record(store.path(), &current.common_dir.path),
+            serde_json::to_vec(&value).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_grant(store.path(), &current),
+            Ok(TrustScope::Repository)
+        );
+        let listed = list_grants_in(store.path()).unwrap();
+        assert_eq!(listed.grants.len(), 1, "{listed:?}");
+        assert_eq!(listed.grants[0].granted_by, GrantSource::Unknown);
+        assert_eq!(listed.unreadable, 0);
+    }
+
+    #[test]
+    fn a_record_carries_when_it_was_written_and_one_without_it_still_authorizes() {
+        let repo = fixture();
+        let path = repo.path().to_string_lossy().into_owned();
+        let identity = inspect(&path).unwrap().identity;
+        let before = now_secs();
+        grant_confirmed(&path, &identity, &|_, _| true).unwrap();
+        let written = stored_record(&path)["granted_at"].as_u64().expect("a time");
+        assert!(written >= before && written <= now_secs() + 1, "{written}");
+        let current = super::identity(&path).unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let mut old = serde_json::to_value(approval_for(&current)).unwrap();
+        assert!(old.as_object_mut().unwrap().remove("granted_at").is_none());
+        fs::write(
+            repository_record(store.path(), &current.common_dir.path),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            read_grant(store.path(), &current),
+            Ok(TrustScope::Repository)
+        );
+        assert_eq!(
+            list_grants_in(store.path()).unwrap().grants[0].granted_at,
+            None
+        );
+    }
+
+    #[test]
+    fn the_pre_rename_store_is_what_a_read_looks_at_while_the_current_one_is_absent() {
+        let parent = tempfile::tempdir().unwrap();
+        let primary = parent.path().join("Waylode");
+        let legacy = parent.path().join("GitPulse");
+        fs::create_dir(&legacy).unwrap();
+        assert_eq!(
+            effective_root_of(primary.clone(), Some(legacy.clone())),
+            (legacy.clone(), true)
+        );
+        fs::create_dir(&primary).unwrap();
+        assert_eq!(
+            effective_root_of(primary.clone(), Some(legacy)),
+            (primary.clone(), false),
+            "once the current store exists it is authoritative"
+        );
+        assert_eq!(effective_root_of(primary.clone(), None), (primary, false));
+    }
+
+    #[test]
+    fn the_approved_checkout_list_says_when_it_is_cut_or_leaves_folders_out() {
+        let store = tempfile::tempdir().unwrap();
+        let keep: Vec<_> = (0..65)
+            .map(|_| {
+                let dir = fixture();
+                let current = identity(dir.path().to_str().unwrap()).unwrap();
+                save_grant(store.path(), &approval_for(&current)).unwrap();
+                dir
+            })
+            .collect();
+        let report = approved_checkouts_report_in(store.path(), false);
+        assert_eq!(report.checkouts.len(), 64);
+        assert!(report.more, "a 65th approval exists and was not examined");
+        assert_eq!(report.folders_not_enumerated, 0);
+        drop(keep);
+
+        let folders = tempfile::tempdir().unwrap();
+        fs::write(folders.path().join("0123456789abcdef.trusted-folder"), "{}").unwrap();
+        let report = approved_checkouts_report_in(folders.path(), false);
+        assert!(report.checkouts.is_empty() && !report.more);
+        assert_eq!(report.folders_not_enumerated, 1);
     }
 
     /// A record that carries `granted_by` must still parse in a build that has
@@ -2875,6 +3284,7 @@ mod tests {
             repository: current.common_dir.clone(),
             approved: current.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         }
     }
 
@@ -4662,6 +5072,7 @@ mod tests {
             repository: id_a.common_dir.clone(),
             approved: id_a.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_a.common_dir.path),
@@ -4682,6 +5093,7 @@ mod tests {
             repository: id_replaced.common_dir.clone(),
             approved: id_replaced.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_replaced.common_dir.path),
@@ -4698,6 +5110,7 @@ mod tests {
             repository: id_bare.common_dir.clone(),
             approved: id_bare.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_bare.common_dir.path),
@@ -4735,6 +5148,7 @@ mod tests {
             repository: current.common_dir.clone(),
             approved: current.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&legacy, &current.common_dir.path),
@@ -4804,6 +5218,7 @@ mod tests {
             repository: id_desktop.common_dir.clone(),
             approved: id_desktop.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_desktop.common_dir.path),
@@ -4831,6 +5246,7 @@ mod tests {
             repository: id_downloads.common_dir.clone(),
             approved: id_downloads.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_downloads.common_dir.path),
@@ -4847,6 +5263,7 @@ mod tests {
             repository: id_code.common_dir.clone(),
             approved: id_code.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_code.common_dir.path),
@@ -4861,6 +5278,7 @@ mod tests {
             repository: id_missing.common_dir.clone(),
             approved: id_missing.checkout.clone(),
             granted_by: None,
+            granted_at: None,
         };
         fs::write(
             repository_record(&store, &id_missing.common_dir.path),
@@ -4919,6 +5337,7 @@ mod tests {
                 repository: id_a.common_dir.clone(),
                 approved: id_a.checkout.clone(),
                 granted_by: None,
+                granted_at: None,
             },
         )
         .unwrap();
@@ -4929,6 +5348,7 @@ mod tests {
                 repository: id_b.common_dir.clone(),
                 approved: id_b.checkout.clone(),
                 granted_by: None,
+                granted_at: None,
             },
         )
         .unwrap();
@@ -4987,6 +5407,7 @@ mod tests {
                 repository: id_a.common_dir.clone(),
                 approved: id_a.checkout.clone(),
                 granted_by: None,
+                granted_at: None,
             },
         )
         .unwrap();
@@ -5002,6 +5423,7 @@ mod tests {
                 repository: id_b.common_dir.clone(),
                 approved: id_b.checkout.clone(),
                 granted_by: None,
+                granted_at: None,
             },
         )
         .unwrap();
@@ -5047,6 +5469,7 @@ mod tests {
                     repository: id.common_dir.clone(),
                     approved: id.checkout.clone(),
                     granted_by: None,
+                    granted_at: None,
                 },
             )
             .unwrap();

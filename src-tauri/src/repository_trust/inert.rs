@@ -11,17 +11,25 @@
 //! The test, all of it, every time (nothing is cached; a config that changes
 //! between two admissions changes the next answer):
 //!
-//! * the common directory is a real directory owned by this user and not
-//!   writable by everyone;
+//! * the common directory is a real directory owned by this user and writable
+//!   by no one else (group write only for a group this user alone can be in,
+//!   `fs_entry::writable_by_this_user_only`); so are `<common>/hooks`,
+//!   `<common>/worktrees` and each entry in it;
 //! * `<common>/config` is a regular file (never a symlink) owned by this user,
-//!   not world-writable, under [`MAX_CONFIG_BYTES`], parseable, with no `include`
-//!   or `includeIf` and nothing outside [`allowed`];
+//!   under the same write rule, under [`MAX_CONFIG_BYTES`], parseable, with no
+//!   `include` or `includeIf` and nothing outside [`allowed`] (a remote URL must
+//!   be a shape Git speaks itself, and a branch's remote a plain name);
 //! * no `config.worktree` exists in the common directory or in any
 //!   `<common>/worktrees/<name>/`. Any such file at all is not inert, which is
 //!   simpler than reading it and fails closed;
 //! * `<common>/hooks` is absent, or a real directory of regular files that all
 //!   end in `.sample`;
-//! * `<common>/modules` does not exist.
+//! * `<common>/modules` does not exist;
+//! * the working tree has no `.gitmodules`, and its index holds no gitlink (an
+//!   embedded repository or submodule) and is in a shape this can read
+//!   ([`assess_repository`]). Git reads a nested repository's own configuration
+//!   and runs what it names during an ordinary `status`, so the outer
+//!   repository being plain proves nothing about it.
 //!
 //! Anything this cannot read, bound or understand is "not inert", never inert.
 //!
@@ -36,15 +44,19 @@
 //! a configuration that names no program. A process of the same user could
 //! already write the trust store, so this is not a boundary against it.
 
+#[cfg(unix)]
 use std::fs;
 use std::path::Path;
 
+#[cfg(unix)]
 /// Largest config file this reads. A larger one is not inert: it is either
 /// something other than a Git config or something this will not parse.
 pub(crate) const MAX_CONFIG_BYTES: u64 = 128 * 1024;
+#[cfg(unix)]
 /// How many `<common>/worktrees/*` entries are examined for a `config.worktree`.
 /// More than this fails closed rather than answering about a sample.
 const MAX_WORKTREE_ENTRIES: usize = 4096;
+#[cfg(unix)]
 /// How many `<common>/hooks` entries are examined.
 const MAX_HOOK_ENTRIES: usize = 512;
 
@@ -66,14 +78,81 @@ fn no<T>(reason: impl Into<String>) -> Result<T, NotInert> {
 /// of its own, and if not, why not.
 #[cfg(unix)]
 pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
+    assess_with(
+        common,
+        unsafe_effective_uid(),
+        &crate::fs_entry::user_private_group,
+    )
+}
+
+/// [`assess`] for the repository that `checkout` (with its own Git directory
+/// `git_dir`) belongs to: the common directory's test, then the two things only
+/// the working tree and its index can show, a submodule or an embedded
+/// repository. Git reads such a nested repository's own configuration and runs
+/// what it names (a clean filter, say) as part of an ordinary `status` or
+/// `diff`, so the top-level `config` being plain says nothing about it.
+///
+/// Fails closed: an index that cannot be read, is too large, is split or sparse
+/// (so a gitlink could be out of sight), or holds a gitlink at all, is not
+/// inert. A repository whose submodules matter takes a person's approval.
+#[cfg(unix)]
+pub(crate) fn assess_repository(
+    common: &Path,
+    git_dir: &Path,
+    checkout: &Path,
+) -> Result<(), NotInert> {
+    assess(common)?;
+    embedded(common, git_dir, checkout)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn assess_repository(
+    common: &Path,
+    _git_dir: &Path,
+    _checkout: &Path,
+) -> Result<(), NotInert> {
+    assess(common)
+}
+
+#[cfg(unix)]
+fn embedded(common: &Path, git_dir: &Path, checkout: &Path) -> Result<(), NotInert> {
+    // No early return for `checkout == common`: a real bare repository has no
+    // index (which `index_shape_supported` answers true for) and no
+    // `.gitmodules`, while a directory laid out like one but holding an index
+    // with a gitlink must not skip the check on the strength of its layout.
+    if exists(&checkout.join(".gitmodules"))? {
+        return no("the repository has a .gitmodules file (submodules)");
+    }
+    if !crate::storage::repo_tuning::index_file::index_shape_supported(git_dir, common) {
+        return no(
+            "the repository's index holds a submodule or embedded repository, or is in a shape \
+             this cannot read",
+        );
+    }
+    Ok(())
+}
+
+/// [`assess`] with the effective user and the group verdict stated, so every
+/// refusal below is testable on a host whose users and groups cannot be
+/// arranged (and as root, where ownership is not what a test means it to be).
+#[cfg(unix)]
+pub(crate) fn assess_with(
+    common: &Path,
+    euid: u32,
+    group_holds_only_this_user: &dyn Fn(u32) -> bool,
+) -> Result<(), NotInert> {
     use std::os::unix::fs::MetadataExt;
-    let euid = unsafe_effective_uid();
     let owned_and_private = |meta: &fs::Metadata, what: &str| -> Result<(), NotInert> {
         if meta.uid() != euid {
             return no(format!("{what} is not owned by this user"));
         }
         if meta.mode() & 0o002 != 0 {
             return no(format!("{what} is writable by every user"));
+        }
+        if !crate::fs_entry::writable_by_this_user_only_with(meta, group_holds_only_this_user) {
+            return no(format!(
+                "{what} is writable by a group other users can be in"
+            ));
         }
         Ok(())
     };
@@ -89,13 +168,26 @@ pub(crate) fn assess(common: &Path) -> Result<(), NotInert> {
     if exists(&common.join("config.worktree"))? {
         return no("the repository has a config.worktree file");
     }
-    match fs::read_dir(common.join("worktrees")) {
+    let registry = common.join("worktrees");
+    match fs::symlink_metadata(&registry) {
+        Ok(meta) if meta.is_dir() => owned_and_private(&meta, "the worktrees directory")?,
+        Ok(_) => return no("worktrees is not a plain directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return no(format!("cannot inspect worktrees: {error}")),
+    }
+    match fs::read_dir(&registry) {
         Ok(entries) => {
             for (seen, entry) in entries.enumerate() {
                 if seen >= MAX_WORKTREE_ENTRIES {
                     return no("the repository has too many worktree entries to examine");
                 }
                 let entry = entry.map_err(|e| NotInert(format!("cannot list worktrees: {e}")))?;
+                let entry_meta = fs::symlink_metadata(entry.path())
+                    .map_err(|e| NotInert(format!("cannot inspect a worktree entry: {e}")))?;
+                if !entry_meta.is_dir() {
+                    return no("a worktree registry entry is not a plain directory");
+                }
+                owned_and_private(&entry_meta, "a worktree registry entry")?;
                 if exists(&entry.path().join("config.worktree"))? {
                     return no("a linked worktree has a config.worktree file");
                 }
@@ -183,6 +275,7 @@ fn hooks(
     Ok(())
 }
 
+#[cfg(unix)]
 /// One `key = value` the config sets, as this module read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Setting {
@@ -195,6 +288,7 @@ pub(crate) struct Setting {
     pub(crate) value: Option<String>,
 }
 
+#[cfg(unix)]
 /// The config text of one repository, judged by [`allowed`]. Split from
 /// [`assess`] so every adversarial spelling is testable without a filesystem.
 /// Every occurrence of every key is judged, not the last one: Git sees them all.
@@ -210,6 +304,7 @@ pub(crate) fn assess_config(text: &str) -> Result<(), NotInert> {
     Ok(())
 }
 
+#[cfg(unix)]
 /// Every setting in `text`, in file order, with no include followed (an
 /// `include` section is refused outright: nothing here reads another file).
 pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
@@ -318,6 +413,7 @@ pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
     Ok(out)
 }
 
+#[cfg(unix)]
 /// One `key = value` line as the events delivered it.
 struct Pending {
     key: String,
@@ -327,6 +423,7 @@ struct Pending {
     raw: String,
 }
 
+#[cfg(unix)]
 /// A config value as Git reads it: quotes grouping, the five escapes, and a
 /// comment starting outside a quote ending the value. `None` for anything else
 /// (an unknown escape, an unclosed quote), which makes the key not inert.
@@ -375,6 +472,64 @@ pub(crate) fn unquote(raw: &str) -> Option<String> {
     Some(out)
 }
 
+/// How a remote URL reads to Git.
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UrlShape {
+    /// A scheme Git speaks itself, an scp-like `host:path`, or a path.
+    Plain,
+    /// `<name>::<address>`: Git runs `git-remote-<name>` (`ext` and `fd` run
+    /// whatever the address says).
+    Helper,
+    /// Anything else this will not guess at: an option-shaped value, control
+    /// characters, a `scheme://` Git has no built-in handler for (so it, too,
+    /// would be a helper program).
+    Unknown,
+}
+
+/// The shape of a URL, as an allowlist rather than a list of known-bad schemes.
+#[cfg(unix)]
+pub(crate) fn url_shape(raw: &str) -> UrlShape {
+    let v = raw.trim();
+    if v.is_empty() || v.starts_with('-') || v.chars().any(char::is_control) {
+        return UrlShape::Unknown;
+    }
+    let lower = v.to_ascii_lowercase();
+    // Git's own test for a remote helper: a run of scheme characters, then `::`.
+    let scheme_len = lower
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')))
+        .unwrap_or(lower.len());
+    if lower[scheme_len..].starts_with("::") {
+        return UrlShape::Helper;
+    }
+    if let Some(at) = lower.find("://") {
+        let scheme = &lower[..at];
+        // `scheme://` with a name Git does not speak itself runs
+        // `git-remote-<scheme>`.
+        return if matches!(
+            scheme,
+            "https" | "http" | "ssh" | "git" | "file" | "ftp" | "ftps" | "git+ssh" | "ssh+git"
+        ) {
+            UrlShape::Plain
+        } else {
+            UrlShape::Unknown
+        };
+    }
+    UrlShape::Plain
+}
+
+/// A remote's name as Git means a name: no scheme, no `::`, no option shape.
+#[cfg(unix)]
+pub(crate) fn plain_nick(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && !name.contains("::")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '@' | '+'))
+}
+
+#[cfg(unix)]
 /// The allowlist: whether `section.[subsection.]key = value` names no program.
 /// `value` is `None` for a bare `key` (boolean true). Section and key compare
 /// case-insensitively; a subsection is case-sensitive and, where one is
@@ -398,14 +553,15 @@ pub(crate) fn allowed(
     };
     let transport = |value: Option<&str>| -> Result<(), NotInert> {
         match value {
-            Some(v) => {
-                let v = v.trim_start().to_ascii_lowercase();
-                if v.starts_with("ext::") || v.starts_with("fd::") {
+            Some(v) => match url_shape(v) {
+                UrlShape::Plain => Ok(()),
+                UrlShape::Helper => {
                     no(format!("{section}.{key} names a command-running transport"))
-                } else {
-                    Ok(())
                 }
-            }
+                UrlShape::Unknown => no(format!(
+                    "{section}.{key} has a URL shape this cannot vouch for"
+                )),
+            },
             None => no(format!("{section}.{key} has no value")),
         }
     };
@@ -453,19 +609,26 @@ pub(crate) fn allowed(
         ("gc", None) if key == "auto" => Ok(()),
         ("lfs", None) if key == "repositoryformatversion" => Ok(()),
         ("feature", None) if key == "manyfiles" => Ok(()),
+        ("remote", Some(nick)) if !plain_nick(nick) => no(format!(
+            "remote.{nick}.{key}: the remote's name is not a plain name"
+        )),
         ("remote", Some(_)) => match key.as_str() {
             "url" | "pushurl" => transport(value),
             "fetch" | "push" | "prune" | "prunetags" | "tagopt" | "mirror" | "promisor"
             | "partialclonefilter" | "skipdefaultupdate" | "skipfetchall" => Ok(()),
             _ => fail(),
         },
+        // Git reads a branch's remote as a name or, failing that, as a URL, so
+        // `ext::sh -c x` here runs a program as surely as `remote.*.url` does.
+        ("branch", Some(_)) if matches!(key.as_str(), "remote" | "pushremote") => match value {
+            Some(v) if plain_nick(v.trim()) => Ok(()),
+            _ => no(format!("{section}.{key} is not a plain remote name")),
+        },
         ("branch", Some(_))
             if matches!(
                 key.as_str(),
-                "remote"
-                    | "merge"
+                "merge"
                     | "rebase"
-                    | "pushremote"
                     | "description"
                     | "vscode-merge-base"
                     | "gk-last-accessed"
@@ -484,7 +647,7 @@ pub(crate) fn allowed(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::procguard::LockedSpawn;
@@ -834,7 +997,7 @@ mod tests {
             .unwrap_err()
             .0
             .contains("config is writable by every user"));
-        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode & 0o7775)).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(mode & 0o7755)).unwrap();
         assess(&repo.common).unwrap();
         let dir_mode = std::fs::metadata(&repo.common)
             .unwrap()
@@ -847,7 +1010,7 @@ mod tests {
             .contains("Git directory"));
         std::fs::set_permissions(
             &repo.common,
-            std::fs::Permissions::from_mode(dir_mode & 0o7775),
+            std::fs::Permissions::from_mode(dir_mode & 0o7755),
         )
         .unwrap();
     }
@@ -868,5 +1031,160 @@ mod tests {
         let repo = repo();
         std::fs::remove_file(repo.common.join("config")).unwrap();
         assess(&repo.common).expect("no file, no keys");
+    }
+    fn me() -> u32 {
+        unsafe_effective_uid()
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn group_write_is_private_only_for_a_proven_private_group() {
+        let repo = repo();
+        let config = repo.common.join("config");
+        chmod(&config, 0o664);
+        assess_with(&repo.common, me(), &|_| true).expect("a group only this user is in");
+        let why = assess_with(&repo.common, me(), &|_| false).unwrap_err().0;
+        assert!(why.contains("config") && why.contains("group"), "{why}");
+        chmod(&config, 0o644);
+
+        for (path, what) in [
+            (repo.common.clone(), "Git directory"),
+            (repo.common.join("hooks"), "hooks"),
+        ] {
+            let before = std::fs::metadata(&path).unwrap().permissions().mode();
+            chmod(&path, 0o775);
+            let why = assess_with(&repo.common, me(), &|_| false).unwrap_err().0;
+            assert!(why.contains(what) && why.contains("group"), "{why}");
+            assess_with(&repo.common, me(), &|_| true).expect("private group is fine");
+            chmod(&path, before & 0o7777);
+        }
+    }
+
+    /// The live verdict, not an injected one: on a host that cannot prove a
+    /// private group (macOS answers "shared" always) a 664 config is refused.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_group_writable_config_is_not_inert_where_groups_cannot_be_proved() {
+        let repo = repo();
+        chmod(&repo.common.join("config"), 0o664);
+        assert!(assess(&repo.common).unwrap_err().0.contains("group"));
+    }
+
+    #[test]
+    fn the_worktree_registry_and_its_entries_must_be_private() {
+        let repo = repo();
+        let registry = repo.common.join("worktrees");
+        let entry = registry.join("w");
+        std::fs::create_dir_all(&entry).unwrap();
+        assess_with(&repo.common, me(), &|_| false).expect("a private registry");
+        chmod(&entry, 0o775);
+        let why = assess_with(&repo.common, me(), &|_| false).unwrap_err().0;
+        assert!(why.contains("worktree registry entry"), "{why}");
+        chmod(&entry, 0o755);
+        chmod(&registry, 0o777);
+        assert!(assess_with(&repo.common, me(), &|_| true)
+            .unwrap_err()
+            .0
+            .contains("worktrees directory"));
+        chmod(&registry, 0o755);
+        std::fs::write(registry.join("file"), "").unwrap();
+        assert!(assess_with(&repo.common, me(), &|_| false)
+            .unwrap_err()
+            .0
+            .contains("not a plain directory"));
+    }
+
+    #[test]
+    fn another_owner_is_not_inert_whatever_the_mode() {
+        let repo = repo();
+        let why = assess_with(&repo.common, me().wrapping_add(1), &|_| true)
+            .unwrap_err()
+            .0;
+        assert!(why.contains("not owned by this user"), "{why}");
+    }
+
+    #[test]
+    fn an_unreadable_or_missing_git_directory_is_not_inert() {
+        let repo = repo();
+        assert!(assess(&repo.common.join("nowhere")).is_err());
+        if me() != 0 {
+            let config = repo.common.join("config");
+            chmod(&config, 0o000);
+            let why = assess(&repo.common).unwrap_err().0;
+            assert!(why.contains("cannot read config"), "{why}");
+            chmod(&config, 0o644);
+        }
+    }
+
+    #[test]
+    fn a_remote_url_is_judged_by_an_allowlist_of_shapes() {
+        for plain in [
+            "https://example.com/a.git",
+            "HTTP://example.com/a.git",
+            "ssh://git@example.com/a.git",
+            "git@example.com:a/b.git",
+            "/srv/git/a.git",
+            "../sibling",
+            "file:///srv/a.git",
+        ] {
+            assert_eq!(url_shape(plain), UrlShape::Plain, "{plain}");
+        }
+        for helper in ["ext::sh -c x", "EXT::sh", "fd::3", "foo::bar", "svn+x::y"] {
+            assert_eq!(url_shape(helper), UrlShape::Helper, "{helper}");
+        }
+        for odd in [
+            "",
+            "-oProxyCommand=sh",
+            "--upload-pack=sh",
+            "svn://example.com/x",
+            "weird://host/x",
+            "https://a/\u{1b}[31m",
+            "https://a/\nb",
+        ] {
+            assert_eq!(url_shape(odd), UrlShape::Unknown, "{odd:?}");
+        }
+        assert!(refused("[remote \"o\"]\n\turl = weird://x/y\n").contains("URL shape"));
+        assert!(refused("[remote \"o\"]\n\tpushurl = foo::bar\n").contains("transport"));
+        assert!(refused("[submodule \"s\"]\n\turl = ext::sh\n").contains("transport"));
+    }
+
+    #[test]
+    fn a_branch_remote_must_be_a_name_not_a_url() {
+        assess_config("[branch \"main\"]\n\tremote = origin\n\tpushremote = up/stream\n")
+            .expect("plain names");
+        assess_config("[branch \"main\"]\n\tremote = .\n").expect("the current repository");
+        for bad in ["ext::sh -c x", "https://example.com/a.git", "-x", "a b", ""] {
+            for key in ["remote", "pushremote"] {
+                let text = format!("[branch \"main\"]\n\t{key} = \"{bad}\"\n");
+                assert!(
+                    assess_config(&text).is_err(),
+                    "branch.main.{key} = {bad:?} must not be inert"
+                );
+            }
+        }
+        // A bare key is the boolean true, not a name.
+        assert!(assess_config("[branch \"main\"]\n\tremote\n").is_err());
+    }
+
+    #[test]
+    fn a_remote_named_like_a_url_is_not_inert() {
+        assert!(refused("[remote \"ext::sh -c x\"]\n\tfetch = +a:b\n").contains("plain name"));
+        assert!(refused("[remote \"-x\"]\n\tfetch = +a:b\n").contains("plain name"));
+    }
+}
+
+/// On a build that cannot read ownership and mode, nothing is inert: the test
+/// exists so the Windows build says so in a test it runs, not only by compiling.
+#[cfg(all(test, not(unix)))]
+mod non_unix_tests {
+    use super::*;
+
+    #[test]
+    fn nothing_is_inert_on_a_platform_that_cannot_read_ownership() {
+        let reason = assess(Path::new("C:\\repository\\.git")).unwrap_err();
+        assert!(reason.0.contains("not available on this platform"));
     }
 }

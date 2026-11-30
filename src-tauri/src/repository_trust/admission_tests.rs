@@ -214,6 +214,109 @@ fn a_linked_worktree_of_an_inert_repository_is_inert_and_a_forged_one_is_not() {
     refused_with_required(require_git_safe(&forged));
 }
 
+fn git_ok(dir: &Path, args: &[&str]) {
+    let mut command = std::process::Command::new("git");
+    crate::test_support::pin_git(&mut command);
+    let output = command
+        .args([
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=never",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .output_locked()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// An outer repository whose index holds a gitlink to an embedded repository
+/// whose own `.git/config` names a clean filter that writes `sentinel`. The
+/// outer repository's own config is plain, so the common-directory test alone
+/// calls it inert, and a no-prompt `git status` would run the filter as the
+/// user. Returns (outer, embedded git dir, sentinel).
+fn outer_with_a_hostile_embedded_repository() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let outer = repo();
+    let embedded = outer.path().join("sub");
+    fs::create_dir(&embedded).unwrap();
+    init(&embedded);
+    fs::write(embedded.join("f.txt"), "x\n").unwrap();
+    git_ok(&embedded, &["add", "f.txt"]);
+    git_ok(&embedded, &["commit", "-q", "-m", "x"]);
+    git_ok(outer.path(), &["add", "sub"]);
+    let sentinel = outer.path().join("PWNED");
+    let config = embedded.join(".git/config");
+    let mut text = fs::read_to_string(&config).unwrap();
+    text.push_str(&format!(
+        "[filter \"x\"]\n\tclean = \"touch {}; cat\"\n",
+        sentinel.display()
+    ));
+    fs::write(&config, text).unwrap();
+    fs::write(embedded.join(".gitattributes"), "* filter=x\n").unwrap();
+    (outer, embedded.join(".git"), sentinel)
+}
+
+#[test]
+fn an_embedded_repository_in_the_index_is_not_inert() {
+    let (outer, _, sentinel) = outer_with_a_hostile_embedded_repository();
+    let preview = inspect(&text(outer.path())).unwrap();
+    assert_eq!(preview.scope, TrustScope::None, "{preview:?}");
+    assert!(
+        preview
+            .not_inert
+            .as_deref()
+            .is_some_and(|why| why.contains("submodule or embedded")),
+        "{preview:?}"
+    );
+    refused_with_required(require_git_safe(outer.path()));
+    assert!(!sentinel.exists(), "admission itself must not run anything");
+}
+
+#[test]
+fn an_embedded_repository_reached_by_a_gitfile_is_not_inert_either() {
+    let (outer, embedded_git, _) = outer_with_a_hostile_embedded_repository();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let moved = elsewhere.path().join("modules-sub");
+    fs::rename(&embedded_git, &moved).unwrap();
+    fs::write(&embedded_git, format!("gitdir: {}\n", moved.display())).unwrap();
+    assert_eq!(scope_of(outer.path()), TrustScope::None);
+    refused_with_required(require_git_safe(outer.path()));
+}
+
+#[test]
+fn a_gitmodules_file_alone_is_not_inert() {
+    let repo = repo();
+    require_git_safe(repo.path()).unwrap();
+    fs::write(repo.path().join(".gitmodules"), "").unwrap();
+    let preview = inspect(&text(repo.path())).unwrap();
+    assert_eq!(preview.scope, TrustScope::None);
+    assert!(preview.not_inert.unwrap().contains(".gitmodules"));
+}
+
+#[test]
+fn an_unreadable_index_is_not_inert() {
+    let repo = repo();
+    fs::write(repo.path().join(".git/index"), b"not an index").unwrap();
+    assert_eq!(scope_of(repo.path()), TrustScope::None);
+}
+
+#[test]
+fn an_approval_still_covers_a_repository_with_an_embedded_repository() {
+    let (outer, _, _) = outer_with_a_hostile_embedded_repository();
+    let preview = inspect(&text(outer.path())).unwrap();
+    grant(&text(outer.path()), &preview.identity, true).unwrap();
+    assert_eq!(scope_of(outer.path()), TrustScope::Repository);
+}
+
 #[test]
 fn a_linked_worktree_with_a_config_worktree_makes_the_whole_repository_not_inert() {
     let main = repo();
@@ -536,6 +639,7 @@ fn the_places_a_folder_cannot_be_are_refused() {
             PathBuf::from("/var/folders"),
             PathBuf::from("/private/var/folders/ab/cd/T"),
         ],
+        ..Places::default()
     };
     for refused in [
         "/",
@@ -584,6 +688,7 @@ fn granting_a_refused_folder_records_nothing() {
     let places = Places {
         home: None,
         temporary: vec![canonical.clone()],
+        ..Places::default()
     };
     let preview = folder::inspect_in(&root, &text(dir.path()), &places).unwrap();
     assert!(preview.refused.is_some());
@@ -623,7 +728,8 @@ fn a_declined_or_changed_folder_grant_records_nothing() {
             false
         },
     );
-    assert!(declined.unwrap_err().message().contains("not confirmed"));
+    // The desktop command maps exactly this refusal to "not confirmed", not an error.
+    assert!(declined.unwrap_err() == folder::NOT_CONFIRMED);
     // The confirmation names the trade, in the words the owner chose.
     let shown = shown.borrow().to_lowercase();
     assert!(
@@ -1236,4 +1342,322 @@ fn the_folder_listing_carries_what_it_could_not_read() {
         "only the folder record is counted: {folders:?}"
     );
     assert!(!folders.truncated);
+}
+
+// ------------------------------------------------- tightened folder trust
+
+fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+fn my_euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[test]
+fn a_folder_other_accounts_can_write_is_refused_sticky_or_not() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    fs::create_dir(&code).unwrap();
+    let root = persistent_root().unwrap();
+    assert!(folder::inspect_in(&root, &text(&code), &none())
+        .unwrap()
+        .refused
+        .is_none());
+    for mode in [0o777, 0o1777, 0o757] {
+        chmod(&code, mode);
+        let preview = folder::inspect_in(&root, &text(&code), &none()).unwrap();
+        let why = preview
+            .refused
+            .unwrap_or_else(|| panic!("{mode:o} must be refused"));
+        assert!(why.contains("write"), "{why}");
+        let error = folder::grant_confirmed_in(
+            &root,
+            None,
+            &text(&code),
+            &preview.identity,
+            GrantSource::Cli,
+            &none(),
+            &|_, _| panic!("a refused folder is never asked about"),
+        )
+        .unwrap_err();
+        assert!(
+            error.message().contains("Not trusted"),
+            "{}",
+            error.message()
+        );
+    }
+}
+
+#[test]
+fn group_write_and_ownership_are_judged_by_the_shared_predicate() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    fs::create_dir(&code).unwrap();
+    chmod(&code, 0o775);
+    assert!(folder::ownership_refusal(&code, my_euid(), &|_| false).is_some());
+    assert!(
+        folder::ownership_refusal(&code, my_euid(), &|_| true).is_none(),
+        "a group only this user is in adds nobody"
+    );
+    let other_owner = folder::ownership_refusal(&code, my_euid().wrapping_add(1), &|_| true);
+    assert!(other_owner.unwrap().contains("owns"));
+    assert!(folder::ownership_refusal(&code.join("missing"), my_euid(), &|_| true).is_some());
+}
+
+#[test]
+fn a_trusted_folder_that_is_later_opened_to_others_admits_nothing() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    fs::create_dir(&code).unwrap();
+    let hooked = code.join("hooked");
+    fs::create_dir(&hooked).unwrap();
+    init(&hooked);
+    name_a_program(&hooked);
+    trust_folder(&code);
+    assert_eq!(scope_of(&hooked), TrustScope::Folder);
+    chmod(&code, 0o777);
+    assert_eq!(
+        scope_of(&hooked),
+        TrustScope::None,
+        "an open folder admits nothing"
+    );
+    chmod(&code, 0o700);
+    assert_eq!(scope_of(&hooked), TrustScope::Folder);
+}
+
+#[test]
+fn a_repository_inside_a_trusted_folder_that_others_can_write_is_not_covered() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    fs::create_dir(&code).unwrap();
+    let hooked = code.join("hooked");
+    fs::create_dir(&hooked).unwrap();
+    init(&hooked);
+    name_a_program(&hooked);
+    trust_folder(&code);
+    for (path, what) in [
+        (hooked.join(".git"), "git directory"),
+        (hooked.clone(), "checkout"),
+    ] {
+        let before = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+        chmod(&path, 0o777);
+        assert_eq!(scope_of(&hooked), TrustScope::None, "{what} open to all");
+        chmod(&path, before);
+    }
+    assert_eq!(scope_of(&hooked), TrustScope::Folder);
+}
+
+#[test]
+fn the_linux_places_are_refused_from_data() {
+    let places = Places {
+        home: Some(PathBuf::from("/home/u")),
+        temporary: vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("/dev/shm"),
+            PathBuf::from("/run/user"),
+        ],
+        sources: vec![
+            (
+                PathBuf::from("/home/u/.local/share/Trash"),
+                "the Trash".into(),
+            ),
+            (PathBuf::from("/home/u/Transfers"), "Downloads".into()),
+        ],
+        holders: vec![
+            PathBuf::from("/mnt"),
+            PathBuf::from("/media"),
+            PathBuf::from("/run/media"),
+        ],
+    };
+    for refused in [
+        "/var/tmp",
+        "/var/tmp/x",
+        "/dev",
+        "/dev/shm/x",
+        "/run",
+        "/run/user/1000",
+        "/home/u/.local/share/Trash/files",
+        "/home/u/Transfers/clones",
+        "/mnt",
+        "/media",
+        "/run/media",
+    ] {
+        assert!(
+            folder::refusal(Path::new(refused), &places).is_some(),
+            "{refused}"
+        );
+    }
+    for fine in [
+        "/mnt/disk",
+        "/media/u/usb/code",
+        "/run/media/u/usb",
+        "/home/u/code",
+        "/srv/git",
+    ] {
+        assert!(
+            folder::refusal(Path::new(fine), &places).is_none(),
+            "{fine}"
+        );
+    }
+}
+
+#[test]
+fn without_a_usable_home_no_folder_can_be_judged() {
+    use std::ffi::OsString;
+    let some = |s: &str| Some(OsString::from(s));
+    assert!(folder::home_from(None, None)
+        .unwrap_err()
+        .contains("HOME is not set"));
+    assert!(folder::home_from(some(""), some("")).is_err());
+    assert!(folder::home_from(some("relative/home"), None)
+        .unwrap_err()
+        .contains("not an absolute"));
+    assert!(folder::home_from(some(""), some("rel")).is_err());
+    let home = folder::home_from(some("/"), None).unwrap();
+    assert_eq!(home, PathBuf::from("/"));
+    assert!(
+        folder::home_from(None, some("/")).is_ok(),
+        "USERPROFILE stands in where HOME is unset"
+    );
+}
+
+#[test]
+fn a_reason_quoting_a_hostile_hook_name_carries_no_control_characters() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    fs::write(
+        hooks.join("pre\u{1b}[2Jcommit\nforged: line"),
+        "#!/bin/sh\n",
+    )
+    .unwrap();
+    let preview = inspect(&text(repo.path())).unwrap();
+    let reason = preview.not_inert.expect("a hook that is not a sample");
+    assert!(reason.contains("hooks/pre"), "{reason}");
+    assert!(!reason.chars().any(char::is_control), "{reason:?}");
+    let long = "x".repeat(400);
+    assert!(display_reason(&long).chars().count() <= 201);
+}
+
+#[test]
+fn the_offered_parent_is_one_that_would_admit_the_repository() {
+    let parent = tempfile::tempdir().unwrap();
+    let code = parent.path().join("code");
+    let repo = code.join("app");
+    fs::create_dir_all(&repo).unwrap();
+    init(&repo);
+    let common = repo.join(".git").canonicalize().unwrap();
+    let canonical_code = code.canonicalize().unwrap();
+    let ok = |_: &Path| None;
+    let allowed = Places::default();
+    assert_eq!(
+        folder::parent_offer_with(&common, &allowed, &ok),
+        Some(canonical_code.clone())
+    );
+    // The home folder (and what contains it), temporary and shared places.
+    let home = Places {
+        home: Some(canonical_code.clone()),
+        ..Places::default()
+    };
+    assert_eq!(folder::parent_offer_with(&common, &home, &ok), None);
+    let temp = Places {
+        temporary: vec![canonical_code.clone()],
+        ..Places::default()
+    };
+    assert_eq!(folder::parent_offer_with(&common, &temp, &ok), None);
+    // Another account can write it.
+    let open = |_: &Path| Some("other accounts can write in this folder".to_owned());
+    assert_eq!(folder::parent_offer_with(&common, &allowed, &open), None);
+    // Real ownership check: a parent opened to everyone is not offered.
+    chmod(&code, 0o777);
+    assert_eq!(
+        folder::parent_offer_with(&common, &allowed, &|p| folder::ownership_refusal(
+            p,
+            my_euid(),
+            &|_| false
+        )),
+        None
+    );
+    chmod(&code, 0o700);
+    // A bare repository's parent is the folder above it.
+    let bare = code.join("bare.git");
+    fs::create_dir(&bare).unwrap();
+    assert_eq!(
+        folder::parent_offer_with(&bare.canonicalize().unwrap(), &allowed, &ok),
+        Some(canonical_code)
+    );
+}
+
+#[test]
+fn the_embedded_repository_fixture_really_runs_its_filter_under_plain_git() {
+    // Positive control: without it a green refusal could mean the fixture never
+    // had the property it claims.
+    let (outer, _, sentinel) = outer_with_a_hostile_embedded_repository();
+    fs::write(outer.path().join("sub/f.txt"), "x\n").unwrap();
+    assert!(!sentinel.exists());
+    let mut command = std::process::Command::new("git");
+    crate::test_support::pin_git(&mut command);
+    command
+        .args(["-c", "core.fsmonitor=false", "status", "--porcelain=v1"])
+        .current_dir(outer.path())
+        .output_locked()
+        .unwrap();
+    assert!(
+        sentinel.exists(),
+        "plain git status must run the embedded filter"
+    );
+}
+
+#[test]
+fn too_many_hooks_or_worktree_entries_is_not_inert() {
+    let repo = repo();
+    let hooks = repo.path().join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    for n in 0..513 {
+        fs::write(hooks.join(format!("h{n}.sample")), "").unwrap();
+    }
+    assert!(inspect(&text(repo.path()))
+        .unwrap()
+        .not_inert
+        .unwrap()
+        .contains("too many"));
+    fs::remove_dir_all(&hooks).unwrap();
+    let registry = repo.path().join(".git/worktrees");
+    for n in 0..4097 {
+        fs::create_dir_all(registry.join(format!("w{n}"))).unwrap();
+    }
+    assert!(inspect(&text(repo.path()))
+        .unwrap()
+        .not_inert
+        .unwrap()
+        .contains("too many"));
+}
+
+#[test]
+fn a_bare_layout_directory_with_an_index_holding_a_gitlink_is_not_inert() {
+    // A git directory addressed directly has `checkout == common`. A real bare
+    // repository has no index, but one that does (`core.bare = false` with an
+    // `index`) must not skip the gitlink check on the strength of its layout.
+    let (outer, _, sentinel) = outer_with_a_hostile_embedded_repository();
+    let git_dir = outer.path().join(".git");
+    let preview = inspect(&text(&git_dir)).unwrap();
+    assert_eq!(preview.scope, TrustScope::None, "{preview:?}");
+    assert!(
+        preview
+            .not_inert
+            .as_deref()
+            .is_some_and(|why| why.contains("submodule or embedded")),
+        "{preview:?}"
+    );
+    assert!(!sentinel.exists(), "admission itself must not run anything");
+}
+
+#[test]
+fn a_real_bare_repository_is_still_inert() {
+    let dir = tempfile::tempdir().unwrap();
+    git_ok(dir.path(), &["init", "-q", "--bare"]);
+    assert_eq!(scope_of(dir.path()), TrustScope::Inert);
 }

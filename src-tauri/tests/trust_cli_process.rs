@@ -19,8 +19,9 @@ fn mcp(args: &[&str], env: &[(&str, &str)]) -> Output {
     // The binary logs into a directory this call owns, never the user's real log.
     let log_dir = tempfile::tempdir().unwrap();
     command.env(waylode_lib::logging::LOG_DIR_ENV, log_dir.path());
-    // The agent session running these tests must not decide their outcome.
-    for name in waylode_lib::agent_env::CLAUDE_CODE_ENV {
+    // The agent session running these tests must not decide their outcome, and
+    // `trust` now refuses every form under any agent marker, `--yes` included.
+    for name in waylode_lib::agent_env::AGENT_MARKERS {
         command.env_remove(name);
     }
     for (key, value) in env {
@@ -64,7 +65,7 @@ mod desktop_build {
             let out = mcp(args, &[]);
             assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
             assert!(
-                stderr(&out).contains("Waylode app on this Mac"),
+                stderr(&out).contains("Waylode app on this computer"),
                 "{}",
                 stderr(&out)
             );
@@ -125,10 +126,25 @@ mod headless_build {
         );
         assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
 
-        // An agent marker is refused before the terminal question is asked.
+        // An agent marker is refused before the terminal question is asked, and
+        // `--yes` does not get past it: the refusal does not name the flag, and
+        // nothing is recorded.
         let agent = mcp(&["trust", &repo], &[("CLAUDECODE", "1")]);
         assert_eq!(agent.status.code(), Some(1));
         assert!(stderr(&agent).contains("CLAUDECODE"), "{}", stderr(&agent));
+        assert!(!stderr(&agent).contains("--yes"), "{}", stderr(&agent));
+        let agent_yes = mcp(&["trust", "--yes", &repo], &[("CODEX_SANDBOX", "seatbelt")]);
+        assert_eq!(agent_yes.status.code(), Some(1), "{}", stderr(&agent_yes));
+        assert!(
+            !stderr(&agent_yes).contains("--yes"),
+            "{}",
+            stderr(&agent_yes)
+        );
+        assert!(status_answer(&repo).contains("REPOSITORY_TRUST_REQUIRED"));
+        // The error an agent reads when it calls a tool does not offer it either.
+        let before_text = status_answer(&repo);
+        assert!(!before_text.contains("--yes"), "{before_text}");
+        assert!(!before_text.contains("yourself"), "{before_text}");
 
         let scripted = mcp(&["trust", "--yes", &repo], &[]);
         assert_eq!(scripted.status.code(), Some(0), "{}", stderr(&scripted));

@@ -13792,6 +13792,19 @@ mod tests {
             error && message.as_str().unwrap().contains("untrusted_repository"),
             "{message}"
         );
+        let (error, message) = tool_json(
+            "waylode_merge_tasks",
+            json!({
+                "repo_path": repo,
+                "into_task_id": "anything",
+                "sources": [{ "task_id": "other" }],
+                "reason": "Duplicate."
+            }),
+        );
+        assert!(
+            error && message.as_str().unwrap().contains("untrusted_repository"),
+            "{message}"
+        );
         // Refused before anything was registered under the repository.
         let store = dc_store::Store::open(profile.path().join("workbench.sqlite")).unwrap();
         let repos: Value =
@@ -13803,7 +13816,21 @@ mod tests {
     #[test]
     fn worktree_writes_are_refused_for_an_untrusted_repository() {
         let (_dir, _profile, repo) = task_fixture();
-        for (name, args) in [
+        // The fixture is a plain `git init`: an inert repository, which admits
+        // Git and read tools and nothing else. Say so, so a change to the
+        // fixture cannot turn this into a test of a different state.
+        // Inert admission is unix-only (`inert::assess` refuses elsewhere), so
+        // elsewhere the repository has no scope and the same tools refuse.
+        assert_eq!(
+            crate::repository_trust::inspect(&repo).unwrap().scope,
+            if cfg!(unix) {
+                crate::repository_trust::TrustScope::Inert
+            } else {
+                crate::repository_trust::TrustScope::None
+            },
+            "the fixture must be an inert repository"
+        );
+        let table = [
             (
                 "waylode_worktree_create",
                 json!({ "repo_path": repo, "branch": "feat/untrusted" }),
@@ -13901,17 +13928,91 @@ mod tests {
                 "waylode_worktree_overlay_sync",
                 json!({ "repo_path": repo }),
             ),
-        ] {
+            (
+                "waylode_terminal_adopt_pool",
+                json!({ "repo_path": repo, "pool_id": "pool-probe", "pool_token": "gppt_probe_0123456789" }),
+            ),
+            (
+                "waylode_inbox_answer",
+                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
+            ),
+            (
+                "waylode_agent_deregister",
+                json!({ "repo_path": repo, "peer_id": "agy:b" }),
+            ),
+            (
+                "waylode_claim_transfer",
+                json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b" }),
+            ),
+            (
+                "waylode_session_teardown",
+                json!({ "repo_path": repo, "dry_run": true }),
+            ),
+            (
+                "waylode_worktree_merge_batch",
+                json!({ "repo_path": repo, "lanes": [{ "branch": "feat/untrusted" }] }),
+            ),
+            (
+                "waylode_land_proposals",
+                json!({ "repo_path": repo, "action": "list" }),
+            ),
+            (
+                "waylode_stack_restack",
+                json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
+            ),
+            (
+                "waylode_checkpoint_restore",
+                json!({ "repo_path": repo, "list_op_snapshots": true }),
+            ),
+            (
+                "waylode_worktree_commit",
+                json!({ "repo_path": repo, "message": "probe" }),
+            ),
+        ];
+        // Every tool that is not read-only must be probed here on the inert
+        // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
+        // for the board), so a write tool added later cannot reach an inert
+        // repository without a test saying it is refused.
+        let probed: std::collections::BTreeSet<&str> = table
+            .iter()
+            .map(|(name, _)| *name)
+            .chain([
+                "waylode_add_task",
+                "waylode_import_tasks",
+                "waylode_complete_task",
+                "waylode_delete_task",
+                "waylode_merge_tasks",
+            ])
+            .collect();
+        let unprobed: Vec<String> = tools()
+            .iter()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
+            .filter_map(|tool| tool["name"].as_str())
+            .filter(|name| !probed.contains(name))
+            .map(str::to_string)
+            .collect();
+        assert!(
+            unprobed.is_empty(),
+            "write tools with no inert-repository refusal probe: {unprobed:?}"
+        );
+        // Every probe is run and every miss is reported together, so one
+        // wrongly shaped probe does not hide the others.
+        let mut unrefused = Vec::new();
+        for (name, args) in table {
             let (error, message) = tool_json(name, args);
-            assert!(
-                error
-                    && message
-                        .as_str()
-                        .unwrap_or_default()
-                        .contains(crate::repository_trust::REQUIRED),
-                "{name} did not refuse untrusted repository: {message}"
-            );
+            let refused = error
+                && message
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(crate::repository_trust::REQUIRED);
+            if !refused {
+                unrefused.push(format!("{name}: {message}"));
+            }
         }
+        assert!(
+            unrefused.is_empty(),
+            "tools that did not refuse an inert repository: {unrefused:#?}"
+        );
     }
 
     #[test]

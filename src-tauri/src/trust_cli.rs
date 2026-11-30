@@ -13,10 +13,12 @@
 //! can tell them apart: the trust store is plain JSON that user can already
 //! write. The interactive path (a terminal on both ends, no agent marker in the
 //! environment, the repository's folder name typed back) is a speed bump that
-//! stops an agent from approving by accident. `--yes` has no check at all and
-//! says so; it exists for setup scripts, and the record it leaves is labelled
+//! stops an agent from approving by accident. `--yes` skips the terminal and
+//! the typed name, for setup scripts, and the record it leaves is labelled
 //! [`GrantSource::CliScripted`] so a later reader of `--list` can tell it from
-//! a grant a person typed. A label is not a gate.
+//! a grant a person typed. A label is not a gate. What `--yes` does not skip is
+//! the agent-marker refusal: under an agent session it is refused like the
+//! interactive form, and no text an agent can read names it.
 //!
 //! The host (terminals, environment, input, output) is injected, so tests
 //! exercise every refusal without a real terminal and without reading the
@@ -171,29 +173,30 @@ pub fn run(command: TrustCommand, host: &mut Host<'_>) -> i32 {
     }
 }
 
-/// The checks a typed confirmation stands on: not inside an agent session, and a
-/// terminal on both ends. `None` when they hold, else the exit status after the
-/// reason has been written. `--yes` skips them and says so where it is handled.
+/// The checks a grant stands on. An agent marker refuses every form, `--yes`
+/// included: a setup script has no agent marker, so refusing one costs it
+/// nothing, while an agent that could add `--yes` would turn the check into a
+/// suggestion. The typed confirmation additionally needs a terminal on both
+/// ends. `None` when they hold, else the exit status after the reason has been
+/// written. The refusal says whose step this is and never names the flag.
 fn interactive_gate(scripted: bool, what: &str, host: &mut Host<'_>) -> Option<i32> {
-    if !scripted {
-        if let Some(marker) = crate::agent_env::running_under(host.env) {
-            let _ = writeln!(
-                host.stderr,
-                "waylode-mcp: refusing to grant trust from inside an agent session ({marker} is \
-                 set). Run `waylode-mcp trust {what}` yourself in a terminal; a setup script can \
-                 use `--yes`."
-            );
-            return Some(exit::REFUSED);
-        }
-        if !host.stdin_is_terminal || !host.stderr_is_terminal {
-            let _ = writeln!(
-                host.stderr,
-                "waylode-mcp: `trust` asks you to type the folder name, and needs a \
-                 terminal on stdin and stderr to do it. Run it in a terminal, or use \
-                 `--yes` in a setup script."
-            );
-            return Some(exit::REFUSED);
-        }
+    if let Some(marker) = crate::agent_env::running_under(host.env) {
+        let _ = writeln!(
+            host.stderr,
+            "waylode-mcp: refusing to grant trust from inside an agent session ({marker} is \
+             set). This needs the person who owns this host: ask them to run \
+             `waylode-mcp trust {what}` in their own terminal. Do not retry."
+        );
+        return Some(exit::REFUSED);
+    }
+    if !scripted && (!host.stdin_is_terminal || !host.stderr_is_terminal) {
+        let _ = writeln!(
+            host.stderr,
+            "waylode-mcp: `trust` asks you to type the folder name, and needs a \
+             terminal on stdin and stderr to do it. Run it in a terminal; over ssh, \
+             `ssh -t <host> waylode-mcp trust {what}`."
+        );
+        return Some(exit::REFUSED);
     }
     None
 }
@@ -209,6 +212,19 @@ fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
             return exit::REFUSED;
         }
     };
+    if preview.scope == repository_trust::TrustScope::Folder {
+        // Recording nothing is right (a folder already admits it), but "covers
+        // every working tree" is a claim about a repository approval, which
+        // does not exist here. Say what does cover it.
+        let _ = writeln!(
+            host.stdout,
+            "Already trusted: the repository at {} is inside a trusted folder, so no approval \
+             of its own was recorded. It stays trusted only while that folder is \
+             (`waylode-mcp trust --list` shows the folders).",
+            preview.common_dir
+        );
+        return exit::OK;
+    }
     if preview.scope.runs_code() && preview.scope != repository_trust::TrustScope::Checkout {
         let _ = writeln!(
             host.stdout,
@@ -226,6 +242,19 @@ fn grant(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
         preview.worktrees,
         if preview.worktrees == 1 { "" } else { "s" }
     );
+    if let Some(reason) = &preview.not_inert {
+        let _ = writeln!(
+            host.stderr,
+            "Why it asks: Git and the read tools are not admitted without approval because {reason}."
+        );
+    }
+    if preview.always_ask {
+        let _ = writeln!(
+            host.stderr,
+            "Revoked earlier: it asks until it is trusted again, even where nothing in its \
+             Git setup runs code."
+        );
+    }
     let source = if scripted {
         let _ = writeln!(
             host.stderr,
@@ -300,6 +329,7 @@ fn grant_folder(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
             "Already trusted: every repository inside {} is. Nothing was recorded.",
             preview.path
         );
+        note_revoked_inside(&preview.path, host);
         return exit::OK;
     }
     let _ = writeln!(
@@ -353,12 +383,39 @@ fn grant_folder(path: &str, scripted: bool, host: &mut Host<'_>) -> i32 {
                 preview.path,
                 source.as_str()
             );
+            note_revoked_inside(&preview.path, host);
             exit::OK
         }
         Err(error) => {
             let _ = writeln!(host.stderr, "waylode-mcp: {}", error.message());
             exit::REFUSED
         }
+    }
+}
+
+/// A repository a person revoked keeps asking even inside a trusted folder, so
+/// "every repository inside it" is not the whole truth until it is said.
+fn note_revoked_inside(folder: &str, host: &mut Host<'_>) {
+    let Ok(listing) = repository_trust::list_grants() else {
+        return;
+    };
+    let inside: Vec<String> = listing
+        .always_ask
+        .iter()
+        .filter(|entry| entry.live && entry.repository.starts_with(folder))
+        .map(|entry| entry.repository.display().to_string())
+        .collect();
+    if !inside.is_empty() {
+        let _ = writeln!(
+            host.stdout,
+            "Not covered: {} repositor{} inside it {} revoked and still ask: {}. Trust {} \
+             individually to end that.",
+            inside.len(),
+            if inside.len() == 1 { "y" } else { "ies" },
+            if inside.len() == 1 { "was" } else { "were" },
+            inside.join(", "),
+            if inside.len() == 1 { "it" } else { "each" },
+        );
     }
 }
 
@@ -370,35 +427,44 @@ fn list(host: &mut Host<'_>) -> i32 {
             return exit::REFUSED;
         }
     };
+    if listing.from_legacy_store {
+        let _ = writeln!(
+            host.stdout,
+            "Showing the pre-rename trust store: nothing has been recorded in the current one yet."
+        );
+    }
     if listing.grants.is_empty() && listing.folders.is_empty() && listing.always_ask.is_empty() {
         let _ = writeln!(host.stdout, "No repository grants are recorded.");
     }
     for entry in &listing.grants {
         let _ = writeln!(
             host.stdout,
-            "{:<12} {:<8} {}  (approved from {})",
+            "{:<12} {:<8} {}  {}(approved from {})",
             entry.granted_by.as_str(),
             entry.status(),
             entry.repository.display(),
+            when(entry.granted_at),
             entry.approved.display()
         );
     }
     for entry in &listing.folders {
         let _ = writeln!(
             host.stdout,
-            "{:<12} {:<8} folder {}  (every repository inside it)",
+            "{:<12} {:<8} folder {}  {}(every repository inside it)",
             entry.granted_by.as_str(),
             if entry.live { "trusted" } else { "stale" },
             entry.folder.display(),
+            when(entry.granted_at),
         );
     }
     for entry in &listing.always_ask {
         let _ = writeln!(
             host.stdout,
-            "{:<12} {:<8} {}  (revoked: asks even where a rule would admit it)",
+            "{:<12} {:<8} {}  {}(revoked: asks even where a rule would admit it)",
             "-",
             if entry.live { "ask" } else { "stale" },
             entry.repository.display(),
+            when(entry.granted_at),
         );
     }
     // A cut or partly unreadable listing must not read as the whole store.
@@ -422,6 +488,32 @@ fn list(host: &mut Host<'_>) -> i32 {
     exit::OK
 }
 
+/// `2026-11-29 07:13:00Z, ` for a recorded time, nothing for a record that has
+/// none. UTC and to the second, so two machines print the same line.
+fn when(unix_seconds: Option<u64>) -> String {
+    let Some(seconds) = unix_seconds else {
+        return String::new();
+    };
+    let days = (seconds / 86_400) as i64;
+    let rest = seconds % 86_400;
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}Z, ",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,6 +530,22 @@ mod tests {
     /// typed input would. Nothing here reads the real terminal or the real
     /// environment, which on a developer's machine holds `CLAUDECODE`.
     fn run_as(args: &[&str], terminals: bool, env: &[(&str, &str)], typed: &str) -> Outcome {
+        // A listing reads every record in the process-wide store; the test that
+        // plants an unreadable record holds the write side while it is there.
+        let _listing = (args.first() == Some(&"--list"))
+            .then(|| STORE_LISTING.read().unwrap_or_else(|e| e.into_inner()));
+        run_as_unlocked(args, terminals, env, typed)
+    }
+
+    /// Serialises `--list` against a deliberately corrupt record in the shared store.
+    static STORE_LISTING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+    fn run_as_unlocked(
+        args: &[&str],
+        terminals: bool,
+        env: &[(&str, &str)],
+        typed: &str,
+    ) -> Outcome {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let command = parse(&args).expect("a well-formed command line");
         let lookup = |name: &str| {
@@ -543,12 +651,47 @@ mod tests {
     }
 
     #[test]
+    fn a_list_with_an_unreadable_record_exits_incomplete_and_still_lists_the_rest() {
+        let (_keep, repo) = untrusted_repo("list-incomplete");
+        run_as(&["--yes", path(&repo)], false, &[], "");
+        let root = repository_trust::persistent_root_for_test();
+        let bad = root.join("0000000000000000.repository.json");
+        let out = {
+            let _exclusive = STORE_LISTING.write().unwrap_or_else(|e| e.into_inner());
+            std::fs::write(&bad, b"{ not json").unwrap();
+            let out = run_as_unlocked(&["--list"], false, &[], "");
+            std::fs::remove_file(&bad).unwrap();
+            out
+        };
+        assert_eq!(out.code, exit::INCOMPLETE, "{}", out.stderr);
+        assert!(
+            out.stderr.contains("this list is incomplete"),
+            "{}",
+            out.stderr
+        );
+        assert!(out.stdout.contains("cli_scripted"), "{}", out.stdout);
+    }
+
+    #[test]
+    fn a_recorded_time_prints_in_utc_and_a_missing_one_prints_nothing() {
+        assert_eq!(when(None), "");
+        assert_eq!(when(Some(0)), "1970-01-01 00:00:00Z, ");
+        assert_eq!(when(Some(951_782_400)), "2000-02-29 00:00:00Z, ");
+        assert_eq!(when(Some(1_800_000_000)), "2027-01-15 08:00:00Z, ");
+    }
+
+    #[test]
     fn without_a_terminal_it_refuses_and_records_nothing() {
         let (_keep, repo) = untrusted_repo("no-tty");
         let out = run_as(&[path(&repo)], false, &[], &typed_name(&repo));
         assert_eq!(out.code, exit::REFUSED, "{}", out.stderr);
         assert!(out.stderr.contains("terminal"), "{}", out.stderr);
-        assert!(out.stderr.contains("--yes"), "{}", out.stderr);
+        assert!(out.stderr.contains("ssh -t"), "{}", out.stderr);
+        assert!(
+            !out.stderr.contains("--yes"),
+            "the refusal an agent reads must not hand it the bypass: {}",
+            out.stderr
+        );
         assert!(!trusted(&repo));
         // Either stream alone is not enough: stdin a terminal but stderr piped.
         let args = vec![path(&repo).to_string()];
@@ -583,8 +726,50 @@ mod tests {
             assert_eq!(out.code, exit::REFUSED, "{marker}: {}", out.stderr);
             assert!(out.stderr.contains(marker), "{}", out.stderr);
             assert!(out.stderr.contains("agent"), "{}", out.stderr);
+            assert!(
+                !out.stderr.contains("--yes") && !out.stderr.contains("yourself"),
+                "{marker}: {}",
+                out.stderr
+            );
+            assert!(
+                out.stderr.contains("person who owns this host"),
+                "{}",
+                out.stderr
+            );
             assert!(!trusted(&repo), "{marker}");
         }
+    }
+
+    /// The owner's decision (2026-11-29): `--yes` is for setup scripts, which
+    /// carry no agent marker. Under one it is refused like every other form, for
+    /// a repository and for a folder, with the same words and nothing recorded.
+    #[test]
+    fn yes_under_an_agent_marker_is_refused_and_records_nothing() {
+        let (_keep, repo) = untrusted_repo("yes-under-agent");
+        for marker in [
+            "CLAUDECODE",
+            "CODEX_SANDBOX",
+            "CODEX_SANDBOX_NETWORK_DISABLED",
+            "WAYLODE_RUNNER_AGENT",
+        ] {
+            for terminals in [false, true] {
+                let out = run_as(&["--yes", path(&repo)], terminals, &[(marker, "1")], "");
+                assert_eq!(out.code, exit::REFUSED, "{marker}: {}", out.stderr);
+                assert!(out.stderr.contains(marker), "{}", out.stderr);
+                assert!(!out.stderr.contains("--yes"), "{}", out.stderr);
+                assert!(!trusted(&repo), "{marker}: --yes must not grant");
+            }
+        }
+        let folder = repo.parent().unwrap();
+        let out = run_as(
+            &["--yes", "--folder", path(folder)],
+            false,
+            &[("CLAUDECODE", "1")],
+            "",
+        );
+        assert_eq!(out.code, exit::REFUSED, "{}", out.stderr);
+        assert!(!out.stderr.contains("--yes"), "{}", out.stderr);
+        assert!(!trusted(&repo));
     }
 
     #[test]
@@ -661,9 +846,9 @@ mod tests {
     }
 
     #[test]
-    fn yes_needs_no_terminal_and_no_agent_check_and_is_recorded_as_scripted() {
+    fn yes_needs_no_terminal_and_is_recorded_as_scripted() {
         let (_keep, repo) = untrusted_repo("scripted");
-        let out = run_as(&["--yes", path(&repo)], false, &[("CLAUDECODE", "1")], "");
+        let out = run_as(&["--yes", path(&repo)], false, &[], "");
         assert_eq!(out.code, exit::OK, "{}", out.stderr);
         assert!(trusted(&repo));
         assert_eq!(recorded_as(&repo), Some(GrantSource::CliScripted));
@@ -831,6 +1016,43 @@ mod tests {
     }
 
     #[test]
+    fn trusting_a_repository_a_folder_already_covers_says_so_and_records_nothing() {
+        let (_keep, folder, repo) = folder_with_a_hooked_repo("covered-message");
+        let granted = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
+        assert_eq!(granted.code, exit::OK, "{}", granted.stderr);
+        let out = run_as(&["--yes", path(&repo)], false, &[], "");
+        assert_eq!(out.code, exit::OK, "{}", out.stderr);
+        assert!(
+            out.stdout.contains("inside a trusted folder"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            !out.stdout.contains("covers every working tree"),
+            "that sentence describes a repository approval, which was not recorded: {}",
+            out.stdout
+        );
+        assert_eq!(recorded_as(&repo), None, "nothing was recorded for it");
+    }
+
+    #[test]
+    fn a_revoked_repository_inside_a_folder_is_named_as_not_covered() {
+        let (_keep, folder, repo) = folder_with_a_hooked_repo("revoked-inside");
+        run_as(&["--yes", path(&repo)], false, &[], "");
+        let revoked = run_as(&["--revoke", path(&repo)], false, &[], "");
+        assert_eq!(revoked.code, exit::OK, "{}", revoked.stderr);
+        let granted = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
+        assert_eq!(granted.code, exit::OK, "{}", granted.stderr);
+        assert!(granted.stdout.contains("Not covered"), "{}", granted.stdout);
+        assert!(
+            granted.stdout.contains(path(&repo).trim_end_matches('/')),
+            "{}",
+            granted.stdout
+        );
+        assert!(!trusted(&repo), "a folder does not end a person's revoke");
+    }
+
+    #[test]
     fn yes_trusts_a_folder_as_scripted_and_listing_and_revoking_show_and_end_it() {
         let (_keep, folder, repo) = folder_with_a_hooked_repo("scripted-folder");
         let granted = run_as(&["--yes", "--folder", path(&folder)], false, &[], "");
@@ -868,6 +1090,7 @@ mod tests {
         let places = folder::Places {
             home: Some(std::fs::canonicalize(&folder).unwrap()),
             temporary: Vec::new(),
+            ..folder::Places::default()
         };
         let command = parse(&[
             "--yes".to_string(),

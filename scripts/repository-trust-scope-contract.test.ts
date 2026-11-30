@@ -70,7 +70,7 @@ describe("the trust scope contract", () => {
 
   it("names the surfaces a grant can come from the way the settings panel shows them", () => {
     const rust = rustVariants(read(TRUST_RS), "GrantSource");
-    expect([...rust].sort()).toEqual(["cli", "cli_scripted", "desktop"]);
+    expect([...rust].sort()).toEqual(["cli", "cli_scripted", "desktop", "unknown"]);
     const panel = read(path.join(ROOT, "src", "lib", "repos", "trustedFolders.ts"));
     for (const source of rust) {
       expect(panel, `trustedFolders.ts must say what ${source} means`).toMatch(

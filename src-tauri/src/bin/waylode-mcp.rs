@@ -800,7 +800,7 @@ USAGE:
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
     waylode-mcp read <uri> [--compact] [--timeout-ms N]
-    waylode-mcp trust <path> | --yes <path> | --list | --revoke <path>
+    waylode-mcp trust <path> | --yes <path> | --folder <dir> | --list | --revoke <path>
 
 With no arguments it speaks JSON-RPC (MCP) over stdin and stdout until stdin
 closes. An MCP host starts it that way; see `npm run mcp:install`.
@@ -818,14 +818,19 @@ deferred under load is deferred here too.
     echo '{\"repo_path\":\"/abs/repo\",\"title\":\"...\"}' | waylode-mcp call waylode_add_task --json - --write
     waylode-mcp read waylode://server/manifest
 
-`trust` grants a repository the trust every other command requires, on a host
-with no Waylode desktop (a Linux cloud or SSH machine). Run it yourself, in a
-terminal: it shows the repository and asks you to type its folder name, and it
-refuses without a terminal on stdin and stderr, and inside an agent session.
-`trust --yes <path>` skips that for a setup script and records the grant as
-scripted (an agent on this host could have run it, so that label is not a
-gate); `trust --list` shows each grant and who recorded it; `trust --revoke
-<path>` removes one. The desktop build grants in the Waylode app instead, and
+`trust` grants a repository the trust that running code in it requires (Git and
+the read tools already work in a repository whose own Git setup runs nothing),
+on a host with no Waylode desktop (a Linux cloud or SSH machine); it exists only
+in this headless build. It is for the person who owns the host, in a terminal:
+it shows the repository and asks them to type its folder name, and it refuses
+without a terminal on stdin and stderr, and inside an agent session.
+`trust --folder <dir>` trusts every repository inside <dir>, including ones
+added later (not the home folder or what contains it, temporary or shared
+folders, or a folder another account can write). `trust --yes <path>` skips the
+terminal for a setup script and records the grant as scripted; it is refused
+inside an agent session like every other form. `trust --list` shows each grant,
+trusted folder and \"always ask\", when it was recorded and by which surface;
+`trust --revoke <path>` removes one and makes it always ask. The desktop build grants in the Waylode app instead, and
 its `trust` says so and exits 1. This server never grants trust itself.
 
 A key=value is typed by the tool's schema: a string property takes the text as
@@ -922,6 +927,14 @@ fn version_text() -> String {
     )
 }
 
+/// The arguments as text, or the 1-based position of the first one that is not
+/// UTF-8.
+fn utf8_arguments(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>, usize> {
+    args.enumerate()
+        .map(|(index, arg)| arg.into_string().map_err(|_| index + 1))
+        .collect()
+}
+
 /// Answers a command line that is not a host's. Returns `None` to serve, or
 /// the arguments of a one-shot command for [`run_command`], which runs only
 /// after the process is set up as the server would be: logging, descriptor
@@ -929,7 +942,18 @@ fn version_text() -> String {
 /// with it when the caller's own timeout kills this process.
 fn answer_command_line() -> Option<Vec<String>> {
     use std::io::Write;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // `std::env::args()` panics on a non-UTF-8 argument, and the panic hook is
+    // not installed yet: say what is wrong and exit with the usage status.
+    let args = match utf8_arguments(std::env::args_os().skip(1)) {
+        Ok(args) => args,
+        Err(position) => {
+            eprintln!(
+                "waylode-mcp: argument {position} is not valid UTF-8; a path with such bytes \
+                 cannot be given to this command"
+            );
+            std::process::exit(2);
+        }
+    };
     let text = match invocation(&args) {
         Invocation::Serve => return None,
         Invocation::Command(args) => return Some(args),
@@ -1121,10 +1145,11 @@ fn desktop_trust_notice() -> CliOutput {
     CliOutput {
         code: exit_status::TOOL_ERROR,
         stdout: String::new(),
-        stderr: "waylode-mcp: grant trust in the Waylode app on this Mac: open the repository and \
+        stderr:
+            "waylode-mcp: grant trust in the Waylode app on this computer: open the repository and \
                  choose Trust and Open. `waylode-mcp trust` exists only in the headless Linux \
                  build, which has no app to open.\n"
-            .to_owned(),
+                .to_owned(),
     }
 }
 
@@ -1141,6 +1166,10 @@ fn run_trust(_args: &[String]) -> i32 {
 fn run_trust(args: &[String]) -> i32 {
     use std::io::IsTerminal;
     use waylode_lib::trust_cli;
+    // One-shot commands run at Warn (see `main`), which would drop the one log
+    // line each grant and revoke writes; `trust` is the command whose changes
+    // are worth keeping a record of.
+    log::set_max_level(log::LevelFilter::Info);
     let command = match trust_cli::parse(args) {
         Ok(command) => command,
         Err(message) => {
@@ -1153,6 +1182,15 @@ fn run_trust(args: &[String]) -> i32 {
     let stderr_is_terminal = io::stderr().is_terminal();
     let mut input = stdin.lock();
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
+    // Without a usable home folder no folder can be judged, so refuse here,
+    // before a prompt, rather than run with the home rule silently absent.
+    let places = match waylode_lib::repository_trust::folder::Places::here() {
+        Ok(places) => places,
+        Err(why) => {
+            eprintln!("waylode-mcp: {why}");
+            return trust_cli::exit::REFUSED;
+        }
+    };
     trust_cli::run(
         command,
         &mut trust_cli::Host {
@@ -1162,7 +1200,7 @@ fn run_trust(args: &[String]) -> i32 {
             input: &mut input,
             stdout: &mut stdout,
             stderr: &mut stderr,
-            places: &waylode_lib::repository_trust::folder::Places::here(),
+            places: &places,
         },
     )
 }
@@ -3013,13 +3051,33 @@ mod cli_tests {
         assert_eq!(lines.next(), None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_argument_is_named_by_position_not_a_panic() {
+        use std::os::unix::ffi::OsStringExt;
+        let bad = std::ffi::OsString::from_vec(vec![b'/', 0xff, b'x']);
+        let args = vec!["trust".into(), bad];
+        assert_eq!(utf8_arguments(args.into_iter()), Err(2));
+        let ok: Vec<std::ffi::OsString> = vec!["trust".into(), "/a".into()];
+        assert_eq!(
+            utf8_arguments(ok.into_iter()),
+            Ok(vec!["trust".to_string(), "/a".to_string()])
+        );
+    }
+
     #[test]
     fn trust_is_a_routed_command_not_an_unknown_argument() {
         assert_eq!(
             invocation(&args(&["trust", "--list"])),
             Invocation::Command(args(&["trust", "--list"]))
         );
-        for form in ["trust <path>", "--yes <path>", "--list", "--revoke <path>"] {
+        for form in [
+            "trust <path>",
+            "--yes <path>",
+            "--folder <dir>",
+            "--list",
+            "--revoke <path>",
+        ] {
             assert!(USAGE.contains(form), "--help lacks `trust {form}`");
         }
     }
@@ -3033,7 +3091,7 @@ mod cli_tests {
         assert_eq!(notice.code, 1);
         assert!(notice.stdout.is_empty());
         assert!(
-            notice.stderr.contains("Waylode app on this Mac"),
+            notice.stderr.contains("Waylode app on this computer"),
             "{}",
             notice.stderr
         );

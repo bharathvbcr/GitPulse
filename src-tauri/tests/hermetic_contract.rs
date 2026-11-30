@@ -161,6 +161,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "rewritten to the per-process root by the constructor",
     ),
     (
+        "XDG_DATA_HOME",
+        "rewritten to the per-process root by the constructor",
+    ),
+    (
         "XDG_STATE_HOME",
         "rewritten to the per-process root by the constructor",
     ),
