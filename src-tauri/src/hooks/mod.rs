@@ -4878,11 +4878,13 @@ pub fn session_brief(snapshot: &InsightsSnapshot, here: &str, source: &str) -> S
 /// (`tmp`, `.cache` and `.claude` are), and the cleaner's agent scratch scope
 /// knows it, so output kept there is accounted for. The path is absolute
 /// because a relative `--target-dir` or `CARGO_TARGET_DIR` is invisible to the
-/// check that a build is still running in it.
+/// check that a build is still running in it. The line also carries the lane
+/// build rules: one target per lane, `CARGO_INCREMENTAL=0`, never shared by
+/// concurrent lanes, removed by its owner when the lane ends.
 fn scratch_build_line(checkout: &str) -> String {
     let root = checkout.trim_end_matches('/');
     format!(
-        "scratch builds: put throwaway build output in {root}/.gitpulse/scratch/target-<label>, as an absolute --target-dir or CARGO_TARGET_DIR (a relative one is resolved against the build's working directory); never put build output directly inside a checkout's .claude/ folder, because new session worktrees are seeded with a copy of it"
+        "scratch builds: one target per lane in {root}/.gitpulse/scratch/target-<label> (absolute --target-dir or CARGO_TARGET_DIR, CARGO_INCREMENTAL=0), never shared by concurrent lanes; delete it when the lane ends once nothing holds it; never put build output directly inside a checkout's .claude/ folder: new worktrees are seeded with a copy of it"
     )
 }
 
@@ -11367,6 +11369,14 @@ done
             named[0]
         );
         assert!(named[0].contains("absolute --target-dir"), "{}", named[0]);
+        assert!(
+            named[0].contains("one target per lane")
+                && named[0].contains("CARGO_INCREMENTAL=0")
+                && named[0].contains("never shared by concurrent lanes")
+                && named[0].contains("delete it when the lane ends"),
+            "the brief carries the lane build rules: {}",
+            named[0]
+        );
         assert!(
             named[0].contains("never put build output directly inside a checkout's .claude/")
                 && named[0].contains("seeded with a copy"),
