@@ -66,7 +66,7 @@ mod common;
 
 #[cfg(unix)]
 mod bench {
-    use super::common::fixture::{git, trust_repo};
+    use super::common::fixture::{count_git_processes, git, trust_repo};
     use super::common::{interleave, Case, Report, Row, Sample};
     use std::io;
     use std::path::{Path, PathBuf};
@@ -81,6 +81,9 @@ mod bench {
     /// Samples per row for rows that start none.
     const EVAL_SAMPLES: usize = 301;
     const WARMUP: usize = 3;
+    /// Git processes `resolve_repo_git_safe` starts for a repository whose own
+    /// files say whether it is bare: none.
+    const RESOLVE_LAUNCHES: u64 = 0;
     /// `MAX_WORKTREE_ENTRIES` is 4096 and the inert test refuses a registry at
     /// or beyond it, so 4095 is the largest registry that is still inert.
     const WORKTREE_SIZES: [usize; 3] = [0, 32, 4095];
@@ -374,13 +377,25 @@ mod bench {
         }
     }
 
-    /// Whether `git rev-parse` through `resolve_repo_git_safe` named a work tree.
-    fn resolve_case<'a>(name: String, fixture: &'a Fixture) -> Case<'a> {
-        Case::new(name, move || {
+    /// `resolve_repo_git_safe`, with the Git processes one call starts counted
+    /// from Git's own trace in an untimed pass and asserted equal to
+    /// `launches`: the row proves which path it timed (the repository's files
+    /// answering, or a `git rev-parse`) before any sample.
+    fn resolve_case<'a>(name: String, fixture: &'a Fixture, launches: u64) -> Case<'a> {
+        let resolve = move || {
             let resolved = git_cli::resolve_repo_git_safe(fixture.path())
                 .unwrap_or_else(|e| panic!("{}: {}", fixture.label, e.message()));
             assert!(!resolved.is_bare, "{}: fixture is not bare", fixture.label);
-            fixture.counters(Sample::default())
+        };
+        let (_, started) = count_git_processes(resolve);
+        assert_eq!(
+            started, launches,
+            "{}: resolve_repo_git_safe started {started} git processes, this row is about {launches}",
+            fixture.label
+        );
+        Case::new(name, move || {
+            resolve();
+            fixture.counters(Sample::default().counter("git_processes", launches))
         })
         .ungated()
     }
@@ -532,10 +547,12 @@ mod bench {
                 resolve_case(
                     "null A: resolve_repo_git_safe, explicit grant".into(),
                     granted,
+                    RESOLVE_LAUNCHES,
                 ),
                 resolve_case(
                     "null B: resolve_repo_git_safe, explicit grant".into(),
                     granted,
+                    RESOLVE_LAUNCHES,
                 ),
             ],
             samples,
@@ -548,14 +565,39 @@ mod bench {
             spread_percent(&resolve_null)
         ));
         report.extend(resolve_null);
-        let resolve_cases = [
+        // A repository whose config the files cannot settle (`extensions.worktreeConfig`
+        // may be overridden by `config.worktree`) is the one that still asks Git.
+        let undecided = root.join("needs-git");
+        plain_repo(&undecided);
+        git(&undecided, &["config", "extensions.worktreeConfig", "true"]);
+        trust_repo(&undecided);
+        let undecided = Fixture {
+            label: "explicit grant, config needs Git".into(),
+            cwd: Some(undecided),
+            expect: Expect::Scope(TrustScope::Repository),
+            depth: 0,
+            registry: 0,
+        };
+        prove(&program, &undecided);
+        let mut resolve_cases: Vec<Case<'_>> = [
             "explicit grant",
             "inert, 0 worktrees",
             "inert, 4095 worktrees",
         ]
         .into_iter()
-        .map(|label| resolve_case(format!("resolve_repo_git_safe: {label}"), by(label)))
+        .map(|label| {
+            resolve_case(
+                format!("resolve_repo_git_safe: {label}"),
+                by(label),
+                RESOLVE_LAUNCHES,
+            )
+        })
         .collect();
+        resolve_cases.push(resolve_case(
+            format!("resolve_repo_git_safe: {}", undecided.label),
+            &undecided,
+            1,
+        ));
         report.extend(interleave(resolve_cases, samples, warmup));
         report.finish();
     }
