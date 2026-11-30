@@ -54,6 +54,20 @@ describe("resizes in the log", () => {
     f.owner.dispose(); await flush();
   });
 
+  it("holds a resize made before the session has an id and sends it once the start finishes", async () => {
+    // Why TerminalSession's spawn does not queue the fit it makes to the grid a tab starts at:
+    // the lifecycle would send the new PTY the size it began with, a SIGWINCH for a program nobody is looking at.
+    const f = fixture();
+    f.owner.resize(16, 190, "spawn");
+    await flush();
+    expect(f.transport.resize).not.toHaveBeenCalled();
+    await f.owner.start();
+    await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenCalledWith("native-r", 16, 190);
+    f.owner.dispose(); await flush();
+  });
+
   it("names a resize that did not say why as unknown, and logs nothing for a refused size", async () => {
     const f = fixture();
     await f.owner.start();

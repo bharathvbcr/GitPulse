@@ -81,6 +81,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const attachNudges = [];
       /** Lines a warm- session's replay ring holds when it is attached (0: the one-line ring). */
       let warmRingLines = 0;
+      /** Every resize call a warm- session's PTY received, including one that repeats the size it already has. */
+      const warmResizeCalls = [];
       /** The resource tier `cmd_host_load_status` reports. */
       let hostTier = "standard";
       /** A ring of `lines` numbered lines of about 112 bytes each, the last one numbered `lines`. */
@@ -174,6 +176,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // A warm- session's PTY is sized, and the kernel signals a program only when its
             // window size changes: a resize to the size it already has is not a resize.
             if (args.sessionId.startsWith("warm-")) {
+              warmResizeCalls.push({ id: args.sessionId, rows: args.rows, cols: args.cols });
               const was = livePty.get(args.sessionId) ?? livePtyDefault;
               livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
               if (was && was.rows === args.rows && was.cols === args.cols) { showReport(); return null; }
@@ -3985,6 +3988,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`one deferred tab was warmed, the one nearest the shown tab, and no more than PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX && deferredAttaches()[0].sessionId === "warm-2", () => JSON.stringify(deferredAttaches()));
           check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
           check("warming told no PTY a new size, counting the host's own attach nudges", () => attachNudges.length === 0 && told().length === 0, () => JSON.stringify({ attachNudges, told: told() }));
+          // The emulator's own grid (`data-grid`), not what the PTY was told: a warmed tab parsed its replay
+          // at whatever grid xterm held, and was resized to the attach grid on its first visible frame.
+          // The panes are in strip order and the page's own first tab precedes the eight restored ones.
+          const gridOf = (id) => { const panes = [...document.querySelectorAll("[data-pane-id]")]; return panes[panes.length - ids.length + ids.indexOf(id)]?.querySelector("[data-terminal-session]")?.getAttribute("data-grid"); };
+          const warmedRow = deferredAttaches()[0];
+          check("a warmed tab's emulator holds the grid it attached at, before anyone has seen it", () => warmedRow && gridOf(warmedRow.sessionId) === `${warmedRow.cols}x${warmedRow.rows}`, () => JSON.stringify({ emulator: gridOf(warmedRow?.sessionId), attached: warmedRow && `${warmedRow.cols}x${warmedRow.rows}`, panes: [...document.querySelectorAll("[data-pane-id]")].map((p) => [p.getAttribute("data-pane-id"), p.querySelector("[data-terminal-session]")?.getAttribute("data-grid")]) }));
+          check("and no resize call reached a warmed PTY at all, even one repeating the size it attached at", () => warmResizeCalls.filter((row) => row.id !== "warm-1").length === 0, () => JSON.stringify(warmResizeCalls));
           check("replayed output marks no warmed tab unread", () => visible('[aria-label="Unread output"]').length === 0);
           check("a warmed pane is hidden again once its session has started", () => [...document.querySelectorAll("[data-pane-id]")].every((pane) => !pane.classList.contains("invisible")));
           const warmedId = deferredAttaches()[0]?.sessionId;
@@ -3993,6 +4003,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           visible('[role="tab"]')[warmedIndex]?.click();
           await wait(700);
           check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
+          check("and its emulator is not resized by the show", () => gridOf(warmedId) === `${warmedRow.cols}x${warmedRow.rows}`, () => JSON.stringify({ emulator: gridOf(warmedId), attached: `${warmedRow.cols}x${warmedRow.rows}` }));
           check("and it does not attach a second time", () => warmAttaches().filter((row) => row.sessionId === warmedId).length === 1);
           check("the shown tab is drawn by WebGL, as in the default configuration", () => visible("[data-pane-id] .xterm-screen canvas").length > 0);
           // What a user sees: the last line the ring held, and then what the program prints next. Rows are

@@ -1146,7 +1146,8 @@
       return true;
     });
     created.onResize(({ cols, rows }) => {
-      lifecycle?.resize(rows, cols, fitCause);
+      container?.setAttribute("data-grid", `${cols}x${rows}`);
+      if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause);
     });
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
@@ -1289,6 +1290,8 @@
    */
   /** Why the fit that is running asked for a resize; read by the emulator's `onResize`. */
   let fitCause: ResizeCause = "unknown";
+  /** The emulator is being fitted to the grid its PTY is about to start at: no PTY exists to tell, and the start is told it. */
+  let startingAtGrid = false;
   function fitNow(cause: ResizeCause = "unknown") {
     if (disposed || !fitAddon || !term) return;
     fitCause = cause;
@@ -1497,6 +1500,14 @@
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
+          // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
+          // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
+          // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
+          if (term && hasRenderedBox(container) && (term.cols !== cols || term.rows !== rows)) {
+            startingAtGrid = true;
+            try { fitNow("spawn"); } finally { startingAtGrid = false; }
+          }
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
@@ -2561,6 +2572,7 @@
       host.addEventListener("contextmenu", onViewportContextMenu);
       const t = ensureTerm();
       t?.open(host);
+      if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
         gpu = createGpuRenderer({
