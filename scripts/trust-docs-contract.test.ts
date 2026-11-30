@@ -234,7 +234,7 @@ describe("specification 004", () => {
     for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) {
       expect(line(id), id).toMatch(/^- \[x\]/);
       expect(line(id), id).toMatch(/on `main` via 5fbfccf65/);
-      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|fix\/l\d/);
+      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|fix\/l\d|\(base:|lane `remote|remote\/p\d/);
     }
     expect(line("T-25")).toContain("waylode-ptyd");
     // T-55 is held by the owner; landing the integration does not deliver it.
