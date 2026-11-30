@@ -123,7 +123,7 @@ export async function main(argv = process.argv.slice(2)) {
     const timer = setTimeout(() => {
       timedOut = true;
       try {
-        if (grouped) process.kill(-child.pid, "SIGKILL");
+        if (grouped && child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
         else child.kill("SIGKILL");
       } catch {
         child.kill("SIGKILL");

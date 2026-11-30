@@ -199,7 +199,10 @@ export function scanAnnotatedCommands(roots) {
       if (!entry.name.endsWith(".rs")) continue;
       const lines = readFileSync(full, "utf8").split("\n");
       for (let index = 0; index < lines.length; index += 1) {
-        if (!/^\s*#\[tauri::command\b/.test(lines[index])) continue;
+        // A command the headless build also compiles is declared
+        // `#[cfg_attr(feature = "gui", tauri::command...)]`: the desktop
+        // registers it, the headless build calls it as a plain function.
+        if (!/^\s*#\[(?:cfg_attr\(feature = "gui", )?tauri::command\b/.test(lines[index])) continue;
         // The fn may sit a few lines below the attribute (other attributes,
         // doc comments, or a multi-line signature can intervene).
         for (let ahead = index + 1; ahead < Math.min(index + 8, lines.length); ahead += 1) {
