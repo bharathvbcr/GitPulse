@@ -2751,16 +2751,27 @@ mod sweep_tests {
         );
     }
 
-    /// Closing wakes the sweeper, which then stops.
+    /// Closing wakes the sweeper, which then stops: its thread is the only
+    /// other holder of the connection, so the connection is back to one owner
+    /// once it has returned. A sweeper that never heard the close would sit
+    /// parked for `LONGEST_CALL` holding the connection and its stream
+    /// descriptors, which a counter that merely stopped changing cannot tell
+    /// from one that exited.
     #[test]
     fn closing_a_connection_ends_its_sweeper() {
         let (conn, _peer) = silent_connection();
         std::thread::sleep(Duration::from_millis(100));
+        assert!(Arc::strong_count(&conn) > 1, "the sweeper is not running");
         conn.close();
-        std::thread::sleep(Duration::from_millis(150));
-        let settled = conn.sweeps.load(Ordering::Relaxed);
-        std::thread::sleep(Duration::from_millis(150));
-        assert_eq!(conn.sweeps.load(Ordering::Relaxed), settled);
-        assert!(settled <= 3, "it looked {settled} times");
+        let limit = Instant::now() + crate::test_support::coverage_relaxed(Duration::from_secs(5));
+        while Arc::strong_count(&conn) > 1 && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            Arc::strong_count(&conn),
+            1,
+            "the sweeper was still holding the connection after close"
+        );
+        assert!(conn.sweeps.load(Ordering::Relaxed) <= 3);
     }
 }
