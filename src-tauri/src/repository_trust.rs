@@ -1274,6 +1274,15 @@ pub(crate) fn git_directories(repo: &Path) -> Result<(PathBuf, PathBuf), Command
     Ok((current.git_dir.path, current.common_dir.path))
 }
 
+/// What `core.bare` is for the repository whose common Git directory is
+/// `common_dir`, from its own `config` alone: `Some` only when that file decides
+/// it (see [`inert::core_bare`] for every way it does not). A metadata read, so
+/// it asks no question Git has to be started to answer.
+pub(crate) fn core_bare_of(common_dir: &Path) -> Option<bool> {
+    let text = bounded_text(&common_dir.join("config"), inert::MAX_CONFIG_BYTES).ok()?;
+    inert::core_bare(&text)
+}
+
 /// Require a person's approval: a stored or session grant, or a trusted folder
 /// the repository sits in. Called at admission and again at process spawn.
 ///

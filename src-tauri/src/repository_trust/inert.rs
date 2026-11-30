@@ -413,6 +413,59 @@ pub(crate) fn settings(text: &str) -> Result<Vec<Setting>, NotInert> {
     Ok(out)
 }
 
+/// What `core.bare` is for the repository whose `config` reads `text`, when the
+/// text alone decides it; `None` whenever Git could answer differently from what
+/// this read, so the caller asks Git instead of guessing.
+///
+/// Reads through [`settings`], so it inherits every refusal that has: an
+/// `[include]` or `[includeIf]` section (another file could set the key), a
+/// config that does not parse, a value it cannot read. `extensions.worktreeConfig`
+/// is refused too, because `config.worktree` is read after this file and can set
+/// `core.bare` again, and so is `core.worktree`, which changes what Git calls a
+/// work tree and so what it answers for bare-ness. Every occurrence of the key is read and the last wins, as in
+/// Git; a bare `bare` key is true. An absent key is `Some(false)`: a repository
+/// whose config does not say it is bare is not.
+#[cfg(unix)]
+pub(crate) fn core_bare(text: &str) -> Option<bool> {
+    let settings = settings(text).ok()?;
+    let own = |setting: &&Setting, section: &str, key: &str| {
+        setting.section == section && setting.subsection.is_none() && setting.key == key
+    };
+    if settings.iter().any(|setting| {
+        own(&setting, "extensions", "worktreeconfig") || own(&setting, "core", "worktree")
+    }) {
+        return None;
+    }
+    let mut bare = false;
+    for setting in settings.iter().filter(|s| own(s, "core", "bare")) {
+        bare = match setting.value.as_deref() {
+            None => true,
+            Some(value) => git_bool(value)?,
+        };
+    }
+    Some(bare)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn core_bare(_text: &str) -> Option<bool> {
+    // Settings are only readable where inert admission is (see `assess`), so
+    // here Git always answers.
+    None
+}
+
+/// A config boolean as Git reads one: `true`/`yes`/`on`, `false`/`no`/`off` and
+/// the empty string, or an integer (zero is false). Anything else is `None`
+/// rather than a guess, so the caller falls back to Git.
+#[cfg(unix)]
+fn git_bool(value: &str) -> Option<bool> {
+    let value = value.trim();
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "false" | "no" | "off" | "" => Some(false),
+        other => other.parse::<i64>().ok().map(|n| n != 0),
+    }
+}
+
 #[cfg(unix)]
 /// One `key = value` line as the events delivered it.
 struct Pending {
