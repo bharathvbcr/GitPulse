@@ -203,7 +203,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const refused = splitHintRefusals.get(args.sessionId) ?? 0;
             const known = sessions.has(args.sessionId) && refused === 0;
-            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, known });
+            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, known, t: performance.now() });
             if (refused > 0) { splitHintRefusals.set(args.sessionId, refused - 1); return false; }
             const list = Array.isArray(args.grids) ? args.grids : args.grid ? [args.grid] : [];
             if (list.length) { splitHintLists.set(args.sessionId, list.map((g) => ({ ...g }))); splitHints.set(args.sessionId, list[0]); }
@@ -4145,8 +4145,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const PARENT = "warm-adopt-parent";
           warmRingLines = 0;
           sessions.set(PARENT, REPO); detachedIds.add(PARENT);
-          // The first report is refused as for a session the registry has not adopted yet: it must be sent again.
-          splitHintRefusals.set(PARENT, 1);
+          // The first two reports are refused as for a session the registry has not adopted yet: the first is sent again once, on a timer, and then nothing more is sent until the layout changes.
+          splitHintRefusals.set(PARENT, 2);
           const strip = { activeId: "t1", order: ["t1"], leaves: { t1: { launcher: "shell", slotIndex: 0, backendSessionId: PARENT } } };
           localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
           const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
@@ -4166,9 +4166,23 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await until(() => attachOf(PARENT).length > 0, 10000);
           // The report is debounced and follows the layout: let it go quiet before reading it.
           const settle = async () => { let last = JSON.stringify(splitHints.get(PARENT)); for (;;) { await wait(500); const now = JSON.stringify(splitHints.get(PARENT)); if (now === last) return; last = now; } };
+          const parentCalls = () => splitHintCalls.filter((c) => c.id === PARENT);
+          await until(() => parentCalls().filter((c) => !c.known).length >= 2, 6000);
+          await wait(2500);
+          // Layout events that leave the grids as they were (a pixel of width) must not send a refused session again.
+          appRoot.style.maxWidth = `${appRoot.clientWidth - 1}px`;
+          await wait(600);
+          appRoot.style.maxWidth = "";
+          await wait(600);
+          const [firstRefused, secondRefused] = parentCalls();
+          check("a refused report is sent again once, on a timer, and then waits: no resend per layout event", () => parentCalls().length === 2 && firstRefused && secondRefused && !firstRefused.known && !secondRefused.known && JSON.stringify(firstRefused.grids) === JSON.stringify(secondRefused.grids) && secondRefused.t - firstRefused.t >= 900, () => JSON.stringify(parentCalls().slice(0, 6)));
+          // A changed layout is a new key and is sent: narrow the page, then give it back.
+          appRoot.style.maxWidth = `${Math.max(600, appRoot.clientWidth - 240)}px`;
+          await wait(600);
+          appRoot.style.maxWidth = "";
           await until(() => splitHints.has(PARENT), 5000);
           await settle();
-          check("a report the backend refused as unknown is sent again", () => splitHintCalls.filter((c) => c.id === PARENT && !c.known).length === 1 && splitHintCalls.some((c) => c.id === PARENT && c.known && c.grids?.length > 0), () => JSON.stringify(splitHintCalls.filter((c) => c.id === PARENT).slice(0, 6)));
+          check("once the layout changes, the refused session is reported and the backend knows it", () => parentCalls().some((c) => c.known && c.grids?.length > 0), () => JSON.stringify(parentCalls().slice(0, 8)));
           check("the shown session tells the backend the grid its next split child will have", () => splitHints.get(PARENT) && splitHints.get(PARENT).rows > 1 && splitHints.get(PARENT).cols > 1, () => JSON.stringify({ hints: [...splitHints], parentAttaches: attachOf(PARENT), errors: report.errors.slice(-3) }));
           const seenHints = [];
           /** The backend spawns a split child at the first grid reported for its parent, else at the parent's. */

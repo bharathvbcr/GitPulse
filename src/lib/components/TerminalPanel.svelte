@@ -3164,6 +3164,7 @@
     // The backend has spent one of the parent's reported grids on this child: whatever the parent's list now says,
     // it is sent again, even when it reads the same as the one before.
     reportedSplitGrids.delete(payload.parent_session_id);
+    refusedSplitGrids.delete(payload.parent_session_id);
     scheduleSplitGridReport();
     const startDir = relativeToRepo(payload.cwd, repoPath);
     const checkout = startDir === null && payload.cwd && payload.cwd !== repoPath ? payload.cwd : null;
@@ -3223,6 +3224,8 @@
   }
   /** What each session was last told, as a key. An entry is the backend's answer "known": a refused or failed report leaves none. */
   const reportedSplitGrids = new Map<string, string>();
+  /** The key the backend refused as unknown, per session: the same key is not sent again until the retry, a child event or a changed layout. */
+  const refusedSplitGrids = new Map<string, string>();
   /** Sessions whose refused report has had its one timed retry. */
   const retriedSplitGrids = new Set<string>();
   /** The wait before that retry: the registry may adopt the session a moment after the view knows it. */
@@ -3236,7 +3239,8 @@
     for (const tab of tabState.tabs) {
       const instance = sessions[tab.id];
       const backendId = instance?.backendSessionId?.();
-      if (!instance || !backendId) continue;
+      // An exited tab keeps its strip slot but the registry drops its record, so it would only ever be refused.
+      if (!instance || !backendId || tabStatuses[tab.id] === "exited") continue;
       live.add(backendId);
       const shown = canvas !== null && hasRenderedBox(canvas) && visibleIds.includes(tab.id);
       const grids = shown
@@ -3252,7 +3256,9 @@
         : [];
       const key = grids.map((grid) => `${grid.rows}x${grid.cols}`).join(",");
       if ((reportedSplitGrids.get(backendId) ?? "") === key) continue;
+      if (refusedSplitGrids.get(backendId) === key) continue;
       reportedSplitGrids.set(backendId, key);
+      refusedSplitGrids.delete(backendId);
       // A report counts as delivered only once the backend says it knows the session, and only while it is still the latest.
       const undelivered = () => {
         if (reportedSplitGrids.get(backendId) === key) reportedSplitGrids.delete(backendId);
@@ -3264,8 +3270,9 @@
               retriedSplitGrids.delete(backendId);
               return;
             }
-            // The registry does not know the session (yet): leave it unreported, so the next layout change or
-            // child event sends it again, and once on a timer for the case where no such event comes.
+            // The registry does not know the session (yet): the same key is not sent again by the next layout
+            // event, only by one timed retry, a child event, or a layout that changes the key.
+            if (reportedSplitGrids.get(backendId) === key) refusedSplitGrids.set(backendId, key);
             undelivered();
             retrySplitGridReport(backendId);
           },
@@ -3275,24 +3282,24 @@
         undelivered();
       }
     }
-    // A session that has ended or left the strip takes its record with it.
-    for (const id of [...reportedSplitGrids.keys()]) {
-      if (live.has(id)) continue;
-      reportedSplitGrids.delete(id);
-      retriedSplitGrids.delete(id);
+    // A session that has ended or left the strip takes its records with it.
+    for (const map of [reportedSplitGrids, refusedSplitGrids]) {
+      for (const id of [...map.keys()]) if (!live.has(id)) map.delete(id);
     }
+    for (const id of [...retriedSplitGrids]) if (!live.has(id)) retriedSplitGrids.delete(id);
   }
   function scheduleSplitGridReport() {
     if (splitGridTimer !== null) return;
     splitGridTimer = setTimeout(reportSplitChildGrids, 80);
   }
-  /** One more report after a refusal, never a loop: a second refusal waits for the next event. */
+  /** One more report after a refusal, never a loop: a second refusal waits for a child event or a changed layout. */
   function retrySplitGridReport(backendId: string) {
     if (retriedSplitGrids.has(backendId)) return;
     retriedSplitGrids.add(backendId);
     if (splitGridRetryTimer !== null) return;
     splitGridRetryTimer = setTimeout(() => {
       splitGridRetryTimer = null;
+      refusedSplitGrids.clear();
       scheduleSplitGridReport();
     }, SPLIT_GRID_RETRY_MS);
   }

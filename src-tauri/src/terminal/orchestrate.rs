@@ -905,6 +905,9 @@ struct OrchestratedRecord {
     /// (cramped, full, hidden), has said nothing, or the list is spent, and a
     /// child starts at this session's own grid.
     split_child_grids: VecDeque<(u16, u16)>,
+    /// Bumped by every report, so a grid given back after a failed spawn is
+    /// dropped when the view has reported since it was taken.
+    split_child_grids_gen: u64,
     ended: bool,
     exit_code: Option<i32>,
     observed_bytes: u64,
@@ -1239,6 +1242,7 @@ impl OrchestrationRegistry {
                 rows: size.rows,
                 cols: size.cols,
                 split_child_grids: VecDeque::new(),
+                split_child_grids_gen: 0,
                 ended: false,
                 exit_code: None,
                 observed_bytes: 0,
@@ -1393,6 +1397,7 @@ impl OrchestrationRegistry {
                     rows: size.rows,
                     cols: size.cols,
                     split_child_grids: VecDeque::new(),
+                    split_child_grids_gen: 0,
                     ended: snap.telemetry.ended,
                     exit_code: snap.telemetry.last_exit_code,
                     observed_bytes: 0,
@@ -1486,6 +1491,7 @@ impl OrchestrationRegistry {
         let Some(record) = inner.sessions.get_mut(session_id) else {
             return false;
         };
+        record.split_child_grids_gen = record.split_child_grids_gen.wrapping_add(1);
         record.split_child_grids = grids
             .iter()
             .take(MAX_SPLIT_CHILD_HINTS)
@@ -1497,11 +1503,15 @@ impl OrchestrationRegistry {
         true
     }
 
-    /// Puts back a grid `child_spawn_grid` took for a child that then failed to
-    /// start, so the next child is not sized from the one after it.
-    fn restore_split_child_grid(&self, session_id: &str, grid: (u16, u16)) {
+    /// Puts back a grid `child_spawn_grid` took for a child that never reached
+    /// the view, so the next child is not sized from the one after it. A report
+    /// since the grid was taken (`generation` moved on) already accounts for
+    /// the slot, so the stale grid is dropped, not put ahead of the new list.
+    fn restore_split_child_grid(&self, session_id: &str, grid: (u16, u16), generation: u64) {
         if let Some(record) = self.lock().sessions.get_mut(session_id) {
-            if record.split_child_grids.len() < MAX_SPLIT_CHILD_HINTS {
+            if record.split_child_grids_gen == generation
+                && record.split_child_grids.len() < MAX_SPLIT_CHILD_HINTS
+            {
                 record.split_child_grids.push_front(grid);
             }
         }
@@ -3571,22 +3581,51 @@ struct SpawnResult {
 /// How many split children's grids a session keeps at once (`set_split_child_grids`).
 const MAX_SPLIT_CHILD_HINTS: usize = 4;
 
+/// A split-grid entry taken for a child that is not yet in the view. It goes
+/// back to its session's list when dropped unspent (a spawn that failed, or a
+/// failure after it that left the child unannounced), so the view's layout and
+/// the list stay in step; `spend` is called once the view is told of the child.
+struct SplitGridClaim<'a> {
+    state: &'a TerminalSessions,
+    session_id: String,
+    grid: (u16, u16),
+    generation: u64,
+    spent: bool,
+}
+
+impl SplitGridClaim<'_> {
+    fn spend(&mut self) {
+        self.spent = true;
+    }
+}
+
+impl Drop for SplitGridClaim<'_> {
+    fn drop(&mut self) {
+        if !self.spent {
+            self.state
+                .orchestration
+                .restore_split_child_grid(&self.session_id, self.grid, self.generation);
+        }
+    }
+}
+
 /// The grid an orchestrated child is spawned at, and the report entry it took.
 /// A caller's explicit size wins. A child that will be split beside its calling
 /// session starts at the first grid the view reported for its pane, and takes
 /// that entry (so the next split child starts at the next pane's grid, and one
 /// the report no longer covers starts at its parent's, not at a pane that is
 /// already taken); every other child starts at the size its calling session's
-/// pane has now, the same panel at the same size.
+/// pane has now, the same panel at the same size. The entry comes back as a
+/// claim that returns it to the list unless spent (see `SplitGridClaim`).
 /// Spawning at a fixed default and letting the adopting view resize it sent the
 /// child a `SIGWINCH` and a full repaint of its screen on every adoption.
-fn child_spawn_grid(
-    state: &TerminalSessions,
+fn child_spawn_grid<'a>(
+    state: &'a TerminalSessions,
     caller: &CallerIdentity,
     split: bool,
     rows: Option<u16>,
     cols: Option<u16>,
-) -> ((u16, u16), Option<(u16, u16)>) {
+) -> ((u16, u16), Option<SplitGridClaim<'a>>) {
     let (parent, taken) = match caller {
         CallerIdentity::Session { id, .. } => state
             .orchestration
@@ -3594,12 +3633,22 @@ fn child_spawn_grid(
             .sessions
             .get_mut(id)
             .map_or((None, None), |rec| {
-                let taken = if split { rec.split_child_grids.pop_front() } else { None };
+                let taken = if split {
+                    rec.split_child_grids.pop_front().map(|grid| SplitGridClaim {
+                        state,
+                        session_id: id.clone(),
+                        grid,
+                        generation: rec.split_child_grids_gen,
+                        spent: false,
+                    })
+                } else {
+                    None
+                };
                 (Some((rec.rows, rec.cols)), taken)
             }),
         CallerIdentity::External(_) => (None, None),
     };
-    let from = taken.or(parent);
+    let from = taken.as_ref().map(|claim| claim.grid).or(parent);
     (
         (
             rows.or(from.map(|(r, _)| r)).unwrap_or(DEFAULT_CHILD_ROWS),
@@ -3927,7 +3976,7 @@ fn spawn_child_internal(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
     let want_split = params.split.unwrap_or(true);
-    let ((pty_rows, pty_cols), taken_grid) =
+    let ((pty_rows, pty_cols), mut taken_grid) =
         child_spawn_grid(state, caller, want_split, params.rows, params.cols);
     let events = ui.session_events(state);
 
@@ -3958,12 +4007,7 @@ fn spawn_child_internal(
         crate::terminal::session_ledger::SpawnHints::default(),
         child_isolation,
     )
-    .map_err(|e| {
-        if let (CallerIdentity::Session { id, .. }, Some(grid)) = (caller, taken_grid) {
-            state.orchestration.restore_split_child_grid(id, grid);
-        }
-        e.into_message()
-    })?;
+    .map_err(|e| e.into_message())?;
 
     // Immediately detach the discard sink so an adopting frontend tab can
     // attach cleanly without hitting "already shown in a tab".
@@ -3977,6 +4021,10 @@ fn spawn_child_internal(
         write_input(state, &spawned.id, line.as_bytes())?;
     }
 
+    // The view lays the child out from this event, and only from it.
+    if let Some(claim) = taken_grid.as_mut() {
+        claim.spend();
+    }
     ui.child_spawned(TerminalChildSpawnedPayload {
         id: spawned.id.clone(),
         parent_session_id: caller.parent_key().to_owned(),
@@ -5764,8 +5812,24 @@ pub(crate) mod tests {
     use crate::terminal::{SessionEnded, TerminalLossPayload};
     use std::sync::Arc;
 
+    /// `child_spawn_grid` as a successful spawn sees it: the claim is spent.
+    fn spent_grid(
+        state: &TerminalSessions,
+        caller: &CallerIdentity,
+        split: bool,
+        rows: Option<u16>,
+        cols: Option<u16>,
+    ) -> ((u16, u16), Option<(u16, u16)>) {
+        let (grid, claim) = child_spawn_grid(state, caller, split, rows, cols);
+        (grid, claim.map(|mut claim| {
+            claim.spend();
+            claim.grid
+        }))
+    }
+
     /// A caller's own size outranks the view's report, a child that is not
-    /// split ignores it, and a withdrawn report is none.
+    /// split ignores it, and a withdrawn report is none. A split child with a
+    /// size of its own still occupies a pane, so it spends its entry.
     #[test]
     fn child_spawn_grid_prefers_size_then_split_report_then_parent() {
         let state = TerminalSessions::default();
@@ -5777,12 +5841,17 @@ pub(crate) mod tests {
             id: parent.into(),
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
-        let grid = |split, rows, cols| child_spawn_grid(&state, &caller, split, rows, cols).0;
+        let grid = |split, rows, cols| spent_grid(&state, &caller, split, rows, cols).0;
         let report = |grids: &[(u16, u16)]| state.orchestration.set_split_child_grids(parent, grids);
         assert!(report(&[(30, 50)]));
         assert_eq!(grid(true, None, None), (30, 50));
-        assert!(report(&[(30, 50)]));
+        assert!(report(&[(30, 50), (20, 40)]));
         assert_eq!(grid(true, Some(10), None), (10, 50));
+        assert_eq!(
+            grid(true, None, None),
+            (20, 40),
+            "the child with its own size took the first pane, so the next one is in the second"
+        );
         assert!(report(&[(30, 50)]));
         assert_eq!(grid(false, None, None), (36, 120));
         assert_eq!(grid(true, None, None), (30, 50), "a tab child leaves the report for the split one");
@@ -5806,14 +5875,10 @@ pub(crate) mod tests {
             id: parent.into(),
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
-        let spawn = || child_spawn_grid(&state, &caller, true, None, None);
+        let spawn = || spent_grid(&state, &caller, true, None, None);
         assert!(state.orchestration.set_split_child_grids(parent, &[(36, 58), (36, 38), (18, 38)]));
         assert_eq!(spawn().0, (36, 58));
         assert_eq!(spawn().0, (36, 38));
-        // A child that failed to start gives its entry back.
-        let (_, taken) = spawn();
-        assert_eq!(taken, Some((18, 38)));
-        state.orchestration.restore_split_child_grid(parent, (18, 38));
         assert_eq!(spawn().0, (18, 38));
         assert_eq!(spawn().0, (36, 120), "the list is spent: the parent's grid");
         // The list is bounded.
@@ -5824,6 +5889,42 @@ pub(crate) mod tests {
             count += 1;
         }
         assert_eq!(count, MAX_SPLIT_CHILD_HINTS);
+    }
+
+    /// An entry whose child never reached the view goes back to the front of
+    /// the list when its claim is dropped unspent (a failed spawn, or a failure
+    /// before the child is announced); a spent one stays taken; and one the
+    /// view has reported past since is not put ahead of the newer list.
+    #[test]
+    fn an_unspent_claim_gives_its_entry_back_unless_the_view_reported_since() {
+        let state = TerminalSessions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = "term-93004-1";
+        state.orchestration.register_test_parent(parent, dir.path());
+        state.orchestration.resize(parent, 36, 120);
+        let caller = CallerIdentity::Session {
+            id: parent.into(),
+            posture: crate::isolation::policy::IsolationPosture::Native,
+        };
+        let report = |grids: &[(u16, u16)]| state.orchestration.set_split_child_grids(parent, grids);
+        assert!(report(&[(36, 58), (36, 38), (18, 38)]));
+        assert_eq!(spent_grid(&state, &caller, true, None, None).0, (36, 58));
+        let (first, claim) = child_spawn_grid(&state, &caller, true, None, None);
+        assert_eq!(first, (36, 38));
+        drop(claim);
+        assert_eq!(
+            spent_grid(&state, &caller, true, None, None).0,
+            (36, 38),
+            "the child that did not start gave its entry back at the front, ahead of the next"
+        );
+        assert_eq!(spent_grid(&state, &caller, true, None, None).0, (18, 38));
+        // A report after the take replaces the list; the stale entry is not put ahead of it.
+        assert!(report(&[(10, 10), (11, 11)]));
+        let (_, claim) = child_spawn_grid(&state, &caller, true, None, None);
+        assert!(report(&[(20, 20), (21, 21)]));
+        drop(claim);
+        assert_eq!(spent_grid(&state, &caller, true, None, None).0, (20, 20));
+        assert_eq!(spent_grid(&state, &caller, true, None, None).0, (21, 21));
     }
 
     #[test]
