@@ -178,9 +178,9 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
   };
 
   const scheduler: FitScheduler = {
-    request(cause) {
-      if (cause) pendingCause = cause;
-      if (cause === "spawn") armedAt = now();
+    request(requested) {
+      if (requested) pendingCause = requested;
+      if (requested === "spawn") armedAt = now();
       // A hold ends in its own fit, so a layout request inside one only marks the
       // fit as owed; arming the drag's shorter timer as well would fit twice.
       if (held) {

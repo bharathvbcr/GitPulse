@@ -261,6 +261,14 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
     ("GP_MEASURE_REPO", "opt-in measurement input"),
     ("PROFILE_REPO", "opt-in measurement input"),
     (
+        "ACKCOST_SETS",
+        "opt-in measurement input: how many sets the ignored ack-cost measurement runs (src/terminal/tests/ack_cost.rs)",
+    ),
+    (
+        "ACKCOST_GAP_MS",
+        "opt-in measurement input: the pause between that measurement's sets, in milliseconds",
+    ),
+    (
         "MAVI_LIVE_CLAUDE",
         "opt-in test driver: an ignored test runs the real Claude CLI only when set to 1",
     ),
