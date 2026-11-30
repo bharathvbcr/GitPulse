@@ -2,7 +2,7 @@
 
 ## Deterministic Gates
 
-1. **Specification validation:** `devcouncil spec validate 004 --strict --json --project-root /Users/bharath/Code/devtools/GitPulse`
+1. **Specification validation:** `devcouncil spec validate 004 --strict --json --project-root .`
 2. **Phase 0, terminal layer:**
    - `bun run vitest run src/lib/terminal/commandBlocks.test.ts`
    - `bun run vitest run src/lib/terminal/copyActions.test.ts`

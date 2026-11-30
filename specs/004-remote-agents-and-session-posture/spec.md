@@ -3,7 +3,7 @@
 > **Status (2026-11-30)**: Partly shipped. 17 of 58 tasks are on `main`, each ticked in `tasks.md` with its commit: the Phase 0 posture work (T-01, T-02, T-03, T-04, T-05, T-06), T-21 (gate proxy crate), T-25 and T-26 (headless split, rustls), T-30 and T-36 (reconcile pin, kickoff carries no placement), T-41 (OSC 7501 labelling), and the trust work T-49, T-52, T-53, T-56 and T-57. The SSH runner (`src-tauri/src/runner/*`), the dock "Run on…" flow, remote tasks, the Mac sign-in and the remote gate relay are not on `main`.
 >
 > - **Sources:** two read-only audits (first pass, then a second deeper pass), Opus spot-checks against source, and the Fable advisor's final rulings.
-> - **Canonical owner:** **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).
+> - **Canonical owner:** **Waylode** (this repository).
 > - **Isolation tiers** (OS sandbox, egress/credential proxy, container backends) are designed in parallel by the Antigravity isolation lane. They meet this spec only through the shared contract in `contracts/session-identity.schema.json`.
 > - **The SSH runner** (`src-tauri/src/runner/*`) exists only on the unlanded branch `train/2026-11-28-primary`.
 
@@ -43,7 +43,7 @@ The failures this spec prevents:
 
 | Boundary | Surfaces & Responsibilities | Source of Truth |
 | --- | --- | --- |
-| **Owns** | The session identity types and the permission-mode table with a placement axis (`src-tauri/src/workbench/terminal_command.rs`). Remote approvals (Approved host / Approved folder). The single SSH transport owner (`runner::ssh` + `runner/transport`). The dock "Run on…" flow. Remote rows in the session ledger. The `remote_unobserved` Insights facet. The terminal-layer PTY-output trust class (OSC 52 and OSC 7). The `waylode-gate-proxy` crate. | `/Users/bharath/Code/devtools/GitPulse` |
+| **Owns** | The session identity types and the permission-mode table with a placement axis (`src-tauri/src/workbench/terminal_command.rs`). Remote approvals (Approved host / Approved folder). The single SSH transport owner (`runner::ssh` + `runner/transport`). The dock "Run on…" flow. Remote rows in the session ledger. The `remote_unobserved` Insights facet. The terminal-layer PTY-output trust class (OSC 52 and OSC 7). The `waylode-gate-proxy` crate. | this repository |
 | **Delegates To** | Evidence for `isolation` and `egress` (OS sandbox, egress/credential proxy, `ContainerBackend`, devcontainer gate, `<git-common-dir>` protection) → the Antigravity isolation lane. Command-policy rules → **Manvi**. DevMap and schema owners → **DevCouncil**. Provider login and remote settings → each host's `claude` / `agy`. | Isolation lane, `Manvi`, `DevCouncil` |
 | **Non-Goals / Forbidden Overlaps** | Never claim "gated" or "trusted" for a host where the agent shares the uid. Never offer auto_review, preapproved or bypass on a remote user host. Never let MCP, an agent, a repo file or env approve a host or folder, or widen a mode. (Repository trust granted on a headless host, `[T-49]`, governs only that host's own Waylode tools, records where it came from, and is shown as a label, not a claim that the host is trusted; approving a host or folder stays human-only on the Mac.) Never build an ssh command outside `runner::ssh`. Never store or proxy the user's SSH or provider credentials. Never add a cloud/EC2 adapter, time-bound bypass allows, cached remote policy, containers as tool packaging, or auto-answering of agent prompts. Never put remote fields in DevCouncil-owned `work_runs`. | `plan.md`, `data-model.md` |
 
@@ -203,7 +203,7 @@ So that a task can use a bigger machine without becoming an invisible, ungated o
 - **SC-003**: `bun run vitest run src/lib/terminal/copyActions.test.ts` passes, including the OSC 52 consent-policy cases.
 - **SC-004**: On the runner lane, `cargo test --manifest-path src-tauri/Cargo.toml --lib runner::` passes. It includes the new tests named in `tasks.md` (`registry_tolerates_unknown_launcher_per_session`, `tmux_permission_denied_is_not_no_sessions`, `batch_argv_carries_keepalive_and_short_persist`, `remote_dir_quoting_accepts_real_folders`).
 - **SC-005**: `cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml` passes, with a test proving every non-verified path answers deny.
-- **SC-006**: `devcouncil spec validate 004 --strict --project-root /Users/bharath/Code/devtools/GitPulse` returns `"valid": true`.
+- **SC-006**: `devcouncil spec validate 004 --strict --project-root .` returns `"valid": true`.
 - **SC-007**: Each test filter named in `tasks.md` runs at least one test (a filter that matches zero tests exits 0 and does not count).
 - **SC-008**: `cargo test --manifest-path src-tauri/Cargo.toml --lib reconcile_keeps_a_runner_owned_run_without_evidence` passes. On today's reconcile and on the changed one, it shows a run owned by `runner-…` with no recorded process is kept rather than released.
 

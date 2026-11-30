@@ -3,7 +3,7 @@
 Validate the spec:
 
 ```sh
-devcouncil spec validate 004 --strict --project-root /Users/bharath/Code/devtools/GitPulse
+devcouncil spec validate 004 --strict --project-root .
 ```
 
 Phase 0 checks, on a lane cut from `main`:
