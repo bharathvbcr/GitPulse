@@ -862,7 +862,7 @@ fn launch(report: &GovernorReport, sessions: u32, token: &mut bool) -> Result<Ad
         report,
         &SessionReading::Count(sessions),
         &HostLoadSessions::default(),
-        &mut |_| std::mem::take(token),
+        &mut |_, _| std::mem::take(token),
     )
 }
 
@@ -935,29 +935,147 @@ fn a_persons_session_override_admits_exactly_one_launch() {
 }
 
 #[test]
-fn the_session_override_is_one_launch_in_one_repository_for_a_short_while() {
+fn the_session_override_is_one_launch_each_site_passing_once_within_a_minute() {
     let t = Instant::now();
     let mut governor = Governor::default();
     assert!(
-        !governor.take_session_override("/a", t),
+        !governor.take_session_override(Site::CheckoutProbe, "/a", t),
         "nothing was granted"
     );
-    governor.grant_session_override();
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(Site::CheckoutProbe, "/a", t));
+    assert!(governor.take_session_override(Site::EnsureRoom, "/a", t + SECOND));
+    assert!(governor.take_session_override(Site::PtySpawn, "/a", t + 2 * SECOND));
+    // One launch asks each site once: a second ask is another launch.
+    for site in Site::ALL {
+        assert!(
+            !governor.take_session_override(site, "/a", t + 3 * SECOND),
+            "{site:?} passed twice"
+        );
+    }
+}
+
+#[test]
+fn the_session_override_is_for_one_repository_and_ends_a_minute_after_it_was_used() {
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(Site::CheckoutProbe, "/a", t));
     assert!(
-        governor.take_session_override("/a", t),
-        "the launch's first step"
-    );
-    assert!(
-        governor.take_session_override("/a", t + SECOND),
-        "its later steps (checkout probe, room, PTY) are the same launch"
-    );
-    assert!(
-        !governor.take_session_override("/b", t + SECOND),
+        !governor.take_session_override(Site::EnsureRoom, "/b", t + SECOND),
         "another repository is another launch"
     );
     assert!(
-        !governor.take_session_override("/a", t + SESSION_LAUNCH_GRACE + SECOND),
-        "and a later one in the same repository is another launch"
+        !governor.take_session_override(Site::EnsureRoom, "/a", t + SESSION_LAUNCH_GRACE + SECOND),
+        "the launch's steps are not unbounded in time"
+    );
+}
+
+#[test]
+fn the_session_override_names_a_repository_by_its_real_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("repo");
+    std::fs::create_dir(&real).unwrap();
+    let link = temp.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    let real_text = real.to_string_lossy().into_owned();
+    assert!(governor.take_session_override(Site::CheckoutProbe, &real_text, t));
+    assert!(
+        governor.take_session_override(Site::EnsureRoom, &link.to_string_lossy(), t),
+        "a symlink to it is the same repository"
+    );
+    assert!(
+        governor.take_session_override(Site::PtySpawn, &format!("{real_text}/"), t),
+        "a trailing slash is the same repository"
+    );
+
+    // A path that cannot be resolved falls back to its trimmed spelling.
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(Site::CheckoutProbe, "/no/such/repo/", t));
+    assert!(governor.take_session_override(Site::EnsureRoom, "/no/such/repo", t));
+    assert!(!governor.take_session_override(Site::PtySpawn, "/no/such/other", t));
+}
+
+#[test]
+fn an_override_nobody_used_expires() {
+    let t = Instant::now();
+    let mut governor = Governor::default();
+    governor.grant_session_override(t);
+    assert!(
+        !governor.take_session_override(Site::CheckoutProbe, "/a", t + SESSION_OVERRIDE_EXPIRY),
+        "a click with no launch does not linger"
+    );
+    governor.grant_session_override(t);
+    assert!(governor.take_session_override(
+        Site::CheckoutProbe,
+        "/a",
+        t + SESSION_OVERRIDE_EXPIRY - SECOND
+    ));
+}
+
+#[test]
+fn the_session_count_is_scanned_once_for_the_calls_of_one_launch() {
+    let t = Instant::now();
+    let mut cache = None;
+    let scans = std::cell::Cell::new(0);
+    let mut scan = || {
+        scans.set(scans.get() + 1);
+        SessionReading::Count(40 + scans.get())
+    };
+    assert_eq!(
+        read_sessions_cached(&mut cache, t, &mut scan),
+        SessionReading::Count(41)
+    );
+    assert_eq!(
+        read_sessions_cached(&mut cache, t + 2 * SECOND, &mut scan),
+        SessionReading::Count(41),
+        "the second and third admit of a launch reuse the count"
+    );
+    assert_eq!(scans.get(), 1);
+    assert_eq!(
+        read_sessions_cached(&mut cache, t + SESSION_COUNT_TTL, &mut scan),
+        SessionReading::Count(42),
+        "a later launch counts again"
+    );
+}
+
+#[test]
+fn an_unreadable_session_count_is_not_cached() {
+    let t = Instant::now();
+    let mut cache = None;
+    let scans = std::cell::Cell::new(0);
+    let mut scan = || {
+        scans.set(scans.get() + 1);
+        if scans.get() == 1 {
+            SessionReading::Unreadable("no process table".into())
+        } else {
+            SessionReading::Count(3)
+        }
+    };
+    assert!(matches!(
+        read_sessions_cached(&mut cache, t, &mut scan),
+        SessionReading::Unreadable(_)
+    ));
+    assert_eq!(
+        read_sessions_cached(&mut cache, t, &mut scan),
+        SessionReading::Count(3)
+    );
+}
+
+#[test]
+fn the_real_counting_function_counts_every_session_and_reports_a_failed_scan() {
+    assert_eq!(count_sessions(Ok(vec![(); 56])), SessionReading::Count(56));
+    assert_eq!(
+        count_sessions::<()>(Ok(Vec::new())),
+        SessionReading::Count(0)
+    );
+    assert_eq!(
+        count_sessions::<()>(Err("table unreadable".into())),
+        SessionReading::Unreadable("table unreadable".into())
     );
 }
 
@@ -989,7 +1107,7 @@ fn an_unreadable_session_count_does_not_refuse_on_count_and_says_so() {
         &clear_report(),
         &SessionReading::Unreadable("the process table could not be read".into()),
         &HostLoadSessions::default(),
-        &mut |_| false,
+        &mut |_, _| false,
     )
     .unwrap();
     let warning = admitted.warning.expect("said");
@@ -1002,7 +1120,7 @@ fn an_unreadable_session_count_does_not_refuse_on_count_and_says_so() {
         &critical_report(),
         &SessionReading::Unreadable("x".into()),
         &HostLoadSessions::default(),
-        &mut |_| false,
+        &mut |_, _| false,
     )
     .is_err());
 }

@@ -1035,27 +1035,47 @@ impl Governor {
 
     /// A person said "Admit anyway" to a launch the session cap refuses: the
     /// next launch passes. Not the pressure override: that admits what
-    /// pressure refuses, this admits what the session count refuses.
-    pub fn grant_session_override(&mut self) {
-        self.session_override = SessionOverride::Granted;
+    /// pressure refuses, this admits what the session count refuses. A click
+    /// that no launch uses expires after [`SESSION_OVERRIDE_EXPIRY`].
+    pub fn grant_session_override(&mut self, now: Instant) {
+        self.session_override = SessionOverride::Granted {
+            until: now + SESSION_OVERRIDE_EXPIRY,
+        };
     }
 
-    /// Whether a launch step in `repo` passes the session cap on a person's
-    /// override. The first step takes the override; the later steps of the same
-    /// launch (checkout probe, room, PTY: one launch asks three times) pass for
-    /// [`SESSION_LAUNCH_GRACE`] in the same repository. Another repository, or
-    /// a launch after the grace, finds it spent.
-    pub fn take_session_override(&mut self, repo: &str, now: Instant) -> bool {
-        match &self.session_override {
+    /// Whether the launch step at `site` in `repo` passes the session cap on a
+    /// person's override. One launch asks each site once (checkout probe, room,
+    /// PTY), so the first ask takes the override and every site then passes once
+    /// more in the same repository, for at most [`SESSION_LAUNCH_GRACE`]. A
+    /// second ask at a site, another repository, or a later time finds it spent.
+    /// Repositories are compared by their real path.
+    pub fn take_session_override(&mut self, site: Site, repo: &str, now: Instant) -> bool {
+        let repo = repo_key(repo);
+        match &mut self.session_override {
             SessionOverride::None => false,
-            SessionOverride::Granted => {
+            SessionOverride::Granted { until } => {
+                if now >= *until {
+                    self.session_override = SessionOverride::None;
+                    return false;
+                }
                 self.session_override = SessionOverride::Taken {
-                    repo: repo.to_string(),
+                    repo,
                     until: now + SESSION_LAUNCH_GRACE,
+                    passed: vec![site],
                 };
                 true
             }
-            SessionOverride::Taken { repo: taken, until } => taken == repo && now < *until,
+            SessionOverride::Taken {
+                repo: taken,
+                until,
+                passed,
+            } => {
+                if *taken != repo || now >= *until || passed.contains(&site) {
+                    return false;
+                }
+                passed.push(site);
+                true
+            }
         }
     }
 
@@ -1424,20 +1444,42 @@ impl Refused {
     }
 }
 
-/// How long after a person's one-launch session override the same repository's
-/// later launch steps still pass: the steps of the launch it admitted.
+/// The ceiling on how long after a person's one-launch session override the
+/// later steps of that launch still pass.
 pub const SESSION_LAUNCH_GRACE: Duration = Duration::from_secs(60);
+
+/// How long a person's session override waits for a launch to use it.
+pub const SESSION_OVERRIDE_EXPIRY: Duration = Duration::from_secs(600);
+
+/// How long a live session count is reused: the three admit calls of one
+/// launch share one process scan.
+pub const SESSION_COUNT_TTL: Duration = Duration::from_secs(5);
 
 /// A person's one-launch override of the session cap.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum SessionOverride {
     #[default]
     None,
-    Granted,
+    /// Granted by a click, not yet used.
+    Granted { until: Instant },
+    /// Taken by a launch: the sites of it that have passed.
     Taken {
         repo: String,
         until: Instant,
+        passed: Vec<Site>,
     },
+}
+
+/// A repository named by its real path, so a symlink, a trailing slash and
+/// `/private/…` spellings are one repository. A path that cannot be resolved is
+/// its trimmed spelling.
+fn repo_key(repo: &str) -> String {
+    std::fs::canonicalize(repo)
+        .map(|real| real.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            let trimmed = repo.trim().trim_end_matches('/');
+            if trimmed.is_empty() { "/" } else { trimmed }.to_string()
+        })
 }
 
 /// How many agent sessions are running, or why that could not be read.
@@ -1447,21 +1489,53 @@ pub enum SessionReading {
     Unreadable(String),
 }
 
-/// Every live agent session of every kind, from the process scan the insights
-/// sessions facet uses. A scan that could not run is `Unreadable`, never zero.
-#[cfg(not(test))]
-pub fn read_sessions() -> SessionReading {
-    match super::procscan::observe_sessions() {
+/// The count of a process scan: every session, or why the scan failed. Never a
+/// zero for a scan that did not run.
+fn count_sessions<T>(scan: Result<Vec<T>, String>) -> SessionReading {
+    match scan {
         Ok(sessions) => SessionReading::Count(u32::try_from(sessions.len()).unwrap_or(u32::MAX)),
         Err(why) => SessionReading::Unreadable(why),
     }
 }
 
-/// Under test the count is not the host's: a developer machine running fifty
-/// agents would refuse every test that asks [`admit`]. The decision itself is
-/// tested over [`admit_with_sessions`] with chosen counts.
-#[cfg(test)]
+/// [`SESSION_COUNT_TTL`]'s cache around a scan: a count read less than the TTL
+/// ago is reused, so one launch's admit calls scan once. A scan that failed is
+/// not kept: the next call tries again.
+fn read_sessions_cached(
+    cache: &mut Option<(Instant, SessionReading)>,
+    now: Instant,
+    scan: &mut dyn FnMut() -> SessionReading,
+) -> SessionReading {
+    if let Some((at, reading)) = cache.as_ref() {
+        if now.saturating_duration_since(*at) < SESSION_COUNT_TTL {
+            return reading.clone();
+        }
+    }
+    let reading = scan();
+    *cache = matches!(reading, SessionReading::Count(_)).then(|| (now, reading.clone()));
+    reading
+}
+
+/// Every live agent session of every kind, from the process scan the insights
+/// sessions facet uses, reused for [`SESSION_COUNT_TTL`].
 pub fn read_sessions() -> SessionReading {
+    static CACHE: Mutex<Option<(Instant, SessionReading)>> = Mutex::new(None);
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    read_sessions_cached(&mut cache, Instant::now(), &mut scan_sessions)
+}
+
+#[cfg(not(test))]
+fn scan_sessions() -> SessionReading {
+    count_sessions(super::procscan::observe_sessions())
+}
+
+/// Under test the count is not the host's: a developer machine running fifty
+/// agents would refuse every test that asks [`admit`]. The counting
+/// ([`count_sessions`]) and the cache are tested on their own.
+#[cfg(test)]
+fn scan_sessions() -> SessionReading {
     SessionReading::Count(0)
 }
 
@@ -1872,7 +1946,7 @@ pub fn admit_with_sessions(
     report: &GovernorReport,
     reading: &SessionReading,
     caps: &crate::tool_config::HostLoadSessions,
-    take_override: &mut dyn FnMut(&str) -> bool,
+    take_override: &mut dyn FnMut(Site, &str) -> bool,
 ) -> Result<Admitted, Refused> {
     let admitted = admit_on(site, report)?;
     if !report.verdict.reason.recorded() {
@@ -1885,7 +1959,7 @@ pub fn admit_with_sessions(
             overridden: admitted.overridden,
         }),
         SessionStance::Refuse(message) => {
-            if take_override(repo_path) {
+            if take_override(site, repo_path) {
                 Ok(Admitted {
                     warning: join_warning(
                         admitted.warning,
@@ -1906,12 +1980,12 @@ pub fn admit_with_sessions(
 
 /// The app governor's [`Governor::take_session_override`]. No governor in this
 /// process means no override.
-fn take_session_override(repo: &str) -> bool {
+fn take_session_override(site: Site, repo: &str) -> bool {
     APP_GOVERNOR.get().is_some_and(|governor| {
         governor
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take_session_override(repo, Instant::now())
+            .take_session_override(site, repo, Instant::now())
     })
 }
 
@@ -1924,7 +1998,7 @@ pub fn grant_session_override() -> Result<(), String> {
     governor
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .grant_session_override();
+        .grant_session_override(Instant::now());
     Ok(())
 }
 
