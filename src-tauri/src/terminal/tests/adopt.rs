@@ -70,7 +70,19 @@ fn adopt(
     let spawned = execute(&state, &ui, spawn_call(&repo, parent, &token, child_size))
         .expect("the parent spawns a child");
     let child = spawned["child_session_id"].as_str().unwrap().to_string();
-    let ready = |text: &str| text.contains("ready");
+    // A `rows cols` line is the child reporting the grid it was spawned at.
+    // Waiting for it, not for `ready`, means the attach cannot land before
+    // the first `stty` has run and leave the starting grid unprinted.
+    let reported = |text: &str| {
+        text.lines().any(|line| {
+            let mut fields = line.split_whitespace();
+            matches!(
+                (fields.next(), fields.next(), fields.next()),
+                (Some(rows), Some(cols), None)
+                    if rows.parse::<u16>().is_ok() && cols.parse::<u16>().is_ok()
+            )
+        })
+    };
     let read_child = || {
         execute(
             &state,
@@ -90,10 +102,9 @@ fn adopt(
         .map(|read| read["text"].as_str().unwrap_or_default().to_string())
         .unwrap_or_default()
     };
-    // The trap is set once the shell has printed `ready`.
     assert!(
-        wait_until(Duration::from_secs(20), || ready(&read_child())),
-        "the child never printed ready: {:?}",
+        wait_until(Duration::from_secs(20), || reported(&read_child())),
+        "the child never reported its grid: {:?}",
         read_child()
     );
     let (view, shown) = recording();
