@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -290,5 +290,32 @@ describe("user-facing coverage of the new trust behaviour", () => {
   it("the trust command's own help still exists for the docs to point at", () => {
     expect(existsSync(path.join(root, "src-tauri/src/trust_cli.rs")), "trust_cli.rs moved: update this test").toBe(true);
     expect(read("docs/AGENTS_GUIDE.md")).toMatch(/waylode-mcp trust --folder <dir>/);
+  });
+});
+
+describe("public prose does not name lane branches", () => {
+  /** Files a person reads: everything under docs/, plus the top-level pages. */
+  const walk = (dir: string): string[] =>
+    readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+      const relative = path.posix.join(dir, entry.name);
+      if (entry.isDirectory()) return walk(relative);
+      return /\.(md|mdx|txt)$/.test(entry.name) ? [relative] : [];
+    });
+  const PUBLIC_PROSE = [...walk("docs"), "README.md", "CONTRIBUTING.md", "CHANGELOG.md"];
+  /** A lane branch (`fix/l3-...`), or wording that places a claim at a lane's base instead of on main. */
+  const LANE_WORDING = /fix\/l\d|lane's base|not on main/;
+
+  it("scans a non-empty set of files", () => {
+    expect(PUBLIC_PROSE.length).toBeGreaterThan(10);
+  });
+
+  it("names no lane branch and no 'lane's base' in docs/, README, CONTRIBUTING or CHANGELOG", () => {
+    // A lane branch is deleted once it lands, so a page that waits on one is wrong the day it merges.
+    const offenders = PUBLIC_PROSE.flatMap((file) =>
+      raw(file)
+        .split("\n")
+        .flatMap((line, index) => (LANE_WORDING.test(line) ? [`${file}:${index + 1}: ${line.trim()}`] : [])),
+    );
+    expect(offenders).toEqual([]);
   });
 });

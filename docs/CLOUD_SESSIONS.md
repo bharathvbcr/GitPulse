@@ -142,9 +142,8 @@ sessions run as:
    architecture:
    `cargo build --release --locked --manifest-path src-tauri/Cargo.toml --no-default-features --bin waylode-hook --bin waylode-mcp --bin wayloded --bin waylode-ptyd`.
    `--no-default-features` leaves out the desktop (the `gui` feature), so no
-   Tauri, GTK or WebKit is built. `bun run check:headless` compiles three of
-   them (not `waylode-ptyd`) until `fix/l3-headless-ci` lands, which adds the
-   fourth and runs the check in CI on Linux. The last end-to-end run was on
+   Tauri, GTK or WebKit is built. `bun run check:headless` compiles all four of them and runs in CI on
+   Linux. The last end-to-end run was on
    2026-11-28, on an x86_64 Ubuntu 24.04 VM and in an arm64 container, before
    `waylode-ptyd` joined the check (`specs/004-remote-agents-and-session-posture/research.md`).
 2. Put `waylode-mcp` and `waylode-hook` on that user's `PATH`, for example

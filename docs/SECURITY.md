@@ -200,8 +200,9 @@ flowchart TD
     writes, `waylode_kickoff_agent`, terminal spawn, exec, send and close,
     `waylode_browser_open`, teardown and checkpoint restore. A sweep over
     every advertised read tool fails when a tool is added without being
-    classified; the matching sweep over the write tools is on
-    `fix/l3-headless-ci`, not at this lane's base.
+    classified, and the matching sweep over the write tools fails when a write
+    tool is added that an inert repository does not refuse. Two sweeps over
+    every advertised tool, one per direction.
   - **On the desktop** an inert repository also gets the file watch (it only
     registers operating-system watches and runs a bounded `ls-files`) and Git
     reads. Staging, committing, stashing, scripts, agents and terminals still
