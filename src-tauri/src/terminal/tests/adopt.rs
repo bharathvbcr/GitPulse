@@ -17,6 +17,7 @@ fn spawn_call(
     parent: &str,
     token: &str,
     size: (Option<u16>, Option<u16>),
+    split: bool,
 ) -> OrchestrateCall {
     OrchestrateCall::Spawn {
         repo_path: repo.into(),
@@ -32,7 +33,7 @@ fn spawn_call(
         command: Some("echo rea''dy; while :; do stty size; sleep 0.1; done".into()),
         prompt: None,
         title: None,
-        split: Some(true),
+        split: Some(split),
         rows: size.0,
         cols: size.1,
         agent: None,
@@ -49,6 +50,8 @@ fn spawn_call(
 /// `shown_at`, and returns what the adopting view was shown and kept seeing.
 fn adopt(
     parent_size: (u16, u16),
+    hint: Option<(u16, u16)>,
+    split: bool,
     child_size: (Option<u16>, Option<u16>),
     shown_at: (u16, u16),
 ) -> String {
@@ -67,7 +70,16 @@ fn adopt(
     state
         .orchestration
         .resize(parent, parent_size.0, parent_size.1);
-    let spawned = execute(&state, &ui, spawn_call(&repo, parent, &token, child_size))
+    if let Some(grid) = hint {
+        assert!(state
+            .orchestration
+            .set_split_child_grid(parent, Some(grid)));
+    }
+    let spawned = execute(
+        &state,
+        &ui,
+        spawn_call(&repo, parent, &token, child_size, split),
+    )
         .expect("the parent spawns a child");
     let child = spawned["child_session_id"].as_str().unwrap().to_string();
     // A `rows cols` line is the child reporting the grid it was spawned at.
@@ -119,7 +131,7 @@ fn adopt(
 /// parent's pane was, so adopting it into the same panel resized it.
 #[test]
 fn a_child_with_no_size_of_its_own_starts_at_its_parents_grid_and_adoption_resizes_nothing() {
-    let after = adopt((36, 120), (None, None), (36, 120));
+    let after = adopt((36, 120), None, true, (None, None), (36, 120));
     assert!(
         after.contains("36 120"),
         "the child reports the grid it is shown at: {after:?}"
@@ -138,9 +150,37 @@ fn a_child_with_no_size_of_its_own_starts_at_its_parents_grid_and_adoption_resiz
 /// trap that never fires.
 #[test]
 fn a_child_adopted_at_another_size_is_still_resized() {
-    let after = adopt((36, 120), (Some(28), Some(100)), (36, 120));
+    let after = adopt((36, 120), None, true, (Some(28), Some(100)), (36, 120));
     assert!(
         after.contains("28 100") && after.contains("36 120"),
         "the child was resized from the grid it started at: {after:?}"
+    );
+}
+
+/// The split child is shown in a pane smaller than its parent's. The view said
+/// which grid that pane has, so the child starts at it and adoption is silent.
+#[test]
+fn a_split_child_starts_at_the_grid_its_view_reported_and_adoption_resizes_nothing() {
+    let after = adopt((36, 120), Some((36, 58)), true, (None, None), (36, 58));
+    assert!(
+        after.contains("36 58"),
+        "the child reports the grid it is shown at: {after:?}"
+    );
+    for resized in ["36 120", "36 57"] {
+        assert!(
+            !after.contains(resized),
+            "adoption resized the child through {resized}: {after:?}"
+        );
+    }
+}
+
+/// A child that is not split goes where the parent is, so the split pane's
+/// grid is not its size.
+#[test]
+fn a_child_that_is_not_split_ignores_the_split_grid() {
+    let after = adopt((36, 120), Some((36, 58)), false, (None, None), (36, 120));
+    assert!(
+        !after.contains("36 58") && !after.contains("36 119"),
+        "a tab child started at the split pane's grid: {after:?}"
     );
 }

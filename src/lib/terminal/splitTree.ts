@@ -226,6 +226,28 @@ export function insertChildSplitPane(
 }
 
 /**
+ * The split tree an orchestrated child spawned by `parentPaneId` is adopted
+ * into, or `null` when it is left as a tab: no pane to split, `MAX_SPLIT_PANES`
+ * reached, or the area cramped. The one owner of that decision, shared by the
+ * adoption and by the grid the view reports before the child exists
+ * (`nextSplitChildGrid`), so the two cannot disagree.
+ */
+export function planChildSplit(
+  parentTree: SplitNode | null,
+  parentPaneId: string,
+  childPaneId: string,
+  containerWidth: number,
+  containerHeight: number,
+): SplitNode | null {
+  const leaves = leafPaneIds(parentTree);
+  const splitTarget = parentTree
+    ? (hasPane(parentTree, parentPaneId) ? parentPaneId : leaves[0])
+    : parentPaneId;
+  if (!splitTarget || leaves.length >= MAX_SPLIT_PANES) return null;
+  return insertChildSplitPane(parentTree, splitTarget, childPaneId, containerWidth, containerHeight);
+}
+
+/**
  * Removes `paneId` and equalizes the surviving sibling stack so closing one
  * child rebalances remaining panes cleanly.
  */

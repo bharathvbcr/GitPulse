@@ -389,9 +389,9 @@ describe("annotated but unregistered commands", () => {
     // 398 with the seven cmd_isolation_* runtime isolation commands
     // (feat/isolation-tiers).
     // 410 with the twelve cmd_awake_* Keep Awake commands (feat/mac-lid-closed).
-    // 414 with the four trusted-folder commands (inspect, grant, list, revoke).
+    // 411 with cmd_terminal_set_split_child_grid (term/lane-i).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(414);
+    expect(found.size).toBe(411);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
