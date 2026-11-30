@@ -13,7 +13,8 @@
 //!
 //! # What is timed
 //!
-//! Two groups, each run twice: a null pair first, then everything.
+//! Three groups (spawn rows, evaluation rows, resolve rows), each run twice: a
+//! null pair first, then everything.
 //!
 //! **Spawn rows** go through `procguard::spawn` with an absolute `git
 //! --version` and a cwd in the fixture, so a granted row, a folder row and an
@@ -39,9 +40,11 @@
 //!
 //! **Evaluation rows** time one call of a public entry point that runs trust
 //! evaluation without spawning: `require_git_safe` (one evaluation) and
-//! `resolve_repo_git_safe` (one validation, one `git rev-parse
+//! `resolve_repo_git_safe` (one validation, and, only when the repository's own
+//! files cannot say whether it is bare, one `git rev-parse
 //! --is-bare-repository` through the runner, which pre-checks and then spawns
-//! through the seam). A handler that makes several git calls pays one
+//! through the seam; each resolve row records and asserts how many Git
+//! processes it starts). A handler that makes several git calls pays one
 //! evaluation per layer, and `resolve_repo_git_safe` is the nearest public
 //! seam to a whole one.
 //!
@@ -540,8 +543,9 @@ mod bench {
         let evaluation_rows = interleave(eval_cases, evals, warmup);
         report.extend(evaluation_rows);
 
-        // `resolve_repo_git_safe` starts a process, so it takes the spawn
-        // sample count and has a null pair of its own.
+        // One row still starts a process (the config the files cannot settle)
+        // and the rest start none, but they share a group and the spawn sample
+        // count so they are interleaved; the group has a null pair of its own.
         let resolve_null = interleave(
             vec![
                 resolve_case(

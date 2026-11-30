@@ -200,8 +200,10 @@ pub fn resolve_repo(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
     describe_repo(validate_repo(repo_path)?)
 }
 
-/// [`resolve_repo`] for a caller that only reads (one `git rev-parse` and the
-/// filesystem): an inert repository is admitted too. Opt-in, by name.
+/// [`resolve_repo`] for a caller that only reads (the filesystem, and one `git
+/// rev-parse` only when the repository's own files cannot say whether it is
+/// bare, see [`is_bare_with`]): an inert repository is admitted too. Opt-in, by
+/// name.
 pub fn resolve_repo_git_safe(repo_path: &str) -> Result<ResolvedRepo, CommandError> {
     describe_repo(validate_repo_git_safe(repo_path)?)
 }

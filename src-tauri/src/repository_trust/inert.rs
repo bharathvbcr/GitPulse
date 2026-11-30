@@ -446,13 +446,6 @@ pub(crate) fn core_bare(text: &str) -> Option<bool> {
     Some(bare)
 }
 
-#[cfg(not(unix))]
-pub(crate) fn core_bare(_text: &str) -> Option<bool> {
-    // Settings are only readable where inert admission is (see `assess`), so
-    // here Git always answers.
-    None
-}
-
 /// A config boolean as Git reads one: `true`/`yes`/`on`, `false`/`no`/`off` and
 /// the empty string, or an integer (zero is false). Anything else is `None`
 /// rather than a guess, so the caller falls back to Git.
