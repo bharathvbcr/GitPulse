@@ -29,9 +29,13 @@ window is shown otherwise.
 | `waylode_merge_tasks` | write, destructive | Fold duplicate or overlapping tasks into one that stays, and delete the rest, with a reason. |
 | `waylode_kickoff_agent` | write | Provision an isolated worktree (`isolate_worktree: true`) and launch a terminal or Manvi managed agent run (`permission_mode`, default `"edit"`) for a task card (accepts `ft-*` or `gp-*` `task_id`). |
 
-Every write requires the repository to be **trusted** in Waylode. An untrusted
-repository is refused with `untrusted_repository`; ask the person to open it in
-Waylode and trust it. Board CRUD writes (`add`/`import`/`complete`/`merge`/`delete`)
+Every task tool, reads included, requires the repository to be **trusted**; an
+inert repository (one whose own Git setup runs no program, which Git and most
+read tools already admit) is not enough. A refusal (`untrusted_repository`, or
+`REPOSITORY_TRUST_REQUIRED`) names the person's step: relay its text, do not
+retry, and never run `waylode-mcp trust` yourself. On macOS they trust the
+repository in Waylode; on a host with no desktop they run
+`waylode-mcp trust <path>` in their own terminal. Board CRUD writes (`add`/`import`/`complete`/`merge`/`delete`)
 never start an agent run on their own — use `waylode_kickoff_agent` (and the
 `waylode:parallel-tasks` skill for multi-agent wave dispatch) to launch workers on
 tasks. Only `waylode_delete_task` and `waylode_merge_tasks` remove a card.
@@ -328,8 +332,8 @@ the person made is usually the right one to keep.
 - **One board.** These tools read and write the store the task board renders,
   under the same repository record Waylode registers when the person opens the
   repository. Linked worktrees share one record.
-- **Trusted repositories only** for writes. A refused or invalid request
-  changes nothing.
+- **Trusted repositories only**, for reads as well as writes. A refused or
+  invalid request changes nothing.
 - **Idempotent.** Keys are stable per repository, concurrent writers converge on
   one card per key, and deletions on the board are respected.
 - **Recorded.** Every write is a revision in the board's own event history.

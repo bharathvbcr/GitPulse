@@ -61,8 +61,8 @@ flowchart TD
 ### Explicit Repository Trust
 - Opening a checkout first requires an explicit **Trust and Open** decision,
   except where the repository is *inert* (below), in which case Git and the
-  read tools work without one and everything that runs the repository's own
-  code still asks. Path inspection does not run Git; canceled or failed approval does not start
+  repository read tools (not the task board) work without one and everything
+  that runs the repository's own code still asks. Path inspection does not run Git; canceled or failed approval does not start
   watchers, status hydration, dependency scans, or code indexing. A tab whose
   open was refused for trust is marked as needing trust and is left out of live
   indexing, DevCouncil initialization, documentation refresh, metrics and status
@@ -132,37 +132,76 @@ flowchart TD
   human's decision and still goes through the same dialog; nothing is widened
   by reading it.
 - **Inert admission.** A repository whose own Git files name no program to run
-  is admitted for Git and Waylode's read tools with no approval, and the
+  is admitted for Git and the repository read tools with no approval, and the
   desktop says "allowed automatically: nothing in its Git setup runs code".
-  The test is made without a Git process (Git is what is being kept from
-  running code) and is repeated at every admission, with nothing cached, so a
-  config edited between two calls changes the second. All of these must hold:
-  the common Git directory and `config` are owned by this user and not
-  world-writable, and `config` is a regular file (never a symlink) under 128
-  KiB that parses; it has no `include` or `includeIf`; every key is on an
-  allowlist that is case-insensitive on section and key and value-aware where
-  a value can name a program (`remote.<n>.url`, `pushurl` and
-  `submodule.<n>.url` must not start `ext::` or `fd::`, and `core.fsmonitor`
-  is allowed only as a boolean, never a path or program); every key
-  occurrence is judged, not the last one; no `config.worktree` exists in the
-  common directory or in any `worktrees/<name>/`; `hooks` is absent or a real
-  directory of regular files that all end in `.sample`; and there is no
-  `modules/` directory. Anything that cannot be read, bounded or understood is
-  not inert, and the refusal names the first key that decided it. The checkout
-  must also be a member of the repository, as for any grant, so a directory
-  that only names an inert common directory is not admitted on its say-so.
-  Inert admission covers Git and the read tools only. It never covers an
-  agent, a terminal, a script run (`ci_local`), an install, a worktree's
-  cache, `.worktreeinclude` or DevMap-seed copy, or anything else on `require`,
-  which an inert repository does not satisfy; those prompt as before. At the
-  process seam the only program covered is `git`, and only as an absolute path
-  that resolves outside the repository, because a bare `git` is resolved by
-  the child against its own `PATH`, relative entries included. Security
-  impact: this widens who can run Git in a repository without asking, but only
-  against a configuration that names no program, and a same-user process could
-  already write the trust store, so it is not a boundary against one. A
-  `core.hooksPath` in the user's own global Git configuration is not read by
-  this test and is not pinned by Waylode's Git calls; it is the user's own.
+  It is Unix only: the Windows build has no inert admission, so nothing there
+  is admitted without an approval. The test is made without a Git process (Git
+  is what is being kept from running code) and is repeated at every admission,
+  with nothing cached, so a config edited between two calls changes the second.
+  All of these must hold: the common Git directory, its `hooks` and `worktrees`
+  directories (and each entry in `worktrees`) and `config` are owned by this
+  user and writable by no one else (group write counts only for a user private
+  group, below; other write never does); `config` is a regular file (never a
+  symlink) under 128 KiB that parses; it has no `include` or `includeIf`; every
+  key is on an allowlist that is case-insensitive on section and key and
+  value-aware where a value can name a program (`remote.<n>.url`, `pushurl`
+  and `submodule.<n>.url` must not start `ext::` or `fd::`, and
+  `core.fsmonitor` is allowed only as a boolean, never a path or program);
+  every key occurrence is judged, not the last one; no `config.worktree`
+  exists in the common directory or in any `worktrees/<name>/`; `hooks` is
+  absent or a real directory of regular files that all end in `.sample`;
+  there is no `modules/` directory; and the working tree has no `.gitmodules`
+  and its index holds no gitlink. A submodule or an embedded repository is
+  not inert, because Git reads a nested repository's own configuration and
+  runs what it names (a clean filter, say) during an ordinary `status`, so the
+  outer repository being plain proves nothing about it; an index that cannot
+  be read, is too large, or is split or sparse (so a gitlink could be out of
+  sight) is not inert either. Anything that cannot be read, bounded or
+  understood is not inert, and the refusal names the first thing that decided
+  it; the trust prompt and the `waylode-mcp trust` preview show that reason,
+  and say when the repository asks because it was revoked. The checkout must
+  also be a member of the repository, as for any grant, so a directory that
+  only names an inert common directory is not admitted on its say-so.
+  Inert admission covers Git and the repository read tools only. It never
+  covers an agent, a terminal, a script run (`ci_local`), an install, a
+  worktree's cache, `.worktreeinclude` or DevMap-seed copy, or anything else
+  on `require`, which an inert repository does not satisfy; those prompt as
+  before. At the process seam the only program covered is `git`, and only as an
+  absolute path that resolves outside the repository, because a bare `git` is
+  resolved by the child against its own `PATH`, relative entries included.
+  Security impact: this widens who can run Git in a repository without
+  asking, but only against a configuration that names no program, and a
+  same-user process could already write the trust store, so it is not a
+  boundary against one. A `core.hooksPath` in the user's own global Git
+  configuration is not read by this test and is not pinned by Waylode's Git
+  calls; it is the user's own.
+  - **What the MCP server answers in an inert repository.** Every read-only
+    tool answers except the ones named next: `waylode_status`,
+    `waylode_insights`, the ledger, provenance and landed reads, the inbox
+    reads (`waylode_inbox_read`, `waylode_worktree_inbox`), the code-graph
+    reads (`devmap_*`, `waylode_codeintel_*`) and `waylode_task_view` all
+    answer, and the last reports the refusal for the task board in its `board`
+    section (`board.error`) because the board needs an approval. The terminal
+    reads (`waylode_terminal_list`, `_read`, `_wait`) answer that there is no
+    terminal, since one cannot be started. Refused with
+    `REPOSITORY_TRUST_REQUIRED`: the agent-to-agent reads (`waylode_agent_peers`,
+    `waylode_agent_peek`, `waylode_agent_status`, one agent reading another's
+    screen and run state) and `waylode_stack_info`. Refused with
+    `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
+    `waylode_get_task`, so a task read does not answer here even though it is
+    read-only. On a machine with no task board at all, those two answer "no
+    board" before the repository is looked at, so that answer says nothing
+    about trust. Every tool that is not read-only is refused too: the task-board
+    writes, the worktree, claim, merge and landing tools, the inbox and agent
+    writes, `waylode_kickoff_agent`, terminal spawn, exec, send and close,
+    `waylode_browser_open`, teardown and checkpoint restore. A sweep over
+    every advertised read tool fails when a tool is added without being
+    classified; the matching sweep over the write tools is on
+    `fix/l3-headless-ci`, not at this lane's base.
+  - **On the desktop** an inert repository also gets the file watch (it only
+    registers operating-system watches and runs a bounded `ls-files`) and Git
+    reads. Staging, committing, stashing, scripts, agents and terminals still
+    ask, and the surface that was refused offers the trust prompt.
 - **Trusted folder.** One approval of a folder trusts every repository whose
   canonical common Git directory is inside it (a component-wise prefix),
   including repositories that appear later. It is a record in the same store,
@@ -172,20 +211,80 @@ flowchart TD
   confirmation says so: every repository inside the folder, including ones
   added later, can run its hooks, scripts and tools. A folder cannot be the
   filesystem root, the home folder or any folder that contains it, a
-  temporary folder (`/tmp`, `/private/tmp`, `/var/folders`, `$TMPDIR`),
-  `~/Downloads`, `~/.Trash` or `/Volumes` itself, and at most 32 can be
-  trusted. Granting is the desktop's native confirmation, Settings → Agents →
-  Trusted folders, or `waylode-mcp trust --folder <dir>` under the same
-  terminal, agent and typed-name rules as a repository (`--yes --folder` for
-  a setup script, recorded as scripted); `--list` shows folders and
-  `--revoke --folder <dir>` removes one. Security impact: it fully trusts
-  repositories added to the folder later, which is the trade the owner chose
-  and the confirmation names.
+  temporary or world-shared folder (`/tmp`, `/private/tmp`, `/var/folders`,
+  `$TMPDIR`; `/Users/Shared` on macOS; `/var/tmp`, `/dev/shm` and `/run/user`
+  on Linux), `~/Downloads`, `~/.Trash` (on Linux also the XDG downloads folder
+  and `~/.local/share/Trash`), or a folder that holds drives (`/Volumes` on
+  macOS; `/mnt`, `/media` and `/run/media` on Linux), and at most 32 can be
+  trusted. On Unix a folder another account owns, or that any other account
+  can write, cannot be trusted either (the sticky bit does not help: it stops
+  others renaming your entries, not adding a repository of theirs; group write
+  counts only for a user private group, below), and every admission asks the
+  same of the folder and of the repository's own Git directory and checkout,
+  so a folder opened up after it was trusted, or a repository another account
+  placed inside it, is not covered. The Windows build has no ownership or
+  mode to read, so a folder there admits on the record alone. Granting is the
+  desktop's native confirmation, Settings → Agents → Trusted folders, or
+  `waylode-mcp trust --folder <dir>` on a headless host. The desktop prompt
+  for a repository offers `Trust <parent folder>` when the folder above it is
+  one that may be trusted, and the headless refusal then names
+  `waylode-mcp trust --folder <parent>` beside the command for the repository.
+  Security impact: it fully trusts repositories added to the folder later,
+  which is the trade the owner chose and the confirmation names.
+- **Granting on a host with no desktop.** `waylode-mcp trust` exists only in
+  the headless build (built from source; no Linux build is published): the
+  copy inside the desktop app says so and exits 1, and the MCP server never
+  grants. Its forms are `trust <path>`, `trust --folder <dir>`, `trust --list`
+  and `trust --revoke [--folder] <path>`. It is for the person who owns the
+  host: it needs a terminal on stdin and stderr, shows the repository (or the
+  folder) and why it asks, and has them type the folder name. `--yes` skips the
+  terminal and the typed name for a setup script and records the grant as
+  `cli_scripted`. Every grant form (`trust <path>` and `trust --folder <dir>`,
+  with or without `--yes`) is refused inside an agent session, which it
+  recognises by the environment the agent runs in (Claude Code, Codex's
+  sandbox, Antigravity, and sessions Waylode launched), and no refusal an
+  agent can read names `--yes`. `--list` and `--revoke [--folder]` are not
+  gated: they grant nothing, and a revoke only makes the repository ask
+  again. That check is a
+  speed bump, not a boundary: an agent that clears its environment, or Codex
+  run without its sandbox, is not recognised, and on such a host the trust
+  store is a plain file the same user can write. So the typed name stops only
+  an accident; `--yes` and `--yes --folder` can be run by a same-user agent
+  that gets past the marker check, and a grant there records how it was made
+  (`--list` shows "scripted"), not who made it. `--yes --folder` also covers
+  repositories cloned into the folder later. `--list` also shows when each
+  grant, folder and always-ask record was made, and every grant, folder grant,
+  revoke and ended always-ask writes one line to the durable log, so a host's
+  owner can see afterwards what changed. Security impact: this adds no
+  capability a same-user process lacked, and the command never runs from a
+  hook or the MCP server.
+- **Group write and the user private group (Linux).** Ubuntu and most
+  distributions give every account a group of its own and default to
+  `umask 002`, so every directory a user makes is mode 775. Mode bits alone
+  read that as writable by someone else, and refused terminals and agents
+  anywhere under the home folder with `REPOSITORY_DIRECTORY_IS_SHARED`. On
+  Linux a group-write bit now counts as private only when the group is one
+  that only this user can be in: it is this user's primary group, no other
+  member is listed, no other local account has it as a primary group, this
+  user is a local account in `/etc/passwd` with that primary group, and the
+  group is written out in the local `/etc/group`. Other write never counts.
+  Everything else answers "shared": a failed lookup, a `passwd` or `group`
+  line that cannot be read, a NIS compat (`+` or `-`) line, a file over 4 MiB,
+  and every platform other than Linux (on macOS membership is resolved by
+  Directory Services, including nested groups, so a group of one cannot be
+  proved). A verdict is remembered for 30 seconds per group, so a group that
+  gains a member is noticed within that long. It does not see three things, so
+  a group that passes can still be wider than it looks: an account served only
+  by a directory service (LDAP, sssd) whose primary group is this one, a group
+  password in `gshadow` that lets anyone `newgrp` into it, and POSIX ACLs.
+  One predicate answers "is this ours alone" for inert admission, trusted
+  folders and the terminal check below, so the three cannot drift apart.
 - **Revoke means "always ask".** Revoking a repository removes its grants and
   also records, bound to its common Git directory, that it is to be asked
   about. That record is checked after a person's explicit approval and before
-  both inert admission and a trusted folder, so it overrides both; only a later
-  explicit grant of that repository ends it, and `--list` shows it. The new
+  both inert admission and a trusted folder, so it overrides both: Git and the
+  read tools stop working in it too. Only a later explicit grant of that
+  repository ends it, and `--list` shows it. The new
   record kinds are named `*.trusted-folder` and `*.always-ask` and carry fields
   that parse as neither older record shape, so an older build lists, migrates
   and revokes around them (and, having no such rules, admits nothing on them).
@@ -211,7 +310,8 @@ flowchart TD
   approval was granted for another.
 - A terminal is the one child that cannot be re-anchored after it starts, so it
   is refused outright when a directory holding some component of the checkout's
-  path is writable by other users. That refusal names the directory to change
+  path is writable by other users (on Linux, group write by a user private
+  group is not other users, see above). That refusal names the directory to change
   and is deliberately distinct from a trust refusal: approving the repository
   again cannot resolve it.
 - Use the repository tab's **Revoke repository trust** action to close the tab

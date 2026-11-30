@@ -85,6 +85,18 @@ bun run mcp:doctor
 
 Doctor reports absent / unresponsive / stale / matching for **both** `waylode-mcp` and `waylode-hook`. Agents spawn the bare names out of `.mcp.json` and `hooks/hooks.json`, so both must be on `PATH`; `WAYLODE_MCP_PATH` / `GITPULSE_MCP_PATH` only moves the binary Waylode's own Settings panel reports and is not read by any MCP client. See [[MCP and Agents]].
 
+## `REPOSITORY_TRUST_REQUIRED` or `untrusted_repository`
+
+Waylode has no approval for that repository: it is not approved, not inside a trusted folder, and not *inert* (its own Git setup names a program to run, or it holds a submodule), or you revoked it earlier, which makes it ask every time, even where a trusted folder holds it. The refusal says which step to take.
+
+- **macOS:** open the repository in Waylode and choose **Trust and Open**. The prompt says why it is asking and may offer `Trust <parent folder>` when the folder above is one that can be trusted.
+- **A host with no desktop (headless Linux build from source):** the person who owns the host runs `waylode-mcp trust <path>` in their own terminal (over ssh: `ssh -t <host> waylode-mcp trust <path>`); `waylode-mcp trust --folder <parent>` trusts every repository inside a folder. An agent must not run it, and it refuses inside an agent session.
+- An inert repository still gets this refusal for the task board (`untrusted_repository`, reads included), the agent-to-agent reads, every write, terminals and agents; Git and the other read tools work there with no approval.
+
+## `REPOSITORY_DIRECTORY_IS_SHARED`
+
+A terminal or agent session was refused because a directory on the checkout's path can be written by other users, so the path could be pointed at a different directory after the repository was approved. Approving the repository again changes nothing: remove group and other write access from that directory (`chmod go-w <directory>`), or set its sticky bit. On Linux a group-write bit alone is not the cause when the directory's group is your own private group (Ubuntu's `umask 002` default); if it still appears on such a directory, the group is not provably yours alone (another member or account has it, the account is served by a directory service, or `/etc/passwd` or `/etc/group` could not be read), and the fix is the same.
+
 ## Manvi is not installed
 
 Settings shows "Manvi is not installed" with **Set up Manvi**, which builds Manvi from source with Go (Settings → Agents → Manvi policy). Until then Git actions run without policy checks. No published Manvi release is pinned yet (v0.0.5 links an older dc-store).
