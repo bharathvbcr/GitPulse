@@ -1466,13 +1466,7 @@ impl Inner {
                 let stale_pid = hello.pid;
                 conn.close();
                 if try_retire_idle_socket(&socket) {
-                    let wait_gone = Instant::now() + Duration::from_secs(2);
-                    while Instant::now() < wait_gone {
-                        if UnixStream::connect(&socket).is_err() {
-                            break;
-                        }
-                        std::thread::sleep(Duration::from_millis(25));
-                    }
+                    wait_for_socket_gone(&socket);
                     log::info!(
                         target: "terminal",
                         "retired idle terminal host build {stale_build} (pid {stale_pid}) to start {}",
@@ -1563,15 +1557,42 @@ impl Inner {
     }
 
     /// Opens a connection on `stream`: its reader, its deadline sweeper, and
-    /// the introduction.
+    /// the introduction. A host that answers the hello as retiring (another
+    /// app was granted its `Retire` between this app's accept and its hello)
+    /// is on its way out: this waits, bounded, for its socket to go, starts
+    /// another host and introduces itself there once, without recording
+    /// trouble for a refusal that was never about this app.
     fn open_with_hello(
         self: &Arc<Self>,
         stream: UnixStream,
     ) -> Result<(Arc<Connection>, Hello), String> {
+        let result = match self.hello_on(stream) {
+            Err(HelloFailure::Retiring) => {
+                let socket = self.config.dir.join(super::socket_name(PROTOCOL));
+                wait_for_socket_gone(&socket);
+                self.start_host()
+                    .inspect_err(|trouble| self.note_trouble(trouble.clone()))?;
+                let fresh = self.wait_for_socket(&socket)?;
+                self.hello_on(fresh)
+            }
+            other => other,
+        };
+        result.map_err(|failure| {
+            let trouble = failure.into_trouble();
+            self.note_trouble(trouble.clone());
+            trouble
+        })
+    }
+
+    /// One attempt at [`Self::open_with_hello`]: no trouble is recorded here.
+    fn hello_on(
+        self: &Arc<Self>,
+        stream: UnixStream,
+    ) -> Result<(Arc<Connection>, Hello), HelloFailure> {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
-            .map_err(|e| e.to_string())?;
-        let conn = Connection::over(&stream)?;
+            .map_err(|e| HelloFailure::Trouble(e.to_string()))?;
+        let conn = Connection::over(&stream).map_err(HelloFailure::Trouble)?;
         let reader = {
             let (inner, conn) = (Arc::downgrade(self), conn.clone());
             crate::supervisor::spawn_one_of_many(
@@ -1582,9 +1603,9 @@ impl Inner {
         };
         if let Err(error) = reader {
             conn.close();
-            return Err(format!(
+            return Err(HelloFailure::Trouble(format!(
                 "The terminal host connection could not start: {error}"
-            ));
+            )));
         }
         {
             let sweeping = conn.clone();
@@ -1595,9 +1616,9 @@ impl Inner {
             );
             if let Err(error) = swept {
                 conn.close();
-                return Err(format!(
+                return Err(HelloFailure::Trouble(format!(
                     "The terminal host connection could not start: {error}"
-                ));
+                )));
             }
         }
         let hello = conn
@@ -1614,9 +1635,11 @@ impl Inner {
             Ok(hello) => hello,
             Err(error) => {
                 conn.close();
-                let trouble = format!("The terminal host refused this app: {error}");
-                self.note_trouble(trouble.clone());
-                return Err(trouble);
+                return Err(if error == super::server::RETIRING {
+                    HelloFailure::Retiring
+                } else {
+                    HelloFailure::Trouble(format!("The terminal host refused this app: {error}"))
+                });
             }
         };
         if hello.protocol != PROTOCOL {
@@ -1625,8 +1648,7 @@ impl Inner {
                 "The terminal host (pid {}, build {}) speaks protocol {}, and this app speaks {PROTOCOL}; it was not used.",
                 hello.pid, hello.build, hello.protocol
             );
-            self.note_trouble(trouble.clone());
-            return Err(trouble);
+            return Err(HelloFailure::Trouble(trouble));
         }
         conn.host_pid.store(hello.pid, Ordering::Release);
         if hello.build != crate::updates::CURRENT_VERSION {
@@ -2417,6 +2439,38 @@ impl Inner {
                 }
             }
         }
+    }
+}
+
+/// Why one hello did not introduce this app.
+enum HelloFailure {
+    /// The host was granted a `Retire` first and is about to exit.
+    Retiring,
+    /// Anything else, worded for the user.
+    Trouble(String),
+}
+
+impl HelloFailure {
+    fn into_trouble(self) -> String {
+        match self {
+            Self::Retiring => format!(
+                "The terminal host refused this app: {}",
+                super::server::RETIRING
+            ),
+            Self::Trouble(trouble) => trouble,
+        }
+    }
+}
+
+/// Waits, at most two seconds, until nothing accepts on `socket`: the host
+/// that held it has exited, so a new one can bind it.
+fn wait_for_socket_gone(socket: &std::path::Path) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if UnixStream::connect(socket).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 

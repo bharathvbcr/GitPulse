@@ -747,6 +747,10 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
     }
 }
 
+/// What a host that has been granted a `Retire` answers a late hello with. The
+/// app tells it from a refusal of the app itself, and starts another host.
+pub(super) const RETIRING: &str = "This terminal host is retiring.";
+
 /// The first frame: `hello` (become the connected app) or `retire`.
 fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
@@ -763,7 +767,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             let mut state = host.link.wait_for_departing();
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
-                conn.reply(id, Err("This terminal host is retiring.".into()));
+                conn.reply(id, Err(RETIRING.into()));
                 return false;
             }
             if state.disconnecting || state.current.is_some() {
