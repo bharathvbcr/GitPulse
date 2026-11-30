@@ -172,12 +172,40 @@ describe("fit scheduler: observer-driven size changes", () => {
     r.scheduler.request("spawn");
     r.advance(150); // the observer reported nothing; this is no initial report
     r.resize(1);
-    r.advance(30);
+    // Past the throttle (32 ms) and inside the burst window: the second change is
+    // held for the burst's quiet period, not fitted and not merely throttled.
+    r.advance(60);
     r.resize(2);
-    expect(r.fitted).toEqual([0, 1]); // the second change is held, not fitted
+    r.advance(10);
+    r.paint();
+    expect(r.fitted).toEqual([0, 1]);
     r.advance(FIT_BURST_QUIET_MS);
     r.paint();
     expect(r.fitted).toEqual([0, 1, 2]);
+  });
+
+  it("treats a first report up to just under FIT_BURST_QUIET_MS after a spawn as the initial one", () => {
+    const r = rig();
+    r.scheduler.request("spawn");
+    r.advance(80);
+    r.resize(1); // the initial notification, late
+    r.advance(FIT_MIN_INTERVAL_MS + 8);
+    r.resize(2); // a real change: fitted at once, not held
+    r.advance(FIT_MIN_INTERVAL_MS + 8);
+    r.paint();
+    expect(r.fitted).toEqual([0, 1, 2]);
+  });
+
+  it("fits a burst that starts well after a spawn once at its start and once at its end", () => {
+    for (const frameMs of [16, 33]) {
+      const r = rig();
+      r.scheduler.request("spawn");
+      r.advance(150);
+      for (let size = 1; size <= 30; size++) { r.resize(size); r.advance(frameMs); r.paint(); }
+      r.advance(FIT_BURST_QUIET_MS * 2);
+      r.paint();
+      expect(r.fitted, `frame ${frameMs} ms`).toEqual([0, 1, 30]);
+    }
   });
 
   it("tells the PTY twice for a drag no event announces, at 30 Hz as at 60 Hz", () => {
