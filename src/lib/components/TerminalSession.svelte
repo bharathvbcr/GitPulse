@@ -156,6 +156,7 @@
 </script>
 
 <script lang="ts">
+  import { linesToClearOverlay, overlayRowsFor } from "../terminal/findClearance";
   import { onMount, tick, untrack } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { isTauri } from "../platform";
@@ -183,7 +184,8 @@
   import { planInsert, planPaste } from "../terminal/pasteGuard";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
-  import { createRafWriteQueue } from "../terminal/rafWriteQueue";
+  import { createPortRadarGate } from "../terminal/portRadarGate";
+  import { createRafWriteQueue, ECHO_WINDOW_MS, LEADING_WRITE_MAX_BYTES, SLOW_LANE_GRACE_MS } from "../terminal/rafWriteQueue";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createSyncFrameWriter } from "../terminal/syncFrames";
   import { applyHelperTextareaHardening, createEraseGuard, describeTerminalControl, webkit229ChordEvent, type TerminalInputEvent } from "../terminal/eraseGuard";
@@ -215,7 +217,7 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
   import {
     fetchPeerInboxPending,
     newestWakeFor,
@@ -242,10 +244,13 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler } from "../terminal/fitSchedule";
+  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
+  import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
+  import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
+  import { createRevealPin } from "../terminal/revealPin";
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -282,7 +287,9 @@
     createCommandDecorationRing,
     extractBlockCommand,
     extractBlockOutput,
-    extractLoopbackServerUrl,
+    scanChunkForServerUrl,
+    chunkMayHoldUrlScheme,
+    SERVER_URL_SCAN_MAX_BYTES,
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
@@ -326,6 +333,7 @@
     attachSessionId,
     active,
     onscreen = false,
+    warming = false,
     onTitle,
     onChord,
     onStatus = () => {},
@@ -384,6 +392,15 @@
      * failure this whole feature exists to prevent.
      */
     onscreen?: boolean;
+    /**
+     * A restored tab taking its session over before anyone has opened it
+     * (`terminal/prewarm.ts`). It is laid out but not shown, and its first
+     * grid must be the one it will be drawn at: WebGL floors the cell width to
+     * device pixels and the DOM renderer does not, so a tab attached at the DOM
+     * grid and then shown on WebGL is resized, and a full-screen program in it
+     * repaints, on the first frame the reader sees.
+     */
+    warming?: boolean;
     onTitle: (title: string) => void;
     onStatus?: (status: string) => void;
     /** The isolation the session's process runs under, reported on each start (null: none). */
@@ -534,6 +551,9 @@
   let resultCount = $state(0);
   let fontSize = $state(get(interfaceStore).terminalFontSize);
   let scrolledBack = $state(false);
+  /** Whether the view was at the tail when the pane left the screen (a pane never shown has not left it). */
+  let followedTailAtHide = true;
+  const revealPin = createRevealPin();
   let scrollFeel: ScrollFeel | null = null;
   /** What the pointer is currently over, shown in the footer so the target is
    * readable before the click rather than only after it. */
@@ -564,6 +584,7 @@
     if (!on) copiedLabel = null;
   }, 1500);
   const commandBlocks = createCommandBlockTracker();
+  const portGate = createPortRadarGate();
   const commandDecorations = createCommandDecorationRing(64);
   const outputTextDecoder = new TextDecoder("utf-8", { fatal: false });
 
@@ -1012,6 +1033,9 @@
     });
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
+      // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
+      // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
+      if (revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
       const shape = describeTerminalControl(data);
@@ -1024,6 +1048,9 @@
       // replies (focus, cursor reports) are told apart inside. When something
       // stood, the notifier is told too, or it would replay the question and
       // leave its banner up.
+      // Only typing opens the echo window: a TUI with mouse tracking or focus
+      // reporting sends xterm replies continuously, which must not keep it open.
+      if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
     });
@@ -1044,6 +1071,7 @@
       const mark = parseOsc133(payload);
       if (mark) {
         commandBlocks.onMark(mark, () => created.registerMarker(0));
+        portGate.mark(mark.kind, Date.now());
         if (mark.kind === "command_finished") {
           lastExitCode = mark.exitCode;
           hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
@@ -1169,7 +1197,8 @@
       return true;
     });
     created.onResize(({ cols, rows }) => {
-      lifecycle?.resize(rows, cols);
+      container?.setAttribute("data-grid", `${cols}x${rows}`);
+      if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause);
     });
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
@@ -1229,7 +1258,14 @@
    * inside one animation frame into a single `term.write` call (with a 16 ms
    * backstop timer so hidden windows still return PTY output credit).
    */
+  /** When the reader last typed (performance.now()); output soon after it is an echo. */
+  let lastKeystrokeAt = -Infinity;
+  /** When the PTY was last started (performance.now()): its first output is never held back. */
+  let startedAt = performance.now();
   const rafWrites = createRafWriteQueue({
+    leadingBytes: LEADING_WRITE_MAX_BYTES,
+    leadingWhen: () => performance.now() - lastKeystrokeAt < ECHO_WINDOW_MS,
+    slow: () => !onscreen && performance.now() - startedAt > SLOW_LANE_GRACE_MS,
     write(bytes, written) {
       if (!term || disposed) throw new Error("the terminal is closed");
       term.write(bytes, written);
@@ -1237,6 +1273,18 @@
     onError(err) {
       lifecycle?.fail(`Terminal output was not painted: ${describeError(err, "terminal")}`, true);
     },
+  });
+
+  /**
+   * The pane came on screen: write what the slow lane was holding now, so it
+   * shows current output rather than up to one slow interval behind.
+   */
+  $effect(() => {
+    if (onscreen) untrack(() => {
+      revealPin.arm(followedTailAtHide);
+      rafWrites.flushSync();
+    });
+    else untrack(() => { followedTailAtHide = !scrolledBack; });
   });
 
   /**
@@ -1278,8 +1326,8 @@
    * only place the emulator is resized and so the only place that decides
    * whether it may be.
    */
-  function refitIfResized() {
-    fits.request();
+  function refitIfResized(cause?: ResizeCause) {
+    fits.request(cause);
   }
 
   /**
@@ -1292,8 +1340,13 @@
    * program inside repaint for a tab nobody is looking at. It is fitted once
    * when it is shown again (`reveal`, and the observer when the box returns).
    */
-  function fitNow() {
+  /** Why the fit that is running asked for a resize; read by the emulator's `onResize`. */
+  let fitCause: ResizeCause = "unknown";
+  /** The emulator is being fitted to the grid its PTY is about to start at: no PTY exists to tell, and the start is told it. */
+  let startingAtGrid = false;
+  function fitNow(cause: ResizeCause = "unknown") {
     if (disposed || !fitAddon || !term) return;
+    fitCause = cause;
     try {
       const rendered = hasRenderedBox(container);
       const proposal = rendered ? fitAddon.proposeDimensions() : undefined;
@@ -1304,14 +1357,22 @@
       } else fitAddon.fit();
     } catch {
       /* container collapsed; refit when it has size again */
+    } finally {
+      fitCause = "unknown";
     }
   }
 
   const fits = createFitScheduler(fitNow);
 
+  function onWindowResize() {
+    if (!disposed) fits.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+  }
+
   /** The grid's cell size changed under an unchanged box: a new font size. */
-  function refitAfterMetricsChange() {
-    fits.settle();
+  function refitAfterMetricsChange(cause: ResizeCause = "font") {
+    // Trailing: a slider sends a step per input event, each a new cell size, and a
+    // PTY told each of them repaints a full-screen program once per step.
+    fits.hold(cause, FIT_FONT_SETTLE_MS);
   }
 
   function launcherConfig(kind: LauncherKind): { program?: string; args?: string[] } {
@@ -1476,6 +1537,7 @@
   function createLifecycle() {
     return createSessionLifecycle({
       key: tabId, repoPath, ...(checkout ? { checkout } : {}), label: launcherLabel(launcher), launcher, bus: ptyBus, registry: terminalSessions,
+      renderer: () => renderer,
       singleAttempt: !!taskRunId,
       adopting: () => !taskRunId && attachPending !== null,
       reveal: revealSelf,
@@ -1489,7 +1551,21 @@
         spawn: () => {
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
-          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          const boxed = hasRenderedBox(container);
+          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), boxed);
+          // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
+          // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
+          // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
+          // fitted to, so the queued size IS the emulator's grid and must still be sent.
+          if (boxed) lifecycle?.startedAt(rows, cols);
+          // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
+          // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
+          // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
+          // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
+          if (term && boxed && (term.cols !== cols || term.rows !== rows)) {
+            startingAtGrid = true;
+            try { fitNow("spawn"); } finally { startingAtGrid = false; }
+          }
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
@@ -1574,6 +1650,8 @@
             osc7501Origin.onStatus(null);
             osc52Gate.discardHeld();
             devServerUrl = null;
+            portGate.reset();
+            startedAt = performance.now();
             dismissedDevServerUrl = null;
             agentArtifactDir = null;
             stopAgentMeta?.();
@@ -1644,7 +1722,7 @@
           // search box. The shell can wait for focus; their word cannot.
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
         },
-        output(bytes, sessionId) {
+        output(bytes, sessionId, replay) {
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
@@ -1658,15 +1736,21 @@
             lifecycle?.fail(decision.failure, true);
           }
           if (!disposed) {
-            if ($hostPlatform.browser_sessions && bytes.length > 0 && bytes.length <= 16_384) {
-              const decoded = outputTextDecoder.decode(bytes, { stream: true });
-              const readyUrl = extractLoopbackServerUrl(decoded);
-              if (readyUrl && readyUrl !== devServerUrl) {
-                devServerUrl = readyUrl;
-              }
+            if (
+              onscreen && !devServerUrl && $hostPlatform.browser_sessions &&
+              bytes.length > 0 && bytes.length <= SERVER_URL_SCAN_MAX_BYTES && chunkMayHoldUrlScheme(bytes)
+            ) portGate.hint(Date.now());
+            const readyUrl = scanChunkForServerUrl(
+              bytes,
+              { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
+              outputTextDecoder,
+            );
+            if (readyUrl) devServerUrl = readyUrl;
+            // What a taken-over session printed before this view arrived is history.
+            if (!replay) {
+              sessionActivity.output(sessionId);
+              if (!active) onActivity();
             }
-            sessionActivity.output(sessionId);
-            if (!active) onActivity();
           }
         },
         exit(event) {
@@ -2036,6 +2120,14 @@
     }
   }
 
+  /**
+   * The panel is about to move this pane's box along with many others (unzoom): hold
+   * the fits that follow and fit once after the layout is quiet.
+   */
+  export function holdFits(cause: ResizeCause) {
+    fits.hold(cause, FIT_UNZOOM_SETTLE_MS);
+  }
+
   /** Suppresses intermediate SIGWINCH storms while a dock or split sash is actively dragged. */
   export function setDragging(dragging: boolean) {
     fits.setDragging(dragging);
@@ -2078,16 +2170,49 @@
     return nativeSessionId || null;
   }
 
+  let repinning = false;
+  /**
+   * Puts the view back at the tail, once per frame until it takes or the pin's
+   * window ends. The first frames after a show can still hold the viewport's
+   * stale position, which makes a single `scrollToBottom` a no-op; and not from
+   * inside the scroll event that asked, which the viewport is still handling.
+   */
+  function repinToTail(t: XTerm) {
+    if (repinning) return;
+    repinning = true;
+    const step = () => {
+      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { repinning = false; return; }
+      const glide = t.options.smoothScrollDuration;
+      if (glide) t.options.smoothScrollDuration = 0;
+      // A real scroll first: xterm sizes its scroll area on scroll events, and the size it holds may stop short of the tail.
+      try { t.scrollLines(-1); t.scrollToBottom(); } finally { if (glide) t.options.smoothScrollDuration = glide; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
   /** Called by the panel when this tab becomes visible again. */
+  /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
+  let revealingGpu = false;
+
   export function reveal() {
+    // Decide the renderer first, then measure: a pane shown after its GPU hold
+    // ran out would otherwise be fitted at DOM metrics and again, a frame later,
+    // at WebGL's, which is two PTY resizes and two repaints of a full-screen
+    // program for one show.
+    if (gpu && opened && hasRenderedBox(container)) {
+      const enabled = get(interfaceStore).terminalGpu;
+      revealingGpu = true;
+      try { gpu.sync(enabled, enabled); } finally { revealingGpu = false; }
+    }
     // Measure immediately if the pane already has a layout box so the first
     // visible frame paints the real grid rather than a 1-frame stale size;
     // `fits.settle()` then confirms on the next animation frame.
-    fitNow();
+    fitNow("reveal");
     // After the layout that shows this pane (next frame, before it paints),
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
-    fits.settle();
+    fits.settle(undefined, "reveal");
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.
@@ -2113,6 +2238,9 @@
     if (active) term?.focus();
   }
 
+  /** The find bar's height plus its gap from the top edge, in CSS px. */
+  const FIND_BAR_COVER_PX = 44;
+
   function runFind(backwards = false, incremental = false) {
     if (!searchAddon) return;
     const nextKey = JSON.stringify([query, caseSensitive]);
@@ -2126,6 +2254,12 @@
       resultIndex = -1;
       return;
     }
+    // A find that moves the view does so on purpose, from the find bar or the re-run when the tab comes back, both
+    // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
+    // A find that moves nothing (no match, or a match already on screen) is neither, so the pin stays: it is stood
+    // down for the find, which would otherwise be repinned away from its match, and restored if the view did not move.
+    const resumePin = revealPin.suspend();
+    const viewportBefore = term?.buffer.active.viewportY;
     const options = {
       caseSensitive, incremental,
       decorations: {
@@ -2133,13 +2267,34 @@
         activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
       },
     };
+    let found = false;
     suppressSelectToCopy = true;
     try {
-      if (backwards) searchAddon.findPrevious(query, options);
-      else searchAddon.findNext(query, options);
+      found = backwards ? searchAddon.findPrevious(query, options) : searchAddon.findNext(query, options);
     } finally {
       suppressSelectToCopy = false;
     }
+    const cleared = clearMatchFromFindBar();
+    // The view's own scroll can be a smooth one still under way, so its position is not read as the answer: a
+    // match outside the rows shown before the find is a scroll that is coming.
+    const matchRow = found ? term?.getSelectionPosition()?.start.y : undefined;
+    const rowsShown = term?.rows ?? 0;
+    const offscreen = matchRow !== undefined && viewportBefore !== undefined
+      && (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
+    if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
+    else resumePin();
+  }
+
+  /** The find bar floats over the top rows; scroll a match out from under it. */
+  function clearMatchFromFindBar(): boolean {
+    const t = term;
+    if (!t || !findOpen || t.rows <= 0) return false;
+    const start = t.getSelectionPosition()?.start;
+    if (!start) return false;
+    const rows = overlayRowsFor(FIND_BAR_COVER_PX, (container?.clientHeight ?? 0) / t.rows);
+    const lines = linesToClearOverlay(start.y - t.buffer.active.viewportY, rows, t.buffer.active.viewportY);
+    if (lines > 0) t.scrollLines(-lines);
+    return lines > 0;
   }
 
   function handleFindKey(event: KeyboardEvent) {
@@ -2190,6 +2345,7 @@
       if (targetLine !== null) {
         event.preventDefault();
         event.stopPropagation();
+        revealPin.gesture();
         term.scrollToLine(targetLine);
         return true;
       }
@@ -2226,6 +2382,9 @@
     term?.scrollToBottom();
     term?.focus();
   }
+
+  /** What the reader does to move or use the view: after one of these a scroll is theirs (`revealPin.ts`). */
+  const READER_GESTURES = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
 
   const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
 
@@ -2303,6 +2462,7 @@
     const onHostPointerDown = (event: PointerEvent) => {
       if (event.button === 0) selectToCopy.onPointerDown(event.button);
     };
+    const onReaderGesture = () => revealPin.gesture();
     const onWindowPointerUp = () => {
       selectToCopy.onPointerUp();
     };
@@ -2488,17 +2648,31 @@
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
+      for (const type of READER_GESTURES) host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
+      // The native window's live-resize is a drag of its own: the PTY hears the
+      // final size once, after the gesture settles, not at the fit throttle's rate.
+      window.addEventListener("resize", onWindowResize);
       host.addEventListener("contextmenu", onViewportContextMenu);
       const t = ensureTerm();
       t?.open(host);
+      if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
         gpu = createGpuRenderer({
           attach: () => attachWebglAddon(t, () => new WebglAddon()),
           refresh: () => t.refresh(0, t.rows - 1),
-          onChange: (state) => (renderer = state),
+          onChange: (state, previous, transient) => {
+            renderer = state;
+            // The metrics of the renderer that just took over are valid in this
+            // same task (E4: proposeDimensions answers at once), so the grid is
+            // fitted to the renderer it will keep, or held through a transient one.
+            // `reveal` fits itself, after this decision, so it sends one resize.
+            if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap");
+            terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
+          },
+          onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),
         });
         opened = true;
       }
@@ -2514,7 +2688,7 @@
       stopResize = observeResize(host, () => {
         if (!disposed) refitIfResized();
       });
-      refitIfResized();
+      refitIfResized("spawn");
     }
     // themeStore publishes before a View Transition applies its CSS. Observe
     // the actual class/style commit too, including accent and glass changes.
@@ -2575,8 +2749,10 @@
         host.removeEventListener("webglcontextlost", onContextLost, true);
         host.removeEventListener("copy", onCopyCapture, true);
         host.removeEventListener("pointerdown", onHostPointerDown, true);
+        for (const type of READER_GESTURES) host.removeEventListener(type, onReaderGesture, { capture: true });
         window.removeEventListener("pointerup", onWindowPointerUp);
         window.removeEventListener("pointercancel", onWindowPointerUp);
+        window.removeEventListener("resize", onWindowResize);
         host.removeEventListener("contextmenu", onViewportContextMenu);
       }
       observedHelper?.removeEventListener("keydown", onXtermKeydown, true);
@@ -2763,7 +2939,10 @@
       let inFlight = false;
       const stopTimer = createAdaptiveTimer(() => {
         if (cancelled || disposed || exited || devServerUrl || inFlight || nativeSessionId !== sessionId) return;
+        // A shell idle at its prompt has no server to find: see portRadarGate.
+        if (!portGate.due(Date.now())) return;
         inFlight = true;
+        portGate.probed(Date.now());
         void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
           .then((ports) => {
             if (cancelled || disposed || exited || devServerUrl || nativeSessionId !== sessionId) return;
@@ -2856,7 +3035,7 @@
    */
   $effect(() => {
     // A session with no box has nothing to redraw; the atlas call full-refreshes.
-    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); }));
+    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); }, "dpr"));
     return () => {
       stop();
       fits.cancel();
@@ -3126,7 +3305,7 @@
    */
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
-    const want = opened && onscreen && enabled;
+    const want = opened && (onscreen || warming) && enabled;
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>
@@ -3136,40 +3315,6 @@
        a status inserted together with its words is mostly left unread. The
        visible row below is hidden from assistive technology to match. -->
   <span class="sr-only" role="status" aria-live="polite" data-terminal-announcer>{statusAnnouncement}</span>
-  {#if warning}
-    <div role="status" class="shrink-0 flex gap-2 items-center text-meta text-warn px-3 py-1">
-      <span class="flex-1 min-w-0 truncate" title={warning}>{warning}</span>
-      <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
-    </div>
-  {/if}
-  {#if slowInput}
-    <div role="status" class="shrink-0 text-meta text-warn px-3 py-1 truncate" title={slowInput}>{slowInput}</div>
-  {/if}
-  {#if osc52Asking}
-    <div
-      role="group"
-      aria-label="Clipboard write request"
-      data-testid="terminal-osc52-ask"
-      class="shrink-0 flex gap-2 items-center text-meta text-warn px-3 py-1"
-    >
-      <span class="flex-1 min-w-0 truncate">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
-      <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
-      <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
-    </div>
-  {/if}
-  {#if findOpen}
-    <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
-    <div class="flex items-center gap-1.5 px-3 h-9 shrink-0 bg-surface" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
-      <Search size={13} class="text-textMuted shrink-0" />
-      <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
-      <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
-      <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
-      <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
-      <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
-      <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
-    </div>
-  {/if}
   <div class="flex-1 min-h-0 relative p-2">
     <!-- `isolate`: xterm stacks its own layers with z-indexes (WebGL's
          full-size link canvas is z-index 2). Contained here, none of them can
@@ -3181,6 +3326,54 @@
       data-terminal-session
       data-renderer={renderer}
     ></div>
+    <!-- Rows that used to sit above the grid (a warning, the stalled-input note, Find) float over its
+         top edge instead. A row in the column changes the grid's height, and every height change is a
+         PTY resize (SIGWINCH), so a program that repaints on one would repaint when a note appeared or
+         retracted. The layer takes no pointer events itself, so the terminal below stays interactive. -->
+    <div
+      data-terminal-overlays
+      style="z-index: {LAYERS.SCROLL_CUE}"
+      class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
+    >
+      {#if warning}
+        <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
+             to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
+             minimum width, so a narrow pane never clips it. -->
+        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span class="flex-1 min-w-0 line-clamp-3 [overflow-wrap:anywhere]" title={warning}>{warning}</span>
+          <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
+        </div>
+      {/if}
+      {#if slowInput}
+        <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
+      {/if}
+      {#if osc52Asking}
+        <!-- A clipboard request floats with the other notes: as a row it would take grid height and resize the PTY. -->
+        <div
+          role="group"
+          aria-label="Clipboard write request"
+          data-testid="terminal-osc52-ask"
+          class="gp-card flex flex-wrap gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]"
+        >
+          <span class="min-w-0 [overflow-wrap:anywhere]">A program in this tab that is not a local agent wants to copy text to your clipboard.</span>
+          <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-allow" onclick={() => osc52Gate.answer("allow")}>Allow for this tab</button>
+          <button type="button" class="gp-btn py-0.5! px-2! text-xs!" data-testid="terminal-osc52-deny" onclick={() => osc52Gate.answer("deny")}>Block for this tab</button>
+        </div>
+      {/if}
+      {#if findOpen}
+        <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+        <!-- Justified: Enter/Escape bubble from the input and search buttons, retaining their ordinary focus order. -->
+        <div class="gp-card flex items-center gap-1.5 px-3 h-9 bg-surface shadow-lg w-full max-w-md" role="search" aria-label="Find in terminal" onkeydown={handleFindKey}>
+          <Search size={13} class="text-textMuted shrink-0" />
+          <input bind:this={findInput} bind:value={query} maxlength={SEARCH_QUERY_LIMIT} aria-label="Find in terminal output" placeholder="Find in terminal…" class="min-w-0 w-48 flex-1 bg-transparent text-textPrimary text-xs outline-none" />
+          <span role="status" class="text-micro text-textMuted whitespace-nowrap tabular-nums">{query ? terminalSearchSummary(resultIndex, resultCount) : ""}</span>
+          <button type="button" class="gp-icon-btn text-meta!" class:text-accent={caseSensitive} aria-label="Match case" aria-pressed={caseSensitive} title="Match case" onclick={() => (caseSensitive = !caseSensitive)}>Aa</button>
+          <button type="button" class="gp-icon-btn" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!query} onclick={() => runFind(true)}><ChevronUp size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Next match" title="Next match (Enter)" disabled={!query} onclick={() => runFind()}><ChevronDown size={13} /></button>
+          <button type="button" class="gp-icon-btn" aria-label="Close find" title="Close find (Esc)" onclick={closeFind}><X size={13} /></button>
+        </div>
+      {/if}
+    </div>
     {#if scrolledBack}
       <button type="button" class="gp-btn absolute bottom-3 right-5 text-meta! shadow-lg" data-size="sm" onclick={scrollToLatest}><ArrowDownToLine size={12} /> Latest output</button>
     {/if}

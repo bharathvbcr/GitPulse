@@ -628,8 +628,17 @@ export function createGpuRenderer(deps: {
   attach: () => GpuAddon;
   slots?: GpuSlots;
   policy?: GpuPolicy;
-  /** Every state change, after it happened. */
-  onChange?: (state: GpuState) => void;
+  /**
+   * Every state change, after it happened, with the state it left and whether
+   * the new one is a stop on the way to another renderer (`transient`): a
+   * context loss waiting out its recovery, or the DOM between an idle shed and
+   * the attach that follows it. The grid should not be re-fitted for a transient
+   * state, because the renderer that comes next has the metrics the grid was
+   * fitted for.
+   */
+  onChange?: (state: GpuState, previous: GpuState, transient: boolean) => void;
+  /** A context this session held was lost (not released on purpose, and not a held-only eviction). */
+  onContextLoss?: () => void;
   /**
    * Repaints the viewport. Called once a context is attached or taken out of
    * the hold: a renderer set while xterm's render service was paused draws a
@@ -659,8 +668,9 @@ export function createGpuRenderer(deps: {
 
   const set = (next: GpuState) => {
     if (next === state) return;
+    const previous = state;
     state = next;
-    deps.onChange?.(next);
+    deps.onChange?.(next, previous, next === "reset" || (next === "dom" && wanted && !final && !closed));
   };
 
   const clearHold = () => {
@@ -740,6 +750,7 @@ export function createGpuRenderer(deps: {
         // A context lost mid-attach (wake from sleep, GPU process restart,
         // WebKit eviction) is recoverable under the same bounded loss budget
         // as a runtime context loss, rather than stranding the pane on DOM.
+        notifyLoss();
         recordLoss();
         return;
       }
@@ -771,6 +782,14 @@ export function createGpuRenderer(deps: {
       recoverTimer = null;
       attempt();
     }, wait);
+  };
+
+  const notifyLoss = () => {
+    try {
+      deps.onContextLoss?.();
+    } catch {
+      // A diagnostic hook never unwinds the loss policy.
+    }
   };
 
   const recordLoss = () => {
@@ -809,6 +828,7 @@ export function createGpuRenderer(deps: {
       set("dom");
       return;
     }
+    notifyLoss();
     recordLoss();
   };
 

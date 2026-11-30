@@ -525,3 +525,41 @@ describe("attachWebglAddon", () => {
     expect(handle.canvas).toBeUndefined();
   });
 });
+
+describe("renderer notifications for the resize log", () => {
+  it("tells onChange which state it left, and reports a context loss once", () => {
+    const states: Array<[GpuState, GpuState]> = [];
+    const losses = vi.fn();
+    const addons: ReturnType<typeof fakeAddon>[] = [];
+    const renderer = createGpuRenderer({
+      attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+      slots: createGpuSlots(),
+      policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
+      onChange: (state, previous) => states.push([state, previous]),
+      onContextLoss: losses,
+    });
+    renderer.sync(true);
+    expect(states).toEqual([["webgl", "dom"]]);
+    expect(losses).not.toHaveBeenCalled();
+    addons[0]!.fireLoss();
+    expect(losses).toHaveBeenCalledTimes(1);
+    expect(states.at(-1)).toEqual(["reset", "webgl"]);
+    renderer.dispose();
+  });
+
+  it("does not call a loss a fault when the context was only held warm", () => {
+    const losses = vi.fn();
+    const addons: ReturnType<typeof fakeAddon>[] = [];
+    const renderer = createGpuRenderer({
+      attach: (): GpuAddon => { const addon = fakeAddon(); addons.push(addon); return addon; },
+      slots: createGpuSlots(),
+      policy: { ...gpuPolicy, hideGraceMs: GPU_HIDE_GRACE_MS },
+      onContextLoss: losses,
+    });
+    renderer.sync(true);
+    renderer.sync(false);
+    addons[0]!.fireLoss();
+    expect(losses).not.toHaveBeenCalled();
+    renderer.dispose();
+  });
+});

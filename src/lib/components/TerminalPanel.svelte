@@ -7,6 +7,8 @@
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { get } from "svelte/store";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { hostPressure, resourceProfile } from "../stores/hostLoadStore";
+  import { prewarmTabLimit } from "../resourceBudgets";
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
@@ -106,6 +108,8 @@
   import { panelTabCounts } from "../terminal/panelTabCounts";
   import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
+  import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
+  import { hasRenderedBox } from "../terminal/viewControls";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
@@ -277,6 +281,7 @@
   import { observeResize } from "../dom/observeResize";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
+  import { createMoveCoalescer } from "../terminal/fitSchedule";
   import { popover, restoreFocusTo, popoverExit } from "../ui/popover";
 
   /** The shared wire shape; aliased for this panel's existing call sites. */
@@ -677,6 +682,22 @@
   );
   const splitRoot = $derived<SplitNode | null>(activeGroup?.tree ?? null);
   const visibleIds = $derived(visiblePaneIds(splitRoot, activeId, zoomedPaneId));
+  /**
+   * Unzooming brings every hidden sibling back into the layout at once, and each
+   * pane's own observer then fits it as the layout settles: a burst of PTY
+   * resizes, some at an intermediate size. Every session is told first, so its
+   * fits are held and it fits once after the layout is quiet.
+   */
+  let lastZoomedPaneId: string | null = null;
+  $effect(() => {
+    const zoomed = zoomedPaneId;
+    untrack(() => {
+      const unzoomed = lastZoomedPaneId !== null && zoomed === null;
+      lastZoomedPaneId = zoomed;
+      if (!unzoomed) return;
+      for (const session of Object.values(sessions)) session?.holdFits("unzoom");
+    });
+  });
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
@@ -995,15 +1016,73 @@
     const shown = splitIds ?? (tabState.activeId ? [tabState.activeId] : []);
     const due = shown.filter((id) => deferredTabs.has(id));
     if (due.length === 0) return;
-    untrack(() => {
-      for (const id of due) {
-        const attach = tabState.tabs.find((tab) => tab.id === id)?.attachSessionId;
-        if (attach) reclaimAdoptedSession(attach);
-      }
-      const next = new Set(deferredTabs);
-      for (const id of due) next.delete(id);
-      deferredTabs = next;
+    untrack(() => takeOverDeferred(due));
+  });
+
+  /** A restored tab takes its session over: reclaim the adopted record, then mount it. */
+  function takeOverDeferred(ids: readonly string[]) {
+    for (const id of ids) {
+      const attach = tabState.tabs.find((tab) => tab.id === id)?.attachSessionId;
+      if (attach) reclaimAdoptedSession(attach);
+    }
+    const next = new Set(deferredTabs);
+    for (const id of ids) next.delete(id);
+    deferredTabs = next;
+  }
+
+  /**
+   * The same takeover for a background tab nobody has opened yet, one at a time
+   * while the page is idle (`terminal/prewarm.ts`): the tab a user opens next
+   * is already attached and painted instead of constructing on the show.
+   *
+   * The attach must be told a real grid. A tab with no layout box measures
+   * nothing and attaches at 80x24, which resizes the adopted program twice
+   * (the backend's repaint nudge) and again when the tab is shown. So a tab is
+   * warmed only while the panes area is laid out, and its pane is laid out too
+   * (invisible and inert, never hidden with `display: none`) until its session
+   * has started; then it goes back to `hidden` like any background tab, so a
+   * later dock or font change refits only what is shown.
+   */
+  const prewarm = createPrewarmLedger(undefined, pageWarmCount);
+  /** What this host may warm now (`prewarmTabLimit`): none on a small host, before its profile is known, or under pressure. */
+  const prewarmLimit = $derived(prewarmTabLimit($resourceProfile, $hostPressure));
+  let warming = $state<ReadonlySet<string>>(new Set());
+  $effect(() => {
+    // `warming` is read so the next tab is planned when the last one settles.
+    if (stripRestorePending || deferredTabs.size === 0 || !visible || mode !== "shell" || warming.size > 0) return;
+    const next = prewarm.plan({
+      order: tabState.tabs.map((tab) => tab.id),
+      activeId: tabState.activeId,
+      deferred: deferredTabs,
+      max: prewarmLimit,
     });
+    if (next === null) return;
+    return whenIdle(
+      () => untrack(() => {
+        if (!deferredTabs.has(next) || !panesContainerEl || !hasRenderedBox(panesContainerEl)) return;
+        prewarm.begin(next, performance.now(), (id) => {
+          warming = new Set(prewarm.settlingIds());
+          takeOverDeferred([id]);
+        });
+      }),
+      prewarm.warmedCount() === 0 ? PREWARM_START_DELAY_MS : PREWARM_GAP_MS,
+    );
+  });
+  /** A warmed tab goes back to a hidden pane once its session has started, ended or failed, or it has taken too long. */
+  $effect(() => {
+    if (warming.size === 0) return;
+    const release = () => {
+      const released = prewarm.settle(
+        performance.now(),
+        (id) => tabStatuses[id],
+        (id) => tabState.tabs.some((tab) => tab.id === id),
+      );
+      if (released.length > 0) untrack(() => { warming = new Set(prewarm.settlingIds()); });
+    };
+    // Tracked: a status or a tab list that changes re-runs this and releases what has settled.
+    release();
+    const timer = setTimeout(() => untrack(release), PREWARM_SETTLE_MAX_MS);
+    return () => clearTimeout(timer);
   });
 
   $effect(() => {
@@ -2517,6 +2596,8 @@
 
   /** What the last batch close or Stop children left running because it is protected; dismissible. */
   let protectionNotice = $state<string | null>(null);
+  /** The waiting request whose capacity notice the owner dismissed (it floats over the grid). */
+  let capacityDismissedFor = $state<string | null>(null);
   /** Whether the tab's process is protected from batch closes (a restored tab not yet shown is read by its saved session id). */
   function isTabProtected(tabId: string): boolean {
     const backendId = backendSessionIdByTabId[tabId];
@@ -4399,10 +4480,18 @@
     event.stopPropagation();
     const handle = event.currentTarget as HTMLElement | null;
     const pointerId = event.pointerId;
-    handle?.setPointerCapture?.(pointerId);
+    try {
+      handle?.setPointerCapture?.(pointerId);
+    } catch {
+      // The pointer is already gone (a touch that ended, a synthetic event): the drag
+      // follows window-level moves without capture, and release ends it.
+    }
     sashDragging = true;
 
-    const onMove = (moveEvent: PointerEvent) => {
+    // One measurement and one re-normalisation per frame, from the newest pointer
+    // position: pointer events outrun frames, and each forced layout the screen
+    // never shows is wasted. Release applies the last position before it ends.
+    const moves = createMoveCoalescer<{ clientX: number; clientY: number }>((moveEvent) => {
       if (!panesContainerEl || !splitRoot) return;
       const rect = panesContainerEl.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
@@ -4415,10 +4504,16 @@
         const localRatio = sash.parentBox.height > 0 ? (relY - sash.parentBox.top) / sash.parentBox.height : 0.5;
         setActiveSplitTree(resizeBranch(splitRoot, sash.branchId, localRatio));
       }
-    };
+    });
+    const onMove = (moveEvent: PointerEvent) => moves.push({ clientX: moveEvent.clientX, clientY: moveEvent.clientY });
 
     const finish = () => {
-      handle?.releasePointerCapture?.(pointerId);
+      moves.flush();
+      try {
+        handle?.releasePointerCapture?.(pointerId);
+      } catch {
+        // Capture was never taken, or is already released.
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
@@ -4765,274 +4860,143 @@
     bind:overflowEl={sessionListTrigger}
     bind:menuOpen={dockMenuOpen}
   />
-  {#if trayEntries.length > 0}
-    <!-- Context tray: file ranges set aside from the Code page. A row of its own under the header,
-         so it shows in every section and the header stays one calm row. -->
-    <div class="px-3 pb-1 flex items-center shrink-0">
-      <span
-        class="gp-chip shrink-0 tabular-nums inline-flex items-center gap-1"
-        data-tone="accent"
-        data-testid="terminal-context-tray"
-        title="File ranges set aside in this repository. Kept in memory only: they are gone after a restart."
+  <!-- Header popovers float over the panes instead of pushing them down: a row inserted above
+       the grid changes the grid's height, and every height change is a PTY resize (SIGWINCH),
+       which makes a full-screen program repaint everything. The anchor has no height of its own. -->
+  <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="header">
+    <div class="absolute inset-x-0 top-0 max-h-[70vh] overflow-y-auto shadow-lg">
+    {#if sessionListOpen}
+      <div
+        bind:this={sessionListEl}
+        id="terminal-session-list"
+        class="terminal-popover terminal-session-list px-3 py-2 bg-surface text-meta"
+        role="listbox"
+        aria-label="Sessions across repositories"
+        aria-activedescendant={sessionListIndex >= 0 ? `terminal-session-option-${sessionListIndex}` : undefined}
+        tabindex="0"
+        onkeydown={onSessionListKey}
       >
-        <ListPlus size={10} class="shrink-0" />
-        {trayEntries.length} {trayEntries.length === 1 ? "reference" : "references"} · {trayBytes(trayEntries)} B
-        <button type="button" class="underline cursor-pointer" data-testid="terminal-context-tray-insert" onclick={insertContextTray}>Insert all</button>
-        <button type="button" class="underline cursor-pointer" data-testid="terminal-context-tray-clear" onclick={() => repoPath && clearTray(repoPath)}>Clear</button>
-      </span>
-    </div>
-  {/if}
-
-  {#if sessionListOpen}
-    <div
-      bind:this={sessionListEl}
-      id="terminal-session-list"
-      class="terminal-popover terminal-session-list px-3 py-2 bg-surface text-meta"
-      role="listbox"
-      aria-label="Sessions across repositories"
-      aria-activedescendant={sessionListIndex >= 0 ? `terminal-session-option-${sessionListIndex}` : undefined}
-      tabindex="0"
-      onkeydown={onSessionListKey}
-    >
-      <input
-        type="search"
-        aria-label="Search terminal sessions"
-        placeholder="Search sessions"
-        bind:value={sessionListQuery}
-        maxlength="128"
-        oninput={() => (sessionListHighlight = null)}
-        class="gp-field w-full mb-1.5"
-      />
-      {#if sessionListMessage}
-        <p class="mb-1 text-textMuted" data-testid="session-list-notice">{sessionListMessage}</p>
-      {/if}
-      <!-- One header per repository, drawn on that group's first session so
-           every session stays a direct child of this list. A wrapper around
-           the group would make the group's first Go to the one a reader
-           activates. A flat row repeated the repository on every line, and
-           the checkout path only appeared as a tooltip over the empty middle.
-           Named by the same rule as the tab strip (`terminal/checkoutLabel.ts`);
-           two repositories that share a name stay separate groups. -->
-      {#each sessionGroups as group (group.key)}
-        {#each group.sessions as session, indexInGroup (session.key)}
-            {@const sessionInfo = sessionRow(session, repoPath, checkouts, pathOpts)}
-            {@const where = session.checkout ?? session.repoPath}
-            {@const index = sessionListFlat.findIndex((candidate) => candidate.key === session.key)}
-            {@const focused = session.key === activeId && sessionInfo.here}
-            {@const rowLiveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined}
-            {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel($sessionActivity.get(session.sessionId)) : null)}
-            {@const rowLauncher = session.launcher ?? "shell"}
-            {@const cleanedSessionTitle = session.title ? stripTitleSpinner(session.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
-            {@const cleanedLiveTitle = rowLiveAct?.title ? stripTitleSpinner(rowLiveAct.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
-            {@const rawRowTitle = (cleanedSessionTitle && !isGenericLauncherTitle(cleanedSessionTitle, rowLauncher)) ? cleanedSessionTitle : (cleanedLiveTitle && !isGenericLauncherTitle(cleanedLiveTitle, rowLauncher)) ? cleanedLiveTitle : ""}
-            {@const rowMainTitle = rawRowTitle || session.label.trim() || "Shell"}
-            <div
-              id="terminal-session-option-{index}"
-              class="session-row {focused ? 'bg-accent/10 rounded-lg' : ''} {index === sessionListIndex ? 'ring-1 ring-inset ring-accent/40 rounded-lg' : ''}"
-              role="option"
-              data-testid="session-row"
-              data-focused={focused ? "true" : "false"}
-              aria-selected={index === sessionListIndex}
-              tabindex="-1"
-              use:revealSessionRow={index === sessionListIndex}
-              onclick={(event) => {
-                const target = event.target;
-                if (target instanceof Element && target.closest("[data-testid='session-group']")) return;
-                if (session.reveal) void goToSession(session);
-              }}
-              onkeydown={(event) => {
-                if (event.key !== "Enter" || !session.reveal) return;
-                event.preventDefault();
-                event.stopPropagation();
-                void goToSession(session);
-              }}
-            >
-              {#if indexInGroup === 0}
-                <div class="session-group-head flex items-center gap-2 pt-1.5 pb-0.5" data-testid="session-group">
-                  <RepoLogo path={session.repoPath} name={group.repository} size={16} />
-                  <span class="font-medium" data-testid="session-repository">{group.repository}</span>
-                  <span class="text-textMuted">{group.sessions.length} {group.sessions.length === 1 ? "session" : "sessions"}</span>
-                  {#if group.here}<span class="text-textMuted">This repository</span>{/if}
-                </div>
-              {/if}
-              <span class="min-w-0 flex items-center gap-1.5">
-                <LauncherIcon kind={rowLauncher} size={13} />
-                {#if session.splitSlot}<span class="gp-chip shrink-0 tabular-nums" data-tone="neutral" data-testid="session-split-slot" title={`Visible in split pane #${session.splitSlot}`}>#{session.splitSlot}</span>{/if}
-                {#if session.isActive}<span class="gp-chip shrink-0" data-tone="accent" data-testid="session-active-badge">Active</span>{/if}
-                {#if rowAttention}<span class="gp-chip shrink-0" data-tone={rowAttention === "Failed" ? "danger" : "warn"} data-testid="session-attention-badge">{rowAttention}</span>{/if}
-                {#if sessionInfo.agent && rawRowTitle && rawRowTitle.toLowerCase() !== sessionInfo.agent.toLowerCase()}<span class="gp-chip shrink-0" data-tone="accent" data-testid="session-agent" title={`Agent: ${sessionInfo.agent}`}><span class="sr-only">Agent: </span>{sessionInfo.agent}</span>{/if}
-                <span class="min-w-0 truncate">
-                  <span class="font-medium text-textPrimary">{rowMainTitle}</span>
-                  {#if sessionInfo.checkout}<span class="text-textMuted" aria-hidden="true"> · </span><span class="sr-only">, checkout </span><span data-testid="session-checkout">{sessionInfo.checkout}</span>{/if}
-                  <span class="text-textMuted"> · <span data-testid="session-status">{sessionStatusLabel(session.status)}</span></span>
-                  <span class="sr-only">{session.status}</span>
-                  {#if session.taskRunId}<span class="text-textMuted"> · task run</span>{:else if session.continuesRunId}<span class="text-textMuted"> · resumed conversation</span>{/if}
+        <input
+          type="search"
+          aria-label="Search terminal sessions"
+          placeholder="Search sessions"
+          bind:value={sessionListQuery}
+          maxlength="128"
+          oninput={() => (sessionListHighlight = null)}
+          class="gp-field w-full mb-1.5"
+        />
+        {#if sessionListMessage}
+          <p class="mb-1 text-textMuted" data-testid="session-list-notice">{sessionListMessage}</p>
+        {/if}
+        <!-- One header per repository, drawn on that group's first session so
+             every session stays a direct child of this list. A wrapper around
+             the group would make the group's first Go to the one a reader
+             activates. A flat row repeated the repository on every line, and
+             the checkout path only appeared as a tooltip over the empty middle.
+             Named by the same rule as the tab strip (`terminal/checkoutLabel.ts`);
+             two repositories that share a name stay separate groups. -->
+        {#each sessionGroups as group (group.key)}
+          {#each group.sessions as session, indexInGroup (session.key)}
+              {@const sessionInfo = sessionRow(session, repoPath, checkouts, pathOpts)}
+              {@const where = session.checkout ?? session.repoPath}
+              {@const index = sessionListFlat.findIndex((candidate) => candidate.key === session.key)}
+              {@const focused = session.key === activeId && sessionInfo.here}
+              {@const rowLiveAct = session.sessionId ? $sessionActivity.get(session.sessionId) : undefined}
+              {@const rowAttention = session.attention ?? (session.sessionId ? activityAttentionLabel($sessionActivity.get(session.sessionId)) : null)}
+              {@const rowLauncher = session.launcher ?? "shell"}
+              {@const cleanedSessionTitle = session.title ? stripTitleSpinner(session.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
+              {@const cleanedLiveTitle = rowLiveAct?.title ? stripTitleSpinner(rowLiveAct.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
+              {@const rawRowTitle = (cleanedSessionTitle && !isGenericLauncherTitle(cleanedSessionTitle, rowLauncher)) ? cleanedSessionTitle : (cleanedLiveTitle && !isGenericLauncherTitle(cleanedLiveTitle, rowLauncher)) ? cleanedLiveTitle : ""}
+              {@const rowMainTitle = rawRowTitle || session.label.trim() || "Shell"}
+              <div
+                id="terminal-session-option-{index}"
+                class="session-row {focused ? 'bg-accent/10 rounded-lg' : ''} {index === sessionListIndex ? 'ring-1 ring-inset ring-accent/40 rounded-lg' : ''}"
+                role="option"
+                data-testid="session-row"
+                data-focused={focused ? "true" : "false"}
+                aria-selected={index === sessionListIndex}
+                tabindex="-1"
+                use:revealSessionRow={index === sessionListIndex}
+                onclick={(event) => {
+                  const target = event.target;
+                  if (target instanceof Element && target.closest("[data-testid='session-group']")) return;
+                  if (session.reveal) void goToSession(session);
+                }}
+                onkeydown={(event) => {
+                  if (event.key !== "Enter" || !session.reveal) return;
+                  event.preventDefault();
+                  event.stopPropagation();
+                  void goToSession(session);
+                }}
+              >
+                {#if indexInGroup === 0}
+                  <div class="session-group-head flex items-center gap-2 pt-1.5 pb-0.5" data-testid="session-group">
+                    <RepoLogo path={session.repoPath} name={group.repository} size={16} />
+                    <span class="font-medium" data-testid="session-repository">{group.repository}</span>
+                    <span class="text-textMuted">{group.sessions.length} {group.sessions.length === 1 ? "session" : "sessions"}</span>
+                    {#if group.here}<span class="text-textMuted">This repository</span>{/if}
+                  </div>
+                {/if}
+                <span class="min-w-0 flex items-center gap-1.5">
+                  <LauncherIcon kind={rowLauncher} size={13} />
+                  {#if session.splitSlot}<span class="gp-chip shrink-0 tabular-nums" data-tone="neutral" data-testid="session-split-slot" title={`Visible in split pane #${session.splitSlot}`}>#{session.splitSlot}</span>{/if}
+                  {#if session.isActive}<span class="gp-chip shrink-0" data-tone="accent" data-testid="session-active-badge">Active</span>{/if}
+                  {#if rowAttention}<span class="gp-chip shrink-0" data-tone={rowAttention === "Failed" ? "danger" : "warn"} data-testid="session-attention-badge">{rowAttention}</span>{/if}
+                  {#if sessionInfo.agent && rawRowTitle && rawRowTitle.toLowerCase() !== sessionInfo.agent.toLowerCase()}<span class="gp-chip shrink-0" data-tone="accent" data-testid="session-agent" title={`Agent: ${sessionInfo.agent}`}><span class="sr-only">Agent: </span>{sessionInfo.agent}</span>{/if}
+                  <span class="min-w-0 truncate">
+                    <span class="font-medium text-textPrimary">{rowMainTitle}</span>
+                    {#if sessionInfo.checkout}<span class="text-textMuted" aria-hidden="true"> · </span><span class="sr-only">, checkout </span><span data-testid="session-checkout">{sessionInfo.checkout}</span>{/if}
+                    <span class="text-textMuted"> · <span data-testid="session-status">{sessionStatusLabel(session.status)}</span></span>
+                    <span class="sr-only">{session.status}</span>
+                    {#if session.taskRunId}<span class="text-textMuted"> · task run</span>{:else if session.continuesRunId}<span class="text-textMuted"> · resumed conversation</span>{/if}
+                  </span>
                 </span>
-              </span>
-              <span class="session-path truncate font-mono text-textMuted" data-testid="session-path" title={where}>{where}</span>
-              <span class="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  class="gp-btn" data-size="sm"
-                  disabled={!session.reveal}
-                  title={session.reveal
-                    ? (sessionInfo.here ? "Show this session" : `Switch to ${session.repoPath} and show this session`)
-                    : "This session's panel is not mounted, so it cannot be shown"}
-                  onclick={(event) => {
-                    event.stopPropagation();
-                    void goToSession(session);
-                  }}
-                >Go to</button>
-                {#if sessionInfo.taskRunId}
+                <span class="session-path truncate font-mono text-textMuted" data-testid="session-path" title={where}>{where}</span>
+                <span class="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     class="gp-btn" data-size="sm"
-                    data-session-aux
-                    data-testid="session-open-task"
-                    title={`Open the task ${session.title ? `“${session.title}” ` : ""}this session is working on`}
+                    disabled={!session.reveal}
+                    title={session.reveal
+                      ? (sessionInfo.here ? "Show this session" : `Switch to ${session.repoPath} and show this session`)
+                      : "This session's panel is not mounted, so it cannot be shown"}
                     onclick={(event) => {
                       event.stopPropagation();
-                      void openListedTask(sessionInfo.taskRunId);
+                      void goToSession(session);
                     }}
-                  >Task</button>
-                {/if}
-                <button
-                  type="button"
-                  class="gp-btn ml-3" data-variant="ghost" data-size="sm"
-                  data-session-aux
-                  onclick={(event) => {
-                    event.stopPropagation();
-                    void closeListed(session);
-                  }}
-                >Close session</button>
-              </span>
-            </div>
-        {/each}
-      {/each}
-      <LegacySessions open={sessionListOpen} />
-    </div>
-  {/if}
-  {#if waitingForCapacity && mode === "shell"}
-    <div class="gp-notice" data-tone="warn" role="status" data-testid="terminal-waiting-for-capacity">
-      {#if stripFull}
-        {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds {MAX_STRIP_TABS} tabs. Close ended ones and it opens.
-      {:else}
-        {waitingForCapacity.title} is waiting to open here: all {$terminalSessionLimit} terminal sessions are in use. Close one in Sessions, or raise the limit in Settings → Agents, and it opens.
-      {/if}
-    </div>
-  {/if}
-  {#if protectionNotice}
-    <div class="gp-notice flex items-start gap-1.5" data-tone="warn" role="status" data-testid="terminal-protection-notice">
-      <Lock size={13} class="shrink-0 mt-0.5" />
-      <span class="flex-1" style="overflow-wrap:anywhere">{protectionNotice}</span>
-      <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (protectionNotice = null)}>✕</button>
-    </div>
-  {/if}
-  {#if sessionError}
-    <div class="gp-notice flex items-start gap-1.5" data-tone="danger" role="alert" data-testid="terminal-session-error">
-      <AlertCircle size={13} class="shrink-0 mt-0.5" />
-      <span class="flex-1" style="overflow-wrap:anywhere">{sessionError}</span>
-      <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (sessionError = null)}>✕</button>
-    </div>
-  {/if}
-  {#if repoLedgerOffers.length > 0}
-    <div
-      class="gp-notice flex flex-col gap-1.5"
-      data-tone={repoReopenableOffers.length > 0 ? "warn" : "unknown"}
-      role="region"
-      aria-label="Recoverable agent sessions"
-      data-testid="terminal-session-ledger-banner"
-    >
-      <div class="flex items-center justify-between gap-2 flex-wrap">
-        <span class="font-medium text-textPrimary" data-testid="terminal-session-ledger-heading">
-          {reopenBannerHeading(repoReopenableOffers.length)}
-        </span>
-        {#if repoReopenableOffers.length > 1}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="terminal-reopen-all-btn"
-            disabled={reopeningAllLedger}
-            onclick={() => void handleReopenAllLedgerRows()}
-          >
-            <RotateCw size={12} /> {reopenBannerHeading(repoReopenableOffers.length)}
-          </button>
-        {/if}
-      </div>
-      <ul class="space-y-1 max-h-40 overflow-y-auto">
-        {#each offerRows(repoLedgerOffers) as { offer, child } (offer.row_id)}
-          {@const rowErr = ledgerRowErrors[offer.row_id] ?? offer.last_error ?? (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
-          {@const ledgerTitle = offer.title ? stripTitleSpinner(offer.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
-          <li
-            class="flex items-start justify-between gap-2 rounded-lg border border-border/65 bg-surface/60 px-2 py-1 text-micro"
-            class:ml-4={child}
-            data-child={child ? "true" : undefined}
-            data-testid="terminal-ledger-row"
-            data-end-state={offer.end_state}
-          >
-            <div class="min-w-0 flex-1 space-y-0.5">
-              <div class="flex items-center gap-1.5 flex-wrap">
-                {#if offer.end_state !== "unreadable"}
-                  <LauncherIcon kind={offer.launcher as LauncherKind} size={12} class="shrink-0" />
-                {/if}
-                <span class="font-medium text-textPrimary">
-                  {offer.end_state === "unreadable" ? "Corrupt ledger entry" : launcherLabel(offer.launcher as LauncherKind)}
+                  >Go to</button>
+                  {#if sessionInfo.taskRunId}
+                    <button
+                      type="button"
+                      class="gp-btn" data-size="sm"
+                      data-session-aux
+                      data-testid="session-open-task"
+                      title={`Open the task ${session.title ? `“${session.title}” ` : ""}this session is working on`}
+                      onclick={(event) => {
+                        event.stopPropagation();
+                        void openListedTask(sessionInfo.taskRunId);
+                      }}
+                    >Task</button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="gp-btn ml-3" data-variant="ghost" data-size="sm"
+                    data-session-aux
+                    onclick={(event) => {
+                      event.stopPropagation();
+                      void closeListed(session);
+                    }}
+                  >Close session</button>
                 </span>
-                {#if ledgerTitle && !isGenericLauncherTitle(ledgerTitle, offer.launcher as TabKind)}
-                  <span class="text-textPrimary truncate max-w-64" data-testid="terminal-ledger-row-title" title={ledgerTitle}>
-                    “{ledgerTitle}”
-                  </span>
-                {/if}
-                <span class="gp-chip" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
-                  {describeEndState(offer.end_state, offer.signal)}
-                </span>
-                {#if offer.launcher === "shell"}
-                  <span class="text-textMuted" data-testid="terminal-ledger-not-restorable">not restorable</span>
-                {:else if offer.end_state === "unreadable"}
-                  <span class="text-danger" data-testid="terminal-ledger-unreadable">unreadable</span>
-                {/if}
-                {#if offer.mode}
-                  <span class="font-mono text-textMuted">{offer.mode}</span>
-                {/if}
               </div>
-              {#if offer.cwd}
-                <div class="font-mono text-textMuted truncate" title={offer.cwd}>{offer.cwd}</div>
-              {/if}
-              {#if rowErr}
-                <div class="text-danger" role="alert" data-testid="terminal-ledger-row-error" style="overflow-wrap:anywhere">
-                  {rowErr}
-                </div>
-              {/if}
-            </div>
-            <div class="flex items-center gap-1 shrink-0">
-              {#if offer.resumable}
-                <button
-                  type="button"
-                  class="gp-btn"
-                  data-size="sm"
-                  data-testid="terminal-ledger-reopen-btn"
-                  disabled={reopeningAllLedger || reopeningLedgerRowId === offer.row_id}
-                  onclick={() => void handleReopenLedgerRow(offer)}
-                >
-                  <RotateCw size={11} /> Reopen
-                </button>
-              {/if}
-              <button
-                type="button"
-                class="gp-icon-btn"
-                data-size="sm"
-                data-testid="terminal-ledger-dismiss-btn"
-                aria-label="Dismiss session offer"
-                title="Dismiss"
-                onclick={() => void handleDismissLedgerRow(offer.row_id)}
-              >✕</button>
-            </div>
-          </li>
+          {/each}
         {/each}
-      </ul>
+        <LegacySessions open={sessionListOpen} />
+      </div>
+    {/if}
     </div>
-  {/if}
+  </div>
+
   <!-- Tab strip + sessions. Rendered in BOTH modes and merely hidden in
        Console, because unmounting a session kills the shell — the same
        hide-don't-kill rule TerminalDock applies to the whole dock. -->
@@ -5868,42 +5832,6 @@
       </div>
     </div>
 
-    {#if sessionSearchOpen && mode === "shell"}
-      <div class="terminal-popover px-3 py-2 bg-surface" aria-label="Find terminal session">
-        <input
-          bind:this={sessionSearchInput}
-          type="search"
-          aria-label="Search this repository's terminals"
-          placeholder="Search this repository's terminals"
-          bind:value={sessionQuery}
-          maxlength="128"
-          onkeydown={handleSessionSearchKey}
-          class="gp-field w-full mb-1.5"
-        />
-        <div class="max-h-40 overflow-auto" role="listbox" aria-label="Matching terminals">
-          {#each filteredTabs as tab, index (tab.id)}
-            {@const display = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
-            {@const splitSlot = splitSlotByTabId[tab.id]}
-            {@const groupMeta = groupMetaByTabId[tab.id]}
-            <button
-              type="button"
-              role="option"
-              aria-selected={index === sessionHighlight}
-              class="flex w-full items-center gap-2 py-0.5 px-1 rounded text-left {index === sessionHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted hover:bg-surfaceHover'}"
-              onclick={() => chooseSearchedTab(tab.id)}
-            >
-              <LauncherIcon kind={tab.launcher} size={12} />
-              <span class="flex-1 min-w-0 truncate">
-                {display.primary}{#if display.secondary}<span class="text-textMuted"> · {display.secondary}</span>{/if}
-              </span>
-              <span class="shrink-0 text-micro">{launcherLabel(tab.launcher)}{#if tab.id === tabState.activeId} · Active{/if}{#if groupMeta} · {groupMeta.label} #{groupMeta.slot}{:else if splitSlot} · Pane #{splitSlot}{/if}{#if tabStatuses[tab.id] === "exited"} · Ended{:else if tabStatuses[tab.id] === "error"} · Error{/if}{#if unread.has(tab.id)} · Unread{/if}</span>
-            </button>
-          {:else}
-            <span class="text-textMuted">No terminals match.</span>
-          {/each}
-        </div>
-      </div>
-    {/if}
 
     {#if launcherMenuOpen && mode === "shell"}
       {@const presetAgentKind = preferredPresetAgent()}
@@ -7006,61 +6934,246 @@
       {/if}
     {/if}
 
-    {#if tabOptions && mode === "shell" && activeId}
-      <form class="terminal-popover px-3 py-1.5 flex flex-wrap items-center gap-2 bg-surface" onsubmit={saveTabName}>
-        <input aria-label="Terminal tab name" bind:value={renameValue} maxlength="64" placeholder="Use automatic title" class="gp-field min-w-0 w-36" />
-        <button type="submit" class="gp-btn" data-size="sm">Rename</button>
-        {#if activeTab}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="terminal-tab-pin-toggle"
-            aria-pressed={Boolean(activeTab.pinned)}
-            title={activeTab.pinned ? "Unpin tab so background tab clicks can replace its split slot" : "Pin tab in split so selecting background tabs will not evict it"}
-            onclick={() => {
-              if (activeId) tabState = toggleTabPinned(tabState, activeId);
-            }}
+
+    <!-- Notices, the context tray and the strip's popovers: an overlay at the top edge of the
+         panes, never a row of the column. Toggling any of them leaves every pane's box, and so
+         every grid and PTY size, alone. The wrapper takes no pointer events; its children do. -->
+    <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
+      <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
+      {#if trayEntries.length > 0}
+        <!-- Context tray: file ranges set aside from the Code page. A row of its own under the header,
+             so it shows in every section and the header stays one calm row. -->
+        <div class="px-3 pb-1 flex items-center shrink-0">
+          <span
+            class="gp-chip shrink-0 tabular-nums inline-flex items-center gap-1"
+            data-tone="accent"
+            data-testid="terminal-context-tray"
+            title="File ranges set aside in this repository. Kept in memory only: they are gone after a restart."
           >
-            {#if activeTab.pinned}<PinOff size={11} /> Unpin{:else}<Pin size={11} /> Pin{/if}
-          </button>
+            <ListPlus size={10} class="shrink-0" />
+            {trayEntries.length} {trayEntries.length === 1 ? "reference" : "references"} · {trayBytes(trayEntries)} B
+            <button type="button" class="underline cursor-pointer" data-testid="terminal-context-tray-insert" onclick={insertContextTray}>Insert all</button>
+            <button type="button" class="underline cursor-pointer" data-testid="terminal-context-tray-clear" onclick={() => repoPath && clearTray(repoPath)}>Clear</button>
+          </span>
+        </div>
+      {/if}
+      {#if waitingForCapacity && mode === "shell" && capacityDismissedFor !== waitingForCapacity.title}
+        <div class="gp-notice flex items-start gap-1.5" data-tone="warn" role="status" data-testid="terminal-waiting-for-capacity">
+          <span class="flex-1">
+          {#if stripFull}
+            {waitingForCapacity.title} is waiting to open here: this repository's terminal already holds {MAX_STRIP_TABS} tabs. Close ended ones and it opens.
+          {:else}
+            {waitingForCapacity.title} is waiting to open here: all {$terminalSessionLimit} terminal sessions are in use. Close one in Sessions, or raise the limit in Settings → Agents, and it opens.
+          {/if}
+          </span>
+          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (capacityDismissedFor = waitingForCapacity?.title ?? null)}>✕</button>
+        </div>
+      {/if}
+      {#if protectionNotice}
+        <div class="gp-notice flex items-start gap-1.5" data-tone="warn" role="status" data-testid="terminal-protection-notice">
+          <Lock size={13} class="shrink-0 mt-0.5" />
+          <span class="flex-1" style="overflow-wrap:anywhere">{protectionNotice}</span>
+          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (protectionNotice = null)}>✕</button>
+        </div>
+      {/if}
+      {#if sessionError}
+        <div class="gp-notice flex items-start gap-1.5" data-tone="danger" role="alert" data-testid="terminal-session-error">
+          <AlertCircle size={13} class="shrink-0 mt-0.5" />
+          <span class="flex-1" style="overflow-wrap:anywhere">{sessionError}</span>
+          <button type="button" class="gp-icon-btn" data-size="sm" aria-label="Dismiss" onclick={() => (sessionError = null)}>✕</button>
+        </div>
+      {/if}
+      {#if repoLedgerOffers.length > 0}
+        <div
+          class="gp-notice flex flex-col gap-1.5"
+          data-tone={repoReopenableOffers.length > 0 ? "warn" : "unknown"}
+          role="region"
+          aria-label="Recoverable agent sessions"
+          data-testid="terminal-session-ledger-banner"
+        >
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <span class="font-medium text-textPrimary" data-testid="terminal-session-ledger-heading">
+              {reopenBannerHeading(repoReopenableOffers.length)}
+            </span>
+            {#if repoReopenableOffers.length > 1}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-reopen-all-btn"
+                disabled={reopeningAllLedger}
+                onclick={() => void handleReopenAllLedgerRows()}
+              >
+                <RotateCw size={12} /> {reopenBannerHeading(repoReopenableOffers.length)}
+              </button>
+            {/if}
+          </div>
+          <ul class="space-y-1 max-h-40 overflow-y-auto">
+            {#each offerRows(repoLedgerOffers) as { offer, child } (offer.row_id)}
+              {@const rowErr = ledgerRowErrors[offer.row_id] ?? offer.last_error ?? (offer.end_state !== "unreadable" && offer.launcher !== "shell" && !offer.resumable ? offer.reason : null)}
+              {@const ledgerTitle = offer.title ? stripTitleSpinner(offer.title).replace(/^[✳✦★•]+\s+/u, "").trim() : ""}
+              <li
+                class="flex items-start justify-between gap-2 rounded-lg border border-border/65 bg-surface/60 px-2 py-1 text-micro"
+                class:ml-4={child}
+                data-child={child ? "true" : undefined}
+                data-testid="terminal-ledger-row"
+                data-end-state={offer.end_state}
+              >
+                <div class="min-w-0 flex-1 space-y-0.5">
+                  <div class="flex items-center gap-1.5 flex-wrap">
+                    {#if offer.end_state !== "unreadable"}
+                      <LauncherIcon kind={offer.launcher as LauncherKind} size={12} class="shrink-0" />
+                    {/if}
+                    <span class="font-medium text-textPrimary">
+                      {offer.end_state === "unreadable" ? "Corrupt ledger entry" : launcherLabel(offer.launcher as LauncherKind)}
+                    </span>
+                    {#if ledgerTitle && !isGenericLauncherTitle(ledgerTitle, offer.launcher as TabKind)}
+                      <span class="text-textPrimary truncate max-w-64" data-testid="terminal-ledger-row-title" title={ledgerTitle}>
+                        “{ledgerTitle}”
+                      </span>
+                    {/if}
+                    <span class="gp-chip" data-tone={offer.end_state === "unreadable" ? "danger" : "neutral"}>
+                      {describeEndState(offer.end_state, offer.signal)}
+                    </span>
+                    {#if offer.launcher === "shell"}
+                      <span class="text-textMuted" data-testid="terminal-ledger-not-restorable">not restorable</span>
+                    {:else if offer.end_state === "unreadable"}
+                      <span class="text-danger" data-testid="terminal-ledger-unreadable">unreadable</span>
+                    {/if}
+                    {#if offer.mode}
+                      <span class="font-mono text-textMuted">{offer.mode}</span>
+                    {/if}
+                  </div>
+                  {#if offer.cwd}
+                    <div class="font-mono text-textMuted truncate" title={offer.cwd}>{offer.cwd}</div>
+                  {/if}
+                  {#if rowErr}
+                    <div class="text-danger" role="alert" data-testid="terminal-ledger-row-error" style="overflow-wrap:anywhere">
+                      {rowErr}
+                    </div>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1 shrink-0">
+                  {#if offer.resumable}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      data-testid="terminal-ledger-reopen-btn"
+                      disabled={reopeningAllLedger || reopeningLedgerRowId === offer.row_id}
+                      onclick={() => void handleReopenLedgerRow(offer)}
+                    >
+                      <RotateCw size={11} /> Reopen
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="gp-icon-btn"
+                    data-size="sm"
+                    data-testid="terminal-ledger-dismiss-btn"
+                    aria-label="Dismiss session offer"
+                    title="Dismiss"
+                    onclick={() => void handleDismissLedgerRow(offer.row_id)}
+                  >✕</button>
+                </div>
+              </li>
+            {/each}
+          </ul>
+        </div>
+      {/if}
+        {#if sessionSearchOpen && mode === "shell"}
+          <div class="terminal-popover px-3 py-2 bg-surface" aria-label="Find terminal session">
+            <input
+              bind:this={sessionSearchInput}
+              type="search"
+              aria-label="Search this repository's terminals"
+              placeholder="Search this repository's terminals"
+              bind:value={sessionQuery}
+              maxlength="128"
+              onkeydown={handleSessionSearchKey}
+              class="gp-field w-full mb-1.5"
+            />
+            <div class="max-h-40 overflow-auto" role="listbox" aria-label="Matching terminals">
+              {#each filteredTabs as tab, index (tab.id)}
+                {@const display = tabDisplayTitle(tab, effectiveAgentStatuses[tab.id], tabBrowserStates[tab.id])}
+                {@const splitSlot = splitSlotByTabId[tab.id]}
+                {@const groupMeta = groupMetaByTabId[tab.id]}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={index === sessionHighlight}
+                  class="flex w-full items-center gap-2 py-0.5 px-1 rounded text-left {index === sessionHighlight ? 'bg-accent/15 text-textPrimary' : 'text-textMuted hover:bg-surfaceHover'}"
+                  onclick={() => chooseSearchedTab(tab.id)}
+                >
+                  <LauncherIcon kind={tab.launcher} size={12} />
+                  <span class="flex-1 min-w-0 truncate">
+                    {display.primary}{#if display.secondary}<span class="text-textMuted"> · {display.secondary}</span>{/if}
+                  </span>
+                  <span class="shrink-0 text-micro">{launcherLabel(tab.launcher)}{#if tab.id === tabState.activeId} · Active{/if}{#if groupMeta} · {groupMeta.label} #{groupMeta.slot}{:else if splitSlot} · Pane #{splitSlot}{/if}{#if tabStatuses[tab.id] === "exited"} · Ended{:else if tabStatuses[tab.id] === "error"} · Error{/if}{#if unread.has(tab.id)} · Unread{/if}</span>
+                </button>
+              {:else}
+                <span class="text-textMuted">No terminals match.</span>
+              {/each}
+            </div>
+          </div>
         {/if}
-        {#if activeGroup}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="terminal-options-ungroup-btn"
-            onclick={() => {
-              ungroupPair(activeGroup.id);
-              tabOptions = false;
-            }}
-          >
-            Ungroup pair
-          </button>
+        {#if tabOptions && mode === "shell" && activeId}
+          <form class="terminal-popover px-3 py-1.5 flex flex-wrap items-center gap-2 bg-surface" onsubmit={saveTabName}>
+            <input aria-label="Terminal tab name" bind:value={renameValue} maxlength="64" placeholder="Use automatic title" class="gp-field min-w-0 w-36" />
+            <button type="submit" class="gp-btn" data-size="sm">Rename</button>
+            {#if activeTab}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-tab-pin-toggle"
+                aria-pressed={Boolean(activeTab.pinned)}
+                title={activeTab.pinned ? "Unpin tab so background tab clicks can replace its split slot" : "Pin tab in split so selecting background tabs will not evict it"}
+                onclick={() => {
+                  if (activeId) tabState = toggleTabPinned(tabState, activeId);
+                }}
+              >
+                {#if activeTab.pinned}<PinOff size={11} /> Unpin{:else}<Pin size={11} /> Pin{/if}
+              </button>
+            {/if}
+            {#if activeGroup}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-options-ungroup-btn"
+                onclick={() => {
+                  ungroupPair(activeGroup.id);
+                  tabOptions = false;
+                }}
+              >
+                Ungroup pair
+              </button>
+            {/if}
+            <button type="button" class="gp-icon-btn" aria-label="Move terminal tab left" disabled={orderedStripTabs[0]?.id === activeId} onclick={() => activeId && moveTabInStrip(activeId, -1)}><ChevronLeft size={13} /></button>
+            <button type="button" class="gp-icon-btn" aria-label="Move terminal tab right" disabled={orderedStripTabs.at(-1)?.id === activeId} onclick={() => activeId && moveTabInStrip(activeId, 1)}><ChevronRight size={13} /></button>
+            {#if !activeIsNonTerminal}
+              <button
+                type="button"
+                class="gp-btn"
+                data-size="sm"
+                data-testid="terminal-tab-opt-copy-on-select"
+                aria-pressed={$interfaceStore.terminalCopyOnSelect}
+                title="Copy selected terminal text to the clipboard as soon as selection finishes"
+                onclick={() => {
+                  interfaceStore.setTerminalCopyOnSelect(!$interfaceStore.terminalCopyOnSelect);
+                }}
+              >
+                Select-to-Copy: {$interfaceStore.terminalCopyOnSelect ? "On" : "Off"}
+              </button>
+              <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
+                <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
+              </select>
+            {/if}
+          </form>
         {/if}
-        <button type="button" class="gp-icon-btn" aria-label="Move terminal tab left" disabled={orderedStripTabs[0]?.id === activeId} onclick={() => activeId && moveTabInStrip(activeId, -1)}><ChevronLeft size={13} /></button>
-        <button type="button" class="gp-icon-btn" aria-label="Move terminal tab right" disabled={orderedStripTabs.at(-1)?.id === activeId} onclick={() => activeId && moveTabInStrip(activeId, 1)}><ChevronRight size={13} /></button>
-        {#if !activeIsNonTerminal}
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            data-testid="terminal-tab-opt-copy-on-select"
-            aria-pressed={$interfaceStore.terminalCopyOnSelect}
-            title="Copy selected terminal text to the clipboard as soon as selection finishes"
-            onclick={() => {
-              interfaceStore.setTerminalCopyOnSelect(!$interfaceStore.terminalCopyOnSelect);
-            }}
-          >
-            Select-to-Copy: {$interfaceStore.terminalCopyOnSelect ? "On" : "Off"}
-          </button>
-          <select aria-label="Terminal output actions" onchange={outputAction} class="gp-select">
-            <option value="">Output actions</option><option value="selection">Copy selection</option><option value="copy-md">Copy as Markdown</option><option value="last-copy">Copy last command output</option><option value="last-cmd">Copy last command</option><option value="run-last-new-shell">Run in new split shell</option><option value="last-split">Open last output in split</option><option value="copy">Copy retained output</option><option value="export">Export retained output…</option>
-          </select>
-        {/if}
-      </form>
-    {/if}
+      </div>
+    </div>
 
     <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}>
       {#if explorerSidebarOpen && repoPath}
@@ -7266,7 +7379,9 @@
             style={paneBoxStyle(tab.id)}
             data-pane-id={tab.id}
             data-split-active={splitRoot && isFocusedPane ? "true" : "false"}
-            class:hidden={!isVisiblePane}
+            class:hidden={!isVisiblePane && !warming.has(tab.id)}
+            class:invisible={!isVisiblePane && warming.has(tab.id)}
+            inert={!isVisiblePane && warming.has(tab.id)}
             onfocusin={() => { if (activeId !== tab.id) selectTab(tab.id); }}
             onpointerdown={() => { if (splitRoot && activeId !== tab.id) selectTab(tab.id); }}
             ondragover={(event) => {
@@ -7632,6 +7747,7 @@
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
               bind:this={sessions[tab.id]}
+              warming={warming.has(tab.id)}
               repoPath={repoPath}
               checkout={tab.checkout}
               onAdmitted={() => admitTab(tab.id)}

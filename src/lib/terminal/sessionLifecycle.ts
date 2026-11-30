@@ -10,6 +10,7 @@ import type { LauncherKind } from "./tabs";
 import { describeError } from "../ui/copy/describeFailure";
 import { protectedSkipOf, type KillOrigin } from "./killOrigin";
 import { readIpcError } from "../ipc/invoke";
+import { terminalResizeLog, type ResizeCause, type ResizeLog } from "./resizeLog";
 
 type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
 
@@ -35,8 +36,13 @@ export interface SessionTransport {
 export interface SessionHooks {
   state(status: "starting" | "running" | "exited" | "error", message?: string): void;
   started(session: TerminalSpawned): void;
-  /** One message of output, whose length is exactly the credit Rust reserved for it. */
-  output(bytes: Uint8Array, id: string): void;
+  /**
+   * One message of output, whose length is exactly the credit Rust reserved for it.
+   * `replay` (passed only when true) marks what a taken-over session already
+   * printed: the ring it kept for this view, delivered as the subscription opens.
+   * It is history, not activity, so it must not mark a tab unread.
+   */
+  output(bytes: Uint8Array, id: string, replay?: boolean): void;
   exit(event: TerminalExitEvent): void;
   reset(): void | Promise<void>;
   warning(message: string): void;
@@ -124,6 +130,10 @@ export function createSessionLifecycle(options: {
   keep?: (sessionId: string) => Promise<((slot: Slot) => void) | null>;
   /** The page's sense of time for every deadline here; absent, the real one. A test seam. */
   clock?: DeadlineClock;
+  /** Where each resize sent to the backend is recorded; absent, the app-wide log. */
+  resizeLog?: ResizeLog;
+  /** Which renderer draws this session now, for the resize log. */
+  renderer?: () => string;
 }) {
   const { bus, registry, transport, hooks } = options;
   let id: string | null = null;
@@ -134,7 +144,10 @@ export function createSessionLifecycle(options: {
   let subscription: (() => void) | null = null;
   let slot: ReturnType<typeof registry.reserve> | null = null;
   let input: ReturnType<typeof createTerminalInput> | null = null;
-  let pendingSize: { rows: number; cols: number } | null = null;
+  let pendingSize: { rows: number; cols: number; cause: ResizeCause } | null = null;
+  /** The size last sent to the backend, for the log's `from`. */
+  let sentSize: { rows: number; cols: number } | null = null;
+  const resizeLog = options.resizeLog ?? terminalResizeLog;
   let resizing = false;
   /** A resize failure was already reported and none has succeeded since. */
   let resizeWarned = false;
@@ -343,6 +356,8 @@ export function createSessionLifecycle(options: {
           ? TASK_TERMINAL_STARTING
           : "Starting terminal timed out; awaiting native cleanup");
       }, 15000);
+      // Asked before the spawn, which is what takes the pending attach.
+      const takingOver = Boolean(options.adopting?.());
       const spawned = await transport.spawn();
       clearTimeout(watchdog); watchdog = null;
       if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
@@ -372,6 +387,9 @@ export function createSessionLifecycle(options: {
         } else if (lossNotice) state("error", lossNotice);
       }
       lastLaunch = "started";
+      // What a taken-over session printed before this view arrived is buffered
+      // by the bus and delivered synchronously as the subscription opens.
+      let replaying = takingOver;
       subscription = bus.subscribe(spawned.id, {
         // Dispose must not swallow output. Rust already reserved these bytes,
         // and kill has not stopped the reader yet — dropping the chunk here
@@ -380,7 +398,8 @@ export function createSessionLifecycle(options: {
         // null and a late chunk belongs to a session the reader has finished.
         onOutput(bytes) {
           if (id !== spawned.id) return;
-          hooks.output(bytes, spawned.id);
+          if (replaying) hooks.output(bytes, spawned.id, true);
+          else hooks.output(bytes, spawned.id);
         },
         // A lost chunk is not a dead shell. The notice stays up, and the
         // keyboard stays up, until the process itself exits.
@@ -405,6 +424,7 @@ export function createSessionLifecycle(options: {
           if (!disposed) { hooks.exit(delivered); hooks.state(error ? "error" : "exited", error ?? undefined); }
         },
       });
+      replaying = false;
       // An exit may have been replayed synchronously by subscribe().
       if (!id) { subscription(); subscription = null; }
       else if (!disposed) void resizeLatest();
@@ -445,6 +465,14 @@ export function createSessionLifecycle(options: {
       while (pendingSize && id && !disposed) {
         const size = pendingSize, target = id;
         pendingSize = null;
+        resizeLog.resize({
+          sessionId: target,
+          cause: size.cause,
+          from: sentSize ? { cols: sentSize.cols, rows: sentSize.rows } : null,
+          to: { cols: size.cols, rows: size.rows },
+          renderer: options.renderer?.() ?? "unknown",
+        });
+        sentSize = { rows: size.rows, cols: size.cols };
         try {
           await terminalDeadline(transport.resize(target, size.rows, size.cols), INPUT_HARD_MS, "Terminal resize", { clock: options.clock, pauseWhileHidden: true });
           resizeWarned = false;
@@ -461,6 +489,17 @@ export function createSessionLifecycle(options: {
   }
   return {
     start,
+    /**
+     * The grid the process this start opens (or takes over) is given. It
+     * supersedes any size queued while there was no process to tell: that size
+     * is older than this one, and sending it after the start would leave the
+     * PTY at a grid the emulator has already left. A size queued after this
+     * call is newer and still goes out.
+     */
+    startedAt(rows: number, cols: number) {
+      pendingSize = null;
+      sentSize = { rows, cols };
+    },
     /**
      * Ends the current process (if any) and starts a new one. Never rejects:
      * resolves with what the start did, so a caller counting relaunches counts
@@ -485,9 +524,9 @@ export function createSessionLifecycle(options: {
       return restarting;
     },
     write: (data: string, binary = false) => input?.write(data, binary) ?? false,
-    resize(rows: number, cols: number) {
+    resize(rows: number, cols: number, cause: ResizeCause = "unknown") {
       if (!Number.isFinite(rows) || !Number.isFinite(cols) || rows < 1 || cols < 1) return;
-      pendingSize = { rows: Math.min(1000, Math.round(rows)), cols: Math.min(1000, Math.round(cols)) };
+      pendingSize = { rows: Math.min(1000, Math.round(rows)), cols: Math.min(1000, Math.round(cols)), cause };
       void resizeLatest();
     },
     fail,

@@ -36,6 +36,8 @@ mod screen_feed;
 pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
+#[cfg(unix)]
+mod sync_scan;
 mod transcript;
 #[cfg(feature = "gui")]
 pub use events::AppEvents;
@@ -296,6 +298,15 @@ const GATHER_MAX_HOLD: Duration = Duration::from_millis(8);
 /// long for its backlog.
 #[cfg(unix)]
 const HIDDEN_MAX_HOLD: Duration = Duration::from_millis(250);
+/// How often a reader sitting on a hidden session's gathered output looks up to
+/// see whether its tab has been shown, so that a session that becomes visible
+/// is sent its tail within `HIDDEN_WAKE_SLICE` instead of up to
+/// `HIDDEN_MAX_HOLD`. The wait is a `poll` on the master, which nothing else can
+/// interrupt (the readiness backend is only entered once the hold is over), so
+/// the slice is the show latency; 40 ms keeps it under a few frames and a
+/// 250 ms hold to about seven laps. Every lap is counted in `wakeups`.
+#[cfg(unix)]
+const HIDDEN_WAKE_SLICE: Duration = Duration::from_millis(40);
 
 /// How often a reader whose session is being closed looks up from its wait. It
 /// holds back its question about the shell while a close runs (only the closer
@@ -441,6 +452,61 @@ pub struct SessionTelemetry {
     /// Unix milliseconds of the most recent PTY output byte observed.
     #[serde(default)]
     pub last_output_ms: u64,
+    /// How the reader cut this session's output into messages. Filled when the
+    /// snapshot is read (the reader counts in atomics, not under this lock);
+    /// absent from the wire while nothing has been sent.
+    #[serde(default, skip_serializing_if = "OutputMessageStats::is_empty")]
+    pub output_messages: OutputMessageStats,
+}
+
+/// Upper bounds, in bytes, of the message-size buckets: below 512, below
+/// 1024, below 4096, below 16384, and up to `OUTPUT_CHUNK_BYTES`.
+pub const MESSAGE_SIZE_BOUNDS: [usize; 5] = [512, 1024, 4096, 16384, 65536];
+
+/// Messages and bytes the reader has sent a view, bucketed by message size
+/// (see [`MESSAGE_SIZE_BOUNDS`]). A message is one flush of the reader's
+/// gather, counted whatever its route (delivered, held or shed).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputMessageStats {
+    pub messages: u64,
+    pub bytes: u64,
+    pub buckets: [u64; 5],
+}
+
+impl OutputMessageStats {
+    fn is_empty(&self) -> bool {
+        self.messages == 0
+    }
+}
+
+/// [`OutputMessageStats`] as the reader keeps it: atomics, so a flush costs
+/// three relaxed increments and no lock.
+#[derive(Default)]
+struct OutputMessageCounters {
+    messages: AtomicU64,
+    bytes: AtomicU64,
+    buckets: [AtomicU64; 5],
+}
+
+impl OutputMessageCounters {
+    fn record(&self, len: usize) {
+        let bucket = MESSAGE_SIZE_BOUNDS
+            .iter()
+            .position(|bound| len < *bound)
+            .unwrap_or(MESSAGE_SIZE_BOUNDS.len() - 1);
+        self.messages.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(len as u64, Ordering::Relaxed);
+        self.buckets[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
+    fn snapshot(&self) -> OutputMessageStats {
+        OutputMessageStats {
+            messages: self.messages.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            buckets: std::array::from_fn(|i| self.buckets[i].load(Ordering::Relaxed)),
+        }
+    }
 }
 
 /// Origin of a PTY write, used by the per-session input arbiter so only human
@@ -548,6 +614,10 @@ struct SessionEntry {
     /// The view reports this session's tab is not on screen, so its output is
     /// batched harder (see `HIDDEN_MAX_HOLD`). Unreported is visible.
     hidden: Arc<AtomicBool>,
+    /// How the reader has cut this session's output into messages. Read by the
+    /// telemetry snapshot, which only Unix hosts serve.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    output_messages: Arc<OutputMessageCounters>,
     /// Closes in progress on this session (see `ClosingGuard`).
     closing: Arc<AtomicUsize>,
     tracked_run: Option<String>,
@@ -573,6 +643,10 @@ struct SessionEntry {
     telemetry: SharedSessionTelemetry,
     rows: Arc<AtomicU16>,
     cols: Arc<AtomicU16>,
+    /// Where in the output the PTY last changed size. Output drawn before that
+    /// was laid out for another width, so replaying it is not enough to
+    /// rebuild the screen at the current one (see `Nudge::Attach`).
+    size_mark: Arc<ring::SizeMark>,
     parent_session_id: Option<String>,
     #[cfg_attr(not(unix), allow(dead_code))]
     child_launcher: Option<String>,
@@ -1184,6 +1258,7 @@ impl Default for TerminalSessions {
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
                     idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
                     format!("unit-ptyd-{seq}"),
@@ -1801,12 +1876,14 @@ pub(in crate::terminal) fn engine_session_telemetry(
     session_id: &str,
 ) -> Option<SessionTelemetry> {
     engine.lock_sessions().get(session_id).map(|entry| {
-        entry
+        let mut snapshot = entry
             .telemetry
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone();
+        snapshot.output_messages = entry.output_messages.snapshot();
+        snapshot
     })
 }
 
@@ -3977,6 +4054,7 @@ struct Takeover {
     events: Arc<dyn SessionEvents>,
     master: SharedMaster,
     spawned: TerminalSpawned,
+    size_mark: Arc<ring::SizeMark>,
 }
 
 impl Takeover {
@@ -3988,6 +4066,7 @@ impl Takeover {
             events: session.events.clone(),
             master: session.master.clone(),
             spawned: session.spawned.clone(),
+            size_mark: session.size_mark.clone(),
         }
     }
 
@@ -4010,6 +4089,9 @@ impl Takeover {
             // holding view's credit keeps for as long as it waits.
             return Err("This terminal is already shown in a tab.".into());
         }
+        // Whether the new view is now shown everything the program has
+        // printed (see `Nudge::Attach`).
+        let mut replay_is_whole;
         {
             let mut ring = self
                 .ring
@@ -4029,6 +4111,7 @@ impl Takeover {
                 });
             }
             let sink = self.output.current();
+            replay_is_whole = replay.complete && self.size_mark.all_drawn_at_current_size();
             for chunk in replay.bytes.chunks(OUTPUT_CHUNK_BYTES) {
                 // The ring is one window, and the window is fresh, so this
                 // never waits; anything but Deliver means the view went away.
@@ -4036,14 +4119,28 @@ impl Takeover {
                     Ok(Route::Deliver | Route::Resume) => {
                         if sink.bytes(&self.spawned.id, chunk).is_err() {
                             self.flow.shed(chunk.len());
+                            replay_is_whole = false;
                             break;
                         }
                     }
-                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => break,
+                    Ok(Route::Hold | Route::Shed { .. }) | Err(_) => {
+                        replay_is_whole = false;
+                        break;
+                    }
                 }
             }
         }
-        repaint(&self.master, rows, cols);
+        let changed_size = repaint(
+            &self.master,
+            &program_label(&self.spawned.shell),
+            rows,
+            cols,
+            Nudge::Attach { replay_is_whole },
+        );
+        // What the ring holds was drawn at the size the PTY had until now.
+        if changed_size {
+            self.size_mark.note_resize();
+        }
         Ok(self.spawned)
     }
 }
@@ -4196,7 +4293,7 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
 
 /// Has the program redraw at the size it already has: what a view that
 /// skipped output needs to show the screen as it is.
-fn repaint_current(master: &SharedMaster) {
+fn repaint_current(master: &SharedMaster, program: &str) {
     let size = {
         let held = master
             .lock()
@@ -4208,27 +4305,96 @@ fn repaint_current(master: &SharedMaster) {
         open.get_size()
     };
     match size {
-        Ok(size) => repaint(master, size.rows, size.cols),
+        Ok(size) => {
+            repaint(master, program, size.rows, size.cols, Nudge::Resume);
+        }
         Err(error) => {
             log::warn!(target: "terminal", "could not read a terminal's size to repaint it: {error}")
         }
     }
 }
 
-fn repaint(master: &SharedMaster, rows: u16, cols: u16) {
+/// Why a program is asked to redraw, which decides whether it must be.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Nudge {
+    /// A view took the session over and was shown its ring. When that ring
+    /// is every byte the program ever printed (`replay_is_whole`), replaying
+    /// it rebuilds the screen exactly, and a PTY that is already the size
+    /// the view asked for needs no `SIGWINCH` to redraw it: the program
+    /// repainting over a correct screen is the flicker.
+    Attach { replay_is_whole: bool },
+    /// Output was shed while the view fell behind, and what it missed is not
+    /// in the screen it has. Always redrawn.
+    Resume,
+}
+
+impl Nudge {
+    fn cause(self) -> &'static str {
+        match self {
+            Nudge::Attach { .. } => "attach",
+            Nudge::Resume => "resume",
+        }
+    }
+
+    /// Whether the redraw can be left out, given the PTY's size now and the
+    /// size asked for.
+    fn is_redundant(self, current: Option<(u16, u16)>, target: PtySize) -> bool {
+        match self {
+            Nudge::Attach { replay_is_whole } => {
+                replay_is_whole && current == Some((target.rows, target.cols))
+            }
+            Nudge::Resume => false,
+        }
+    }
+}
+
+/// The program's file name, for log lines: not its path, and never the
+/// session's id (see `log_sites_do_not_interpolate_session_identifiers`).
+fn program_label(shell: &str) -> String {
+    std::path::Path::new(shell).file_name().map_or_else(
+        || "shell".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// Returns whether the PTY now has a different size from the one it had.
+fn repaint(master: &SharedMaster, program: &str, rows: u16, cols: u16, why: Nudge) -> bool {
     let target = bounded_pty_size(rows, cols);
     let nudge = bounded_pty_size(rows, if target.cols > 1 { target.cols - 1 } else { 2 });
     let held = master
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(master) = held.as_ref() else {
-        return;
+        return false;
     };
+    let current = master.get_size().ok().map(|size| (size.rows, size.cols));
+    if why.is_redundant(current, target) {
+        log::info!(
+            target: "terminal",
+            "{program} terminal: resize nudge skipped ({}): the replay is the whole output and the size is unchanged ({}x{})",
+            why.cause(),
+            target.cols,
+            target.rows
+        );
+        return false;
+    }
+    log::info!(
+        target: "terminal",
+        "{program} terminal: resize nudge ({}) {}x{} -> {}x{} -> {}x{}",
+        why.cause(),
+        current.map_or(0, |(_, cols)| cols),
+        current.map_or(0, |(rows, _)| rows),
+        nudge.cols,
+        nudge.rows,
+        target.cols,
+        target.rows
+    );
     for size in [nudge, target] {
         if let Err(error) = master.resize(size) {
             log::warn!(target: "terminal", "could not resize a reattached terminal: {error}");
         }
     }
+    current != Some((target.rows, target.cols))
 }
 
 /// Starts a task attempt's agent in its recorded working directory: the
@@ -5113,6 +5279,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let wakeups = Arc::new(AtomicU64::new(0));
     let output_slot = Arc::new(OutputSlot::new(output));
     let hidden = Arc::new(AtomicBool::new(false));
+    let output_messages = Arc::new(OutputMessageCounters::default());
     let master: SharedMaster = Arc::new(Mutex::new(Some(pair.master)));
     #[cfg(windows)]
     close_console_when_the_shell_exits(&session_id, &child, &master);
@@ -5140,6 +5307,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         wakeups: wakeups.clone(),
         output: output_slot.clone(),
         hidden: hidden.clone(),
+        output_messages: output_messages.clone(),
         closing: closing.clone(),
         tracked_run: run_id.clone(),
         spawned: TerminalSpawned {
@@ -5156,6 +5324,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         telemetry: telemetry.clone(),
         rows: Arc::new(AtomicU16::new(size.rows)),
         cols: Arc::new(AtomicU16::new(size.cols)),
+        size_mark: ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .size_mark(),
         parent_session_id,
         child_launcher,
         child_title,
@@ -5190,6 +5362,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // Reader thread: streams output to the session's view through its output sink.
     let thread_events = events.clone();
     let thread_ring = ring.clone();
+    let thread_message_stats = output_messages.clone();
     let thread_orchestration = engine.orchestration.clone();
     let sid_for_thread = session_id.clone();
     let sid_for_exit = session_id.clone();
@@ -5281,6 +5454,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // handled here and never ends it.
             let mut deliver = |data: &[u8], failure: &mut Option<String>| {
                 let n = data.len();
+                thread_message_stats.record(n);
                 let stall = if hidden.load(Ordering::Relaxed) {
                     Duration::from_millis(
                         output_stall_ms
@@ -5331,7 +5505,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                             emit_failing = false;
                             if resumed {
                                 log::info!(target: "terminal", "{program_for_log} terminal: view caught up; output resumed");
-                                repaint_current(&thread_master);
+                                repaint_current(&thread_master, &program_for_log);
                             }
                         }
                         // A failed send is the view's trouble (its page is
@@ -5373,13 +5547,38 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             };
             // Sends what has been gathered, unless the session is being torn
             // down: then the bytes are only drained, as `dead_flag` always did.
+            // Where DEC 2026 blocks open and close in what is gathered: a
+            // visible session does not send a message that ends inside one.
+            #[cfg(unix)]
+            let mut sync = sync_scan::SyncScan::new(Instant::now());
             macro_rules! flush {
                 () => {
                     if filled > 0 && !dead_flag.load(Ordering::Relaxed) {
                         deliver(&buf[..filled], &mut failure);
                     }
+                    #[cfg(unix)]
+                    sync.consumed(filled);
                     filled = 0;
                 };
+            }
+            // Sends the first `cut` gathered bytes (the frames that are whole)
+            // and keeps the rest, an open block, to be sent with its closer.
+            #[cfg(unix)]
+            macro_rules! flush_prefix {
+                ($cut:expr) => {{
+                    let cut: usize = $cut;
+                    if cut >= filled {
+                        flush!();
+                    } else if cut > 0 {
+                        if !dead_flag.load(Ordering::Relaxed) {
+                            deliver(&buf[..cut], &mut failure);
+                        }
+                        buf.copy_within(cut..filled, 0);
+                        filled -= cut;
+                        sync.consumed(cut);
+                        gathering_since = Instant::now();
+                    }
+                }};
             }
             // A panic anywhere in the loop (the scanner, an event listener) is
             // contained here: the thread must not end with the child alive and
@@ -5404,11 +5603,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if filled == 0 {
                             gathering_since = Instant::now();
                         }
+                        #[cfg(unix)]
+                        sync.feed(&buf[filled..filled + n], filled, Instant::now());
                         filled += n;
                         // On close, drain kernel output until EOF. Leaving a
                         // full tty queue undrained can prevent a killed writer
                         // from completing on macOS, stranding its process slot.
                         if dead_flag.load(Ordering::Relaxed) {
+                            #[cfg(unix)]
+                            sync.consumed(filled);
                             filled = 0;
                             continue;
                         }
@@ -5419,8 +5622,30 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         // has been gathered once the tty is dry. Off Unix the
                         // read blocks and never says WouldBlock, so each read
                         // is its own message there.
+                        //
+                        // A visible session's message does not end inside an
+                        // open DEC 2026 block: the whole frames before it go
+                        // and the open one waits for its closer (at most
+                        // `SYNC_MAX_HOLD`). A full buffer with no whole frame
+                        // in it is sent as it is: a message is never larger
+                        // than `OUTPUT_CHUNK_BYTES`.
                         if filled == buf.len() || cfg!(not(unix)) {
-                            flush!();
+                            #[cfg(unix)]
+                            {
+                                let cut = if hidden.load(Ordering::Relaxed) {
+                                    filled
+                                } else {
+                                    match sync.sendable(filled, Instant::now()) {
+                                        0 => filled,
+                                        whole => whole,
+                                    }
+                                };
+                                flush_prefix!(cut);
+                            }
+                            #[cfg(not(unix))]
+                            {
+                                flush!();
+                            }
                         } else {
                             // A stream that never goes dry still reaches the
                             // view this often: a visible one at frame rate, a
@@ -5431,7 +5656,12 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 if held >= GATHER_MAX_HOLD
                                     && !(held < HIDDEN_MAX_HOLD && hidden.load(Ordering::Relaxed))
                                 {
-                                    flush!();
+                                    let cut = if hidden.load(Ordering::Relaxed) {
+                                        filled
+                                    } else {
+                                        sync.sendable(filled, Instant::now())
+                                    };
+                                    flush_prefix!(cut);
                                 }
                             }
                         }
@@ -5448,6 +5678,32 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if filled > 0 {
                             let held = gathering_since.elapsed();
                             let hidden = hidden.load(Ordering::Relaxed);
+                            // A visible session with a DEC 2026 block open
+                            // sends the frames that are whole and waits for
+                            // the closer, bounded by `SYNC_MAX_HOLD`; what
+                            // follows the closer is gathered as usual.
+                            #[cfg(unix)]
+                            if !hidden {
+                                let now = Instant::now();
+                                if sync.holding(now) {
+                                    // The frames before the open block keep
+                                    // gathering for `GATHER_MAX_HOLD` like any
+                                    // other output, then go without it.
+                                    let mut wait = sync.hold_remaining(now);
+                                    if held >= GATHER_MAX_HOLD {
+                                        flush_prefix!(sync.sendable(filled, now));
+                                    } else {
+                                        wait = wait.min(GATHER_MAX_HOLD - held);
+                                    }
+                                    if matches!(
+                                        input::wait_for_output_within(reader_fd, wait),
+                                        Ok(true)
+                                    ) || sync.holding(Instant::now())
+                                    {
+                                        continue;
+                                    }
+                                }
+                            }
                             let (limit, quiet) = if hidden {
                                 (HIDDEN_MAX_HOLD, HIDDEN_MAX_HOLD)
                             } else if filled >= GATHER_MIN_BYTES {
@@ -5456,11 +5712,25 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                                 (Duration::ZERO, Duration::ZERO)
                             };
                             if held < limit {
-                                let wait = quiet.min(limit - held);
-                                if matches!(
-                                    input::wait_for_output_within(reader_fd, wait),
-                                    Ok(true)
-                                ) {
+                                let mut wait = quiet.min(limit - held);
+                                // A hidden hold is waited out in slices: the
+                                // tab may be shown meanwhile, and nothing
+                                // else wakes this thread for that. Only while
+                                // a hold is in progress, so an idle session
+                                // adds no wakeups.
+                                if hidden {
+                                    wait = wait.min(HIDDEN_WAKE_SLICE);
+                                }
+                                let heard = input::wait_for_output_within(reader_fd, wait);
+                                if hidden {
+                                    wakeups.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if matches!(heard, Ok(true)) {
+                                    continue;
+                                }
+                                if hidden && gathering_since.elapsed() < limit {
+                                    // The next pass re-reads the flag: a tab
+                                    // that is on screen now sends what it has.
                                     continue;
                                 }
                             }
@@ -6057,7 +6327,7 @@ pub(in crate::terminal) fn engine_resize_session(
 ) -> Result<(), String> {
     // The map is let go before the master is waited for: one session's busy
     // master must not stall list, write, kill and attach for all the others.
-    let (master, entry_rows, entry_cols) = engine
+    let (master, entry_rows, entry_cols, entry_mark) = engine
         .lock_sessions()
         .get(session_id)
         .map(|session| {
@@ -6065,6 +6335,7 @@ pub(in crate::terminal) fn engine_resize_session(
                 session.master.clone(),
                 session.rows.clone(),
                 session.cols.clone(),
+                session.size_mark.clone(),
             )
         })
         .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
@@ -6079,6 +6350,11 @@ pub(in crate::terminal) fn engine_resize_session(
             .resize(size)
     };
     resized.map_err(|e| format!("Failed to resize terminal: {e}"))?;
+    if entry_rows.load(Ordering::Acquire) != size.rows
+        || entry_cols.load(Ordering::Acquire) != size.cols
+    {
+        entry_mark.note_resize();
+    }
     entry_rows.store(size.rows, Ordering::Release);
     entry_cols.store(size.cols, Ordering::Release);
     engine.orchestration.resize(session_id, rows, cols);
@@ -7928,6 +8204,17 @@ mod tests {
     #[cfg(unix)]
     use base64::Engine;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    mod adopt;
+    #[cfg(unix)]
+    mod gather;
+    #[cfg(unix)]
+    mod hidden_stall;
+    #[cfg(unix)]
+    mod nudge;
+    #[cfg(unix)]
+    mod wake;
 
     #[cfg(unix)]
     const BASE64_STANDARD: base64::engine::general_purpose::GeneralPurpose =

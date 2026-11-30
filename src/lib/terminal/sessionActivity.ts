@@ -180,6 +180,11 @@ export interface SessionAttention {
 
 export interface SessionActivity {
   lastOutputAt: number | null;
+  /**
+   * Can be stale in a published snapshot once `dirtyPrompt` is latched: after
+   * the first keystroke `input()` updates the entry in place without
+   * publishing. Its readers (peer auto-wake) are shut out by that latch.
+   */
   lastInputAt?: number | null;
   lastPromptSubmittedAt?: number | null;
   dirtyPrompt?: boolean;
@@ -367,8 +372,12 @@ export function isReaderInput(data: string): boolean {
   return data.replace(TERMINAL_REPLY, "").replace(CSI_KEY, "").length > 0;
 }
 
-/** Whether data xterm sent to the PTY is purely an automatic terminal reply. */
-function isTerminalReplyOnly(data: string): boolean {
+/**
+ * Whether data xterm sent to the PTY is purely an automatic terminal reply
+ * (focus, mouse, cursor and attribute reports). Such data is not typing and
+ * must not open the echo window of the output write queue.
+ */
+export function isTerminalReplyOnly(data: string): boolean {
   if (!data) return true;
   return data.replace(TERMINAL_REPLY, "").length === 0;
 }
@@ -525,6 +534,26 @@ const EMPTY: SessionActivity = Object.freeze({
   attention: null,
 });
 
+/** True when the two snapshots differ in nothing but `lastOutputAt`. */
+export function sameApartFromOutput(
+  a: ReadonlyMap<string, SessionActivity>,
+  b: ReadonlyMap<string, SessionActivity>,
+): boolean {
+  if (a === b) return true;
+  if (a.size !== b.size) return false;
+  for (const [key, left] of a) {
+    const right = b.get(key);
+    if (!right) return false;
+    if (left === right) continue;
+    for (const field of Object.keys(left) as Array<keyof SessionActivity>) {
+      if (field === "lastOutputAt") continue;
+      if (left[field] !== right[field]) return false;
+    }
+    if (Object.keys(right).length !== Object.keys(left).length) return false;
+  }
+  return true;
+}
+
 export function createSessionActivity(clock: () => number = Date.now) {
   const entries = new Map<string, SessionActivity>();
   /** When the last throttled publish went out, whichever session caused it. */
@@ -571,6 +600,20 @@ export function createSessionActivity(clock: () => number = Date.now) {
 
   return {
     subscribe: store.subscribe as Readable<ReadonlyMap<string, SessionActivity>>["subscribe"],
+    /**
+     * Like `subscribe`, but `run` is not called for a publish whose only
+     * difference is a session's `lastOutputAt` moving (the once-a-second
+     * output tick). For subscribers that never read it: a menu or a header
+     * count has nothing to recompute when a session merely printed.
+     */
+    subscribeStructural(run: (value: ReadonlyMap<string, SessionActivity>) => void): () => void {
+      let last: ReadonlyMap<string, SessionActivity> | null = null;
+      return store.subscribe((value) => {
+        if (last && sameApartFromOutput(last, value)) { last = value; return; }
+        last = value;
+        run(value);
+      });
+    },
     /** The session printed something. */
     output(session: string) {
       const now = clock();
@@ -600,6 +643,11 @@ export function createSessionActivity(clock: () => number = Date.now) {
       const now = clock();
       const answers = isReaderInput(data);
       const hadAttention = answers && Boolean(entries.get(session)?.attention);
+      // Only a flip is news to a subscriber: an answered ask, or the first
+      // keystroke latching `dirtyPrompt`. Every later keystroke updates the
+      // entry in place and publishes nothing. Its readers of `lastInputAt`
+      // (the peer auto-wake) are already shut out by the latched flag.
+      const flips = hadAttention || entries.get(session)?.dirtyPrompt !== true;
       if (
         update(session, (current) => ({
           ...current,
@@ -609,7 +657,7 @@ export function createSessionActivity(clock: () => number = Date.now) {
         }))
       ) {
         if (hadAttention) changed.set(session, now);
-        publish();
+        if (flips) publish();
       }
       return hadAttention;
     },

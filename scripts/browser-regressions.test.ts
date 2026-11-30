@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, nativeRunnerBinary, readBrowserVerdict, resolveEngine, waitForProcessClose } from "./browser-regressions.mjs";
+import { BROWSER_HARNESSES, DEFAULT_DEADLINE_SECONDS, HARNESS_DEADLINE_SECONDS, chromeBinary, engineDisplayName, harnessDeadlineSeconds, nativeRunnerBinary, readBrowserVerdict, resolveEngine, verdictRowFloor, waitForProcessClose } from "./browser-regressions.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
 describe("browser regression gate", () => {
@@ -98,6 +98,19 @@ describe("browser regression gate", () => {
     for (const row of [{ pass: false }, { pass: "true" }, null]) {
       expect(() => readBrowserVerdict(html([...Array.from({ length: 24 }, () => ({ pass: true })), row]))).toThrow();
     }
+  });
+  it("holds a filtered run (?only=) to the rows it asked for, and says it was filtered", () => {
+    const rows = Array.from({ length: 13 }, () => ({ pass: true }));
+    expect(() => readBrowserVerdict(html(rows))).toThrow();
+    expect(verdictRowFloor("only=warm")).toBe(1);
+    expect(verdictRowFloor("a=b&only=warm")).toBe(1);
+    expect(verdictRowFloor("")).toBe(24);
+    expect(verdictRowFloor(undefined)).toBe(24);
+    expect(verdictRowFloor("onlyx=1")).toBe(24);
+    expect(readBrowserVerdict(html(rows), verdictRowFloor("only=warm"))).toBe("13/13 browser regressions passed (filtered run, not the gate)");
+    // A filter never excuses an empty or failing verdict.
+    expect(() => readBrowserVerdict(html([]), verdictRowFloor("only=warm"))).toThrow();
+    expect(() => readBrowserVerdict(html([...rows, { pass: false }]), verdictRowFloor("only=warm"))).toThrow();
   });
   it("accepts the completed real-browser assertion set", () => {
     expect(readBrowserVerdict(html(Array.from({ length: 24 }, () => ({ pass: true }))))).toBe("24/24 browser regressions passed");

@@ -17,7 +17,63 @@ export const FRAME_WRITE_BUDGET_BYTES = OUTPUT_CREDIT_WINDOW / 4;
  */
 export const FRAME_WRITE_BACKSTOP_MS = 16;
 
+/**
+ * Largest chunk written straight through when nothing is queued (echo of a
+ * keystroke, a prompt redraw). Anything bigger, and anything arriving while a
+ * frame is pending, is coalesced as before.
+ */
+export const LEADING_WRITE_MAX_BYTES = 4096;
+
+/**
+ * Slow lane for a pane nobody is looking at: output accumulates and is handed
+ * to the emulator at this interval instead of once per animation frame.
+ */
+export const SLOW_LANE_INTERVAL_MS = 200;
+
+/**
+ * A session's first output is never held, whether or not its pane is on
+ * screen yet: the title, working directory and prompt marks it sets there are
+ * what its tab shows, and a tab that relabels itself a moment after it was
+ * scrolled into view slips out of view again.
+ */
+export const SLOW_LANE_GRACE_MS = 5_000;
+
+/**
+ * Accumulated bytes that end a slow-lane wait early. Half the PTY credit
+ * window: the host stops sending when 512 KiB are unacknowledged, so waiting
+ * longer than this would throttle a chatty hidden program to the timer rate.
+ */
+export const SLOW_LANE_FLUSH_BYTES = OUTPUT_CREDIT_WINDOW / 2;
+
+/** How long after a keystroke output counts as its echo (leading-edge eligible). */
+export const ECHO_WINDOW_MS = 150;
+
 export interface RafWriteQueueOptions {
+  /**
+   * Leading-edge write: when the queue is empty and no frame is pending, a
+   * chunk of at most this many bytes goes to `write` at once instead of
+   * waiting for the next frame (which cost an echo about one frame, 14-17 ms
+   * at 60 Hz, measured). It then opens a cooldown frame so a burst is still
+   * coalesced and `write` runs at most once per frame. 0 (default) keeps the
+   * frame-only behaviour.
+   */
+  leadingBytes?: number;
+  /**
+   * Asked before each leading-edge write; false keeps the chunk for the frame.
+   * The pane answers true only just after the reader typed: an echo is what
+   * the frame wait costs, while a program's own redraw, which may arrive as
+   * several writes, is exactly what coalescing in one frame keeps whole.
+   */
+  leadingWhen?: () => boolean;
+  /**
+   * True while the pane is not on screen. Output is then held and written at
+   * `slowIntervalMs`, or at once when `slowFlushBytes` have piled up, and
+   * credit is returned when the write lands, as always. The owner calls
+   * `flushSync()` when the pane comes back so it shows current output.
+   */
+  slow?: () => boolean;
+  slowIntervalMs?: number;
+  slowFlushBytes?: number;
   write: (bytes: Uint8Array, written: () => void) => void;
   onError?: (error: unknown) => void;
   budgetBytes?: number;
@@ -73,6 +129,11 @@ function concatChunks(chunks: readonly QueuedChunk[]): Uint8Array {
 export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueue {
   const budgetBytes = options.budgetBytes ?? FRAME_WRITE_BUDGET_BYTES;
   const backstopMs = options.backstopMs ?? FRAME_WRITE_BACKSTOP_MS;
+  const leadingBytes = options.leadingBytes ?? 0;
+  const leadingWhen = options.leadingWhen ?? (() => true);
+  const isSlow = options.slow ?? (() => false);
+  const slowIntervalMs = options.slowIntervalMs ?? SLOW_LANE_INTERVAL_MS;
+  const slowFlushBytes = options.slowFlushBytes ?? SLOW_LANE_FLUSH_BYTES;
   const raf =
     options.raf ??
     (typeof globalThis.requestAnimationFrame === "function"
@@ -92,6 +153,8 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
   let frameHandle: number | null = null;
   let timerHandle: unknown = null;
   let discarded = false;
+  /** A write just went out; the next frame is held open so writes stay one per frame. */
+  let cooling = false;
 
   function cancelScheduled() {
     if (frameHandle !== null) {
@@ -102,6 +165,7 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
       clearTimer(timerHandle);
       timerHandle = null;
     }
+    cooling = false;
   }
 
   function writeBatch(batch: QueuedChunk[]) {
@@ -118,8 +182,17 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
   }
 
   function schedule() {
-    if (discarded || pending.length === 0) return;
+    if (discarded || (pending.length === 0 && !cooling)) return;
     if (frameHandle !== null || timerHandle !== null) return;
+    if (isSlow()) {
+      cooling = false;
+      if (pending.length === 0) return;
+      timerHandle = setTimer(() => {
+        timerHandle = null;
+        flushAll();
+      }, slowIntervalMs);
+      return;
+    }
     if (raf) {
       frameHandle = raf(() => {
         frameHandle = null;
@@ -140,8 +213,20 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
     }, backstopMs);
   }
 
-  function drainOneFrame() {
+  /** Hand everything queued to `write` as one batch. */
+  function flushAll() {
     if (discarded || pending.length === 0) return;
+    const batch = pending.splice(0, pending.length);
+    totalBytes = 0;
+    writeBatch(batch);
+  }
+
+  function drainOneFrame() {
+    if (discarded) return;
+    if (pending.length === 0) {
+      cooling = false;
+      return;
+    }
     const batch: QueuedChunk[] = [];
     let batchBytes = 0;
     while (pending.length > 0) {
@@ -153,7 +238,8 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
       batchBytes += head.bytes.length;
     }
     writeBatch(batch);
-    if (pending.length > 0) schedule();
+    cooling = leadingBytes > 0;
+    schedule();
   }
 
   return {
@@ -162,16 +248,33 @@ export function createRafWriteQueue(options: RafWriteQueueOptions): RafWriteQueu
         written();
         return;
       }
-      pending.push({ bytes, written, settled: false });
+      const chunk: QueuedChunk = { bytes, written, settled: false };
+      if (
+        leadingBytes > 0 &&
+        bytes.length <= leadingBytes &&
+        pending.length === 0 &&
+        frameHandle === null &&
+        timerHandle === null &&
+        !isSlow() &&
+        leadingWhen()
+      ) {
+        writeBatch([chunk]);
+        cooling = true;
+        schedule();
+        return;
+      }
+      pending.push(chunk);
       totalBytes += bytes.length;
+      if (isSlow() && totalBytes >= slowFlushBytes) {
+        cancelScheduled();
+        flushAll();
+        return;
+      }
       schedule();
     },
     flushSync() {
       cancelScheduled();
-      if (discarded || pending.length === 0) return;
-      const batch = pending.splice(0, pending.length);
-      totalBytes = 0;
-      writeBatch(batch);
+      flushAll();
     },
     discard() {
       discarded = true;

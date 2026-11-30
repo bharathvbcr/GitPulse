@@ -10,6 +10,7 @@
       import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       import { createChecks } from "./checks.ts";
+      import { hostLoadStatusFixture } from "./hostLoadFixture";
       import "../src/app.css";
 
       const params = new URLSearchParams(location.search);
@@ -61,6 +62,31 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       let legacySessions = [];
       /** Every `cmd_terminal_resize`: which session was told which grid, in order. */
       const resizeLog = [];
+      /**
+       * The size each "warm-" fixture session's PTY has, as the host would. The
+       * host repaints an attached program with a two-step resize (a nudge, then
+       * the target) unless the replay is whole and the size is unchanged, and
+       * that happens inside `cmd_terminal_attach`, where `resizeLog` cannot see
+       * it. These are logged there as the two resizes they are. A session this
+       * page has not sized yet has the size of the first one attached.
+       */
+      /** The OS opener refuses every URL, so a click on a link ends in a warning. */
+      let openerFails = false;
+      /** `cmd_terminal_write` waits for `heldWrites` to be released instead of answering. */
+      let writesHang = false;
+      const heldWrites = [];
+      const livePty = new Map();
+      let livePtyDefault = null;
+      /** Attach-time resizes the modelled host performed: `{ id, from, to }`. */
+      const attachNudges = [];
+      /** Lines a warm- session's replay ring holds when it is attached (0: the one-line ring). */
+      let warmRingLines = 0;
+      /** Every resize call a warm- session's PTY received, including one that repeats the size it already has. */
+      const warmResizeCalls = [];
+      /** The resource tier `cmd_host_load_status` reports. */
+      let hostTier = "standard";
+      /** A ring of `lines` numbered lines of about 112 bytes each, the last one numbered `lines`. */
+      const warmRing = (id, lines) => new TextEncoder().encode(Array.from({ length: lines }, (_, i) => `${id} ring line ${i + 1} `.padEnd(110, ".") + "\r\n").join(""));
       const showReport = () => document.querySelector("#result").textContent = JSON.stringify(report);
       addEventListener("error", (event) => { report.errors.push(event.message); showReport(); });
       addEventListener("unhandledrejection", (event) => { report.errors.push(String(event.reason)); showReport(); });
@@ -86,7 +112,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       mockIPC((cmd, args) => {
         switch (cmd) {
           case "cmd_resolve_repo": return { path: args.repoPath, name: args.repoPath.split("/").pop(), is_bare: false };
-          case "plugin:opener|open_url": opened.push(args.url ?? args.path); return null;
+          case "plugin:opener|open_url": if (openerFails) throw new Error("the opener refused"); opened.push(args.url ?? args.path); return null;
           case "cmd_browser_open": case "cmd_browser_set_bounds": case "cmd_browser_set_visible":
           case "cmd_browser_navigate": case "cmd_browser_go": case "cmd_browser_close":
             browserCalls.push({ cmd, args }); return null;
@@ -136,6 +162,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return [];
           case "cmd_save_export": return args.fileName;
           case "cmd_terminal_write":
+            // A host that has not answered a send: typing queues behind it.
+            if (writesHang) return new Promise((resolve) => heldWrites.push(resolve));
             report.writes++;
             lastWriteId = args.sessionId;
             if (new TextEncoder().encode(args.data).length > 65536) throw new Error("PTY input limit");
@@ -145,6 +173,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // Real shells repaint the prompt after SIGWINCH. xterm deliberately
             // does not reflow the cursor line; the fixture must model that too.
             report.resizes++;
+            // A warm- session's PTY is sized, and the kernel signals a program only when its
+            // window size changes: a resize to the size it already has is not a resize.
+            if (args.sessionId.startsWith("warm-")) {
+              warmResizeCalls.push({ id: args.sessionId, rows: args.rows, cols: args.cols });
+              const was = livePty.get(args.sessionId) ?? livePtyDefault;
+              livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
+              if (was && was.rows === args.rows && was.cols === args.cols) { showReport(); return null; }
+            }
             resizeLog.push({ id: args.sessionId, rows: args.rows, cols: args.cols });
             if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
             showReport(); return null;
@@ -185,8 +221,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_terminal_attach": {
             adoptOutput(args.sessionId, args);
             report.attaches = [...(report.attaches ?? []), { sessionId: args.sessionId, rows: args.rows, cols: args.cols }];
+            if (args.sessionId.startsWith("warm-")) {
+              livePtyDefault ??= { rows: args.rows, cols: args.cols };
+              const was = livePty.get(args.sessionId) ?? livePtyDefault;
+              if (was.rows !== args.rows || was.cols !== args.cols) {
+                attachNudges.push({ id: args.sessionId, from: was, to: { rows: args.rows, cols: args.cols } });
+                resizeLog.push({ id: args.sessionId, rows: args.rows, cols: Math.max(2, args.cols - 1), attach: true }, { id: args.sessionId, rows: args.rows, cols: args.cols, attach: true });
+              }
+              livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
+              // What the ring held: delivered before the attach returns, as the host does.
+              pushOutput(args.sessionId, "replayed output\r\n");
+              // A ring that has been used: scrollback-length output, delivered in the chunks the host sends.
+              const ring = warmRing(args.sessionId, warmRingLines);
+              for (let at = 0; at < ring.length; at += 16384) pushOutput(args.sessionId, ring.subarray(at, at + 16384));
+            }
             sessions.set(args.sessionId, "/fixture/GitPulse");
-            setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
+            if (!args.sessionId.startsWith("warm-")) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
             showReport();
             return { id: args.sessionId, cwd: "/fixture/GitPulse", shell: "/bin/zsh" };
           }
@@ -218,6 +268,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           }
           case "cmd_list_branches": case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": case "cmd_list_worktrees": case "cmd_worktree_routes": return [];
           case "cmd_task_view": return { available: false, store_path: "", leases: [], error: "" };
+          case "cmd_host_load_status": return { ...hostLoadStatusFixture(), profile: { ...hostLoadStatusFixture().profile, tier: hostTier } };
           case "cmd_repository_trust": return { path: args?.repoPath ?? "/fixture/GitPulse", git_dir: "/fixture/GitPulse/.git", common_dir: "/fixture/GitPulse/.git", identity: "fixture", scope: "repository", worktrees: 1 };
           case "cmd_get_language_stats": return { stats: [], truncated: false };
           case "cmd_stash_list": return { entries: [], truncated: false };
@@ -382,7 +433,18 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             copyBtn.focus();
             await wait(250);
             const g2 = geometry();
-            check("keyboard focus reveals the actions leftward, still one row at the right edge", () => g2.width > g0.width + 20 && Math.abs(g2.right - g0.right) < 1 && g2.height === g0.height && g2.left - g2.screenLeft > 40, () => JSON.stringify({ g0, g2 }));
+            check("the copy action takes keyboard focus", () => document.activeElement === copyBtn, () => JSON.stringify({ active: document.activeElement?.outerHTML?.slice(0, 120) }));
+            // WebKit matches :focus / :focus-within only while the window is key,
+            // and the local WebKit runner is key on some runs and not others. A
+            // person cannot keyboard-focus the chip in a window that is not key,
+            // so there the reveal is unobservable rather than broken; Chromium
+            // measures it on every run.
+            const webkitOnly = /AppleWebKit/.test(navigator.userAgent) && !/Chrome\//.test(navigator.userAgent);
+            if (!webkitOnly || chipEl()?.matches(":focus-within")) {
+              check("keyboard focus reveals the actions leftward, still one row at the right edge", () => g2.width > g0.width + 20 && Math.abs(g2.right - g0.right) < 1 && g2.height === g0.height && g2.left - g2.screenLeft > 40, () => JSON.stringify({ g0, g2 }));
+            } else {
+              report.skipped.push(`keyboard focus reveals the chip's actions (window not key: hasFocus=${document.hasFocus()}, :focus-within does not match)`);
+            }
             copyBtn.blur();
           }
           // ---- xterm options that only the real renderer can show.
@@ -1290,20 +1352,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const beforeClear = report.spawned;
           await dockMenu("dock-menu-clear-scrollback");
           check("clear keeps the prompt and running session", () => visible('[role="tabpanel"]')[0].textContent.includes("/fixture/GitPulse $") && report.spawned === beforeClear && report.killed === 0);
+          // A popover floats over the grid's top edge (an in-flow row would change the grid's
+          // height, which is a PTY resize); its layer is the overlay anchor under the strip.
           const aboveGrid = (el) => {
             const chrome = el.getBoundingClientRect();
             const grid = visible("[data-terminal-session]")[0].getBoundingClientRect();
-            return chrome.bottom <= grid.top + 1;
+            return el.closest("[data-terminal-overlay]") !== null && chrome.top >= grid.top - 1 && chrome.top < grid.bottom;
           };
           check("the dock toolbar has no separate terminal shortcuts button", () => !label("Terminal shortcuts"));
           const beforeOptions = report.spawned;
           await dockMenu("dock-menu-tab-options");
-          check("tab options sit above the grid instead of overlapping it", () => aboveGrid(label("Terminal tab name").closest("form")));
+          check("tab options float over the grid's top edge instead of pushing it down", () => aboveGrid(label("Terminal tab name").closest("form")));
           const name = label("Terminal tab name"); name.value = "Build logs"; name.dispatchEvent(new Event("input", { bubbles: true }));
           button("Rename").click(); await wait();
           check("custom tab names survive program titles", () => visible('[role="tab"][aria-selected="true"]')[0].textContent.includes("Build logs"));
           await dockMenu("dock-menu-find-session");
-          check("session search sits above the grid instead of overlapping it", () => aboveGrid(label("Search this repository's terminals")));
+          check("session search floats over the grid's top edge instead of pushing it down", () => aboveGrid(label("Search this repository's terminals")));
           const sessionSearch = label("Search this repository's terminals");
           sessionSearch.value = "Build"; sessionSearch.dispatchEvent(new Event("input", { bubbles: true })); await wait();
           check("session search filters to the renamed tab", () => visible('[aria-label="Matching terminals"] [role="option"]').length === 1 && visible('[aria-label="Matching terminals"] [role="option"]')[0].textContent.includes("Build logs"));
@@ -1358,7 +1422,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Close split view").click(); await wait();
           check("closing split preserves both sessions", () => visible('[role="tabpanel"]').length === 1 && report.killed === 0);
           await dockMenu("terminal-session-count");
-          check("session list sits above the grid instead of overlapping it", () => aboveGrid(label("Sessions across repositories")));
+          // A dropdown from the header: it floats over the strip and panes (its layer is the header overlay anchor), so opening it never changes a grid.
+          check("session list floats over the dock instead of pushing the grid down", () => label("Sessions across repositories").closest("[data-terminal-overlay]") !== null);
           check("session manager includes both repositories", () => label("Sessions across repositories").textContent.includes("Other") && label("Sessions across repositories").textContent.includes("GitPulse"));
           {
             const list = () => label("Sessions across repositories");
@@ -2039,6 +2104,86 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           interfaceStore.setTerminalFontSize(12); await wait(500);
         });
 
+        // Rows and popovers that used to sit above the grid change its height,
+        // and every height change is a PTY resize. They float over its top edge now.
+        await section(async (check) => {
+          tabs()[0].click(); await wait(250);
+          const { addToTray, clearTray, trayFor } = await import("../src/lib/terminal/contextTray");
+          const repoKey = "/fixture/GitPulse";
+          const panel = () => shownPanels()[0];
+          const snap = () => { const box = boxOf(panel()); return { rows: rowsOf(panel()), h: box.clientHeight, w: box.clientWidth, top: Math.round(box.getBoundingClientRect().top) }; };
+          const base = snap();
+          let mark = resizeLog.length;
+          button("Find in terminal").click(); await wait(300);
+          const bar = visible('[role="search"][aria-label="Find in terminal"]')[0];
+          check("the find bar floats over the grid's top edge", () => Boolean(bar) && bar.closest("[data-terminal-overlays]") !== null && bar.getBoundingClientRect().bottom > boxOf(panel()).getBoundingClientRect().top);
+          check(`opening Find leaves the grid and the PTY alone (${JSON.stringify(snap())} vs ${JSON.stringify(base)}, resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); await wait(300);
+          check(`closing Find leaves the grid and the PTY alone (resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          addToTray(repoKey, { checkout: repoKey, path: "a.ts", startLine: 1, endLine: 3 });
+          const chip = () => document.querySelector('[data-testid="terminal-context-tray"]');
+          for (let waited = 0; !chip() && waited < 3000; waited += 50) await wait(250);
+          await wait(250);
+          check("the context tray floats over the panes, not above them", () => Boolean(chip()) && chip().closest("[data-terminal-overlay]") !== null);
+          check(`showing the context tray leaves the grid and the PTY alone (${JSON.stringify(snap())} vs ${JSON.stringify(base)}, resizes ${JSON.stringify(since(mark))})`, () => JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          clearTray(repoKey); await wait(250);
+          check(`clearing the context tray leaves the grid and the PTY alone (resizes ${JSON.stringify(since(mark))})`, () => trayFor(repoKey).length === 0 && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          // Tab options and the session finder are strip popovers.
+          await dockMenu("dock-menu-tab-options");
+          const form = visible('input[aria-label="Terminal tab name"]')[0];
+          check(`opening tab options leaves the grid and the PTY alone (${form ? "opened" : "not opened"}; resizes ${JSON.stringify(since(mark))})`, () => Boolean(form) && form.closest("[data-terminal-overlay]") !== null && JSON.stringify(snap()) === JSON.stringify(base) && since(mark).length === 0);
+          await dockMenu("dock-menu-tab-options"); await wait(250);
+        });
+
+        // The two notes that float over the grid's corner are cards, not rows: short,
+        // anchored there, never wider than the grid's own box and never the grid's width.
+        await section(async (check) => {
+          tabs()[0].click(); await wait(300);
+          const toggle = button("Toggle narrow layout");
+          const isNarrow = () => boxOf(shownPanels()[0]).clientWidth < 600;
+          const layout = async (narrow) => { if (isNarrow() !== narrow) { toggle.click(); await wait(700); } };
+          await layout(false);
+          const mark = resizeLog.length;
+          interfaceStore.setTerminalFontSize(13); await wait(500);
+          const sid = resizeLog[mark]?.id;
+          interfaceStore.setTerminalFontSize(12); await wait(500);
+          if (!sid) throw new Error("no session was told the font change");
+          const panel = () => shownPanels()[0];
+          const overlayOf = () => visible("[data-terminal-overlays]")[0];
+          const MAX_CARD = 448 + 1;
+          const within = (el) => { const o = overlayOf().getBoundingClientRect(), r = el.getBoundingClientRect(); return r.left >= o.left - 1 && r.right <= o.right + 1; };
+          const geometry = (el) => JSON.stringify({ card: Math.round(el.getBoundingClientRect().width), left: Math.round(el.getBoundingClientRect().left), overlay: Math.round(overlayOf().getBoundingClientRect().width), overlayLeft: Math.round(overlayOf().getBoundingClientRect().left) });
+          const LONG = "https://example.com/" + "x".repeat(110);
+          await output(sid, `\r\n${LONG}\r\n`); await wait(300);
+          openerFails = true;
+          await clickLink(LONG.slice(0, 40), 10); await wait(400);
+          const warning = () => visible("[data-terminal-warning]")[0];
+          check("a link that cannot be opened is reported in a card over the grid", () => Boolean(warning()) && warning().closest("[data-terminal-overlays]") !== null, () => String(openerFails));
+          check(`the warning card is compact in a wide pane, not the grid's width (${warning() ? geometry(warning()) : "none"})`, () => warning().getBoundingClientRect().width <= MAX_CARD);
+          await layout(true);
+          check(`the warning card with an unbreakable URL stays inside a narrow pane (${warning() ? geometry(warning()) : "none"})`, () => Boolean(warning()) && within(warning()));
+          check("and wraps to at most three lines instead of one long line", () => warning().querySelector("span").getBoundingClientRect().height <= 3 * 24);
+          openerFails = false;
+          warning().querySelector("button").click(); await wait(200);
+          check("dismissing it removes the card", () => !warning());
+          // A host that has not answered a send for five seconds.
+          writesHang = true;
+          const helper = visible("textarea.xterm-helper-textarea")[0];
+          helper.focus();
+          helper.dispatchEvent(new KeyboardEvent("keydown", { key: "∫", code: "KeyB", keyCode: 66, altKey: true, bubbles: true, cancelable: true }));
+          const slow = () => visible("[data-terminal-overlays] [role=\"status\"]").find((el) => el.textContent.includes("responding slowly"));
+          const slowDeadline = performance.now() + 9000;
+          while (performance.now() < slowDeadline && !slow()) await wait(100);
+          check(`the stalled-input note is compact and stays inside a narrow pane (${slow() ? geometry(slow()) : "none"})`, () => Boolean(slow()) && within(slow()) && slow().getBoundingClientRect().width <= MAX_CARD);
+          check("the stalled-input note shows its whole text in a narrow pane instead of truncating it", () => slow().scrollWidth <= slow().clientWidth + 1 && slow().scrollHeight <= slow().clientHeight + 1, () => JSON.stringify({ sw: slow().scrollWidth, cw: slow().clientWidth, sh: slow().scrollHeight, ch: slow().clientHeight }));
+          await layout(false);
+          check(`the stalled-input note is no wider than a card in a wide pane, not the grid's width (${slow() ? geometry(slow()) : "none"})`, () => Boolean(slow()) && slow().getBoundingClientRect().width <= MAX_CARD);
+          writesHang = false;
+          for (const release of heldWrites.splice(0)) release(null);
+          await wait(500);
+          check("the note retracts once the host answers", () => !slow());
+        });
+
         await section(async (check) => {
           tabs()[0].click(); await wait(300);
           button("Split terminal right").click(); await wait(500);
@@ -2176,6 +2321,86 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the drag is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(500);
+        });
+
+        // Trailing-edge discipline: a gesture's PTY resize comes once, after it settles.
+        await section(async (check) => {
+          // The native window's live-resize: `resize` events with the box changing under them.
+          // (This page cannot drag a native window, so the same two things are driven: the
+          // box and the events a real drag delivers beside it.)
+          tabs()[0].click(); await wait(250);
+          root.style.maxWidth = "1300px"; await wait(360);
+          let mark = resizeLog.length;
+          const started = performance.now();
+          let frames = 0;
+          for (let x = 1300; x >= 700; x -= 12) {
+            root.style.maxWidth = `${x}px`;
+            window.dispatchEvent(new Event("resize"));
+            await frame(); frames++;
+          }
+          const during = since(mark).length;
+          await wait(300);
+          const told = since(mark);
+          check(`a window live-resize tells no PTY while it is moving (${during} resizes in ${frames} frames, ${Math.round(performance.now() - started)} ms)`, () => during === 0);
+          check(`and tells the visible session once, after it settles (${JSON.stringify(told)})`, () => told.length === 1 && told[0].cols < 100);
+          const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
+          check(`the last width of the live-resize is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
+          restoreRoot(); await wait(360);
+
+          // The font-size slider: one input event per step, each a new cell size.
+          mark = resizeLog.length;
+          for (let size = 12; size <= 20; size++) { interfaceStore.setTerminalFontSize(size); await wait(30); }
+          const duringFont = since(mark).length;
+          await wait(300);
+          check(`a font slider tells no PTY per step (${duringFont} resizes during nine steps)`, () => duringFont === 0);
+          check(`and tells the visible session once at the end (${JSON.stringify(since(mark))})`, () => since(mark).length === 1);
+          interfaceStore.setTerminalFontSize(12); await wait(360);
+        });
+
+        await section(async (check) => {
+          // Unzoom brings every pane back at once: each is told once, after the layout settles.
+          tabs()[0].click(); await wait(250);
+          button("Split terminal right").click(); await wait(300);
+          await wait(250);
+          check("split view shows two panes before the zoom", () => shownPanels().length === 2);
+          button("Zoom active pane").click(); await wait(420);
+          check("zoom shows one pane", () => shownPanels().length === 1);
+          const mark = resizeLog.length;
+          button("Restore split panes").click(); await wait(480);
+          const told = since(mark);
+          const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
+          check(`unzoom shows both panes again`, () => shownPanels().length === 2);
+          check(`unzoom tells each pane at most once (${JSON.stringify(perPane)})`, () => Object.values(perPane).every((count) => count <= 1));
+          check("and both fill their boxes", () => shownPanels().every(fitsHeight));
+          button("Close split view").click(); await wait(250);
+        });
+
+        await section(async (check) => {
+          // Sash drag: pointermove events outrun frames; the canvas is measured once per frame.
+          tabs()[0].click(); await wait(250);
+          button("Split terminal right").click(); await wait(360);
+          const sash = visible(".terminal-split-sash")[0];
+          check("a split has a sash to drag", () => Boolean(sash));
+          if (sash) {
+            const canvas = document.querySelector(".terminal-panes-canvas");
+            const original = Element.prototype.getBoundingClientRect;
+            let measured = 0;
+            Element.prototype.getBoundingClientRect = function (...args) { if (this === canvas) measured++; return original.apply(this, args); };
+            try {
+              const box = sash.getBoundingClientRect();
+              sash.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, pointerId: 41, clientX: box.left + 2, clientY: box.top + 20 }));
+              measured = 0;
+              for (let i = 0; i < 60; i++) window.dispatchEvent(new PointerEvent("pointermove", { pointerId: 41, clientX: box.left + 2 - i, clientY: box.top + 20 }));
+              const inBurst = measured;
+              await frame(); await frame();
+              const afterFrames = measured;
+              window.dispatchEvent(new PointerEvent("pointerup", { pointerId: 41 }));
+              check(`60 pointermoves in one task measure the canvas ${inBurst} times before a frame, then ${afterFrames - inBurst} within frames`, () => inBurst === 0 && afterFrames - inBurst >= 1 && afterFrames - inBurst <= 2);
+            } finally {
+              Element.prototype.getBoundingClientRect = original;
+            }
+          }
+          button("Close split view").click(); await wait(250);
         });
 
         await section(async (check) => { check("no runtime errors", () => report.errors.length === 0); });
@@ -3730,6 +3955,152 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return { results, numbers };
       }
 
+      /**
+       * A reload's restored tabs, warmed ahead of their first show. The page is
+       * given a saved strip of eight sessions the host kept (the first shown, seven
+       * deferred), then watched: the dock is hidden while the page would warm, a
+       * tab must then be attached at the grid it will be shown at (the modelled
+       * host nudges the PTY in `cmd_terminal_attach` otherwise), no more than
+       * PREWARM_MAX of them may be, and showing one must tell its PTY nothing.
+       */
+      async function runWarm() {
+        const { results, check, stopped } = createChecks();
+        try {
+          const { PREWARM_MAX, PREWARM_START_DELAY_MS: PREWARM_DELAY_MS } = await import("../src/lib/terminal/prewarm.ts");
+          const REPO = "/fixture/Warm";
+          warmRingLines = 4246;
+          // The emulators the panes open, so a settling viewport can be played as an unprompted scroll.
+          const openedTerms = [];
+          const { Terminal: XTerm } = await import("@xterm/xterm");
+          const openedBefore = XTerm.prototype.open;
+          XTerm.prototype.open = function (...args) { openedTerms.push(this); return openedBefore.apply(this, args); };
+          const ids = Array.from({ length: 8 }, (_, i) => `warm-${i + 1}`);
+          const strip = { activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: {} };
+          ids.forEach((id, i) => { sessions.set(id, REPO); detachedIds.add(id); strip.leaves[`t${i + 1}`] = { launcher: "shell", slotIndex: i, backendSessionId: id }; });
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          const { refreshHostLoad } = await import("../src/lib/stores/hostLoadStore.ts");
+          // A small host first: the profile says compact, so nothing may be warmed until it says otherwise.
+          hostTier = "compact";
+          await refreshHostLoad();
+          // The default configuration: WebGL on. A tab warmed hidden must measure what it will be drawn with.
+          interfaceStore.setTerminalGpu(true);
+          await adoptDetachedSessions();
+          const warmAttaches = () => (report.attaches ?? []).filter((row) => row.sessionId.startsWith("warm-"));
+          const deferredAttaches = () => warmAttaches().filter((row) => row.sessionId !== "warm-1");
+          const told = () => resizeLog.filter((row) => row.id.startsWith("warm-") && row.id !== "warm-1");
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          let deadline = performance.now() + 10000;
+          while (performance.now() < deadline && warmAttaches().length === 0) await wait(20);
+          await wait(PREWARM_DELAY_MS + 2500);
+          check("a compact host warms no deferred tab, however long the page is idle", () => warmAttaches().length === 1, () => JSON.stringify(warmAttaches()));
+          // Away before the first warm-up is due: nothing may be warmed unseen.
+          repoStore.setTerminalOpen(false);
+          hostTier = "standard";
+          await refreshHostLoad();
+          await wait(PREWARM_DELAY_MS + 2000);
+          check("a hidden dock attaches no deferred tab", () => warmAttaches().length === 1 && warmAttaches()[0].sessionId === "warm-1", () => JSON.stringify(warmAttaches()));
+          repoStore.setTerminalOpen(true);
+          deadline = performance.now() + 20000;
+          let last = -1, stableSince = performance.now();
+          while (performance.now() < deadline) {
+            const count = deferredAttaches().length;
+            if (count !== last) { last = count; stableSince = performance.now(); }
+            else if (performance.now() - stableSince > 2500 && count > 0) break;
+            await wait(100);
+          }
+          const real = warmAttaches()[0];
+          check("the shown tab attaches at the grid it is drawn at, not the 24x80 default", () => real && !(real.rows === 24 && real.cols === 80), () => JSON.stringify(real));
+          check(`one deferred tab was warmed, the one nearest the shown tab, and no more than PREWARM_MAX (${PREWARM_MAX}) of the seven`, () => deferredAttaches().length > 0 && deferredAttaches().length <= PREWARM_MAX && deferredAttaches()[0].sessionId === "warm-2", () => JSON.stringify(deferredAttaches()));
+          check("every warmed tab attached at that same grid", () => deferredAttaches().every((row) => row.rows === real.rows && row.cols === real.cols), () => JSON.stringify(deferredAttaches()));
+          check("warming told no PTY a new size, counting the host's own attach nudges", () => attachNudges.length === 0 && told().length === 0, () => JSON.stringify({ attachNudges, told: told() }));
+          // The emulator's own grid (`data-grid`), not what the PTY was told: a warmed tab parsed its replay
+          // at whatever grid xterm held, and was resized to the attach grid on its first visible frame.
+          // The panes are in strip order and the page's own first tab precedes the eight restored ones.
+          const gridOf = (id) => { const panes = [...document.querySelectorAll("[data-pane-id]")]; return panes[panes.length - ids.length + ids.indexOf(id)]?.querySelector("[data-terminal-session]")?.getAttribute("data-grid"); };
+          const warmedRow = deferredAttaches()[0];
+          check("a warmed tab's emulator holds the grid it attached at, before anyone has seen it", () => warmedRow && gridOf(warmedRow.sessionId) === `${warmedRow.cols}x${warmedRow.rows}`, () => JSON.stringify({ emulator: gridOf(warmedRow?.sessionId), attached: warmedRow && `${warmedRow.cols}x${warmedRow.rows}`, panes: [...document.querySelectorAll("[data-pane-id]")].map((p) => [p.getAttribute("data-pane-id"), p.querySelector("[data-terminal-session]")?.getAttribute("data-grid")]) }));
+          check("and no resize call reached a warmed PTY at all, even one repeating the size it attached at", () => warmResizeCalls.filter((row) => row.id !== "warm-1").length === 0, () => JSON.stringify(warmResizeCalls));
+          check("replayed output marks no warmed tab unread", () => visible('[aria-label="Unread output"]').length === 0);
+          check("a warmed pane is hidden again once its session has started", () => [...document.querySelectorAll("[data-pane-id]")].every((pane) => !pane.classList.contains("invisible")));
+          const warmedId = deferredAttaches()[0]?.sessionId;
+          const warmedIndex = ids.indexOf(warmedId);
+          const mark = resizeLog.length;
+          visible('[role="tab"]')[warmedIndex]?.click();
+          await wait(700);
+          check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
+          check("and its emulator is not resized by the show", () => gridOf(warmedId) === `${warmedRow.cols}x${warmedRow.rows}`, () => JSON.stringify({ emulator: gridOf(warmedId), attached: `${warmedRow.cols}x${warmedRow.rows}` }));
+          check("and it does not attach a second time", () => warmAttaches().filter((row) => row.sessionId === warmedId).length === 1);
+          check("the shown tab is drawn by WebGL, as in the default configuration", () => visible("[data-pane-id] .xterm-screen canvas").length > 0);
+          // What a user sees: the last line the ring held, and then what the program prints next. Rows are
+          // read from the DOM renderer, so WebGL is turned off now that the grid checks are done.
+          interfaceStore.setTerminalGpu(false);
+          await wait(700);
+          const screenHas = (needle) => visible(".xterm-rows > div").some((row) => row.textContent.includes(needle));
+          const until = async (needle, ms) => { const end = performance.now() + ms; while (!screenHas(needle) && performance.now() < end) await wait(20); return screenHas(needle); };
+          const lastLine = `${warmedId} ring line ${warmRingLines} `;
+          const sawLast = await until(lastLine, 3000);
+          check(`a warmed tab shows the last line of its ${warmRingLines}-line replay`, () => sawLast, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          pushOutput(warmedId, "LIVEMARK\r\n");
+          const sawLive = await until("LIVEMARK", 1500);
+          check("and follows output that arrives after it was shown", () => sawLive, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          // A find the app runs itself within a show's first 800 ms (the re-run when the tab comes
+          // back, or an Enter in the find bar, which sits outside the terminal's own box) moves the
+          // view on purpose; the pin that puts a settling viewport back must not undo it.
+          button("Find in terminal").click(); await wait(300);
+          const findField = label("Find in terminal output");
+          const wanted = `${warmedId} ring line 4100 `;
+          findField.value = wanted; findField.dispatchEvent(new Event("input", { bubbles: true }));
+          const foundFirst = await until(wanted, 2000);
+          check("find scrolls the view to a match far above the tail", () => foundFirst, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          const tabs = () => visible('[role="tab"]');
+          const backToTail = async () => { [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Latest output"))?.click(); await wait(400); };
+          const awayAndBack = async (during) => {
+            await backToTail();
+            tabs()[0].click(); await wait(500);
+            tabs()[warmedIndex].click();
+            if (during) { await wait(30); await during(); }
+            await wait(1500);
+          };
+          await awayAndBack(null);
+          check("a tab shown with find open keeps the match the find re-run selected", () => screenHas(wanted), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          await awayAndBack(async () => { label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+          check("and so does an Enter in the find bar just after the show", () => screenHas(wanted), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          // A find that moves nothing (no match, or a match already on screen) is not the reader's scroll:
+          // the 120 ms re-run on a show must not end the pin, or the viewport settling later strands the tab.
+          let nudge = null;
+          const tailAfterShow = async (query, tag) => {
+            await backToTail();
+            const field = label("Find in terminal output");
+            field.value = query; field.dispatchEvent(new Event("input", { bubbles: true }));
+            await wait(400);
+            tabs()[0].click(); await wait(500);
+            tabs()[warmedIndex].click();
+            // The find's re-run has happened (120 ms). Now the DOM viewport reports a stale position a few rows up,
+            // as it does when it lags the buffer, with no wheel, pointer or key from the reader.
+            await wait(300);
+            const shownTerm = openedTerms.find((t) => t.element && t.element.getClientRects().length);
+            const topBefore = shownTerm.buffer.active.viewportY;
+            shownTerm.scrollLines(-3);
+            await wait(30);
+            nudge = { topBefore, topAfter: shownTerm.buffer.active.viewportY, latestButton: [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Latest output")) };
+            // Output keeps arriving while the pane is shown, as it does for a restored tab still draining.
+            for (let i = 0; i < 6; i++) { pushOutput(warmedId, `${tag}-NOISE-${i}\r\n`); await wait(50); }
+            await wait(900);
+            pushOutput(warmedId, `${tag}\r\n`);
+            return until(tag, 1500);
+          };
+          const sawNoMatch = await tailAfterShow("NOSUCHTEXT-ZZZ", "LIVEMARK-NOMATCH");
+          check("a tab shown with find open on a query with no match still follows output after the show", () => sawNoMatch, () => JSON.stringify({ nudge, rows: visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4) }));
+          const sawOnScreen = await tailAfterShow("NOISE-3", "LIVEMARK-ONSCREEN");
+          check("and so does one whose match is already on screen", () => sawOnScreen, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+        } catch (error) {
+          stopped(error);
+        }
+        return results;
+      }
+
       document.querySelector("#checks").onclick = async (event) => { event.currentTarget.disabled = true; await runChecks(); };
       document.querySelector("#stress").onclick = async (event) => { event.currentTarget.disabled = true; await runStress(); };
       document.querySelector("#checks").disabled = false;
@@ -3758,16 +4129,25 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         // The first session's output then arrives on its own timer after the
         // spawn acknowledgement; linkification has nothing to find until it lands.
         await wait(600);
+        // `?only=warm` runs the warm-up block alone: a quick loop for that work,
+        // never what the gate runs.
+        if (params.get("only") === "warm") {
+          const warmOnly = await runWarm();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else {
         const checks = await runChecks();
         const stress = checks.every((row) => row.pass) ? await runStress() : [];
         const fit = stress.length && stress.every((row) => row.pass) ? await runFit() : [];
         const sync = fit.length && fit.every((row) => row.pass) ? await runSync() : { results: [], numbers: {} };
         const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await runBypass() : [];
         const splitUx = bypass.length && bypass.every((row) => row.pass) ? await runSplitUx() : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx];
+        const warm = splitUx.length && splitUx.every((row) => row.pass) ? await runWarm() : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        }
       }
     </script>
   </body>
