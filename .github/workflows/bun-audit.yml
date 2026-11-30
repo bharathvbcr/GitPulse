@@ -37,12 +37,15 @@ permissions:
 
 jobs:
   audit:
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-bun-audit-audit
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version-file: package.json
@@ -61,12 +64,15 @@ jobs:
 
   cargo-deny:
     name: cargo deny (src-tauri)
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-bun-audit-cargo-deny
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
       # Fetches the RustSec database on every run, so the scheduled run is
       # never judged against a stale copy.
       - name: cargo deny check

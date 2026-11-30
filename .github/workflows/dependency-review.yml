@@ -18,12 +18,15 @@ permissions:
 
 jobs:
   dependency-review:
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-dependency-review-dependency-review
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
       # No PR comment: a fork's pull_request token is read-only, so a comment
       # would fail there. The summary is written to the job summary instead.
       - name: Dependency review

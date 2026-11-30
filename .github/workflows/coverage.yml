@@ -29,7 +29,7 @@ env:
 jobs:
   coverage:
     name: Generate Code Coverage Reports
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-coverage-coverage
     permissions:
       contents: read
       actions: write
@@ -41,6 +41,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Install System Dependencies
         run: |
@@ -100,8 +103,12 @@ jobs:
       - name: Install Frontend Dependencies
         run: bun install --frozen-lockfile
 
+      # A kept disk still holds the last run's report; remove it so the check
+      # below proves this run wrote one.
       - name: Frontend Coverage (Vitest + v8)
-        run: bun run coverage
+        run: |
+          rm -f coverage/lcov.info
+          bun run coverage
 
       - name: Verify Frontend LCOV Was Produced
         run: |
@@ -132,8 +139,11 @@ jobs:
         run: |
           set -euo pipefail
           root="$HOME/.cache/gitpulse-ci/devmap"
-          if [ ! -x "$root/bin/devmap" ]; then
-            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          # A kept disk holds the last run's build whatever the cache key says,
+          # so the stamp, not the binary's presence, says which rev it is.
+          if [ ! -x "$root/bin/devmap" ] || [ "$(cat "$root/rev" 2>/dev/null)" != "$DEVMAP_REV" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root" --force
+            echo "$DEVMAP_REV" > "$root/rev"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
           "$root/bin/devmap" --version
@@ -161,7 +171,12 @@ jobs:
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          # Fetch into a clone a kept disk already holds; clone only when absent.
+          if [ -d "$src/.git" ]; then
+            git -C "$src" fetch --quiet origin
+          else
+            git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          fi
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
@@ -183,10 +198,12 @@ jobs:
           root="$HOME/.cache/gitpulse-ci/manvi"
           exe=manvi
           if [ "$RUNNER_OS" = Windows ]; then exe=manvi.exe; fi
-          if [ ! -x "$root/bin/$exe" ]; then
+          # As for devmap: the stamp says which rev a kept disk's build is.
+          if [ ! -x "$root/bin/$exe" ] || [ "$(cat "$root/rev" 2>/dev/null)" != "$MANVI_REV" ]; then
             src="$RUNNER_TEMP/manvi-src/Manvi"
             bash "$src/scripts/fetch-modules.sh"
             CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
+            echo "$MANVI_REV" > "$root/rev"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
           "$root/bin/$exe" --version
@@ -199,6 +216,9 @@ jobs:
 
       - name: Generate Rust Coverage (LCOV + summary)
         run: |
+          # A kept disk still holds the last run's LCOV and summary; remove them
+          # so the checks below read only what this run wrote.
+          rm -f lcov.info rust-coverage-summary.txt
           # One thread: instrumented pipe/shebang/stub-devmap fixtures time out
           # under 4-way contention even after isolating fan-out and giving the
           # child its full timeout after a process slot.

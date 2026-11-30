@@ -287,7 +287,7 @@ jobs:
   # a check that can skip reads as a pass to release-state.mjs.
   rust-test-linux:
     name: Rust Tests (Linux, shard ${{ matrix.shard }}/3)
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-ci-rust-test-linux-${{ strategy.job-index }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -298,6 +298,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Install System Dependencies (Linux)
         run: |
@@ -359,8 +362,11 @@ jobs:
           root="$HOME/.cache/gitpulse-ci/devmap"
           exe=devmap
           if [ "$RUNNER_OS" = Windows ]; then exe=devmap.exe; fi
-          if [ ! -x "$root/bin/$exe" ]; then
-            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          # A kept disk holds the last run's build whatever the cache key says,
+          # so the stamp, not the binary's presence, says which rev it is.
+          if [ ! -x "$root/bin/$exe" ] || [ "$(cat "$root/rev" 2>/dev/null)" != "$DEVMAP_REV" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root" --force
+            echo "$DEVMAP_REV" > "$root/rev"
           fi
           # A native spelling, so the PowerShell and cmd steps after this read it too.
           if command -v cygpath >/dev/null 2>&1; then cygpath -w "$root/bin"; else echo "$root/bin"; fi >> "$GITHUB_PATH"
@@ -382,7 +388,12 @@ jobs:
         run: |
           set -euo pipefail
           src="$RUNNER_TEMP/manvi-src/Manvi"
-          git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          # Fetch into a clone a kept disk already holds; clone only when absent.
+          if [ -d "$src/.git" ]; then
+            git -C "$src" fetch --quiet origin
+          else
+            git clone --quiet --filter=blob:none https://github.com/bharathvbcr/Manvi.git "$src"
+          fi
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
@@ -403,10 +414,12 @@ jobs:
           set -euo pipefail
           root="$HOME/.cache/gitpulse-ci/manvi"
           exe=manvi
-          if [ ! -x "$root/bin/$exe" ]; then
+          # As for devmap: the stamp says which rev a kept disk's build is.
+          if [ ! -x "$root/bin/$exe" ] || [ "$(cat "$root/rev" 2>/dev/null)" != "$MANVI_REV" ]; then
             src="$RUNNER_TEMP/manvi-src/Manvi"
             bash "$src/scripts/fetch-modules.sh"
             CGO_ENABLED=0 go -C "$src/manvi" build -trimpath -o "$root/bin/$exe" ./cmd/manvi
+            echo "$MANVI_REV" > "$root/rev"
           fi
           # A native spelling, so the Rust test step's own PATH walk finds it on Windows.
           if command -v cygpath >/dev/null 2>&1; then cygpath -w "$root/bin"; else echo "$root/bin"; fi >> "$GITHUB_PATH"
@@ -421,7 +434,11 @@ jobs:
       - name: Rust Unit & Integration Tests (nextest shard)
         if: ${{ !cancelled() }}
         shell: bash
-        run: xvfb-run -a dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
+        # A kept disk still holds the last run's junit.xml; remove it so a run
+        # that writes none uploads nothing rather than the old report.
+        run: |
+          rm -f src-tauri/target/nextest/ci/junit.xml
+          xvfb-run -a dbus-run-session -- cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast --partition hash:${{ matrix.shard }}/3
 
       - name: Upload this shard's report
         if: ${{ !cancelled() }}
@@ -433,13 +450,16 @@ jobs:
 
   rust-test-linux-extras:
     name: Rust Tests (Linux, doctests and one-off checks)
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-ci-rust-test-linux-extras
     timeout-minutes: 120
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Install System Dependencies (Linux)
         run: |
@@ -495,8 +515,11 @@ jobs:
         run: |
           set -euo pipefail
           root="$HOME/.cache/gitpulse-ci/devmap"
-          if [ ! -x "$root/bin/devmap" ]; then
-            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root"
+          # A kept disk holds the last run's build whatever the cache key says,
+          # so the stamp, not the binary's presence, says which rev it is.
+          if [ ! -x "$root/bin/devmap" ] || [ "$(cat "$root/rev" 2>/dev/null)" != "$DEVMAP_REV" ]; then
+            cargo install --git https://github.com/bharathvbcr/DevCouncil --rev "$DEVMAP_REV" devmap-cli --locked --root "$root" --force
+            echo "$DEVMAP_REV" > "$root/rev"
           fi
           echo "$root/bin" >> "$GITHUB_PATH"
           "$root/bin/devmap" --version
@@ -1039,13 +1062,16 @@ jobs:
   rust-test-complete:
     name: Rust Tests (every OS shard ran)
     needs: [rust-test-linux, rust-test-linux-extras, rust-test-windows, rust-test-windows-extras, rust-test-macos, rust-test-macos-extras]
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-ci-rust-test-complete
     timeout-minutes: 10
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -1183,7 +1209,7 @@ jobs:
   # the commits this tree was checked against; bump them deliberately.
   gusset:
     name: Gusset engine (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-ci-gusset
     timeout-minutes: 20
     env:
       DEVCOUNCIL_PIN: 3b58dd7ce790fedb8510fa581cba492727e749ad
@@ -1193,6 +1219,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Checkout DevCouncil
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1216,6 +1245,12 @@ jobs:
           set -euo pipefail
           parent="$(dirname "$GITHUB_WORKSPACE")"
           for name in DevCouncil gusset; do
+            # A Ravion sandbox keeps this job's disk, so the link this step made
+            # on the last run is still there. Keep a link that already points at
+            # this checkout's copy; refuse anything else, as before.
+            if [[ -L "$parent/$name" && "$(readlink "$parent/$name")" == "$GITHUB_WORKSPACE/third_party/$name" ]]; then
+              continue
+            fi
             if [[ -e "$parent/$name" || -L "$parent/$name" ]]; then
               echo "::error::$parent/$name already exists; refusing to replace it"
               exit 1
@@ -1269,7 +1304,7 @@ jobs:
   # so a clone without the hooks cannot publish one unnoticed.
   fixture-authors:
     name: No commit authored as a test fixture
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-ci-fixture-authors
     timeout-minutes: 5
     steps:
       - name: Checkout Repository
@@ -1278,6 +1313,9 @@ jobs:
           # The base of the range must be present to exclude it.
           fetch-depth: 0
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2

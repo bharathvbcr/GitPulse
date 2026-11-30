@@ -27,13 +27,16 @@ permissions:
 jobs:
   deep:
     name: Deep fuzz and Go hygiene (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-deep-checks-deep
     timeout-minutes: 60
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          # Ravion keeps this job's disk between runs; keep the restored
+          # ignored files (node_modules, target) instead of git-cleaning them.
+          clean: false
 
       - name: Install System Dependencies (Linux)
         run: |
