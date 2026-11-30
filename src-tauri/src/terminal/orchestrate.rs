@@ -336,10 +336,11 @@ pub struct TerminalChildSpawnedPayload {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
     pub split: bool,
-    /// The sequence number of the split-grid entry this child took from its
-    /// parent's list (`set_split_child_grids`), when it took one. The view
-    /// sends the highest it has laid out back with its next report, so the
-    /// backend can tell which taken entries that report does not yet cover.
+    /// The sequence number this split child took from its parent (every split
+    /// child has one, whether or not the report had a grid left for it: it
+    /// takes a pane in the view either way). The view sends the highest it has
+    /// laid out back with its next report (`set_split_child_grids`), so the
+    /// backend can tell which children that report does not yet count.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_grid_seq: Option<u64>,
 }
@@ -905,22 +906,21 @@ struct OrchestratedRecord {
     cols: u16,
     /// The grids of the panes that would show this session's next split
     /// children, in spawn order, as the view last reported them
-    /// (`set_split_child_grids`). Each split child spawned takes the first, so
-    /// children spawned back to back, before the view has laid the first one
-    /// out, each start at their own pane's grid. Empty: the view would not split
-    /// (cramped, full, hidden), has said nothing, or the list is spent, and a
-    /// child starts at this session's own grid.
-    split_child_grids: VecDeque<(u16, u16)>,
-    /// Bumped by every report, so a grid given back after a failed spawn is
-    /// dropped when the view has reported since it was taken.
-    split_child_grids_gen: u64,
-    /// The last sequence number given to a taken split-grid entry.
+    /// (`set_split_child_grids`). That layout does not hold the children in
+    /// `split_grid_unseen`, so a split child spawned takes the entry after
+    /// them: children spawned back to back, before the view has laid the first
+    /// one out, each start at their own pane's grid. Empty: the view would not
+    /// split (cramped, full, hidden) or has said nothing; a child past the end
+    /// starts at this session's own grid.
+    split_child_grids: Vec<(u16, u16)>,
+    /// The last sequence number given to a split child.
     split_grid_seq: u64,
-    /// Entries taken whose child the view has not yet reported laying out, with
-    /// when each was taken: a report computed before that child's event does
-    /// not cover it, so the entries it holds for the next children start one
-    /// pane too early (`set_split_child_grids`).
-    split_grid_unseen: Vec<(u64, Instant)>,
+    /// Every split child this session has spawned that the latest report does
+    /// not count: in flight, or announced and not yet laid out by the view. A
+    /// child takes the report's entry at this list's length, whether or not the
+    /// report has one, so a failed spawn (which leaves the list) hands its
+    /// place to the next child without any grid being put back.
+    split_grid_unseen: Vec<SplitGridUnseen>,
     ended: bool,
     exit_code: Option<i32>,
     observed_bytes: u64,
@@ -1254,8 +1254,7 @@ impl OrchestrationRegistry {
                 needs_transcript_refresh: false,
                 rows: size.rows,
                 cols: size.cols,
-                split_child_grids: VecDeque::new(),
-                split_child_grids_gen: 0,
+                split_child_grids: Vec::new(),
                 split_grid_seq: 0,
                 split_grid_unseen: Vec::new(),
                 ended: false,
@@ -1411,8 +1410,7 @@ impl OrchestrationRegistry {
                     needs_transcript_refresh: false,
                     rows: size.rows,
                     cols: size.cols,
-                    split_child_grids: VecDeque::new(),
-                    split_child_grids_gen: 0,
+                    split_child_grids: Vec::new(),
                     split_grid_seq: 0,
                     split_grid_unseen: Vec::new(),
                     ended: snap.telemetry.ended,
@@ -1506,11 +1504,11 @@ impl OrchestrationRegistry {
     ///
     /// `seen_seq` is the highest `split_grid_seq` the view has laid out for
     /// this session (0: none). The report was computed from a layout holding
-    /// the children up to it, so an entry taken for a later child, whose event
-    /// the view has not handled yet, is a pane the report counts as free: that
-    /// many entries are dropped from the front of the list. One taken longer
-    /// ago than `SPLIT_GRID_UNSEEN_TTL` is not counted (its event is lost, or
-    /// the view reloaded and starts counting again).
+    /// the children up to it, so a split child after it, whose event the view
+    /// has not handled yet, is a pane the report counts as free: the next child
+    /// takes the entry after that many (`child_spawn_grid`). One announced
+    /// longer ago than `SPLIT_GRID_UNSEEN_TTL` is not counted (its event is
+    /// lost, or the view reloaded and starts counting again).
     pub(crate) fn set_split_child_grids(
         &self,
         session_id: &str,
@@ -1521,13 +1519,10 @@ impl OrchestrationRegistry {
         let Some(record) = inner.sessions.get_mut(session_id) else {
             return false;
         };
-        record.split_child_grids_gen = record.split_child_grids_gen.wrapping_add(1);
-        record
-            .split_grid_unseen
-            .retain(|(seq, taken_at)| *seq > seen_seq && taken_at.elapsed() < SPLIT_GRID_UNSEEN_TTL);
+        record.split_grid_unseen.retain(|unseen| unseen.seq > seen_seq);
+        record.prune_split_grid_unseen();
         record.split_child_grids = grids
             .iter()
-            .skip(record.split_grid_unseen.len())
             .take(MAX_SPLIT_CHILD_HINTS)
             .map(|&(rows, cols)| {
                 let size = bounded_pty_size(rows, cols);
@@ -1537,19 +1532,34 @@ impl OrchestrationRegistry {
         true
     }
 
-    /// Puts back a grid `child_spawn_grid` took for a child that never reached
-    /// the view, so the next child is not sized from the one after it. A report
-    /// since the grid was taken (`generation` moved on) already accounts for
-    /// the slot, so the stale grid is dropped, not put ahead of the new list.
-    fn restore_split_child_grid(&self, session_id: &str, claim: &SplitGridClaim<'_>) {
+    /// Takes a place for a split child of `session_id`: the entry of the
+    /// latest report after the children it does not count, if it has one.
+    fn take_split_child_slot(&self, session_id: &str) -> Option<(u64, Option<(u16, u16)>)> {
+        let mut inner = self.lock();
+        let record = inner.sessions.get_mut(session_id)?;
+        record.prune_split_grid_unseen();
+        let grid = record.split_child_grids.get(record.split_grid_unseen.len()).copied();
+        record.split_grid_seq += 1;
+        let seq = record.split_grid_seq;
+        record.split_grid_unseen.push(SplitGridUnseen { seq, announced_at: None });
+        record.prune_split_grid_unseen();
+        Some((seq, grid))
+    }
+
+    /// The view is about to be told of the child that took `seq`.
+    fn announce_split_child(&self, session_id: &str, seq: u64) {
         if let Some(record) = self.lock().sessions.get_mut(session_id) {
-            // The child will never be announced, so no report is waiting on it.
-            record.split_grid_unseen.retain(|(seq, _)| *seq != claim.seq);
-            if record.split_child_grids_gen == claim.generation
-                && record.split_child_grids.len() < MAX_SPLIT_CHILD_HINTS
-            {
-                record.split_child_grids.push_front(claim.grid);
+            if let Some(unseen) = record.split_grid_unseen.iter_mut().find(|unseen| unseen.seq == seq) {
+                unseen.announced_at = Some(Instant::now());
             }
+        }
+    }
+
+    /// A child that never reached the view is not laid out, so no report is
+    /// waiting on it: its place goes to the next child.
+    fn forget_split_child(&self, session_id: &str, seq: u64) {
+        if let Some(record) = self.lock().sessions.get_mut(session_id) {
+            record.split_grid_unseen.retain(|unseen| unseen.seq != seq);
         }
     }
 
@@ -3617,9 +3627,32 @@ struct SpawnResult {
 /// How many split children's grids a session keeps at once (`set_split_child_grids`).
 const MAX_SPLIT_CHILD_HINTS: usize = 4;
 
-/// How long a taken split-grid entry waits for its child to be reported laid out
+/// How long an announced split child waits for the view to report it laid out
 /// before reports stop counting it (the event is in flight for milliseconds).
+/// A child still spawning is counted for as long as it takes.
 const SPLIT_GRID_UNSEEN_TTL: Duration = Duration::from_secs(5);
+
+/// How many split children a session counts as not laid out at once; the
+/// oldest are forgotten past it.
+const MAX_SPLIT_GRID_UNSEEN: usize = 64;
+
+/// A split child the latest report does not count (`SessionRecord::split_grid_unseen`).
+struct SplitGridUnseen {
+    seq: u64,
+    /// When the view was told of the child; `None` while it is still spawning.
+    announced_at: Option<Instant>,
+}
+
+impl OrchestratedRecord {
+    /// Drops the entries nothing is waiting for any more, and the oldest past
+    /// `MAX_SPLIT_GRID_UNSEEN`.
+    fn prune_split_grid_unseen(&mut self) {
+        self.split_grid_unseen
+            .retain(|unseen| unseen.announced_at.is_none_or(|at| at.elapsed() < SPLIT_GRID_UNSEEN_TTL));
+        let excess = self.split_grid_unseen.len().saturating_sub(MAX_SPLIT_GRID_UNSEEN);
+        self.split_grid_unseen.drain(..excess);
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -3628,15 +3661,15 @@ thread_local! {
     pub(crate) static FAIL_BEFORE_ANNOUNCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// A split-grid entry taken for a child that is not yet in the view. It goes
-/// back to its session's list when dropped unspent (a spawn that failed, or a
-/// failure after it that left the child unannounced), so the view's layout and
-/// the list stay in step; `spend` is called once the view is told of the child.
+/// A place in the view's layout for a split child that is not yet in the view,
+/// and the grid the report named for it, if it had one. The place is given up
+/// when the claim is dropped unspent (a spawn that failed, or a failure after
+/// it that left the child unannounced), so the view's layout and the count
+/// stay in step; `spend` is called once the view is told of the child.
 struct SplitGridClaim<'a> {
     state: &'a TerminalSessions,
     session_id: String,
-    grid: (u16, u16),
-    generation: u64,
+    grid: Option<(u16, u16)>,
     seq: u64,
     spent: bool,
 }
@@ -3644,15 +3677,14 @@ struct SplitGridClaim<'a> {
 impl SplitGridClaim<'_> {
     fn spend(&mut self) {
         self.spent = true;
+        self.state.orchestration.announce_split_child(&self.session_id, self.seq);
     }
 }
 
 impl Drop for SplitGridClaim<'_> {
     fn drop(&mut self) {
         if !self.spent {
-            self.state
-                .orchestration
-                .restore_split_child_grid(&self.session_id, self);
+            self.state.orchestration.forget_split_child(&self.session_id, self.seq);
         }
     }
 }
@@ -3663,8 +3695,9 @@ impl Drop for SplitGridClaim<'_> {
 /// that entry (so the next split child starts at the next pane's grid, and one
 /// the report no longer covers starts at its parent's, not at a pane that is
 /// already taken); every other child starts at the size its calling session's
-/// pane has now, the same panel at the same size. The entry comes back as a
-/// claim that returns it to the list unless spent (see `SplitGridClaim`).
+/// pane has now, the same panel at the same size. Every split child gets a
+/// claim, with an entry or not: it takes a pane in the view either way. The
+/// claim gives its place up unless spent (see `SplitGridClaim`).
 /// Spawning at a fixed default and letting the adopting view resize it sent the
 /// child a `SIGWINCH` and a full repaint of its screen on every adoption.
 fn child_spawn_grid<'a>(
@@ -3675,33 +3708,32 @@ fn child_spawn_grid<'a>(
     cols: Option<u16>,
 ) -> ((u16, u16), Option<SplitGridClaim<'a>>) {
     let (parent, taken) = match caller {
-        CallerIdentity::Session { id, .. } => state
-            .orchestration
-            .lock()
-            .sessions
-            .get_mut(id)
-            .map_or((None, None), |rec| {
-                let taken = if split {
-                    rec.split_child_grids.pop_front().map(|grid| {
-                        rec.split_grid_seq += 1;
-                        rec.split_grid_unseen.push((rec.split_grid_seq, Instant::now()));
-                        SplitGridClaim {
-                            state,
-                            session_id: id.clone(),
-                            grid,
-                            generation: rec.split_child_grids_gen,
-                            seq: rec.split_grid_seq,
-                            spent: false,
-                        }
+        CallerIdentity::Session { id, .. } => {
+            let taken = if split {
+                state
+                    .orchestration
+                    .take_split_child_slot(id)
+                    .map(|(seq, grid)| SplitGridClaim {
+                        state,
+                        session_id: id.clone(),
+                        grid,
+                        seq,
+                        spent: false,
                     })
-                } else {
-                    None
-                };
-                (Some((rec.rows, rec.cols)), taken)
-            }),
+            } else {
+                None
+            };
+            let parent = state
+                .orchestration
+                .lock()
+                .sessions
+                .get(id)
+                .map(|rec| (rec.rows, rec.cols));
+            (parent, taken)
+        }
         CallerIdentity::External(_) => (None, None),
     };
-    let from = taken.as_ref().map(|claim| claim.grid).or(parent);
+    let from = taken.as_ref().and_then(|claim| claim.grid).or(parent);
     (
         (
             rows.or(from.map(|(r, _)| r)).unwrap_or(DEFAULT_CHILD_ROWS),
@@ -5880,7 +5912,7 @@ pub(crate) mod tests {
         cols: Option<u16>,
     ) -> ((u16, u16), Option<(u16, u16)>) {
         let (grid, claim) = child_spawn_grid(state, caller, split, rows, cols);
-        (grid, claim.map(|mut claim| {
+        (grid, claim.and_then(|mut claim| {
             claim.spend();
             claim.grid
         }))
@@ -5950,12 +5982,13 @@ pub(crate) mod tests {
         assert_eq!(count, MAX_SPLIT_CHILD_HINTS);
     }
 
-    /// An entry whose child never reached the view goes back to the front of
-    /// the list when its claim is dropped unspent (a failed spawn, or a failure
-    /// before the child is announced); a spent one stays taken; and one the
-    /// view has reported past since is not put ahead of the newer list.
+    /// A child that never reached the view gives its place up when its claim is
+    /// dropped unspent (a failed spawn, or a failure before the child is
+    /// announced), so the next child takes the entry the failed one had; a
+    /// spent one keeps its place until the view reports it laid out; and a
+    /// report that has counted the child leaves nothing to give back.
     #[test]
-    fn an_unspent_claim_gives_its_entry_back_unless_the_view_reported_since() {
+    fn an_unspent_claim_gives_its_place_back_and_a_spent_one_keeps_it() {
         let state = TerminalSessions::default();
         let dir = tempfile::tempdir().unwrap();
         let parent = "term-93004-1";
@@ -5977,7 +6010,7 @@ pub(crate) mod tests {
             "the child that did not start gave its entry back at the front, ahead of the next"
         );
         assert_eq!(spent_grid(&state, &caller, true, None, None).0, (18, 38));
-        // A report after the take replaces the list; the stale entry is not put ahead of it.
+        // A report after the take replaces the list.
         assert!(report(&[(10, 10), (11, 11)]));
         let (_, claim) = child_spawn_grid(&state, &caller, true, None, None);
         // The view reports past the taken slot (it has laid that child out), so
@@ -6033,6 +6066,140 @@ pub(crate) mod tests {
         // Everything taken is acknowledged by now, so a report drops nothing.
         assert!(state.orchestration.set_split_child_grids(parent, &[(10, 10)], 4));
         assert_eq!(take().0, (10, 10));
+    }
+
+    /// A split-child take as a successful spawn sees it: the grid and the
+    /// sequence number the child announces (spent, so it is not given back).
+    fn take_split(state: &TerminalSessions, caller: &CallerIdentity) -> ((u16, u16), u64) {
+        let (grid, claim) = child_spawn_grid(state, caller, true, None, None);
+        let seq = claim.map_or(0, |mut claim| {
+            claim.spend();
+            claim.seq
+        });
+        (grid, seq)
+    }
+
+    fn split_parent(state: &TerminalSessions, name: &str) -> (CallerIdentity, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        state.orchestration.register_test_parent(name, dir.path());
+        state.orchestration.resize(name, 36, 120);
+        (
+            CallerIdentity::Session {
+                id: name.into(),
+                posture: crate::isolation::policy::IsolationPosture::Native,
+            },
+            dir,
+        )
+    }
+
+    /// A report that lands while a spawn is still in flight counts that child
+    /// as not laid out (the view cannot know its seq yet). If the spawn then
+    /// fails, the child is never laid out, so the report's first entry is the
+    /// pane the next child takes, not the second: the slot is not lost.
+    #[test]
+    fn a_report_during_an_in_flight_spawn_that_then_fails_does_not_lose_its_slot() {
+        let state = TerminalSessions::default();
+        let parent = "term-93010-1";
+        let (caller, _dir) = split_parent(&state, parent);
+        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        assert!(set(&[(10, 10), (11, 11), (12, 12)], 0));
+        let (grid, claim) = child_spawn_grid(&state, &caller, true, None, None);
+        assert_eq!(grid, (10, 10));
+        let seq = claim.as_ref().expect("a claim").seq;
+        // Computed before the in-flight child existed, so the view cannot have seen `seq`.
+        assert!(set(&[(20, 20), (21, 21), (22, 22)], seq - 1));
+        drop(claim);
+        assert_eq!(take_split(&state, &caller).0, (20, 20), "the child that failed laid nothing out");
+        assert_eq!(take_split(&state, &caller).0, (21, 21));
+    }
+
+    /// The report holds at most three grids, but the view splits more
+    /// children than that. A child past the list still takes a place in the
+    /// view's layout, so the report that counts the ones before it must also
+    /// count it: the child after it starts at its own pane, not the one before.
+    #[test]
+    fn a_child_past_the_reported_list_is_counted_by_the_next_report() {
+        let state = TerminalSessions::default();
+        let parent = "term-93011-1";
+        let (caller, _dir) = split_parent(&state, parent);
+        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        assert!(set(&[(36, 58), (36, 38), (18, 38)], 0));
+        let seqs: Vec<u64> = (0..3).map(|_| take_split(&state, &caller).1).collect();
+        let (fourth, fourth_seq) = take_split(&state, &caller);
+        assert_eq!(fourth, (36, 120), "the list is spent: the parent's grid");
+        assert!(fourth_seq > seqs[2], "a child past the list still has a sequence number to announce");
+        // The view has laid out three children, not the fourth.
+        assert!(set(&[(12, 38), (9, 38), (7, 38)], seqs[2]));
+        assert_eq!(take_split(&state, &caller).0, (9, 38), "the fifth child starts at the fifth pane");
+    }
+
+    /// A taken entry whose spawn failed is dropped from what reports count,
+    /// even when the report that follows it was computed before the spawn.
+    #[test]
+    fn a_failed_spawn_is_not_counted_by_a_later_report() {
+        let state = TerminalSessions::default();
+        let parent = "term-93012-1";
+        let (caller, _dir) = split_parent(&state, parent);
+        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        assert!(set(&[(10, 10), (11, 11)], 0));
+        drop(child_spawn_grid(&state, &caller, true, None, None).1);
+        assert!(set(&[(20, 20), (21, 21)], 0));
+        assert_eq!(take_split(&state, &caller).0, (20, 20));
+    }
+
+    /// A child whose event the view never reports laid out (the event was lost,
+    /// or the view reloaded and counts from zero again) stops being counted
+    /// after `SPLIT_GRID_UNSEEN_TTL`, or every later report would skip a pane
+    /// for it for good. One still spawning is never aged out.
+    #[test]
+    fn an_announced_child_the_view_never_reports_is_counted_only_for_the_ttl() {
+        let state = TerminalSessions::default();
+        let parent = "term-93013-1";
+        let (caller, _dir) = split_parent(&state, parent);
+        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let grids = [(20, 20), (21, 21)];
+        assert!(set(&grids, 0));
+        assert_eq!(take_split(&state, &caller).0, (20, 20));
+        let in_flight = child_spawn_grid(&state, &caller, true, None, None);
+        assert_eq!(in_flight.0, (21, 21));
+        assert!(set(&grids, 0));
+        assert_eq!(
+            spent_grid(&state, &caller, true, None, None).1,
+            None,
+            "inside the TTL both children are counted: the list has nothing left"
+        );
+        let old = Instant::now()
+            .checked_sub(SPLIT_GRID_UNSEEN_TTL + Duration::from_secs(1))
+            .expect("the clock has run for longer than the TTL");
+        for unseen in &mut state.orchestration.lock().sessions.get_mut(parent).unwrap().split_grid_unseen {
+            if unseen.announced_at.is_some() {
+                unseen.announced_at = Some(old);
+            }
+        }
+        assert!(set(&grids, 0));
+        assert_eq!(
+            take_split(&state, &caller).0,
+            (21, 21),
+            "the announced children are no longer counted; the one still spawning is"
+        );
+        drop(in_flight);
+    }
+
+    /// What a session counts as not laid out is bounded; the oldest go first.
+    #[test]
+    fn the_children_a_session_counts_as_not_laid_out_are_bounded() {
+        let state = TerminalSessions::default();
+        let parent = "term-93014-1";
+        let (caller, _dir) = split_parent(&state, parent);
+        let held: Vec<_> = (0..MAX_SPLIT_GRID_UNSEEN + 10)
+            .map(|_| child_spawn_grid(&state, &caller, true, None, None).1)
+            .collect();
+        let inner = state.orchestration.lock();
+        let unseen = &inner.sessions.get(parent).unwrap().split_grid_unseen;
+        assert_eq!(unseen.len(), MAX_SPLIT_GRID_UNSEEN);
+        assert_eq!(unseen[0].seq, 11, "the ten oldest were forgotten");
+        drop(inner);
+        drop(held);
     }
 
     #[test]

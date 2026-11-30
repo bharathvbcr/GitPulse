@@ -303,3 +303,49 @@ fn a_spawn_that_fails_gives_its_grid_entry_back_to_the_next_child() {
         "the child after the refused spawn starts at the entry the refused one gave back: {text:?}"
     );
 }
+
+/// What the view lays children out from is the `terminal-child-spawned` event,
+/// and it tells the backend how far it got with the `split_grid_seq` that event
+/// carries. A split child announces one whether or not the report had an entry
+/// left for it (a child past the list still takes a pane in the view's
+/// layout), and the field is on the wire under that name; a non-split child
+/// announces none.
+#[test]
+fn every_split_child_announces_its_sequence_number_on_the_wire() {
+    let dir = tempfile::tempdir().unwrap();
+    init_test_repo(dir.path());
+    let repo = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let state = TerminalSessions::default();
+    let ui = crate::terminal::orchestrate::tests::TestUiSink::default();
+    let parent = "term-93007-1";
+    let token = state
+        .orchestration
+        .register_test_parent(parent, std::path::Path::new(&repo));
+    state.orchestration.resize(parent, 36, 120);
+    assert!(state.orchestration.set_split_child_grids(parent, &[(36, 58)], 0));
+    let mut children = Vec::new();
+    for split in [true, true, false] {
+        let spawned = execute(&state, &ui, spawn_call(&repo, parent, &token, (None, None), split))
+            .expect("the parent spawns a child");
+        children.push(spawned["child_session_id"].as_str().unwrap().to_string());
+    }
+    let payloads = ui.spawned.lock().unwrap().clone();
+    let seqs: Vec<Option<u64>> = payloads.iter().map(|p| p.split_grid_seq).collect();
+    assert_eq!(
+        seqs,
+        [Some(1), Some(2), None],
+        "the second split child took no entry and still has a place in the layout"
+    );
+    let wire = serde_json::to_value(&payloads[0]).unwrap();
+    assert_eq!(wire["split_grid_seq"], 1, "the field the view reads: {wire}");
+    assert!(
+        serde_json::to_value(&payloads[2]).unwrap().get("split_grid_seq").is_none(),
+        "a non-split child carries no sequence"
+    );
+    for child in children {
+        let _ = kill_session(&state, &child, KillOrigin::Unspecified);
+    }
+}

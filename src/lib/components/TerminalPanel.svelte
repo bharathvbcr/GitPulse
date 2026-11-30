@@ -3161,7 +3161,7 @@
 
   function handleChildSpawned(payload: TerminalChildSpawnedPayload) {
     if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
-    // The backend has spent one of the parent's reported grids on this child: whatever the parent's list now says,
+    // The backend has given this child a place in the parent's reported list: whatever the parent's list now says,
     // it is sent again, even when it reads the same as the one before.
     reportedSplitGrids.delete(payload.parent_session_id);
     refusedSplitGrids.delete(payload.parent_session_id);

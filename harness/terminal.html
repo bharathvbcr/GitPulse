@@ -64,18 +64,30 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const resizeLog = [];
       /** The grid each session last reported for its next split child (`cmd_terminal_set_split_child_grid`); a cleared one is absent. */
       const splitHints = new Map();
-      /** The whole ordered list each session reported (`grids`); the backend gives each split child spawned the first. */
+      /** The whole ordered list each session reported (`grids`), at most 4. */
       const splitHintLists = new Map();
+      /** The split children the backend has spawned that the latest report does not count (sequence numbers), and the last sequence given, per parent: the backend's model (`set_split_child_grids`). */
+      const splitUnseen = new Map();
+      const splitSeqs = new Map();
       /** Sessions whose next reports the backend refuses as unknown (`false`), by how many: the registry has not adopted them yet. */
       const splitHintRefusals = new Map();
       /** Every `cmd_terminal_set_split_child_grid`: what was sent and what the backend answered. */
       const splitHintCalls = [];
-      /** What the backend does when it spawns a split child: starts it at the first grid reported for this session, which it then spends. */
+      /** The grid the next split child of a session would start at: the report's entry after the children it does not count. */
+      const nextSplitHint = (sessionId) => splitHintLists.get(sessionId)?.[(splitUnseen.get(sessionId) ?? []).length] ?? null;
+      /**
+       * What the backend does when it spawns a split child: it starts at the report's entry after the children the
+       * report does not count (none: the parent's grid), and takes the next sequence number, which it announces
+       * and the view sends back as `seenSeq`. The 5 s expiry of an announced child is not modelled.
+       */
       const takeSplitHint = (sessionId) => {
-        const list = splitHintLists.get(sessionId);
-        const grid = list?.shift() ?? null;
-        if (list?.length) splitHints.set(sessionId, list[0]); else splitHints.delete(sessionId);
-        return grid;
+        const grid = nextSplitHint(sessionId);
+        const seq = (splitSeqs.get(sessionId) ?? 0) + 1;
+        splitSeqs.set(sessionId, seq);
+        splitUnseen.set(sessionId, [...(splitUnseen.get(sessionId) ?? []), seq]);
+        const next = nextSplitHint(sessionId);
+        if (next) splitHints.set(sessionId, next); else splitHints.delete(sessionId);
+        return { grid, seq };
       };
       /**
        * The size each "warm-" fixture session's PTY has, as the host would. The
@@ -206,8 +218,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, seenSeq: args.seenSeq ?? null, known, t: performance.now() });
             if (refused > 0) { splitHintRefusals.set(args.sessionId, refused - 1); return false; }
             const list = Array.isArray(args.grids) ? args.grids : args.grid ? [args.grid] : [];
-            if (list.length) { splitHintLists.set(args.sessionId, list.map((g) => ({ ...g }))); splitHints.set(args.sessionId, list[0]); }
-            else { splitHintLists.delete(args.sessionId); splitHints.delete(args.sessionId); }
+            splitUnseen.set(args.sessionId, (splitUnseen.get(args.sessionId) ?? []).filter((seq) => seq > (args.seenSeq ?? 0)));
+            if (list.length) splitHintLists.set(args.sessionId, list.slice(0, 4).map((g) => ({ ...g }))); else splitHintLists.delete(args.sessionId);
+            const next = nextSplitHint(args.sessionId);
+            if (next) splitHints.set(args.sessionId, next); else splitHints.delete(args.sessionId);
             return known;
           }
           case "cmd_terminal_kill": sessions.delete(args.sessionId); report.killed++; (report.killOrigins ??= []).push({ sessionId: args.sessionId, origin: args.origin ?? null }); showReport(); return null;
@@ -4188,13 +4202,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           /** The backend spawns a split child at the first grid reported for its parent, else at the parent's. */
           const spawnChild = (n) => {
             const child = `warm-adopt-child-${n}`;
-            const hint = takeSplitHint(PARENT);
+            const { grid: hint, seq } = takeSplitHint(PARENT);
             livePty.set(child, hint ?? livePty.get(PARENT) ?? livePtyDefault);
             sessions.set(child, REPO);
             const before = { resizes: resizeLog.length, nudges: attachNudges.length, calls: warmResizeCalls.length };
-            return { n, child, hint, before };
+            return { n, child, hint, seq, before };
           };
-          const announce = ({ n, child }) => emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true, split_grid_seq: n });
+          const announce = ({ n, child, seq }) => emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true, split_grid_seq: seq });
           /** The oracle: the grid the real pane's terminal was fitted to once adopted (`cmd_terminal_attach`), against what was predicted before the child existed. */
           const checkAdopted = ({ n, child, hint, before }) => {
             const told = () => resizeLog.slice(before.resizes).filter((row) => row.id === child);
