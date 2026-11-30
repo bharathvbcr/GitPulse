@@ -59,6 +59,9 @@ pub mod prompts;
 pub mod resources;
 #[cfg(test)]
 mod tool_alias_tests;
+// Unix-only: its fixtures are `git init`s and it runs the tools in-process.
+#[cfg(all(test, unix))]
+mod trust_sweep_tests;
 #[cfg(test)]
 mod turn_checkpoints_tool_tests;
 pub mod uri;

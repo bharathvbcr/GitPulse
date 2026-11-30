@@ -62,6 +62,10 @@ pub mod markdown;
 #[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
+// Declarative mods are a desktop customization surface: the watcher emits to the
+// Tauri webview, and every caller is the desktop shell. Headless builds have no
+// Tauri in the graph (spec 004 T-25).
+#[cfg(feature = "gui")]
 pub mod mods;
 #[cfg(feature = "gui")]
 pub mod native_rendering;
@@ -69,6 +73,10 @@ pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+// Linux only: the group-of-one rule it exercises is applied there only, and it
+// reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
+#[cfg(all(test, unix))]
+mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;

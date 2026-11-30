@@ -266,6 +266,9 @@ export function buildContainerScript(opts, display) {
       return [
         "set -euo pipefail",
         ensureDist,
+        // The private-group live test cannot run as root (the image's default user),
+        // so it is required only where it can: a non-root user must exercise it.
+        'if [ "$(id -u)" != 0 ]; then export WAYLODE_REQUIRE_PRIVATE_GROUP_TEST=1; fi',
         `with-display ${display} cargo nextest run --manifest-path src-tauri/Cargo.toml --locked --profile ci --no-fail-fast ${extra.join(" ")}`.trim(),
       ].join("\n");
     }

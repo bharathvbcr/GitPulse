@@ -254,13 +254,22 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --manifest-path src-tauri/Cargo.toml --locked --all-targets -- -D warnings
 
-      # The headless binaries (waylode-hook, waylode-mcp, wayloded) build with no
-      # Tauri in the graph (spec 004 T-25). The stand-ins that make that possible
-      # (desktop_headless.rs, workbench/*_headless.rs) are compiled only here, so
-      # without this step they drift from the real modules unnoticed.
+      # The headless binaries (waylode-hook, waylode-mcp, wayloded, waylode-ptyd)
+      # build with no Tauri in the graph (spec 004 T-25). The stand-ins that make
+      # that possible (desktop_headless.rs, workbench/*_headless.rs) are compiled
+      # only here, so without this step they drift from the real modules unnoticed.
       - name: Headless Build Check
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: bun run check:headless
+
+      # check:headless only compiles. This runs the headless build's own tests
+      # (trust_cli_process, whose `headless_build` module is cfg(not(gui)) and so
+      # is compiled by no default-feature run: `waylode-mcp trust` and the refusal
+      # that names it) and fails if none of them executed, so a cfg flip cannot
+      # turn it into an empty pass.
+      - name: Headless Tests
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: bun run check:headless-tests
 
       # crates/waylode-worktree is its own workspace with its own Cargo.lock and
       # its own target dir (crates/waylode-worktree/target), so it never contends
