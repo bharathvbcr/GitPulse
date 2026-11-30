@@ -1,6 +1,6 @@
 # Feature: 004 - Remote Agents From The Dock & Session Posture
 
-> **Status (2026-11-28)**: Specified. Only T-25, T-26, T-49, T-52, T-53, T-56 and T-57 are on `main` (via 5fbfccf65); the rest has not shipped.
+> **Status (2026-11-30)**: Partly shipped. 17 of 58 tasks are on `main`, each ticked in `tasks.md` with its commit: the Phase 0 posture work (T-01, T-02, T-03, T-04, T-05, T-06), T-21 (gate proxy crate), T-25 and T-26 (headless split, rustls), T-30 and T-36 (reconcile pin, kickoff carries no placement), T-41 (OSC 7501 labelling), and the trust work T-49, T-52, T-53, T-56 and T-57. The SSH runner (`src-tauri/src/runner/*`), the dock "Run on…" flow, remote tasks, the Mac sign-in and the remote gate relay are not on `main`.
 >
 > - **Sources:** two read-only audits (first pass, then a second deeper pass), Opus spot-checks against source, and the Fable advisor's final rulings.
 > - **Canonical owner:** **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).

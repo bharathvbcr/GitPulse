@@ -257,12 +257,32 @@ describe("specification 004", () => {
     expect(research).toMatch(/only the desktop grants trust\.[^\n]*superseded by `\[T-49\]`/);
   });
 
-  it("spec.md status line says which tasks are on main instead of 'Nothing here has shipped'", () => {
+  // The audited set (2026-11-30, every T-01..T-58 checked against main). Ticking another
+  // task means adding it here with the evidence, so a tick cannot slip in unaudited.
+  const onMain = [
+    "T-01", "T-02", "T-03", "T-04", "T-05", "T-06", "T-21", "T-25", "T-26", "T-30", "T-36", "T-41",
+    "T-49", "T-52", "T-53", "T-56", "T-57",
+  ];
+
+  it("exactly the audited tasks are ticked, each with a sha and no lane-branch wording", () => {
+    const ticked = tasks.split("\n").flatMap((l) => l.match(/^- \[x\] \[(T-\d+)\]/)?.[1] ?? []);
+    expect(ticked.sort()).toEqual([...onMain].sort());
+    for (const id of onMain) {
+      expect(line(id), id).toMatch(/^- \[x\] \[T-\d+\] \[US\d\] \(on `main` via [0-9a-f]{9}\b/);
+      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|\(base:|lane `remote|remote\/p\d/);
+    }
+    // Held, owner-blocked or runner tasks stay open: the runner source is absent on main.
+    for (const id of ["T-12", "T-14", "T-22", "T-27", "T-42", "T-54", "T-55", "T-58"]) expect(line(id), id).toMatch(/^- \[ \]/);
+  });
+
+  it("spec.md and the index count what is on main instead of claiming 'Only' a few", () => {
     const spec = raw("specs/004-remote-agents-and-session-posture/spec.md");
     const status = spec.split("\n").find((l) => l.startsWith("> **Status")) ?? "";
-    expect(status).not.toMatch(/Nothing here has shipped/);
-    expect(status).toMatch(/5fbfccf65/);
-    for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) expect(status, id).toContain(id);
+    expect(status).not.toMatch(/Nothing here has shipped|\bOnly\b/);
+    expect(status).toContain(`${onMain.length} of 58`);
+    for (const id of onMain) expect(status, id).toContain(id);
+    const cell = raw("specs/README.md").split("\n").find((l) => l.startsWith("| [004 ")) ?? "";
+    expect(cell).toContain(`${onMain.length} of 58`);
   });
 
   it("spec.md records the owner's 2026-11-29 decisions", () => {
