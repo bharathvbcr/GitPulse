@@ -35,8 +35,13 @@ export interface SessionTransport {
 export interface SessionHooks {
   state(status: "starting" | "running" | "exited" | "error", message?: string): void;
   started(session: TerminalSpawned): void;
-  /** One message of output, whose length is exactly the credit Rust reserved for it. */
-  output(bytes: Uint8Array, id: string): void;
+  /**
+   * One message of output, whose length is exactly the credit Rust reserved for it.
+   * `replay` (passed only when true) marks what a taken-over session already
+   * printed: the ring it kept for this view, delivered as the subscription opens.
+   * It is history, not activity, so it must not mark a tab unread.
+   */
+  output(bytes: Uint8Array, id: string, replay?: boolean): void;
   exit(event: TerminalExitEvent): void;
   reset(): void | Promise<void>;
   warning(message: string): void;
@@ -335,6 +340,8 @@ export function createSessionLifecycle(options: {
           ? TASK_TERMINAL_STARTING
           : "Starting terminal timed out; awaiting native cleanup");
       }, 15000);
+      // Asked before the spawn, which is what takes the pending attach.
+      const takingOver = Boolean(options.adopting?.());
       const spawned = await transport.spawn();
       clearTimeout(watchdog); watchdog = null;
       if (id && id !== spawned.id) throw new Error("Reconnect returned a different terminal. The existing session remains owned.");
@@ -364,6 +371,9 @@ export function createSessionLifecycle(options: {
         } else if (lossNotice) state("error", lossNotice);
       }
       lastLaunch = "started";
+      // What a taken-over session printed before this view arrived is buffered
+      // by the bus and delivered synchronously as the subscription opens.
+      let replaying = takingOver;
       subscription = bus.subscribe(spawned.id, {
         // Dispose must not swallow output. Rust already reserved these bytes,
         // and kill has not stopped the reader yet — dropping the chunk here
@@ -372,7 +382,8 @@ export function createSessionLifecycle(options: {
         // null and a late chunk belongs to a session the reader has finished.
         onOutput(bytes) {
           if (id !== spawned.id) return;
-          hooks.output(bytes, spawned.id);
+          if (replaying) hooks.output(bytes, spawned.id, true);
+          else hooks.output(bytes, spawned.id);
         },
         // A lost chunk is not a dead shell. The notice stays up, and the
         // keyboard stays up, until the process itself exits.
@@ -397,6 +408,7 @@ export function createSessionLifecycle(options: {
           if (!disposed) { hooks.exit(delivered); hooks.state(error ? "error" : "exited", error ?? undefined); }
         },
       });
+      replaying = false;
       // An exit may have been replayed synchronously by subscribe().
       if (!id) { subscription(); subscription = null; }
       else if (!disposed) void resizeLatest();

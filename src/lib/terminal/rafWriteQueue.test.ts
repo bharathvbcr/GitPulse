@@ -482,6 +482,6 @@ describe("the pane's slow lane wiring", () => {
   );
   it("is slow while off screen and flushes when it comes on screen", () => {
     expect(source).toMatch(/slow: \(\) => !onscreen && performance\.now\(\) - startedAt > SLOW_LANE_GRACE_MS,/);
-    expect(source).toMatch(/if \(onscreen\) untrack\(\(\) => rafWrites\.flushSync\(\)\)/);
+    expect(source).toMatch(/if \(onscreen\) untrack\(\(\) => \{[^}]*rafWrites\.flushSync\(\)/);
   });
 });

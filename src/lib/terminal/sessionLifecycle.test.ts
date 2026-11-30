@@ -282,6 +282,42 @@ describe("terminal lifecycle races", () => {
     expect(f.owner.write("should not send")).toBe(false);
     f.owner.dispose(); await flush(); expect(f.transport.kill).not.toHaveBeenCalled();
   });
+  it("marks what a taken-over session printed before this view came as replay, and only that", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    let pending: string | null = "sess-1";
+    const owner = createSessionLifecycle({
+      key: "tab-r", repoPath: "/repo", label: "Shell", registry: createSessionRegistry(), hooks,
+      adopting: () => pending !== null,
+      transport: {
+        spawn: async () => { pending = null; return { id: "native-r", shell: "/bin/sh", cwd: "/repo" }; },
+        write: async () => {}, resize: async () => {}, kill: async () => {}, detach: async () => true,
+      },
+      // The bus holds the ring's bytes and delivers them as the subscription opens.
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; h.onOutput(new TextEncoder().encode("ring")); return () => {}; } },
+    });
+    await owner.start();
+    expect(hooks.output).toHaveBeenCalledTimes(1);
+    expect(hooks.output).toHaveBeenNthCalledWith(1, new TextEncoder().encode("ring"), "native-r", true);
+    handlers!.onOutput(new TextEncoder().encode("fresh"));
+    expect(hooks.output).toHaveBeenNthCalledWith(2, new TextEncoder().encode("fresh"), "native-r");
+    owner.dispose(); await flush();
+  });
+  it("does not call the early output of a new process replay", async () => {
+    let handlers: PtySessionHandlers | null = null;
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn() };
+    const owner = createSessionLifecycle({
+      key: "tab-n", repoPath: "/repo", label: "Shell", registry: createSessionRegistry(), hooks,
+      transport: { spawn: async () => ({ id: "native-n", shell: "/bin/sh", cwd: "/repo" }), write: async () => {}, resize: async () => {}, kill: async () => {}, detach: async () => true },
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe(_id, h) { handlers = h; h.onOutput(new TextEncoder().encode("prompt")); return () => {}; } },
+    });
+    await owner.start();
+    expect(hooks.output).toHaveBeenCalledWith(new TextEncoder().encode("prompt"), "native-n");
+    expect(handlers).not.toBeNull();
+    owner.dispose(); await flush();
+  });
   it("hands the view each message's bytes with the session they belong to", async () => {
     const f = fixture();
     await f.owner.start();

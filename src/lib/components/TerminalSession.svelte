@@ -246,6 +246,7 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
+  import { createRevealPin } from "../terminal/revealPin";
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -328,6 +329,7 @@
     attachSessionId,
     active,
     onscreen = false,
+    warming = false,
     onTitle,
     onChord,
     onStatus = () => {},
@@ -385,6 +387,15 @@
      * failure this whole feature exists to prevent.
      */
     onscreen?: boolean;
+    /**
+     * A restored tab taking its session over before anyone has opened it
+     * (`terminal/prewarm.ts`). It is laid out but not shown, and its first
+     * grid must be the one it will be drawn at: WebGL floors the cell width to
+     * device pixels and the DOM renderer does not, so a tab attached at the DOM
+     * grid and then shown on WebGL is resized, and a full-screen program in it
+     * repaints, on the first frame the reader sees.
+     */
+    warming?: boolean;
     onTitle: (title: string) => void;
     onStatus?: (status: string) => void;
     onActivity?: () => void;
@@ -486,6 +497,9 @@
   let resultCount = $state(0);
   let fontSize = $state(get(interfaceStore).terminalFontSize);
   let scrolledBack = $state(false);
+  /** Whether the view was at the tail when the pane left the screen (a pane never shown has not left it). */
+  let followedTailAtHide = true;
+  const revealPin = createRevealPin();
   let scrollFeel: ScrollFeel | null = null;
   /** What the pointer is currently over, shown in the footer so the target is
    * readable before the click rather than only after it. */
@@ -965,6 +979,9 @@
     });
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
+      // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
+      // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
+      if (revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
       const shape = describeTerminalControl(data);
@@ -1129,7 +1146,8 @@
       return true;
     });
     created.onResize(({ cols, rows }) => {
-      lifecycle?.resize(rows, cols, fitCause);
+      container?.setAttribute("data-grid", `${cols}x${rows}`);
+      if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause);
     });
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
@@ -1210,7 +1228,11 @@
    * shows current output rather than up to one slow interval behind.
    */
   $effect(() => {
-    if (onscreen) untrack(() => rafWrites.flushSync());
+    if (onscreen) untrack(() => {
+      revealPin.arm(followedTailAtHide);
+      rafWrites.flushSync();
+    });
+    else untrack(() => { followedTailAtHide = !scrolledBack; });
   });
 
   /**
@@ -1268,6 +1290,8 @@
    */
   /** Why the fit that is running asked for a resize; read by the emulator's `onResize`. */
   let fitCause: ResizeCause = "unknown";
+  /** The emulator is being fitted to the grid its PTY is about to start at: no PTY exists to tell, and the start is told it. */
+  let startingAtGrid = false;
   function fitNow(cause: ResizeCause = "unknown") {
     if (disposed || !fitAddon || !term) return;
     fitCause = cause;
@@ -1476,6 +1500,14 @@
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
+          // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
+          // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
+          // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
+          if (term && hasRenderedBox(container) && (term.cols !== cols || term.rows !== rows)) {
+            startingAtGrid = true;
+            try { fitNow("spawn"); } finally { startingAtGrid = false; }
+          }
           const cfg = launcherConfig(launcher);
           // Once: a later restart of this tab starts a fresh process the
           // ordinary way, because the session it took over has ended.
@@ -1629,7 +1661,7 @@
           // search box. The shell can wait for focus; their word cannot.
           if (active && !isEditingElsewhere(document.activeElement, container)) reveal();
         },
-        output(bytes, sessionId) {
+        output(bytes, sessionId, replay) {
           const decision = planTerminalOutput(credit, bytes, sessionId, {
             terminal: term !== null && !disposed,
             disposed,
@@ -1653,8 +1685,11 @@
               outputTextDecoder,
             );
             if (readyUrl) devServerUrl = readyUrl;
-            sessionActivity.output(sessionId);
-            if (!active) onActivity();
+            // What a taken-over session printed before this view arrived is history.
+            if (!replay) {
+              sessionActivity.output(sessionId);
+              if (!active) onActivity();
+            }
           }
         },
         exit(event) {
@@ -2062,6 +2097,27 @@
     return nativeSessionId || null;
   }
 
+  let repinning = false;
+  /**
+   * Puts the view back at the tail, once per frame until it takes or the pin's
+   * window ends. The first frames after a show can still hold the viewport's
+   * stale position, which makes a single `scrollToBottom` a no-op; and not from
+   * inside the scroll event that asked, which the viewport is still handling.
+   */
+  function repinToTail(t: XTerm) {
+    if (repinning) return;
+    repinning = true;
+    const step = () => {
+      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { repinning = false; return; }
+      const glide = t.options.smoothScrollDuration;
+      if (glide) t.options.smoothScrollDuration = 0;
+      // A real scroll first: xterm sizes its scroll area on scroll events, and the size it holds may stop short of the tail.
+      try { t.scrollLines(-1); t.scrollToBottom(); } finally { if (glide) t.options.smoothScrollDuration = glide; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
   /** Called by the panel when this tab becomes visible again. */
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
@@ -2125,6 +2181,9 @@
       resultIndex = -1;
       return;
     }
+    // A find moves the view on purpose, from the find bar or the re-run when the tab comes back, both
+    // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
+    revealPin.gesture();
     const options = {
       caseSensitive, incremental,
       decorations: {
@@ -2201,6 +2260,7 @@
       if (targetLine !== null) {
         event.preventDefault();
         event.stopPropagation();
+        revealPin.gesture();
         term.scrollToLine(targetLine);
         return true;
       }
@@ -2237,6 +2297,9 @@
     term?.scrollToBottom();
     term?.focus();
   }
+
+  /** What the reader does to move or use the view: after one of these a scroll is theirs (`revealPin.ts`). */
+  const READER_GESTURES = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
 
   const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
 
@@ -2314,6 +2377,7 @@
     const onHostPointerDown = (event: PointerEvent) => {
       if (event.button === 0) selectToCopy.onPointerDown(event.button);
     };
+    const onReaderGesture = () => revealPin.gesture();
     const onWindowPointerUp = () => {
       selectToCopy.onPointerUp();
     };
@@ -2499,6 +2563,7 @@
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
+      for (const type of READER_GESTURES) host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
       // The native window's live-resize is a drag of its own: the PTY hears the
@@ -2507,6 +2572,7 @@
       host.addEventListener("contextmenu", onViewportContextMenu);
       const t = ensureTerm();
       t?.open(host);
+      if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
         gpu = createGpuRenderer({
@@ -2598,6 +2664,7 @@
         host.removeEventListener("webglcontextlost", onContextLost, true);
         host.removeEventListener("copy", onCopyCapture, true);
         host.removeEventListener("pointerdown", onHostPointerDown, true);
+        for (const type of READER_GESTURES) host.removeEventListener(type, onReaderGesture, { capture: true });
         window.removeEventListener("pointerup", onWindowPointerUp);
         window.removeEventListener("pointercancel", onWindowPointerUp);
         window.removeEventListener("resize", onWindowResize);
@@ -3153,7 +3220,7 @@
    */
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
-    const want = opened && onscreen && enabled;
+    const want = opened && (onscreen || warming) && enabled;
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>
@@ -3184,13 +3251,16 @@
       class="absolute top-1 inset-x-3 flex flex-col items-end gap-1 pointer-events-none *:pointer-events-auto"
     >
       {#if warning}
-        <div role="status" class="gp-card flex gap-2 items-center text-meta text-warn px-3 py-1 bg-surface shadow-lg max-w-full">
-          <span class="flex-1 min-w-0 truncate" title={warning}>{warning}</span>
+        <!-- Compact like the find bar: capped at 28rem or the grid's width, whichever is less, and anchored
+             to the corner. An unbreakable word (a URL) breaks anywhere rather than setting the card's
+             minimum width, so a narrow pane never clips it. -->
+        <div role="status" data-terminal-warning class="gp-card flex gap-2 items-start text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)]">
+          <span class="flex-1 min-w-0 line-clamp-3 [overflow-wrap:anywhere]" title={warning}>{warning}</span>
           <button type="button" aria-label="Dismiss terminal message" class="gp-icon-btn" onclick={() => (warning = null)}><X size={12} /></button>
         </div>
       {/if}
       {#if slowInput}
-        <div role="status" class="gp-card text-meta text-warn px-3 py-1 truncate bg-surface shadow-lg max-w-full" title={slowInput}>{slowInput}</div>
+        <div role="status" data-terminal-slow-input class="gp-card text-meta text-warn px-3 py-1 bg-surface shadow-lg w-fit max-w-[min(28rem,100%)] line-clamp-3 [overflow-wrap:anywhere]" title={slowInput}>{slowInput}</div>
       {/if}
       {#if findOpen}
         <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
