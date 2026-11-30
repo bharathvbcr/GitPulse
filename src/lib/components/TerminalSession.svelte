@@ -329,6 +329,7 @@
     attachSessionId,
     active,
     onscreen = false,
+    warming = false,
     onTitle,
     onChord,
     onStatus = () => {},
@@ -386,6 +387,15 @@
      * failure this whole feature exists to prevent.
      */
     onscreen?: boolean;
+    /**
+     * A restored tab taking its session over before anyone has opened it
+     * (`terminal/prewarm.ts`). It is laid out but not shown, and its first
+     * grid must be the one it will be drawn at: WebGL floors the cell width to
+     * device pixels and the DOM renderer does not, so a tab attached at the DOM
+     * grid and then shown on WebGL is resized, and a full-screen program in it
+     * repaints, on the first frame the reader sees.
+     */
+    warming?: boolean;
     onTitle: (title: string) => void;
     onStatus?: (status: string) => void;
     onActivity?: () => void;
@@ -3194,7 +3204,7 @@
    */
   $effect(() => {
     const enabled = $interfaceStore.terminalGpu;
-    const want = opened && onscreen && enabled;
+    const want = opened && (onscreen || warming) && enabled;
     untrack(() => gpu?.sync(want, enabled));
   });
 </script>

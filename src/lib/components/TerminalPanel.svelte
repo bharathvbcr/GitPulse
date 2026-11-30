@@ -7762,6 +7762,7 @@
               resume={tab.resume}
               attachSessionId={tab.attachSessionId}
               bind:this={sessions[tab.id]}
+              warming={warming.has(tab.id)}
               repoPath={repoPath}
               checkout={tab.checkout}
               onAdmitted={() => admitTab(tab.id)}

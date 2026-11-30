@@ -3953,6 +3953,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // A small host first: the profile says compact, so nothing may be warmed until it says otherwise.
           hostTier = "compact";
           await refreshHostLoad();
+          // The default configuration: WebGL on. A tab warmed hidden must measure what it will be drawn with.
+          interfaceStore.setTerminalGpu(true);
           await adoptDetachedSessions();
           const warmAttaches = () => (report.attaches ?? []).filter((row) => row.sessionId.startsWith("warm-"));
           const deferredAttaches = () => warmAttaches().filter((row) => row.sessionId !== "warm-1");
@@ -3992,7 +3994,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(700);
           check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
           check("and it does not attach a second time", () => warmAttaches().filter((row) => row.sessionId === warmedId).length === 1);
-          // What a user sees: the last line the ring held, and then what the program prints next.
+          check("the shown tab is drawn by WebGL, as in the default configuration", () => visible("[data-pane-id] .xterm-screen canvas").length > 0);
+          // What a user sees: the last line the ring held, and then what the program prints next. Rows are
+          // read from the DOM renderer, so WebGL is turned off now that the grid checks are done.
+          interfaceStore.setTerminalGpu(false);
+          await wait(700);
           const screenHas = (needle) => visible(".xterm-rows > div").some((row) => row.textContent.includes(needle));
           const until = async (needle, ms) => { const end = performance.now() + ms; while (!screenHas(needle) && performance.now() < end) await wait(20); return screenHas(needle); };
           const lastLine = `${warmedId} ring line ${warmRingLines} `;
