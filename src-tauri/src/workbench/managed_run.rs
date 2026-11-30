@@ -220,7 +220,7 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
-    let isolation_policy = crate::commands::effective_isolation_policy().map_err(|msg| {
+    let isolation_policy = crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
         release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
     })?;
     if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {

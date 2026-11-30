@@ -3654,7 +3654,7 @@ fn spawn_child_internal(
     // child (the pool hash, a lane worktree and its branch), so a refused spawn
     // leaves the host as it found it.
     let parent_posture = caller.isolation_posture();
-    let effective_policy = crate::commands::effective_isolation_policy()?;
+    let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
     if want_isolate {
@@ -9127,7 +9127,7 @@ pub(crate) mod tests {
         let cfg_dir = tempfile::tempdir().unwrap();
         std::fs::write(cfg_dir.path().join("isolation-policy.json"), "{not-json").unwrap();
         assert!(
-            crate::commands::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
+            crate::isolation::effective::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
         );
 
         // #29: Codex child spawn with `mode: None` defaults to `"ask"` (`--sandbox read-only`)

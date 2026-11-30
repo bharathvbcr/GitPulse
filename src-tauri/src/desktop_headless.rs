@@ -12,6 +12,8 @@
 
 #[path = "desktop/actions.rs"]
 pub mod actions;
+#[path = "desktop/awake/mod.rs"]
+pub mod awake;
 #[path = "desktop/identity_migration.rs"]
 pub mod identity_migration;
 #[cfg(target_os = "macos")]

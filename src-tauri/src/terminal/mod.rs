@@ -746,7 +746,7 @@ fn spawn_egress_proxy_thread(
                 }
             };
             rt.block_on(async move {
-                let audit = crate::commands::global_egress_audit_log().clone();
+                let audit = crate::isolation::effective::global_egress_audit_log().clone();
                 match crate::isolation::egress_proxy::start_egress_proxy_with_audit(
                     policy,
                     secrets,
@@ -3268,6 +3268,7 @@ pub fn spawn_session_recorded<R: tauri::Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
@@ -4425,6 +4426,7 @@ fn spawn_session_with_hints<R: tauri::Runtime>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "gui")]
 fn spawn_session_with_isolation<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &TerminalSessions,
