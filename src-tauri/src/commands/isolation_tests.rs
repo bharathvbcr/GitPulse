@@ -5,7 +5,10 @@ use crate::isolation::effective::{
     ENTERPRISE_FLOOR_FILE, ENTERPRISE_KEY_ID_FILE, ENTERPRISE_PUBKEY_FILE,
 };
 use crate::isolation::egress_proxy::EgressDecision;
-use crate::isolation::policy::IsolationPosture;
+use crate::isolation::policy::{
+    EnterprisePostureFloor, IsolationPosture, SignedEnterpriseFloorBundle,
+};
+use base64::Engine as _;
 use ed25519_dalek::{Signer, SigningKey};
 use std::sync::Mutex;
 
