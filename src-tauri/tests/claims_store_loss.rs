@@ -24,7 +24,7 @@ use waylode_lib::procguard::LockedSpawn;
 const T0: u64 = 1_794_110_184_306;
 #[cfg(unix)]
 const COMPACT_BYTES_PER_ROW: u64 = 512;
-const WORKTREE: &str = "/Users/bharath/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims";
+const WORKTREE: &str = "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims";
 #[cfg(unix)]
 const CHILDREN: usize = 6;
 #[cfg(unix)]
@@ -54,7 +54,7 @@ fn declared(id: usize, k: usize, j: usize, pad: usize, ts: u64) -> FileClaim {
         session_id: None,
         run_id: Some(format!("run-{id}-{k}")),
         path: format!("src/declared/{id}_{k}_{j:03}_{}.rs", "x".repeat(pad)),
-        worktree: "/Users/bharath/Code/devtools/GitPulse/.gitpulse/worktrees/lane".into(),
+        worktree: "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane".into(),
         ts_ms: ts,
         cwd: None,
     }

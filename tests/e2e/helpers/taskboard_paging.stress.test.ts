@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -19,7 +20,7 @@ import { STATUSES, type TaskStatus } from "../../../src/lib/workbench/vocabulary
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(here, "../../..");
-const sqliteDbPath = "/Users/bharath/Library/Application Support/GitPulse/workbench.sqlite";
+const sqliteDbPath = path.join(homedir(), "Library", "Application Support", "GitPulse", "workbench.sqlite");
 const gitPulseRepoId = "a2351369-7ee5-4d20-b7e2-1e96e1cb37e7";
 
 // Helper: Query SQLite synchronously via sqlite3 CLI

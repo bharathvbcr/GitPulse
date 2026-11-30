@@ -3,8 +3,8 @@
 //! `RevocationCache`, `ApprovalBroker`, and `SteeringIngressGate` over real
 //! loopback TCP/HTTP/WebSocket connections.
 //!
-//! Runs against `GITPULSE_RELAY_DIR` (defaulting to
-//! `/Users/bharath/Code/devtools/gitpulse-relay.remote-control`), skipping
+//! Runs against `GITPULSE_RELAY_DIR` (defaulting to a
+//! `gitpulse-relay.remote-control` checkout beside this repository), skipping
 //! gracefully ONLY when the `go` toolchain or the relay checkout is absent.
 
 mod common;
@@ -49,7 +49,9 @@ use waylode_protocol::crypto::{
 use waylode_protocol::wire::SteeringConfirmReq;
 use waylode_protocol::ProtocolError;
 
-const DEFAULT_RELAY_DIR: &str = "/Users/bharath/Code/devtools/gitpulse-relay.remote-control";
+/// The relay checkout this test looks for beside this repository when
+/// `GITPULSE_RELAY_DIR` is unset.
+const DEFAULT_RELAY_DIR: &str = "gitpulse-relay.remote-control";
 
 fn now_unix_secs() -> i64 {
     SystemTime::now()
@@ -106,10 +108,15 @@ fn kat_p256_keypair() -> ([u8; 32], Vec<u8>) {
 }
 
 fn locate_relay_dir() -> Option<PathBuf> {
-    let candidate = std::env::var_os("GITPULSE_RELAY_DIR")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_RELAY_DIR));
+    let candidate = match std::env::var_os("GITPULSE_RELAY_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        // Walks up from this crate, so a worktree under `.claude/worktrees/`
+        // finds the sibling checkout as well as a plain checkout does.
+        None => waylode_lib::tool_install::find_sibling(
+            &[DEFAULT_RELAY_DIR],
+            Path::new(env!("CARGO_MANIFEST_DIR")),
+        )?,
+    };
     if candidate.join("cmd/gitpulse-relay/main.go").is_file() {
         Some(candidate)
     } else {
@@ -512,7 +519,7 @@ async fn live_relay_free_gate_pro_noise_ik_approvals_steering_and_4003_revocatio
     }
     let Some(relay_dir) = locate_relay_dir() else {
         eprintln!(
-            "SKIP remote_relay_e2e: relay source dir not found (set GITPULSE_RELAY_DIR or checkout {DEFAULT_RELAY_DIR})"
+            "SKIP remote_relay_e2e: relay source dir not found (set GITPULSE_RELAY_DIR or check out {DEFAULT_RELAY_DIR} beside this repository)"
         );
         return;
     };

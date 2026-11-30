@@ -2,7 +2,7 @@
 
 ## Deterministic Gates
 
-1. **Specification validation:** `devcouncil spec validate 005 --strict --json --project-root /Users/bharath/Code/devtools/GitPulse`
+1. **Specification validation:** `devcouncil spec validate 005 --strict --json --project-root "$PWD"`
 2. **Phase 1, Rust:**
    - `cargo test --manifest-path src-tauri/Cargo.toml --lib tool_config`
    - `cargo test --manifest-path src-tauri/Cargo.toml --lib ci_watch`

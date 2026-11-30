@@ -1910,7 +1910,7 @@ live arms (4,999 rewrites plus 2 = 5,001 calls against the simulated arms'
 5,002). Release build, **min of 5**, six arms interleaved and rotated each
 round.
 
-- manvi: `/Users/bharath/.local/bin/manvi`, v0.1.0, revision
+- manvi: `~/.local/bin/manvi`, v0.1.0, revision
   142fd8f67f2ca470decbd65b8d9387c472258820 (clean). First call (spawn plus
   call) 34.9 ms, excluded from the figures.
 - Host load: load average 19.8 on 18 cores at the start, 12.2 at the end, other

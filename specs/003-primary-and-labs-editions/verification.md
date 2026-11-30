@@ -3,7 +3,7 @@
 ## Deterministic Gates
 
 1. **Specification validation**
-   - `devcouncil spec validate 003 --strict --json --project-root /Users/bharath/Code/devtools/GitPulse`
+   - `devcouncil spec validate 003 --strict --json --project-root "$PWD"`
 2. **Host edition gates** (Rust)
    - `cargo test --manifest-path src-tauri/Cargo.toml free_tier_and_disabled_opt_in_refuse_with_exit_4`
    - `cargo test --manifest-path src-tauri/Cargo.toml primary_offline_and_tier_crypto_gates_enforce_zero_calls`

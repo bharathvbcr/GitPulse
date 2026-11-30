@@ -1,6 +1,6 @@
 # Feature: 002 - Host Integration & Cross-Repo Seams
 
-> **Status (2026-11-26)**: Active production seams on `main` (`5fcea3dbc`) with verified deliberate exceptions (`devmap_*` 11-tool subset, `parse_git_version`) and one audited host-registration overlap (`agent_connect.rs` / `agy_plugin.rs` vs `devmap/integrate.rs`). Canonical owner: **Waylode** (`/Users/bharath/Code/devtools/GitPulse`), aligned with `DevCouncil/specs/003-stack-boundaries-and-non-overlap` and `Manvi/specs/001`–`002`.
+> **Status (2026-11-26)**: Active production seams on `main` (`5fcea3dbc`) with verified deliberate exceptions (`devmap_*` 11-tool subset, `parse_git_version`) and one audited host-registration overlap (`agent_connect.rs` / `agy_plugin.rs` vs `devmap/integrate.rs`). Canonical owner: **Waylode** (this repository), aligned with `DevCouncil/specs/003-stack-boundaries-and-non-overlap` and `Manvi/specs/001`–`002`.
 
 ## 1. Problem Statement & Motivation
 
@@ -12,7 +12,7 @@ This specification defines Waylode's host integration architecture, codifies eve
 
 | Boundary | Surfaces & Responsibilities | Source of Truth |
 | --- | --- | --- |
-| **Owns** | Vendoring & build parity scripts (`scripts/vendor-crates.mjs`, `scripts/check-schema-parity.mjs`, `scripts/check-vendor-schema.mjs`); `src-tauri/src/codeintel/` + `src-tauri/src/devmap/` CLI/daemon orchestration; `src-tauri/src/mcp/devmap_parity.rs` (`11` `devmap_*` MCP tools); `src-tauri/src/harness/` (`manvi serve` stdio NDJSON client with `MANVI_HARNESS_INIT_ENABLED=false` and isolated `MANVI_STATE_DIR`); `src-tauri/src/agent_connect.rs`, `src-tauri/src/workbench/agy_plugin.rs`, `src-tauri/src/hooks/`, `plugins/waylode/`, `plugins/waylode-agy/`; `src-tauri/src/engine/git_cli/preflight.rs::parse_git_version` | `/Users/bharath/Code/devtools/GitPulse` (`src-tauri/`, `scripts/`, `plugins/`) |
+| **Owns** | Vendoring & build parity scripts (`scripts/vendor-crates.mjs`, `scripts/check-schema-parity.mjs`, `scripts/check-vendor-schema.mjs`); `src-tauri/src/codeintel/` + `src-tauri/src/devmap/` CLI/daemon orchestration; `src-tauri/src/mcp/devmap_parity.rs` (`11` `devmap_*` MCP tools); `src-tauri/src/harness/` (`manvi serve` stdio NDJSON client with `MANVI_HARNESS_INIT_ENABLED=false` and isolated `MANVI_STATE_DIR`); `src-tauri/src/agent_connect.rs`, `src-tauri/src/workbench/agy_plugin.rs`, `src-tauri/src/hooks/`, `plugins/waylode/`, `plugins/waylode-agy/`; `src-tauri/src/engine/git_cli/preflight.rs::parse_git_version` | this repository (`src-tauri/`, `scripts/`, `plugins/`) |
 | **Delegates To** | Upstream implementation of `src-tauri/vendored/` (`12` `dc-*`/`devmap-*` crates + `4` `markdev-*` crates), `devmap` CLI, `devmap-serve::mcp::TOOL_NAMES` (`21` upstream tools), root schema constants, shared `event`/`lease`/`verdict` contracts, canonical host-wiring table (`devmap integrate`), and DevMap/DevCouncil skills → **DevCouncil**. Runtime policy enforcement, `manvi serve` protocol (`contracts/serve.ops.schema.json`), agent turn loop, and `dc-store` workbench host writes → **Manvi**. | `DevCouncil` (`rust/`, `specs/003-stack-boundaries-and-non-overlap`), `Manvi` (`manvi/serve/`, `specs/001`, `specs/002`) |
 | **Non-Goals / Forbidden Overlaps** | Never hand-edit `src-tauri/vendored/*` (fix upstream and run `bun run vendor`); never edit `contracts/*` or `contracts/CHECKSUMS` locally (sync from upstream `DevCouncil`/`Manvi`); never vendor `devmap-serve` (`hyper` HTTP stack) into `waylode`; never let `manvi serve` mutate `.gitignore` or `.devcouncil/` inside a user repository (`MANVI_HARNESS_INIT_ENABLED=false`); never silently drop schema-skew or missing-sidecar errors; keep all local + BYOK integration seams free of sign-in or paywalls. | `src-tauri/vendored/VENDOR.json`, `contracts/README.md`, `scripts/check-schema-parity.mjs` |
 
@@ -79,7 +79,7 @@ So that agents do not receive duplicate `gitpulse`/`waylode` registrations or si
 - **SC-003**: `src-tauri/src/mcp/devmap_parity.rs` tests verify all `11` `devmap_*` tools match `tool_definitions()` and dispatch with required `repo_path`.
 - **SC-004**: `src-tauri/src/engine/git_cli/preflight.rs` and `preflight_adv_l1_tests.rs` verify all `parse_git_version` edge cases (`2.39.3 (Apple Git-146)`, `2.45.1-rc1`, `git version 3`, overflow `None`).
 - **SC-005**: `contracts/*` and `contracts/CHECKSUMS` remain byte-for-byte identical to upstream `DevCouncil`/`Manvi` contracts (`git diff -- contracts/` empty).
-- **SC-006**: `devcouncil spec validate 002 --strict --project-root /Users/bharath/Code/devtools/GitPulse` passes with zero blocking or advisory findings.
+- **SC-006**: `devcouncil spec validate 002 --strict --project-root "$PWD"` passes with zero blocking or advisory findings.
 
 ## 5. Edge Cases, Exclusions & Open Questions
 
