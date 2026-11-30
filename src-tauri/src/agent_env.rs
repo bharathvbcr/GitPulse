@@ -4,10 +4,16 @@
 //! places that ask "is this process an agent's?" read the same list. Only
 //! markers whose source is cited beside the constant are here: Claude Code's
 //! own recursion markers, the one Antigravity editor variable the hook reads,
-//! the variables Codex, Cursor and Gemini CLI set in the commands their shell
-//! tools start, and the identity Waylode itself sets on the sessions it
-//! launches. OpenCode is not listed: its installed binary sets `OPENCODE=1`
-//! but no source file stating it was found, so there is no source to cite. A
+//! the variables Codex, Cursor, Gemini CLI, OpenCode 2.x and GitHub Copilot
+//! set in the commands their shell tools start, and the identity Waylode
+//! itself sets on the sessions it launches. Not listed, with the reason:
+//! OpenCode's `OPENCODE`, `AGENT` and `OPENCODE_PID` (1.x sets them in the whole
+//! process at startup, `packages/opencode/src/index.ts` at tag v1.19.6, and its
+//! PTY copies `process.env`, so the person's own terminal carries them; 1.18.31
+//! installed here does the same); `AI_AGENT`, a cross-vendor name anyone may
+//! export; Copilot's cloud coding agent, Windsurf (`WINDSURF_CASCADE_TERMINAL`
+//! appears only in users' issue comments, not in any vendor source), Aider
+//! (sets none; Aider-AI/aider#5521 is open) and Amp (no vendor source found). A
 //! marker that is absent proves nothing (an agent can clear its environment),
 //! so [`running_under`] is a speed bump for a person at a shell, not a
 //! boundary.
@@ -51,6 +57,34 @@ pub const GEMINI_CLI: &str = "GEMINI_CLI";
 /// accident once and re-added:
 /// <https://forum.cursor.com/t/cursor-cli-is-not-setting-cursor-agent-1-environment-variable-while-executing-bash-commands/132427>.
 pub const CURSOR_AGENT: &str = "CURSOR_AGENT";
+/// Set by OpenCode 2.x to the session id, in the environment of its shell
+/// tool's commands only. `invocation.env.OPENCODE_SESSION_ID =
+/// context.sessionID` in `packages/core/src/tool/plugin/shell.ts` at
+/// <https://github.com/anomalyco/opencode/blob/4e517ca4987fd57daffef1b47dd16c31c165b114/packages/core/src/tool/plugin/shell.ts>
+/// (v2.4.3, line 496; the same line is in v2.3.2). The pull request that added
+/// it (anomalyco/opencode#51975) says these values are set only for
+/// shell-tool commands and not for human-driven PTY terminals, and
+/// `packages/core/src/pty.ts` there adds only `OPENCODE_TERMINAL` to the
+/// process environment. The installed `opencode-cli` 2.3.2 in OpenCode.app
+/// carries the same assignment. OpenCode 1.x sets no such variable.
+pub const OPENCODE_SESSION_ID: &str = "OPENCODE_SESSION_ID";
+/// Set to `1` by VS Code for the hidden terminal its Copilot agent runs tool
+/// commands in (`_createCopilotTerminal`, `hideFromUser: true`, line 159 of
+/// `src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/toolTerminalCreator.ts`
+/// at <https://github.com/microsoft/vscode/blob/661626d0e72f97806550790a98fb87116c9db825/src/vs/workbench/contrib/terminalContrib/chatAgentTools/browser/toolTerminalCreator.ts>,
+/// the 1.148.0 release). The person's own terminals are created elsewhere and
+/// do not carry it.
+pub const COPILOT_AGENT: &str = "COPILOT_AGENT";
+/// Given by GitHub Copilot CLI to "shell commands and MCP servers" it starts
+/// (release 1.0.29, 2026-04-16) and `COPILOT_CLI=1` for its subprocesses so
+/// Git hooks can tell (release 0.0.421, 2026-03-03): both lines of
+/// <https://github.com/github/copilot-cli/blob/9e146c6ea96281685b20fb0f6fc2996d3e854882/changelog.md>.
+/// The CLI is closed source and its bundle is not on this host, so these two
+/// rest on the vendor's changelog alone; `COPILOT_CLI` would also reach a
+/// command the person types into the CLI's own shell mode.
+pub const COPILOT_AGENT_SESSION_ID: &str = "COPILOT_AGENT_SESSION_ID";
+/// See [`COPILOT_AGENT_SESSION_ID`].
+pub const COPILOT_CLI: &str = "COPILOT_CLI";
 /// Exported by the remote runner's launch script for the agent it starts, a
 /// constant of Waylode's own so a launcher with no marker of its own is still
 /// recognised. Not [`AGENT_KIND_ENV`]: hooks read that to choose behaviour and
@@ -62,7 +96,7 @@ pub const RUNNER_AGENT_ENV: &str = "WAYLODE_RUNNER_AGENT";
 pub const CLAUDE_CODE_ENV: [&str; 3] = [CLAUDE_CODE, CLAUDE_CODE_ENTRYPOINT, CLAUDE_CODE_SSE_PORT];
 
 /// Every marker [`running_under`] looks for.
-pub const AGENT_MARKERS: [&str; 17] = [
+pub const AGENT_MARKERS: [&str; 21] = [
     CLAUDE_CODE,
     CLAUDE_CODE_ENTRYPOINT,
     CLAUDE_CODE_SSE_PORT,
@@ -73,6 +107,10 @@ pub const AGENT_MARKERS: [&str; 17] = [
     CODEX_SESSION_ID,
     GEMINI_CLI,
     CURSOR_AGENT,
+    OPENCODE_SESSION_ID,
+    COPILOT_AGENT,
+    COPILOT_AGENT_SESSION_ID,
+    COPILOT_CLI,
     RUNNER_AGENT_ENV,
     AGENT_KIND_ENV,
     LEGACY_AGENT_KIND_ENV,
@@ -143,6 +181,10 @@ mod tests {
             "GEMINI_CLI",
             "CODEX_THREAD_ID",
             "CODEX_SESSION_ID",
+            "OPENCODE_SESSION_ID",
+            "COPILOT_AGENT",
+            "COPILOT_AGENT_SESSION_ID",
+            "COPILOT_CLI",
         ] {
             assert_eq!(
                 running_under(|n| (n == name).then(|| "1".into())),
@@ -152,9 +194,28 @@ mod tests {
         }
     }
 
+    /// OpenCode's `OPENCODE`, `AGENT` and `OPENCODE_PID` are set in the whole
+    /// 1.x process (see the module comment), so the person's own terminal
+    /// carries them too; `AI_AGENT` is a cross-vendor name any tool or person
+    /// may export. None of them is evidence of an agent on its own.
     #[test]
-    fn opencode_is_not_listed_without_a_citable_source() {
-        assert_eq!(running_under(with(&["OPENCODE", "AGENT"])), None);
+    fn the_names_an_ordinary_terminal_also_carries_are_not_agents() {
+        assert_eq!(
+            running_under(with(&[
+                "OPENCODE",
+                "AGENT",
+                "OPENCODE_PID",
+                "OPENCODE_TERMINAL",
+                "AI_AGENT",
+                "TERM_PROGRAM",
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn the_marker_list_has_the_expected_length() {
+        assert_eq!(AGENT_MARKERS.len(), 21);
     }
 
     #[test]

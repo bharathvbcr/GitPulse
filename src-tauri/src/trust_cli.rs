@@ -889,6 +889,50 @@ mod tests {
     }
 
     #[test]
+    fn yes_under_opencode_session_id_is_refused_and_records_nothing() {
+        assert_yes_refused_under("OPENCODE_SESSION_ID");
+    }
+
+    #[test]
+    fn yes_under_vscode_copilot_agent_is_refused_and_records_nothing() {
+        assert_yes_refused_under("COPILOT_AGENT");
+    }
+
+    #[test]
+    fn yes_under_copilot_cli_session_id_is_refused_and_records_nothing() {
+        assert_yes_refused_under("COPILOT_AGENT_SESSION_ID");
+    }
+
+    #[test]
+    fn yes_under_copilot_cli_is_refused_and_records_nothing() {
+        assert_yes_refused_under("COPILOT_CLI");
+    }
+
+    /// The folder form refuses under the same markers, with nothing recorded.
+    #[test]
+    fn yes_folder_under_the_further_markers_is_refused() {
+        let (_keep, repo) = untrusted_repo("yes-folder-further");
+        let folder = repo.parent().unwrap();
+        for marker in [
+            "OPENCODE_SESSION_ID",
+            "COPILOT_AGENT",
+            "COPILOT_AGENT_SESSION_ID",
+            "COPILOT_CLI",
+        ] {
+            let out = run_as(
+                &["--yes", "--folder", path(folder)],
+                false,
+                &[(marker, "1")],
+                "",
+            );
+            assert_eq!(out.code, exit::REFUSED, "{marker}: {}", out.stderr);
+            assert!(out.stderr.contains(marker), "{marker}: {}", out.stderr);
+            assert!(!out.stderr.contains("--yes"), "{}", out.stderr);
+            assert!(!trusted(&repo), "{marker}: --yes --folder must not grant");
+        }
+    }
+
+    #[test]
     fn a_wrong_or_missing_folder_name_refuses_and_records_nothing() {
         let (_keep, repo) = untrusted_repo("typed-name");
         for typed in ["wrong\n", "TYPED-NAME\n", "", "\n", "typed-name extra\n"] {
