@@ -740,9 +740,13 @@ describe("TerminalPanel reload restore wiring", () => {
     expect(source).toContain("if (attach) reclaimAdoptedSession(attach);");
   });
   it("warms through the ledger, only into a laid-out panes area, and lays the pane out until the session starts", () => {
-    const at = source.indexOf("const prewarm = createPrewarmLedger();");
+    const at = source.indexOf("const prewarm = createPrewarmLedger(undefined, pageWarmCount);");
     const effect = source.slice(at, at + 3200);
     expect(effect).toContain("prewarm.plan({");
+    // The bound is the page's, and what this host may warm now comes from its profile and pressure.
+    expect(effect).toContain("prewarmTabLimit($resourceProfile, $hostPressure)");
+    expect(effect).toContain("max: prewarmLimit,");
+    expect(source).toContain("warming={warming.has(tab.id)}");
     expect(effect).toContain("prewarm.begin(next, performance.now()");
     expect(effect).toContain("hasRenderedBox(panesContainerEl)");
     expect(effect).toContain("!visible || mode !== \"shell\"");
