@@ -1,5 +1,6 @@
 import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
+import type { EffectiveIsolation } from "../isolation/types";
 import type { AgentOscStatus } from "./commandBlocks";
 
 export interface DockAgentStatus {
@@ -357,5 +358,22 @@ export function gatePostureBadge(launcher: TabKind): GatePostureBadge | null {
     label: NO_GATE_LABEL,
     title:
       "Waylode's command gate does not run for this agent: it has no pre-tool hook, so its commands and edits are not checked before they run. Waylode still records the files it edits.",
+  };
+}
+
+export const ISOLATION_REDUCED_LABEL = "Isolation reduced";
+
+/**
+ * The badge for a session whose isolation is weaker than the policy asked for,
+ * or null when it runs as asked (or without isolation at all). The reason is
+ * the backend's own (`EffectiveIsolation.degraded_reason`): this never infers
+ * a degradation, it only shows one the spawn path reported.
+ */
+export function isolationReducedBadge(isolation: EffectiveIsolation | null | undefined): GatePostureBadge | null {
+  const reason = isolation?.degraded_reason?.trim();
+  if (!reason) return null;
+  return {
+    label: ISOLATION_REDUCED_LABEL,
+    title: `This session runs with less isolation than your settings ask for. ${reason}`,
   };
 }

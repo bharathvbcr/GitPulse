@@ -1,3 +1,4 @@
+import type { EffectiveIsolation } from "../isolation/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
 
 /**
@@ -200,6 +201,8 @@ export interface TerminalSpawned {
   id: string;
   shell: string;
   cwd: string;
+  /** The isolation the session runs under; absent for a session started without any. */
+  isolation?: EffectiveIsolation;
 }
 
 /**

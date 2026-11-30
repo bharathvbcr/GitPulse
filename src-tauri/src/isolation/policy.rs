@@ -392,32 +392,73 @@ pub struct IsolationSpawnSpec {
     pub degraded_reason: Option<String>,
 }
 
+/// Why an `Allowlist` session's egress is not restricted to its allowed
+/// domains: the proxy filters only programs that choose to use it, so the
+/// allowlist holds only where something blocks every other connection.
+const EGRESS_OPEN_CONTAINER: &str = "Network allowlist not enforced: the container's oci default bridge network lets a program connect directly, around the egress proxy.";
+const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox cuts network access only for deny-all, so a program can connect directly, around the egress proxy.";
+const EGRESS_OPEN_NO_PROXY_PORT: &str = "Network allowlist not enforced: the macOS sandbox has no egress proxy port to confine connections to.";
+const EGRESS_OPEN_UNCONFINED: &str = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
+
+/// The port of an egress proxy address (`127.0.0.1:4555`, `http://host:4555/`),
+/// or `None` when it names none. One owner: the Seatbelt profile confines
+/// connections to this port, and [`IsolationSpawnSpec::effective`] reports an
+/// enforced allowlist only when it exists.
+pub fn proxy_port(proxy_addr: &str) -> Option<u16> {
+    proxy_addr
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/')
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+}
+
 impl IsolationSpawnSpec {
-    /// Returns the effective isolation summary for telemetry and UI display.
+    /// Whether the spawn path starts its own egress proxy for this session: it
+    /// was handed none, and the session either filters egress by domain or
+    /// injects credentials. Both sandbox branches of the spawn ask here.
+    pub fn starts_egress_proxy(&self) -> bool {
+        self.egress_proxy_addr.is_none()
+            && (self.egress.mode == EgressMode::Allowlist
+                || !self.egress.credential_bindings.is_empty())
+    }
+
+    /// Why this session's `Allowlist` is not enforced, or `None` when it is.
+    /// Mirrors the spawn path's branch order: a Waylode OS sandbox first, then
+    /// any `Container` posture, then the provider's own sandbox.
+    fn allowlist_unenforced(&self) -> Option<&'static str> {
+        match self.owner {
+            SandboxOwner::WaylodeSeatbelt => self
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(proxy_port)
+                .is_none()
+                .then_some(EGRESS_OPEN_NO_PROXY_PORT),
+            SandboxOwner::WaylodeBwrap => Some(EGRESS_OPEN_BWRAP),
+            _ if self.posture == IsolationPosture::Container => Some(EGRESS_OPEN_CONTAINER),
+            SandboxOwner::ProviderClaude => None,
+            _ => Some(EGRESS_OPEN_UNCONFINED),
+        }
+    }
+
+    /// The isolation this session actually runs under, judged from the spec
+    /// as launched (with the proxy the spawn started, if any).
     ///
-    /// - Never reports an enforced `Allowlist` when no proxy is active (`egress_proxy_addr: None`),
-    ///   except for `ProviderClaude` which enforces `sandbox.network.allowedDomains` internally.
-    /// - For `OciContainer` on default Docker/Podman/Kiri bridge networking, `Allowlist` relies on
-    ///   `HTTP_PROXY` env vars and does not block `curl --noproxy '*'`, so effective egress
-    ///   degrades honestly to `EgressMode::Open` with an explicit `degraded_reason`.
+    /// An `Allowlist` is reported only where connections that ignore the proxy
+    /// are blocked: Seatbelt confined to the proxy port, or Claude Code's own
+    /// `sandbox.network.allowedDomains`. Everywhere else it is reported as
+    /// `Open`, with the reason, after any reason the spec already carries.
     pub fn effective(&self) -> EffectiveIsolation {
         let mut egress_mode = self.egress.mode;
         let mut degraded_reason = self.degraded_reason.clone();
         if egress_mode == EgressMode::Allowlist {
-            if self.owner == SandboxOwner::OciContainer {
+            if let Some(reason) = self.allowlist_unenforced() {
                 egress_mode = EgressMode::Open;
-                if degraded_reason.is_none() {
-                    degraded_reason = Some(
-                        "egress_open: oci default bridge does not block direct egress bypassing HTTP_PROXY"
-                            .to_owned(),
-                    );
-                }
-            } else if self.egress_proxy_addr.is_none() && self.owner != SandboxOwner::ProviderClaude
-            {
-                egress_mode = EgressMode::Open;
-                if degraded_reason.is_none() {
-                    degraded_reason = Some("egress_open: no enforcing proxy active".to_owned());
-                }
+                degraded_reason = Some(match degraded_reason {
+                    Some(prior) if !prior.trim().is_empty() => format!("{prior} {reason}"),
+                    _ => reason.to_owned(),
+                });
             }
         }
         EffectiveIsolation {
@@ -1285,6 +1326,160 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("oci default bridge"));
+    }
+
+    fn egress_spec(
+        owner: SandboxOwner,
+        posture: IsolationPosture,
+        mode: EgressMode,
+        proxy: Option<&str>,
+    ) -> IsolationSpawnSpec {
+        IsolationSpawnSpec {
+            posture,
+            owner,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy {
+                mode,
+                allowed_domains: vec!["api.example.com".into()],
+                ..Default::default()
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some("/tmp/repo".into()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: None,
+            egress_proxy_addr: proxy.map(str::to_owned),
+            degraded_reason: None,
+        }
+    }
+
+    /// O1: an `Allowlist` is reported only where connections that go around
+    /// the proxy are blocked. A proxy address alone proves nothing: bwrap,
+    /// any container on the default bridge, and a provider sandbox without a
+    /// domain allowlist all let a program connect directly.
+    #[test]
+    fn effective_egress_reports_an_allowlist_only_where_direct_connections_are_blocked() {
+        use IsolationPosture::{Contained, Container, Native};
+        use SandboxOwner as O;
+        let port = Some("127.0.0.1:4555");
+        // (owner, posture, proxy, enforced)
+        let cases = [
+            (O::WaylodeSeatbelt, Contained, port, true),
+            (
+                O::WaylodeSeatbelt,
+                Contained,
+                Some("http://127.0.0.1:4555/"),
+                true,
+            ),
+            (O::WaylodeSeatbelt, Contained, None, false),
+            (O::WaylodeSeatbelt, Contained, Some("127.0.0.1"), false),
+            (O::WaylodeBwrap, Contained, port, false),
+            (O::WaylodeBwrap, Contained, None, false),
+            (O::ProviderClaude, Contained, None, true),
+            (O::ProviderClaude, Contained, port, true),
+            (O::ProviderClaude, Container, port, false),
+            (O::ProviderCodex, Contained, port, false),
+            (O::ProviderCodex, Contained, None, false),
+            (O::ProviderAgy, Contained, port, false),
+            (O::OciContainer, Container, port, false),
+            (O::AppleMicrovm, Container, port, false),
+            (O::RemoteContainer, Container, port, false),
+            (O::None, Native, port, false),
+        ];
+        // Every row is judged before failing, so a red run names each owner
+        // misreported rather than the first.
+        let mut wrong_mode = Vec::new();
+        let mut wrong_reason = Vec::new();
+        for (owner, posture, proxy, enforced) in cases {
+            let label = format!("{owner:?}/{posture:?}/{proxy:?}");
+            let eff = egress_spec(owner, posture, EgressMode::Allowlist, proxy).effective();
+            let expected = if enforced {
+                EgressMode::Allowlist
+            } else {
+                EgressMode::Open
+            };
+            if eff.egress_mode != expected {
+                wrong_mode.push(format!(
+                    "{label}: {:?}, expected {expected:?}",
+                    eff.egress_mode
+                ));
+            }
+            let reason = eff.degraded_reason.unwrap_or_default();
+            let reason_ok = if enforced {
+                reason.is_empty()
+            } else {
+                reason.starts_with("Network allowlist not enforced: ")
+            };
+            if !reason_ok {
+                wrong_reason.push(format!("{label}: {reason:?}"));
+            }
+            for mode in [EgressMode::Open, EgressMode::DenyAll] {
+                let eff = egress_spec(owner, posture, mode, proxy).effective();
+                assert_eq!(eff.egress_mode, mode, "{label} {mode:?} is passed through");
+                assert_eq!(eff.degraded_reason, None, "{label} {mode:?}");
+            }
+        }
+        assert!(
+            wrong_mode.is_empty() && wrong_reason.is_empty(),
+            "egress mode misreported: {wrong_mode:#?}\nreason misreported: {wrong_reason:#?}"
+        );
+    }
+
+    /// A reason the provider strategy already gave is kept, and the egress
+    /// one is added after it rather than hidden by it.
+    #[test]
+    fn effective_keeps_the_spec_reason_and_adds_the_egress_one() {
+        let mut spec = egress_spec(
+            SandboxOwner::ProviderCodex,
+            IsolationPosture::Contained,
+            EgressMode::Allowlist,
+            None,
+        );
+        spec.degraded_reason = Some("codex enforces workspace-write containment only.".into());
+        let reason = spec.effective().degraded_reason.unwrap_or_default();
+        assert!(
+            reason.starts_with("codex enforces workspace-write containment only. "),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Network allowlist not enforced: "),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn the_spawn_starts_a_proxy_only_when_it_was_handed_none_and_needs_one() {
+        let mut spec = egress_spec(
+            SandboxOwner::WaylodeSeatbelt,
+            IsolationPosture::Contained,
+            EgressMode::Allowlist,
+            None,
+        );
+        assert!(spec.starts_egress_proxy());
+        spec.egress_proxy_addr = Some("127.0.0.1:4555".into());
+        assert!(!spec.starts_egress_proxy());
+        let mut open = egress_spec(
+            SandboxOwner::WaylodeSeatbelt,
+            IsolationPosture::Contained,
+            EgressMode::Open,
+            None,
+        );
+        assert!(!open.starts_egress_proxy());
+        open.egress.credential_bindings.push(CredentialBinding {
+            env_var: "API_KEY".into(),
+            allowed_origins: vec!["https://api.example.com".into()],
+            header_name: "authorization".into(),
+            header_prefix: Some("Bearer ".into()),
+        });
+        assert!(
+            open.starts_egress_proxy(),
+            "credential injection needs the proxy too"
+        );
     }
 
     #[test]

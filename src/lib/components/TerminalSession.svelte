@@ -238,6 +238,7 @@
     shouldReleaseEndedBuffer,
   } from "../terminal/endedBuffer";
   import type { AgentArtifactRead, TerminalSpawned } from "../terminal/runResult";
+  import type { EffectiveIsolation } from "../isolation/types";
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
@@ -327,6 +328,7 @@
     onTitle,
     onChord,
     onStatus = () => {},
+    onIsolation = () => {},
     onActivity = () => {},
     onAdmitted,
     onRefused,
@@ -383,6 +385,8 @@
     onscreen?: boolean;
     onTitle: (title: string) => void;
     onStatus?: (status: string) => void;
+    /** The isolation the session's process runs under, reported on each start (null: none). */
+    onIsolation?: (isolation: EffectiveIsolation | null) => void;
     onActivity?: () => void;
     /** This tab took a session slot (see `SessionHooks.admitted`). */
     onAdmitted?: () => void;
@@ -1574,6 +1578,7 @@
         },
         started(spawned) {
           shellPath = spawned.shell;
+          onIsolation(spawned.isolation ?? null);
           // The backend's own id for this PTY, which is what a notification is
           // keyed by. The tab id is a renderer invention and means nothing to
           // the notifier.

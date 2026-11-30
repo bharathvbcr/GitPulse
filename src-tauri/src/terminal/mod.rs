@@ -210,6 +210,11 @@ pub struct TerminalSpawned {
     pub id: String,
     pub shell: String,
     pub cwd: String,
+    /// The isolation the process runs under, judged where it was started and
+    /// from the spec as launched; `None` for a session started without any.
+    /// Kept on the session entry, so a later attach hands back the same one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
 }
 
 /// Bytes one output message may carry, and reserve. The renderer refuses a
@@ -4720,16 +4725,18 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         });
     let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
     let mut os_sandbox_proxy: Option<Arc<ProxyThreadGuard>> = None;
+    // Judged from the spec as launched: the OS sandbox branch replaces it once
+    // it knows the proxy it started.
+    let mut effective_isolation = isolation
+        .as_ref()
+        .map(crate::isolation::policy::IsolationSpawnSpec::effective);
     let mut cmd = if let Some(ref spec) = isolation {
         if spec.owner.is_waylode_os_sandbox() {
             // ONLY Waylode-owned OS sandbox targets (`grok` / raw shells) wrap here;
             // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
             let mut effective_spec = spec.clone();
             let mut proxy_url_override: Option<String> = None;
-            if effective_spec.egress_proxy_addr.is_none()
-                && (effective_spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
-                    || !effective_spec.egress.credential_bindings.is_empty())
-            {
+            if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
                 let proxy = spawn_egress_proxy_thread(
@@ -4743,6 +4750,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 effective_spec.egress_proxy_addr = Some(proxy.addr);
                 os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
+            effective_isolation = Some(effective_spec.effective());
             prepare_os_sandbox_pty_command(
                 &resolved,
                 is_default_shell,
@@ -4822,10 +4830,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
             let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
             let mut container_env: HashMap<String, String> = HashMap::new();
-            if egress_proxy_addr.is_none()
-                && (spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
-                    || !spec.egress.credential_bindings.is_empty())
-            {
+            if spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
                     .inspect_err(|_| {
@@ -5125,6 +5130,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             id: session_id.clone(),
             shell: resolved.clone(),
             cwd: start.to_string_lossy().into_owned(),
+            isolation: effective_isolation.clone(),
         },
         repo: repo.clone(),
         input,
@@ -5659,6 +5665,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // Where the process started, the same value the session entry
             // holds.
             cwd: start.to_string_lossy().into_owned(),
+            isolation: effective_isolation,
         },
         #[cfg(unix)]
         process: identity,
@@ -8346,6 +8353,144 @@ mod tests {
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
         assert!(list_sessions(&state).unwrap().is_empty());
         assert_eq!(detach_all(&state), 0);
+    }
+
+    fn allowlist_spawn_spec(
+        owner: crate::isolation::policy::SandboxOwner,
+        repo: &std::path::Path,
+    ) -> crate::isolation::policy::IsolationSpawnSpec {
+        use crate::isolation::policy::{EgressMode, EgressPolicy, IsolationPosture};
+        crate::isolation::policy::IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner,
+            runtime: Default::default(),
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.example.com".into()],
+                ..Default::default()
+            },
+            limits: Default::default(),
+            repo_root: Some(repo.to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![repo.to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: None,
+            egress_proxy_addr: None,
+            degraded_reason: None,
+        }
+    }
+
+    /// O1: the isolation a session reports is what it runs under, not what was
+    /// asked for, and a later attach (a reloaded page) reports the same. A
+    /// codex session asked for an Allowlist runs with open egress: codex
+    /// enforces no domain allowlist and nothing else blocks direct connections.
+    #[cfg(unix)]
+    #[test]
+    fn a_spawned_session_reports_and_reattaches_with_its_effective_isolation() {
+        use crate::isolation::policy::{EgressMode, SandboxOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        init_test_repo(&repo);
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_session_recorded_isolated(
+            app.handle(),
+            &state,
+            repo.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            session_ledger::SpawnHints::default(),
+            Some(allowlist_spawn_spec(SandboxOwner::ProviderCodex, &repo)),
+        )
+        .unwrap();
+        let reported = spawned
+            .isolation
+            .clone()
+            .expect("an isolated spawn reports its isolation");
+        assert_eq!(reported.owner, SandboxOwner::ProviderCodex);
+        assert_eq!(reported.egress_mode, EgressMode::Open, "{reported:?}");
+        assert!(reported
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with("Network allowlist not enforced: ")));
+
+        assert_eq!(detach_all(&state), 1);
+        let shown = attach_session(&state, &spawned.id, 24, 80, discard()).unwrap();
+        assert_eq!(
+            shown.isolation,
+            Some(reported),
+            "attach hands back the same isolation"
+        );
+
+        let native = spawn_session_inner(
+            app.handle(),
+            &state,
+            repo.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            native.isolation, None,
+            "a session without isolation claims none"
+        );
+
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
+        kill_session(&state, &native.id, KillOrigin::Unspecified).unwrap();
+    }
+
+    /// O1: a Seatbelt Allowlist session starts its own egress proxy, and the
+    /// isolation it reports is judged after that, so it is the enforced
+    /// Allowlist and not the "no proxy" degradation the spec alone would show.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_seatbelt_allowlist_session_reports_the_allowlist_its_proxy_enforces() {
+        use crate::isolation::policy::{EgressMode, SandboxOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        init_test_repo(&repo);
+        let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+        let state = TerminalSessions::default();
+        let spec = allowlist_spawn_spec(SandboxOwner::WaylodeSeatbelt, &repo);
+        assert_eq!(
+            spec.effective().egress_mode,
+            EgressMode::Open,
+            "before the spawn starts a proxy, the spec alone is unconfined"
+        );
+        let spawned = spawn_session_recorded_isolated(
+            app.handle(),
+            &state,
+            repo.to_str().unwrap(),
+            None,
+            24,
+            80,
+            Some("/bin/sleep".into()),
+            Some(vec!["30".into()]),
+            None,
+            discard(),
+            session_ledger::SpawnHints::default(),
+            Some(spec),
+        )
+        .unwrap();
+        let reported = spawned.isolation.clone().expect("isolated spawn reports");
+        assert_eq!(reported.egress_mode, EgressMode::Allowlist, "{reported:?}");
+        assert_eq!(reported.degraded_reason, None);
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
     /// S2-11's other half: a program that never repaints (a shell prompt, a

@@ -121,17 +121,6 @@ fn collect_effective_deny_write(spec: &IsolationSpawnSpec) -> Vec<PathBuf> {
     out
 }
 
-fn extract_proxy_port(proxy_addr: &str) -> Option<u16> {
-    let trimmed = proxy_addr
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .trim_end_matches('/');
-    trimmed
-        .rsplit_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-}
-
 /// Builds a macOS Seatbelt SBPL profile from an [`IsolationSpawnSpec`].
 ///
 /// Note on Threat Model: uses `(allow default)` with explicit `(deny file-write*)`
@@ -224,16 +213,24 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
             sbpl.push_str("(deny network*)\n");
         }
         EgressMode::Allowlist => {
-            if let Some(proxy_addr) = &spec.egress_proxy_addr {
-                if let Some(port) = extract_proxy_port(proxy_addr) {
-                    // Deny both remote IP and AF_UNIX sockets (`docker.sock`, `SSH_AUTH_SOCK`)
-                    // under Allowlist, permitting only the localhost proxy port.
-                    sbpl.push_str("(deny network*)\n");
-                    sbpl.push_str(&format!(
-                        "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
-                    ));
-                }
-            }
+            // Without a proxy port there is nothing to confine connections to,
+            // and a profile with no network rules is an open one: refuse it,
+            // so an Allowlist session never runs unconfined while reported as
+            // filtered.
+            let port = spec
+                .egress_proxy_addr
+                .as_deref()
+                .and_then(crate::isolation::policy::proxy_port)
+                .ok_or_else(|| {
+                    "Fail-closed: an Allowlist sandbox needs an egress proxy address with a port"
+                        .to_owned()
+                })?;
+            // Deny both remote IP and AF_UNIX sockets (`docker.sock`, `SSH_AUTH_SOCK`)
+            // under Allowlist, permitting only the localhost proxy port.
+            sbpl.push_str("(deny network*)\n");
+            sbpl.push_str(&format!(
+                "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+            ));
         }
         EgressMode::Open => {}
     }
@@ -440,6 +437,30 @@ mod tests {
             egress_proxy_addr: None,
             degraded_reason: None,
         }
+    }
+
+    /// O1: a Seatbelt profile with no proxy port to confine connections to
+    /// would carry no network rules at all, which is open egress reported as
+    /// an allowlist. It is refused instead.
+    #[test]
+    fn an_allowlist_profile_without_a_proxy_port_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeSeatbelt;
+        spec.egress.mode = EgressMode::Allowlist;
+        for addr in [None, Some("127.0.0.1"), Some("127.0.0.1:notaport")] {
+            spec.egress_proxy_addr = addr.map(str::to_owned);
+            let refused = build_macos_sbpl_profile(&spec).expect_err("no port must refuse");
+            assert!(refused.contains("Fail-closed"), "{addr:?}: {refused}");
+        }
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        let profile = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(remote ip \"localhost:49876\")"));
     }
 
     #[test]

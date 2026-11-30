@@ -7,6 +7,8 @@ import {
   gatePostureBadge,
   groupDockAgentsByRepo,
   isDockAgentRunning,
+  isolationReducedBadge,
+  ISOLATION_REDUCED_LABEL,
   NOT_LOCAL_AGENT_SUFFIX,
   oscAttentionLabel,
   NO_GATE_LABEL,
@@ -16,6 +18,7 @@ import {
   type DockAgentRow,
 } from "./dockAgents";
 import { SESSION_TYPES } from "./tabs";
+import type { EffectiveIsolation } from "../isolation/types";
 
 const baseHere: DockAgentRow = {
   id: "tab-1",
@@ -292,5 +295,30 @@ describe("gate posture (spec 004 T-05)", () => {
     const title = gatePostureBadge("agy")?.title ?? "";
     expect(title).toMatch(/command gate does not run/);
     expect(title).not.toMatch(/\bagy\b|PreToolUse/);
+  });
+});
+
+describe("isolation reduced badge (O1)", () => {
+  const asked: EffectiveIsolation = {
+    owner: "waylode_seatbelt",
+    posture: "contained",
+    runtime: "auto",
+    egress_mode: "allowlist",
+    limits: { memory_mib: 4096, cpus: 2, pids_limit: 512 },
+  };
+
+  it("badges a session the spawn path reported degraded, with the backend's reason", () => {
+    // A reason `IsolationSpawnSpec::effective` emits, verbatim.
+    const reason = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
+    const badge = isolationReducedBadge({ ...asked, egress_mode: "open", degraded_reason: reason });
+    expect(badge?.label).toBe(ISOLATION_REDUCED_LABEL);
+    expect(badge?.title).toContain(reason);
+  });
+
+  it("shows nothing for a session running as asked, without isolation, or with a blank reason", () => {
+    expect(isolationReducedBadge(asked)).toBeNull();
+    expect(isolationReducedBadge(undefined)).toBeNull();
+    expect(isolationReducedBadge(null)).toBeNull();
+    expect(isolationReducedBadge({ ...asked, degraded_reason: "  " })).toBeNull();
   });
 });

@@ -74,6 +74,20 @@ export interface IsolationPolicy {
   break_glass_devcontainer: boolean;
 }
 
+/**
+ * The isolation a session actually runs under (`EffectiveIsolation` in
+ * `isolation/policy.rs`). `egress_mode` is what is enforced, not what was
+ * asked for; `degraded_reason` says why the two differ.
+ */
+export interface EffectiveIsolation {
+  owner: SandboxOwner;
+  posture: IsolationPosture;
+  runtime: ContainerRuntimeKind;
+  egress_mode: EgressMode;
+  limits: ResourceLimits;
+  degraded_reason?: string;
+}
+
 export interface EnterprisePostureFloor {
   min_posture: IsolationPosture;
   mandatory_deny_read: string[];

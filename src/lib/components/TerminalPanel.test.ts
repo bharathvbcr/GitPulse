@@ -767,9 +767,18 @@ describe("TerminalPanel reads a failed listing as failed, not empty", () => {
 
 describe("gate posture on the tab strip (spec 004 T-05)", () => {
   it("labels a tab from the shared posture helper, not a launcher list of its own", () => {
-    expect(source).toContain('import { gatePostureBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";');
+    expect(source).toContain('import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";');
     expect(source).toContain("{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}");
     expect(source).toContain('data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>');
     expect(source).not.toMatch(/launcher === "agy"[^\n]*No gate/);
+  });
+
+  // O1: the isolation badge comes from what the session's own start reported,
+  // through the same helper module, never from the launcher or the saved policy.
+  it("labels a tab's reduced isolation from what its session reported", () => {
+    expect(source).toContain("onIsolation={(isolation) => { tabIsolation = { ...tabIsolation, [tab.id]: isolation }; }}");
+    expect(source).toContain("{@const reduced = isolationReducedBadge(tabIsolation[tab.id])}");
+    expect(source).toContain('data-testid="terminal-tab-isolation-reduced" title={reduced.title}> · {reduced.label}</span>');
+    expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
