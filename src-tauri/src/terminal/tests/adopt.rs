@@ -1,0 +1,135 @@
+//! A child spawned through orchestration is shown by the view that adopts it
+//! (`attach_session`). A child that starts at a size other than the one it is
+//! shown at is resized on adoption, which sends it a `SIGWINCH` and has a
+//! full-screen program repaint over a screen the replay already drew.
+use super::{init_test_repo, recording, wait_until};
+use crate::terminal::orchestrate::{execute, OrchestrateCall};
+use crate::terminal::*;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+fn seen(log: &Arc<Mutex<Vec<Vec<u8>>>>) -> String {
+    String::from_utf8_lossy(&log.lock().unwrap().concat()).into_owned()
+}
+
+fn spawn_call(
+    repo: &str,
+    parent: &str,
+    token: &str,
+    size: (Option<u16>, Option<u16>),
+) -> OrchestrateCall {
+    OrchestrateCall::Spawn {
+        repo_path: repo.into(),
+        caller_session_id: Some(parent.into()),
+        caller_token: Some(token.into()),
+        external_caller_id: None,
+        launcher: Some("shell".into()),
+        cwd: None,
+        // The child reports the size its PTY has, over and over: an
+        // interactive shell never sees a `SIGWINCH` while a job runs, so a
+        // trap would show nothing. The doubled quotes keep the echoed command
+        // line from reading as the output it prints.
+        command: Some("echo rea''dy; while :; do stty size; sleep 0.1; done".into()),
+        prompt: None,
+        title: None,
+        split: Some(true),
+        rows: size.0,
+        cols: size.1,
+        agent: None,
+        name: None,
+        labels: None,
+        outlive_parent: None,
+        isolate_worktree: None,
+        worktree_branch: None,
+        pool_id: None,
+    }
+}
+
+/// Spawns a child of a parent whose pane is `parent_size`, adopts it at
+/// `shown_at`, and returns what the adopting view was shown and kept seeing.
+fn adopt(
+    parent_size: (u16, u16),
+    child_size: (Option<u16>, Option<u16>),
+    shown_at: (u16, u16),
+) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    init_test_repo(dir.path());
+    let repo = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let state = TerminalSessions::default();
+    let ui = crate::terminal::orchestrate::tests::TestUiSink::default();
+    let parent = "term-93001-1";
+    let token = state
+        .orchestration
+        .register_test_parent(parent, std::path::Path::new(&repo));
+    state
+        .orchestration
+        .resize(parent, parent_size.0, parent_size.1);
+    let spawned = execute(&state, &ui, spawn_call(&repo, parent, &token, child_size))
+        .expect("the parent spawns a child");
+    let child = spawned["child_session_id"].as_str().unwrap().to_string();
+    let ready = |text: &str| text.contains("ready");
+    let read_child = || {
+        execute(
+            &state,
+            &ui,
+            OrchestrateCall::Read {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                child_session_id: child.clone(),
+                max_lines: None,
+                offset_lines: None,
+                grep: None,
+                last_command_only: None,
+            },
+        )
+        .map(|read| read["text"].as_str().unwrap_or_default().to_string())
+        .unwrap_or_default()
+    };
+    // The trap is set once the shell has printed `ready`.
+    assert!(
+        wait_until(Duration::from_secs(20), || ready(&read_child())),
+        "the child never printed ready: {:?}",
+        read_child()
+    );
+    let (view, shown) = recording();
+    attach_session(&state, &child, shown_at.0, shown_at.1, view).expect("the view adopts it");
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown);
+    let _ = kill_session(&state, &child, KillOrigin::Unspecified);
+    after
+}
+
+/// The defect: a child with no size of its own started at 28x100 whatever its
+/// parent's pane was, so adopting it into the same panel resized it.
+#[test]
+fn a_child_with_no_size_of_its_own_starts_at_its_parents_grid_and_adoption_resizes_nothing() {
+    let after = adopt((36, 120), (None, None), (36, 120));
+    assert!(
+        after.contains("36 120"),
+        "the child reports the grid it is shown at: {after:?}"
+    );
+    // `rows cols` of the default grid, and of the nudge's one column off.
+    for resized in ["28 100", "36 119"] {
+        assert!(
+            !after.contains(resized),
+            "adoption resized the child through {resized}: {after:?}"
+        );
+    }
+}
+
+/// Positive control: a child that was given another size is still resized to
+/// the one it is shown at, so the silence above is the spawn size and not a
+/// trap that never fires.
+#[test]
+fn a_child_adopted_at_another_size_is_still_resized() {
+    let after = adopt((36, 120), (Some(28), Some(100)), (36, 120));
+    assert!(
+        after.contains("28 100") && after.contains("36 120"),
+        "the child was resized from the grid it started at: {after:?}"
+    );
+}

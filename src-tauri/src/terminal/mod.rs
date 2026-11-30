@@ -7424,6 +7424,8 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
+    mod adopt;
+    #[cfg(unix)]
     mod gather;
     #[cfg(unix)]
     mod hidden_stall;
