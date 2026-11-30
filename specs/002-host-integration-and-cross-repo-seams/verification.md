@@ -3,7 +3,7 @@
 ## Deterministic Cross-Repo & Contract Gates
 
 1. **Specification Validation**:
-   - `devcouncil spec validate 002 --strict --json --project-root /Users/bharath/Code/devtools/GitPulse`
+   - `devcouncil spec validate 002 --strict --json --project-root "$PWD"`
 2. **Schema, Vendoring & Contract Parity**:
    - `bun run vendor:check`
    - `bun run check:vendor-schema`

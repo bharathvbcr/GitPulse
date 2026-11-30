@@ -1,6 +1,6 @@
 # Waylode Specifications
 
-7-layer DevCouncil specifications for **Waylode** (`/Users/bharath/Code/devtools/GitPulse`), paired with the cross-repo master ownership contract in `DevCouncil/specs/003-stack-boundaries-and-non-overlap` ([cross-repo master spec](https://github.com/bharathvbcr/DevCouncil/blob/main/specs/003-stack-boundaries-and-non-overlap/spec.md)).
+7-layer DevCouncil specifications for **Waylode** (this repository), paired with the cross-repo master ownership contract in `DevCouncil/specs/003-stack-boundaries-and-non-overlap` ([cross-repo master spec](https://github.com/bharathvbcr/DevCouncil/blob/main/specs/003-stack-boundaries-and-non-overlap/spec.md)).
 
 | Spec | Scope | Canonical Owner | Status |
 | --- | --- | --- | --- |
@@ -22,10 +22,12 @@
 
 ## Validation
 
+Run from the repository root:
+
 ```sh
-devcouncil spec validate 001 --strict --project-root /Users/bharath/Code/devtools/GitPulse
-devcouncil spec validate 002 --strict --project-root /Users/bharath/Code/devtools/GitPulse
-devcouncil spec validate 003 --strict --project-root /Users/bharath/Code/devtools/GitPulse
+devcouncil spec validate 001 --strict --project-root "$PWD"
+devcouncil spec validate 002 --strict --project-root "$PWD"
+devcouncil spec validate 003 --strict --project-root "$PWD"
 node ../DevCouncil/scripts/check-stack-boundaries.mjs --lanes
 ```
 

@@ -3,7 +3,7 @@
   "title": "Waylode Cross-Repo Seam Manifest",
   "version": "1.0.0",
   "owner_repo": "Waylode",
-  "repo_root": "/Users/bharath/Code/devtools/GitPulse",
+  "repo_root": ".",
   "vendored_crates": {
     "manifest": "src-tauri/vendored/VENDOR.json",
     "devcouncil_count": 12,

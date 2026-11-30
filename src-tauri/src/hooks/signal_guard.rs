@@ -3,9 +3,9 @@
 //!
 //! # Why
 //!
-//! `pkill -f "sleep 60" -u bharath` was run by an agent on 2026-10-12. macOS
+//! `pkill -f "sleep 60" -u <user>` was run by an agent on 2026-10-12. macOS
 //! `pkill` parses options with BSD `getopt`, which stops at the first operand,
-//! so `-u` and `bharath` were not a user filter: they were two more patterns,
+//! so `-u` and the user name were not a user filter: they were two more patterns,
 //! OR'd with `sleep 60`, and with `-f` each is matched against the *full
 //! argument list* of every process. Every process with the home directory in
 //! its argv — twenty hosted agent sessions among them — took a SIGTERM. `pkill`
@@ -5288,13 +5288,13 @@ mod tests {
     use super::*;
     use crate::sysload::procscan::AgentKind;
 
-    const HOME: &str = "/Users/bharath";
+    const HOME: &str = "/Users/someone";
     const ME: u32 = 501;
 
     fn fake_env(name: &str) -> Option<String> {
         match name {
             "HOME" => Some(HOME.to_string()),
-            "USER" | "LOGNAME" => Some("bharath".to_string()),
+            "USER" | "LOGNAME" => Some("someone".to_string()),
             _ => None,
         }
     }
@@ -5338,9 +5338,9 @@ mod tests {
             pid,
             ppid,
             &[
-                "/Users/bharath/.local/bin/claude",
+                "/Users/someone/.local/bin/claude",
                 "--settings",
-                "/Users/bharath/.claude/settings.json",
+                "/Users/someone/.claude/settings.json",
             ],
         );
         r.agent = Some(AgentKind::Claude);
@@ -5372,13 +5372,13 @@ mod tests {
                 1,
                 &[
                     "node",
-                    "/Users/bharath/Code/app/server.js",
+                    "/Users/someone/Code/app/server.js",
                     "--port",
                     "8080",
                 ],
             ));
         }
-        let data = "/Users/bharath/Library/Application Support/GitPulse";
+        let data = "/Users/someone/Library/Application Support/GitPulse";
         rows.push(row(4000, 1, &["/usr/local/bin/gitpulsed", "--data", data]));
         rows.push(row(
             4001,
@@ -5393,7 +5393,7 @@ mod tests {
         let mut logd = row(5000, 1, &["/usr/libexec/logd"]);
         logd.uid = 0;
         rows.push(logd);
-        let mut root_home = row(5001, 1, &["/usr/sbin/mdworker", "/Users/bharath/Library"]);
+        let mut root_home = row(5001, 1, &["/usr/sbin/mdworker", "/Users/someone/Library"]);
         root_home.uid = 0;
         rows.push(root_home);
         let mut facts = Facts {
@@ -5402,7 +5402,7 @@ mod tests {
             self_pid: 900,
             ..Facts::default()
         };
-        facts.users.insert("bharath".into(), ME);
+        facts.users.insert("someone".into(), ME);
         facts.users.insert("root".into(), 0);
         facts
     }
@@ -5494,11 +5494,11 @@ mod tests {
 
     #[test]
     fn the_incident_command_is_denied_with_the_patterns_the_counts_and_the_fix() {
-        let output = run_in(r#"pkill -f "sleep 60" -u bharath"#, &world());
+        let output = run_in(r#"pkill -f "sleep 60" -u someone"#, &world());
         assert_eq!(classify_output(&output), Out::Deny);
         let reason = reason_of(&output);
         assert!(
-            reason.contains(r#"["sleep 60", "-u", "bharath"]"#),
+            reason.contains(r#"["sleep 60", "-u", "someone"]"#),
             "names the patterns pkill parsed: {reason}"
         );
         assert!(reason.contains("full command line (-f)"), "{reason}");
@@ -5508,7 +5508,7 @@ mod tests {
         );
         assert!(reason.contains("3 GitPulse processes"), "{reason}");
         assert!(
-            reason.contains(r#"pkill -f -u bharath "sleep 60""#),
+            reason.contains(r#"pkill -f -u someone "sleep 60""#),
             "carries the corrected command: {reason}"
         );
         assert!(
@@ -5519,7 +5519,7 @@ mod tests {
 
     #[test]
     fn the_corrected_form_matching_only_sleeps_is_left_to_the_users_rules() {
-        let output = run_in(r#"pkill -u bharath -f "sleep 60""#, &world());
+        let output = run_in(r#"pkill -u someone -f "sleep 60""#, &world());
         assert_eq!(classify_output(&output), Out::Silent, "{output:?}");
     }
 
@@ -5595,7 +5595,7 @@ mod tests {
         let mut job = row(
             4102,
             4101,
-            &["node", "/Users/bharath/Code/web/dev-server.js"],
+            &["node", "/Users/someone/Code/web/dev-server.js"],
         );
         job.hosted = true;
         facts.rows.push(job);
@@ -5625,23 +5625,23 @@ mod tests {
         use Out::{Ask, Deny, Silent};
         let table: &[(&str, Out)] = &[
             // The home directory as a pattern, however it is spelled.
-            ("pkill -f /Users/bharath", Deny),
+            ("pkill -f /Users/someone", Deny),
             ("pkill -f $HOME", Deny),
             ("pkill -f \"$HOME/Code\"", Deny),
             ("pkill -f ~/Code", Deny),
             ("pkill -f ${HOME}", Deny),
-            ("pkill -f bharath", Deny),
+            ("pkill -f someone", Deny),
             // Options after operands become patterns.
             // `-f` after the operand is a pattern against names, which no
             // process here has in its name: harmless in this table, and the
             // same shape as the incident where it is not.
             ("pkill sleep -f", Silent),
             ("pkill -x claude -f", Deny),
-            ("pkill -f sleep -u bharath", Deny),
+            ("pkill -f sleep -u someone", Deny),
             ("pkill -f sleep -u $USER", Deny),
-            ("pkill -9 -f \"sleep 60\" -u bharath", Deny),
-            ("pkill -TERM -f \"sleep 60\" -u bharath", Deny),
-            ("pkill -SIGKILL -f \"sleep 60\" -u bharath", Deny),
+            ("pkill -9 -f \"sleep 60\" -u someone", Deny),
+            ("pkill -TERM -f \"sleep 60\" -u someone", Deny),
+            ("pkill -SIGKILL -f \"sleep 60\" -u someone", Deny),
             ("pkill -15 sleep -x", Silent),
             ("pkill -15 -f sleep -u $HOME", Deny),
             // The same arguments in the right order.
@@ -5660,7 +5660,7 @@ mod tests {
             ("pkill -f gitpulse-mcp", Deny),
             ("pkill -f GitPulse.app", Deny),
             ("pkill -x node", Deny),
-            ("pkill -u bharath", Deny),
+            ("pkill -u someone", Deny),
             ("pkill -v -f xyzzy", Deny),
             ("pkill -P 1 -f server.js", Deny),
             // Only this user's processes can be signalled.
@@ -5672,12 +5672,12 @@ mod tests {
             ("pkill -o -f server.js", Silent),
             ("pkill -n -f claude", Deny),
             // Signal 0 and usage errors send nothing.
-            ("pkill -0 -f bharath", Silent),
+            ("pkill -0 -f someone", Silent),
             ("pkill", Silent),
             ("pkill -f", Silent),
             ("pkill -f ''", Silent),
             ("pkill -Z foo", Silent),
-            ("pgrep -f bharath", Silent),
+            ("pgrep -f someone", Silent),
             // Whole-machine kills.
             ("kill -- -1", Deny),
             ("kill -TERM 0", Deny),
@@ -5702,7 +5702,7 @@ mod tests {
             // killall.
             ("killall node", Deny),
             ("killall claude", Deny),
-            ("killall -u bharath", Deny),
+            ("killall -u someone", Deny),
             ("killall -m .", Deny),
             ("killall -m 'sl.*'", Silent),
             ("killall sleep", Silent),
@@ -5713,27 +5713,27 @@ mod tests {
             ("killall -l", Silent),
             ("killall -0 node", Silent),
             ("killall", Silent),
-            ("killall sleep -u bharath", Silent),
-            ("killall -m sl -u bharath", Silent),
-            ("killall -m . -u bharath", Deny),
+            ("killall sleep -u someone", Silent),
+            ("killall -m sl -u someone", Silent),
+            ("killall -m . -u someone", Deny),
             ("killall -u nobodyatall sleep", Ask),
             ("killall -t ttys001 sleep", Ask),
             // Command substitution, xargs, pipes.
             ("kill $(pgrep -f \"sleep 60\")", Silent),
-            ("kill $(pgrep -f bharath)", Deny),
-            ("kill $(pgrep -f \"sleep 60\" -u bharath)", Deny),
-            ("kill -9 `pgrep -f bharath`", Deny),
-            ("kill \"$(pgrep -f bharath)\"", Deny),
+            ("kill $(pgrep -f someone)", Deny),
+            ("kill $(pgrep -f \"sleep 60\" -u someone)", Deny),
+            ("kill -9 `pgrep -f someone`", Deny),
+            ("kill \"$(pgrep -f someone)\"", Deny),
             ("kill $(pgrep node)", Deny),
             ("kill $(pgrep sleep)", Silent),
             ("kill $(pidof node)", Deny),
             ("pgrep -f \"sleep 60\" | xargs kill", Silent),
-            ("pgrep -f bharath | xargs kill", Deny),
-            ("pgrep -f bharath | xargs kill -9", Deny),
-            ("pgrep -f bharath | xargs -n1 kill", Deny),
-            ("pgrep -f bharath | xargs -I{} kill {}", Deny),
-            ("pgrep -f bharath | xargs -0 kill", Deny),
-            ("pgrep -f bharath | xargs -r -n 1 kill -TERM", Deny),
+            ("pgrep -f someone | xargs kill", Deny),
+            ("pgrep -f someone | xargs kill -9", Deny),
+            ("pgrep -f someone | xargs -n1 kill", Deny),
+            ("pgrep -f someone | xargs -I{} kill {}", Deny),
+            ("pgrep -f someone | xargs -0 kill", Deny),
+            ("pgrep -f someone | xargs -r -n 1 kill -TERM", Deny),
             ("pgrep node | grep -v 3000 | xargs kill", Silent),
             ("pgrep -f claude | grep -v 700 | xargs kill", Deny),
             ("pgrep -f \"sleep 60\" | head -1 | xargs kill", Silent),
@@ -5748,63 +5748,63 @@ mod tests {
             ("echo 1234 | xargs kill", Silent),
             ("echo foo | xargs pkill -f", Ask),
             // Prefixes and wrappers.
-            ("sudo pkill -f bharath", Deny),
-            ("sudo -n pkill -f bharath", Deny),
-            ("sudo -u bharath pkill -f bharath", Deny),
+            ("sudo pkill -f someone", Deny),
+            ("sudo -n pkill -f someone", Deny),
+            ("sudo -u someone pkill -f someone", Deny),
             ("sudo pkill -f \"sleep 60\"", Ask),
-            ("env FOO=1 pkill -f bharath", Deny),
-            ("env -i pkill -f bharath", Deny),
-            ("command pkill -f bharath", Deny),
-            ("exec pkill -f bharath", Deny),
-            ("nohup pkill -f bharath", Deny),
-            ("nice -n 5 pkill -f bharath", Deny),
-            ("timeout 5 pkill -f bharath", Deny),
-            ("FOO=1 pkill -f bharath", Deny),
-            ("/usr/bin/pkill -f bharath", Deny),
-            ("\\pkill -f bharath", Deny),
-            ("time pkill -f bharath", Deny),
-            ("arch -arm64 pkill -f bharath", Deny),
+            ("env FOO=1 pkill -f someone", Deny),
+            ("env -i pkill -f someone", Deny),
+            ("command pkill -f someone", Deny),
+            ("exec pkill -f someone", Deny),
+            ("nohup pkill -f someone", Deny),
+            ("nice -n 5 pkill -f someone", Deny),
+            ("timeout 5 pkill -f someone", Deny),
+            ("FOO=1 pkill -f someone", Deny),
+            ("/usr/bin/pkill -f someone", Deny),
+            ("\\pkill -f someone", Deny),
+            ("time pkill -f someone", Deny),
+            ("arch -arm64 pkill -f someone", Deny),
             ("command -v pkill", Silent),
             // Separators, grouping, nesting.
-            ("echo hi; pkill -f bharath", Deny),
-            ("true && pkill -f bharath", Deny),
-            ("false || pkill -f bharath", Deny),
-            ("echo a | pkill -f bharath", Deny),
-            ("sleep 1 & pkill -f bharath", Deny),
-            ("(pkill -f bharath)", Deny),
-            ("{ pkill -f bharath; }", Deny),
-            ("if true; then pkill -f bharath; fi", Deny),
-            ("for i in 1 2; do pkill -f bharath; done", Deny),
-            ("echo $(pkill -f bharath)", Deny),
-            ("echo `pkill -f bharath`", Deny),
-            ("echo \"$(pkill -f bharath)\"", Deny),
-            ("bash -c 'pkill -f bharath'", Deny),
-            ("sh -c \"pkill -f bharath\"", Deny),
-            ("zsh -lc 'pkill -f bharath'", Deny),
-            ("bash -c 'bash -c \"pkill -f bharath\"'", Deny),
-            ("eval \"pkill -f bharath\"", Deny),
-            ("eval pkill -f bharath", Deny),
-            ("xargs sh -c 'pkill -f bharath'", Deny),
-            ("bash <<EOF\npkill -f bharath\nEOF", Deny),
-            ("bash <<'EOF'\npkill -f bharath\nEOF", Deny),
-            ("sh <<< 'pkill -f bharath'", Deny),
-            ("cat <<EOF\n$(pkill -f bharath)\nEOF", Deny),
+            ("echo hi; pkill -f someone", Deny),
+            ("true && pkill -f someone", Deny),
+            ("false || pkill -f someone", Deny),
+            ("echo a | pkill -f someone", Deny),
+            ("sleep 1 & pkill -f someone", Deny),
+            ("(pkill -f someone)", Deny),
+            ("{ pkill -f someone; }", Deny),
+            ("if true; then pkill -f someone; fi", Deny),
+            ("for i in 1 2; do pkill -f someone; done", Deny),
+            ("echo $(pkill -f someone)", Deny),
+            ("echo `pkill -f someone`", Deny),
+            ("echo \"$(pkill -f someone)\"", Deny),
+            ("bash -c 'pkill -f someone'", Deny),
+            ("sh -c \"pkill -f someone\"", Deny),
+            ("zsh -lc 'pkill -f someone'", Deny),
+            ("bash -c 'bash -c \"pkill -f someone\"'", Deny),
+            ("eval \"pkill -f someone\"", Deny),
+            ("eval pkill -f someone", Deny),
+            ("xargs sh -c 'pkill -f someone'", Deny),
+            ("bash <<EOF\npkill -f someone\nEOF", Deny),
+            ("bash <<'EOF'\npkill -f someone\nEOF", Deny),
+            ("sh <<< 'pkill -f someone'", Deny),
+            ("cat <<EOF\n$(pkill -f someone)\nEOF", Deny),
             ("pkill -f \"sleep 60\" 2>/dev/null", Silent),
-            ("pkill -f bharath 2>&1 | tee log", Deny),
-            ("pkill -f bharath >/dev/null 2>&1 || true", Deny),
-            ("pkill -f bharath &>/dev/null", Deny),
-            ("diff <(pkill -f bharath) x", Deny),
+            ("pkill -f someone 2>&1 | tee log", Deny),
+            ("pkill -f someone >/dev/null 2>&1 || true", Deny),
+            ("pkill -f someone &>/dev/null", Deny),
+            ("diff <(pkill -f someone) x", Deny),
             // Text that mentions signals is not a signal.
-            ("echo \"pkill -f bharath\"", Silent),
-            ("cat <<'EOF'\npkill -f bharath\nEOF", Silent),
+            ("echo \"pkill -f someone\"", Silent),
+            ("cat <<'EOF'\npkill -f someone\nEOF", Silent),
             ("grep -r pkill src", Silent),
-            ("git commit -m 'fix: pkill -f bharath'", Silent),
+            ("git commit -m 'fix: pkill -f someone'", Silent),
             ("echo kill -9 -1", Silent),
             ("ls", Silent),
             ("", Silent),
             ("   \n  ", Silent),
-            ("# pkill -f bharath", Silent),
-            ("echo hi # pkill -f bharath", Silent),
+            ("# pkill -f someone", Silent),
+            ("echo hi # pkill -f someone", Silent),
             // Could not be evaluated: asked, never silent and never allowed.
             ("pkill -f \"$PATTERN\"", Ask),
             ("pkill -f \"foo$(date)\"", Ask),
@@ -5882,10 +5882,10 @@ mod tests {
 
     #[test]
     fn a_killall_with_a_late_option_gets_its_corrected_form() {
-        let output = run_in("killall -m . -u bharath", &world());
+        let output = run_in("killall -m . -u someone", &world());
         assert_eq!(classify_output(&output), Out::Deny);
         let reason = reason_of(&output);
-        assert!(reason.contains("killall -m -u bharath ."), "{reason}");
+        assert!(reason.contains("killall -m -u someone ."), "{reason}");
     }
 
     #[test]
@@ -5956,7 +5956,7 @@ mod tests {
     fn nothing_the_guard_says_is_ever_an_allow() {
         let facts = world();
         for command in [
-            "pkill -f bharath",
+            "pkill -f someone",
             "pkill -f \"sleep 60\"",
             "kill -- -1",
             "kill 1",
@@ -6033,9 +6033,9 @@ mod tests {
             ("pkill -f $'a b'", vec!["pkill", "-f", "a b"]),
             (
                 r#"pkill -f "$HOME/x""#,
-                vec!["pkill", "-f", "/Users/bharath/x"],
+                vec!["pkill", "-f", "/Users/someone/x"],
             ),
-            ("pkill -f ~/x", vec!["pkill", "-f", "/Users/bharath/x"]),
+            ("pkill -f ~/x", vec!["pkill", "-f", "/Users/someone/x"]),
             ("pkill -f '$HOME'", vec!["pkill", "-f", "$HOME"]),
             (r"pkill -f \$HOME", vec!["pkill", "-f", "$HOME"]),
             ("pkill -f 'é ü 日本'", vec!["pkill", "-f", "é ü 日本"]),
@@ -6057,23 +6057,23 @@ mod tests {
 
     #[test]
     fn heredoc_bodies_are_read_not_mistaken_for_commands() {
-        let plan = plan_with("cat <<EOF\npkill -f bharath\nEOF\nls", fake_env);
+        let plan = plan_with("cat <<EOF\npkill -f someone\nEOF\nls", fake_env);
         assert!(plan.is_empty(), "{plan:?}");
-        let plan = plan_with("cat <<-EOF\n\tx\n\tEOF\npkill -f bharath", fake_env);
+        let plan = plan_with("cat <<-EOF\n\tx\n\tEOF\npkill -f someone", fake_env);
         assert_eq!(
             plan.findings.len(),
             1,
             "a command after the heredoc is read"
         );
-        let plan = plan_with("cat <<A <<B\none\nA\ntwo\nB\npkill -f bharath", fake_env);
+        let plan = plan_with("cat <<A <<B\none\nA\ntwo\nB\npkill -f someone", fake_env);
         assert_eq!(plan.findings.len(), 1);
     }
 
     #[test]
     fn a_quoted_heredoc_delimiter_runs_no_substitution() {
-        assert!(plan_with("cat <<'EOF'\n$(pkill -f bharath)\nEOF", fake_env).is_empty());
+        assert!(plan_with("cat <<'EOF'\n$(pkill -f someone)\nEOF", fake_env).is_empty());
         assert_eq!(
-            plan_with("cat <<EOF\n$(pkill -f bharath)\nEOF", fake_env)
+            plan_with("cat <<EOF\n$(pkill -f someone)\nEOF", fake_env)
                 .findings
                 .len(),
             1
@@ -6085,7 +6085,7 @@ mod tests {
     #[test]
     fn adversarial_lines_are_answered_without_panicking_and_in_time() {
         let huge_word = "a".repeat(300_000);
-        let deep = format!("{}pkill -f bharath{}", "$(".repeat(40), ")".repeat(40));
+        let deep = format!("{}pkill -f someone{}", "$(".repeat(40), ")".repeat(40));
         let many_quotes = "'\"".repeat(5_000);
         let long_pipeline = vec!["echo"; 10_000].join(" | ");
         let long_chain = vec!["pkill -f \"sleep 60\""; 10_000].join("; ");
@@ -6093,7 +6093,7 @@ mod tests {
         let cases: Vec<(&str, String)> = vec![
             ("empty", String::new()),
             ("blank", " \t\n ".into()),
-            ("nul", "pkill\0 -f bharath".into()),
+            ("nul", "pkill\0 -f someone".into()),
             ("only nul", "\0\0\0".into()),
             ("lone quote", "'".into()),
             ("lone dquote", "\"".into()),
@@ -6144,9 +6144,9 @@ mod tests {
 
     #[test]
     fn nesting_past_the_limit_is_asked_about_when_it_says_kill() {
-        let deep = format!("{}pkill -f bharath{}", "$(".repeat(40), ")".repeat(40));
+        let deep = format!("{}pkill -f someone{}", "$(".repeat(40), ")".repeat(40));
         assert_eq!(classify_output(&run_in(&deep, &world())), Out::Ask);
-        let within = format!("{}pkill -f bharath{}", "$(".repeat(5), ")".repeat(5));
+        let within = format!("{}pkill -f someone{}", "$(".repeat(5), ")".repeat(5));
         assert_eq!(classify_output(&run_in(&within, &world())), Out::Deny);
     }
 
@@ -6203,13 +6203,13 @@ mod tests {
     fn extra_patterns_after_the_first_operand_are_or_ed() {
         let mut facts = quiet();
         facts.rows.push(row(2200, 1, &["tool", "-u", "x"]));
-        facts.rows.push(row(2201, 1, &["other", "bharath"]));
+        facts.rows.push(row(2201, 1, &["other", "someone"]));
         facts.rows.push(row(2202, 1, &["unrelated"]));
         assert_eq!(
-            pids_of("pkill -f tool -u bharath", &facts),
+            pids_of("pkill -f tool -u someone", &facts),
             vec![2200, 2201]
         );
-        assert_eq!(pids_of("pkill -u bharath -f tool", &facts), vec![2200]);
+        assert_eq!(pids_of("pkill -u someone -f tool", &facts), vec![2200]);
     }
 
     #[test]
@@ -6460,7 +6460,7 @@ mod tests {
         assert_eq!(hit("pkill -U 501 -x svc2"), vec![2301]);
         assert_eq!(hit("pkill -U 501 -x svc"), vec![2300]);
         // psmisc killall -u is the real uid.
-        assert_eq!(hit("killall -u bharath svc2"), vec![2301]);
+        assert_eq!(hit("killall -u someone svc2"), vec![2301]);
         assert_eq!(hit("killall -u root svc"), vec![2300]);
     }
 
@@ -6501,27 +6501,27 @@ mod tests {
     #[test]
     fn procps_reads_options_anywhere_and_long_options_and_one_pattern() {
         // `pkill X -f` is `pkill -f X` there; the macOS reading is kept beside it.
-        let late = spec_of(pgrep_on_linux(&["bharath", "-f"], true));
+        let late = spec_of(pgrep_on_linux(&["someone", "-f"], true));
         assert!(late.full);
-        assert_eq!(late.patterns, vec!["bharath"]);
+        assert_eq!(late.patterns, vec!["someone"]);
         let alt = late.alt.as_ref().expect("the macOS reading is kept");
-        assert_eq!(alt.patterns, vec!["bharath", "-f"]);
+        assert_eq!(alt.patterns, vec!["someone", "-f"]);
         assert_eq!(late.late, vec!["-f"]);
         // Options first: one reading, nothing kept beside it.
-        let plain = spec_of(pgrep_on_linux(&["-f", "bharath"], true));
+        let plain = spec_of(pgrep_on_linux(&["-f", "someone"], true));
         assert!(plain.full && plain.alt.is_none() && plain.late.is_empty());
         // Long options work in pkill, `--inverse` and `--list-full` included.
         let long = spec_of(pgrep_on_linux(&["--full", "--inverse", "x"], true));
         assert!(long.full && long.inverse);
-        let abbreviated = spec_of(pgrep_on_linux(&["--ful", "--euid=bharath", "x"], true));
+        let abbreviated = spec_of(pgrep_on_linux(&["--ful", "--euid=someone", "x"], true));
         assert!(abbreviated.full);
-        assert_eq!(abbreviated.euids, vec!["bharath"]);
-        let separate = spec_of(pgrep_on_linux(&["--uid", "0,bharath", "x"], false));
-        assert_eq!(separate.ruids, vec!["0", "bharath"]);
+        assert_eq!(abbreviated.euids, vec!["someone"]);
+        let separate = spec_of(pgrep_on_linux(&["--uid", "0,someone", "x"], false));
+        assert_eq!(separate.ruids, vec!["0", "someone"]);
         // Short flags cluster, and an argument can be attached.
-        let cluster = spec_of(pgrep_on_linux(&["-fxubharath", "x"], true));
+        let cluster = spec_of(pgrep_on_linux(&["-fxusomeone", "x"], true));
         assert!(cluster.full && cluster.exact);
-        assert_eq!(cluster.euids, vec!["bharath"]);
+        assert_eq!(cluster.euids, vec!["someone"]);
         // `--` ends the options.
         let dashed = spec_of(pgrep_on_linux(&["-f", "--", "-x"], true));
         assert_eq!(dashed.patterns, vec!["-x"]);
@@ -6530,7 +6530,7 @@ mod tests {
         assert!(no_effect(pgrep_on_linux(&["-f", "foo", "bar"], true)));
         // No pattern and no criterion, the same.
         assert!(no_effect(pgrep_on_linux(&["-f"], true)));
-        assert!(!no_effect(pgrep_on_linux(&["-u", "bharath"], true)));
+        assert!(!no_effect(pgrep_on_linux(&["-u", "someone"], true)));
         // An empty pattern matches every process there.
         let empty = spec_of(pgrep_on_linux(&[""], true));
         assert_eq!(empty.patterns, vec![""]);
@@ -6546,8 +6546,8 @@ mod tests {
     fn procps_pkill_takes_a_signal_from_anywhere_in_the_arguments() {
         // `signal_option` scans every word, so a signal after the options (or
         // the pattern) is the signal, not an illegal option.
-        let after = spec_of(pgrep_on_linux(&["-u", "bharath", "-9"], true));
-        assert_eq!(after.euids, vec!["bharath"]);
+        let after = spec_of(pgrep_on_linux(&["-u", "someone", "-9"], true));
+        assert_eq!(after.euids, vec!["someone"]);
         assert!(after.patterns.is_empty());
         let named_after = spec_of(pgrep_on_linux(&["-f", "x", "-TERM"], true));
         assert_eq!(named_after.patterns, vec!["x"]);
@@ -6570,7 +6570,7 @@ mod tests {
         // The macOS reading refuses a signal after the options as an illegal
         // option, and reads one after the pattern as one more pattern.
         assert!(matches!(
-            super::parse_pgrep(&words(&["-u", "bharath", "-9"]), true, Dialect::Bsd),
+            super::parse_pgrep(&words(&["-u", "someone", "-9"]), true, Dialect::Bsd),
             Parsed::NoEffect(_)
         ));
         let bsd = spec_of(super::parse_pgrep(
@@ -6675,14 +6675,14 @@ mod tests {
         let prefix = killall_spec_of(killall_on_linux(&["-reg", "-ign", "x"]));
         assert!(prefix.regex && prefix.icase);
         // Options anywhere, a user alone, the signal as an option or by name.
-        let late = killall_spec_of(killall_on_linux(&["x", "-u", "bharath"]));
-        assert_eq!(late.user.as_deref(), Some("bharath"));
+        let late = killall_spec_of(killall_on_linux(&["x", "-u", "someone"]));
+        assert_eq!(late.user.as_deref(), Some("someone"));
         assert_eq!(late.names, vec!["x"]);
         assert!(late.alt.is_some(), "the macOS reading is kept beside it");
-        let user_only = killall_spec_of(killall_on_linux(&["-u", "bharath"]));
+        let user_only = killall_spec_of(killall_on_linux(&["-u", "someone"]));
         assert!(user_only.names.is_empty() && user_only.user.is_some());
-        let attached = killall_spec_of(killall_on_linux(&["-ubharath", "x"]));
-        assert_eq!(attached.user.as_deref(), Some("bharath"));
+        let attached = killall_spec_of(killall_on_linux(&["-usomeone", "x"]));
+        assert_eq!(attached.user.as_deref(), Some("someone"));
         for args in [
             vec!["-HUP", "x"],
             vec!["-9", "x"],
@@ -6754,11 +6754,11 @@ mod tests {
 
     #[test]
     fn the_incident_command_is_still_refused_on_linux_where_the_options_are_options() {
-        // procps reads `-u bharath` as the user filter, which is narrower; the
+        // procps reads `-u someone` as the user filter, which is narrower; the
         // macOS reading is wider and is kept, so the set is not smaller.
         let output = run_on(
             Dialect::Procps,
-            r#"pkill -f "sleep 60" -u bharath"#,
+            r#"pkill -f "sleep 60" -u someone"#,
             &world(),
         );
         assert_eq!(classify_output(&output), Out::Deny);
@@ -6770,7 +6770,7 @@ mod tests {
             "{reason}"
         );
         assert!(
-            reason.contains(r#"["sleep 60", "-u", "bharath"]"#),
+            reason.contains(r#"["sleep 60", "-u", "someone"]"#),
             "the patterns the macOS reading takes: {reason}"
         );
         assert!(
@@ -6796,12 +6796,12 @@ mod tests {
 
     #[test]
     fn a_signal_written_after_the_options_is_not_a_silent_pass_on_linux() {
-        // `pkill -u bharath -9` kills every process of the user on Linux. The
+        // `pkill -u someone -9` kills every process of the user on Linux. The
         // macOS reading calls `-9` an illegal option and signals nothing.
-        let on_linux = run_on(Dialect::Procps, "pkill -u bharath -9", &world());
+        let on_linux = run_on(Dialect::Procps, "pkill -u someone -9", &world());
         assert_eq!(classify_output(&on_linux), Out::Deny, "{on_linux:?}");
         assert_eq!(
-            classify_output(&run_on(Dialect::Bsd, "pkill -u bharath -9", &world())),
+            classify_output(&run_on(Dialect::Bsd, "pkill -u someone -9", &world())),
             Out::Silent
         );
         // The long form of an option, which macOS has no such thing as.
@@ -6861,13 +6861,13 @@ mod tests {
     #[test]
     fn a_killall_late_option_is_counted_both_ways_on_linux() {
         let facts = world();
-        let hits = pids_in(Dialect::Procps, "killall sleep -u bharath", &facts);
+        let hits = pids_in(Dialect::Procps, "killall sleep -u someone", &facts);
         assert_eq!(hits.len(), 8, "{hits:?}");
-        // The macOS reading takes `-u` and `bharath` as more names and finds
+        // The macOS reading takes `-u` and `someone` as more names and finds
         // none; procps reads the option. The union is what is counted.
-        assert!(pids_in(Dialect::Bsd, "killall sleep -u bharath", &facts).len() == 8);
+        assert!(pids_in(Dialect::Bsd, "killall sleep -u someone", &facts).len() == 8);
         assert!(matches!(
-            sel_in(Dialect::Procps, "killall sleep -u bharath"),
+            sel_in(Dialect::Procps, "killall sleep -u someone"),
             Some(Sel::Killall(KillallSpec { alt: Some(_), .. }))
         ));
     }
@@ -6921,8 +6921,8 @@ mod tests {
             (vec!["-f", "a", "-u", "b"], vec!["a", "-u", "b"], vec!["-u"]),
             (vec!["a", "-f"], vec!["a", "-f"], vec!["-f"]),
             (vec!["-fx", "a"], vec!["a"], vec![]),
-            (vec!["-ubharath", "a"], vec!["a"], vec![]),
-            (vec!["-u", "bharath", "a"], vec!["a"], vec![]),
+            (vec!["-usomeone", "a"], vec!["a"], vec![]),
+            (vec!["-u", "someone", "a"], vec!["a"], vec![]),
             (vec!["--", "-a"], vec!["-a"], vec![]),
             (vec!["a", "--", "b"], vec!["a", "--", "b"], vec![]),
             (vec!["-", "a"], vec!["-", "a"], vec![]),
@@ -7589,7 +7589,7 @@ mod tests {
             "su -c 'pkill -f claude' other",
             "env -S 'pkill -f claude'",
             "docker exec c pkill -f claude",
-            "skill -9 -u bharath",
+            "skill -9 -u someone",
             "fuser -k 8080/tcp",
             "killall5 -9",
             "k -f claude",
@@ -8415,7 +8415,7 @@ mod tests {
 
         const PIECES: [&str; 40] = [
             "pkill", "killall", "kill", "xargs", "pgrep", "sudo", "env", "bash -c", "-f", "-u",
-            "-9", "-1", "--", "0", "sleep 60", "bharath", "$(", ")", "`", "'", "\"", "\\", "|",
+            "-9", "-1", "--", "0", "sleep 60", "someone", "$(", ")", "`", "'", "\"", "\\", "|",
             ";", "&&", "||", "&", "<<", "EOF", "\n", " ", "$HOME", "$X", "(", "{", "}", ">",
             "2>&1", "#", "é",
         ];

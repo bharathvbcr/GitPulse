@@ -7455,12 +7455,12 @@ mod tests {
                 "hook_event_name": "sessionStart",
                 "cursor_version": "3.20.7",
                 "composer_mode": "agent",
-                "workspace_roots": ["/Users/bharath/Code/devtools/GitPulse"],
+                "workspace_roots": ["/Users/someone/Code/devtools/GitPulse"],
             })
             .to_string(),
         )
         .expect("Cursor payload parses");
-        assert_eq!(input.cwd, "/Users/bharath/Code/devtools/GitPulse");
+        assert_eq!(input.cwd, "/Users/someone/Code/devtools/GitPulse");
         assert!(
             input.is_cursor,
             "cursor_version must select the Cursor stdout schema"
