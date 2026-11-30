@@ -69,9 +69,10 @@ pub struct ServeConfig {
 const ACTIVE_LOOK: Duration = Duration::from_secs(2);
 
 /// How long the accept loop sleeps. An idle host sleeps until it is due to
-/// exit, and wakes for nothing else but a connection or a retire; one that is
-/// not idle looks again after `ACTIVE_LOOK`, or half its idle limit if that is
-/// shorter.
+/// exit, and wakes for nothing else but a connection, a granted retire, an
+/// introduction ending (`Introducing`'s drop, a failed hello included) or an
+/// app leaving (`disconnected`); one that is not idle looks again after
+/// `ACTIVE_LOOK`, or half its idle limit if that is shorter.
 fn accept_wait(idle_for: Option<Duration>, idle_exit: Duration) -> Duration {
     match idle_for {
         Some(idle_for) => idle_exit.saturating_sub(idle_for),
@@ -380,8 +381,9 @@ struct Host {
     holds: Mutex<HashMap<String, engine::MasterHold>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
-    /// Wakes the accept loop when `retire` is set, which it would otherwise
-    /// find only at its next look.
+    /// Wakes the accept loop when `retire` is set, when an introduction ends
+    /// and when an app leaves, which it would otherwise find only at its next
+    /// look.
     wake: crate::local_socket::Wake,
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
