@@ -44,12 +44,20 @@ pub(crate) fn relay_tls_client_config() -> Result<Arc<rustls::ClientConfig>, Str
     if !loaded.errors.is_empty() {
         log::warn!(target: "wayloded", "relay tls: {} native root certificate load error(s): {:?}", loaded.errors.len(), loaded.errors);
     }
+    relay_tls_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
+}
+
+/// The config for a given root set, split from the OS lookup so the fail-closed refusal is
+/// testable on every host. `load_errors` is only text for the refusal.
+pub(super) fn relay_tls_config_from_roots(
+    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+    load_errors: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
     let mut roots = rustls::RootCertStore::empty();
-    let (added, _ignored) = roots.add_parsable_certificates(loaded.certs);
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
     if added == 0 {
         return Err(format!(
-            "no usable root certificates in the OS trust store (errors: {:?})",
-            loaded.errors
+            "no usable root certificates in the OS trust store (errors: {load_errors})"
         ));
     }
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -702,17 +710,13 @@ pub async fn run_host_tunnel_once(
         Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
         Err(e) => return TunnelSessionEnd::TransportError(format!("relay tls config: {e}")),
     };
-    let (ws_stream, _resp) = match tokio_tungstenite::connect_async_tls_with_config(
-        req,
-        None,
-        false,
-        Some(connector),
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
-    };
+    let (ws_stream, _resp) =
+        match tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
+        };
 
     let host_epoch = noise_mgr
         .lock()

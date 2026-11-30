@@ -838,20 +838,22 @@ fn legacy_log_dir() -> Option<PathBuf> {
 fn platform_log_dir(brand: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Logs").join(brand))
+        crate::env_compat::absolute_base(std::env::var_os("HOME"))
+            .map(|home| home.join("Library/Logs").join(brand))
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA").map(|base| PathBuf::from(base).join(brand).join("logs"))
+        crate::env_compat::absolute_base(std::env::var_os("LOCALAPPDATA"))
+            .map(|base| base.join(brand).join("logs"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("XDG_STATE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state"))
-            })
-            .map(|base| base.join(brand.to_ascii_lowercase()))
+        crate::env_compat::xdg_base(
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+            ".local/state",
+        )
+        .map(|base| base.join(brand.to_ascii_lowercase()))
     }
 }
 
@@ -2762,6 +2764,53 @@ mod tests {
                 .unwrap_or_else(|| panic!("{shipped} must keep a durable log"));
             assert_eq!(stem, shipped);
             assert!(!dir.as_os_str().is_empty());
+        }
+    }
+
+    /// A relative `XDG_STATE_HOME` or `HOME` would put the durable log inside
+    /// whichever working tree the process started in.
+    #[test]
+    fn the_default_log_dir_ignores_a_relative_or_empty_base() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().expect("home");
+
+        #[cfg(target_os = "macos")]
+        {
+            for bad in ["", "rel-home"] {
+                let _env = bind_env(&serial).set("HOME", bad);
+                assert_eq!(platform_log_dir("Waylode"), None, "HOME={bad:?}");
+            }
+            let _env = bind_env(&serial).set("HOME", home.path());
+            assert_eq!(
+                platform_log_dir("Waylode"),
+                Some(home.path().join("Library/Logs/Waylode"))
+            );
+        }
+        #[cfg(target_os = "windows")]
+        {
+            for bad in ["", "rel-local"] {
+                let _env = bind_env(&serial).set("LOCALAPPDATA", bad);
+                assert_eq!(platform_log_dir("Waylode"), None, "LOCALAPPDATA={bad:?}");
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            {
+                let _env = bind_env(&serial)
+                    .set("XDG_STATE_HOME", ".state")
+                    .set("HOME", home.path());
+                assert_eq!(
+                    platform_log_dir("Waylode"),
+                    Some(home.path().join(".local/state/waylode"))
+                );
+            }
+            for bad in ["", "rel-home"] {
+                let _env = bind_env(&serial)
+                    .set("XDG_STATE_HOME", ".state")
+                    .set("HOME", bad);
+                assert_eq!(platform_log_dir("Waylode"), None, "HOME={bad:?}");
+            }
         }
     }
 

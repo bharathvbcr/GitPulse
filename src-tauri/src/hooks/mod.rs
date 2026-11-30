@@ -1733,6 +1733,8 @@ struct HookPeerRecord {
     pid: Option<u32>,
     #[serde(default)]
     proc_start_ns: Option<u64>,
+    #[serde(default)]
+    proc_identity: Option<String>,
 }
 
 /// Bounded, read-only read of `<git-common-dir>/gitpulse/lanes/peers.json`
@@ -1791,7 +1793,12 @@ fn is_session_live_in_shared(
         }
         let pid_alive = match (peer.pid, peer.proc_start_ns) {
             (Some(pid), Some(start_ns)) => matches!(
-                crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+                crate::workbench::process_birth::recorded_liveness(
+                    pid,
+                    start_ns,
+                    peer.proc_identity.as_deref(),
+                    &crate::workbench::process_birth::running_since,
+                ),
                 crate::workbench::process_birth::Liveness::Alive
             ),
             _ => false,
@@ -5497,11 +5504,17 @@ fn agent_pid_above_hook(
     .unwrap_or(parent)
 }
 
-fn parent_agent_process_identity() -> (Option<u32>, Option<u64>) {
+/// The agent process above this hook: its pid, start stamp and creation identity. The
+/// identity is recorded only when it describes the same observation as the start (see
+/// [`crate::workbench::process_birth::Stamp`]), so it is never paired with another process.
+fn parent_agent_process_identity() -> (Option<u32>, Option<u64>, Option<String>) {
     if let Some((pid, start_ns, _kind)) =
         crate::sysload::procscan::ancestor_agent_process_identity()
     {
-        return (Some(pid), start_ns);
+        let identity = crate::workbench::process_birth::stamp(pid)
+            .filter(|stamp| start_ns.is_none_or(|ns| ns == stamp.start_ns))
+            .map(|stamp| stamp.identity);
+        return (Some(pid), start_ns, identity);
     }
     #[cfg(unix)]
     let parent = {
@@ -5514,7 +5527,7 @@ fn parent_agent_process_identity() -> (Option<u32>, Option<u64>) {
     #[cfg(not(any(unix, windows)))]
     let parent: Option<u32> = None;
     let Some(parent) = parent else {
-        return (None, None);
+        return (None, None, None);
     };
     let pid = agent_pid_above_hook(
         std::process::id(),
@@ -5522,8 +5535,10 @@ fn parent_agent_process_identity() -> (Option<u32>, Option<u64>) {
         &crate::sysload::procscan::parent_of,
         &crate::sysload::procscan::is_agent_process,
     );
-    let start_ns = crate::workbench::process_birth::started_unix_nanos(pid);
-    (Some(pid), start_ns)
+    match crate::workbench::process_birth::stamp(pid) {
+        Some(stamp) => (Some(pid), Some(stamp.start_ns), Some(stamp.identity)),
+        None => (Some(pid), None, None),
+    }
 }
 
 fn is_agy_ide_path(raw: &str) -> bool {
@@ -5685,6 +5700,7 @@ fn persist_agy_workspace_mapping(
     surface: &str,
     pid: Option<u32>,
     proc_start_ns: Option<u64>,
+    proc_identity: Option<String>,
 ) {
     if !input.is_antigravity()
         || !crate::workbench::terminal_command::is_canonical_uuid(&input.session_id)
@@ -5729,6 +5745,7 @@ fn persist_agy_workspace_mapping(
         cwd: (!input.cwd.trim().is_empty()).then(|| input.cwd.trim().to_string()),
         pid,
         proc_start_ns,
+        proc_identity,
         surface: Some(surface.to_string()),
         updated_at_ms,
     };
@@ -5746,6 +5763,7 @@ fn upsert_hook_peer_on(
     surface: &str,
     pid: Option<u32>,
     proc_start_ns: Option<u64>,
+    proc_identity: Option<String>,
     workspace_paths: &[String],
 ) -> Option<String> {
     let branch = fast_head_branch(root);
@@ -5796,6 +5814,7 @@ fn upsert_hook_peer_on(
                 auto_wake: None,
                 pid,
                 proc_start_ns,
+                proc_identity,
                 transcript_path: (!input.transcript_path.is_empty())
                     .then(|| input.transcript_path.clone()),
             },
@@ -5810,9 +5829,9 @@ fn upsert_hook_peer_on(
 
 fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
     let (provider, surface) = peer_provider_and_surface(input);
-    let (pid, proc_start_ns) = parent_agent_process_identity();
+    let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
     let workspace_paths = merged_input_workspace_paths(input);
-    persist_agy_workspace_mapping(input, surface, pid, proc_start_ns);
+    persist_agy_workspace_mapping(input, surface, pid, proc_start_ns, proc_identity.clone());
     upsert_hook_peer_on(
         root,
         input,
@@ -5821,15 +5840,16 @@ fn upsert_hook_peer(root: &Path, input: &HookInput, turn_state: &str) -> Option<
         surface,
         pid,
         proc_start_ns,
+        proc_identity,
         &workspace_paths,
     )
 }
 
 fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str) -> Option<String> {
     let (provider, surface) = peer_provider_and_surface(input);
-    let (pid, proc_start_ns) = parent_agent_process_identity();
+    let (pid, proc_start_ns, proc_identity) = parent_agent_process_identity();
     let workspace_paths = merged_input_workspace_paths(input);
-    persist_agy_workspace_mapping(input, surface, pid, proc_start_ns);
+    persist_agy_workspace_mapping(input, surface, pid, proc_start_ns, proc_identity.clone());
     let mut primary_peer_id = None;
     for (idx, repo_root) in collect_trusted_hook_roots(input, Some(primary))
         .into_iter()
@@ -5843,6 +5863,7 @@ fn upsert_hook_peers_fanout(primary: &Path, input: &HookInput, turn_state: &str)
             surface,
             pid,
             proc_start_ns,
+            proc_identity.clone(),
             &workspace_paths,
         );
         if idx == 0 {
@@ -14797,6 +14818,7 @@ done
                     turn_state: Some("idle".into()),
                     auto_wake: None,
                     pid: None,
+                    proc_identity: None,
                     proc_start_ns: None,
                     transcript_path: None,
                 },
@@ -16110,5 +16132,24 @@ done
             tool_config::shared_checkout_guard(),
             SharedCheckoutGuardMode::Enforce
         );
+    }
+}
+
+/// `peers.json` is read here through its own narrow record. The creation identity written beside
+/// the start stamp must reach this reader, or its liveness check silently stays on the stamp.
+#[cfg(test)]
+mod hook_peer_identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_creation_identity_is_read_beside_the_start_stamp_and_its_absence_is_fine() {
+        let with: HookPeerRecord = serde_json::from_value(serde_json::json!({
+            "pid": 7, "proc_start_ns": 9, "proc_identity": "linux:b:7:9"
+        }))
+        .unwrap();
+        assert_eq!(with.proc_identity.as_deref(), Some("linux:b:7:9"));
+        let without: HookPeerRecord =
+            serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
+        assert_eq!(without.proc_identity, None);
     }
 }

@@ -2235,9 +2235,8 @@ fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         let _ = linux_name;
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
+        crate::env_compat::absolute_base(std::env::var_os("HOME")).map(|home| {
+            home.join("Library")
                 .join("Application Support")
                 .join(app_name)
         })
@@ -2245,16 +2244,18 @@ fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
         let _ = linux_name;
-        std::env::var_os("APPDATA").map(|base| PathBuf::from(base).join(app_name))
+        crate::env_compat::absolute_base(std::env::var_os("APPDATA"))
+            .map(|base| base.join(app_name))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = app_name;
-        std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .map(|base| base.join(linux_name))
+        crate::env_compat::xdg_base(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+            ".config",
+        )
+        .map(|base| base.join(linux_name))
     }
 }
 
@@ -2275,25 +2276,22 @@ pub fn legacy_config_dir() -> Option<PathBuf> {
 pub fn default_cache_dir() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        std::env::var_os("HOME").map(|home| {
-            PathBuf::from(home)
-                .join("Library")
-                .join("Caches")
-                .join("Waylode")
-        })
+        crate::env_compat::absolute_base(std::env::var_os("HOME"))
+            .map(|home| home.join("Library").join("Caches").join("Waylode"))
     }
     #[cfg(target_os = "windows")]
     {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|base| PathBuf::from(base).join("Waylode").join("Cache"))
+        crate::env_compat::absolute_base(std::env::var_os("LOCALAPPDATA"))
+            .map(|base| base.join("Waylode").join("Cache"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        std::env::var_os("XDG_CACHE_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-            .map(|base| base.join("waylode"))
+        crate::env_compat::xdg_base(
+            std::env::var_os("XDG_CACHE_HOME"),
+            std::env::var_os("HOME"),
+            ".cache",
+        )
+        .map(|base| base.join("waylode"))
     }
 }
 
@@ -6462,6 +6460,62 @@ mod model_setting_tests {
             set_manvi_steward_settings(ManviStewardSettings::default()).unwrap();
             assert_eq!(manvi_steward_settings().clean_retention_days, 3);
         });
+    }
+
+    /// The trust store lives under these directories, and `persistent_root`
+    /// is hermetic under `cfg(test)`, so the environment resolution is
+    /// exercised here directly. A base that is empty or relative would
+    /// resolve against the process's cwd; it must be ignored, and with no
+    /// usable home there is no directory at all (every caller refuses).
+    #[test]
+    fn a_relative_or_empty_base_never_names_the_config_or_cache_dir() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().expect("home");
+
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            #[cfg(target_os = "macos")]
+            let (var, cache_var) = ("HOME", "HOME");
+            #[cfg(target_os = "windows")]
+            let (var, cache_var) = ("APPDATA", "LOCALAPPDATA");
+            for bad in ["", "relative/home"] {
+                let _env = bind_env(&serial).set(var, bad).set(cache_var, bad);
+                assert_eq!(default_config_dir(), None, "{var}={bad:?}");
+                assert_eq!(legacy_config_dir(), None, "{var}={bad:?}");
+                assert_eq!(default_cache_dir(), None, "{cache_var}={bad:?}");
+            }
+            let _env = bind_env(&serial)
+                .set(var, home.path())
+                .set(cache_var, home.path());
+            assert!(default_config_dir().unwrap().starts_with(home.path()));
+            assert!(default_cache_dir().unwrap().starts_with(home.path()));
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            {
+                let _env = bind_env(&serial)
+                    .set("XDG_CONFIG_HOME", ".config")
+                    .set("XDG_CACHE_HOME", ".cache")
+                    .set("HOME", home.path());
+                assert_eq!(
+                    default_config_dir(),
+                    Some(home.path().join(".config").join("waylode"))
+                );
+                assert_eq!(
+                    default_cache_dir(),
+                    Some(home.path().join(".cache").join("waylode"))
+                );
+            }
+            for bad_home in ["", "relative/home"] {
+                let _env = bind_env(&serial)
+                    .set("XDG_CONFIG_HOME", ".config")
+                    .set("XDG_CACHE_HOME", ".cache")
+                    .set("HOME", bad_home);
+                assert_eq!(default_config_dir(), None, "HOME={bad_home:?}");
+                assert_eq!(default_cache_dir(), None, "HOME={bad_home:?}");
+            }
+        }
     }
 
     #[test]

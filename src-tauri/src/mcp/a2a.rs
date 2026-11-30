@@ -414,7 +414,11 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
     let mut provider_session_id = a.provider_session_id.clone();
     let mut terminal_session_id = a.terminal_session_id.clone();
     let mut pid = a.pid;
-    let mut proc_start_ns = pid.and_then(crate::workbench::process_birth::started_unix_nanos);
+    // The start stamp and creation identity of `pid`, kept together: a clock step moves the
+    // stamp on Linux but never the identity, and an identity must never describe another pid.
+    let initial_stamp = pid.and_then(crate::workbench::process_birth::stamp);
+    let mut proc_start_ns = initial_stamp.as_ref().map(|stamp| stamp.start_ns);
+    let mut proc_identity = initial_stamp.map(|stamp| stamp.identity);
 
     if peer_id.is_none()
         && provider_session_id.is_none()
@@ -506,16 +510,28 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             provider_session_id = found.record.provider_session_id;
             terminal_session_id = found.record.terminal_session_id;
             pid = found.record.pid;
-            proc_start_ns = found
-                .record
-                .proc_start_ns
-                .or_else(|| pid.and_then(crate::workbench::process_birth::started_unix_nanos));
+            if found.record.proc_start_ns.is_some() {
+                // The record's own (pid, start, identity), exactly as it holds them.
+                proc_start_ns = found.record.proc_start_ns;
+                proc_identity = found.record.proc_identity.clone();
+            } else {
+                let stamp = pid.and_then(crate::workbench::process_birth::stamp);
+                proc_start_ns = stamp.as_ref().map(|stamp| stamp.start_ns);
+                proc_identity = stamp.map(|stamp| stamp.identity);
+            }
         } else {
             if let Some(cpid) = caller.anc_pid {
                 pid = Some(cpid);
+                let stamp = crate::workbench::process_birth::stamp(cpid);
+                // The ancestor's start as the process scan saw it, when it did; the identity
+                // only when it describes that same start.
+                proc_identity = stamp
+                    .as_ref()
+                    .filter(|stamp| caller.anc_start_ns.is_none_or(|ns| ns == stamp.start_ns))
+                    .map(|stamp| stamp.identity.clone());
                 proc_start_ns = caller
                     .anc_start_ns
-                    .or_else(|| crate::workbench::process_birth::started_unix_nanos(cpid));
+                    .or_else(|| stamp.map(|stamp| stamp.start_ns));
             }
             if let Some(ref prov) = resolved_provider {
                 if let Some(ref role) = a.role {
@@ -561,6 +577,7 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
             auto_wake,
             pid,
             proc_start_ns,
+            proc_identity,
             transcript_path: None,
         },
         capabilities,
@@ -2991,6 +3008,7 @@ mod unit_tests {
                 turn_state: Some("running".into()),
                 auto_wake: Some(false),
                 pid: Some(self_pid),
+                proc_identity: None,
                 proc_start_ns: self_start_ns,
                 transcript_path: None,
             },
@@ -3012,6 +3030,7 @@ mod unit_tests {
                 turn_state: Some("running".into()),
                 auto_wake: Some(false),
                 pid: Some(self_pid),
+                proc_identity: None,
                 proc_start_ns: self_start_ns,
                 transcript_path: None,
             },

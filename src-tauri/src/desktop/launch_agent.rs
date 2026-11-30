@@ -337,16 +337,17 @@ pub fn migrate_macos_autostart_in(
             continue;
         }
         let disabled = is_plist_disabled(&doc);
-        let step_outcome =
-            if !disabled && !target_exists_any_case(launch_agents_dir, new_name, "plist") {
-                if is_translocated(current_exe) {
-                    return Err("the legacy launch-at-login agent exists, but this copy runs from a translocated path".into());
-                }
-                enable()?;
-                AutostartMigration::MigratedAndRemoved
-            } else {
-                AutostartMigration::RemovedLeftover
-            };
+        let step_outcome = if !disabled
+            && !target_exists_any_case(launch_agents_dir, new_name, "plist")
+        {
+            if is_translocated(current_exe) {
+                return Err("the legacy launch-at-login agent exists, but this copy runs from a translocated path".into());
+            }
+            enable()?;
+            AutostartMigration::MigratedAndRemoved
+        } else {
+            AutostartMigration::RemovedLeftover
+        };
         // Propagate bootout errors BEFORE removing the plist so launchd is not
         // left running an unowned job with no file on disk to unload later.
         bootout(&legacy_plist)?;
@@ -483,13 +484,7 @@ pub fn migrate_windows_autostart_with(
                 "could not delete legacy {WIN_RUN_KEY}\\{legacy_name}"
             ));
         }
-        let _ = reg_stdout(&[
-            "delete",
-            WIN_STARTUP_APPROVED_KEY,
-            "/v",
-            legacy_name,
-            "/f",
-        ]);
+        let _ = reg_stdout(&["delete", WIN_STARTUP_APPROVED_KEY, "/v", legacy_name, "/f"]);
         if outcome != AutostartMigration::MigratedAndRemoved {
             outcome = step_outcome;
         }
@@ -546,7 +541,13 @@ fn bootout_legacy_plist(plist: &Path) -> Result<(), String> {
         std::time::Duration::from_secs(5),
         &[],
     )
-    .map_err(|e| format!("launchctl bootout failed for {}: {}", plist.display(), e.message()))?;
+    .map_err(|e| {
+        format!(
+            "launchctl bootout failed for {}: {}",
+            plist.display(),
+            e.message()
+        )
+    })?;
     if output.success {
         return Ok(());
     }
@@ -588,15 +589,12 @@ fn run_reg_stdout(args: &[&str]) -> Result<Option<String>, String> {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn xdg_autostart_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".config"))
-        })
-        .map(|base| base.join("autostart"))
+    crate::env_compat::xdg_base(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+        ".config",
+    )
+    .map(|base| base.join("autostart"))
 }
 
 /// Migrates any legacy `"GitPulse"` / `"gitpulse"` login autostart registration
@@ -1045,7 +1043,10 @@ mod tests {
             refreshed = true;
             std::fs::write(
                 xdg.path().join("waylode.desktop"),
-                format!("[Desktop Entry]\nName=waylode\nExec=\"{}\" --background\n", current.display()),
+                format!(
+                    "[Desktop Entry]\nName=waylode\nExec=\"{}\" --background\n",
+                    current.display()
+                ),
             )
             .unwrap();
             Ok(())
@@ -1232,8 +1233,7 @@ mod tests {
         let xdg = tempfile::tempdir().unwrap();
         let appimage_file = xdg.path().join("Waylode.AppImage");
         std::fs::write(&appimage_file, b"img").unwrap();
-        let effective =
-            effective_linux_executable(mount_exe, Some(appimage_file.as_os_str()));
+        let effective = effective_linux_executable(mount_exe, Some(appimage_file.as_os_str()));
         assert_eq!(effective, appimage_file);
 
         // When Exec= already matches $APPIMAGE, refresh treats it as Current.

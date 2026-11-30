@@ -857,6 +857,8 @@ struct IdePeerRecord {
     #[serde(default)]
     proc_start_ns: Option<u64>,
     #[serde(default)]
+    proc_identity: Option<String>,
+    #[serde(default)]
     updated_at_ms: u64,
 }
 
@@ -1026,9 +1028,15 @@ pub(crate) fn augment_ide_peers_with(
                     crate::engine::agent_bus::now_epoch_ms(),
                 )
                 && match (peer.pid, peer.proc_start_ns) {
-                    (Some(pid), Some(start_ns)) => {
-                        matches!(alive_probe(pid, u128::from(start_ns)), Liveness::Alive)
-                    }
+                    (Some(pid), Some(start_ns)) => matches!(
+                        process_birth::recorded_liveness(
+                            pid,
+                            start_ns,
+                            peer.proc_identity.as_deref(),
+                            alive_probe,
+                        ),
+                        Liveness::Alive
+                    ),
                     _ => false,
                 };
             if !presence_locked && !pid_alive {
@@ -1110,9 +1118,15 @@ pub(crate) fn augment_ide_peers_with(
             continue;
         }
         let pid_alive = match (discovered.pid, discovered.proc_start_ns) {
-            (Some(pid), Some(start_ns)) => {
-                matches!(alive_probe(pid, u128::from(start_ns)), Liveness::Alive)
-            }
+            (Some(pid), Some(start_ns)) => matches!(
+                process_birth::recorded_liveness(
+                    pid,
+                    start_ns,
+                    discovered.proc_identity.as_deref(),
+                    alive_probe,
+                ),
+                Liveness::Alive
+            ),
             _ => false,
         };
         if !discovered.presence_locked && !pid_alive {
@@ -3659,5 +3673,24 @@ mod tests {
             Some(repo_b.path()),
             "distinct repo_b must still attribute when registry_cwd is repo_a: {facet_b_reg:?}"
         );
+    }
+}
+
+/// `peers.json` is read here through its own narrow record. The creation identity written beside
+/// the start stamp must reach this reader, or its liveness check silently stays on the stamp.
+#[cfg(test)]
+mod ide_peer_identity_tests {
+    use super::*;
+
+    #[test]
+    fn the_creation_identity_is_read_beside_the_start_stamp_and_its_absence_is_fine() {
+        let with: IdePeerRecord = serde_json::from_value(serde_json::json!({
+            "pid": 7, "proc_start_ns": 9, "proc_identity": "linux:b:7:9"
+        }))
+        .unwrap();
+        assert_eq!(with.proc_identity.as_deref(), Some("linux:b:7:9"));
+        let without: IdePeerRecord =
+            serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
+        assert_eq!(without.proc_identity, None);
     }
 }

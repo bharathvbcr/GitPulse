@@ -50,6 +50,32 @@ fn the_version_line_lists_trust_among_the_commands() {
     assert!(commands.split(", ").any(|c| c == "trust"), "{commands}");
 }
 
+/// A path that is not valid UTF-8 (a Latin-1 directory on a Linux host) is a usage error with
+/// the documented status 2, not a panic and status 101.
+#[cfg(unix)]
+#[test]
+fn a_non_unicode_argument_exits_2_with_a_usage_message_in_every_build() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_waylode-mcp"));
+    command
+        .arg("trust")
+        .arg(OsString::from_vec(b"/srv/repos/caf\xe9".to_vec()))
+        .stdin(Stdio::null());
+    for name in waylode_lib::agent_env::CLAUDE_CODE_ENV {
+        command.env_remove(name);
+    }
+    let out = command.output_locked().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("argument 2 is not valid UTF-8"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!stderr(&out).contains("panicked"), "{}", stderr(&out));
+    assert!(stdout(&out).is_empty());
+}
+
 #[cfg(feature = "gui")]
 mod desktop_build {
     use super::*;
@@ -64,8 +90,13 @@ mod desktop_build {
         ] {
             let out = mcp(args, &[]);
             assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+            let place = if cfg!(target_os = "macos") {
+                "Mac"
+            } else {
+                "computer"
+            };
             assert!(
-                stderr(&out).contains("Waylode app on this computer"),
+                stderr(&out).contains(&format!("Waylode app on this {place}")),
                 "{}",
                 stderr(&out)
             );
