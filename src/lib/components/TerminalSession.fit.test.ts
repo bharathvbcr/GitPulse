@@ -38,6 +38,13 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
     expect(body).toMatch(/shouldRefit\([^)]*,\s*rendered\)/);
   });
 
+  it("tells the lifecycle the grid a start opens at before it fits the emulator to it", () => {
+    const body = source.slice(source.indexOf("spawn: () => {"), source.indexOf("const cfg = launcherConfig(launcher)"));
+    expect(body).toContain("lifecycle?.startedAt(rows, cols)");
+    expect(body.indexOf("lifecycle?.startedAt(rows, cols)")).toBeLessThan(body.indexOf("startingAtGrid = true"));
+    expect(source).toContain("if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause)");
+  });
+
   it("has exactly one place that resizes the emulator", () => {
     expect(source.match(/fitAddon\.fit\(\)/g)?.length).toBe(1);
     expect(source.match(/\bterm\.resize\(/g)?.length).toBe(1);

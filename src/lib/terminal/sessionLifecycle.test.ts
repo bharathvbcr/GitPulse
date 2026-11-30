@@ -370,6 +370,33 @@ describe("terminal lifecycle races", () => {
     expect(resize).toHaveBeenCalledTimes(2); expect(resize).toHaveBeenLastCalledWith("native-a", 1000, 1000);
     f.owner.dispose(); await flush();
   });
+  it("a start that opens the PTY at a grid supersedes a size queued before it had an id", async () => {
+    // A fit queued grid A while no PTY existed; the grid moved to B without a fit and the start
+    // opened the PTY at B. Sending the stale A afterwards left the PTY at A and the emulator at B.
+    let owner: ReturnType<typeof fixture>["owner"] | null = null;
+    const f = fixture({ spawn: async () => { owner?.startedAt(40, 120); return { id: "native-a", shell: "/bin/sh", cwd: "/repo" }; } });
+    owner = f.owner;
+    f.owner.resize(30, 100, "fit");
+    await f.owner.start(); await flush();
+    expect(f.transport.resize).not.toHaveBeenCalled();
+    f.owner.resize(41, 121, "fit"); await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 41, 121);
+    f.owner.dispose(); await flush();
+  });
+  it("a size queued while the start is in flight still reaches the PTY", async () => {
+    const pending = deferred<{ id: string; shell: string; cwd: string }>();
+    let owner: ReturnType<typeof fixture>["owner"] | null = null;
+    const f = fixture({ spawn: () => { owner?.startedAt(40, 120); return pending.promise; } });
+    owner = f.owner;
+    const started = f.owner.start(); await flush();
+    f.owner.resize(50, 130, "fit");
+    pending.resolve({ id: "native-a", shell: "/bin/sh", cwd: "/repo" });
+    await started; await flush();
+    expect(f.transport.resize).toHaveBeenCalledTimes(1);
+    expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 50, 130);
+    f.owner.dispose(); await flush();
+  });
   it("tells the view that typing is queued behind a slow answer, retracts it, and never fails the session", async () => {
     vi.useFakeTimers();
     try {

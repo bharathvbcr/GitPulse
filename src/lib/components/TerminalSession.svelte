@@ -1500,6 +1500,9 @@
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
+          // would leave the PTY at a grid the emulator has already left.
+          lifecycle?.startedAt(rows, cols);
           // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
           // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
           // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.

@@ -473,6 +473,17 @@ export function createSessionLifecycle(options: {
   return {
     start,
     /**
+     * The grid the process this start opens (or takes over) is given. It
+     * supersedes any size queued while there was no process to tell: that size
+     * is older than this one, and sending it after the start would leave the
+     * PTY at a grid the emulator has already left. A size queued after this
+     * call is newer and still goes out.
+     */
+    startedAt(rows: number, cols: number) {
+      pendingSize = null;
+      sentSize = { rows, cols };
+    },
+    /**
      * Ends the current process (if any) and starts a new one. Never rejects:
      * resolves with what the start did, so a caller counting relaunches counts
      * only real ones.
