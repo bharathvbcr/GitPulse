@@ -4130,10 +4130,15 @@ fn build_tools() -> Vec<Value> {
             json!({
                 "type": "object",
                 "properties": {
-                    "ok": { "type": "boolean" },
+                    "ok": { "type": "boolean", "description": "False when `git worktree list` failed: the worktrees came from a best-effort fallback, so a peer in a worktree it could not see is missing, not absent" },
                     "repo_path": { "type": "string" },
                     "total": { "type": "integer", "minimum": 0 },
                     "peers": { "type": "array" },
+                    "worktrees_ok": { "type": "boolean", "description": "Whether `git worktree list` answered" },
+                    "worktrees_source": { "type": "string", "enum": ["git", "metadata", "this_checkout"], "description": "Where the set of worktrees came from" },
+                    "scan_ok": { "type": "boolean", "description": "Whether the live-session scan observed every agent kind. When false, a peer of an unobserved kind is `liveness: \"unknown\"`, never `\"exited\"`" },
+                    "scan_error": { "type": ["string", "null"], "description": "Which agent kinds the live-session scan could not observe, when `scan_ok` is false" },
+                    "error": { "type": ["string", "null"], "description": "Why the worktree listing failed, when `ok` is false" },
                     "discovery": {
                         "type": "object",
                         "description": "Why the list is what it is: per-provider counts of hook-registered and scan-only peers, whether the Antigravity plugin is staged, and hints for an empty answer",

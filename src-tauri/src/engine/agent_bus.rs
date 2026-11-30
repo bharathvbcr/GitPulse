@@ -4816,17 +4816,47 @@ pub(crate) fn is_external_peer_auto_wake_opted_in(repo_path: &str, session_id: &
     })
 }
 
-/// Lists and reconciles all peers across all worktrees of `repo_path`.
+/// Reconciled peers and how completely they could be observed. A listing that could not look
+/// everywhere says so here, so "could not look" never reads as "no peers" or "exited".
+#[derive(Debug, Clone)]
+pub struct PeerListing {
+    pub peers: Vec<ReconciledPeer>,
+    /// Whether `git worktree list` answered. When it did not, the checkouts came from the
+    /// repository metadata ([`PeerListing::worktrees_source`] `"metadata"`) or only this
+    /// checkout (`"this_checkout"`), which is a best effort.
+    pub worktrees_ok: bool,
+    pub worktrees_error: Option<String>,
+    /// `"git"`, `"metadata"` or `"this_checkout"`: where the set of worktrees came from.
+    pub worktrees_source: &'static str,
+    /// Whether the live-session scan observed every agent kind. When it did not, a peer of an
+    /// unobserved kind with no process of its own to probe is `"unknown"`, never `"exited"`.
+    pub scan_ok: bool,
+    pub scan_error: Option<String>,
+}
+
+/// Lists and reconciles all peers across all worktrees of `repo_path`. A caller that reports the
+/// listing to someone uses [`list_reconciled_peers_reporting`], which says what could not be seen.
 pub fn list_reconciled_peers(repo_path: &str) -> Result<Vec<ReconciledPeer>, CommandError> {
+    list_reconciled_peers_reporting(repo_path).map(|listing| listing.peers)
+}
+
+/// [`list_reconciled_peers`] with how completely the worktrees and live sessions were observed.
+pub fn list_reconciled_peers_reporting(repo_path: &str) -> Result<PeerListing, CommandError> {
     let agy_homes = crate::workbench::conversation::antigravity_homes();
-    list_reconciled_peers_with(
+    let live_obs = crate::insights::live_sessions::observe();
+    list_reconciled_peers_with_tree(
         repo_path,
         &agy_homes,
+        &live_obs,
         &crate::workbench::process_birth::running_since,
         &crate::workbench::conversation::has_saved_transcript,
+        &procscan_parent_of,
+        &list_worktrees_for_peers,
     )
 }
 
+/// The reconciliation with stand-in probes and a fresh scan, for tests.
+#[cfg(test)]
 pub(crate) fn list_reconciled_peers_with(
     repo_path: &str,
     agy_homes: &[PathBuf],
@@ -4843,6 +4873,8 @@ pub(crate) fn list_reconciled_peers_with(
     )
 }
 
+/// The reconciliation over a given scan, with stand-in probes, for tests.
+#[cfg(test)]
 pub(crate) fn list_reconciled_peers_from_observation(
     repo_path: &str,
     agy_homes: &[PathBuf],
@@ -4856,12 +4888,68 @@ pub(crate) fn list_reconciled_peers_from_observation(
         live_obs,
         alive_probe,
         has_transcript,
-        &|pid| {
-            let pid = i32::try_from(pid).ok()?;
-            crate::sysload::procscan::parent_of(pid)
-                .and_then(|(ppid, start_us)| Some((u32::try_from(ppid).ok()?, start_us)))
-        },
+        &procscan_parent_of,
+        &list_worktrees_for_peers,
     )
+    .map(|listing| listing.peers)
+}
+
+/// The parent of `pid` and the parent's start time in microseconds, from the process table.
+fn procscan_parent_of(pid: u32) -> Option<(u32, u64)> {
+    let pid = i32::try_from(pid).ok()?;
+    crate::sysload::procscan::parent_of(pid)
+        .and_then(|(ppid, start_us)| Some((u32::try_from(ppid).ok()?, start_us)))
+}
+
+#[cfg(test)]
+type WorktreeLister = dyn Fn(&str) -> Result<Vec<WorktreeInfo>, CommandError>;
+
+#[cfg(test)]
+thread_local! {
+    /// Worktree listings the peer reconciliation started on this thread.
+    static PEER_LISTINGS_STARTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// A stand-in for `git worktree list` on this thread.
+    static PEER_LISTER_OVERRIDE: std::cell::RefCell<Option<Box<WorktreeLister>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Worktree listings the peer reconciliation started on this thread so far.
+#[cfg(test)]
+pub(crate) fn peer_listings_started() -> usize {
+    PEER_LISTINGS_STARTED.with(std::cell::Cell::get)
+}
+
+/// Replaces `git worktree list` for the peer reconciliation on this thread until the guard drops.
+#[cfg(test)]
+pub(crate) fn override_peer_worktree_listing(
+    lister: Box<WorktreeLister>,
+) -> PeerListerOverrideGuard {
+    PEER_LISTER_OVERRIDE.with(|o| *o.borrow_mut() = Some(lister));
+    PeerListerOverrideGuard
+}
+
+#[cfg(test)]
+pub(crate) struct PeerListerOverrideGuard;
+
+#[cfg(test)]
+impl Drop for PeerListerOverrideGuard {
+    fn drop(&mut self) {
+        PEER_LISTER_OVERRIDE.with(|o| *o.borrow_mut() = None);
+    }
+}
+
+/// The worktrees the peer reconciliation attributes sessions to: one `git worktree list`, with no
+/// per-worktree counts.
+fn list_worktrees_for_peers(repo_path: &str) -> Result<Vec<WorktreeInfo>, CommandError> {
+    #[cfg(test)]
+    {
+        PEER_LISTINGS_STARTED.with(|c| c.set(c.get() + 1));
+        let overridden = PEER_LISTER_OVERRIDE.with(|o| o.borrow().as_ref().map(|f| f(repo_path)));
+        if let Some(answer) = overridden {
+            return answer;
+        }
+    }
+    list_worktrees_lite(repo_path)
 }
 
 /// Whether two spellings name one checkout: equal after trimming, or the same canonical path.
@@ -4931,13 +5019,18 @@ pub(crate) fn list_reconciled_peers_with_tree(
     alive_probe: &dyn Fn(u32, u128) -> crate::workbench::process_birth::Liveness,
     has_transcript: &dyn Fn(&str, &str) -> bool,
     parent_of: &dyn Fn(u32) -> Option<(u32, u64)>,
-) -> Result<Vec<ReconciledPeer>, CommandError> {
+    list_worktrees: &dyn Fn(&str) -> Result<Vec<WorktreeInfo>, CommandError>,
+) -> Result<PeerListing, CommandError> {
     let (repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let repo_common = resolve_git_common_dir(&repo).ok();
     let stored: PeersState = with_bus_lock(&lanes_dir, false, || {
         read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
     })?;
-    let worktrees = list_worktrees_lite(repo_path).unwrap_or_default();
+    let (worktrees, worktrees_error) = match list_worktrees(repo_path) {
+        Ok(listed) => (listed, None),
+        Err(e) => (Vec::new(), Some(e.into_message())),
+    };
+    let mut worktrees_source = "git";
     let mut wt_paths: Vec<String> = Vec::new();
     let mut wt_seen: BTreeSet<String> = BTreeSet::new();
     let mut wt_branch_by_path: HashMap<String, Option<String>> = HashMap::new();
@@ -4961,9 +5054,16 @@ pub(crate) fn list_reconciled_peers_with_tree(
     // and `<private_git_dir>/HEAD` with zero subprocess spawns so active sessions in
     // sibling linked worktrees are never invisible during critical pressure.
     if wt_paths.is_empty() {
-        let fallback_checkouts = admit_worktree_pair_git_safe(repo_path, repo_path)
-            .map(|pair| pair.best_effort_checkouts())
-            .unwrap_or_else(|_| vec![repo.clone()]);
+        let fallback_checkouts = match admit_worktree_pair_git_safe(repo_path, repo_path) {
+            Ok(pair) => {
+                worktrees_source = "metadata";
+                pair.best_effort_checkouts()
+            }
+            Err(_) => {
+                worktrees_source = "this_checkout";
+                vec![repo.clone()]
+            }
+        };
         // Recorded in the spelling `git worktree list` gives the same
         // checkout, not the `\\?\` identity spelling Windows admission uses.
         for checkout in fallback_checkouts {
@@ -4998,6 +5098,25 @@ pub(crate) fn list_reconciled_peers_with_tree(
     }
 
     let live_facet = crate::insights::live_sessions::attribute(live_obs, &wt_paths);
+    let scan_errors: Vec<String> = live_facet
+        .kinds
+        .iter()
+        .filter(|k| !k.ok)
+        .map(|k| format!("{}: {}", k.kind, k.error))
+        .chain(
+            (!live_facet.attribution_error.is_empty())
+                .then(|| live_facet.attribution_error.clone()),
+        )
+        .collect();
+    // Why a peer of this provider cannot be judged exited from its absence in the scan: its kind
+    // could not be observed.
+    let unobserved_kind = |provider: &str| {
+        live_facet
+            .kinds
+            .iter()
+            .find(|k| !k.ok && providers_match(provider, &k.kind))
+            .map(|k| format!("{} sessions could not be observed: {}", k.kind, k.error))
+    };
     let mut live_by_pid: HashMap<u32, (&crate::insights::LiveSession, &str)> = HashMap::new();
     let mut live_by_sid: HashMap<String, (&crate::insights::LiveSession, &str)> = HashMap::new();
     for wt in &live_facet.worktrees {
@@ -5093,6 +5212,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
             }
         }
 
+        let mut probed_gone = false;
         if !is_alive {
             if let (Some(pid), Some(start_ns)) = (peer.pid, peer.proc_start_ns) {
                 if peer.turn_state != "exited" {
@@ -5103,7 +5223,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                         alive_probe,
                     ) {
                         crate::workbench::process_birth::Liveness::Alive => is_alive = true,
-                        crate::workbench::process_birth::Liveness::Gone => {}
+                        crate::workbench::process_birth::Liveness::Gone => probed_gone = true,
                         crate::workbench::process_birth::Liveness::Unknown(why) => {
                             unknown_reason = Some(why);
                         }
@@ -5115,6 +5235,15 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 }
             }
         }
+        // Absent from a scan that could not observe its kind, with no process of its own that
+        // was seen to be gone and no recorded exit: could not look, which is not "exited".
+        let scan_blind =
+            if !is_alive && unknown_reason.is_none() && !probed_gone && peer.turn_state != "exited"
+            {
+                unobserved_kind(&peer.provider)
+            } else {
+                None
+            };
 
         // Only mark a PID as covered when the stored peer actually owns that live process
         // (either alive with matching proc_start_ns, or Unknown, or no proc_start_ns on
@@ -5161,17 +5290,29 @@ pub(crate) fn list_reconciled_peers_with_tree(
             peer.turn_state = "unknown".to_string();
             ("unknown".to_string(), Some(why))
         } else {
-            peer.turn_state = "exited".to_string();
             let resumable = sid_lower
                 .as_deref()
                 .is_some_and(|s| has_transcript(&peer.provider, s));
             if resumable {
+                // Still a send target (`requires_resume`); the reason says when its liveness
+                // could not be verified.
+                peer.turn_state = "exited".to_string();
                 let idle_ms = now_epoch_ms().saturating_sub(peer.updated_at_ms);
+                let unverified = scan_blind
+                    .map(|why| format!("; not verified stopped: {why}"))
+                    .unwrap_or_default();
                 (
                     "resumable".to_string(),
-                    Some(format!("last active {} ago", age_label(idle_ms))),
+                    Some(format!(
+                        "last active {} ago{unverified}",
+                        age_label(idle_ms)
+                    )),
                 )
+            } else if let Some(why) = scan_blind {
+                peer.turn_state = "unknown".to_string();
+                ("unknown".to_string(), Some(why))
             } else {
+                peer.turn_state = "exited".to_string();
                 ("exited".to_string(), None)
             }
         };
@@ -5261,7 +5402,14 @@ pub(crate) fn list_reconciled_peers_with_tree(
     }
 
     out.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
-    Ok(out)
+    Ok(PeerListing {
+        peers: out,
+        worktrees_ok: worktrees_error.is_none(),
+        worktrees_error,
+        worktrees_source,
+        scan_ok: scan_errors.is_empty(),
+        scan_error: (!scan_errors.is_empty()).then(|| scan_errors.join("; ")),
+    })
 }
 
 /// Resolves a target selector (`peer_id`, `provider_session_id`, `terminal_session_id`,
@@ -10035,7 +10183,172 @@ mod tests {
         obs: &crate::insights::live_sessions::Observation,
         tree: &dyn Fn(u32) -> Option<(u32, u64)>,
     ) -> Vec<ReconciledPeer> {
-        list_reconciled_peers_with_tree(anchor, &[], obs, &gone, &|_, _| false, tree).unwrap()
+        list_reconciled_peers_with_tree(
+            anchor,
+            &[],
+            obs,
+            &gone,
+            &|_, _| false,
+            tree,
+            &list_worktrees_lite,
+        )
+        .unwrap()
+        .peers
+    }
+
+    /// A failed `git worktree list` is reported beside the peers, never folded into "no
+    /// worktrees": the listing says it fell back to the repository metadata.
+    #[test]
+    fn a_failed_worktree_listing_is_reported_and_the_metadata_fallback_is_named() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let obs = obs_of("claude", Vec::new());
+        let failing = |_: &str| -> Result<Vec<WorktreeInfo>, CommandError> {
+            Err(CommandError::plain("git worktree list: shed under load"))
+        };
+        let listing = list_reconciled_peers_with_tree(
+            anchor,
+            &[],
+            &obs,
+            &gone,
+            &|_, _| false,
+            &|_| None,
+            &failing,
+        )
+        .unwrap();
+        assert!(!listing.worktrees_ok);
+        assert!(
+            listing
+                .worktrees_error
+                .as_deref()
+                .is_some_and(|e| e.contains("shed under load")),
+            "{listing:?}"
+        );
+        assert_eq!(listing.worktrees_source, "metadata");
+        assert!(listing.scan_ok, "{listing:?}");
+
+        let answered = list_reconciled_peers_with_tree(
+            anchor,
+            &[],
+            &obs,
+            &gone,
+            &|_, _| false,
+            &|_| None,
+            &list_worktrees_lite,
+        )
+        .unwrap();
+        assert!(answered.worktrees_ok);
+        assert_eq!(answered.worktrees_source, "git");
+        assert!(answered.worktrees_error.is_none());
+    }
+
+    /// A peer that is absent from a scan that could not observe its kind, with no process of its
+    /// own seen gone, could not be looked at: `unknown`, never `exited`. A peer whose own process
+    /// was probed gone is still `exited`.
+    #[test]
+    fn a_peer_of_a_kind_the_scan_could_not_observe_is_unknown_not_exited() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let unseen = upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "codex".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("1a2b3c4d-0000-4000-8000-00000000000a".into()),
+                worktree_path: anchor.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let probed = upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "codex".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("1a2b3c4d-0000-4000-8000-00000000000b".into()),
+                worktree_path: anchor.into(),
+                pid: Some(4_000_001),
+                proc_start_ns: Some(1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let saved = upsert_peer(
+            anchor,
+            PeerUpsert {
+                provider: "codex".into(),
+                surface: "external_cli".into(),
+                provider_session_id: Some("1a2b3c4d-0000-4000-8000-00000000000c".into()),
+                worktree_path: anchor.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let has_transcript =
+            |_: &str, sid: &str| sid.eq_ignore_ascii_case("1a2b3c4d-0000-4000-8000-00000000000c");
+        let obs = vec![crate::insights::live_sessions::KindObservation {
+            kind: "codex".into(),
+            ok: false,
+            error: "the process table could not be scanned: EPERM".into(),
+            ..Default::default()
+        }];
+        let listing = list_reconciled_peers_with_tree(
+            anchor,
+            &[],
+            &obs,
+            &gone,
+            &has_transcript,
+            &|_| None,
+            &list_worktrees_lite,
+        )
+        .unwrap();
+        assert!(!listing.scan_ok);
+        assert!(listing
+            .scan_error
+            .as_deref()
+            .is_some_and(|e| e.contains("EPERM")));
+        let by_id = |id: &str| {
+            listing
+                .peers
+                .iter()
+                .find(|p| p.record.peer_id == id)
+                .unwrap_or_else(|| panic!("{id} missing: {listing:?}"))
+        };
+        let unseen_row = by_id(&unseen.peer_id);
+        assert_eq!(unseen_row.liveness, "unknown", "{unseen_row:?}");
+        assert!(unseen_row
+            .liveness_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("could not be observed")));
+        assert_eq!(by_id(&probed.peer_id).liveness, "exited");
+        // A saved transcript keeps it a send target (`requires_resume`), with the gap named.
+        let saved_row = by_id(&saved.peer_id);
+        assert_eq!(saved_row.liveness, "resumable", "{saved_row:?}");
+        assert!(saved_row
+            .liveness_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("not verified stopped")));
+
+        // The same records under a scan that did observe codex: absent means exited.
+        let seen = obs_of("codex", Vec::new());
+        let observed = list_reconciled_peers_with_tree(
+            anchor,
+            &[],
+            &seen,
+            &gone,
+            &|_, _| false,
+            &|_| None,
+            &list_worktrees_lite,
+        )
+        .unwrap();
+        let row = observed
+            .peers
+            .iter()
+            .find(|p| p.record.peer_id == unseen.peer_id)
+            .unwrap();
+        assert_eq!(row.liveness, "exited");
     }
 
     /// A hook records its parent pid, which is a shell between it and the agent when the hook
