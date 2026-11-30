@@ -940,6 +940,23 @@ impl HostClient {
         .map(|_| ())
     }
 
+    /// `HostClient::ack` sent without waiting for the host's answer: the
+    /// price of the one-way form, for `terminal/tests/ack_cost.rs` to read.
+    #[cfg(test)]
+    pub(in crate::terminal) fn ack_one_way(&self, session: &str, bytes: usize) -> Result<(), String> {
+        let Some(conn) = self.inner.current() else {
+            return Ok(());
+        };
+        conn.send(
+            Request::Ack {
+                session: session.to_owned(),
+                bytes,
+            },
+            &[],
+            None,
+        )
+    }
+
     /// The lane that carries `session`'s keystrokes.
     pub(crate) fn input_lane(&self, session: &str) -> Result<Executor, String> {
         lock(&self.inner.proxies)

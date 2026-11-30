@@ -3467,3 +3467,14 @@ Measured (this host, load 7 per core, 44 GB swap, fseventsd delivery visibly sta
 So the saving is CPU (one gix status walk per quiet worktree per app-served ask), not git processes, and each scan watch costs one git child to start plus a stream, its loop thread and a kqueue thread. Every watch registers the repository's common git directory recursively, so any commit, stage or object write anywhere in the family moves every watch's epoch; the main tab's live counters on 2026-11-29 (`skipped=13,847 read_after_events=9,604`) put the quiet share of 6 s windows at about 59% with about 30 agent sessions active.
 
 **Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
+
+## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): undecided, measured part only
+
+Not deferred on the numbers; **undecided**. What was measured, and what was not:
+
+- **Measured (an implementer's JSC micro-benchmark, not committed, not reproducible from this repository):** about 5.8 us per frame for the small-frame path and 29.7 us per 1 KB frame through `eval`. 29.7 us is 2.97 ms per 100 frames, three times the 1 ms per 100 frames threshold the report used, and frames up to 1023 B take the `eval` path (`channel.rs:302` in the Tauri source). That threshold has no frame rate attached, so it is not a CPU budget.
+- **Not measured:** `evaluateJavaScript` dispatch across processes into WKWebView, which is the likely dominant cost; the binary/fetch alternative end to end; either path at a stated frame rate in the live app.
+- **Only external support:** upstream Tauri's own comment (`channel.rs:37-38`) that `eval` is about 30% faster than fetch at 1 KiB on macOS. A comment, not our measurement.
+- **Not in the tree:** the script behind 5.8 us and 29.7 us. `jsc_bench.js` and `jsc_full.js` in `.gitpulse/scratch/term-exp` are an older, unrelated loopback-URL benchmark.
+
+To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate and with the script committed.
