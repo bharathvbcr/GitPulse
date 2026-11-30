@@ -160,9 +160,11 @@ manual, headless or steward-driven — uses any of them until a person has
 previewed the current set with **Inspect saved roots**. A new install therefore
 shows the scopes on with the "inspect first" notice, and removes nothing until
 that preview. A state file written before the default changed (policy version 1)
-keeps the scopes it had: a scope field it omitted reads as off, in the saved
-policy and in the recorded preview alike, so an old preview never approves a
-scope it did not show. The preview
+reads a scope field it omitted at the new default (on) in the saved policy,
+while a field its recorded preview omitted reads as off, so an old preview never
+approves a scope it did not show: the install shows both scopes ticked and
+removes nothing until a person inspects again. A version 1 file that wrote
+every field explicitly keeps its approval. The preview
 is recorded in `hygiene/state.json` only by that command, never from the saved
 policy, and any change to the set clears it, so turning a scope off and on
 again needs a fresh preview. Changing the roots or the exclusions clears it
@@ -317,8 +319,12 @@ defaults. This build writes policy version 2, and an older build (version 1)
 refuses a version 2 file ("newer than this build supports") and stops cleaning
 until this build is installed again: the two scope defaults flipped from off to
 on, and an older reader would otherwise misread what an omitted field means.
-Version 2 reads a version 1 file, pins its omitted scope fields off, and writes
-it back as version 2 on the next save. A scope turned off is written explicitly
+Version 2 reads a version 1 file, pins the omitted fields of its recorded preview
+off (its saved scopes take the new defaults), and writes it back as version 2 on
+the next save. When the Waylode profile has no `hygiene/state.json` and the
+pre-rename GitPulse profile has a valid one, it is copied once into the Waylode
+profile (the GitPulse file is left in place); an invalid or newer one is
+skipped. Nothing is adopted while `WAYLODE_TOOL_CONFIG` is set. A scope turned off is written explicitly
 (`false`) so it reads back off.
 
 The newest 20 runs retain exact target paths, before/after logical bytes, skips,
