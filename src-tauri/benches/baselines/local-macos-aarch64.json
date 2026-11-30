@@ -4,6 +4,292 @@
   "os": "macos",
   "arch": "aarch64",
   "benches": {
+    "admission": {
+      "commit": "011ac9a2499c623c13fd18ea104716416d880572",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 18.17578125,
+      "rows": {
+        "bare Command, cwd in a repository": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3580292,
+          "counters": {}
+        },
+        "bare Command, no cwd": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3587708,
+          "counters": {}
+        },
+        "null A: require_git_safe, explicit grant": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 34750,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          }
+        },
+        "null A: resolve_repo_git_safe, explicit grant": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 92416,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 0,
+            "registry_entries": 0
+          }
+        },
+        "null A: spawn, explicit grant": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3834458,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          }
+        },
+        "null B: require_git_safe, explicit grant": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 33667,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          }
+        },
+        "null B: resolve_repo_git_safe, explicit grant": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 92542,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 0,
+            "registry_entries": 0
+          }
+        },
+        "null B: spawn, explicit grant": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3924333,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          }
+        },
+        "require_git_safe: explicit grant": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 35833,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          }
+        },
+        "require_git_safe: folder, depth 3": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 57125,
+          "counters": {
+            "depth": 3,
+            "expect": 2,
+            "registry_entries": 0
+          }
+        },
+        "require_git_safe: folder, depth 8": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 71917,
+          "counters": {
+            "depth": 8,
+            "expect": 2,
+            "registry_entries": 0
+          }
+        },
+        "require_git_safe: inert, 0 worktrees": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 90334,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 0
+          }
+        },
+        "require_git_safe: inert, 32 worktrees": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 149792,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 32
+          }
+        },
+        "require_git_safe: inert, 4095 worktrees": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 9327708,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 4095
+          }
+        },
+        "require_git_safe: refused": {
+          "n": 301,
+          "time_gated": true,
+          "min_ns": 62375,
+          "counters": {
+            "depth": 0,
+            "expect": 4,
+            "registry_entries": 0
+          }
+        },
+        "resolve_repo_git_safe: explicit grant": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 110583,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 0,
+            "registry_entries": 0
+          }
+        },
+        "resolve_repo_git_safe: explicit grant, config needs Git": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 10891333,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "git_processes": 1,
+            "registry_entries": 0
+          }
+        },
+        "resolve_repo_git_safe: inert, 0 worktrees": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 184625,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "git_processes": 0,
+            "registry_entries": 0
+          }
+        },
+        "resolve_repo_git_safe: inert, 4095 worktrees": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 9583792,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "git_processes": 0,
+            "registry_entries": 4095
+          }
+        },
+        "spawn: explicit grant": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3745750,
+          "counters": {
+            "depth": 0,
+            "expect": 1,
+            "registry_entries": 0
+          }
+        },
+        "spawn: folder, depth 3": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3771500,
+          "counters": {
+            "depth": 3,
+            "expect": 2,
+            "registry_entries": 0
+          }
+        },
+        "spawn: folder, depth 8": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3966500,
+          "counters": {
+            "depth": 8,
+            "expect": 2,
+            "registry_entries": 0
+          }
+        },
+        "spawn: inert, 0 worktrees": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3667041,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 0
+          }
+        },
+        "spawn: inert, 32 worktrees": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3959625,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 32
+          }
+        },
+        "spawn: inert, 4095 worktrees": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 13363375,
+          "counters": {
+            "depth": 0,
+            "expect": 3,
+            "registry_entries": 4095
+          }
+        },
+        "spawn: no cwd": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3467291,
+          "counters": {
+            "depth": 0,
+            "expect": 6,
+            "registry_entries": 0
+          }
+        },
+        "spawn: no repository": {
+          "n": 41,
+          "time_gated": false,
+          "min_ns": 3740083,
+          "counters": {
+            "depth": 0,
+            "expect": 5,
+            "registry_entries": 0
+          }
+        },
+        "spawn: refused": {
+          "n": 41,
+          "time_gated": true,
+          "min_ns": 187500,
+          "counters": {
+            "depth": 0,
+            "expect": 4,
+            "registry_entries": 0
+          }
+        }
+      }
+    },
     "churn_spawns": {
       "commit": "c462eda6e7f673322565ee67019688e4778ec507",
       "smoke": false,

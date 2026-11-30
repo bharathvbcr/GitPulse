@@ -385,6 +385,13 @@ name = "process_spawn"
 harness = false
 test = false
 
+# What process and repository admission costs, through `procguard::spawn`.
+# Wall-clock, run deliberately with `cargo bench --bench admission`.
+[[bench]]
+name = "admission"
+harness = false
+test = false
+
 [[bench]]
 name = "adv_w4b_fork_aftermath"
 harness = false
