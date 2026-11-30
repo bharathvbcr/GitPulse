@@ -790,7 +790,9 @@ fn read_loop<R: std::io::BufRead>(
     }
 }
 
-const USAGE: &str = "\
+/// The help text with `{TRUST_FORMS}` and `{TRUST_PARAGRAPH}` left for [`usage`]
+/// to fill: what `trust` is differs by who reads it.
+const USAGE_TEMPLATE: &str = "\
 waylode-mcp — Waylode MCP server
 
 USAGE:
@@ -800,7 +802,7 @@ USAGE:
     waylode-mcp call <tool> [key=value ...] [--json <object|-|@file>] [--write]
                      [--compact] [--timeout-ms N]
     waylode-mcp read <uri> [--compact] [--timeout-ms N]
-    waylode-mcp trust <path> | --yes <path> | --folder <dir> | --list | --revoke <path>
+{TRUST_FORMS}
 
 With no arguments it speaks JSON-RPC (MCP) over stdin and stdout until stdin
 closes. An MCP host starts it that way; see `npm run mcp:install`.
@@ -818,20 +820,7 @@ deferred under load is deferred here too.
     echo '{\"repo_path\":\"/abs/repo\",\"title\":\"...\"}' | waylode-mcp call waylode_add_task --json - --write
     waylode-mcp read waylode://server/manifest
 
-`trust` grants a repository the trust that running code in it requires (Git and
-the read tools already work in a repository whose own Git setup runs nothing),
-on a host with no Waylode desktop (a Linux cloud or SSH machine); it exists only
-in this headless build. It is for the person who owns the host, in a terminal:
-it shows the repository and asks them to type its folder name, and it refuses
-without a terminal on stdin and stderr, and inside an agent session.
-`trust --folder <dir>` trusts every repository inside <dir>, including ones
-added later (not the home folder or what contains it, temporary or shared
-folders, or a folder another account can write). `trust --yes <path>` skips the
-terminal for a setup script and records the grant as scripted; it is refused
-inside an agent session like every other form. `trust --list` shows each grant,
-trusted folder and \"always ask\", when it was recorded and by which surface;
-`trust --revoke <path>` removes one and makes it always ask. The desktop build grants in the Waylode app instead, and
-its `trust` says so and exits 1. This server never grants trust itself.
+{TRUST_PARAGRAPH}
 
 A key=value is typed by the tool's schema: a string property takes the text as
 it is, any other type takes JSON (limit=20, include=true, paths='[\"a\"]').
@@ -890,6 +879,52 @@ ENVIRONMENT:
                                       when standalone `devmap mcp` is loaded
                                       (legacy fallback: GITPULSE_MCP_NO_DEVMAP).
 ";
+
+const TRUST_FORMS_PERSON: &str =
+    "    waylode-mcp trust <path> | --yes <path> | --folder <dir> | --list | --revoke <path>";
+/// An agent's help names the forms it may run only: the grant forms refuse
+/// under an agent marker, and no text it reads names the flag that skips the
+/// terminal.
+const TRUST_FORMS_AGENT: &str = "    waylode-mcp trust --list | --revoke <path>";
+
+const TRUST_PARAGRAPH_PERSON: &str = "\
+`trust` grants a repository the trust that running code in it requires (Git and
+the read tools already work in a repository whose own Git setup runs nothing),
+on a host with no Waylode desktop (a Linux cloud or SSH machine); it exists only
+in this headless build. It is for the person who owns the host, in a terminal:
+it shows the repository and asks them to type its folder name, and it refuses
+without a terminal on stdin and stderr, and inside an agent session.
+`trust --folder <dir>` trusts every repository inside <dir>, including ones
+added later (not the home folder or what contains it, temporary or shared
+folders, or a folder another account can write). `trust --yes <path>` skips the
+terminal for a setup script and records the grant as scripted; it is refused
+inside an agent session like every other form. `trust --list` shows each grant,
+trusted folder and \"always ask\", when it was recorded and by which surface;
+`trust --revoke <path>` removes one and makes it always ask. The desktop build grants in the Waylode app instead, and
+its `trust` says so and exits 1. This server never grants trust itself.";
+
+const TRUST_PARAGRAPH_AGENT: &str = "\
+`trust` exists only in the headless build, for a host with no Waylode desktop (a
+Linux cloud or SSH machine). Granting a repository the trust that running code
+in it requires is the person's step: the person who owns the host runs it in
+their own terminal, where it asks them to type the repository's folder name. It
+refuses inside an agent session, so do not run it; ask that person.
+`trust --list` shows each grant, trusted folder and \"always ask\", when it was
+recorded and by which surface; `trust --revoke <path>` removes one and makes it
+always ask. The desktop build grants in the Waylode app instead, and its `trust`
+says so and exits 1. This server never grants trust itself.";
+
+/// The help text for `agent` (whether this process runs under an agent marker).
+fn usage(agent: bool) -> String {
+    let (forms, paragraph) = if agent {
+        (TRUST_FORMS_AGENT, TRUST_PARAGRAPH_AGENT)
+    } else {
+        (TRUST_FORMS_PERSON, TRUST_PARAGRAPH_PERSON)
+    };
+    USAGE_TEMPLATE
+        .replace("{TRUST_FORMS}", forms)
+        .replace("{TRUST_PARAGRAPH}", paragraph)
+}
 
 /// What the command line asked for. Hosts pass no arguments, so any argument
 /// is a person at a terminal, and serving them would wait on a stdin nobody
@@ -961,7 +996,7 @@ fn answer_command_line() -> Option<Vec<String>> {
     let text = match invocation(&args) {
         Invocation::Serve => return None,
         Invocation::Command(args) => return Some(args),
-        Invocation::Help => USAGE.to_string(),
+        Invocation::Help => usage(waylode_lib::agent_env::running_under_current().is_some()),
         Invocation::Version => version_text(),
         Invocation::Unknown(given) => {
             eprintln!(
@@ -1182,10 +1217,11 @@ fn run_trust(args: &[String]) -> i32 {
     // line each grant and revoke writes; `trust` is the command whose changes
     // are worth keeping a record of.
     log::set_max_level(log::LevelFilter::Info);
-    let command = match trust_cli::parse(args) {
+    let agent = waylode_lib::agent_env::running_under_current().is_some();
+    let command = match trust_cli::parse_for(args, agent) {
         Ok(command) => command,
         Err(message) => {
-            eprintln!("waylode-mcp: {message}\n{}", trust_cli::USAGE);
+            eprintln!("{}", trust_cli::usage_failure(&message, agent));
             return trust_cli::exit::USAGE;
         }
     };
@@ -3090,8 +3126,28 @@ mod cli_tests {
             "--list",
             "--revoke <path>",
         ] {
-            assert!(USAGE.contains(form), "--help lacks `trust {form}`");
+            assert!(usage(false).contains(form), "--help lacks `trust {form}`");
         }
+    }
+
+    #[test]
+    fn help_for_an_agent_names_no_flag_that_skips_the_terminal() {
+        let person = usage(false);
+        assert!(person.contains("--yes <path>") && !person.contains("{TRUST"));
+        let agent = usage(true);
+        assert!(!agent.contains("--yes"), "{agent}");
+        assert!(!agent.contains("{TRUST"), "{agent}");
+        assert!(agent.contains("the person's step"), "{agent}");
+        assert!(agent.contains("trust --list | --revoke <path>"), "{agent}");
+        // Everything outside the trust text is the same for both readers.
+        let strip = |text: &str| {
+            let a = text.find("    waylode-mcp trust").unwrap();
+            let b = text.find("With no arguments").unwrap();
+            let c = text.find("`trust` ").unwrap();
+            let d = text.find("A key=value").unwrap();
+            format!("{}{}{}", &text[..a], &text[b..c], &text[d..])
+        };
+        assert_eq!(strip(&person), strip(&agent));
     }
 
     /// The desktop build grants in the app. `trust` there says so and fails,

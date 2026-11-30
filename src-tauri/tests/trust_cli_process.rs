@@ -76,6 +76,28 @@ fn a_non_unicode_argument_exits_2_with_a_usage_message_in_every_build() {
     assert!(stdout(&out).is_empty());
 }
 
+/// The owner's rule (2026-11-29): no text an agent reads names the flag that
+/// skips the terminal. `--help` is read before any gate runs, so it is told
+/// apart by the same markers the gate uses; a person still reads all of it.
+#[test]
+fn help_names_the_unattended_grant_to_a_person_and_never_to_an_agent() {
+    let person = mcp(&["--help"], &[]);
+    assert_eq!(person.status.code(), Some(0), "{}", stderr(&person));
+    assert!(
+        stdout(&person).contains("--yes <path>"),
+        "{}",
+        stdout(&person)
+    );
+    for marker in waylode_lib::agent_env::AGENT_MARKERS {
+        let agent = mcp(&["--help"], &[(marker, "1")]);
+        assert_eq!(agent.status.code(), Some(0), "{marker}: {}", stderr(&agent));
+        let text = format!("{}{}", stdout(&agent), stderr(&agent));
+        assert!(!text.contains("--yes"), "{marker}: {text}");
+        assert!(text.contains("the person's step"), "{marker}: {text}");
+        assert!(text.contains("trust --list"), "{marker}: {text}");
+    }
+}
+
 #[cfg(feature = "gui")]
 mod desktop_build {
     use super::*;
@@ -109,6 +131,42 @@ mod desktop_build {
 mod headless_build {
     use super::*;
     use std::io::Write;
+
+    /// A command line `trust` cannot parse prints its usage after the message,
+    /// at exit 2. A person reads every form; an agent reads none that names the
+    /// flag that skips the terminal, and the exit status is the same.
+    #[test]
+    fn a_usage_error_names_the_unattended_grant_to_a_person_and_never_to_an_agent() {
+        for args in [
+            &["trust"][..],
+            &["trust", "--nope"][..],
+            &["trust", "/a", "/b"][..],
+        ] {
+            let person = mcp(args, &[]);
+            assert_eq!(
+                person.status.code(),
+                Some(2),
+                "{args:?}: {}",
+                stderr(&person)
+            );
+            assert!(
+                stderr(&person).contains("trust --yes <path>"),
+                "{args:?}: {}",
+                stderr(&person)
+            );
+            for marker in waylode_lib::agent_env::AGENT_MARKERS {
+                let agent = mcp(args, &[(marker, "1")]);
+                assert_eq!(agent.status.code(), Some(2), "{marker} {args:?}");
+                let text = format!("{}{}", stdout(&agent), stderr(&agent));
+                assert!(!text.contains("--yes"), "{marker} {args:?}: {text}");
+                assert!(
+                    text.contains("the person's step"),
+                    "{marker} {args:?}: {text}"
+                );
+                assert!(text.contains("trust --list"), "{marker} {args:?}: {text}");
+            }
+        }
+    }
 
     fn untrusted_repo() -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().unwrap();
