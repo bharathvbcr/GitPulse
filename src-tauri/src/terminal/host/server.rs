@@ -1140,6 +1140,55 @@ mod tests {
         );
     }
 
+    /// The defect: a granted `Retire` only set a flag, which the accept loop
+    /// found at its next look. An idle host sleeps until its exit is due, so a
+    /// retired host lingered (holding its lock and protocol socket) for the
+    /// whole idle limit. The grant now wakes the loop, and the host ends at once.
+    #[test]
+    fn a_granted_retire_ends_a_host_asleep_until_its_idle_exit() {
+        use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
+        use crate::test_support::env::{coverage_relaxed, wait_until};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        // Far past the test's own limit: only the wake can end the host in time.
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit: Duration::from_secs(120),
+            wakeups: None,
+        };
+        let (done, exited) = mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-retire-ptyd", "unit test retired host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let socket = dir.path().join(crate::terminal::host::socket_name(super::PROTOCOL));
+        assert!(
+            wait_until(Duration::from_secs(10), || socket.exists()),
+            "the host never bound its socket"
+        );
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        write_frame(&mut stream, &Envelope { id: 1, request: Request::Retire }, &[]).unwrap();
+        let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
+        let reply = decode::<serde_json::Value>(&reply).unwrap();
+        assert_eq!(
+            reply.pointer("/ok/retired"),
+            Some(&serde_json::Value::Bool(true)),
+            "an idle host with no app grants the retire: {reply}"
+        );
+        let code = exited
+            .recv_timeout(coverage_relaxed(Duration::from_secs(10)))
+            .expect("the retired host kept sleeping until its idle exit");
+        assert_eq!(code, super::exit_code::IDLE);
+    }
+
     /// A reason the session already carries is kept.
     #[test]
     fn a_signalled_exit_keeps_an_error_it_already_has() {
