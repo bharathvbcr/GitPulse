@@ -1,6 +1,6 @@
 # Feature: 004 - Remote Agents From The Dock & Session Posture
 
-> **Status (2026-11-28)**: Specified. Nothing here has shipped.
+> **Status (2026-11-28)**: Specified. Only T-25, T-26, T-49, T-52, T-53, T-56 and T-57 are on `main` (via 5fbfccf65); the rest has not shipped.
 >
 > - **Sources:** two read-only audits (first pass, then a second deeper pass), Opus spot-checks against source, and the Fable advisor's final rulings.
 > - **Canonical owner:** **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).

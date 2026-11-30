@@ -257,6 +257,14 @@ describe("specification 004", () => {
     expect(research).toMatch(/only the desktop grants trust\.[^\n]*superseded by `\[T-49\]`/);
   });
 
+  it("spec.md status line says which tasks are on main instead of 'Nothing here has shipped'", () => {
+    const spec = raw("specs/004-remote-agents-and-session-posture/spec.md");
+    const status = spec.split("\n").find((l) => l.startsWith("> **Status")) ?? "";
+    expect(status).not.toMatch(/Nothing here has shipped/);
+    expect(status).toMatch(/5fbfccf65/);
+    for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) expect(status, id).toContain(id);
+  });
+
   it("spec.md records the owner's 2026-11-29 decisions", () => {
     const spec = read("specs/004-remote-agents-and-session-posture/spec.md");
     expect(spec).toMatch(/Decided - Trust tightening \(owner, 2026-11-29\)/);
