@@ -2170,6 +2170,9 @@
       resultIndex = -1;
       return;
     }
+    // A find moves the view on purpose, from the find bar or the re-run when the tab comes back, both
+    // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
+    revealPin.gesture();
     const options = {
       caseSensitive, incremental,
       decorations: {
@@ -2246,6 +2249,7 @@
       if (targetLine !== null) {
         event.preventDefault();
         event.stopPropagation();
+        revealPin.gesture();
         term.scrollToLine(targetLine);
         return true;
       }

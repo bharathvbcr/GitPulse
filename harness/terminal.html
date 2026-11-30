@@ -4007,6 +4007,28 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           pushOutput(warmedId, "LIVEMARK\r\n");
           const sawLive = await until("LIVEMARK", 1500);
           check("and follows output that arrives after it was shown", () => sawLive, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          // A find the app runs itself within a show's first 800 ms (the re-run when the tab comes
+          // back, or an Enter in the find bar, which sits outside the terminal's own box) moves the
+          // view on purpose; the pin that puts a settling viewport back must not undo it.
+          button("Find in terminal").click(); await wait(300);
+          const findField = label("Find in terminal output");
+          const wanted = `${warmedId} ring line 4100 `;
+          findField.value = wanted; findField.dispatchEvent(new Event("input", { bubbles: true }));
+          const foundFirst = await until(wanted, 2000);
+          check("find scrolls the view to a match far above the tail", () => foundFirst, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          const tabs = () => visible('[role="tab"]');
+          const backToTail = async () => { [...document.querySelectorAll("button")].find((b) => b.textContent.includes("Latest output"))?.click(); await wait(400); };
+          const awayAndBack = async (during) => {
+            await backToTail();
+            tabs()[0].click(); await wait(500);
+            tabs()[warmedIndex].click();
+            if (during) { await wait(30); await during(); }
+            await wait(1500);
+          };
+          await awayAndBack(null);
+          check("a tab shown with find open keeps the match the find re-run selected", () => screenHas(wanted), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          await awayAndBack(async () => { label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
+          check("and so does an Enter in the find bar just after the show", () => screenHas(wanted), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
         } catch (error) {
           stopped(error);
         }
