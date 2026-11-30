@@ -246,6 +246,7 @@
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
+  import { createRevealPin } from "../terminal/revealPin";
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
@@ -486,6 +487,9 @@
   let resultCount = $state(0);
   let fontSize = $state(get(interfaceStore).terminalFontSize);
   let scrolledBack = $state(false);
+  /** Whether the view was at the tail when the pane left the screen (a pane never shown has not left it). */
+  let followedTailAtHide = true;
+  const revealPin = createRevealPin();
   let scrollFeel: ScrollFeel | null = null;
   /** What the pointer is currently over, shown in the footer so the target is
    * readable before the click rather than only after it. */
@@ -965,6 +969,9 @@
     });
     created.onScroll(() => {
       scrolledBack = isScrolledBack(created.buffer.active);
+      // The viewport settling after a show, not the reader (terminal/revealPin.ts): back to the tail.
+      // Not from inside this event: the viewport is still handling the scroll that raised it, and ignores a nested one.
+      if (revealPin.shouldRepin(scrolledBack)) repinToTail(created);
     });
     created.onData((data) => {
       const shape = describeTerminalControl(data);
@@ -1210,7 +1217,11 @@
    * shows current output rather than up to one slow interval behind.
    */
   $effect(() => {
-    if (onscreen) untrack(() => rafWrites.flushSync());
+    if (onscreen) untrack(() => {
+      revealPin.arm(followedTailAtHide);
+      rafWrites.flushSync();
+    });
+    else untrack(() => { followedTailAtHide = !scrolledBack; });
   });
 
   /**
@@ -2065,6 +2076,27 @@
     return nativeSessionId || null;
   }
 
+  let repinning = false;
+  /**
+   * Puts the view back at the tail, once per frame until it takes or the pin's
+   * window ends. The first frames after a show can still hold the viewport's
+   * stale position, which makes a single `scrollToBottom` a no-op; and not from
+   * inside the scroll event that asked, which the viewport is still handling.
+   */
+  function repinToTail(t: XTerm) {
+    if (repinning) return;
+    repinning = true;
+    const step = () => {
+      if (disposed || !revealPin.shouldRepin(isScrolledBack(t.buffer.active))) { repinning = false; return; }
+      const glide = t.options.smoothScrollDuration;
+      if (glide) t.options.smoothScrollDuration = 0;
+      // A real scroll first: xterm sizes its scroll area on scroll events, and the size it holds may stop short of the tail.
+      try { t.scrollLines(-1); t.scrollToBottom(); } finally { if (glide) t.options.smoothScrollDuration = glide; }
+      requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  }
+
   /** Called by the panel when this tab becomes visible again. */
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
@@ -2241,6 +2273,9 @@
     term?.focus();
   }
 
+  /** What the reader does to move or use the view: after one of these a scroll is theirs (`revealPin.ts`). */
+  const READER_GESTURES = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
+
   const ERASE_CAPTURE_EVENTS = ["keydown", "keyup", "keypress", "beforeinput", "input", "compositionstart", "compositionupdate", "compositionend"] as const;
 
   function eraseInputFromDom(event: Event): TerminalInputEvent {
@@ -2317,6 +2352,7 @@
     const onHostPointerDown = (event: PointerEvent) => {
       if (event.button === 0) selectToCopy.onPointerDown(event.button);
     };
+    const onReaderGesture = () => revealPin.gesture();
     const onWindowPointerUp = () => {
       selectToCopy.onPointerUp();
     };
@@ -2502,6 +2538,7 @@
       host.addEventListener("webglcontextlost", onContextLost, true);
       host.addEventListener("copy", onCopyCapture, true);
       host.addEventListener("pointerdown", onHostPointerDown, true);
+      for (const type of READER_GESTURES) host.addEventListener(type, onReaderGesture, { capture: true, passive: true });
       window.addEventListener("pointerup", onWindowPointerUp);
       window.addEventListener("pointercancel", onWindowPointerUp);
       // The native window's live-resize is a drag of its own: the PTY hears the
@@ -2601,6 +2638,7 @@
         host.removeEventListener("webglcontextlost", onContextLost, true);
         host.removeEventListener("copy", onCopyCapture, true);
         host.removeEventListener("pointerdown", onHostPointerDown, true);
+        for (const type of READER_GESTURES) host.removeEventListener(type, onReaderGesture, { capture: true });
         window.removeEventListener("pointerup", onWindowPointerUp);
         window.removeEventListener("pointercancel", onWindowPointerUp);
         window.removeEventListener("resize", onWindowResize);

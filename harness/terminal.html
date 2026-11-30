@@ -78,6 +78,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       let livePtyDefault = null;
       /** Attach-time resizes the modelled host performed: `{ id, from, to }`. */
       const attachNudges = [];
+      /** Lines a warm- session's replay ring holds when it is attached (0: the one-line ring). */
+      let warmRingLines = 0;
+      /** A ring of `lines` numbered lines of about 112 bytes each, the last one numbered `lines`. */
+      const warmRing = (id, lines) => new TextEncoder().encode(Array.from({ length: lines }, (_, i) => `${id} ring line ${i + 1} `.padEnd(110, ".") + "\r\n").join(""));
       const showReport = () => document.querySelector("#result").textContent = JSON.stringify(report);
       addEventListener("error", (event) => { report.errors.push(event.message); showReport(); });
       addEventListener("unhandledrejection", (event) => { report.errors.push(String(event.reason)); showReport(); });
@@ -221,6 +225,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               livePty.set(args.sessionId, { rows: args.rows, cols: args.cols });
               // What the ring held: delivered before the attach returns, as the host does.
               pushOutput(args.sessionId, "replayed output\r\n");
+              // A ring that has been used: scrollback-length output, delivered in the chunks the host sends.
+              const ring = warmRing(args.sessionId, warmRingLines);
+              for (let at = 0; at < ring.length; at += 16384) pushOutput(args.sessionId, ring.subarray(at, at + 16384));
             }
             sessions.set(args.sessionId, "/fixture/GitPulse");
             if (!args.sessionId.startsWith("warm-")) setTimeout(() => void output(args.sessionId, "\r\n/fixture/GitPulse $ "), 50);
@@ -3932,6 +3939,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         try {
           const { PREWARM_MAX } = await import("../src/lib/terminal/prewarm.ts");
           const REPO = "/fixture/Warm";
+          warmRingLines = 4246;
           const ids = Array.from({ length: 8 }, (_, i) => `warm-${i + 1}`);
           const strip = { activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: {} };
           ids.forEach((id, i) => { sessions.set(id, REPO); detachedIds.add(id); strip.leaves[`t${i + 1}`] = { launcher: "shell", slotIndex: i, backendSessionId: id }; });
@@ -3972,6 +3980,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await wait(700);
           check("showing a warmed tab tells its PTY nothing", () => warmedId && resizeLog.slice(mark).length === 0 && attachNudges.length === 0, () => JSON.stringify({ shown: warmedId, resizes: resizeLog.slice(mark), attachNudges }));
           check("and it does not attach a second time", () => warmAttaches().filter((row) => row.sessionId === warmedId).length === 1);
+          // What a user sees: the last line the ring held, and then what the program prints next.
+          const screenHas = (needle) => visible(".xterm-rows > div").some((row) => row.textContent.includes(needle));
+          const until = async (needle, ms) => { const end = performance.now() + ms; while (!screenHas(needle) && performance.now() < end) await wait(20); return screenHas(needle); };
+          const lastLine = `${warmedId} ring line ${warmRingLines} `;
+          const sawLast = await until(lastLine, 3000);
+          check(`a warmed tab shows the last line of its ${warmRingLines}-line replay`, () => sawLast, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          pushOutput(warmedId, "LIVEMARK\r\n");
+          const sawLive = await until("LIVEMARK", 1500);
+          check("and follows output that arrives after it was shown", () => sawLive, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
         } catch (error) {
           stopped(error);
         }
@@ -4006,6 +4023,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         // The first session's output then arrives on its own timer after the
         // spawn acknowledgement; linkification has nothing to find until it lands.
         await wait(600);
+        // `?only=warm` runs the warm-up block alone: a quick loop for that work,
+        // never what the gate runs.
+        if (params.get("only") === "warm") {
+          const warmOnly = await runWarm();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else {
         const checks = await runChecks();
         const stress = checks.every((row) => row.pass) ? await runStress() : [];
         const fit = stress.length && stress.every((row) => row.pass) ? await runFit() : [];
@@ -4017,6 +4041,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        }
       }
     </script>
   </body>

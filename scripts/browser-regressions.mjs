@@ -537,7 +537,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
         ? await run(runnerBin, ["--version"], { timeout: 10_000 })
         : await run(chrome, ["--version"], { timeout: 10_000 });
     console.log(version.stdout.trim());
-    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}`;
+    const url = `http://127.0.0.1:${address.port}/harness/${harness}.html?check=1&report=${reportPath}${process.env.GITPULSE_HARNESS_QUERY ? `&${process.env.GITPULSE_HARNESS_QUERY}` : ""}`;
     /** The runner's own words, kept so an early exit can say why. */
     let stderr = "";
     if (engine === "webkit") {
