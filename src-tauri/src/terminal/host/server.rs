@@ -26,7 +26,7 @@ use std::io::BufReader;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,8 +44,6 @@ const DEPARTING_SETTLE: Duration = Duration::from_secs(2);
 /// final fire-and-forget frame queued ahead of FIN). Wakes immediately via
 /// `Condvar` when the departing connection ends.
 const HANDOFF_GRACE: Duration = Duration::from_millis(250);
-/// How often the accept loop looks up to check whether it should exit.
-const ACCEPT_WAIT: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
@@ -59,6 +57,27 @@ pub struct ServeConfig {
     /// The host directory: socket, lock and receipts.
     pub dir: PathBuf,
     pub idle_exit: Duration,
+    /// When set, counts every time the accept loop wakes, so a test can say
+    /// what an idle host costs. The binary passes `None`.
+    pub wakeups: Option<Arc<AtomicU64>>,
+}
+
+/// The longest a host with an app or sessions goes without looking at whether
+/// it has become idle. Becoming idle is not announced to the accept loop, so
+/// this is the most the idle clock can start late; a host about to be idle
+/// anyway looks sooner (`accept_wait`).
+const ACTIVE_LOOK: Duration = Duration::from_secs(2);
+
+/// How long the accept loop sleeps. An idle host sleeps until it is due to
+/// exit, and wakes for nothing else but a connection or a retire; one that is
+/// not idle looks again after `ACTIVE_LOOK`, or half its idle limit if that is
+/// shorter.
+fn accept_wait(idle_for: Option<Duration>, idle_exit: Duration) -> Duration {
+    match idle_for {
+        Some(idle_for) => idle_exit.saturating_sub(idle_for),
+        None => ACTIVE_LOOK.min(idle_exit / 2),
+    }
+    .max(Duration::from_millis(10))
 }
 
 /// Why `serve` ended, as the binary's exit code.
@@ -294,6 +313,9 @@ struct Host {
     holds: Mutex<HashMap<String, engine::MasterHold>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
+    /// Wakes the accept loop when `retire` is set, which it would otherwise
+    /// find only at its next look.
+    wake: crate::local_socket::Wake,
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
@@ -696,6 +718,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             let retired = sessions == 0 && !connected;
             if retired {
                 host.retire.store(true, Ordering::Release);
+                host.wake.notify();
             }
             conn.reply(id, json(Retired { retired, sessions }));
             false
@@ -788,6 +811,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             return exit_code::FAILED;
         }
     };
+    let wake = match crate::local_socket::Wake::new() {
+        Ok(wake) => wake,
+        Err(error) => {
+            eprintln!("waylode-ptyd: {error}");
+            return exit_code::FAILED;
+        }
+    };
     let host = Arc::new(Host {
         engine,
         link: Arc::default(),
@@ -795,6 +825,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         transcripts,
         holds: Mutex::default(),
         retire: AtomicBool::new(false),
+        wake,
         signalled: Arc::new(AtomicBool::new(false)),
     });
     if install_shutdown_hook {
@@ -819,6 +850,9 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     let own = unsafe { libc::getuid() };
     let mut idle_since = Some(Instant::now());
     let code = loop {
+        if let Some(wakeups) = &config.wakeups {
+            wakeups.fetch_add(1, Ordering::Relaxed);
+        }
         if host.retire.load(Ordering::Acquire) {
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
@@ -833,7 +867,16 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             }
             (true, Some(_)) => {}
         }
-        if !crate::local_socket::wait_readable(listener.as_raw_fd(), ACCEPT_WAIT) {
+        let wait = accept_wait(idle_since.map(|since| since.elapsed()), config.idle_exit);
+        let ready = crate::local_socket::wait_readable_or_woken_within(
+            listener.as_raw_fd(),
+            host.wake.reader_fd(),
+            Some(wait),
+        );
+        if ready.woken {
+            host.wake.drain();
+        }
+        if !ready.listener {
             continue;
         }
         match crate::procguard::with_inheritance_lock(|| listener.accept()) {
@@ -944,6 +987,68 @@ mod tests {
         mark_signalled(&mut payload, false);
         assert_eq!(payload.error, None);
         assert_eq!(offered_after(&payload), 0);
+    }
+
+    /// The defect: the accept loop woke every 250 ms to ask whether it was
+    /// time to exit, four wakeups a second in a host doing nothing. An idle host
+    /// now sleeps until its exit is due.
+    #[test]
+    fn an_idle_host_sleeps_until_it_is_due_to_exit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let wakeups = Arc::new(AtomicU64::new(0));
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit: Duration::from_millis(1500),
+            wakeups: Some(wakeups.clone()),
+        };
+        let (done, exited) = mpsc::channel();
+        let started = Instant::now();
+        crate::supervisor::spawn_one_of_many("unit-idle-ptyd", "unit test idle host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let code = exited.recv_timeout(Duration::from_secs(20)).unwrap();
+        let lived = started.elapsed();
+        assert_eq!(code, super::exit_code::IDLE);
+        assert!(
+            lived >= Duration::from_millis(1500),
+            "exited before it was idle long enough: {lived:?}"
+        );
+        let laps = wakeups.load(Ordering::Relaxed);
+        assert!(laps <= 3, "the accept loop woke {laps} times in {lived:?}");
+    }
+
+    /// What the wait must keep: an idle host's wait ends when its exit is due,
+    /// and one with an app or sessions still looks again soon enough for the
+    /// idle clock to start on time.
+    #[test]
+    fn the_accept_wait_is_the_time_left_when_idle_and_a_short_look_otherwise() {
+        use std::time::Duration;
+        let limit = Duration::from_secs(30);
+        assert_eq!(
+            super::accept_wait(Some(Duration::from_secs(10)), limit),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            super::accept_wait(Some(limit + Duration::from_secs(1)), limit),
+            Duration::from_millis(10),
+            "an exit already due is not waited for"
+        );
+        assert_eq!(super::accept_wait(None, limit), Duration::from_secs(2));
+        assert_eq!(
+            super::accept_wait(None, Duration::from_millis(500)),
+            Duration::from_millis(250),
+            "a short limit is looked at within half of it"
+        );
     }
 
     /// A reason the session already carries is kept.

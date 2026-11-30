@@ -933,6 +933,7 @@ impl Default for TerminalSessions {
                 let serve_cfg = host::server::ServeConfig {
                     dir: cfg.dir.clone(),
                     idle_exit: cfg.idle_exit.unwrap_or(Duration::from_millis(500)),
+                    wakeups: None,
                 };
                 crate::supervisor::spawn_one_of_many(
                     format!("unit-ptyd-{seq}"),

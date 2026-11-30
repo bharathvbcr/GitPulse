@@ -1172,6 +1172,7 @@ mod tests {
                 server::serve(server::ServeConfig {
                     dir,
                     idle_exit: Duration::from_secs(2),
+                    wakeups: None,
                 })
             })
         };
