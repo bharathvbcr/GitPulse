@@ -7426,6 +7426,8 @@ mod tests {
     use tempfile::TempDir;
 
     #[cfg(unix)]
+    mod ack_cost;
+    #[cfg(unix)]
     mod adopt;
     #[cfg(unix)]
     mod gather;
