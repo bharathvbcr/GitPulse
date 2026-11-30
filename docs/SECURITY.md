@@ -190,7 +190,10 @@ flowchart TD
     terminal, since one cannot be started. Refused with
     `REPOSITORY_TRUST_REQUIRED`: the agent-to-agent reads (`waylode_agent_peers`,
     `waylode_agent_peek`, `waylode_agent_status`, one agent reading another's
-    screen and run state) and `waylode_stack_info`. Refused with
+    screen and run state). `waylode_stack_info` answers: it is Git reads plus
+    one bounded plain read of the stack metadata file, and runs no repository
+    program (owner decision, 2026-11-30); `waylode_stack_restack` writes and is
+    refused. Refused with
     `untrusted_repository`: the task board's reads, `waylode_list_tasks` and
     `waylode_get_task`, so a task read does not answer here even though it is
     read-only. On a machine with no task board at all, those two answer "no
