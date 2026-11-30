@@ -63,9 +63,9 @@ pub struct ServeConfig {
 }
 
 /// The longest a host with an app or sessions goes without looking at whether
-/// it has become idle. Becoming idle is not announced to the accept loop, so
-/// this is the most the idle clock can start late; a host about to be idle
-/// anyway looks sooner (`accept_wait`).
+/// it has become idle. An app leaving wakes the loop, but the last session
+/// ending does not, so this is the most the idle clock can start late; a host
+/// about to be idle anyway looks sooner (`accept_wait`).
 const ACTIVE_LOOK: Duration = Duration::from_secs(2);
 
 /// How long the accept loop sleeps. An idle host sleeps until it is due to
@@ -160,6 +160,10 @@ struct LinkState {
 struct Link {
     state: Mutex<LinkState>,
     changed: Condvar,
+    /// How many apps have connected. The accept loop compares it from lap to
+    /// lap, so a visit that began and ended between two laps still restarts
+    /// the idle clock.
+    visits: AtomicU64,
 }
 
 impl Link {
@@ -583,15 +587,25 @@ impl Host {
             state.disconnecting = true;
             self.link.changed.notify_all();
         }
-        struct Finish<'a>(&'a Link);
+        struct Finish<'a>(&'a Host);
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
-                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.disconnecting = false;
-                self.0.changed.notify_all();
+                {
+                    let mut state = self
+                        .0
+                        .link
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.disconnecting = false;
+                    self.0.link.changed.notify_all();
+                }
+                // The host may now be idle; its idle clock starts from here,
+                // not from whenever the accept loop next looks.
+                self.0.wake.notify();
             }
         }
-        let _finish = Finish(&self.link);
+        let _finish = Finish(self);
         let detached = engine::detach_all(&self.engine);
         let holds = std::mem::take(&mut *self.holds.lock().unwrap_or_else(PoisonError::into_inner));
         for (_, hold) in holds {
@@ -707,7 +721,12 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
             }
             state.current = Some(conn.clone());
+            host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
+            drop(state);
+            // The accept loop may be asleep until an idle exit that this app
+            // has just made premature.
+            host.wake.notify();
             true
         }
         Request::Retire => {
@@ -849,6 +868,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
     let mut idle_since = Some(Instant::now());
+    let mut visits_seen = 0;
     let code = loop {
         if let Some(wakeups) = &config.wakeups {
             wakeups.fetch_add(1, Ordering::Relaxed);
@@ -856,6 +876,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         if host.retire.load(Ordering::Acquire) {
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
+        }
+        let visits = host.link.visits.load(Ordering::Acquire);
+        if visits != visits_seen {
+            // An app has been here since the last look, even if it has already
+            // left: the clock counts from its departure, not from before it.
+            visits_seen = visits;
+            idle_since = None;
         }
         let idle = host.link.is_idle() && host.session_count() == 0;
         match (idle, idle_since) {
@@ -1025,6 +1052,68 @@ mod tests {
         );
         let laps = wakeups.load(Ordering::Relaxed);
         assert!(laps <= 3, "the accept loop woke {laps} times in {lived:?}");
+    }
+
+    /// The defect: an app that joined and left inside one idle sleep did not
+    /// restart the idle clock (the loop saw an idle host both before and after
+    /// the visit), so the host exited at its original deadline, possibly the
+    /// moment the app left. The clock now restarts for every visit.
+    #[test]
+    fn an_app_visit_inside_one_idle_sleep_restarts_the_idle_clock() {
+        use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let idle_exit = Duration::from_millis(2000);
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit,
+            wakeups: None,
+        };
+        let (done, exited) = mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-visit-ptyd", "unit test visited host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let socket = dir.path().join(crate::terminal::host::socket_name(super::PROTOCOL));
+        let bound_by = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() && Instant::now() < bound_by {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(socket.exists(), "the host never bound its socket");
+        // Three quarters of the idle limit pass before the visit.
+        std::thread::sleep(Duration::from_millis(1500));
+        {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            let hello = Envelope {
+                id: 1,
+                request: Request::Hello {
+                    protocol: super::PROTOCOL,
+                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                },
+            };
+            write_frame(&mut stream, &hello, &[]).unwrap();
+            let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
+            assert!(decode::<serde_json::Value>(&reply).unwrap().get("ok").is_some());
+            // Short enough that the original deadline (500 ms away) is still
+            // ahead when the app leaves.
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let left = Instant::now();
+        let code = exited.recv_timeout(Duration::from_secs(20)).unwrap();
+        let after_leaving = left.elapsed();
+        assert_eq!(code, super::exit_code::IDLE);
+        assert!(
+            after_leaving >= idle_exit - Duration::from_millis(300),
+            "the host exited {after_leaving:?} after the app left; its idle clock did not restart"
+        );
     }
 
     /// What the wait must keep: an idle host's wait ends when its exit is due,
