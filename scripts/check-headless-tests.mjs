@@ -15,6 +15,9 @@
  * module empty would still print "test result: ok", so this reads the executed
  * list and requires at least one `headless_build::` test to appear in it.
  *
+ * It builds into its own target subdirectory (see `headlessTargetDir`), so it
+ * cannot replace the binaries a concurrent default-feature `cargo test` execs.
+ *
  * Exit codes: 0 passed · 1 the tests failed, or none of the headless tests ran
  * · 2 the check could not run (cargo missing or the child outlived its timeout)
  */
@@ -56,6 +59,27 @@ export const CARGO_ARGS = [
 ];
 
 /**
+ * The headless build's own cargo target dir: a `headless` subdirectory of the
+ * one cargo would otherwise use (an explicit `CARGO_TARGET_DIR`, else
+ * `src-tauri/target`).
+ *
+ * Both builds uplift `target/debug/waylode-mcp` and `waylode-hook`, and the
+ * default-feature integration tests (`trust_cli_process`,
+ * `headless_wiring_process`) exec those paths. Sharing one dir, a headless
+ * build run while another session's `cargo test` is mid-flight replaces the
+ * binary that test is about to exec, and it fails against the wrong build.
+ * `check:headless` is `cargo check`, which uplifts nothing, so it stays put.
+ *
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {string}
+ */
+export function headlessTargetDir(env = process.env) {
+  const explicit = env.CARGO_TARGET_DIR;
+  const base = explicit ? path.resolve(REPO_ROOT, explicit) : path.join(REPO_ROOT, "src-tauri", "target");
+  return path.join(base, "headless");
+}
+
+/**
  * Names of the headless-only tests that executed and passed.
  *
  * @param {string} output libtest output
@@ -91,6 +115,16 @@ export function judge(run) {
   return { code: 0, message: `OK: ${ran.length} headless test(s) ran: ${ran.join(", ")}` };
 }
 
+/**
+ * The environment the cargo child runs with: the caller's, with the target dir
+ * moved to the headless one. `main` spawns with exactly this.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function cargoEnv(env = process.env) {
+  return { ...env, CARGO_TARGET_DIR: headlessTargetDir(env) };
+}
+
 /** @param {string[]} [argv] */
 export async function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
@@ -115,6 +149,7 @@ export async function main(argv = process.argv.slice(2)) {
     const grouped = process.platform !== "win32";
     const child = spawn("cargo", CARGO_ARGS, {
       cwd: REPO_ROOT,
+      env: cargoEnv(),
       stdio: ["ignore", "pipe", "inherit"],
       detached: grouped,
     });
