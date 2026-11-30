@@ -228,7 +228,7 @@ describe("cloud and SSH text", () => {
 describe("specification 004", () => {
   const tasks = raw("specs/004-remote-agents-and-session-posture/tasks.md");
   const research = read("specs/004-remote-agents-and-session-posture/research.md");
-  const line = (id: string) => tasks.split("\n").find((l) => l.includes(`[${id}]`)) ?? "";
+  const line = (id: string) => tasks.split("\n").find((l) => l.startsWith(`- [ ] [${id}]`) || l.startsWith(`- [x] [${id}]`)) ?? "";
 
   it("the tasks the integration landed are ticked and say they are on main", () => {
     for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) {
