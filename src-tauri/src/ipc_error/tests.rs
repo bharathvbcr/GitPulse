@@ -16,8 +16,25 @@ use std::time::Duration;
 const WIRE_CASES: &str = include_str!("wire_cases.json");
 
 fn wire_cases() -> Vec<Value> {
-    let text = WIRE_CASES.replace("\"<engine>\"", &Value::from(crate::leak_scan::ENGINE).to_string());
+    let text = WIRE_CASES.replace(
+        "\"<engine>\"",
+        &Value::from(crate::leak_scan::ENGINE).to_string(),
+    );
     serde_json::from_str(&text).expect("wire_cases.json is valid JSON")
+}
+
+#[test]
+fn the_wire_fixture_holds_the_engine_placeholder_not_a_label() {
+    // A label pasted back into the fixture would pass until the next
+    // re-vendor; refuse the copy itself.
+    assert!(
+        WIRE_CASES.contains("\"<engine>\""),
+        "wire_cases.json must name the engine as \"<engine>\""
+    );
+    assert!(
+        !WIRE_CASES.contains("devcouncil@"),
+        "wire_cases.json holds a hand copy of the engine label"
+    );
 }
 
 fn wire_message(kind: &str) -> String {
