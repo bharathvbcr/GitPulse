@@ -33,6 +33,13 @@ export const FIT_DRAG_SETTLE_MS = 96;
 export const FIT_WINDOW_SETTLE_MS = 100;
 /** The same for a font-size slider: each step changes the cell size, only the last one the PTY. */
 export const FIT_FONT_SETTLE_MS = 120;
+/**
+ * Quiet interval (ms) that ends a burst of observer-driven size changes: a sidebar
+ * or dock whose width animates, with no pointer or window event beside it. The first
+ * change after this long fits at once; changes that keep arriving inside it are
+ * one gesture, fitted once after it.
+ */
+export const FIT_BURST_QUIET_MS = 100;
 /** And for a layout change that moves many panes at once (unzoom). */
 export const FIT_UNZOOM_SETTLE_MS = 100;
 
@@ -54,6 +61,15 @@ export interface FitScheduler {
    * always fitted.
    */
   request(cause?: ResizeCause): void;
+  /**
+   * The resize observer saw the box change. The first change after a quiet
+   * period fits as `request` does, so one discrete resize is not delayed; a
+   * change that follows another within `FIT_BURST_QUIET_MS` is a gesture with no
+   * event of its own (an animated layout), held like a window live-resize and
+   * fitted once when the changes stop. A hold or a drag already in flight owns
+   * the fit, and this only marks it owed.
+   */
+  observed(): void;
   /**
    * Marks whether a pointer drag (dock height handle or split sash) is in
    * flight. While true, layout requests use a trailing settle debounce so TUI
@@ -99,6 +115,7 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
   let held = false;
   let holdTimer: unknown = null;
   let holdCause: ResizeCause = "unknown";
+  let lastObserved = Number.NEGATIVE_INFINITY;
 
   /** The cause of the fit that is pending; the newest one that names itself wins. */
   let pendingCause: ResizeCause | null = null;
@@ -133,7 +150,7 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
     });
   };
 
-  return {
+  const scheduler: FitScheduler = {
     request(cause) {
       if (cause) pendingCause = cause;
       // A hold ends in its own fit, so a layout request inside one only marks the
@@ -184,6 +201,13 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
         else settle(undefined, holdCause);
       }, quietMs);
     },
+    observed() {
+      const at = now();
+      const continuing = at - lastObserved < FIT_BURST_QUIET_MS;
+      lastObserved = at;
+      if (continuing && !dragging && (!held || holdCause === "observer")) scheduler.hold("observer", FIT_BURST_QUIET_MS);
+      else scheduler.request("observer");
+    },
     settle,
     cancel() {
       dragging = false;
@@ -193,8 +217,10 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       pendingCause = null;
       frames.cancel();
       afterFit.clear();
+      lastObserved = Number.NEGATIVE_INFINITY;
     },
   };
+  return scheduler;
 }
 
 /**

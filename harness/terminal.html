@@ -2288,6 +2288,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         await section(async (check) => {
           // A fast horizontal drag: nearly every frame changes the column count,
           // and every column change reflows the scrollback. Measured, not assumed.
+          // Nothing but the resize observer sees it (no pointer or window event), so the
+          // first change fits at once and the burst after it is held and fitted once.
           root.style.maxWidth = "1300px"; await wait(600);
           const mark = resizeLog.length;
           const gaps = [];
@@ -2305,7 +2307,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           gaps.sort((a, b) => a - b);
           report.fitDrag = { frames, dragMs: Math.round(dragMs), resizesTold: told, frameMedianMs: +gaps[gaps.length >> 1].toFixed(1), frameP95Ms: +gaps[Math.floor(gaps.length * 0.95)].toFixed(1) };
           check(`the drag is measured (${JSON.stringify(report.fitDrag)})`, () => frames > 30);
-          check(`a drag tells the PTY at most once per 32 ms, not once per frame (${told} resizes in ${Math.round(dragMs)} ms)`, () => told <= Math.ceil(dragMs / 32) + 2);
+          check(`a drag no event announces (only the resize observer sees it) is one gesture: the PTY hears at most twice, not once per frame (${told} resizes in ${Math.round(dragMs)} ms: ${since(mark).map((row) => `${row.cause ?? "?"}@${row.cols}`).join(" ")})`, () => told <= 2);
           const box = boxOf(shownPanels()[0]), screen = box.querySelector(".xterm-screen");
           check(`the last width of the drag is fitted at its end (gap ${(box.clientWidth - screen.offsetWidth).toFixed(1)} px)`, () => box.clientWidth - screen.offsetWidth < 30);
           restoreRoot(); await wait(500);

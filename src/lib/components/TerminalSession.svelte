@@ -2618,7 +2618,7 @@
         helper.addEventListener("blur", onHelperBlur);
       }
       stopResize = observeResize(host, () => {
-        if (!disposed) refitIfResized();
+        if (!disposed) fits.observed();
       });
       refitIfResized("spawn");
     }
