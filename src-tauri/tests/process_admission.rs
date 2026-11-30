@@ -236,6 +236,7 @@ const UNMETERED_ALLOWLIST: &[(&str, &str)] = &[
     ("github_integration.rs", "no spawn: builds `gh` argv without running it"),
     ("gitpulsed_single_owner.rs", "subprocess-only: drives the daemon binary; daemon_lock::running reads a lock"),
     ("gtk_runtime.rs", "no git spawn: desktop runtime probing"),
+    ("headless_wiring_process.rs", "subprocess-only: drives waylode-mcp and waylode-hook built for this feature set; the library supplies LockedSpawn, and nothing here reaches the metered git gate"),
     ("hook_deadline_reap.rs", "subprocess-only: drives gitpulse-hook"),
     ("hook_gate_app.rs", "no git spawn: desktop::instance claim and hooks::serve_gate resolve paths through find_git_root, which reads the filesystem"),
     ("hook_gate_bench.rs", "no git spawn: desktop::instance claim and hooks::serve_gate resolve paths through find_git_root, which reads the filesystem"),
