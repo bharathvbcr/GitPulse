@@ -5737,7 +5737,10 @@ pub(crate) mod tests {
         let parent = "term-93002-1";
         state.orchestration.register_test_parent(parent, dir.path());
         state.orchestration.resize(parent, 36, 120);
-        let caller = CallerIdentity::Session(parent.into());
+        let caller = CallerIdentity::Session {
+            id: parent.into(),
+            posture: crate::isolation::policy::IsolationPosture::Native,
+        };
         let grid = |split, rows, cols| child_spawn_grid(&state, &caller, split, rows, cols);
         assert!(state.orchestration.set_split_child_grid(parent, Some((30, 50))));
         assert_eq!(grid(true, None, None), (30, 50));
