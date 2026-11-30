@@ -500,6 +500,11 @@ mod tests {
             reply,
             serde_json::json!({"kind": "reply", "id": 1, "ok": {"protocol": 9, "build": "b", "pid": 4, "sessions": 2}})
         );
+        // The app matches a retiring host's refusal by value (client.rs), so the text is wire.
+        assert_eq!(
+            crate::terminal::host::server::RETIRING,
+            "This terminal host is retiring."
+        );
     }
 
     /// The transcript read is new in protocol 3, so a host and an app of

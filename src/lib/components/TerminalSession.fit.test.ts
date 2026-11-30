@@ -38,6 +38,29 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
     expect(body).toMatch(/shouldRefit\([^)]*,\s*rendered\)/);
   });
 
+  it("tells the lifecycle the grid a start opens at before it fits the emulator to it", () => {
+    const body = source.slice(source.indexOf("spawn: () => {"), source.indexOf("const cfg = launcherConfig(launcher)"));
+    expect(body).toContain("lifecycle?.startedAt(rows, cols)");
+    expect(body.indexOf("lifecycle?.startedAt(rows, cols)")).toBeLessThan(body.indexOf("startingAtGrid = true"));
+    expect(source).toContain("if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause)");
+  });
+
+  it("tells the lifecycle a start's grid only when the pane has a box to be fitted at", () => {
+    // A hidden start measures 24x80 while the emulator keeps the grid it was last fitted to; recording the
+    // fallback would drop the queued size that IS the emulator's grid, and the reveal fit sees no change.
+    const body = source.slice(source.indexOf("spawn: () => {"), source.indexOf("const cfg = launcherConfig(launcher)"));
+    expect(body).toMatch(/const boxed = hasRenderedBox\(container\);/);
+    expect(body).toMatch(/if \(boxed\) lifecycle\?\.startedAt\(rows, cols\);/);
+    expect(body).not.toMatch(/^\s*lifecycle\?\.startedAt\(rows, cols\);/m);
+  });
+
+  it("counts a find as the reader's scroll only when it moved the view", () => {
+    const body = source.slice(source.indexOf("function runFind("), source.indexOf("function clearMatchFromFindBar"));
+    expect(body).toContain("revealPin.suspend()");
+    expect(body).not.toMatch(/^\s*revealPin\.gesture\(\);/m);
+    expect(body).toContain("resumePin()");
+  });
+
   it("has exactly one place that resizes the emulator", () => {
     expect(source.match(/fitAddon\.fit\(\)/g)?.length).toBe(1);
     expect(source.match(/\bterm\.resize\(/g)?.length).toBe(1);

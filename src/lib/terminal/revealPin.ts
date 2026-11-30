@@ -23,18 +23,30 @@ export interface RevealPin {
   arm(followingTail: boolean): void;
   /** The reader did something with the view: nothing after this is the viewport's doing. */
   gesture(): void;
+  /**
+   * Stands the pin down while the app moves the view itself (a find). The returned function puts the
+   * window back, unless a gesture came in between: a view that did not move was not the app's scroll.
+   */
+  suspend(): () => void;
   /** True when the scroll just seen (view now scrolled back or not) is the viewport settling, not the reader. */
   shouldRepin(scrolledBack: boolean): boolean;
 }
 
 export function createRevealPin(now: () => number = () => performance.now()): RevealPin {
   let until = Number.NEGATIVE_INFINITY;
+  let gestures = 0;
   return {
     arm(followingTail) {
       until = followingTail ? now() + REVEAL_PIN_MS : Number.NEGATIVE_INFINITY;
     },
     gesture() {
+      gestures += 1;
       until = Number.NEGATIVE_INFINITY;
+    },
+    suspend() {
+      const saved = until, seen = gestures;
+      until = Number.NEGATIVE_INFINITY;
+      return () => { if (gestures === seen && until === Number.NEGATIVE_INFINITY) until = saved; };
     },
     shouldRepin(scrolledBack) {
       return scrolledBack && now() < until;

@@ -1499,12 +1499,18 @@
         spawn: () => {
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
-          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), hasRenderedBox(container));
+          const boxed = hasRenderedBox(container);
+          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), boxed);
+          // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
+          // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
+          // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
+          // fitted to, so the queued size IS the emulator's grid and must still be sent.
+          if (boxed) lifecycle?.startedAt(rows, cols);
           // The emulator holds the grid the PTY is started or taken over at. A pane warmed hidden is laid out
           // but unattended, so the renderer it took for this measurement (WebGL floors the cell, DOM does not)
           // never refitted it; the replay was then parsed at the old grid and reflowed on the first visible frame.
           // The start is told that grid; queueing it as a resize would send the PTY, once it exists, the size it began at.
-          if (term && hasRenderedBox(container) && (term.cols !== cols || term.rows !== rows)) {
+          if (term && boxed && (term.cols !== cols || term.rows !== rows)) {
             startingAtGrid = true;
             try { fitNow("spawn"); } finally { startingAtGrid = false; }
           }
@@ -2181,9 +2187,12 @@
       resultIndex = -1;
       return;
     }
-    // A find moves the view on purpose, from the find bar or the re-run when the tab comes back, both
+    // A find that moves the view does so on purpose, from the find bar or the re-run when the tab comes back, both
     // outside the container the reader's gestures are heard on: it is the app's scroll, not the viewport settling.
-    revealPin.gesture();
+    // A find that moves nothing (no match, or a match already on screen) is neither, so the pin stays: it is stood
+    // down for the find, which would otherwise be repinned away from its match, and restored if the view did not move.
+    const resumePin = revealPin.suspend();
+    const viewportBefore = term?.buffer.active.viewportY;
     const options = {
       caseSensitive, incremental,
       decorations: {
@@ -2191,25 +2200,34 @@
         activeMatchBorder: "#809eff", activeMatchColorOverviewRuler: "#809eff",
       },
     };
+    let found = false;
     suppressSelectToCopy = true;
     try {
-      if (backwards) searchAddon.findPrevious(query, options);
-      else searchAddon.findNext(query, options);
+      found = backwards ? searchAddon.findPrevious(query, options) : searchAddon.findNext(query, options);
     } finally {
       suppressSelectToCopy = false;
     }
-    clearMatchFromFindBar();
+    const cleared = clearMatchFromFindBar();
+    // The view's own scroll can be a smooth one still under way, so its position is not read as the answer: a
+    // match outside the rows shown before the find is a scroll that is coming.
+    const matchRow = found ? term?.getSelectionPosition()?.start.y : undefined;
+    const rowsShown = term?.rows ?? 0;
+    const offscreen = matchRow !== undefined && viewportBefore !== undefined
+      && (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
+    if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
+    else resumePin();
   }
 
   /** The find bar floats over the top rows; scroll a match out from under it. */
-  function clearMatchFromFindBar() {
+  function clearMatchFromFindBar(): boolean {
     const t = term;
-    if (!t || !findOpen || t.rows <= 0) return;
+    if (!t || !findOpen || t.rows <= 0) return false;
     const start = t.getSelectionPosition()?.start;
-    if (!start) return;
+    if (!start) return false;
     const rows = overlayRowsFor(FIND_BAR_COVER_PX, (container?.clientHeight ?? 0) / t.rows);
     const lines = linesToClearOverlay(start.y - t.buffer.active.viewportY, rows, t.buffer.active.viewportY);
     if (lines > 0) t.scrollLines(-lines);
+    return lines > 0;
   }
 
   function handleFindKey(event: KeyboardEvent) {

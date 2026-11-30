@@ -3947,6 +3947,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const { PREWARM_MAX, PREWARM_START_DELAY_MS: PREWARM_DELAY_MS } = await import("../src/lib/terminal/prewarm.ts");
           const REPO = "/fixture/Warm";
           warmRingLines = 4246;
+          // The emulators the panes open, so a settling viewport can be played as an unprompted scroll.
+          const openedTerms = [];
+          const { Terminal: XTerm } = await import("@xterm/xterm");
+          const openedBefore = XTerm.prototype.open;
+          XTerm.prototype.open = function (...args) { openedTerms.push(this); return openedBefore.apply(this, args); };
           const ids = Array.from({ length: 8 }, (_, i) => `warm-${i + 1}`);
           const strip = { activeId: "t1", order: ids.map((_, i) => `t${i + 1}`), leaves: {} };
           ids.forEach((id, i) => { sessions.set(id, REPO); detachedIds.add(id); strip.leaves[`t${i + 1}`] = { launcher: "shell", slotIndex: i, backendSessionId: id }; });
@@ -4040,6 +4045,34 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("a tab shown with find open keeps the match the find re-run selected", () => screenHas(wanted), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
           await awayAndBack(async () => { label("Find in terminal output").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
           check("and so does an Enter in the find bar just after the show", () => screenHas(wanted), () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
+          // A find that moves nothing (no match, or a match already on screen) is not the reader's scroll:
+          // the 120 ms re-run on a show must not end the pin, or the viewport settling later strands the tab.
+          let nudge = null;
+          const tailAfterShow = async (query, tag) => {
+            await backToTail();
+            const field = label("Find in terminal output");
+            field.value = query; field.dispatchEvent(new Event("input", { bubbles: true }));
+            await wait(400);
+            tabs()[0].click(); await wait(500);
+            tabs()[warmedIndex].click();
+            // The find's re-run has happened (120 ms). Now the DOM viewport reports a stale position a few rows up,
+            // as it does when it lags the buffer, with no wheel, pointer or key from the reader.
+            await wait(300);
+            const shownTerm = openedTerms.find((t) => t.element && t.element.getClientRects().length);
+            const topBefore = shownTerm.buffer.active.viewportY;
+            shownTerm.scrollLines(-3);
+            await wait(30);
+            nudge = { topBefore, topAfter: shownTerm.buffer.active.viewportY, latestButton: [...document.querySelectorAll("button")].some((b) => b.textContent.includes("Latest output")) };
+            // Output keeps arriving while the pane is shown, as it does for a restored tab still draining.
+            for (let i = 0; i < 6; i++) { pushOutput(warmedId, `${tag}-NOISE-${i}\r\n`); await wait(50); }
+            await wait(900);
+            pushOutput(warmedId, `${tag}\r\n`);
+            return until(tag, 1500);
+          };
+          const sawNoMatch = await tailAfterShow("NOSUCHTEXT-ZZZ", "LIVEMARK-NOMATCH");
+          check("a tab shown with find open on a query with no match still follows output after the show", () => sawNoMatch, () => JSON.stringify({ nudge, rows: visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4) }));
+          const sawOnScreen = await tailAfterShow("NOISE-3", "LIVEMARK-ONSCREEN");
+          check("and so does one whose match is already on screen", () => sawOnScreen, () => JSON.stringify(visible(".xterm-rows > div").map((row) => row.textContent.trim().slice(0, 40)).slice(-4)));
         } catch (error) {
           stopped(error);
         }
