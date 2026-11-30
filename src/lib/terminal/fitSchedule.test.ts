@@ -154,10 +154,48 @@ describe("fit scheduler: observer-driven size changes", () => {
     expect(r.fitted.at(-1)).toBe(20);
   });
 
+  it("does not hold a real resize because the observer's first notification follows a reveal", () => {
+    const r = rig();
+    r.scheduler.settle(undefined, "reveal");
+    r.paint();
+    r.advance(16);
+    r.resize(1); // the initial notification after the tab is shown
+    r.advance(44);
+    r.resize(2); // t = 60 ms after the reveal: a real change
+    r.advance(FIT_MIN_INTERVAL_MS);
+    r.paint();
+    expect(r.fitted).toEqual([0, 1, 2]);
+  });
+
+  it("counts a change that comes well after a spawn as a burst's first change", () => {
+    const r = rig();
+    r.scheduler.request("spawn");
+    r.advance(150); // the observer reported nothing; this is no initial report
+    r.resize(1);
+    r.advance(30);
+    r.resize(2);
+    expect(r.fitted).toEqual([0, 1]); // the second change is held, not fitted
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    expect(r.fitted).toEqual([0, 1, 2]);
+  });
+
+  it("tells the PTY twice for a drag no event announces, at 30 Hz as at 60 Hz", () => {
+    // The WebKit harness runs rAF at 33 ms: 51 frames take 1.7 s, then the final jump.
+    for (const frameMs of [16, 33]) {
+      const r = rig();
+      for (let frame = 0; frame < 51; frame++) { r.resize(1300 - frame * 12); r.advance(frameMs); r.paint(); }
+      r.resize(560);
+      r.advance(400);
+      r.paint();
+      expect(r.fitted, `frame ${frameMs} ms`).toEqual([1300, 560]);
+    }
+  });
+
   it("fits a long unannounced burst about every FIT_BURST_MAX_WAIT_MS, and the last size at its end", () => {
     const r = rig();
-    // One change every 50 ms for 4 s: nothing announces it (no drag, no window event).
-    const changes = 81;
+    // One change every 50 ms for 10 s: nothing announces it (no drag, no window event).
+    const changes = 201;
     for (let step = 0; step < changes; step++) { r.resize(step + 1); r.advance(50); r.paint(); }
     const burstEnd = 1000 + changes * 50;
     const during = r.fitTimes.filter((at) => at < burstEnd);

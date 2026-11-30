@@ -46,12 +46,13 @@ export const FIT_BURST_QUIET_MS = 100;
  * not a responsiveness feature: a pane held this long still shows its old grid
  * (clipped or with a blank margin), so a gesture no event announces (an app-level
  * sidebar drag, a long layout animation) must not leave it so until it stops.
- * Panel drags and the native window are announced and never reach this. 1.5 s is
- * longer than a fast hand drag (the harness's 51-frame drag takes 0.85 s), so an
- * ordinary drag is still one resize at its end; a slow one repaints the program about
- * once a second and a half instead of never.
+ * Panel drags and the native window are announced and never reach this. 4 s is more
+ * than twice the slowest recorded harness drag (51 frames: 0.85 s in Chrome at 60 Hz,
+ * 1.7 s in WebKit at 30 Hz), so an ordinary drag, however slow the frame rate, is still
+ * one resize at its end; a longer gesture repaints the program about every 4 s instead
+ * of never.
  */
-export const FIT_BURST_MAX_WAIT_MS = 1500;
+export const FIT_BURST_MAX_WAIT_MS = 4000;
 /** And for a layout change that moves many panes at once (unzoom). */
 export const FIT_UNZOOM_SETTLE_MS = 100;
 
