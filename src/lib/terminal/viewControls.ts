@@ -216,7 +216,8 @@ export function commandJumpChord(
 }
 
 /**
- * Rows and columns a fresh PTY may be opened at: whole, finite, at least 2.
+ * Rows and columns a fresh PTY may be opened at: whole, finite, at least 1 row and 2
+ * columns: the floors of xterm's FitAddon, so a PTY and the emulator it mirrors agree.
  *
  * `rendered` is whether the terminal's element has a box at all. A terminal
  * started out of sight — a task agent launched from its task sheet, into a
@@ -231,10 +232,10 @@ export function spawnGridSize(
   dims: { rows?: number; cols?: number } | null | undefined,
   rendered = true,
 ): { rows: number; cols: number } {
-  const whole = (value: number | undefined, fallback: number) =>
-    typeof value === "number" && Number.isFinite(value) ? Math.min(1000, Math.max(2, Math.floor(value))) : fallback;
+  const whole = (value: number | undefined, fallback: number, floor: number) =>
+    typeof value === "number" && Number.isFinite(value) ? Math.min(1000, Math.max(floor, Math.floor(value))) : fallback;
   if (!rendered) return { rows: 24, cols: 80 };
-  return { rows: whole(dims?.rows, 24), cols: whole(dims?.cols, 80) };
+  return { rows: whole(dims?.rows, 24, 1), cols: whole(dims?.cols, 80, 2) };
 }
 
 /** Whether an element is laid out with a box (not inside `display: none`). */
