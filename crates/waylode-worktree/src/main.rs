@@ -186,7 +186,7 @@ SUBCOMMANDS:
       --target <base>    Target branch (defaults to repo default base)
       --squash           Squash each lane into a single commit on target
       --message <msg>    Explicit commit message for landed commits
-      --verify-in-scratch Verify candidate in pooled scratch before advancing target
+      --verify-in-scratch Check the candidate out in pooled scratch before advancing target (runs no command: not verified, green ref not advanced)
 
     proposals            List or sweep persisted ODB conflict proposals (refs/gitpulse/proposals/)
       list | sweep       Action (positional or via --action <list|sweep>)

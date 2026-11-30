@@ -602,10 +602,10 @@ fn verify_in_scratch_falls_back_to_temp_dir_when_pool_busy_or_low_disk() {
     lock_file.unlock().unwrap();
 
     let mut low_disk_path = None;
-    crate::engine::merge_tree::verify_in_scratch_with_free_space(
+    let low_report = crate::engine::merge_tree::verify_in_scratch_with_free_space(
         repo,
         &head,
-        &mut |scratch, _| {
+        Some(&mut |scratch: &std::path::Path, _: &str| {
             low_disk_path = Some(scratch.to_path_buf());
             assert!(
                 !scratch
@@ -614,11 +614,15 @@ fn verify_in_scratch_falls_back_to_temp_dir_when_pool_busy_or_low_disk() {
                 "low disk must fall back to detached temp_dir"
             );
             Ok(())
-        },
+        }),
         &mut allow_all,
         |_| crate::sysload::Reading::Value(crate::sysload::LOW_DISK_FLOOR - 1),
     )
     .unwrap();
+    assert_eq!(
+        low_report.fallback,
+        Some(crate::engine::merge_tree::ScratchFallback::LowDisk)
+    );
     assert!(
         !low_disk_path.unwrap().exists(),
         "low-disk temp_dir scratch must be removed"
@@ -735,4 +739,69 @@ fn land_advances_green_ref_after_verify_in_scratch_and_stays_nonfatal_on_rewind(
         git(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]),
         diverged_commit
     );
+}
+
+#[test]
+fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
+    use crate::engine::merge_tree::ScratchFallback;
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path();
+    let head = git(repo, &["rev-parse", "HEAD"]);
+
+    let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
+    let pool_root = common.join("gitpulse").join("verify-scratch");
+    std::fs::create_dir_all(&pool_root).unwrap();
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(pool_root.join("pool.lock"))
+        .unwrap();
+    lock_file.try_lock().unwrap();
+
+    let mut seen = None;
+    let report = crate::engine::merge_tree::verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |scratch: &std::path::Path, _: &str| {
+            seen = Some(scratch.to_path_buf());
+            Ok(())
+        }),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+    )
+    .unwrap();
+    assert_eq!(report.fallback, Some(ScratchFallback::PoolBusy));
+    assert_eq!(ScratchFallback::PoolBusy.reason(), "pool busy");
+    assert!(ScratchFallback::PoolBusy.note().contains("pool busy"));
+    assert!(report.verified, "the verifier ran and passed");
+    assert!(
+        !seen.unwrap().starts_with(&pool_root),
+        "a busy pool must not be used"
+    );
+    lock_file.unlock().unwrap();
+
+    // With the pool free there is no fallback to report.
+    let pooled = crate::engine::merge_tree::verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        Some(&mut |_: &std::path::Path, _: &str| Ok(())),
+        &mut allow_all,
+        crate::sysload::free_bytes,
+    )
+    .unwrap();
+    assert_eq!(pooled.fallback, None);
+
+    // A checkout with no verifier is not a verdict.
+    let checkout_only = crate::engine::merge_tree::verify_in_scratch_with_free_space(
+        repo,
+        &head,
+        None,
+        &mut allow_all,
+        crate::sysload::free_bytes,
+    )
+    .unwrap();
+    assert!(!checkout_only.verified);
 }

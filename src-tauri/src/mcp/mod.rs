@@ -2217,7 +2217,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Verify the candidate tree in a pooled scratch worktree before advancing target_branch (default false)",
+            "Check the candidate out in a pooled scratch worktree before advancing target_branch. No verification command runs, so the landing is not recorded as verified and refs/gitpulse/green is not advanced; green_ref_note says so (default false)",
         ),
     }
 }

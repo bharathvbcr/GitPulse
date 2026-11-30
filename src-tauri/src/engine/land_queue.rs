@@ -33,8 +33,8 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
-    active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch, HeldReason, IntegrateFailure,
+    active_commit_hooks, checkout_holders_for_target, land_verified,
+    verify_in_scratch_with_free_space, HeldReason, IntegrateFailure, ScratchReport,
 };
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
@@ -107,8 +107,10 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, verify the landed candidate in pooled scratch before CAS
-    /// and advance `refs/gitpulse/green/<target_branch>` best-effort.
+    /// When `true`, check the landed candidate out in pooled scratch before CAS.
+    /// No verification command runs, so the landing is NOT recorded as verified
+    /// and `refs/gitpulse/green/<target_branch>` is not advanced; the result's
+    /// `green_ref_note` says so and names any cold-scratch fallback.
     pub verify_in_scratch: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -653,35 +655,39 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
-            let mut verified_tip: Option<String> = None;
+            // verify_in_scratch runs no command here, so the candidate is never
+            // a verified tip: only the checkout (and any cold fallback) is reported.
+            let mut scratch_note: Option<String> = None;
             let any_verify = attempt
                 .members
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
                 let mut gate = allow_all_gate;
-                if let Err(failure) =
-                    verify_in_scratch(&repo, &attempt.cur_tip, &mut |_, _| Ok(()), &mut gate)
-                {
-                    drop(ticket_guard);
-                    let err = map_integrate_failure(failure);
-                    let next = split_dependents_on_failure(
-                        &remaining,
-                        &attempt.members,
-                        &attempt.steps,
-                        &finalized_set,
-                        &batch,
-                        &tip,
-                        err,
-                        quarantine_runs,
-                        cas_attempts,
-                        batch_size,
-                        &mut final_outcomes,
-                    );
-                    remaining = next;
-                    continue;
+                match checkout_in_scratch(&repo, &attempt.cur_tip, &mut gate) {
+                    Ok(report) => {
+                        scratch_note = Some(unverified_scratch_note(&key.target_branch, report))
+                    }
+                    Err(failure) => {
+                        drop(ticket_guard);
+                        let err = map_integrate_failure(failure);
+                        let next = split_dependents_on_failure(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            &batch,
+                            &tip,
+                            err,
+                            quarantine_runs,
+                            cas_attempts,
+                            batch_size,
+                            &mut final_outcomes,
+                        );
+                        remaining = next;
+                        continue;
+                    }
                 }
-                verified_tip = Some(attempt.cur_tip.clone());
             }
 
             cas_attempts += 1;
@@ -692,7 +698,6 @@ impl LandQueueRegistry {
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
                 attempt.members.len(),
-                verified_tip.as_deref(),
                 false,
             );
             drop(ticket_guard);
@@ -722,7 +727,11 @@ impl LandQueueRegistry {
                         if let Ok(ref mut ok) = res {
                             ok.checkout_advanced = checkout_advanced;
                             ok.checkout_note = checkout_note.clone();
-                            ok.green_ref_note = green_ref_note.clone();
+                            ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
+                                join_notes(green_ref_note.clone(), scratch_note.clone())
+                            } else {
+                                green_ref_note.clone()
+                            };
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -885,12 +894,12 @@ impl LandQueueRegistry {
             attempt.quarantine.pack_and_migrate()?;
             drop(attempt.quarantine);
 
-            let mut verified_tip = None;
+            let mut scratch_note = None;
             if req.verify_in_scratch {
                 let mut gate = allow_all_gate;
-                verify_in_scratch(&req.repo, &attempt.cur_tip, &mut |_, _| Ok(()), &mut gate)
+                let report = checkout_in_scratch(&req.repo, &attempt.cur_tip, &mut gate)
                     .map_err(map_integrate_failure)?;
-                verified_tip = Some(attempt.cur_tip.clone());
+                scratch_note = Some(unverified_scratch_note(&key.target_branch, report));
             }
 
             *cas_attempts += 1;
@@ -901,7 +910,6 @@ impl LandQueueRegistry {
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
                 1,
-                verified_tip.as_deref(),
                 true,
             );
             drop(ticket_guard);
@@ -927,7 +935,7 @@ impl LandQueueRegistry {
                     if let Ok(ref mut ok) = res {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
-                        ok.green_ref_note = green_ref_note;
+                        ok.green_ref_note = join_notes(green_ref_note, scratch_note);
                     }
                     return res;
                 }
@@ -1177,7 +1185,6 @@ impl LandQueueRegistry {
         candidate_tip: &str,
         identities: &[(String, String)],
         member_count: usize,
-        verified_tip: Option<&str>,
         is_solo_fallback: bool,
     ) -> PublishOutcome {
         if let Some(ref batch_gate) = self.batch_gate {
@@ -1241,12 +1248,6 @@ impl LandQueueRegistry {
         };
 
         let mut gate = allow_all_gate;
-        let is_verified = match verified_tip {
-            Some(vt) => {
-                already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
-            }
-            None => false,
-        };
 
         match land_verified(
             repo,
@@ -1255,7 +1256,9 @@ impl LandQueueRegistry {
             expected_tip,
             candidate_tip,
             &touch,
-            is_verified,
+            // The queue runs no verification command, so no landing here is
+            // a verified one and the green ref is never advanced.
+            false,
             &mut gate,
         ) {
             Ok(landed) => {
@@ -1438,6 +1441,34 @@ fn split_dependents_on_failure(
         }
     }
     dependents
+}
+
+/// Checks the candidate out in scratch without running any command. Nothing
+/// is verified by this: the report says so and carries any cold fallback.
+fn checkout_in_scratch(
+    repo: &Path,
+    candidate: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_free_space(repo, candidate, None, gate, crate::sysload::free_bytes)
+}
+
+fn unverified_scratch_note(target_branch: &str, report: ScratchReport) -> String {
+    let mut note = format!(
+        "verify_in_scratch only checked the candidate out in a scratch worktree; no verification command ran, so it is NOT verified and refs/gitpulse/green/{target_branch} was not advanced"
+    );
+    if let Some(fallback) = report.fallback {
+        note.push_str("; ");
+        note.push_str(&fallback.note());
+    }
+    note
+}
+
+fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 enum PublishOutcome {
@@ -2918,6 +2949,37 @@ mod tests {
         let oid = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
         oid
+    }
+
+    /// `verify_in_scratch` checks the candidate out and runs no command, so a
+    /// landing that asked for it is not a verified landing: the green ref stays
+    /// where it was and the result says so.
+    #[test]
+    fn verify_in_scratch_with_no_command_is_not_recorded_as_verified() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-v", "v.txt", "v\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
+        req.verify_in_scratch = true;
+        let outcome = registry.submit(req).expect("the lane lands");
+
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let green = git_captured(
+            repo,
+            &["show-ref", "--verify", "-q", "refs/gitpulse/green/main"],
+        )
+        .expect("run show-ref");
+        assert!(
+            !green.success,
+            "a checkout that ran no command must not advance refs/gitpulse/green/main"
+        );
+        let note = outcome
+            .green_ref_note
+            .expect("the result says it was not verified");
+        assert!(note.contains("NOT verified"), "{note}");
     }
 
     /// Required Test 1:
