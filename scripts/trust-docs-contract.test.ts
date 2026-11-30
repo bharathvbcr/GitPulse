@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -320,14 +321,15 @@ describe("user-facing coverage of the new trust behaviour", () => {
 });
 
 describe("public prose does not name lane branches", () => {
-  /** Files a person reads: everything under docs/, plus the top-level pages. */
-  const walk = (dir: string): string[] =>
-    readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
-      const relative = path.posix.join(dir, entry.name);
-      if (entry.isDirectory()) return walk(relative);
-      return /\.(md|mdx|txt)$/.test(entry.name) ? [relative] : [];
-    });
-  const PUBLIC_PROSE = [...walk("docs"), "README.md", "CONTRIBUTING.md", "CHANGELOG.md"];
+  /**
+   * Files a person reads: every tracked page under docs/, plus the top-level pages. Only tracked
+   * files ship, so a local page `.gitignore` keeps out (docs/design/) is not public prose.
+   */
+  const tracked = (dir: string): string[] =>
+    execFileSync("git", ["ls-files", "-z", "--", dir], { cwd: root, encoding: "utf8" })
+      .split("\0")
+      .filter((file) => /\.(md|mdx|txt)$/.test(file));
+  const PUBLIC_PROSE = [...tracked("docs"), "README.md", "CONTRIBUTING.md", "CHANGELOG.md"];
   /** A lane branch (`fix/l3-...`), or wording that places a claim at a lane's base instead of on main. */
   const LANE_WORDING = /fix\/l\d|lane's base|not on main/;
 
