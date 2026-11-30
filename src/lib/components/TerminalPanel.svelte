@@ -3165,6 +3165,9 @@
     // it is sent again, even when it reads the same as the one before.
     reportedSplitGrids.delete(payload.parent_session_id);
     refusedSplitGrids.delete(payload.parent_session_id);
+    if (payload.split_grid_seq !== undefined) {
+      seenSplitSeq.set(payload.parent_session_id, Math.max(seenSplitSeq.get(payload.parent_session_id) ?? 0, payload.split_grid_seq));
+    }
     scheduleSplitGridReport();
     const startDir = relativeToRepo(payload.cwd, repoPath);
     const checkout = startDir === null && payload.cwd && payload.cwd !== repoPath ? payload.cwd : null;
@@ -3224,6 +3227,8 @@
   }
   /** What each session was last told, as a key. An entry is the backend's answer "known": a refused or failed report leaves none. */
   const reportedSplitGrids = new Map<string, string>();
+  /** The highest `split_grid_seq` a child event has told this view for each parent: how far its layout is ahead of the backend's list. */
+  const seenSplitSeq = new Map<string, number>();
   /** The key the backend refused as unknown, per session: the same key is not sent again until the retry, a child event or a changed layout. */
   const refusedSplitGrids = new Map<string, string>();
   /** Sessions whose refused report has had its one timed retry. */
@@ -3257,6 +3262,7 @@
       const key = grids.map((grid) => `${grid.rows}x${grid.cols}`).join(",");
       if ((reportedSplitGrids.get(backendId) ?? "") === key) continue;
       if (refusedSplitGrids.get(backendId) === key) continue;
+      const seenSeq = seenSplitSeq.get(backendId) ?? 0;
       reportedSplitGrids.set(backendId, key);
       refusedSplitGrids.delete(backendId);
       // A report counts as delivered only once the backend says it knows the session, and only while it is still the latest.
@@ -3264,7 +3270,7 @@
         if (reportedSplitGrids.get(backendId) === key) reportedSplitGrids.delete(backendId);
       };
       try {
-        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids })).then(
+        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids, seenSeq })).then(
           (known) => {
             if (known !== false) {
               retriedSplitGrids.delete(backendId);
@@ -3287,6 +3293,7 @@
       for (const id of [...map.keys()]) if (!live.has(id)) map.delete(id);
     }
     for (const id of [...retriedSplitGrids]) if (!live.has(id)) retriedSplitGrids.delete(id);
+    for (const id of [...seenSplitSeq.keys()]) if (!live.has(id)) seenSplitSeq.delete(id);
   }
   function scheduleSplitGridReport() {
     if (splitGridTimer !== null) return;

@@ -74,7 +74,7 @@ fn adopt_all(
     state
         .orchestration
         .resize(parent, parent_size.0, parent_size.1);
-    assert!(state.orchestration.set_split_child_grids(parent, hints));
+    assert!(state.orchestration.set_split_child_grids(parent, hints, 0));
     let ids: Vec<String> = children
         .iter()
         .map(|(size, _)| {
@@ -226,4 +226,80 @@ fn children_spawned_back_to_back_each_start_at_their_own_panes_grid() {
             after[child]
         );
     }
+}
+
+/// The grid entry a spawn took comes back when the spawn fails after the entry
+/// is taken and before the child is announced (what a failed first-command
+/// write does), so the next child starts at the pane its entry named. Spending
+/// the entry any earlier than the announcement leaves the next child one pane
+/// ahead of the view's layout.
+#[test]
+fn a_spawn_that_fails_gives_its_grid_entry_back_to_the_next_child() {
+    let dir = tempfile::tempdir().unwrap();
+    init_test_repo(dir.path());
+    let repo = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let state = TerminalSessions::default();
+    let ui = crate::terminal::orchestrate::tests::TestUiSink::default();
+    let parent = "term-93005-1";
+    let token = state
+        .orchestration
+        .register_test_parent(parent, std::path::Path::new(&repo));
+    state.orchestration.resize(parent, 36, 120);
+    assert!(state
+        .orchestration
+        .set_split_child_grids(parent, &[(36, 58), (18, 58), (12, 58)], 0));
+    let spawn_in = |fail: bool| {
+        crate::terminal::orchestrate::FAIL_BEFORE_ANNOUNCE.with(|cell| cell.set(fail));
+        let result = execute(&state, &ui, spawn_call(&repo, parent, &token, (None, None), true));
+        crate::terminal::orchestrate::FAIL_BEFORE_ANNOUNCE.with(|cell| cell.set(false));
+        result
+    };
+    let first = spawn_in(false).expect("the first child spawns");
+    assert!(
+        spawn_in(true).is_err(),
+        "the spawn fails after it took an entry"
+    );
+    let third = spawn_in(false).expect("the next child spawns");
+    let grid_of = |spawned: &serde_json::Value| {
+        let child = spawned["child_session_id"].as_str().unwrap().to_string();
+        let read = || {
+            execute(
+                &state,
+                &ui,
+                OrchestrateCall::Read {
+                    repo_path: repo.clone(),
+                    caller_session_id: Some(parent.into()),
+                    caller_token: Some(token.clone()),
+                    external_caller_id: None,
+                    child_session_id: child.clone(),
+                    max_lines: None,
+                    offset_lines: None,
+                    grep: None,
+                    last_command_only: None,
+                },
+            )
+            .map(|read| read["text"].as_str().unwrap_or_default().to_string())
+            .unwrap_or_default()
+        };
+        let text = std::cell::RefCell::new(String::new());
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                *text.borrow_mut() = read();
+                text.borrow().lines().any(|l| l.split_whitespace().count() == 2
+                    && l.split_whitespace().all(|f| f.parse::<u16>().is_ok()))
+            }),
+            "the child never reported its grid"
+        );
+        let _ = kill_session(&state, &child, KillOrigin::Unspecified);
+        text.into_inner()
+    };
+    assert!(grid_of(&first).contains("36 58"), "the first child takes the first entry");
+    let text = grid_of(&third);
+    assert!(
+        text.contains("18 58") && !text.contains("12 58"),
+        "the child after the refused spawn starts at the entry the refused one gave back: {text:?}"
+    );
 }

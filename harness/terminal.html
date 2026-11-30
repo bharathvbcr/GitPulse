@@ -203,7 +203,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const refused = splitHintRefusals.get(args.sessionId) ?? 0;
             const known = sessions.has(args.sessionId) && refused === 0;
-            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, known, t: performance.now() });
+            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, seenSeq: args.seenSeq ?? null, known, t: performance.now() });
             if (refused > 0) { splitHintRefusals.set(args.sessionId, refused - 1); return false; }
             const list = Array.isArray(args.grids) ? args.grids : args.grid ? [args.grid] : [];
             if (list.length) { splitHintLists.set(args.sessionId, list.map((g) => ({ ...g }))); splitHints.set(args.sessionId, list[0]); }
@@ -4194,7 +4194,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             const before = { resizes: resizeLog.length, nudges: attachNudges.length, calls: warmResizeCalls.length };
             return { n, child, hint, before };
           };
-          const announce = ({ n, child }) => emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true });
+          const announce = ({ n, child }) => emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true, split_grid_seq: n });
           /** The oracle: the grid the real pane's terminal was fitted to once adopted (`cmd_terminal_attach`), against what was predicted before the child existed. */
           const checkAdopted = ({ n, child, hint, before }) => {
             const told = () => resizeLog.slice(before.resizes).filter((row) => row.id === child);
@@ -4231,6 +4231,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check(`the second child was spawned inside the report debounce (${Math.round(burstGap)} ms after the first)`, () => burstGap < 80, () => String(burstGap));
           for (const spawned of burst) checkAdopted(spawned);
           check("the grid reported for the next child follows the layout", () => new Set(seenHints.map((h) => JSON.stringify(h))).size > 1, () => JSON.stringify(seenHints));
+          // The report says how far the view has laid out, so the backend can tell which of the entries it has taken the report does not cover yet.
+          check("a report after the children says the highest child it has laid out", () => parentCalls().length > 0 && parentCalls().at(-1).seenSeq === 5, () => JSON.stringify(parentCalls().slice(-3)));
         } catch (error) {
           stopped(error);
         } finally {

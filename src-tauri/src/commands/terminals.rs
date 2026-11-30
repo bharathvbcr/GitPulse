@@ -336,13 +336,14 @@ pub async fn cmd_terminal_set_split_child_grid(
     state: State<'_, crate::terminal::TerminalSessions>,
     session_id: String,
     grids: Option<Vec<SplitChildGrid>>,
+    seen_seq: Option<u64>,
 ) -> Result<bool, String> {
     let grids: Vec<(u16, u16)> = grids
         .unwrap_or_default()
         .into_iter()
         .map(|g| (g.rows, g.cols))
         .collect();
-    Ok(state.orchestration().set_split_child_grids(&session_id, &grids))
+    Ok(state.orchestration().set_split_child_grids(&session_id, &grids, seen_seq.unwrap_or(0)))
 }
 
 /// Leaves a session running with no view, for a tab that went away without
