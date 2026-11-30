@@ -12,28 +12,42 @@
 //! request sent without waiting (`ack_one_way`, test-only).
 //!
 //! Run in release mode, alone:
-//! `cargo test --release --lib -- --ignored --nocapture --test-threads=1 ack_cost`
+//! `cargo test --release --lib -- --ignored --nocapture --test-threads=1 what_an_output_acknowledgement_costs`
+//! (`ACKCOST_SETS=n` changes the 5 real ABBA sets; the test ends by closing its session.)
 //! The counters are the process's (the in-process host shares it), so a block's
 //! numbers include both ends of the socket. The idle row is the background the
 //! blocks are read against.
 //!
-//! Result (Apple silicon, release, 2000 acks per block, ABBA): an answered
-//! ack costs about 10.5 us of CPU, 2 voluntary context switches and 4 unix
-//! syscalls, p50 9.7 us wall; a one-way ack costs about 3.8 us of CPU, 0.2
-//! switches and 2.7 syscalls. Those are the socket leg only (this test does not
-//! price the Tauri invoke, the tokio await or the `control_async` pool hop in
-//! `commands/terminals.rs`). Rates they were multiplied by, from the bound above:
-//! - Frame-paced output (about 60 acks/s): 0.063% of a core answered, 0.023%
-//!   one-way.
-//! - The documented 58-60 MiB/s flood (`docs/PERFORMANCE.md`, 2026-10-28): about
-//!   480 threshold flushes plus up to 60 frame flushes, about 540 acks/s, which
-//!   is about 0.57% of a core answered (inferred from the 10.5 us above, not
-//!   measured at that rate), 1.8x under the 1% that would justify changing the
-//!   wire.
+//! Result (Apple M5 Pro, 18 cpus, release, 2000 acks per block; ONE process run,
+//! host load average 10.8 to 13 on 18 cpus throughout; raw output committed in
+//! `docs/perf-data/ack-cost-2026-11-30.txt`). Two null sets (the answered ack in
+//! both arms of an ABBA set) gave a gap between arms of 3.7% and 0.5% of CPU per
+//! ack: that is the noise floor. Then 5 ABBA sets (answered, one-way, one-way,
+//! answered), each reduced to one mean per arm; median (min to max) over the 5:
+//! - answered: 11.1 us CPU per ack (10.4 to 11.4), 2.00 voluntary switches,
+//!   4.00 unix syscalls, p50 10.0 us wall (9.9 to 10.1).
+//! - one-way: 5.5 us CPU per ack (4.1 to 7.1, set means 4.09 to 7.05 that
+//!   the 2 null sets cannot explain, so read it as "4 to 7"), 0.14 switches
+//!   (0.09 to 0.18), 2.72 unix syscalls (2.66 to 2.72), p50 1.6 us (1.0 to 2.2).
 //!
-//! Acknowledgements stay answered (a refused one is still reported to the view)
-//! on the frame-paced figure. At flood rate the margin is thin and the full
-//! invoke-to-host path is unpriced, so that case is undecided, not passed.
+//! The earlier single ABBA set (10.5 us answered, 3.8 us one-way, p50 9.7 us)
+//! sits inside or at the edge of these ranges. `load1` in each line is the
+//! kernel's 1-minute average, which barely moves in a 100 s run: it is a label for
+//! the run, not a per-block measurement. The counters are the socket leg only (this
+//! test does not price the Tauri invoke, the tokio await or the `control_async`
+//! pool hop in `commands/terminals.rs`). Rates they were multiplied by, from the
+//! bound above, using the answered median of 11.1 us:
+//! - Frame-paced output (about 60 acks/s): 0.067% of a core answered.
+//! - The documented 58-60 MiB/s flood (`docs/PERFORMANCE.md`, 2026-10-28, a Chrome
+//!   benchmark, NOT a WKWebView delivery rate): about 480 threshold flushes plus up
+//!   to 60 frame flushes, about 540 acks/s, which is about 0.60% of a core
+//!   answered (inferred from the 11.1 us above, not measured at that rate), 1.7x
+//!   under the 1% that would justify changing the wire.
+//!
+//! The conclusion is unchanged: acknowledgements stay answered (a refused one is
+//! still reported to the view) at frame-paced rate. At flood rate the margin is
+//! thin, the rate itself is not a WKWebView figure and the full invoke-to-host
+//! path is unpriced, so that case is undecided, not passed.
 use super::{init_test_repo, wait_until};
 use crate::terminal::*;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -94,30 +108,108 @@ fn percentile(sorted: &[Duration], p: f64) -> Duration {
     sorted[((sorted.len() - 1) as f64 * p) as usize]
 }
 
-fn report(name: &str, n: usize, wall: Duration, spent: Counters, mut each: Vec<Duration>) {
+/// What one block of acknowledgements cost, per ack.
+#[derive(Clone, Copy)]
+struct Block {
+    cpu_us: f64,
+    vcsw: f64,
+    unix_syscalls: f64,
+    p50_us: f64,
+    load1: f64,
+}
+
+fn load1() -> f64 {
+    let mut load = [0f64; 1];
+    // SAFETY: `load` has room for the one sample asked for.
+    if unsafe { libc::getloadavg(load.as_mut_ptr(), 1) } == 1 {
+        load[0]
+    } else {
+        f64::NAN
+    }
+}
+
+fn report(name: &str, n: usize, wall: Duration, spent: Counters, mut each: Vec<Duration>) -> Block {
     each.sort();
     let per = |v: i64| v as f64 / n as f64;
+    let block = Block {
+        cpu_us: spent.cpu.as_secs_f64() * 1e6 / n as f64,
+        vcsw: per(spent.voluntary_switches),
+        unix_syscalls: per(spent.unix_syscalls),
+        p50_us: percentile(&each, 0.5).as_secs_f64() * 1e6,
+        load1: load1(),
+    };
     eprintln!(
         "ACKCOST {name}: n={n} wall/ack={:?} p50={:?} p99={:?} cpu/ack={:?} \
-         vcsw/ack={:.2} ivcsw/ack={:.2} unix_syscalls/ack={:.2} mach_syscalls/ack={:.2}",
+         vcsw/ack={:.2} ivcsw/ack={:.2} unix_syscalls/ack={:.2} mach_syscalls/ack={:.2} load1={:.2}",
         wall / n as u32,
         percentile(&each, 0.5),
         percentile(&each, 0.99),
         spent.cpu / n as u32,
-        per(spent.voluntary_switches),
+        block.vcsw,
         per(spent.involuntary_switches),
-        per(spent.unix_syscalls),
+        block.unix_syscalls,
         per(spent.mach_syscalls),
+        block.load1,
     );
+    block
 }
 
-/// What one acknowledgement costs, answered and one-way, interleaved ABBA so a
-/// drift in the host's load does not favour an arm.
+fn mean(a: Block, b: Block) -> Block {
+    let m = |f: fn(&Block) -> f64| (f(&a) + f(&b)) / 2.0;
+    Block {
+        cpu_us: m(|x| x.cpu_us),
+        vcsw: m(|x| x.vcsw),
+        unix_syscalls: m(|x| x.unix_syscalls),
+        p50_us: m(|x| x.p50_us),
+        load1: m(|x| x.load1),
+    }
+}
+
+/// Median, min and max of `values` (not empty).
+fn spread(values: &mut [f64]) -> (f64, f64, f64) {
+    values.sort_by(|a, b| a.total_cmp(b));
+    let n = values.len();
+    let median = if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    };
+    (median, values[0], values[n - 1])
+}
+
+fn summarize(label: &str, sets: &[Block]) {
+    for (metric, get) in [
+        ("cpu_us/ack", (|b: &Block| b.cpu_us) as fn(&Block) -> f64),
+        ("vcsw/ack", |b| b.vcsw),
+        ("unix_syscalls/ack", |b| b.unix_syscalls),
+        ("p50_us", |b| b.p50_us),
+        ("load1", |b| b.load1),
+    ] {
+        let mut v: Vec<f64> = sets.iter().map(get).collect();
+        let (median, min, max) = spread(&mut v);
+        eprintln!(
+            "ACKCOST summary {label} {metric}: n={} median={median:.2} min={min:.2} max={max:.2}",
+            sets.len()
+        );
+    }
+}
+
+/// What one acknowledgement costs, answered and one-way. Each set is four
+/// blocks interleaved ABBA so a drift in the host's load does not favour an arm.
+/// The null sets run the same configuration (answered) in both arms: the gap
+/// between their arms is the noise floor every real gap is read against. Then
+/// `ACKCOST_SETS` (default 5) real sets, each giving one answered mean and one
+/// one-way mean; the summary is the median and the min/max across sets.
 #[test]
 #[ignore = "a measurement: run in release mode with --ignored --nocapture"]
 fn what_an_output_acknowledgement_costs() {
     const BLOCK: usize = 2000;
     const HELD: usize = 200_000;
+    const NULL_SETS: usize = 2;
+    let sets: usize = std::env::var("ACKCOST_SETS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
     let dir = tempfile::tempdir().unwrap();
     init_test_repo(dir.path());
     let app = tauri::test::mock_builder().build(crate::context()).unwrap();
@@ -150,18 +242,7 @@ fn what_an_output_acknowledgement_costs() {
         .load(AtomicOrdering::Relaxed)
         >= HELD));
 
-    let before = counters();
-    let started = Instant::now();
-    std::thread::park_timeout(Duration::from_secs(2));
-    report(
-        "idle (per 2 s, divided by n=1)",
-        1,
-        started.elapsed(),
-        since(before, counters()),
-        vec![Duration::ZERO],
-    );
-
-    for (round, answered) in [true, false, false, true].into_iter().enumerate() {
+    let run = |name: &str, answered: bool| -> Block {
         let mut each = Vec::with_capacity(BLOCK);
         let before = counters();
         let started = Instant::now();
@@ -178,15 +259,54 @@ fn what_an_output_acknowledgement_costs() {
         // returns only after every one-way ack before it was applied.
         state.host.ack(&spawned.id, 1).unwrap();
         let wall = started.elapsed();
-        report(
-            &format!(
-                "{} (round {round})",
-                if answered { "answered" } else { "one-way " }
-            ),
-            BLOCK,
-            wall,
-            since(before, counters()),
-            each,
+        report(name, BLOCK, wall, since(before, counters()), each)
+    };
+
+    let before = counters();
+    let started = Instant::now();
+    std::thread::park_timeout(Duration::from_secs(2));
+    report(
+        "idle (per 2 s, divided by n=1)",
+        1,
+        started.elapsed(),
+        since(before, counters()),
+        vec![Duration::ZERO],
+    );
+
+    // Same configuration in both arms: the noise floor.
+    let mut null_gaps = Vec::new();
+    for set in 0..NULL_SETS {
+        let a1 = run(&format!("null A (set {set}, block 0)"), true);
+        let b1 = run(&format!("null B (set {set}, block 1)"), true);
+        let b2 = run(&format!("null B (set {set}, block 2)"), true);
+        let a2 = run(&format!("null A (set {set}, block 3)"), true);
+        let (a, b) = (mean(a1, a2), mean(b1, b2));
+        eprintln!(
+            "ACKCOST null set {set}: A cpu_us/ack={:.2} B={:.2} gap={:.1}%",
+            a.cpu_us,
+            b.cpu_us,
+            (b.cpu_us - a.cpu_us).abs() / a.cpu_us * 100.0
         );
+        null_gaps.push((b.cpu_us - a.cpu_us).abs() / a.cpu_us * 100.0);
     }
+    let (median, min, max) = spread(&mut null_gaps);
+    eprintln!(
+        "ACKCOST summary null cpu gap (|B-A|/A, percent): n={NULL_SETS} median={median:.1} min={min:.1} max={max:.1}"
+    );
+
+    let mut answered = Vec::new();
+    let mut one_way = Vec::new();
+    for set in 0..sets {
+        let a1 = run(&format!("answered (set {set}, block 0)"), true);
+        let o1 = run(&format!("one-way  (set {set}, block 1)"), false);
+        let o2 = run(&format!("one-way  (set {set}, block 2)"), false);
+        let a2 = run(&format!("answered (set {set}, block 3)"), true);
+        answered.push(mean(a1, a2));
+        one_way.push(mean(o1, o2));
+    }
+    summarize("answered", &answered);
+    summarize("one-way", &one_way);
+
+    // The session would otherwise outlive the test, `cat` holding its pty.
+    kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
 }

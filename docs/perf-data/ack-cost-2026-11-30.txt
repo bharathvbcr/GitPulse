@@ -1,0 +1,45 @@
+11:27  up  2:13, 1 user, load averages: 10.77 16.13 18.40
+host: Apple M5 Pro, 18 cpus
+ACKCOST null A (set 0, block 0): n=2000 wall/ack=9.868µs p50=9.458µs p99=32.458µs cpu/ack=10.045µs vcsw/ack=2.00 ivcsw/ack=1.05 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null B (set 0, block 1): n=2000 wall/ack=10.58µs p50=9.625µs p99=42.708µs cpu/ack=10.548µs vcsw/ack=2.00 ivcsw/ack=1.08 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null B (set 0, block 2): n=2000 wall/ack=10.432µs p50=9.917µs p99=33.667µs cpu/ack=10.68µs vcsw/ack=2.00 ivcsw/ack=1.05 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null A (set 0, block 3): n=2000 wall/ack=10.22µs p50=9.709µs p99=31.625µs cpu/ack=10.422µs vcsw/ack=2.00 ivcsw/ack=1.04 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null set 0: A cpu_us/ack=10.23 B=10.61 gap=3.7%
+ACKCOST null A (set 1, block 0): n=2000 wall/ack=11.68µs p50=10µs p99=41.542µs cpu/ack=11.511µs vcsw/ack=2.00 ivcsw/ack=1.10 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null B (set 1, block 1): n=2000 wall/ack=11.67µs p50=9.917µs p99=41.083µs cpu/ack=11.521µs vcsw/ack=2.00 ivcsw/ack=1.12 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null B (set 1, block 2): n=2000 wall/ack=10.153µs p50=9.709µs p99=33.625µs cpu/ack=10.421µs vcsw/ack=2.00 ivcsw/ack=1.04 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null A (set 1, block 3): n=2000 wall/ack=9.965µs p50=9.875µs p99=24.125µs cpu/ack=10.327µs vcsw/ack=2.00 ivcsw/ack=1.02 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST null set 1: A cpu_us/ack=10.92 B=10.97 gap=0.5%
+ACKCOST summary null cpu gap (|B-A|/A, percent): n=2 median=2.1 min=0.5 max=3.7
+ACKCOST answered (set 0, block 0): n=2000 wall/ack=11.201µs p50=10.125µs p99=43.75µs cpu/ack=11.332µs vcsw/ack=2.00 ivcsw/ack=1.06 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST one-way  (set 0, block 1): n=2000 wall/ack=2.353µs p50=2µs p99=8.625µs cpu/ack=6.567µs vcsw/ack=0.11 ivcsw/ack=0.02 unix_syscalls/ack=2.66 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST one-way  (set 0, block 2): n=2000 wall/ack=2.428µs p50=2.125µs p99=9.75µs cpu/ack=6.746µs vcsw/ack=0.07 ivcsw/ack=0.02 unix_syscalls/ack=2.65 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST answered (set 0, block 3): n=2000 wall/ack=9.784µs p50=9.75µs p99=24.875µs cpu/ack=10.193µs vcsw/ack=2.00 ivcsw/ack=1.02 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST answered (set 1, block 0): n=2000 wall/ack=9.953µs p50=9.875µs p99=25.125µs cpu/ack=10.298µs vcsw/ack=2.00 ivcsw/ack=1.03 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST one-way  (set 1, block 1): n=2000 wall/ack=1.638µs p50=958ns p99=4.875µs cpu/ack=4.1µs vcsw/ack=0.18 ivcsw/ack=0.00 unix_syscalls/ack=2.63 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST one-way  (set 1, block 2): n=2000 wall/ack=2.544µs p50=2.209µs p99=7.542µs cpu/ack=6.945µs vcsw/ack=0.10 ivcsw/ack=0.01 unix_syscalls/ack=2.74 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST answered (set 1, block 3): n=2000 wall/ack=10.184µs p50=9.917µs p99=29.208µs cpu/ack=10.532µs vcsw/ack=2.00 ivcsw/ack=1.03 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST answered (set 2, block 0): n=2000 wall/ack=11.1µs p50=10.041µs p99=37.958µs cpu/ack=11.21µs vcsw/ack=2.00 ivcsw/ack=1.09 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST one-way  (set 2, block 1): n=2000 wall/ack=1.6µs p50=959ns p99=6.458µs cpu/ack=4.06µs vcsw/ack=0.16 ivcsw/ack=0.01 unix_syscalls/ack=2.71 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST one-way  (set 2, block 2): n=2000 wall/ack=1.646µs p50=1µs p99=4.583µs cpu/ack=4.117µs vcsw/ack=0.21 ivcsw/ack=0.00 unix_syscalls/ack=2.74 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST answered (set 2, block 3): n=2000 wall/ack=11.082µs p50=10.125µs p99=35.166µs cpu/ack=11.179µs vcsw/ack=2.00 ivcsw/ack=1.07 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST answered (set 3, block 0): n=2000 wall/ack=10.657µs p50=9.875µs p99=34.542µs cpu/ack=10.81µs vcsw/ack=2.00 ivcsw/ack=1.07 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST one-way  (set 3, block 1): n=2000 wall/ack=1.519µs p50=1µs p99=3.916µs cpu/ack=3.926µs vcsw/ack=0.14 ivcsw/ack=0.01 unix_syscalls/ack=2.70 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST one-way  (set 3, block 2): n=2000 wall/ack=1.682µs p50=1µs p99=6.167µs cpu/ack=4.253µs vcsw/ack=0.18 ivcsw/ack=0.00 unix_syscalls/ack=2.73 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST answered (set 3, block 3): n=2000 wall/ack=11.456µs p50=10.208µs p99=35.959µs cpu/ack=11.454µs vcsw/ack=2.00 ivcsw/ack=1.09 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST answered (set 4, block 0): n=2000 wall/ack=11.577µs p50=10.041µs p99=40.167µs cpu/ack=11.514µs vcsw/ack=2.00 ivcsw/ack=1.11 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST one-way  (set 4, block 1): n=2000 wall/ack=2.521µs p50=2.167µs p99=6.5µs cpu/ack=6.797µs vcsw/ack=0.10 ivcsw/ack=0.01 unix_syscalls/ack=2.65 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST one-way  (set 4, block 2): n=2000 wall/ack=2.622µs p50=2.25µs p99=5.75µs cpu/ack=7.309µs vcsw/ack=0.08 ivcsw/ack=0.01 unix_syscalls/ack=2.79 mach_syscalls/ack=0.00 load1=11.25
+ACKCOST answered (set 4, block 3): n=2000 wall/ack=11.208µs p50=10.083µs p99=36.458µs cpu/ack=11.285µs vcsw/ack=2.00 ivcsw/ack=1.09 unix_syscalls/ack=4.00 mach_syscalls/ack=2.00 load1=11.25
+ACKCOST summary answered cpu_us/ack: n=5 median=11.13 min=10.42 max=11.40
+ACKCOST summary answered vcsw/ack: n=5 median=2.00 min=2.00 max=2.00
+ACKCOST summary answered unix_syscalls/ack: n=5 median=4.00 min=4.00 max=4.00
+ACKCOST summary answered p50_us: n=5 median=10.04 min=9.90 max=10.08
+ACKCOST summary answered load1: n=5 median=11.25 min=11.25 max=11.25
+ACKCOST summary one-way cpu_us/ack: n=5 median=5.52 min=4.09 max=7.05
+ACKCOST summary one-way vcsw/ack: n=5 median=0.14 min=0.09 max=0.18
+ACKCOST summary one-way unix_syscalls/ack: n=5 median=2.72 min=2.66 max=2.72
+ACKCOST summary one-way p50_us: n=5 median=1.58 min=0.98 max=2.21
+ACKCOST summary one-way load1: n=5 median=11.25 min=11.25 max=11.25
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 10881 filtered out; finished in 102.35s
+11:49  up  2:36, 1 user, load averages: 12.95 12.91 15.48

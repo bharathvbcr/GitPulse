@@ -3468,13 +3468,32 @@ So the saving is CPU (one gix status walk per quiet worktree per app-served ask)
 
 **Not measured:** the skip rate and the CPU saved in the running app (needs an installed build: read `[scan-skip]` from the spawn-gate line); fseventsd CPU with the extra streams; a fixture with exclusions in force (where index writes re-check narrowing and do spawn). The post-gix `benches/git_inprocess_reads.rs` profile run was not repeated.
 
-## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): undecided, measured part only
+## 2026-11-30: terminal output delivery, `Channel` eval versus fetch (J2): unmeasured
 
-Not deferred on the numbers; **undecided**. What was measured, and what was not:
+**Nothing is measured for J2.** An earlier version of this section recorded 5.8 us and 29.7 us per frame from a JavaScriptCore micro-benchmark. That script is not in the repository, its history, or the lane scratch directory (`jsc_bench.js` and `jsc_full.js` there are an unrelated loopback-URL and output-hook benchmark, and neither builds a `Uint8Array` literal or calls `eval`), so the figures could not be reproduced and are struck. Nothing below stands on them.
 
-- **Measured (an implementer's JSC micro-benchmark, not committed, not reproducible from this repository):** about 5.8 us per frame for the small-frame path and 29.7 us per 1 KB frame through `eval`. 29.7 us is 2.97 ms per 100 frames, three times the 1 ms per 100 frames threshold the report used, and frames up to 1023 B take the `eval` path (`channel.rs:302` in the Tauri source). That threshold has no frame rate attached, so it is not a CPU budget.
-- **Not measured:** `evaluateJavaScript` dispatch across processes into WKWebView, which is the likely dominant cost; the binary/fetch alternative end to end; either path at a stated frame rate in the live app.
-- **Only external support:** upstream Tauri's own comment (`channel.rs:37-38`) that `eval` is about 30% faster than fetch at 1 KiB on macOS. A comment, not our measurement.
-- **Not in the tree:** the script behind 5.8 us and 29.7 us. `jsc_bench.js` and `jsc_full.js` in `.gitpulse/scratch/term-exp` are an older, unrelated loopback-URL benchmark.
+- **What the code does** (verified by reading `src-tauri/framework/tauri/src/ipc/channel.rs`, the local port of `tauri` 2.12.1, the version in `src-tauri/Cargo.lock`): a raw frame under `MAX_RAW_DIRECT_EXECUTE_THRESHOLD` (1024 bytes, line 38) is turned into a JSON number array by `serde_json::to_string` and delivered with `webview.eval(...)` (line 302 to 304, `JavaScriptChannelId::channel_on`; the same branch repeats at lines 417 to 421 in `Channel::from_callback_fn`). Larger frames go through the fetch path.
+- **Only external support:** upstream's comment at lines 36 to 37 of the same file, that a 1024-byte payload runs roughly 30% faster through `eval` than through fetch on macOS. A comment in someone else's source, not our measurement, and no host, frame rate or method is given.
+- **Not measured, by anyone here:** the cost per frame of the `eval` path in WKWebView (including `evaluateJavaScript` dispatch across processes, the likely dominant cost); the fetch alternative end to end; either path at a stated frame rate in the live app.
 
-To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate and with the script committed.
+To decide: measure `eval` against fetch end to end in the live app, at a stated frame rate, with the script committed under `scripts/` and its output under `docs/perf-data/`.
+
+## 2026-11-30: terminal output acknowledgement cost, answered versus one-way (J1): re-measured
+
+The first figures (10.5 us CPU per answered ack, 3.8 us one-way, p50 9.7 us) came from a single ABBA set with no spread. They were re-measured with `terminal::tests::ack_cost` (`#[ignore]`; `cargo test --release --lib -- --ignored --nocapture --test-threads=1 what_an_output_acknowledgement_costs`): a release build, 2,000 acks per block, two same-configuration **null sets** first (the answered ack in both arms of an ABBA set), then **5 ABBA sets** (answered, one-way, one-way, answered), all in one process on one spawned session, which the test now closes at the end (it used to leave it running). Apple M5 Pro, 18 cpus, load average 10.8 to 13 during the run (`uptime` before and after is in the data file; the per-block `load1` is the kernel's 1-minute average and does not move in a 100 s run, so it is a label, not a per-block reading). Raw output: `docs/perf-data/ack-cost-2026-11-30.txt` (the leading `idle` line was lost to libtest's `test ... ` prefix by the capture filter and is not in the file).
+
+| per ack, socket leg only, n = 5 sets (null: n = 2) | median | min to max |
+|---|---|---|
+| null gap, answered vs answered, CPU | 2.1% | 0.5% to 3.7% |
+| answered: CPU | 11.1 us | 10.4 to 11.4 |
+| answered: voluntary context switches | 2.00 | 2.00 to 2.00 |
+| answered: unix syscalls | 4.00 | 4.00 to 4.00 |
+| answered: wall p50 | 10.0 us | 9.9 to 10.1 |
+| one-way: CPU | 5.5 us | 4.1 to 7.1 |
+| one-way: voluntary context switches | 0.14 | 0.09 to 0.18 |
+| one-way: unix syscalls | 2.72 | 2.66 to 2.72 |
+| one-way: wall p50 | 1.6 us | 1.0 to 2.2 |
+
+The answered figures are steady (CPU spread 9%, the null gap is 0.5 to 3.7%). The one-way CPU is not: it is spread out (set means 4.09, 4.09, 5.52, 6.66, 7.05 us: two near 4.1, two near 6.9, one between) that two null sets cannot explain, so read it as 4 to 7 us, about half the answered cost, not as a point value; its wall time is 1 to 2 us because the call returns before the host has finished. The old single set is inside these ranges for the answered arm and just under the one-way minimum.
+
+What it supports: 11.1 us answered at about 60 acks/s is 0.067% of a core (inferred product, not measured at that rate). The 2026-10-28 flood (58 to 60 MiB/s) implies about 540 acks/s by the coalescer's bound, 0.60% of a core, 1.7x under the 1% that would justify a wire change; **that flood rate comes from a Chrome benchmark (60.4 to 58.5 MiB/s), not WKWebView**, and the product is inferred. The conclusion is unchanged: the wire stays answered at frame-paced rate; the flood case is undecided. **Not measured:** the Tauri invoke, the tokio await and the `control_async` pool hop; a WKWebView delivery rate; repeated process runs (the 5 sets share one process and one session); a quiet host.
