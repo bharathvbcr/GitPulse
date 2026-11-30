@@ -136,3 +136,46 @@ fn a_hidden_session_holding_a_burst_wakes_a_bounded_number_of_times_and_counts_e
         "{laps} wakeups for one held burst"
     );
 }
+
+/// Ten idle sessions cost their readers nothing: each waits on the kernel
+/// (a `kqueue`/`epoll` with a five-minute safety net), so the total over a
+/// window of idleness does not grow with the number of sessions.
+#[test]
+fn ten_idle_sessions_wake_their_readers_at_most_once_between_them() {
+    let dir = tempfile::tempdir().unwrap();
+    init_test_repo(dir.path());
+    let app = tauri::test::mock_builder().build(crate::context()).unwrap();
+    let state = TerminalSessions::default();
+    let ids: Vec<String> = (0..10)
+        .map(|_| {
+            let (view, _log) = recording();
+            spawn_session_inner(
+                app.handle(),
+                &state,
+                dir.path().to_str().unwrap(),
+                None,
+                24,
+                80,
+                Some("/bin/sh".into()),
+                Some(vec!["-c".into(), "echo ready; exec cat".into()]),
+                None,
+                view,
+                None,
+            )
+            .unwrap()
+            .id
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(700));
+    let total = |state: &TerminalSessions| -> u64 {
+        ids.iter().map(|id| reader_wakeups(state, id).unwrap()).sum()
+    };
+    let before = total(&state);
+    std::thread::sleep(Duration::from_millis(1500));
+    let woke = total(&state) - before;
+    for id in &ids {
+        let _ = kill_session(&state, id, KillOrigin::Unspecified);
+    }
+    println!("ten idle sessions: {woke} reader wakeups in 1.5 s");
+    assert!(woke <= 1, "ten idle readers woke {woke} times in 1.5 s");
+}
