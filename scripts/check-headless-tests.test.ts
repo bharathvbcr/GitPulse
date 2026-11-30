@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CARGO_ARGS, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
+import { readFileSync } from "node:fs";
+import { CARGO_ARGS, cargoEnv, executedHeadlessTests, headlessTargetDir, judge, main } from "./check-headless-tests.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const DEFAULT_TARGET = path.join(REPO_ROOT, "src-tauri", "target");
@@ -74,6 +75,16 @@ describe("check-headless-tests", () => {
     expect(headlessTargetDir({ CARGO_TARGET_DIR: explicit })).toBe(path.join(explicit, "headless"));
     expect(headlessTargetDir({ CARGO_TARGET_DIR: "tmp/t" })).toBe(path.join(REPO_ROOT, "tmp", "t", "headless"));
     expect(headlessTargetDir({ CARGO_TARGET_DIR: "" })).toBe(path.join(DEFAULT_TARGET, "headless"));
+  });
+
+  it("spawns cargo with the headless target dir, keeping the rest of the caller's environment", () => {
+    const env = cargoEnv({ PATH: "/bin", CARGO_TARGET_DIR: "/tmp/t" });
+    expect(env.CARGO_TARGET_DIR).toBe(path.join("/tmp/t", "headless"));
+    expect(env.PATH).toBe("/bin");
+    // The spawn itself must use this environment, or the isolation is a function nobody calls.
+    const source = readFileSync(path.join(REPO_ROOT, "scripts", "check-headless-tests.mjs"), "utf8");
+    const spawnCall = /spawn\("cargo", CARGO_ARGS, \{[\s\S]*?\}\);/.exec(source)?.[0] ?? "";
+    expect(spawnCall).toMatch(/env: cargoEnv\(\)/);
   });
 
   it("answers --help with 0 and refuses an unknown argument with 2", async () => {

@@ -115,6 +115,16 @@ export function judge(run) {
   return { code: 0, message: `OK: ${ran.length} headless test(s) ran: ${ran.join(", ")}` };
 }
 
+/**
+ * The environment the cargo child runs with: the caller's, with the target dir
+ * moved to the headless one. `main` spawns with exactly this.
+ * @param {NodeJS.ProcessEnv} [env]
+ * @returns {NodeJS.ProcessEnv}
+ */
+export function cargoEnv(env = process.env) {
+  return { ...env, CARGO_TARGET_DIR: headlessTargetDir(env) };
+}
+
 /** @param {string[]} [argv] */
 export async function main(argv = process.argv.slice(2)) {
   if (wantsHelp(argv)) {
@@ -139,7 +149,7 @@ export async function main(argv = process.argv.slice(2)) {
     const grouped = process.platform !== "win32";
     const child = spawn("cargo", CARGO_ARGS, {
       cwd: REPO_ROOT,
-      env: { ...process.env, CARGO_TARGET_DIR: headlessTargetDir() },
+      env: cargoEnv(),
       stdio: ["ignore", "pipe", "inherit"],
       detached: grouped,
     });
