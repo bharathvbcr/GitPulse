@@ -187,11 +187,26 @@ describe("fit scheduler: observer-driven size changes", () => {
   it("treats a first report up to just under FIT_BURST_QUIET_MS after a spawn as the initial one", () => {
     const r = rig();
     r.scheduler.request("spawn");
-    r.advance(80);
+    r.advance(FIT_BURST_QUIET_MS - 1);
     r.resize(1); // the initial notification, late
     r.advance(FIT_MIN_INTERVAL_MS + 8);
     r.resize(2); // a real change: fitted at once, not held
     r.advance(FIT_MIN_INTERVAL_MS + 8);
+    r.paint();
+    expect(r.fitted).toEqual([0, 1, 2]);
+  });
+
+  it("counts a first report FIT_BURST_QUIET_MS after a spawn as a burst's first change", () => {
+    const r = rig();
+    r.scheduler.request("spawn");
+    r.advance(FIT_BURST_QUIET_MS);
+    r.resize(1);
+    r.advance(60);
+    r.resize(2); // held for the burst's quiet period, not fitted
+    r.advance(10);
+    r.paint();
+    expect(r.fitted).toEqual([0, 1]);
+    r.advance(FIT_BURST_QUIET_MS);
     r.paint();
     expect(r.fitted).toEqual([0, 1, 2]);
   });

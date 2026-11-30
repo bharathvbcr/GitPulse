@@ -25,7 +25,7 @@
 //! Result (Apple M5 Pro, 18 cpus, release, 2000 acks per block; ONE process
 //! run, 29.8 s, `1 passed`; raw output committed in
 //! `docs/perf-data/ack-cost-2026-11-30.txt`). The host was busy: load1 15.97 at
-//! the start, 13.52 at the end, 13.5 to 15.0 in the per-block labels (`load1` is
+//! the start, 13.52 at the end, 13.5 to 15.5 in the per-block labels (`load1` is
 //! the kernel's 1-minute average, a label for the run, not a per-block reading).
 //! One ABBA set takes about 0.1 s; sets are 3 s apart, so the 5 sets (and the
 //! 4 null sets before them) are spread over about 25 s, not packed into one
@@ -236,8 +236,11 @@ fn parse_sets(raw: Option<&str>) -> Result<usize, String> {
 /// is `BLOCK` acks plus the trailing answered one, and there are 4 blocks per
 /// set (2 null answered sets, 2 null one-way sets, `sets` real ones).
 fn credit_needed(sets: usize) -> usize {
-    (4 * (2 * NULL_SETS + sets)) * (BLOCK + 1) + 1000
+    (4 * (2 * NULL_SETS + sets)) * (BLOCK + 1) + CREDIT_SLACK
 }
+
+/// Credit held beyond the acks the run sends.
+const CREDIT_SLACK: usize = 1000;
 
 /// Closes the measured session even when an assertion fails first.
 struct EndSession<'a> {
@@ -307,7 +310,11 @@ fn what_an_output_acknowledgement_costs() {
         >= held));
 
     let origin = Instant::now();
+    // Every ack the run sends, counted where it is sent: the credit held is
+    // checked against this, not against a second copy of the loop's shape.
+    let sent = std::cell::Cell::new(0usize);
     let run = |name: &str, answered: bool| -> Block {
+        sent.set(sent.get() + BLOCK + 1);
         let mut each = Vec::with_capacity(BLOCK);
         let before = counters();
         let started = Instant::now();
@@ -389,6 +396,12 @@ fn what_an_output_acknowledgement_costs() {
         origin.elapsed().as_secs_f64()
     );
 
+    assert_eq!(
+        sent.get() + CREDIT_SLACK,
+        held,
+        "credit_needed no longer matches the blocks this run sends"
+    );
+
     // The session must not outlive the test, `cat` holding its pty.
     kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     assert!(
@@ -422,6 +435,8 @@ fn the_credit_held_covers_every_ack_the_run_sends() {
         let blocks = 4 * (2 * NULL_SETS + sets);
         assert!(credit_needed(sets) >= blocks * (BLOCK + 1), "sets={sets}");
     }
-    // 200 KB held, as before the knob was derived, ran out at 23 sets.
-    assert!(credit_needed(23) > 200_000);
+    // 200 KB held, as before the knob was derived, ran out at 21 sets (the
+    // first layout, with one answered ack per block fewer, ran out at 23).
+    assert!(credit_needed(20) <= 200_000);
+    assert!(credit_needed(21) > 200_000);
 }
