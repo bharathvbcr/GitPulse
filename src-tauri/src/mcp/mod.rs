@@ -8287,8 +8287,14 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
-    let repo =
-        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+    // Owner decision (2026-11-30): a stack read answers for an inert
+    // repository. Everything below is a Git read (`list_branches`, the commit
+    // history, the config list: each admits `require_git_safe`) or the bounded
+    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
+    // non-regular file and creates nothing. `waylode_stack_restack` writes and
+    // stays on `validate_repo`.
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();
