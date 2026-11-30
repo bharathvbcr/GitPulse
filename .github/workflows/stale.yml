@@ -13,7 +13,7 @@ permissions: {}
 
 jobs:
   stale:
-    runs-on: ubuntu-latest
+    runs-on: ravion/ee=github-actions/type=sandbox/cpu=auto/memory=auto/disk=auto/disk_cache=auto/interruptible=true/id=${{ github.run_id }}-${{ github.run_attempt }}-stale-stale
     timeout-minutes: 10
     permissions:
       issues: write
