@@ -40,6 +40,18 @@ export const FIT_FONT_SETTLE_MS = 120;
  * one gesture, fitted once after it.
  */
 export const FIT_BURST_QUIET_MS = 100;
+/**
+ * The longest (ms) an observer-driven burst is held before the grid is fitted anyway,
+ * and again at each interval after that while the burst goes on. A liveness backstop,
+ * not a responsiveness feature: a pane held this long still shows its old grid
+ * (clipped or with a blank margin), so a gesture no event announces (an app-level
+ * sidebar drag, a long layout animation) must not leave it so until it stops.
+ * Panel drags and the native window are announced and never reach this. 1.5 s is
+ * longer than a fast hand drag (the harness's 51-frame drag takes 0.85 s), so an
+ * ordinary drag is still one resize at its end; a slow one repaints the program about
+ * once a second and a half instead of never.
+ */
+export const FIT_BURST_MAX_WAIT_MS = 1500;
 /** And for a layout change that moves many panes at once (unzoom). */
 export const FIT_UNZOOM_SETTLE_MS = 100;
 
@@ -116,6 +128,14 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
   let holdTimer: unknown = null;
   let holdCause: ResizeCause = "unknown";
   let lastObserved = Number.NEGATIVE_INFINITY;
+  /** When the burst now being held began; a burst held this long is fitted anyway. */
+  let burstStart = Number.NEGATIVE_INFINITY;
+  /**
+   * When a fit last stood for "the terminal was just mounted or shown" (a spawn fit,
+   * a reveal). The resize observer reports the box once right after that although
+   * nothing changed; that report is not the start of a burst.
+   */
+  let armedAt = Number.NEGATIVE_INFINITY;
 
   /** The cause of the fit that is pending; the newest one that names itself wins. */
   let pendingCause: ResizeCause | null = null;
@@ -136,7 +156,7 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
     held = false;
   };
 
-  const settle: FitScheduler["settle"] = (after, cause) => {
+  const settleFit: FitScheduler["settle"] = (after, cause) => {
     if (after) afterFit.add(after);
     if (cause) pendingCause = cause;
     dragDirty = false;
@@ -150,9 +170,16 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
     });
   };
 
+  /** A reveal or a metrics change: the observer's report that follows it is not a burst's first change. */
+  const settle: FitScheduler["settle"] = (after, cause) => {
+    armedAt = now();
+    settleFit(after, cause);
+  };
+
   const scheduler: FitScheduler = {
     request(cause) {
       if (cause) pendingCause = cause;
+      if (cause === "spawn") armedAt = now();
       // A hold ends in its own fit, so a layout request inside one only marks the
       // fit as owed; arming the drag's shorter timer as well would fit twice.
       if (held) {
@@ -184,7 +211,7 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       if (dragging === next) return;
       dragging = next;
       if (!next && !held && (dragDirty || timer !== null)) {
-        settle(undefined, "drag-settle");
+        settleFit(undefined, "drag-settle");
       }
     },
     hold(cause, quietMs = FIT_WINDOW_SETTLE_MS) {
@@ -198,15 +225,31 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
         held = false;
         // A drag in flight owns the fit; owe it so the drag's end settles.
         if (dragging) dragDirty = true;
-        else settle(undefined, holdCause);
+        else settleFit(undefined, holdCause);
       }, quietMs);
     },
     observed() {
       const at = now();
+      // The observer's first report after a mount or a reveal is not a change: it
+      // fits as any one change does but does not count toward a burst.
+      if (at - armedAt < FIT_BURST_QUIET_MS) {
+        armedAt = Number.NEGATIVE_INFINITY;
+        scheduler.request("observer");
+        return;
+      }
       const continuing = at - lastObserved < FIT_BURST_QUIET_MS;
       lastObserved = at;
-      if (continuing && !dragging && (!held || holdCause === "observer")) scheduler.hold("observer", FIT_BURST_QUIET_MS);
-      else scheduler.request("observer");
+      if (continuing && !dragging && (!held || holdCause === "observer")) {
+        if (!held) burstStart = at;
+        // A burst that has gone on this long is fitted now, and the next change
+        // starts the hold again.
+        if (held && at - burstStart >= FIT_BURST_MAX_WAIT_MS) {
+          dropHold();
+          settleFit(undefined, "observer");
+          return;
+        }
+        scheduler.hold("observer", FIT_BURST_QUIET_MS);
+      } else scheduler.request("observer");
     },
     settle,
     cancel() {
@@ -218,6 +261,8 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       frames.cancel();
       afterFit.clear();
       lastObserved = Number.NEGATIVE_INFINITY;
+      burstStart = Number.NEGATIVE_INFINITY;
+      armedAt = Number.NEGATIVE_INFINITY;
     },
   };
   return scheduler;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createFitScheduler, FIT_BURST_QUIET_MS, FIT_DRAG_SETTLE_MS, FIT_MIN_INTERVAL_MS } from "./fitSchedule";
+import { createFitScheduler, FIT_BURST_MAX_WAIT_MS, FIT_BURST_QUIET_MS, FIT_DRAG_SETTLE_MS, FIT_MIN_INTERVAL_MS } from "./fitSchedule";
 
 /** A clock, timers and animation frames that only move when the test says so. */
 function rig(minIntervalMs?: number) {
@@ -8,7 +8,12 @@ function rig(minIntervalMs?: number) {
   const timers = new Map<number, { at: number; run: () => void }>();
   const frames = new Map<number, () => void>();
   let runs = 0;
-  const scheduler = createFitScheduler(() => { runs++; }, {
+  // The size of the box right now, and the size each fit measured: a fit reads the
+  // box when it runs, so these say which size the PTY was told, not just that it was.
+  let size = 0;
+  const fitted: number[] = [];
+  const fitTimes: number[] = [];
+  const scheduler = createFitScheduler(() => { runs++; fitted.push(size); fitTimes.push(time); }, {
     minIntervalMs,
     now: () => time,
     setTimer: (run, ms) => { const handle = nextHandle++; timers.set(handle, { at: time + ms, run }); return handle; },
@@ -25,7 +30,8 @@ function rig(minIntervalMs?: number) {
   const paint = () => {
     for (const [handle, run] of [...frames]) { frames.delete(handle); run(); }
   };
-  return { scheduler, advance, paint, runs: () => runs, pendingTimers: () => timers.size, pendingFrames: () => frames.size };
+  const resize = (next: number) => { size = next; scheduler.observed(); };
+  return { scheduler, advance, paint, resize, fitted, fitTimes, runs: () => runs, pendingTimers: () => timers.size, pendingFrames: () => frames.size };
 }
 
 describe("fit scheduler: layout requests", () => {
@@ -106,22 +112,78 @@ describe("fit scheduler: observer-driven size changes", () => {
   });
 
   it("measures the last size of the burst, not the first", () => {
-    const causes: string[] = [];
-    let time = 0;
-    const timers: Array<{ at: number; run: () => void }> = [];
-    let frame: (() => void) | null = null;
-    const scheduler = createFitScheduler((cause) => causes.push(cause), {
-      now: () => time,
-      setTimer: (run, ms) => { const timer = { at: time + ms, run }; timers.push(timer); return timer; },
-      clearTimer: (handle) => { timers.splice(timers.indexOf(handle as never), 1); },
-      raf: (callback) => { frame = () => callback(time); return 1; },
-      caf: () => { frame = null; },
-    });
-    scheduler.observed(); time += 16; scheduler.observed(); time += 16; scheduler.observed();
-    time += FIT_BURST_QUIET_MS;
-    for (const timer of [...timers]) timer.run();
-    (frame as (() => void) | null)?.();
-    expect(causes).toEqual(["observer", "observer"]);
+    const r = rig();
+    // Sizes 1..7 arrive 16 ms apart, then an eighth 20 ms after the seventh, 116 ms after the
+    // burst's second change: the hold must run to the end of the burst, not to the quiet
+    // interval after its second change, or the PTY is told size 7 and then size 8.
+    r.resize(1);
+    for (let size = 2; size <= 7; size++) { r.advance(16); r.resize(size); }
+    r.advance(20); r.paint(); r.resize(8);
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    // The first change was fitted at once; the burst after it is one fit, of the last size.
+    expect(r.fitted).toEqual([1, 8]);
+  });
+
+  it("does not hold a real resize because the observer's first notification just ran", () => {
+    const r = rig();
+    // The terminal spawns and fits, the observer's initial notification follows, and
+    // the box then really changes while the pane is still settling (a split child).
+    r.scheduler.request("spawn");
+    r.advance(16);
+    r.resize(1); // the initial notification: nothing changed
+    r.advance(44);
+    r.resize(2); // t = 60 ms: the real change
+    r.advance(FIT_MIN_INTERVAL_MS);
+    expect(r.fitted).toEqual([0, 1, 2]);
+    // Fitted by the throttle within one interval of the change, not held to ~160 ms.
+    expect(r.fitTimes.at(-1)! - 1000).toBeLessThanOrEqual(60 + FIT_MIN_INTERVAL_MS);
+    expect(r.pendingTimers()).toBe(0);
+    expect(r.pendingFrames()).toBe(0);
+  });
+
+  it("still holds a burst that follows the first notification", () => {
+    const r = rig();
+    r.scheduler.request("spawn");
+    r.advance(16);
+    r.resize(1);
+    for (let size = 2; size <= 20; size++) { r.advance(16); r.resize(size); r.paint(); }
+    expect(r.runs()).toBeLessThanOrEqual(4);
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    expect(r.fitted.at(-1)).toBe(20);
+  });
+
+  it("fits a long unannounced burst about every FIT_BURST_MAX_WAIT_MS, and the last size at its end", () => {
+    const r = rig();
+    // One change every 50 ms for 4 s: nothing announces it (no drag, no window event).
+    const changes = 81;
+    for (let step = 0; step < changes; step++) { r.resize(step + 1); r.advance(50); r.paint(); }
+    const burstEnd = 1000 + changes * 50;
+    const during = r.fitTimes.filter((at) => at < burstEnd);
+    // The first change fits at once; then the burst is fitted each time the cap runs out,
+    // not only at its two ends...
+    expect(during.length).toBeGreaterThanOrEqual(3);
+    // ...but never faster than the cap, so a normal drag is still not a stream of resizes.
+    expect(during.length).toBeLessThanOrEqual(2 + Math.floor(changes * 50 / FIT_BURST_MAX_WAIT_MS));
+    for (let i = 2; i < during.length; i++) {
+      expect(during[i] - during[i - 1]).toBeGreaterThanOrEqual(FIT_BURST_MAX_WAIT_MS);
+    }
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    expect(r.fitted.at(-1)).toBe(changes);
+    r.advance(5000);
+    r.paint();
+    expect(r.fitted.at(-1)).toBe(changes);
+  });
+
+  it("does not cap a burst that is shorter than FIT_BURST_MAX_WAIT_MS", () => {
+    const r = rig();
+    for (let step = 0; step < 40; step++) { r.resize(step + 1); r.advance(16); r.paint(); }
+    expect(r.fitted).toEqual([1]);
+    r.advance(FIT_BURST_QUIET_MS);
+    r.paint();
+    expect(r.fitted).toEqual([1, 40]);
   });
 
   it("leaves a window live-resize hold in charge of the fit", () => {
