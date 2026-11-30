@@ -196,6 +196,39 @@ pub fn grant_confirmed_as(
     grant_confirmed_with(path, expected_identity, source, &Places::here(), confirm)
 }
 
+/// [`grant_confirmed_as`] with the person not confirming reported as `Ok(false)`:
+/// nothing was granted, which is an answer and not a fault (the desktop shows
+/// it as a status, not an error). Only the confirmation's own refusal is mapped.
+/// A folder that is refused, or that changed while the dialog was open, is still
+/// an error, so a grant still fails closed on everything but a clean "no".
+pub fn grant_confirmed_outcome(
+    path: &str,
+    expected_identity: &str,
+    source: GrantSource,
+    confirm: &dyn Fn(&str, &str) -> bool,
+) -> Result<bool, CommandError> {
+    outcome(confirm, |ask| {
+        grant_confirmed_as(path, expected_identity, source, ask)
+    })
+}
+
+pub(super) fn outcome(
+    confirm: &dyn Fn(&str, &str) -> bool,
+    grant: impl FnOnce(&dyn Fn(&str, &str) -> bool) -> Result<(), CommandError>,
+) -> Result<bool, CommandError> {
+    let declined = std::cell::Cell::new(false);
+    let asked = |title: &str, body: &str| {
+        let confirmed = confirm(title, body);
+        declined.set(!confirmed);
+        confirmed
+    };
+    match grant(&asked) {
+        Ok(()) => Ok(true),
+        Err(_) if declined.get() => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// [`grant_confirmed_as`] with the places a folder cannot be stated by the caller.
 pub fn grant_confirmed_with(
     path: &str,
@@ -339,9 +372,30 @@ pub struct FolderListing {
     pub live: bool,
 }
 
+/// Every trusted folder and how much of the store that is, for the desktop's
+/// settings. Mirrored by `FolderList` in `src/lib/repos/trustedFolders.ts`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct FolderList {
+    pub folders: Vec<FolderListing>,
+    /// More records exist than were read, so a folder may be missing from `folders`.
+    pub truncated: bool,
+    /// Trusted-folder records that could not be read. They trust nothing and
+    /// cannot be removed from the listing. Only folder records are counted, not
+    /// the store-wide figure [`super::GrantList::unreadable`].
+    pub unreadable: u32,
+}
+
 /// Every trusted folder, for the desktop's settings. Read only.
-pub fn list_all() -> Result<Vec<FolderListing>, CommandError> {
-    Ok(super::list_grants()?.folders)
+pub fn list_all() -> Result<FolderList, CommandError> {
+    Ok(folder_list(super::list_grants()?))
+}
+
+pub(super) fn folder_list(grants: super::GrantList) -> FolderList {
+    FolderList {
+        folders: grants.folders,
+        truncated: grants.truncated,
+        unreadable: grants.unreadable_folders,
+    }
 }
 
 pub(super) fn list(entries: &[PathBuf]) -> (Vec<FolderListing>, u32) {

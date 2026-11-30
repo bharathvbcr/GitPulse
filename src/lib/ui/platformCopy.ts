@@ -358,9 +358,9 @@ export function signingGuidanceCopy(kind: "developer_id" | "apple_development" |
 /** Explains the difference between OS folder access and Waylode Repository Trust. */
 export function repoTrustBoundaryCopy(os: HostOS): string {
   if (os === "macos") {
-    return "macOS Files and Folders controls whether the operating system lets Waylode read a directory such as Desktop, Documents, or Downloads. Waylode Repository Trust is separate: it controls whether Waylode will run Git hooks, tools, or local commands inside a repository.";
+    return "macOS Files and Folders controls whether the operating system lets Waylode read a directory such as Desktop, Documents, or Downloads. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). A repository whose Git setup runs nothing opens for Git and read-only tools without asking.";
   }
-  return "Operating system folder permissions control whether Waylode can read files on disk. Waylode Repository Trust is separate: it controls whether Waylode will run Git hooks, tools, or local commands inside a repository.";
+  return "Operating system folder permissions control whether Waylode can read files on disk. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). A repository whose Git setup runs nothing opens for Git and read-only tools without asking.";
 }
 
 /** Copy when the OS permissions section is viewed on non-macOS hosts. */

@@ -83,6 +83,12 @@ describe("attemptTerminalView trust", () => {
   });
 });
 
+describe("attemptTerminalView trust pending", () => {
+  it("says a request the queue marked as awaiting approval waits for trust, with no tab saying so", () => {
+    expect(attemptTerminalView("a", [], [request({ trustPending: true })], false).waiting).toEqual({ role: "attempt", reason: "trust", checkout: "/work/a" });
+  });
+});
+
 describe("agentGlance", () => {
   const NOW = 10_000_000;
   const running = (phase: AttemptSession["phase"] = "running", label = "Running in this window"): AttemptSession =>

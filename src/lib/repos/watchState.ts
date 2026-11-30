@@ -46,6 +46,9 @@ export const WATCH_UNKNOWN: WatchState = { status: "unknown", reason: null };
 export const WATCH_ACTIVE: WatchState = { status: "watching", reason: null };
 export const WATCH_PARKED: WatchState = { status: "parked", reason: null };
 
+/** Why a repository is not watched when the backend refused the watch for want of trust. */
+export const WATCH_NOT_TRUSTED = "this repository is not approved, so Waylode is not watching it until you trust it";
+
 /** Builds a degraded state, never losing the reason. */
 export function watchFailed(reason: unknown): WatchState {
   const text =

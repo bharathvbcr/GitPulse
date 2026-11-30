@@ -451,7 +451,7 @@
   }
   function trust(run: TaskRun) {
     return act(run, { label: "Trusting", mutates: true }, async () => {
-      if (!(await trustAttemptCheckout(run))) say(run.id, "note", `${run.cwd} is not open in Waylode. Show terminal opens it and asks.`);
+      await trustAttemptCheckout(run);
     });
   }
   function showSession(run: TaskRun, record: TerminalSessionRecord) {

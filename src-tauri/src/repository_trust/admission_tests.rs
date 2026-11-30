@@ -110,6 +110,25 @@ fn a_repository_that_names_a_program_is_not_inert_and_says_which_key() {
     refused_with_required(require(repo.path()));
 }
 
+/// A watch only reads, so it takes the Git-read admission: an inert repository
+/// can be watched with no approval, and one that names a program still cannot.
+#[test]
+fn the_file_watch_runs_on_an_inert_repository_and_not_on_a_refused_one() {
+    let state = crate::watcher::WatcherState::default();
+
+    let inert = repo();
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+    crate::watcher::start_watch_inner(&state, text(inert.path()), |_| {})
+        .expect("an inert repository is watched with nothing asked");
+    crate::watcher::unwatch(&state, text(inert.path())).unwrap();
+
+    let hooked = repo();
+    name_a_program(hooked.path());
+    let error = crate::watcher::start_watch_inner(&state, text(hooked.path()), |_| {})
+        .expect_err("a repository that names a program is not watched without an approval");
+    assert!(refused(error.message()), "{}", error.message());
+}
+
 #[test]
 fn a_config_edited_between_two_admissions_changes_the_second() {
     let repo = repo();
@@ -1099,4 +1118,122 @@ fn the_terminal_reads_are_admitted_in_an_inert_repository_and_the_writes_are_not
             .expect_err(&format!("{tool} was admitted in an inert repository"));
         assert!(refused(&message), "{tool}: {message}");
     }
+}
+
+// ------------------------------------------------- trusted-folder outcomes
+
+/// The native dialog answering "no" (or not being drawn) is an answer, not a
+/// fault: the desktop shows it as a status line. Everything else a grant can hit
+/// stays an error, so the mapping cannot turn a refusal into a quiet "no".
+#[test]
+fn declining_the_folder_dialog_is_ok_false_and_every_other_refusal_stays_an_error() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let path = text(folder.path());
+    let identity = folder::inspect_in(root.path(), &path, &none())
+        .unwrap()
+        .identity;
+    let grant = |confirm: &dyn Fn(&str, &str) -> bool, expected: &str| {
+        folder::outcome(confirm, |ask| {
+            folder::grant_confirmed_in(
+                root.path(),
+                None,
+                &path,
+                expected,
+                GrantSource::Desktop,
+                &none(),
+                ask,
+            )
+        })
+    };
+
+    assert!(!grant(&|_, _| false, &identity).unwrap());
+    let listed = list_grants_in(root.path()).unwrap();
+    assert!(
+        listed.folders.is_empty(),
+        "a declined dialog grants nothing"
+    );
+
+    // The person said yes, but the folder is not the one that was inspected.
+    assert!(grant(&|_, _| true, "not-the-identity").is_err());
+    assert!(list_grants_in(root.path()).unwrap().folders.is_empty());
+
+    assert!(grant(&|_, _| true, &identity).unwrap());
+    assert_eq!(list_grants_in(root.path()).unwrap().folders.len(), 1);
+}
+
+/// A folder the backend refuses is an error whether or not a dialog would have
+/// been shown: the mapping only ever reads the confirmation's own answer.
+#[test]
+fn a_refused_folder_is_an_error_not_a_declined_dialog() {
+    let root = tempfile::tempdir().unwrap();
+    let asked = std::cell::Cell::new(false);
+    let result = folder::outcome(
+        &|_, _| {
+            asked.set(true);
+            false
+        },
+        |ask| {
+            folder::grant_confirmed_in(
+                root.path(),
+                None,
+                "/definitely/not/a/folder",
+                "identity",
+                GrantSource::Desktop,
+                &none(),
+                ask,
+            )
+        },
+    );
+    assert!(result.is_err(), "{result:?}");
+    assert!(
+        !asked.get(),
+        "the dialog is never shown for a refused folder"
+    );
+}
+
+/// The desktop's folder listing says when it is not the whole store: a folder
+/// record that cannot be read, or one the capped scan never reached, would
+/// otherwise read as "no trusted folders".
+#[test]
+fn the_folder_listing_carries_what_it_could_not_read() {
+    let root = tempfile::tempdir().unwrap();
+    let folder_a = tempfile::tempdir().unwrap();
+    let preview = folder::inspect_in(root.path(), &text(folder_a.path()), &none()).unwrap();
+    folder::grant_confirmed_in(
+        root.path(),
+        None,
+        &text(folder_a.path()),
+        &preview.identity,
+        GrantSource::Desktop,
+        &none(),
+        &|_, _| true,
+    )
+    .unwrap();
+    let clean = folder::folder_list(list_grants_in(root.path()).unwrap());
+    assert_eq!(
+        (clean.folders.len(), clean.truncated, clean.unreadable),
+        (1, false, 0)
+    );
+
+    fs::write(
+        root.path().join("0123456789abcdef.trusted-folder"),
+        b"{ not json",
+    )
+    .unwrap();
+    // A damaged repository record is a different store entry, and is not a folder record.
+    fs::write(
+        root.path().join("fedcba9876543210.repository.json"),
+        b"{ not json",
+    )
+    .unwrap();
+    let listed = list_grants_in(root.path()).unwrap();
+    assert_eq!(listed.unreadable, 2, "{listed:?}");
+    let folders = folder::folder_list(listed);
+    assert_eq!(folders.folders.len(), 1);
+    assert_eq!(
+        folders.unreadable, 1,
+        "only the folder record is counted: {folders:?}"
+    );
+    assert!(!folders.truncated);
 }

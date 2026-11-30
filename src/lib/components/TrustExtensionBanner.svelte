@@ -15,28 +15,49 @@
    * false for every repository that has nothing to fix.
    */
   import { invoke } from "../ipc/invoke";
-  import { AlertTriangle } from "@lucide/svelte";
+  import { AlertTriangle, ShieldCheck } from "@lucide/svelte";
   import { untrack } from "svelte";
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import { needsExtension, type TrustPreview } from "../repos/repositoryTrust";
-  import { announceTrustExtended } from "../repos/trustExtension";
+  import type { TrustPreview } from "../repos/repositoryTrust";
+  import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
+  import { announceTrustExtended, trustGranted } from "../repos/trustExtension";
+  import { INERT_BANNER_TEXT, trustInertRepository, trustNoticeKind, type TrustNoticeKind } from "../repos/trustNotice";
 
   /**
    * Set when this repository was approved before the repository became the
    * unit of trust, so its siblings are refused and extending would change
    * that.
    */
-  let trustExtendable = $state(false);
+  let notice = $state<TrustNoticeKind>("none");
   let inflight: AsyncGuard | null = null;
 
   $effect(() => {
     const repo = $currentRepoPath;
     untrack(() => {
-      trustExtendable = false;
+      notice = "none";
       if (repo) void loadTrustScope(repo);
     });
     return () => inflight?.cancel();
+  });
+
+  // A grant made anywhere else (a launch, a retried mutation, a terminal's
+  // Trust button) is not this component's own button, so it re-reads the notice
+  // and brings back what the refusals had left out (the stash list, the
+  // operation probe, the last fetch). Only when it was offering something: a
+  // repository that was never gapped has nothing to fill in.
+  let seenGrant = 0;
+  $effect(() => {
+    const granted = $trustGranted;
+    untrack(() => {
+      if (!granted || granted.count === seenGrant) return;
+      seenGrant = granted.count;
+      const repo = $currentRepoPath;
+      if (!repo || identityKey(granted.path, { caseInsensitive: isCaseInsensitiveFs() }) !== identityKey(repo, { caseInsensitive: isCaseInsensitiveFs() })) return;
+      const wasOffering = notice !== "none";
+      void loadTrustScope(repo);
+      if (wasOffering) void repoStore.hydrateFacet(repo, "all");
+    });
   });
 
   /**
@@ -54,10 +75,22 @@
     try {
       const preview = await invoke<TrustPreview>("cmd_repository_trust", { repoPath: repo });
       if (!guard.isLive()) return;
-      trustExtendable = needsExtension(preview);
+      notice = trustNoticeKind(preview);
     } catch {
-      if (guard.isLive()) trustExtendable = false;
+      if (guard.isLive()) notice = "none";
     }
+  }
+
+  /** Asks for the approval an inert repository lacks, then brings back what its refusals had left out. */
+  async function trustInert() {
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    await trustInertRepository(repo, {
+      trustRepo: (path) => repoStore.trustRepo(path),
+      rehydrate: (path) => repoStore.hydrateFacet(path, "all"),
+      inspect: (path) => invoke<TrustPreview>("cmd_repository_trust", { repoPath: path }),
+    });
+    if ($repoStore.currentPath === repo) await loadTrustScope(repo);
   }
 
   /** Offers the extension, then tells the rows below to fill themselves in. */
@@ -73,7 +106,21 @@
   }
 </script>
 
-{#if trustExtendable}
+{#if notice === "inert"}
+  <div class="gp-notice" data-tone="info" data-testid="inert-trust-notice">
+    <ShieldCheck size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
+    <div class="min-w-0 flex-1">
+      <p class="text-meta leading-snug">{INERT_BANNER_TEXT}</p>
+      <button
+        type="button"
+        onclick={trustInert}
+        class="gp-btn mt-1"
+        data-variant="ghost"
+        data-size="sm"
+      >Trust this repository</button>
+    </div>
+  </div>
+{:else if notice === "extend"}
   <div class="gp-notice" data-tone="warn">
     <AlertTriangle size={11} class="shrink-0 mt-px" style="color: var(--gp-notice-ink)" />
     <div class="min-w-0 flex-1">

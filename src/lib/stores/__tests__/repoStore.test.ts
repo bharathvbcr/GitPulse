@@ -221,10 +221,15 @@ describe("explicit repository trust", () => {
     expect(get(store).currentPath).toBeNull();
     expect(get(store).openTabs).toEqual([]);
     expect(graph.loaded).toEqual([]);
-    expect(calls).toEqual(["cmd_resolve_repo", "cmd_repository_trust"]);
+    // The prompt may also offer the repository's parent folder, so it reads that
+    // folder's metadata (`cmd_inspect_trusted_folder`: a directory snapshot, no
+    // Git, nothing of the repository). Here that read fails, so no folder is
+    // offered and the prompt is the plain one asserted above.
+    const beforeApproval = ["cmd_resolve_repo", "cmd_repository_trust", "cmd_inspect_trusted_folder"];
+    expect(calls).toEqual(beforeApproval);
     cancelPrompt();
     expect(await opening).toBe(false);
-    expect(calls).toEqual(["cmd_resolve_repo", "cmd_repository_trust"]);
+    expect(calls).toEqual(beforeApproval);
     expect(get(store).currentPath).toBeNull();
   });
 
