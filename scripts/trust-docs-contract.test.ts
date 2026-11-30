@@ -228,20 +228,17 @@ describe("cloud and SSH text", () => {
 describe("specification 004", () => {
   const tasks = raw("specs/004-remote-agents-and-session-posture/tasks.md");
   const research = read("specs/004-remote-agents-and-session-posture/research.md");
-  const line = (id: string) => tasks.split("\n").find((l) => l.includes(`[${id}]`)) ?? "";
+  const line = (id: string) => tasks.split("\n").find((l) => l.startsWith(`- [ ] [${id}]`) || l.startsWith(`- [x] [${id}]`)) ?? "";
 
-  it("tasks in the integrated tree say where they are, and are not ticked until they are on main", () => {
+  it("the tasks the integration landed are ticked and say they are on main", () => {
     for (const id of ["T-25", "T-26", "T-49", "T-52", "T-53", "T-56", "T-57"]) {
-      expect(line(id), id).toMatch(/^- \[ \]/);
-      expect(line(id), id).not.toMatch(/not merged/);
-      expect(line(id), id).toMatch(/integrated on `integrate\/remote-1129` at cce033718, not on `main`/);
+      expect(line(id), id).toMatch(/^- \[x\]/);
+      expect(line(id), id).toMatch(/on `main` via 5fbfccf65/);
+      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|fix\/l\d|\(base:|lane `remote|remote\/p\d/);
     }
-    // Landing note: this pins the "not on main" wording; the change that ticks these boxes on main
-    // must rewrite this test with it (the audit's tick-on-main step fails it by design).
     expect(line("T-25")).toContain("waylode-ptyd");
-    // What is still on a lane branch says so, rather than borrowing the integration tip's name.
-    expect(line("T-25")).toMatch(/`fix\/l3-headless-ci`/);
-    for (const id of ["T-52", "T-53"]) expect(line(id), id).toMatch(/`fix\/l2-trust-core`/);
+    // T-55 is held by the owner; landing the integration does not deliver it.
+    expect(line("T-55")).toMatch(/^- \[ \]/);
   });
 
   it("T-54 says a named pipe, not that the token never touches the host", () => {
@@ -258,6 +255,35 @@ describe("specification 004", () => {
 
   it("the 11-28 research snapshot is superseded where it is wrong, not rewritten", () => {
     expect(research).toMatch(/only the desktop grants trust\.[^\n]*superseded by `\[T-49\]`/);
+  });
+
+  // The audited set (2026-11-30, every T-01..T-58 checked against main). Ticking another
+  // task means adding it here with the evidence, so a tick cannot slip in unaudited.
+  const onMain = [
+    "T-01", "T-02", "T-03", "T-04", "T-05", "T-06", "T-21", "T-25", "T-26", "T-30", "T-36", "T-41",
+    "T-49", "T-52", "T-53", "T-56", "T-57",
+  ];
+
+  it("exactly the audited tasks are ticked, each with a sha and no lane-branch wording", () => {
+    const ticked = tasks.split("\n").flatMap((l) => l.match(/^- \[x\] \[(T-\d+)\]/)?.[1] ?? []);
+    expect(ticked.sort()).toEqual([...onMain].sort());
+    for (const id of onMain) {
+      expect(line(id), id).toMatch(/^- \[x\] \[T-\d+\] \[US\d\] \(on `main` via [0-9a-f]{9}\b/);
+      expect(line(id), id).not.toMatch(/\(blocked:/);
+      expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|\(base:|lane `remote|remote\/p\d/);
+    }
+    // Held, owner-blocked or runner tasks stay open: the runner source is absent on main.
+    for (const id of ["T-12", "T-14", "T-22", "T-27", "T-42", "T-54", "T-55", "T-58"]) expect(line(id), id).toMatch(/^- \[ \]/);
+  });
+
+  it("spec.md and the index count what is on main instead of claiming 'Only' a few", () => {
+    const spec = raw("specs/004-remote-agents-and-session-posture/spec.md");
+    const status = spec.split("\n").find((l) => l.startsWith("> **Status")) ?? "";
+    expect(status).not.toMatch(/Nothing here has shipped|\bOnly\b/);
+    expect(status).toContain(`${onMain.length} of 58`);
+    for (const id of onMain) expect(status, id).toContain(id);
+    const cell = raw("specs/README.md").split("\n").find((l) => l.startsWith("| [004 ")) ?? "";
+    expect(cell).toContain(`${onMain.length} of 58`);
   });
 
   it("spec.md records the owner's 2026-11-29 decisions", () => {
