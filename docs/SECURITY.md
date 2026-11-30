@@ -263,7 +263,7 @@ flowchart TD
   agent with no variable that is both citable and agent-only (OpenCode 1.x,
   whose `OPENCODE`, `AGENT` and `OPENCODE_PID` are set in the whole process and
   so reach the person's own terminal too; Copilot's cloud coding agent; Windsurf,
-  Aider and Amp, as of 2026-12-01), is not recognised, and on such a host the trust
+  Aider and Amp, as of 2026-11-30), is not recognised, and on such a host the trust
   store is a plain file the same user can write. So the typed name stops only
   an accident; `--yes` and `--yes --folder` can be run by a same-user agent
   that gets past the marker check, and a grant there records how it was made

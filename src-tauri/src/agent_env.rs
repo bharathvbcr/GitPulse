@@ -79,9 +79,16 @@ pub const COPILOT_AGENT: &str = "COPILOT_AGENT";
 /// (release 1.0.29, 2026-04-16) and `COPILOT_CLI=1` for its subprocesses so
 /// Git hooks can tell (release 0.0.421, 2026-03-03): both lines of
 /// <https://github.com/github/copilot-cli/blob/9e146c6ea96281685b20fb0f6fc2996d3e854882/changelog.md>.
-/// The CLI is closed source and its bundle is not on this host, so these two
-/// rest on the vendor's changelog alone; `COPILOT_CLI` would also reach a
-/// command the person types into the CLI's own shell mode.
+/// The CLI is closed source, but the 1.0.67 bundle it unpacks into its own
+/// cache (`app.js`) shows both: its child-environment builder adds
+/// `COPILOT_CLI:"1"`, the shell session is created with
+/// `COPILOT_AGENT_SESSION_ID` set from the session id, and the MCP-server
+/// environment gets the same id; no assignment to either name on the CLI's own
+/// `process.env` was found, so the person's terminal does not carry them. Both
+/// also reach a command the person types into the CLI's own shell mode, which
+/// is a command inside the agent CLI, so recognising it fails closed. The
+/// GitHub Copilot desktop app drives that same CLI through its SDK and sets no
+/// marker of its own that this module could cite.
 pub const COPILOT_AGENT_SESSION_ID: &str = "COPILOT_AGENT_SESSION_ID";
 /// See [`COPILOT_AGENT_SESSION_ID`].
 pub const COPILOT_CLI: &str = "COPILOT_CLI";
@@ -213,9 +220,53 @@ mod tests {
         );
     }
 
+    /// Every entry is a distinct, well-formed name that [`running_under`]
+    /// reports on its own, and every entry declared in this file has a doc
+    /// comment (where the source is cited) on the line above its constant. A
+    /// duplicate, an empty or lower-case name, a marker the lookup cannot find,
+    /// or an uncited one fails it.
     #[test]
-    fn the_marker_list_has_the_expected_length() {
-        assert_eq!(AGENT_MARKERS.len(), 21);
+    fn every_listed_marker_is_distinct_recognised_and_documented() {
+        let mut seen = std::collections::HashSet::new();
+        for name in AGENT_MARKERS {
+            assert!(seen.insert(name), "{name} is listed twice");
+            assert!(
+                !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "{name:?} is not an upper-case environment name"
+            );
+            assert_eq!(
+                running_under(|n| (n == name).then(|| "1".into())),
+                Some(name),
+                "{name} is not recognised on its own"
+            );
+        }
+        let source = include_str!("agent_env.rs");
+        let lines: Vec<&str> = source.lines().collect();
+        let mut declared_here = 0;
+        for (i, line) in lines.iter().enumerate() {
+            let line = line.trim();
+            let Some(rest) = line.strip_prefix("pub const ") else {
+                continue;
+            };
+            let Some((_, value)) = rest.split_once(": &str = \"") else {
+                continue;
+            };
+            let Some(value) = value.strip_suffix("\";") else {
+                continue;
+            };
+            if !AGENT_MARKERS.contains(&value) {
+                continue;
+            }
+            declared_here += 1;
+            assert!(
+                i > 0 && lines[i - 1].trim_start().starts_with("///"),
+                "{value} has no doc comment citing its source"
+            );
+        }
+        assert!(declared_here > 0, "the scan found no marker declarations");
     }
 
     #[test]
