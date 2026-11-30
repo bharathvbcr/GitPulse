@@ -281,13 +281,13 @@
     extractBlockCommand,
     extractBlockOutput,
     extractLoopbackServerUrl,
-    formatCommandDuration,
     formatFailedCommandForAgent,
     parseOsc133,
     parseOsc7501,
     resolveOsc7Subdir,
     type AgentOscStatus,
   } from "../terminal/commandBlocks";
+  import { renderBlockChip, type BlockChipAction } from "../terminal/blockChip";
   import { formatDroppedPathsForSession } from "../terminal/dropFormatting";
   import {
     agentPromptKeymap, clampTerminalFontSize, commandJumpChord, hasRenderedBox, macLineEditing, macOptionOptions, spawnGridSize, terminalScrollbackFor,
@@ -1050,33 +1050,7 @@
               } else {
                 commandDecorations.push({ marker: decMarker, decoration });
                 decoration.onRender((el) => {
-                  if (el.dataset.gpOsc133 === "1") return;
-                  el.dataset.gpOsc133 = "1";
-                  el.style.width = "auto";
-                  el.style.right = "6px";
-                  el.style.left = "auto";
-                  el.style.zIndex = "6";
-                  el.style.pointerEvents = "auto";
-                  el.style.display = "inline-flex";
-                  el.style.alignItems = "center";
-                  el.style.gap = "4px";
-                  el.style.padding = "0 5px";
-                  el.style.borderRadius = "4px";
-                  el.style.fontSize = "10px";
-                  el.style.lineHeight = "16px";
-                  el.classList.add("font-mono");
                   const failed = detail.exitCode !== null && detail.exitCode !== 0;
-                  el.style.background = failed ? "rgba(244, 63, 94, 0.16)" : "rgba(16, 185, 129, 0.14)";
-                  el.style.border = failed ? "1px solid rgba(244, 63, 94, 0.35)" : "1px solid rgba(16, 185, 129, 0.3)";
-                  el.style.color = failed ? "#fda4af" : "#6ee7b7";
-
-                  const badge = document.createElement("span");
-                  const dur = detail.durationMs !== null ? ` ${formatCommandDuration(detail.durationMs)}` : "";
-                  badge.textContent = failed
-                    ? `✕ exit ${detail.exitCode}${dur}`
-                    : `✓${dur || " ok"}`;
-                  el.appendChild(badge);
-
                   const readDetailBlock = () => {
                     if (disposed || !term || detail.promptMarker.isDisposed) return null;
                     const cmd = extractBlockCommand(term.buffer.active, {
@@ -1097,67 +1071,37 @@
                         : "";
                     return { cmd, out: normalizeSelectedText(out) };
                   };
-
-                  const makeBlockBtn = (
-                    testId: string,
-                    label: string,
-                    titleText: string,
-                    bg: string,
-                    textColor: string,
-                    onPress: (ev: MouseEvent) => void,
-                  ) => {
-                    const btn = document.createElement("button");
-                    btn.type = "button";
-                    btn.setAttribute("data-testid", testId);
-                    btn.textContent = label;
-                    btn.title = titleText;
-                    btn.style.marginLeft = "2px";
-                    btn.style.padding = "0 4px";
-                    btn.style.borderRadius = "3px";
-                    btn.style.background = bg;
-                    btn.style.color = textColor;
-                    btn.style.cursor = "pointer";
-                    btn.addEventListener("mousedown", (ev) => ev.stopPropagation());
-                    btn.addEventListener("click", (ev) => {
-                      ev.preventDefault();
-                      ev.stopPropagation();
-                      onPress(ev);
-                    });
-                    el.appendChild(btn);
-                  };
-
-                  makeBlockBtn(
-                    "terminal-osc133-copy-block",
-                    "Copy",
-                    "Copy command output (Shift+Click to include $ command)",
-                    "rgba(148, 163, 184, 0.16)",
-                    "inherit",
-                    (ev) => {
-                      const blk = readDetailBlock();
-                      if (!blk) return;
-                      const payload = ev.shiftKey && blk.cmd
-                        ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
-                        : (blk.out || blk.cmd);
-                      if (!payload) {
-                        warning = "Command block produced no copyable output.";
-                        return;
-                      }
-                      void copyAndFlash(
-                        payload,
-                        ev.shiftKey && blk.cmd ? "Copied cmd+output" : "Copied block",
-                        "Couldn't copy command block output.",
-                      );
+                  const actions: BlockChipAction[] = [
+                    {
+                      testId: "terminal-osc133-copy-block",
+                      label: "Copy",
+                      title: "Copy command output (Shift+Click to include $ command)",
+                      ariaLabel: "Copy command output; hold Shift to include the command",
+                      onPress: (ev) => {
+                        const blk = readDetailBlock();
+                        if (!blk) return;
+                        const payload = ev.shiftKey && blk.cmd
+                          ? normalizeSelectedText(`$ ${blk.cmd}\n${blk.out}`)
+                          : (blk.out || blk.cmd);
+                        if (!payload) {
+                          warning = "Command block produced no copyable output.";
+                          return;
+                        }
+                        void copyAndFlash(
+                          payload,
+                          ev.shiftKey && blk.cmd ? "Copied cmd+output" : "Copied block",
+                          "Couldn't copy command block output.",
+                        );
+                      },
                     },
-                  );
-
+                  ];
                   if (onRunInNewShell) {
-                    makeBlockBtn(
-                      "terminal-osc133-rerun-shell",
-                      "↻ Shell",
-                      "Run this command in a new split shell",
-                      "rgba(148, 163, 184, 0.16)",
-                      "inherit",
-                      () => {
+                    actions.push({
+                      testId: "terminal-osc133-rerun-shell",
+                      label: "↻ Shell",
+                      title: "Run this command in a new split shell",
+                      ariaLabel: "Re-run this command in a new split shell",
+                      onPress: () => {
                         const blk = readDetailBlock();
                         if (!blk?.cmd) {
                           warning = "No command text recorded for this block.";
@@ -1165,17 +1109,16 @@
                         }
                         onRunInNewShell(blk.cmd, activeCwdSubdir);
                       },
-                    );
+                    });
                   }
-
                   if (failed) {
-                    makeBlockBtn(
-                      "terminal-osc133-ask-agent",
-                      "Ask agent",
-                      "Send failing command and output to active agent terminal",
-                      "rgba(244, 63, 94, 0.22)",
-                      "#ffe4e6",
-                      () => {
+                    actions.push({
+                      testId: "terminal-osc133-ask-agent",
+                      label: "Ask agent",
+                      title: "Send failing command and output to active agent terminal",
+                      ariaLabel: "Ask the agent about this failed command by sending the command and its output",
+                      danger: true,
+                      onPress: () => {
                         const blk = readDetailBlock();
                         if (!blk) return;
                         const formatted = formatFailedCommandForAgent({
@@ -1195,8 +1138,9 @@
                           );
                         }
                       },
-                    );
+                    });
                   }
+                  renderBlockChip(el, detail, actions);
                 });
               }
             }
