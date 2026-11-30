@@ -72,6 +72,9 @@ pub const MAX_CHILDREN_PER_PARENT: usize = 8;
 pub const MAX_EXTERNAL_ORCHESTRATED_CHILDREN: usize = 16;
 pub const MAX_ORCHESTRATE_DEPTH: usize = 2;
 pub const MAX_TOTAL_ORCHESTRATED_CHILDREN: usize = 24;
+/// A child's grid when its caller names none and has no pane of its own.
+const DEFAULT_CHILD_ROWS: u16 = 28;
+const DEFAULT_CHILD_COLS: u16 = 100;
 const PARSER_SCROLLBACK_ROWS: usize = MAX_READ_LINES * 2;
 const MAX_ENDED_CHILDREN: usize = 32;
 /// How long a `Read`, `Send` or `Exec` waits for the screen to catch up with
@@ -3441,6 +3444,32 @@ struct SpawnResult {
     shared_cwd_warning: Option<String>,
 }
 
+/// The grid an orchestrated child is spawned at. A caller's explicit size wins;
+/// otherwise the child starts at the size its calling session's pane has now,
+/// because the view that adopts the child is the same panel at the same size.
+/// Spawning at a fixed default and letting the adopting view resize it sent the
+/// child a `SIGWINCH` and a full repaint of its screen on every adoption.
+fn child_spawn_grid(
+    state: &TerminalSessions,
+    caller: &CallerIdentity,
+    rows: Option<u16>,
+    cols: Option<u16>,
+) -> (u16, u16) {
+    let parent = match caller {
+        CallerIdentity::Session(id) => state
+            .orchestration
+            .lock()
+            .sessions
+            .get(id)
+            .map(|rec| (rec.rows, rec.cols)),
+        CallerIdentity::External(_) => None,
+    };
+    (
+        rows.or(parent.map(|(r, _)| r)).unwrap_or(DEFAULT_CHILD_ROWS),
+        cols.or(parent.map(|(_, c)| c)).unwrap_or(DEFAULT_CHILD_COLS),
+    )
+}
+
 fn spawn_child_internal(
     state: &TerminalSessions,
     ui: &dyn OrchestrateUiSink,
@@ -3725,8 +3754,7 @@ fn spawn_child_internal(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
     let want_split = params.split.unwrap_or(true);
-    let pty_rows = params.rows.unwrap_or(28);
-    let pty_cols = params.cols.unwrap_or(100);
+    let (pty_rows, pty_cols) = child_spawn_grid(state, caller, params.rows, params.cols);
     let events = ui.session_events(state);
 
     let spawned = spawn_at(

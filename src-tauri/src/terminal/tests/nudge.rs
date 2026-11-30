@@ -107,6 +107,41 @@ fn an_attach_after_the_pty_was_resized_still_makes_the_program_redraw() {
     assert!(redrew, "no SIGWINCH reached the program after the attach");
 }
 
+/// The defect: any resize ever made, even before the program printed its first
+/// byte, switched the skip off for good. The first fit of a new tab changes the
+/// size almost always, so the skip almost never applied. Everything the ring
+/// holds was drawn at the size the PTY has now, so the replay is the screen.
+#[test]
+fn an_attach_after_a_resize_made_before_any_output_does_not_make_the_program_redraw() {
+    let state = TerminalSessions::default();
+    let go = tempfile::tempdir().unwrap();
+    let go_file = go.path().join("go");
+    let up_file = go.path().join("up");
+    // Up (the trap is set) without a byte printed, then held until told to go.
+    let wait_for_go = format!(
+        "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done;",
+        up_file.display(),
+        go_file.display()
+    );
+    let (_dir, spawned, first) = spawn_at_24x80(&state, &wait_for_go);
+    assert!(wait_until(Duration::from_secs(10), || up_file.exists()));
+    // The size changes while the program has printed nothing. Its own
+    // `SIGWINCH` is the only output so far, and comes after the change.
+    resize_session(&state, &spawned.id, 30, 100).unwrap();
+    assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("winch")));
+    std::fs::write(&go_file, b"").unwrap();
+    assert!(wait_until(Duration::from_secs(10), || seen(&first).contains("ready")));
+    assert!(detach_session(&state, &spawned.id).unwrap());
+    let (second, shown) = recording();
+    attach_session(&state, &spawned.id, 30, 100, second).unwrap();
+    let replayed = seen(&shown).matches("winch").count();
+    assert_eq!(replayed, 1, "the replay holds the resize's own redraw");
+    std::thread::sleep(Duration::from_millis(800));
+    let after = seen(&shown).matches("winch").count();
+    let _ = kill_session(&state, &spawned.id, KillOrigin::Unspecified);
+    assert_eq!(after, replayed, "the attach made the program redraw");
+}
+
 /// The ring is one window long: once it has dropped output the replay is not
 /// the screen, and the program must redraw it even at an unchanged size.
 #[test]

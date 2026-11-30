@@ -26,7 +26,7 @@ use std::io::BufReader;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -44,8 +44,6 @@ const DEPARTING_SETTLE: Duration = Duration::from_secs(2);
 /// final fire-and-forget frame queued ahead of FIN). Wakes immediately via
 /// `Condvar` when the departing connection ends.
 const HANDOFF_GRACE: Duration = Duration::from_millis(250);
-/// How often the accept loop looks up to check whether it should exit.
-const ACCEPT_WAIT: Duration = Duration::from_millis(250);
 /// The default for how long a host with no app and no sessions waits before it
 /// exits.
 pub const DEFAULT_IDLE_EXIT: Duration = Duration::from_secs(30);
@@ -59,6 +57,54 @@ pub struct ServeConfig {
     /// The host directory: socket, lock and receipts.
     pub dir: PathBuf,
     pub idle_exit: Duration,
+    /// When set, counts every time the accept loop wakes, so a test can say
+    /// what an idle host costs. The binary passes `None`.
+    pub wakeups: Option<Arc<AtomicU64>>,
+}
+
+/// The longest a host with an app or sessions goes without looking at whether
+/// it has become idle. An app leaving wakes the loop, but the last session
+/// ending does not, so this is the most the idle clock can start late; a host
+/// about to be idle anyway looks sooner (`accept_wait`).
+const ACTIVE_LOOK: Duration = Duration::from_secs(2);
+
+/// How long the accept loop sleeps. An idle host sleeps until it is due to
+/// exit, and wakes for nothing else but a connection, a granted retire, an
+/// introduction ending (`Introducing`'s drop, a failed hello included) or an
+/// app leaving (`disconnected`); one that is not idle looks again after
+/// `ACTIVE_LOOK`, or half its idle limit if that is shorter.
+fn accept_wait(idle_for: Option<Duration>, idle_exit: Duration) -> Duration {
+    match idle_for {
+        Some(idle_for) => idle_exit.saturating_sub(idle_for),
+        None => ACTIVE_LOOK.min(idle_exit / 2),
+    }
+    .max(Duration::from_millis(10))
+}
+
+/// How long the host has been idle, kept from lap to lap of the accept loop.
+#[derive(Default)]
+struct IdleClock {
+    since: Option<Instant>,
+    visits_seen: u64,
+}
+
+impl IdleClock {
+    /// One look. `visits` is `Link::visits`: an app that has connected since
+    /// the last look restarts the clock even if it has already left, because
+    /// the clock counts from its departure, not from before it. Returns how
+    /// long the host has been idle, or `None` while it is not.
+    fn look(&mut self, visits: u64, idle: bool, now: Instant) -> Option<Duration> {
+        if visits != self.visits_seen {
+            self.visits_seen = visits;
+            self.since = None;
+        }
+        self.since = match (idle, self.since) {
+            (false, _) => None,
+            (true, None) => Some(now),
+            (true, since) => since,
+        };
+        self.since.map(|since| now.saturating_duration_since(since))
+    }
 }
 
 /// Why `serve` ended, as the binary's exit code.
@@ -134,6 +180,10 @@ struct LinkState {
     /// holds, so a successor never attaches views before the departing cleanup
     /// finishes.
     disconnecting: bool,
+    /// Connections accepted whose first frame has not been dealt with. Each
+    /// is an app that may be about to connect, so the host is not idle while
+    /// any exist: a visit begins at the accept, not at the hello.
+    introducing: usize,
 }
 
 /// Whichever app is connected now.
@@ -141,6 +191,43 @@ struct LinkState {
 struct Link {
     state: Mutex<LinkState>,
     changed: Condvar,
+    /// How many apps have connected. The accept loop compares it from lap to
+    /// lap, so a visit that began and ended between two laps still restarts
+    /// the idle clock.
+    visits: AtomicU64,
+}
+
+/// A connection that has been accepted and has not yet been introduced. The
+/// host counts it as an app on the way until this drops.
+struct Introducing(Arc<Host>);
+
+impl Introducing {
+    fn begin(host: &Arc<Host>) -> Self {
+        host.link
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .introducing += 1;
+        Self(host.clone())
+    }
+}
+
+impl Drop for Introducing {
+    fn drop(&mut self) {
+        {
+            let mut state = self
+                .0
+                .link
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.introducing -= 1;
+            self.0.link.changed.notify_all();
+        }
+        // The host may now be idle (a hello that failed), and its idle clock
+        // starts from here, not from whenever the accept loop next looks.
+        self.0.wake.notify();
+    }
 }
 
 impl Link {
@@ -154,7 +241,7 @@ impl Link {
 
     fn is_idle(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.current.is_none() && !state.disconnecting
+        state.current.is_none() && !state.disconnecting && state.introducing == 0
     }
 
     fn send(&self, header: &HostFrame, payload: &[u8]) -> Result<(), String> {
@@ -294,6 +381,10 @@ struct Host {
     holds: Mutex<HashMap<String, engine::MasterHold>>,
     /// Set by a granted `Retire`: the accept loop ends.
     retire: AtomicBool,
+    /// Wakes the accept loop when `retire` is set, when an introduction ends
+    /// and when an app leaves, which it would otherwise find only at its next
+    /// look.
+    wake: crate::local_socket::Wake,
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
@@ -561,15 +652,25 @@ impl Host {
             state.disconnecting = true;
             self.link.changed.notify_all();
         }
-        struct Finish<'a>(&'a Link);
+        struct Finish<'a>(&'a Host);
         impl Drop for Finish<'_> {
             fn drop(&mut self) {
-                let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.disconnecting = false;
-                self.0.changed.notify_all();
+                {
+                    let mut state = self
+                        .0
+                        .link
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.disconnecting = false;
+                    self.0.link.changed.notify_all();
+                }
+                // The host may now be idle; its idle clock starts from here,
+                // not from whenever the accept loop next looks.
+                self.0.wake.notify();
             }
         }
-        let _finish = Finish(&self.link);
+        let _finish = Finish(self);
         let detached = engine::detach_all(&self.engine);
         let holds = std::mem::take(&mut *self.holds.lock().unwrap_or_else(PoisonError::into_inner));
         for (_, hold) in holds {
@@ -601,7 +702,7 @@ fn json(value: impl Serialize) -> Result<serde_json::Value, String> {
 }
 
 /// Serves one connection until it ends.
-fn serve_connection(host: Arc<Host>, stream: UnixStream) {
+fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducing) {
     if let Err(error) = prepare(&stream) {
         log::warn!(target: "terminal_host", "a connection could not be set up: {error}");
         return;
@@ -614,7 +715,9 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream) {
         }
     };
     let mut reader = BufReader::new(stream);
-    if !introduce(&host, &conn, &mut reader) {
+    let introduced = introduce(&host, &conn, &mut reader);
+    drop(introducing);
+    if !introduced {
         conn.close();
         return;
     }
@@ -646,6 +749,10 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream) {
     }
 }
 
+/// What a host that has been granted a `Retire` answers a late hello with. The
+/// app tells it from a refusal of the app itself, and starts another host.
+pub(super) const RETIRING: &str = "This terminal host is retiring.";
+
 /// The first frame: `hello` (become the connected app) or `retire`.
 fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
@@ -660,6 +767,11 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
     match request {
         Request::Hello { protocol, build } => {
             let mut state = host.link.wait_for_departing();
+            if host.retire.load(Ordering::Acquire) {
+                drop(state);
+                conn.reply(id, Err(RETIRING.into()));
+                return false;
+            }
             if state.disconnecting || state.current.is_some() {
                 drop(state);
                 conn.reply(
@@ -685,17 +797,25 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
             }
             state.current = Some(conn.clone());
+            host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
+            drop(state);
             true
         }
         Request::Retire => {
+            // Decided under the link lock, which a hello also takes before it
+            // admits an app: either the app is connected and the retire is
+            // refused, or the retire is set and the hello is.
             let state = host.link.wait_for_departing();
             let sessions = host.session_count();
             let connected = state.disconnecting || state.current.is_some();
-            drop(state);
             let retired = sessions == 0 && !connected;
             if retired {
                 host.retire.store(true, Ordering::Release);
+            }
+            drop(state);
+            if retired {
+                host.wake.notify();
             }
             conn.reply(id, json(Retired { retired, sessions }));
             false
@@ -788,6 +908,13 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             return exit_code::FAILED;
         }
     };
+    let wake = match crate::local_socket::Wake::new() {
+        Ok(wake) => wake,
+        Err(error) => {
+            eprintln!("waylode-ptyd: {error}");
+            return exit_code::FAILED;
+        }
+    };
     let host = Arc::new(Host {
         engine,
         link: Arc::default(),
@@ -795,6 +922,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
         transcripts,
         holds: Mutex::default(),
         retire: AtomicBool::new(false),
+        wake,
         signalled: Arc::new(AtomicBool::new(false)),
     });
     if install_shutdown_hook {
@@ -817,23 +945,34 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     log::info!(target: "terminal_host", "terminal host (protocol {PROTOCOL}, build {}) listening", crate::updates::CURRENT_VERSION);
     // SAFETY: `getuid` reads this process's real user id and cannot fail.
     let own = unsafe { libc::getuid() };
-    let mut idle_since = Some(Instant::now());
+    let mut clock = IdleClock {
+        since: Some(Instant::now()),
+        visits_seen: 0,
+    };
     let code = loop {
+        if let Some(wakeups) = &config.wakeups {
+            wakeups.fetch_add(1, Ordering::Relaxed);
+        }
         if host.retire.load(Ordering::Acquire) {
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
         }
         let idle = host.link.is_idle() && host.session_count() == 0;
-        match (idle, idle_since) {
-            (false, _) => idle_since = None,
-            (true, None) => idle_since = Some(Instant::now()),
-            (true, Some(since)) if since.elapsed() >= config.idle_exit => {
-                log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
-                break exit_code::IDLE;
-            }
-            (true, Some(_)) => {}
+        let idle_for = clock.look(host.link.visits.load(Ordering::Acquire), idle, Instant::now());
+        if idle_for.is_some_and(|idle_for| idle_for >= config.idle_exit) {
+            log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
+            break exit_code::IDLE;
         }
-        if !crate::local_socket::wait_readable(listener.as_raw_fd(), ACCEPT_WAIT) {
+        let wait = accept_wait(idle_for, config.idle_exit);
+        let ready = crate::local_socket::wait_readable_or_woken_within(
+            listener.as_raw_fd(),
+            host.wake.reader_fd(),
+            Some(wait),
+        );
+        if ready.woken {
+            host.wake.drain();
+        }
+        if !ready.listener {
             continue;
         }
         match crate::procguard::with_inheritance_lock(|| listener.accept()) {
@@ -842,11 +981,14 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
                     log::warn!(target: "terminal_host", "a connection from another user was refused");
                     continue;
                 }
+                // Counted before the next look at the idle clock; if the thread
+                // cannot start, the closure drops the count with it.
+                let introducing = Introducing::begin(&host);
                 let host = host.clone();
                 if let Err(error) = crate::supervisor::spawn_one_of_many(
                     "terminal-host-connection",
                     "terminal host connection",
-                    move || serve_connection(host, stream),
+                    move || serve_connection(host, stream, introducing),
                 ) {
                     log::warn!(target: "terminal_host", "a connection could not be served: {error}");
                 }
@@ -944,6 +1086,375 @@ mod tests {
         mark_signalled(&mut payload, false);
         assert_eq!(payload.error, None);
         assert_eq!(offered_after(&payload), 0);
+    }
+
+    /// The defect: the accept loop woke every 250 ms to ask whether it was
+    /// time to exit, four wakeups a second in a host doing nothing. An idle host
+    /// now sleeps until its exit is due.
+    #[test]
+    fn an_idle_host_sleeps_until_it_is_due_to_exit() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let wakeups = Arc::new(AtomicU64::new(0));
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit: Duration::from_millis(1500),
+            wakeups: Some(wakeups.clone()),
+        };
+        let (done, exited) = mpsc::channel();
+        let started = Instant::now();
+        crate::supervisor::spawn_one_of_many("unit-idle-ptyd", "unit test idle host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let code = exited.recv_timeout(Duration::from_secs(20)).unwrap();
+        let lived = started.elapsed();
+        assert_eq!(code, super::exit_code::IDLE);
+        assert!(
+            lived >= Duration::from_millis(1500),
+            "exited before it was idle long enough: {lived:?}"
+        );
+        let laps = wakeups.load(Ordering::Relaxed);
+        assert!(laps <= 3, "the accept loop woke {laps} times in {lived:?}");
+    }
+
+    /// The defect: an app that joined and left inside one idle sleep did not
+    /// restart the idle clock (the loop saw an idle host both before and after
+    /// the visit), so the host exited at its original deadline, possibly the
+    /// moment the app left. The clock now restarts for every visit.
+    #[test]
+    fn an_app_visit_inside_one_idle_sleep_restarts_the_idle_clock() {
+        use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let idle_exit = Duration::from_millis(2000);
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit,
+            wakeups: None,
+        };
+        let (done, exited) = mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-visit-ptyd", "unit test visited host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let socket = dir.path().join(crate::terminal::host::socket_name(super::PROTOCOL));
+        let bound_by = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() && Instant::now() < bound_by {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(socket.exists(), "the host never bound its socket");
+        // Three quarters of the idle limit pass before the visit.
+        std::thread::sleep(Duration::from_millis(1500));
+        {
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            let hello = Envelope {
+                id: 1,
+                request: Request::Hello {
+                    protocol: super::PROTOCOL,
+                    build: crate::updates::CURRENT_VERSION.to_owned(),
+                },
+            };
+            write_frame(&mut stream, &hello, &[]).unwrap();
+            let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
+            assert!(decode::<serde_json::Value>(&reply).unwrap().get("ok").is_some());
+            // Short enough that the original deadline (500 ms away) is still
+            // ahead when the app leaves.
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let left = Instant::now();
+        let code = exited.recv_timeout(Duration::from_secs(20)).unwrap();
+        let after_leaving = left.elapsed();
+        assert_eq!(code, super::exit_code::IDLE);
+        assert!(
+            after_leaving >= idle_exit - Duration::from_millis(300),
+            "the host exited {after_leaving:?} after the app left; its idle clock did not restart"
+        );
+    }
+
+    /// The visit counter alone: a visit that began and ended between two looks
+    /// (idle on both) restarts the clock, which nothing else in the loop does
+    /// once the connection's own wakes have been and gone.
+    #[test]
+    fn a_visit_between_two_looks_restarts_the_idle_clock_on_its_own() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut clock = super::IdleClock::default();
+        assert_eq!(clock.look(0, true, start), Some(Duration::ZERO));
+        assert_eq!(
+            clock.look(0, true, start + Duration::from_secs(9)),
+            Some(Duration::from_secs(9)),
+            "no visit: the clock runs"
+        );
+        // Idle again, one visit later: the app came and went unseen.
+        assert_eq!(
+            clock.look(1, true, start + Duration::from_secs(10)),
+            Some(Duration::ZERO),
+            "a visit since the last look did not restart the idle clock"
+        );
+        assert_eq!(clock.look(1, false, start + Duration::from_secs(11)), None);
+    }
+
+    /// The departure wake alone: an app leaving must make the loop look at once
+    /// (`Finish` in `disconnected`). Without it the idle clock starts up to
+    /// `ACTIVE_LOOK` late, which a host with a long idle limit never shows.
+    #[test]
+    fn an_app_leaving_makes_the_accept_loop_look_at_once() {
+        use crate::test_support::env::wait_until;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let laps = Arc::new(AtomicU64::new(0));
+        // Long enough that the loop's own look is ACTIVE_LOOK away.
+        let host = start_host(Duration::from_secs(60), Some(laps.clone()));
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        send_hello(&mut stream);
+        assert!(read_reply(&mut stream).is_some_and(|r| r.get("ok").is_some()));
+        // The laps the connection itself caused have happened by now; the next
+        // timed look is two seconds off.
+        assert!(wait_until(Duration::from_secs(5), || {
+            let before = laps.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(150));
+            laps.load(Ordering::Relaxed) == before
+        }));
+        let before = laps.load(Ordering::Relaxed);
+        drop(stream);
+        assert!(
+            wait_until(super::ACTIVE_LOOK / 2, || {
+                laps.load(Ordering::Relaxed) > before
+            }),
+            "the accept loop did not look when the app left"
+        );
+    }
+
+    /// What the wait must keep: an idle host's wait ends when its exit is due,
+    /// and one with an app or sessions still looks again soon enough for the
+    /// idle clock to start on time.
+    #[test]
+    fn the_accept_wait_is_the_time_left_when_idle_and_a_short_look_otherwise() {
+        use std::time::Duration;
+        let limit = Duration::from_secs(30);
+        assert_eq!(
+            super::accept_wait(Some(Duration::from_secs(10)), limit),
+            Duration::from_secs(20)
+        );
+        assert_eq!(
+            super::accept_wait(Some(limit + Duration::from_secs(1)), limit),
+            Duration::from_millis(10),
+            "an exit already due is not waited for"
+        );
+        assert_eq!(super::accept_wait(None, limit), Duration::from_secs(2));
+        assert_eq!(
+            super::accept_wait(None, Duration::from_millis(500)),
+            Duration::from_millis(250),
+            "a short limit is looked at within half of it"
+        );
+    }
+
+    /// The defect: a granted `Retire` only set a flag, which the accept loop
+    /// found at its next look. An idle host sleeps until its exit is due, so a
+    /// retired host lingered (holding its lock and protocol socket) for the
+    /// whole idle limit. The grant now wakes the loop, and the host ends at once.
+    #[test]
+    fn a_granted_retire_ends_a_host_asleep_until_its_idle_exit() {
+        use crate::terminal::host::proto::{decode, read_frame, write_frame, Envelope, Request};
+        use crate::test_support::env::{coverage_relaxed, wait_until};
+        use std::os::unix::net::UnixStream;
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        // Far past the test's own limit: only the wake can end the host in time.
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit: Duration::from_secs(120),
+            wakeups: None,
+        };
+        let (done, exited) = mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-retire-ptyd", "unit test retired host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let socket = dir.path().join(crate::terminal::host::socket_name(super::PROTOCOL));
+        assert!(
+            wait_until(Duration::from_secs(10), || socket.exists()),
+            "the host never bound its socket"
+        );
+        let mut stream = UnixStream::connect(&socket).unwrap();
+        write_frame(&mut stream, &Envelope { id: 1, request: Request::Retire }, &[]).unwrap();
+        let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
+        let reply = decode::<serde_json::Value>(&reply).unwrap();
+        assert_eq!(
+            reply.pointer("/ok/retired"),
+            Some(&serde_json::Value::Bool(true)),
+            "an idle host with no app grants the retire: {reply}"
+        );
+        let code = exited
+            .recv_timeout(coverage_relaxed(Duration::from_secs(10)))
+            .expect("the retired host kept sleeping until its idle exit");
+        assert_eq!(code, super::exit_code::IDLE);
+    }
+
+    /// A host served on a private socket, for the tests that speak to it.
+    struct TestHost {
+        _dir: tempfile::TempDir,
+        socket: std::path::PathBuf,
+        exited: std::sync::mpsc::Receiver<i32>,
+    }
+
+    fn start_host(
+        idle_exit: std::time::Duration,
+        wakeups: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> TestHost {
+        use crate::test_support::env::wait_until;
+        use std::time::Duration;
+        let dir = tempfile::Builder::new()
+            .prefix("ut")
+            .tempdir_in(std::fs::canonicalize(std::env::temp_dir()).unwrap())
+            .unwrap();
+        let config = super::ServeConfig {
+            dir: dir.path().to_path_buf(),
+            idle_exit,
+            wakeups,
+        };
+        let (done, exited) = std::sync::mpsc::channel();
+        crate::supervisor::spawn_one_of_many("unit-host-ptyd", "unit test host", move || {
+            let _ = done.send(super::serve_for_unit_test(
+                config,
+                crate::terminal::Engine::default(),
+            ));
+        })
+        .unwrap();
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
+        assert!(
+            wait_until(Duration::from_secs(10), || socket.exists()),
+            "the host never bound its socket"
+        );
+        TestHost {
+            _dir: dir,
+            socket,
+            exited,
+        }
+    }
+
+    fn send_hello(stream: &mut std::os::unix::net::UnixStream) {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        let hello = Envelope {
+            id: 1,
+            request: Request::Hello {
+                protocol: super::PROTOCOL,
+                build: crate::updates::CURRENT_VERSION.to_owned(),
+            },
+        };
+        // A host that has already gone is the failure the callers assert on.
+        let _ = write_frame(stream, &hello, &[]);
+    }
+
+    fn read_reply(stream: &mut std::os::unix::net::UnixStream) -> Option<serde_json::Value> {
+        use crate::terminal::host::proto::{decode, read_frame};
+        read_frame(stream)
+            .ok()
+            .flatten()
+            .map(|(reply, _)| decode::<serde_json::Value>(&reply).unwrap())
+    }
+
+    /// The defect: an accepted connection was not counted until its hello
+    /// completed. A host whose idle deadline fell between the accept and a
+    /// slow hello (up to `HELLO_DEADLINE` later) found itself idle, exited, and
+    /// then answered the hello OK. The connection now keeps the host alive from
+    /// the moment it is accepted.
+    #[test]
+    fn a_connection_still_introducing_itself_keeps_the_host_alive_past_its_idle_exit() {
+        use crate::test_support::env::wait_until;
+        use std::sync::mpsc::TryRecvError;
+        use std::time::Duration;
+        let idle_exit = Duration::from_millis(300);
+        let host = start_host(idle_exit, None);
+        let mut stream = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        // Several idle limits pass between the connect and the hello. Not
+        // scaled: it is a delay, and the hello must still beat HELLO_DEADLINE.
+        std::thread::sleep(Duration::from_millis(1500));
+        send_hello(&mut stream);
+        let reply = read_reply(&mut stream);
+        assert_eq!(
+            host.exited.try_recv(),
+            Err(TryRecvError::Empty),
+            "the host exited while a connection was still introducing itself (hello reply: {reply:?})"
+        );
+        assert!(
+            reply.as_ref().is_some_and(|r| r.get("ok").is_some()),
+            "the hello was not answered OK: {reply:?}"
+        );
+        // Once the app leaves, the host ends as it always did.
+        drop(stream);
+        let mut code = None;
+        assert!(wait_until(Duration::from_secs(10), || {
+            code = host.exited.try_recv().ok();
+            code.is_some()
+        }));
+        assert_eq!(code, Some(super::exit_code::IDLE));
+    }
+
+    /// The defect: a granted `Retire` ended the host while another accepted
+    /// connection was about to say hello, and nothing stopped that hello being
+    /// answered OK. A retired host admits no app.
+    #[test]
+    fn a_hello_after_a_granted_retire_is_refused() {
+        use crate::terminal::host::proto::{write_frame, Envelope, Request};
+        use crate::test_support::env::coverage_relaxed;
+        use std::time::Duration;
+        let host = start_host(Duration::from_secs(120), None);
+        // Accepted first (the backlog is in order), then silent.
+        let mut late = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        let mut retirer = std::os::unix::net::UnixStream::connect(&host.socket).unwrap();
+        write_frame(
+            &mut retirer,
+            &Envelope {
+                id: 1,
+                request: Request::Retire,
+            },
+            &[],
+        )
+        .unwrap();
+        let granted = read_reply(&mut retirer).expect("the retire was not answered");
+        assert_eq!(
+            granted.pointer("/ok/retired"),
+            Some(&serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            host.exited
+                .recv_timeout(coverage_relaxed(Duration::from_secs(10))),
+            Ok(super::exit_code::IDLE)
+        );
+        send_hello(&mut late);
+        let reply = read_reply(&mut late);
+        assert!(
+            reply.as_ref().is_some_and(|r| r.get("ok").is_none()),
+            "a retired host admitted an app: {reply:?}"
+        );
     }
 
     /// A reason the session already carries is kept.
