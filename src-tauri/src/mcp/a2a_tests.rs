@@ -8,7 +8,15 @@ use serde_json::json;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant, SystemTime};
 
-fn trusted_git_repo() -> (tempfile::TempDir, String) {
+fn trusted_git_repo() -> (TrustedRepoDir, String) {
+    // The environment first: the registration under test reads its caller from it, and a
+    // test that binds it must not overlap this one at any point.
+    let serial = crate::test_support::env::env_serial();
+    let env = crate::test_support::env::bind_env_owned(serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
     use crate::procguard::LockedSpawn;
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().to_string_lossy().into_owned();
@@ -36,7 +44,23 @@ fn trusted_git_repo() -> (tempfile::TempDir, String) {
         "initial commit",
     ]);
     crate::test_support::trust_repo(dir.path());
-    (dir, path)
+    (TrustedRepoDir { _env: env, dir }, path)
+}
+
+/// The fixture's directory, and the environment it holds for as long as it lives: the lock every
+/// test that reads or binds the process environment takes, with the caller's hosted session
+/// unbound. Declared first so the variables are restored and the lock released before the
+/// directory goes.
+struct TrustedRepoDir {
+    _env: crate::test_support::env::EnvBinding<'static>,
+    dir: tempfile::TempDir,
+}
+
+impl std::ops::Deref for TrustedRepoDir {
+    type Target = tempfile::TempDir;
+    fn deref(&self) -> &tempfile::TempDir {
+        &self.dir
+    }
 }
 
 #[test]
@@ -3500,4 +3524,41 @@ fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
         listings <= 1,
         "an idle 2 s wait started {listings} worktree listings"
     );
+}
+
+/// A registration reads its caller's hosted session from the process environment
+/// (`WAYLODE_SESSION_ID`), and two other tests bind that variable for a moment. The lock they
+/// take is also taken by the guard in front of the handler, but released again before the caller
+/// is read, so a test that registers without holding it can read another test's binding as its
+/// own and be refused as a different session. That is how
+/// `registering_again_updates_model_skills_and_note_and_peers_can_filter_by_skill` failed, only
+/// when the suite ran hard enough for the windows to overlap. The fixture therefore holds the
+/// environment lock, with the caller's session unbound, for as long as the test has its repository.
+#[test]
+fn the_peer_fixture_keeps_other_tests_off_the_callers_environment() {
+    let (_dir, _repo) = trusted_git_repo();
+    for key in [
+        "WAYLODE_SESSION_ID",
+        "GITPULSE_SESSION_ID",
+        "WAYLODE_TERMINAL_SESSION",
+        "GITPULSE_TERMINAL_SESSION",
+    ] {
+        assert!(std::env::var_os(key).is_none(), "{key} is bound");
+    }
+    let bound = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let other = {
+        let bound = std::sync::Arc::clone(&bound);
+        std::thread::spawn(move || {
+            let _serial = crate::test_support::env::env_serial();
+            bound.store(true, std::sync::atomic::Ordering::SeqCst);
+        })
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        !bound.load(std::sync::atomic::Ordering::SeqCst),
+        "another test took the environment while this one held its repository"
+    );
+    drop(_dir);
+    other.join().expect("the other test ran once the repository was dropped");
+    assert!(bound.load(std::sync::atomic::Ordering::SeqCst));
 }
