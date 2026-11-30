@@ -903,6 +903,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               return rows.every((row) => row === "dom/0");
             });
             const [target] = shown();
+            // -- The renderer is not part of the grid: DOM and WebGL cut a cell differently, and a
+            // grid that followed the cell would tell the PTY (a full repaint) on every swap.
+            {
+              const mark = resizeLog.length;
+              interfaceStore.setTerminalGpu(false); await wait(400);
+              const offRenderer = target.dataset.renderer;
+              interfaceStore.setTerminalGpu(true); await wait(400);
+              check(`turning the GPU setting off and on again tells no PTY a new size (renderer ${offRenderer} then ${target.dataset.renderer}; saw ${JSON.stringify(resizeLog.slice(mark))})`,
+                () => offRenderer === "dom" && target.dataset.renderer === "webgl" && resizeLog.length === mark);
+            }
             const firstCanvas = glCanvas(target);
             const firstGl = firstCanvas?.getContext("webgl2");
             check("the on-screen session's canvas holds a live WebGL2 context", () => !!firstGl && !firstGl.isContextLost());
