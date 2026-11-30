@@ -30,6 +30,7 @@
 //!   is about 0.57% of a core answered (inferred from the 10.5 us above, not
 //!   measured at that rate), 1.8x under the 1% that would justify changing the
 //!   wire.
+//!
 //! Acknowledgements stay answered (a refused one is still reported to the view)
 //! on the frame-paced figure. At flood rate the margin is thin and the full
 //! invoke-to-host path is unpriced, so that case is undecided, not passed.
