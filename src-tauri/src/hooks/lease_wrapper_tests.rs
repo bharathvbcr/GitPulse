@@ -713,3 +713,135 @@ fn a_lease_names_the_session_above_it_by_the_one_ancestor_walk_never_a_recycled_
     // Init is never a session, whatever the table says.
     assert_eq!(agent_ancestor_among(32, (1, 500), &links, &[(1, 10)]), None);
 }
+
+#[test]
+fn jobs_follow_the_capacity_in_force_not_the_configured_slots() {
+    // Configured 2 slots, 18 CPUs: an elevated verdict halves the capacity to
+    // 1, so the one build that runs may use all 18, not the 9 the configured
+    // count would give.
+    let (_temp, dir) = self::dir();
+    let mut ports = Fake::new(verdict(Tier::Elevated, true));
+    let acquired = acquire(&dir, &mine(ports.now), &policy(), &mut ports).unwrap();
+    assert!(matches!(acquired, Acquired::Granted { .. }));
+    assert_eq!(slots_in_force(Some(&acquired), 2), 1);
+    assert_eq!(jobs_for(18, slots_in_force(Some(&acquired), 2)), 18);
+    assert_eq!(
+        jobs_for(18, 2),
+        9,
+        "the configured count gives the old, smaller answer"
+    );
+
+    // A clear host keeps the configured count.
+    let (_temp_clear, dir_clear) = self::dir();
+    let mut ports = Fake::new(verdict(Tier::Clear, true));
+    let acquired = acquire(&dir_clear, &mine(ports.now), &policy(), &mut ports).unwrap();
+    assert_eq!(slots_in_force(Some(&acquired), 2), 2);
+    // No capacity read (queue unused): the configured count stands.
+    assert_eq!(slots_in_force(None, 3), 3);
+}
+
+#[test]
+fn an_overflow_start_uses_the_capacity_it_started_under() {
+    let (temp, dir) = dir();
+    let target = temp.path().join("elsewhere");
+    std::fs::write(&target, b"").unwrap();
+    symlink(&target, dir.root().join("slot-1")).unwrap();
+    let mut one = policy();
+    one.slots = 2;
+    one.wait_max = Duration::from_secs(4);
+    let mut ports = Fake::new(verdict(Tier::Elevated, true));
+    // Capacity 1 (halved from 2) and the only slot file is unreadable.
+    let acquired = acquire(&dir, &mine(ports.now), &one, &mut ports).unwrap();
+    let Acquired::Overflow { capacity, .. } = &acquired else {
+        panic!("{acquired:?}")
+    };
+    assert_eq!(capacity.slots, 1);
+    assert_eq!(slots_in_force(Some(&acquired), 2), 1);
+}
+
+#[test]
+fn the_waiting_line_explains_more_held_than_the_capacity() {
+    let capacity = crate::sysload::lease::capacity(2, &verdict(Tier::Elevated, true));
+    assert_eq!(capacity.slots, 1);
+    let holder = |slot, pid, overflow| crate::sysload::lease::LeaseHolder {
+        slot,
+        pid,
+        record: Some(LeaseRecord {
+            granted_mono_ns: Some(1_000_000_000),
+            overflow,
+            ..mine(1_000_000_000)
+        }),
+    };
+    let line = waiting_line(
+        0,
+        1,
+        &[holder(1, 10, false), holder(2, 11, false)],
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(line.contains("2 of 1 slots held"), "{line}");
+    assert!(line.contains("capacity is 1 now"), "{line}");
+    assert!(line.contains("granted before it was lowered"), "{line}");
+    assert!(!line.contains("overflow"), "{line}");
+
+    let line = waiting_line(
+        0,
+        1,
+        &[holder(1, 10, false), holder(2, 11, true)],
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(
+        line.contains("an overflow build is running without a slot"),
+        "{line}"
+    );
+
+    let line = waiting_line(0, 1, &[holder(1, 10, false)], &capacity, 2_000_000_000);
+    assert!(
+        !line.contains("more held"),
+        "no note when within capacity: {line}"
+    );
+}
+
+#[test]
+fn only_an_absolute_target_inside_repository_scratch_gets_an_owner_marker() {
+    let inside = "/repo/.gitpulse/scratch/target-x";
+    assert_eq!(
+        scratch_target(OsStr::new(inside)),
+        Some(PathBuf::from(inside))
+    );
+    for not in [
+        "relative/.gitpulse/scratch/target-x",
+        "/repo/.gitpulse/scratch",
+        "/repo/target",
+        "/repo/.gitpulse/scratch/../../target",
+        "/repo/.gitpulse/worktrees/w/target",
+    ] {
+        assert_eq!(scratch_target(OsStr::new(not)), None, "{not}");
+    }
+}
+
+#[test]
+fn a_cargo_build_in_another_worktree_rewrites_the_scratch_owner_marker() {
+    use crate::storage::hygiene::agent::{OwnerMarker, OWNER_MARKER};
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("repo/.gitpulse/scratch/target-x");
+    let worktree_a = temp.path().join("worktree-a");
+    let worktree_b = temp.path().join("worktree-b");
+    std::fs::create_dir_all(&worktree_a).unwrap();
+    std::fs::create_dir_all(&worktree_b).unwrap();
+    let read = |target: &Path| -> OwnerMarker {
+        serde_json::from_slice(&std::fs::read(target.join(OWNER_MARKER)).unwrap()).unwrap()
+    };
+
+    record_scratch_owner(&target, &worktree_a.to_string_lossy(), "s-a");
+    assert!(read(&target).worktree.ends_with("worktree-a"));
+    // The same worktree again leaves the marker as it was.
+    record_scratch_owner(&target, &worktree_a.to_string_lossy(), "s-a2");
+    assert_eq!(read(&target).session_id.as_deref(), Some("s-a"));
+    // A later worktree reusing the label owns it now.
+    record_scratch_owner(&target, &worktree_b.to_string_lossy(), "s-b");
+    let now = read(&target);
+    assert!(now.worktree.ends_with("worktree-b"), "{now:?}");
+    assert_eq!(now.session_id.as_deref(), Some("s-b"));
+}

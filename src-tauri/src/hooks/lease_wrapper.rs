@@ -137,6 +137,8 @@ pub enum Acquired {
     Overflow {
         grant: Option<Grant>,
         waited: Duration,
+        /// The capacity in force when it started without a slot.
+        capacity: LeaseCapacity,
     },
     /// The governor refused new work for all of `wait_hard`.
     GaveUp { waited: Duration },
@@ -187,8 +189,23 @@ pub fn waiting_line(
         })
         .collect::<Vec<_>>()
         .join("; ");
+    let beyond = if holders.len() > capacity.slots as usize {
+        let overflow = holders
+            .iter()
+            .any(|h| h.record.as_ref().is_some_and(|r| r.overflow));
+        let mut why = vec![format!(
+            "capacity is {} now; builds granted before it was lowered keep running",
+            capacity.slots
+        )];
+        if overflow {
+            why.push("an overflow build is running without a slot".to_string());
+        }
+        format!(" [more held than the capacity: {}]", why.join("; "))
+    } else {
+        String::new()
+    };
     let held = format!(
-        "{} of {} slots held{}",
+        "{} of {} slots held{beyond}{}",
         holders.len(),
         capacity.slots,
         if who.is_empty() {
@@ -322,7 +339,11 @@ pub fn acquire(
             // fail the build over a slot file it cannot use.
             let grant = take_any(dir, &board, &own, &granted_at(true)).unwrap_or(None);
             ticket.withdraw();
-            return Ok(Acquired::Overflow { grant, waited });
+            return Ok(Acquired::Overflow {
+                grant,
+                waited,
+                capacity: cap,
+            });
         }
 
         let due = match last_said {
@@ -357,10 +378,80 @@ fn say_record_error(ports: &mut dyn Ports, ticket: &lease::Ticket) {
     }
 }
 
-/// `CARGO_BUILD_JOBS`: the CPUs divided by the configured slots, at least 2,
+/// `CARGO_BUILD_JOBS`: the CPUs divided by the slots, at least 2,
 /// so N leased builds do not each assume the whole machine.
 pub fn jobs_for(cpus: usize, slots: u32) -> usize {
     (cpus / slots.max(1) as usize).max(2)
+}
+
+/// The slot count the jobs are divided by: the capacity in force when the
+/// build was granted (an overflow start included), not the configured count,
+/// which a load verdict may have halved. `configured` stands only when no
+/// capacity was read (the queue was not used).
+pub fn slots_in_force(acquired: Option<&Acquired>, configured: u32) -> u32 {
+    match acquired {
+        Some(Acquired::Granted { capacity, .. } | Acquired::Overflow { capacity, .. }) => {
+            capacity.slots.max(1)
+        }
+        _ => configured,
+    }
+}
+
+/// `CARGO_TARGET_DIR` when it is an absolute path inside a repository's
+/// `.gitpulse/scratch/` (at least one component below it, no `..`): the
+/// directories whose owner the build records.
+pub fn scratch_target(value: &OsStr) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(value);
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return None;
+    }
+    let names: Vec<&OsStr> = path.components().map(Component::as_os_str).collect();
+    names
+        .windows(3)
+        .any(|w| w[0] == OsStr::new(".gitpulse") && w[1] == OsStr::new("scratch"))
+        .then(|| path.to_path_buf())
+}
+
+/// Records who is building in `target` (see
+/// [`crate::storage::hygiene::agent::OwnerMarker`]): written when there is no
+/// marker or it names another worktree.
+/// Best effort: a failure is said and the build goes on. It changes nothing
+/// the storage cleaner removes.
+fn record_scratch_owner(target: &Path, cwd: &str, session_id: &str) {
+    use crate::procguard::LockedSpawn;
+    use crate::storage::hygiene::agent::{read_owner_marker, write_owner_marker, OwnerMarker};
+    // Cheap path: the marker names exactly the directory this build runs in. A
+    // prefix would not do: linked worktrees live inside the main checkout.
+    if read_owner_marker(target).is_some_and(|held| Path::new(cwd) == Path::new(&held.worktree)) {
+        return;
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output_locked()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let marker = OwnerMarker {
+        worktree: git(&["rev-parse", "--show-toplevel"]).unwrap_or_else(|| cwd.to_string()),
+        branch: git(&["symbolic-ref", "--short", "-q", "HEAD"]),
+        session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
+        pid: std::process::id(),
+        created_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    };
+    if let Err(e) = write_owner_marker(target, &marker) {
+        say_stderr(&format!(
+            "gitpulse: could not record who owns the scratch build directory {} ({e}); the build goes on",
+            target.display()
+        ));
+    }
 }
 
 /// The environment the build starts with: `base` with `set` overriding and
@@ -721,18 +812,22 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         Err(why) => return unleased(&real, program, args, &why),
     };
     let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+    let in_force = slots_in_force(Some(&acquired), settings.slots);
     let mut set: Vec<(&str, String)> = vec![(SHIM_HELD_ENV, "gitpulse-lease".into())];
     let mut defaults: Vec<(&str, String)> = Vec::new();
     if program == "cargo" {
-        defaults.push((
-            "CARGO_BUILD_JOBS",
-            jobs_for(cpus, settings.slots).to_string(),
-        ));
+        if let Some(target) = std::env::var_os("CARGO_TARGET_DIR")
+            .as_deref()
+            .and_then(scratch_target)
+        {
+            record_scratch_owner(&target, &tpl.cwd, &tpl.session_key);
+        }
+        defaults.push(("CARGO_BUILD_JOBS", jobs_for(cpus, in_force).to_string()));
         if settings.incremental_off {
             set.push(("CARGO_INCREMENTAL", "0".into()));
         }
     } else if program == "go" && steward_active {
-        defaults.push(("GOMAXPROCS", jobs_for(cpus, settings.slots).to_string()));
+        defaults.push(("GOMAXPROCS", jobs_for(cpus, in_force).to_string()));
     }
     let grant = match acquired {
         Acquired::Granted {
@@ -754,7 +849,7 @@ fn run(program: &str, args: &[OsString]) -> i32 {
             }
             Some(grant)
         }
-        Acquired::Overflow { grant, waited } => {
+        Acquired::Overflow { grant, waited, .. } => {
             say_stderr(&format!(
                 "gitpulse: WARNING: no build slot freed in {}s, so this build is starting WITHOUT one{}.",
                 waited.as_secs(),
