@@ -55,8 +55,8 @@ describe("GlobalCleaner status read failures", () => {
 });
 
 describe("GlobalCleaner reclaim scopes and clone budget", () => {
-  it("offers the three opt-in scopes and the idle period, each reading a missing scopes as the default", () => {
-    expect(source).toContain("Reclaim more (off by default)");
+  it("offers the four reclaim scopes (two on by default, none used before a preview) and the idle period, each reading a missing scopes as the default", () => {
+    expect(source).toContain("Reclaim more (build caches and agent scratch builds are on by default)");
     for (const label of [
       "Reclaim build caches in idle linked worktrees",
       "Judge uncommitted work per directory, not per repository",

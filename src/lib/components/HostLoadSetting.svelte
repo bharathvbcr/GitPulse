@@ -203,7 +203,7 @@
   </div>
   <SettingToggle
     label="Turn incremental compilation off for leased builds"
-    description="Off by default. Sets CARGO_INCREMENTAL=0 for a build that holds a slot: smaller target directories, slower rebuilds. Nothing is deleted."
+    description="On by default. Sets CARGO_INCREMENTAL=0 for a build that holds a slot: smaller target directories, slower rebuilds. Nothing is deleted."
     checked={settings.leases.incremental_off}
     disabled={busy || !readOk}
     onchange={(next) => void save({ leases: { ...settings.leases, incremental_off: next } })}

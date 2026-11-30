@@ -857,10 +857,16 @@ pub struct HostLoadLeases {
     #[serde(default = "default_lease_wait_hard")]
     pub wait_hard_s: u64,
     /// Whether the wrapper turns incremental compilation off for the builds it
-    /// leases (`CARGO_INCREMENTAL=0`). Off by default: it trades build time
-    /// for the disk the incremental directories take.
-    #[serde(default)]
+    /// leases (`CARGO_INCREMENTAL=0`). On by default: it trades build time
+    /// for the disk the incremental directories take. A stored `false` is
+    /// written out (the stored form holds only fields that differ from the
+    /// default) and reads back as `false`.
+    #[serde(default = "default_incremental_off")]
     pub incremental_off: bool,
+}
+
+fn default_incremental_off() -> bool {
+    true
 }
 
 fn default_lease_slots() -> u32 {
@@ -882,7 +888,7 @@ impl Default for HostLoadLeases {
             slots: default_lease_slots(),
             wait_max_s: default_lease_wait_max(),
             wait_hard_s: default_lease_wait_hard(),
-            incremental_off: false,
+            incremental_off: default_incremental_off(),
         }
     }
 }
@@ -5021,7 +5027,7 @@ mod tests {
             set_host_load_settings(HostLoadSettings {
                 leases: HostLoadLeases {
                     slots: 2,
-                    incremental_off: true,
+                    incremental_off: false,
                     ..HostLoadLeases::default()
                 },
                 idle: HostLoadIdle {
@@ -5036,7 +5042,7 @@ mod tests {
                 serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
             assert_eq!(
                 stored["host_load_leases"],
-                serde_json::json!({"slots": 2, "incremental_off": true})
+                serde_json::json!({"slots": 2, "incremental_off": false})
             );
             assert_eq!(
                 stored["host_load_idle"],
@@ -5075,6 +5081,49 @@ mod tests {
             assert_eq!(
                 stored["host_load_leases"],
                 serde_json::json!({"wait_max_s": 900})
+            );
+        });
+    }
+
+    /// Owner decision: incremental compilation is off (`CARGO_INCREMENTAL=0`)
+    /// by default. A person who turns it back on keeps that: the explicit
+    /// `false` is written, read back as `false`, and an absent key is `true`.
+    #[test]
+    fn incremental_off_defaults_on_and_an_explicit_false_round_trips() {
+        assert!(HostLoadLeases::default().incremental_off);
+        assert!(HostLoadLeases::default().is_default());
+        assert!(
+            serde_json::from_str::<HostLoadLeases>("{}")
+                .unwrap()
+                .incremental_off
+        );
+        assert!(HostLoadLeases::from_stored(serde_json::json!({})).incremental_off);
+        let off = HostLoadLeases {
+            incremental_off: false,
+            ..HostLoadLeases::default()
+        };
+        assert_eq!(
+            off.to_stored(),
+            serde_json::json!({"incremental_off": false})
+        );
+        assert!(!HostLoadLeases::from_stored(off.to_stored()).incremental_off);
+        assert!(
+            !serde_json::from_str::<HostLoadLeases>(r#"{"incremental_off":false}"#)
+                .unwrap()
+                .incremental_off
+        );
+        assert_eq!(HostLoadLeases::default().to_stored(), serde_json::json!({}));
+        with_temp_config(|_path| {
+            assert!(host_load_leases().incremental_off, "no file: the default");
+            set_host_load_settings(HostLoadSettings {
+                leases: off.clone(),
+                ..HostLoadSettings::default()
+            })
+            .unwrap();
+            invalidate_cache();
+            assert!(
+                !host_load_leases().incremental_off,
+                "an explicit false survives save and load"
             );
         });
     }

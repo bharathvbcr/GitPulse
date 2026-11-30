@@ -11,7 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const VERSION: u32 = 1;
+/// Policy version. Version 2 flipped the default of `worktree_caches` and
+/// `agent_scratch_builds` from off to on. A file written at version 1 omits a
+/// scope field at its old default of off, so it reads those fields at the new
+/// default (on) in `config.scopes`, while its recorded preview keeps them
+/// pinned off (`pin_version_1_scope_defaults`): the preview never covered the
+/// new set, so nothing runs until a person inspects again. It is rewritten at
+/// version 2. A build that only knows version 1 refuses a version 2 file
+/// ("newer than this build supports") rather than misread it.
+const VERSION: u32 = 2;
+/// The oldest policy version this build still reads (and migrates).
+const OLDEST_READABLE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 1024 * 1024;
 /// Pauses before asking a shed check again within one run.
 #[cfg(not(test))]
@@ -57,10 +67,15 @@ pub struct CleanerConfig {
     pub retention_days: u32,
     pub max_run_bytes: u64,
     pub max_targets: u32,
-    /// Behaviour that makes the cleaner delete more. Every scope is off by
-    /// default, and no run uses a scope until a person has previewed the
-    /// current set in the app (`Saved::previewed_scopes`). Omitted from the
-    /// saved state while all off, so an older build can still read the file.
+    /// Behaviour that makes the cleaner delete more. `worktree_caches` and
+    /// `agent_scratch_builds` are on by default (owner decision, policy
+    /// version 2); `per_tree_vetoes` and `prune_worktrees` are off. On or
+    /// off, no run uses a scope until a person has previewed the exact current
+    /// set in the app (`Saved::previewed_scopes`). Omitted from the saved
+    /// state while at the defaults. A file written at version 1 reads its
+    /// omitted scope fields at the new defaults (on), with its recorded preview
+    /// pinned off so they need a fresh inspect, and a version 1 build refuses a
+    /// version 2 file outright.
     #[serde(default, skip_serializing_if = "ReclaimScopes::is_default")]
     pub scopes: ReclaimScopes,
     /// How many linked worktrees may hold a cloned build cache. Read by
@@ -86,8 +101,9 @@ pub struct ReclaimScopes {
     /// build caches worktree creation clones into them (`target`, `.turbo`)
     /// when no process works in the worktree, its tree is clean, no task lease
     /// names its branch, nothing in the cache is open, and nothing in it was
-    /// modified for `worktree_idle_days`. Budgeted by clone-private bytes.
-    #[serde(default)]
+    /// modified for `worktree_idle_days`. Budgeted by clone-private bytes. On
+    /// by default; always written, so an explicit off reads back off.
+    #[serde(default = "default_true")]
     pub worktree_caches: bool,
     /// Judge the uncommitted-work veto per tree: a repository's output is
     /// refused only for uncommitted work in the project directory that
@@ -113,12 +129,13 @@ pub struct ReclaimScopes {
     /// itself and every other file in it stay. Temp directories nobody can
     /// account for are listed, never removed. Its approval is the preview of
     /// the current set, roots and exclusions, and lapses 30 days after it.
-    /// Turning it on writes fields a build from before it refuses to read.
+    /// On by default, but only the preview of the current set approves a run,
+    /// and that approval lapses after 30 days.
     ///
-    /// Both agent fields are left out of the saved state at their defaults, so
-    /// a build from before this scope existed (whose reader refuses unknown
-    /// fields) still reads the file until a person turns the scope on.
-    #[serde(default, skip_serializing_if = "is_false")]
+    /// Both agent fields are left out of the saved state at their defaults
+    /// (on, 7 days), so an explicit off is written and reads back off. A
+    /// build from before this scope existed refuses the file by its version.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub agent_scratch_builds: bool,
     /// Retention for `agent_scratch_builds`. 7 to 3650, like the other scopes.
     #[serde(
@@ -148,8 +165,11 @@ fn default_agent_scratch_days() -> u32 {
 fn is_default_agent_days(days: &u32) -> bool {
     *days == default_agent_scratch_days()
 }
-fn is_false(value: &bool) -> bool {
-    !*value
+fn default_true() -> bool {
+    true
+}
+fn is_true(value: &bool) -> bool {
+    *value
 }
 /// How long a preview keeps the agent scratch scope approved. The scope reaches
 /// outside the repository roots, so its approval is not open-ended.
@@ -157,16 +177,26 @@ const AGENT_PREVIEW_VALID_SECS: u64 = 30 * 86400;
 impl Default for ReclaimScopes {
     fn default() -> Self {
         Self {
-            worktree_caches: false,
+            worktree_caches: true,
             per_tree_vetoes: false,
             prune_worktrees: false,
             worktree_idle_days: default_worktree_idle_days(),
-            agent_scratch_builds: false,
+            agent_scratch_builds: true,
             agent_scratch_days: default_agent_scratch_days(),
         }
     }
 }
 impl ReclaimScopes {
+    /// Every scope off, at the default retention. What a run uses when no
+    /// preview covers the saved set, and what a version 1 file's omitted
+    /// scope fields mean. Not `default()`: that is what a new install saves.
+    pub(crate) fn none() -> Self {
+        Self {
+            worktree_caches: false,
+            agent_scratch_builds: false,
+            ..Self::default()
+        }
+    }
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
@@ -205,7 +235,7 @@ impl ReclaimScopes {
             ReclaimScopes {
                 worktree_idle_days: self.worktree_idle_days,
                 agent_scratch_days: self.agent_scratch_days,
-                ..ReclaimScopes::default()
+                ..ReclaimScopes::none()
             }
         }
     }
@@ -906,46 +936,7 @@ impl Cleaner {
             Ok(_) => {}
         }
         tree::no_symlinks(&path)?;
-        let mut bytes = vec![];
-        File::open(path)
-            .map_err(|e| e.to_string())?
-            .take(MAX_STATE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > MAX_STATE_BYTES {
-            return Err("Cleaner state exceeded its budget".into());
-        }
-        let value: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-        if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
-            let Some(version) = raw_version.as_u64() else {
-                return Err("Unsupported cleaner policy version (non-integer version)".into());
-            };
-            if version > u64::from(VERSION) {
-                return Err(format!(
-                    "Cleaner state uses schema version {version}, which is newer than this build supports ({VERSION}). Update Waylode before running storage hygiene."
-                )
-                .into());
-            }
-            if version != u64::from(VERSION) {
-                return Err(format!(
-                    "Unsupported cleaner policy version {version} (expected {VERSION})"
-                )
-                .into());
-            }
-        }
-        let saved: Saved =
-            serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
-        saved.config.validate()?;
-        if saved.history.len() > 20
-            || saved
-                .history
-                .iter()
-                .any(|r| r.items.len() > MAX_RUN_ITEMS || r.issues.len() > MAX_RUN_ISSUES)
-        {
-            return Err("Cleaner history exceeds its bounds".into());
-        }
-        Ok(saved)
+        parse_saved(&read_bounded(&path)?)
     }
     fn update<T>(
         &self,
@@ -2338,6 +2329,159 @@ impl AgentPass<'_> {
     }
 }
 
+/// Reads `path` (already checked to be a regular file) up to the state budget.
+fn read_bounded(path: &Path) -> Result<Vec<u8>, CommandError> {
+    let mut bytes = vec![];
+    File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err("Cleaner state exceeded its budget".into());
+    }
+    Ok(bytes)
+}
+
+/// Decodes and validates saved cleaner state: the version gate, the version 1
+/// migration, deserialization, `validate` and the history bounds. The one
+/// check both `Cleaner::read` and the legacy-profile adoption apply.
+fn parse_saved(bytes: &[u8]) -> Result<Saved, CommandError> {
+    let mut value: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
+    let mut older_version = false;
+    if let Some(raw_version) = value.get("config").and_then(|c| c.get("version")) {
+        let Some(version) = raw_version.as_u64() else {
+            return Err("Unsupported cleaner policy version (non-integer version)".into());
+        };
+        if version > u64::from(VERSION) {
+            return Err(format!(
+                "Cleaner state uses schema version {version}, which is newer than this build supports ({VERSION}). Update Waylode before running storage hygiene."
+            )
+            .into());
+        }
+        if version < OLDEST_READABLE_VERSION {
+            return Err(format!(
+                "Unsupported cleaner policy version {version} (expected {VERSION})"
+            )
+            .into());
+        }
+        older_version = version < u64::from(VERSION);
+    }
+    if older_version {
+        pin_version_1_scope_defaults(&mut value);
+    }
+    let mut saved: Saved =
+        serde_json::from_value(value).map_err(|e| format!("Cleaner state is invalid: {e}"))?;
+    if older_version {
+        saved.config.version = VERSION;
+    }
+    saved.config.validate()?;
+    if saved.history.len() > 20
+        || saved
+            .history
+            .iter()
+            .any(|r| r.items.len() > MAX_RUN_ITEMS || r.issues.len() > MAX_RUN_ISSUES)
+    {
+        return Err("Cleaner history exceeds its bounds".into());
+    }
+    Ok(saved)
+}
+
+/// Adopts the pre-rename GitPulse cleaner policy into the Waylode profile once.
+///
+/// `migrate_profile_dir` copies the legacy profile only when the Waylode one
+/// does not exist yet, so a machine whose Waylode directory predated the
+/// rename kept its policy in `GitPulse/hygiene/state.json`. When
+/// `target_dir/state.json` is absent and `legacy_dir/state.json` exists and
+/// passes the same checks `Cleaner::read` applies, its bytes are copied
+/// (never moved: an older build may still read the legacy file), atomically,
+/// under the `state.lock` that `update` takes. An existing target file is
+/// never overwritten; an invalid or too-new legacy file is left alone and the
+/// cleaner starts with defaults. One file, no recursion.
+fn adopt_legacy_policy(legacy_dir: &Path, target_dir: &Path) -> Result<bool, CommandError> {
+    let legacy = legacy_dir.join("state.json");
+    let target = target_dir.join("state.json");
+    match fs::symlink_metadata(&legacy) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.to_string().into()),
+        Ok(m) if !m.is_file() || m.len() > MAX_STATE_BYTES => {
+            return Err("Legacy cleaner state is not a bounded regular file".into());
+        }
+        Ok(_) => {}
+    }
+    // The same ancestor check `Cleaner::read` makes: a symlinked legacy
+    // directory is not the profile it claims to be.
+    tree::no_symlinks(&legacy)?;
+    let cleaner = Cleaner::new(target_dir.to_path_buf());
+    let _lock = cleaner.lock("state.lock")?;
+    // Checked under the lock: another process may have adopted or saved first.
+    if fs::symlink_metadata(&target).is_ok() {
+        return Ok(false);
+    }
+    let bytes = read_bounded(&legacy)?;
+    parse_saved(&bytes)?;
+    devmap_query::write_atomic(&target, &bytes).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Runs `adopt_legacy_policy` for the real profile, unless the tool-config
+/// override names a custom profile (the rule `migrate_profile_dir` follows),
+/// so tests and custom profiles never touch the real home.
+fn adopt_legacy_policy_for_profile(target_dir: &Path) {
+    if crate::env_compat::var_os_compat(
+        crate::tool_config::TOOL_CONFIG_ENV,
+        crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+    )
+    .is_some()
+    {
+        return;
+    }
+    let Some(legacy) = crate::tool_config::legacy_config_dir().map(|d| d.join("hygiene")) else {
+        return;
+    };
+    if legacy == target_dir {
+        return;
+    }
+    match adopt_legacy_policy(&legacy, target_dir) {
+        Ok(true) => log::info!(
+            target: "setup",
+            "adopted cleaner policy from {}",
+            legacy.join("state.json").display()
+        ),
+        Ok(false) => {}
+        Err(error) => log::warn!(
+            target: "setup",
+            "did not adopt cleaner policy from {}: {}",
+            legacy.join("state.json").display(),
+            error.message()
+        ),
+    }
+}
+
+/// Reads a version 1 file's omitted fields in its recorded preview as they
+/// meant then: off. Version 1 left a field out of `previewed_scopes` at its
+/// default, which was off; version 2's default is on, so without this an
+/// all-off set a person previewed would read as the on set and approve it
+/// unseen. Only the preview is pinned. `config.scopes` takes the new defaults
+/// for omitted fields (owner decision), so an existing install shows both
+/// scopes ticked, yet its preview no longer equals the set and
+/// `ReclaimScopes::effective` approves nothing until a person inspects again.
+fn pin_version_1_scope_defaults(value: &mut serde_json::Value) {
+    const OFF_BEFORE_VERSION_2: [&str; 2] = ["worktree_caches", "agent_scratch_builds"];
+    let Some(previewed) = value
+        .get_mut("previewed_scopes")
+        .and_then(|p| p.as_object_mut())
+    else {
+        return;
+    };
+    for field in OFF_BEFORE_VERSION_2 {
+        previewed
+            .entry(field)
+            .or_insert(serde_json::Value::Bool(false));
+    }
+}
+
 /// The scope set an inspection previews: the enabled set, when at least one
 /// scope is on and every enabled scope's pass ran to the end; otherwise none.
 fn previewed_by(inventory: &CleanerInventory, scopes: ReclaimScopes) -> Option<ReclaimScopes> {
@@ -2507,7 +2651,10 @@ pub fn service() -> Result<&'static Arc<Cleaner>, CommandError> {
     if !dir.is_absolute() {
         return Err("Application config path is not absolute".into());
     }
-    Ok(SERVICE.get_or_init(|| Arc::new(Cleaner::new(dir))))
+    Ok(SERVICE.get_or_init(|| {
+        adopt_legacy_policy_for_profile(&dir);
+        Arc::new(Cleaner::new(dir))
+    }))
 }
 
 /// Set while a due scheduled run is being held back, so the wait is logged once.
@@ -2609,7 +2756,7 @@ mod schema_version_tests {
         let state_path = dir.path().join("state.json");
         std::fs::write(
             &state_path,
-            r#"{"config":{"version":2,"future_setting":true},"history":[],"future_top_level":1}"#,
+            r#"{"config":{"version":3,"future_setting":true},"history":[],"future_top_level":1}"#,
         )
         .unwrap();
         let cleaner = Cleaner::new(dir.path().to_path_buf());
@@ -2618,7 +2765,7 @@ mod schema_version_tests {
             .expect_err("future hygiene state version must fail closed");
         let msg = err.into_message();
         assert!(
-            msg.contains("schema version 2") && msg.contains("newer than this build supports"),
+            msg.contains("schema version 3") && msg.contains("newer than this build supports"),
             "expected version mismatch error before deny_unknown_fields, got: {msg}"
         );
     }

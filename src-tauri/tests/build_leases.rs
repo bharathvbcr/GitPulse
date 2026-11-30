@@ -555,12 +555,25 @@ fn the_build_runs_with_its_slot_marked_and_its_jobs_split() {
     world.release();
     world.finish();
 
+    // incremental_off defaults to true (owner decision): an absent key turns
+    // incremental compilation off, and only an explicit false keeps it on.
     let mut world = World::new(r#"{"slots":2}"#);
     world.start("a");
     wait_for("the build to start", || !world.started().is_empty());
     assert!(
+        world.lines()[0].contains("inc=0"),
+        "incremental is off by default: {}",
+        world.lines()[0]
+    );
+    world.release();
+    world.finish();
+
+    let mut world = World::new(r#"{"slots":2,"incremental_off":false}"#);
+    world.start("a");
+    wait_for("the build to start", || !world.started().is_empty());
+    assert!(
         world.lines()[0].ends_with("inc="),
-        "incremental stays on unless asked: {}",
+        "an explicit false keeps incremental on: {}",
         world.lines()[0]
     );
     world.release();
