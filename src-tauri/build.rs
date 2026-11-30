@@ -3,9 +3,48 @@
 mod app_commands;
 
 fn main() {
+    emit_engine_label();
     embed_test_manifest();
     compile_apple_intelligence();
     build_tauri();
+}
+
+/// Derives `leak_scan::ENGINE` from the vendored tree, so the label cannot be
+/// a hand copy that drifts when `scripts/vendor-crates.mjs` moves the commit.
+///
+/// The version comes from `vendored/dc-redact/Cargo.toml` and the commit from
+/// the dc-redact entry of `vendored/VENDOR.json`. It runs in every build,
+/// headless included, because the headless binaries scan too. A tree this
+/// cannot read fails the build: an engine label that quietly said "unknown"
+/// would be a report naming no rules.
+fn emit_engine_label() {
+    println!("cargo:rerun-if-changed=vendored/VENDOR.json");
+    println!("cargo:rerun-if-changed=vendored/dc-redact/Cargo.toml");
+    let manifest = std::fs::read_to_string("vendored/dc-redact/Cargo.toml")
+        .unwrap_or_else(|error| panic!("cannot read vendored/dc-redact/Cargo.toml: {error}"));
+    let version = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("version = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or_else(|| panic!("vendored/dc-redact/Cargo.toml has no `version = \"...\"` line"));
+    let vendor = std::fs::read_to_string("vendored/VENDOR.json")
+        .unwrap_or_else(|error| panic!("cannot read vendored/VENDOR.json: {error}"));
+    let entry = vendor
+        .split_once("\"name\": \"dc-redact\"")
+        .unwrap_or_else(|| panic!("vendored/VENDOR.json has no dc-redact entry"))
+        .1;
+    let commit = entry
+        .split_once("\"commit\": \"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(commit, _)| commit)
+        .unwrap_or_else(|| panic!("vendored/VENDOR.json's dc-redact entry has no commit"));
+    if commit.len() < 8 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!("vendored/VENDOR.json's dc-redact commit {commit:?} is not a commit hash");
+    }
+    println!(
+        "cargo:rustc-env=WAYLODE_DC_REDACT_ENGINE=dc-redact {version} (devcouncil@{})",
+        &commit[..8]
+    );
 }
 
 /// Tauri codegen is the desktop shell's, so a headless build (`--no-default-features`,

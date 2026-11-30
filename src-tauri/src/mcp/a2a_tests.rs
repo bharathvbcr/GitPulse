@@ -1951,6 +1951,47 @@ fn a_non_acking_wait_resumes_past_a_pending_human_envelope_with_the_returned_cur
     assert_eq!(plain["messages"].as_array().unwrap().len(), 1, "{plain}");
 }
 
+/// An acknowledging read claims exactly what it returned: with one bus row and one person's
+/// envelope pending, two `limit: 1` reads return both, and the envelope cut from the first page is
+/// not consumed by it.
+#[test]
+fn two_acking_reads_of_limit_one_return_both_a_bus_row_and_a_persons_envelope() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaa03";
+    register_inbox_peer(&repo, sid, "ack-exact");
+    send_to_role(&repo, "ack-exact", "from a peer");
+    Mailbox::at_default()
+        .expect("mailbox")
+        .deposit(
+            sid,
+            "human-ack-exact-1",
+            "from the person",
+            SystemTime::now(),
+        )
+        .expect("deposit human envelope");
+
+    let read = || {
+        handle_tool_call(
+            "waylode_agent_inbox",
+            &json!({ "repo_path": repo, "for_peer": "ack-exact", "limit": 1, "ack": true }),
+        )
+        .expect("inbox read")
+    };
+    let first = read();
+    let second = read();
+    let mut bodies: Vec<String> = [&first, &second]
+        .iter()
+        .flat_map(|page| page["messages"].as_array().unwrap().iter())
+        .map(|m| m["body"].as_str().unwrap().to_string())
+        .collect();
+    bodies.sort();
+    assert_eq!(
+        bodies,
+        ["from a peer", "from the person"],
+        "first: {first}\nsecond: {second}"
+    );
+}
+
 #[test]
 fn paging_an_inbox_by_next_since_seq_returns_every_bus_row_when_the_page_is_cut() {
     let (_dir, repo) = trusted_git_repo();
@@ -3366,4 +3407,97 @@ fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
     assert_eq!(outcome.delivery_outcome, "no_desktop_on_host");
     #[cfg(feature = "gui")]
     assert_eq!(outcome.delivery_outcome, "owner_offline_queued");
+}
+
+/// A worktree listing that failed is "could not look", not "no peers": the peers answer is not
+/// `ok` and says why.
+#[test]
+fn a_peer_listing_whose_worktree_listing_failed_is_not_ok_and_says_why() {
+    let (_dir, repo) = trusted_git_repo();
+    let _failing = crate::engine::agent_bus::override_peer_worktree_listing(Box::new(|_| {
+        Err(crate::ipc_error::CommandError::plain(
+            "git worktree list: shed under load",
+        ))
+    }));
+    let peers = handle_tool_call("waylode_agent_peers", &json!({ "repo_path": repo }))
+        .expect("the listing still answers with what it could see");
+    assert_eq!(peers["ok"], false, "{peers}");
+    assert_eq!(peers["worktrees_ok"], false, "{peers}");
+    assert_eq!(peers["worktrees_source"], "metadata", "{peers}");
+    assert!(
+        peers["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("shed under load")),
+        "{peers}"
+    );
+    // A scan gap is named apart from `error`, which carries only the failed listing.
+    assert!(peers.get("scan_error").is_some(), "{peers}");
+    assert!(
+        !peers["error"]
+            .as_str()
+            .unwrap()
+            .contains("live-session scan"),
+        "{peers}"
+    );
+
+    // With the listing answering, the peers answer is `ok` and carries no `error`, whatever the
+    // scan saw.
+    drop(_failing);
+    let healthy =
+        handle_tool_call("waylode_agent_peers", &json!({ "repo_path": repo })).expect("peers");
+    assert_eq!(healthy["ok"], true, "{healthy}");
+    assert_eq!(healthy["worktrees_source"], "git", "{healthy}");
+    assert!(healthy["error"].is_null(), "{healthy}");
+}
+
+/// A wait on an idle bus resolves its reader once: its polls read the bus file and the mailbox,
+/// never rescan processes and list worktrees on every wake.
+#[test]
+fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "66666666-6666-4666-8666-666666666666";
+    handle_tool_call(
+        "waylode_agent_register",
+        &json!({
+            "repo_path": repo,
+            "provider": "claude",
+            "surface": "terminal",
+            "provider_session_id": sid,
+            "role": "idle-waiter",
+            "pid": std::process::id(),
+        }),
+    )
+    .expect("register");
+    let before = crate::engine::agent_bus::peer_listings_started();
+    let started = Instant::now();
+    let waited = handle_agent_wait_with_counter(
+        AgentWaitArgs {
+            repo_path: repo.clone(),
+            for_peer: "idle-waiter".into(),
+            provider_session_id: Some(sid.into()),
+            since_seq: None,
+            since_mailbox_ms: None,
+            thread_key: None,
+            include_broadcasts: None,
+            timeout_ms: Some(2_000),
+            ack: Some(false),
+            kinds: None,
+            from_peer: Some("someone-else".into()),
+            reply_to: None,
+            limit: Some(10),
+        },
+        &AtomicUsize::new(0),
+        60_000,
+    )
+    .expect("wait");
+    assert_eq!(waited["timed_out"], true, "{waited}");
+    assert!(
+        started.elapsed() >= Duration::from_millis(1_500),
+        "the wait ran long enough to poll several times: {waited}"
+    );
+    let listings = crate::engine::agent_bus::peer_listings_started() - before;
+    assert!(
+        listings <= 1,
+        "an idle 2 s wait started {listings} worktree listings"
+    );
 }

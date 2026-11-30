@@ -674,8 +674,9 @@ pub(crate) fn default_hide_reason(peer: &ReconciledPeer, now_ms: u64) -> Option<
 pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
-    let mut peers =
-        agent_bus::list_reconciled_peers(&a.repo_path).map_err(CommandError::into_message)?;
+    let listing = agent_bus::list_reconciled_peers_reporting(&a.repo_path)
+        .map_err(CommandError::into_message)?;
+    let mut peers = listing.peers;
     // Counted before any filter, so an empty answer can say what the filters hid.
     let known = peers.clone();
     let include_exited = a.include_exited.unwrap_or(false);
@@ -721,11 +722,27 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
             )));
         }
     }
+    // A listing that could not ask git for the worktrees is a best effort, so it is not `ok`: a
+    // peer in a worktree the fallback could not see is missing, not absent. A scan that could not
+    // observe a kind leaves `ok` alone (it would be false on every platform where a kind cannot be
+    // scanned) and is reported per peer as `liveness: "unknown"`, never `"exited"`. It is named in
+    // `scan_error`, not `error`: a non-empty `error` marks the whole answer incomplete.
+    let error = listing.worktrees_error.as_ref().map(|e| {
+        format!(
+            "the worktree listing failed ({e}); worktrees came from {}",
+            listing.worktrees_source
+        )
+    });
     Ok(json!({
-        "ok": true,
+        "ok": listing.worktrees_ok,
         "repo_path": a.repo_path,
         "total": peers.len(),
         "peers": peers,
+        "worktrees_ok": listing.worktrees_ok,
+        "worktrees_source": listing.worktrees_source,
+        "scan_ok": listing.scan_ok,
+        "scan_error": listing.scan_error,
+        "error": error,
         "discovery": discovery,
     }))
 }
@@ -1803,21 +1820,22 @@ struct DedupedInboxResult {
     ack_error: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_deduped_peer_inbox(
+/// Who an inbox read is for, resolved from one peer listing: every spelling of the reader, its
+/// canonical peer id and mailbox session, and every spelling of a `from_peer` filter. A wait
+/// resolves it once, then polls only the bus file and the mailbox.
+struct InboxReader {
+    aliases: BTreeSet<String>,
+    canonical_reader: String,
+    session_id: Option<String>,
+    from_aliases: Option<BTreeSet<String>>,
+}
+
+fn resolve_inbox_reader(
     repo_path: &str,
     for_peer: &str,
     explicit_session_id: Option<&str>,
-    since_seq: u64,
-    since_mailbox_ms: Option<u64>,
-    thread_key: Option<&str>,
-    include_broadcasts: bool,
-    kinds_filter: Option<&[String]>,
     from_peer_filter: Option<&str>,
-    reply_to_filter: Option<&str>,
-    ack: bool,
-    limit: usize,
-) -> Result<(DedupedInboxResult, Option<String>), String> {
+) -> Result<InboxReader, String> {
     let clean_peer = for_peer.trim();
     if clean_peer.is_empty() {
         return Err("for_peer must not be empty".into());
@@ -1831,11 +1849,11 @@ fn collect_deduped_peer_inbox(
         .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
         .map(|s| s.to_ascii_lowercase());
 
+    let reconciled = agent_bus::list_reconciled_peers(repo_path)
+        .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
     {
-        let reconciled = agent_bus::list_reconciled_peers(repo_path)
-            .map_err(|e| format!("peer_list_failed: {}", e.into_message()))?;
         let mut matching: Vec<_> = reconciled
-            .into_iter()
+            .iter()
             .filter(|p| {
                 p.record.peer_id == clean_peer
                     || p.record.role.as_deref() == Some(clean_peer)
@@ -1885,6 +1903,59 @@ fn collect_deduped_peer_inbox(
         aliases.insert(sid.clone());
     }
 
+    let from_aliases = from_peer_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|fp_raw| {
+            let mut from_aliases = BTreeSet::new();
+            from_aliases.insert(fp_raw.to_string());
+            for p in &reconciled {
+                if p.record.peer_id == fp_raw
+                    || p.record.role.as_deref() == Some(fp_raw)
+                    || p.record
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(fp_raw))
+                {
+                    from_aliases.insert(p.record.peer_id.clone());
+                    if let Some(ref r) = p.record.role {
+                        from_aliases.insert(r.clone());
+                    }
+                    if let Some(ref s) = p.record.provider_session_id {
+                        from_aliases.insert(s.clone());
+                    }
+                }
+            }
+            from_aliases
+        });
+
+    Ok(InboxReader {
+        aliases,
+        canonical_reader,
+        session_id: resolved_session_id,
+        from_aliases,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_deduped_peer_inbox(
+    repo_path: &str,
+    reader: &InboxReader,
+    since_seq: u64,
+    since_mailbox_ms: Option<u64>,
+    thread_key: Option<&str>,
+    include_broadcasts: bool,
+    kinds_filter: Option<&[String]>,
+    reply_to_filter: Option<&str>,
+    ack: bool,
+    limit: usize,
+) -> Result<DedupedInboxResult, String> {
+    let InboxReader {
+        aliases,
+        canonical_reader,
+        session_id: resolved_session_id,
+        from_aliases,
+    } = reader;
     let alias_vec: Vec<String> = aliases.iter().cloned().collect();
     let bus_page = agent_bus::read_messages_for_peer(
         repo_path,
@@ -2130,28 +2201,7 @@ fn collect_deduped_peer_inbox(
             combined.retain(|m| wanted.iter().any(|k| m.kind.eq_ignore_ascii_case(k)));
         }
     }
-    if let Some(fp_raw) = from_peer_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut from_aliases = BTreeSet::new();
-        from_aliases.insert(fp_raw.to_string());
-        if let Ok(all_peers) = agent_bus::list_reconciled_peers(repo_path) {
-            for p in all_peers {
-                if p.record.peer_id == fp_raw
-                    || p.record.role.as_deref() == Some(fp_raw)
-                    || p.record
-                        .provider_session_id
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(fp_raw))
-                {
-                    from_aliases.insert(p.record.peer_id);
-                    if let Some(ref r) = p.record.role {
-                        from_aliases.insert(r.clone());
-                    }
-                    if let Some(ref s) = p.record.provider_session_id {
-                        from_aliases.insert(s.clone());
-                    }
-                }
-            }
-        }
+    if let Some(from_aliases) = from_aliases {
         combined.retain(|m| {
             from_aliases
                 .iter()
@@ -2232,7 +2282,7 @@ fn collect_deduped_peer_inbox(
     let mut acked_count = 0usize;
     if ack && !combined.is_empty() {
         let returned_ids: Vec<String> = combined.iter().filter_map(|m| m.msg_id.clone()).collect();
-        let bus_acked = match agent_bus::ack_messages(repo_path, &canonical_reader, &returned_ids) {
+        let bus_acked = match agent_bus::ack_messages(repo_path, canonical_reader, &returned_ids) {
             Ok(n) => n,
             Err(e) => {
                 ack_errors.push(format!("bus ack: {}", e.into_message()));
@@ -2269,20 +2319,17 @@ fn collect_deduped_peer_inbox(
         acked_count = bus_acked.max(mb_only_acked);
     }
 
-    Ok((
-        DedupedInboxResult {
-            messages: combined,
-            latest_seq: bus_page.latest_seq,
-            next_since_seq,
-            mailbox_cursor_ms,
-            dropped_before_seq: bus_page.dropped_before_seq,
-            pinned_below_dropped_before_seq,
-            has_more,
-            acked_count,
-            ack_error: (!ack_errors.is_empty()).then(|| ack_errors.join("; ")),
-        },
-        resolved_session_id,
-    ))
+    Ok(DedupedInboxResult {
+        messages: combined,
+        latest_seq: bus_page.latest_seq,
+        next_since_seq,
+        mailbox_cursor_ms,
+        dropped_before_seq: bus_page.dropped_before_seq,
+        pinned_below_dropped_before_seq,
+        has_more,
+        acked_count,
+        ack_error: (!ack_errors.is_empty()).then(|| ack_errors.join("; ")),
+    })
 }
 
 /// Bus kind of the notice a sender gets when a message it sent expired unread.
@@ -2448,15 +2495,19 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
     // for_peer, so a default acknowledgement would let one agent consume another's messages.
     let ack = a.ack.unwrap_or(false);
     let limit = a.limit.map(|l| l as usize).unwrap_or(50);
-    let (res, _) = collect_deduped_peer_inbox(
+    let reader = resolve_inbox_reader(
         &a.repo_path,
         &a.for_peer,
         a.provider_session_id.as_deref(),
+        None,
+    )?;
+    let res = collect_deduped_peer_inbox(
+        &a.repo_path,
+        &reader,
         a.since_seq.unwrap_or(0),
         a.since_mailbox_ms,
         a.thread_key.as_deref(),
         a.include_broadcasts.unwrap_or(false),
-        None,
         None,
         None,
         ack,
@@ -2483,15 +2534,19 @@ pub(crate) fn handle_agent_peek(a: super::AgentPeekArgs) -> Result<Value, String
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     let limit = a.limit.map(|l| l as usize).unwrap_or(50);
-    let (res, _) = collect_deduped_peer_inbox(
+    let reader = resolve_inbox_reader(
         &a.repo_path,
         &a.for_peer,
         a.provider_session_id.as_deref(),
+        None,
+    )?;
+    let res = collect_deduped_peer_inbox(
+        &a.repo_path,
+        &reader,
         a.since_seq.unwrap_or(0),
         a.since_mailbox_ms,
         a.thread_key.as_deref(),
         a.include_broadcasts.unwrap_or(false),
-        None,
         None,
         None,
         false,
@@ -2716,20 +2771,29 @@ pub(crate) fn handle_agent_wait_with_counter(
     let started = Instant::now();
     settle_expired_delivery_notices(&a.repo_path);
 
-    let (mut latest_res, resolved_sid) = collect_deduped_peer_inbox(
+    // The reader is resolved once: every poll below reads only the bus file and the mailbox, so
+    // an idle wait does not rescan processes and list worktrees on every wake.
+    let reader = resolve_inbox_reader(
         &a.repo_path,
         &a.for_peer,
         a.provider_session_id.as_deref(),
-        since_seq,
-        since_mailbox_ms,
-        a.thread_key.as_deref(),
-        include_broadcasts,
-        a.kinds.as_deref(),
         a.from_peer.as_deref(),
-        a.reply_to.as_deref(),
-        ack,
-        limit,
     )?;
+    let poll = || {
+        collect_deduped_peer_inbox(
+            &a.repo_path,
+            &reader,
+            since_seq,
+            since_mailbox_ms,
+            a.thread_key.as_deref(),
+            include_broadcasts,
+            a.kinds.as_deref(),
+            a.reply_to.as_deref(),
+            ack,
+            limit,
+        )
+    };
+    let mut latest_res = poll()?;
     if !latest_res.messages.is_empty() || effective_timeout_ms == 0 {
         let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         return Ok(wait_response(
@@ -2744,7 +2808,7 @@ pub(crate) fn handle_agent_wait_with_counter(
 
     let messages_path =
         agent_bus::lanes_messages_path(&a.repo_path, true).map_err(CommandError::into_message)?;
-    let mailbox_session_dir = resolved_sid.as_deref().and_then(|sid| {
+    let mailbox_session_dir = reader.session_id.as_deref().and_then(|sid| {
         Mailbox::at_default()
             .ok()
             .and_then(|mb| mb.session_path(sid).ok())
@@ -2782,20 +2846,7 @@ pub(crate) fn handle_agent_wait_with_counter(
 
     // Re-check immediately after arming the watcher so a write between the
     // initial check and `w.watch(...)` cannot be missed.
-    let (after_arm, _) = collect_deduped_peer_inbox(
-        &a.repo_path,
-        &a.for_peer,
-        a.provider_session_id.as_deref(),
-        since_seq,
-        since_mailbox_ms,
-        a.thread_key.as_deref(),
-        include_broadcasts,
-        a.kinds.as_deref(),
-        a.from_peer.as_deref(),
-        a.reply_to.as_deref(),
-        ack,
-        limit,
-    )?;
+    let after_arm = poll()?;
     if !after_arm.messages.is_empty() {
         let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         return Ok(wait_response(
@@ -2871,20 +2922,7 @@ pub(crate) fn handle_agent_wait_with_counter(
         }
 
         settle_expired_delivery_notices(&a.repo_path);
-        let (polled, _) = collect_deduped_peer_inbox(
-            &a.repo_path,
-            &a.for_peer,
-            a.provider_session_id.as_deref(),
-            since_seq,
-            since_mailbox_ms,
-            a.thread_key.as_deref(),
-            include_broadcasts,
-            a.kinds.as_deref(),
-            a.from_peer.as_deref(),
-            a.reply_to.as_deref(),
-            ack,
-            limit,
-        )?;
+        let polled = poll()?;
         if !polled.messages.is_empty() {
             let waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             return Ok(wait_response(
