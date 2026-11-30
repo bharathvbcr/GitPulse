@@ -376,10 +376,10 @@ describe("terminal lifecycle races", () => {
     let owner: ReturnType<typeof fixture>["owner"] | null = null;
     const f = fixture({ spawn: async () => { owner?.startedAt(40, 120); return { id: "native-a", shell: "/bin/sh", cwd: "/repo" }; } });
     owner = f.owner;
-    f.owner.resize(30, 100, "fit");
+    f.owner.resize(30, 100, "observer");
     await f.owner.start(); await flush();
     expect(f.transport.resize).not.toHaveBeenCalled();
-    f.owner.resize(41, 121, "fit"); await flush();
+    f.owner.resize(41, 121, "observer"); await flush();
     expect(f.transport.resize).toHaveBeenCalledTimes(1);
     expect(f.transport.resize).toHaveBeenLastCalledWith("native-a", 41, 121);
     f.owner.dispose(); await flush();
@@ -390,7 +390,7 @@ describe("terminal lifecycle races", () => {
     const f = fixture({ spawn: () => { owner?.startedAt(40, 120); return pending.promise; } });
     owner = f.owner;
     const started = f.owner.start(); await flush();
-    f.owner.resize(50, 130, "fit");
+    f.owner.resize(50, 130, "observer");
     pending.resolve({ id: "native-a", shell: "/bin/sh", cwd: "/repo" });
     await started; await flush();
     expect(f.transport.resize).toHaveBeenCalledTimes(1);

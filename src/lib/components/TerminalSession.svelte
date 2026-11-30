@@ -2208,8 +2208,9 @@
     // The view's own scroll can be a smooth one still under way, so its position is not read as the answer: a
     // match outside the rows shown before the find is a scroll that is coming.
     const matchRow = found ? term?.getSelectionPosition()?.start.y : undefined;
-    const offscreen = matchRow !== undefined && viewportBefore !== undefined && term !== undefined
-      && (matchRow < viewportBefore || matchRow >= viewportBefore + term.rows);
+    const rowsShown = term?.rows ?? 0;
+    const offscreen = matchRow !== undefined && viewportBefore !== undefined
+      && (matchRow < viewportBefore || matchRow >= viewportBefore + rowsShown);
     if (cleared || offscreen || term?.buffer.active.viewportY !== viewportBefore) revealPin.gesture();
     else resumePin();
   }
