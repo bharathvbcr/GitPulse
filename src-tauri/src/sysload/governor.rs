@@ -257,6 +257,9 @@ pub enum Reason {
     SwitchedOff,
     /// A platform (or process) the governor does not govern.
     NotGoverned,
+    /// Too many live agent sessions for a new launch
+    /// (`host_load_sessions`), whatever the memory pressure reads.
+    SessionCap,
 }
 
 impl Reason {
@@ -737,6 +740,7 @@ pub struct Governor {
     refusing_since: Option<Instant>,
     noticed: bool,
     override_until: Option<Instant>,
+    session_override: SessionOverride,
 }
 
 impl Default for Governor {
@@ -755,6 +759,7 @@ impl Default for Governor {
             refusing_since: None,
             noticed: false,
             override_until: None,
+            session_override: SessionOverride::default(),
         }
     }
 }
@@ -1026,6 +1031,32 @@ impl Governor {
     /// A person said "Admit anyway": launches pass for [`OVERRIDE_WINDOW`].
     pub fn grant_override(&mut self, now: Instant) {
         self.override_until = Some(now + OVERRIDE_WINDOW);
+    }
+
+    /// A person said "Admit anyway" to a launch the session cap refuses: the
+    /// next launch passes. Not the pressure override: that admits what
+    /// pressure refuses, this admits what the session count refuses.
+    pub fn grant_session_override(&mut self) {
+        self.session_override = SessionOverride::Granted;
+    }
+
+    /// Whether a launch step in `repo` passes the session cap on a person's
+    /// override. The first step takes the override; the later steps of the same
+    /// launch (checkout probe, room, PTY: one launch asks three times) pass for
+    /// [`SESSION_LAUNCH_GRACE`] in the same repository. Another repository, or
+    /// a launch after the grace, finds it spent.
+    pub fn take_session_override(&mut self, repo: &str, now: Instant) -> bool {
+        match &self.session_override {
+            SessionOverride::None => false,
+            SessionOverride::Granted => {
+                self.session_override = SessionOverride::Taken {
+                    repo: repo.to_string(),
+                    until: now + SESSION_LAUNCH_GRACE,
+                };
+                true
+            }
+            SessionOverride::Taken { repo: taken, until } => taken == repo && now < *until,
+        }
     }
 
     fn override_remaining(&self, now: Instant) -> Option<Duration> {
@@ -1393,6 +1424,108 @@ impl Refused {
     }
 }
 
+/// How long after a person's one-launch session override the same repository's
+/// later launch steps still pass: the steps of the launch it admitted.
+pub const SESSION_LAUNCH_GRACE: Duration = Duration::from_secs(60);
+
+/// A person's one-launch override of the session cap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum SessionOverride {
+    #[default]
+    None,
+    Granted,
+    Taken {
+        repo: String,
+        until: Instant,
+    },
+}
+
+/// How many agent sessions are running, or why that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionReading {
+    Count(u32),
+    Unreadable(String),
+}
+
+/// Every live agent session of every kind, from the process scan the insights
+/// sessions facet uses. A scan that could not run is `Unreadable`, never zero.
+#[cfg(not(test))]
+pub fn read_sessions() -> SessionReading {
+    match super::procscan::observe_sessions() {
+        Ok(sessions) => SessionReading::Count(u32::try_from(sessions.len()).unwrap_or(u32::MAX)),
+        Err(why) => SessionReading::Unreadable(why),
+    }
+}
+
+/// Under test the count is not the host's: a developer machine running fifty
+/// agents would refuse every test that asks [`admit`]. The decision itself is
+/// tested over [`admit_with_sessions`] with chosen counts.
+#[cfg(test)]
+pub fn read_sessions() -> SessionReading {
+    SessionReading::Count(0)
+}
+
+/// What the session count says about a launch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionStance {
+    Fine,
+    Warn(String),
+    /// The count could not be read: not refused on count, and said so.
+    Unknown(String),
+    Refuse(String),
+}
+
+fn session_stance(
+    reading: &SessionReading,
+    caps: &crate::tool_config::HostLoadSessions,
+    verdict: &GovernorVerdict,
+) -> SessionStance {
+    let count = match reading {
+        SessionReading::Unreadable(why) => {
+            return SessionStance::Unknown(format!(
+                "the live agent session count could not be read ({why}): not refused on count"
+            ));
+        }
+        SessionReading::Count(count) => *count,
+    };
+    let override_how = "a person can admit one launch with Admit anyway in Health, Host load";
+    let memory_elevated = verdict.tier >= Tier::Elevated
+        && matches!(
+            verdict.binding,
+            Some(
+                Binding::MemoryPressure
+                    | Binding::CompressorThrash
+                    | Binding::CompressorSegments
+                    | Binding::Swap
+            )
+        );
+    if count >= caps.refuse_at {
+        SessionStance::Refuse(format!(
+            "{count} live agent sessions, at the limit of {} for a new launch (host_load_sessions.refuse_at); {override_how}",
+            caps.refuse_at
+        ))
+    } else if count > caps.elevated_refuse_above && memory_elevated {
+        SessionStance::Refuse(format!(
+            "{count} live agent sessions, above {} while memory is under pressure (host_load_sessions.elevated_refuse_above); {override_how}",
+            caps.elevated_refuse_above
+        ))
+    } else if count >= caps.warn_at {
+        SessionStance::Warn(format!(
+            "{count} live agent sessions (warning at {}, new launches refused at {})",
+            caps.warn_at, caps.refuse_at
+        ))
+    } else {
+        SessionStance::Fine
+    }
+}
+
+fn join_warning(first: Option<String>, second: String) -> Option<String> {
+    Some(match first {
+        Some(first) => format!("{first}; {second}"),
+        None => second,
+    })
+}
+
 /// The governor the app's sampler feeds, registered once by `start_app`.
 static APP_GOVERNOR: OnceLock<Arc<Mutex<Governor>>> = OnceLock::new();
 
@@ -1620,13 +1753,36 @@ pub fn grant_override() -> Result<(), String> {
 /// dialog, changes nothing.
 pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, String> {
     let verdict = report().verdict;
-    if verdict.admit {
+    let sessions = if verdict.reason.recorded() {
+        read_sessions()
+    } else {
+        SessionReading::Count(0)
+    };
+    let session_refusal = match session_stance(
+        &sessions,
+        &crate::tool_config::host_load_sessions(),
+        &verdict,
+    ) {
+        SessionStance::Refuse(message) => Some(message),
+        _ => None,
+    };
+    if verdict.admit && session_refusal.is_none() {
         return Ok("Nothing is refusing agent launches right now.".to_string());
     }
+    let mut because = Vec::new();
+    if !verdict.admit {
+        because.push(format!(
+            "{} (launches are admitted for the next {} seconds)",
+            verdict.message,
+            OVERRIDE_WINDOW.as_secs()
+        ));
+    }
+    if let Some(message) = &session_refusal {
+        because.push(format!("{message} (one launch is admitted)"));
+    }
     let question = format!(
-        "Waylode is refusing agent launches because {}.\n\nAdmit launches for the next {} seconds anyway? An agent started now adds to the load the machine is already struggling with.",
-        verdict.message,
-        OVERRIDE_WINDOW.as_secs()
+        "Waylode is refusing agent launches because {}.\n\nAdmit anyway? An agent started now adds to the load the machine is already struggling with.",
+        because.join(", and because ")
     );
     if !confirm(
         "Admit agent launches while the machine is overloaded?",
@@ -1634,11 +1790,19 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
     ) {
         return Err("Not admitted: launches stay refused while the pressure lasts.".to_string());
     }
-    grant_override()?;
-    Ok(format!(
-        "Agent launches are admitted for the next {} seconds.",
-        OVERRIDE_WINDOW.as_secs()
-    ))
+    let mut admitted = Vec::new();
+    if !verdict.admit {
+        grant_override()?;
+        admitted.push(format!(
+            "Agent launches are admitted for the next {} seconds.",
+            OVERRIDE_WINDOW.as_secs()
+        ));
+    }
+    if session_refusal.is_some() {
+        grant_session_override()?;
+        admitted.push("The next agent launch is admitted over the session cap.".to_string());
+    }
+    Ok(admitted.join(" "))
 }
 
 /// Admits or refuses one step of an agent launch in `repo_path`.
@@ -1649,8 +1813,22 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
 /// is not "ungoverned" is recorded in the ledger.
 pub fn admit(site: Site, repo_path: &str) -> Result<Admitted, Refused> {
     let report = report();
-    let decision = admit_on(site, &report);
-    record(site, repo_path, &report, &decision);
+    // A process the governor does not govern, or a switched-off governor, does
+    // not count sessions either.
+    let reading = if report.verdict.reason.recorded() {
+        read_sessions()
+    } else {
+        SessionReading::Count(0)
+    };
+    let decision = admit_with_sessions(
+        site,
+        repo_path,
+        &report,
+        &reading,
+        &crate::tool_config::host_load_sessions(),
+        &mut take_session_override,
+    );
+    record(site, repo_path, &report, &decision, &reading);
     if let Ok(Admitted {
         warning: Some(warning),
         ..
@@ -1683,14 +1861,85 @@ pub fn admit_on(site: Site, report: &GovernorReport) -> Result<Admitted, Refused
     })
 }
 
+/// [`admit_on`] plus the session cap: pressure decides first (an override of
+/// pressure does not lift the cap, and a person's session override is not spent
+/// on a launch pressure refuses), then the live session count. A count that
+/// could not be read admits and says so. Pure over its inputs; `take_override`
+/// is the person's one-launch override for `repo_path`.
+pub fn admit_with_sessions(
+    site: Site,
+    repo_path: &str,
+    report: &GovernorReport,
+    reading: &SessionReading,
+    caps: &crate::tool_config::HostLoadSessions,
+    take_override: &mut dyn FnMut(&str) -> bool,
+) -> Result<Admitted, Refused> {
+    let admitted = admit_on(site, report)?;
+    if !report.verdict.reason.recorded() {
+        return Ok(admitted);
+    }
+    match session_stance(reading, caps, &report.verdict) {
+        SessionStance::Fine => Ok(admitted),
+        SessionStance::Warn(note) | SessionStance::Unknown(note) => Ok(Admitted {
+            warning: join_warning(admitted.warning, note),
+            overridden: admitted.overridden,
+        }),
+        SessionStance::Refuse(message) => {
+            if take_override(repo_path) {
+                Ok(Admitted {
+                    warning: join_warning(
+                        admitted.warning,
+                        format!("admitted over the session cap by a person's one-launch override: {message}"),
+                    ),
+                    overridden: true,
+                })
+            } else {
+                let mut verdict = report.verdict.clone();
+                verdict.admit = false;
+                verdict.reason = Reason::SessionCap;
+                verdict.message = message;
+                Err(Refused { site, verdict })
+            }
+        }
+    }
+}
+
+/// The app governor's [`Governor::take_session_override`]. No governor in this
+/// process means no override.
+fn take_session_override(repo: &str) -> bool {
+    APP_GOVERNOR.get().is_some_and(|governor| {
+        governor
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take_session_override(repo, Instant::now())
+    })
+}
+
+/// A person's "Admit anyway" for the session cap: the next launch passes. Only
+/// [`admit_anyway`], behind a native confirmation, calls this.
+pub fn grant_session_override() -> Result<(), String> {
+    let Some(governor) = APP_GOVERNOR.get() else {
+        return Err("the load governor is not running in this process".to_string());
+    };
+    governor
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .grant_session_override();
+    Ok(())
+}
+
 fn record(
     site: Site,
     repo_path: &str,
     report: &GovernorReport,
     decision: &Result<Admitted, Refused>,
+    sessions: &SessionReading,
 ) {
-    let verdict = &report.verdict;
-    if !verdict.reason.recorded() {
+    let verdict = match decision {
+        Err(refused) => &refused.verdict,
+        Ok(_) => &report.verdict,
+    };
+    if !report.verdict.reason.recorded() {
         return;
     }
     let (action, outcome) = match decision {
@@ -1711,6 +1960,10 @@ fn record(
         "age_ms": verdict.age_ms,
         "message": verdict.message,
         "warnings": verdict.warnings,
+        "sessions": match sessions {
+            SessionReading::Count(count) => serde_json::json!(count),
+            SessionReading::Unreadable(why) => serde_json::json!({ "unreadable": why }),
+        },
     });
     write_ledger(repo_path, action, site.name(), outcome, detail);
 }

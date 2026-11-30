@@ -850,7 +850,7 @@ pub struct HostLoadLeases {
     /// lowers it under load (`sysload::lease::capacity`).
     #[serde(default = "default_lease_slots")]
     pub slots: u32,
-    /// Seconds a build waits before it starts without a slot.
+    /// Seconds a build waits before it may take the single overflow slot.
     #[serde(default = "default_lease_wait_max")]
     pub wait_max_s: u64,
     /// Seconds a build may wait while the governor refuses, before it gives up.
@@ -1013,6 +1013,70 @@ where
     S: serde::Serializer,
 {
     leases.to_stored().serialize(serializer)
+}
+
+/// How many live agent sessions the launch gate tolerates (stored at the top
+/// level as `host_load_sessions`, only where it differs from the default). A
+/// session count is a load signal of its own, read from the process scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLoadSessions {
+    /// A launch is admitted with a warning from this many live sessions.
+    pub warn_at: u32,
+    /// A new launch is refused from this many live sessions.
+    pub refuse_at: u32,
+    /// A new launch is also refused above this many live sessions while memory
+    /// pressure is elevated or worse.
+    pub elevated_refuse_above: u32,
+}
+
+impl Default for HostLoadSessions {
+    fn default() -> Self {
+        Self {
+            warn_at: 36,
+            refuse_at: 48,
+            elevated_refuse_above: 24,
+        }
+    }
+}
+
+impl HostLoadSessions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reads the stored object leniently: a missing or unusable field keeps
+    /// its default, and a warning threshold above the refusal one is lowered to
+    /// it, so a hand-edited file cannot turn the gate off or invert it.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut caps = Self::default();
+        let Some(object) = raw.as_object() else {
+            log::warn!(target: "tool_config", "ignoring a host_load_sessions that is not an object");
+            return caps;
+        };
+        let read = |name: &str, into: &mut u32| match object.get(name) {
+            None => {}
+            Some(value) => match value.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                Some(v) if v > 0 => *into = v,
+                _ => log::warn!(
+                    target: "tool_config",
+                    "ignoring unusable host_load_sessions.{name}, keeping its default"
+                ),
+            },
+        };
+        read("warn_at", &mut caps.warn_at);
+        read("refuse_at", &mut caps.refuse_at);
+        read("elevated_refuse_above", &mut caps.elevated_refuse_above);
+        caps.warn_at = caps.warn_at.min(caps.refuse_at);
+        caps
+    }
+}
+
+fn lenient_sessions<'de, D>(deserializer: D) -> Result<HostLoadSessions, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(HostLoadSessions::from_stored(raw))
 }
 
 /// How an idle session is recognised and what is done about it. Stored as its
@@ -2009,6 +2073,13 @@ pub struct ToolConfig {
         skip_serializing_if = "HostLoadIdle::is_default"
     )]
     pub host_load_idle: HostLoadIdle,
+    /// How many live agent sessions the launch gate tolerates.
+    #[serde(
+        default,
+        deserialize_with = "lenient_sessions",
+        skip_serializing_if = "HostLoadSessions::is_default"
+    )]
+    pub host_load_sessions: HostLoadSessions,
     /// What the pressure-relief supervisor does (`off`, `advise`, `act`). A
     /// sibling key of the host-load block, not a field in it: that block is
     /// mirrored field for field by the frontend.
@@ -2159,6 +2230,7 @@ impl Default for ToolConfig {
             turn_checkpoints: TurnCheckpointSettings::default(),
             host_load_leases: HostLoadLeases::default(),
             host_load_idle: HostLoadIdle::default(),
+            host_load_sessions: HostLoadSessions::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
             manvi_steward: ManviStewardSettings::default(),
@@ -3953,6 +4025,13 @@ pub fn host_load_leases() -> HostLoadLeases {
 /// What GitPulse does about an idle session, or the defaults (advise).
 pub fn host_load_idle() -> HostLoadIdle {
     load().map(|cfg| cfg.host_load_idle).unwrap_or_default()
+}
+
+/// The launch gate's session thresholds, or the defaults. An unreadable file is
+/// the defaults: the gate refuses only at 48 sessions, and a broken config
+/// must not be what quietly turns it off.
+pub fn host_load_sessions() -> HostLoadSessions {
+    load().map(|cfg| cfg.host_load_sessions).unwrap_or_default()
 }
 
 /// What the pressure-relief supervisor does, or the default (act).
