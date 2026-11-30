@@ -359,14 +359,11 @@ fn migrate_for_bundle(
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn resolve_xdg_dir(env_name: &str, fallback_suffix: &str) -> Option<PathBuf> {
-    std::env::var_os(env_name)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(fallback_suffix))
-        })
+    crate::env_compat::xdg_base(
+        std::env::var_os(env_name),
+        std::env::var_os("HOME"),
+        fallback_suffix,
+    )
 }
 
 fn log_outcome(outcome: io::Result<Outcome>, target: &str) {
@@ -443,6 +440,7 @@ pub fn run(own_identifier: Option<&str>, shipped_identifier: &str) {
 /// and Linux, debug builds (`cargo run` / `tauri dev`) also skip inheriting
 /// production WebView data; release builds resolve directly from
 /// `config_identifier`.
+#[cfg(feature = "gui")]
 pub fn run_pre_webview(config_identifier: &str) {
     #[cfg(target_os = "macos")]
     let own = {

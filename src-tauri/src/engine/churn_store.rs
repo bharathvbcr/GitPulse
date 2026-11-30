@@ -742,17 +742,14 @@ fn fingerprint(repo: &Path, private: &Path, common: &Path, probe: &Probe) -> Opt
 /// The attributes file outside the repository git reads: `core.attributesFile`
 /// when set, else the XDG default.
 fn global_attributes(configured: Option<&str>) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME");
     if let Some(value) = configured.map(str::trim).filter(|v| !v.is_empty()) {
         return Some(match value.strip_prefix("~/") {
-            Some(rest) => home?.join(rest),
+            Some(rest) => crate::env_compat::absolute_base(home)?.join(rest),
             None => PathBuf::from(value),
         });
     }
-    let xdg = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home.map(|h| h.join(".config")))?;
+    let xdg = crate::env_compat::xdg_base(std::env::var_os("XDG_CONFIG_HOME"), home, ".config")?;
     Some(xdg.join("git").join("attributes"))
 }
 
@@ -1029,6 +1026,31 @@ mod tests {
     /// The pin: a worktree `.gitattributes` the branch does not carry neither
     /// changes the branch's churn nor costs a measurement; one the branch
     /// commits does change it.
+    /// The attributes file is an input to the churn key; a relative
+    /// `XDG_CONFIG_HOME` or `HOME` would make it depend on the cwd.
+    #[test]
+    fn the_global_attributes_file_ignores_a_relative_xdg_or_home() {
+        use crate::test_support::env::{bind_env, env_serial};
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        {
+            let _env = bind_env(&serial)
+                .set("XDG_CONFIG_HOME", "rel-config")
+                .set("HOME", home.path());
+            assert_eq!(
+                global_attributes(None),
+                Some(home.path().join(".config/git/attributes"))
+            );
+        }
+        for bad_home in ["", "rel-home"] {
+            let _env = bind_env(&serial)
+                .set("XDG_CONFIG_HOME", "rel-config")
+                .set("HOME", bad_home);
+            assert_eq!(global_attributes(None), None, "HOME={bad_home:?}");
+            assert_eq!(global_attributes(Some("~/a")), None, "HOME={bad_home:?}");
+        }
+    }
+
     #[test]
     fn churn_is_measured_with_the_tips_own_attributes() {
         let (_dir, repo) = fixture();

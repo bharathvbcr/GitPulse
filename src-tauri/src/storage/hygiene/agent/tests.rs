@@ -854,6 +854,43 @@ fn only_the_claude_detector_decides_whether_a_scratchpad_is_finished() {
     );
 }
 
+/// The cleaner deletes, and deleting is not Git or a read (spec 004 T-52): an
+/// inert repository, which git answers questions in without approval, is kept
+/// and counted as unexamined, never offered as a candidate. Ignored build
+/// output inside a repository nobody approved is not the cleaner's to remove.
+#[test]
+fn an_inert_repository_is_kept_not_offered_for_deletion() {
+    let (_temp, root) = temp_root();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        crate::repository_trust::inspect(repo.to_str().unwrap())
+            .unwrap()
+            .scope,
+        crate::repository_trust::TrustScope::Inert,
+        "the fixture must be inert, or this test measures nothing"
+    );
+    fs::write(
+        repo.join(".git/info/exclude"),
+        ".gitpulse/scratch/target-a/\n",
+    )
+    .unwrap();
+    cargo_target(&repo.join(".gitpulse/scratch/target-a"), 30);
+    let scan = run(&nobody(), &idle, |ctx| scan_repository(&repo, ctx, false));
+    assert!(scan.candidates.is_empty(), "{:?}", scan.candidates);
+    let kept = kept_reason(&scan, "target-a");
+    assert!(kept.reason.starts_with(COULD_NOT_CHECK), "{}", kept.reason);
+    assert!(kept.reason.contains("not approved"), "{}", kept.reason);
+    assert_eq!(scan.unexamined, 1);
+    assert!(!scan.complete);
+
+    // Approved, the same folder is a candidate: the refusal is about approval.
+    crate::test_support::trust_repo(&repo);
+    let approved = run(&nobody(), &idle, |ctx| scan_repository(&repo, ctx, false));
+    assert_eq!(approved.candidates.len(), 1, "{:?}", approved.candidates);
+}
+
 /// A check git could not answer is not "git does not ignore it". The same
 /// repository, untrusted, is kept as one that could not be checked, counts as
 /// unexamined and leaves the scan incomplete.
@@ -863,7 +900,9 @@ fn a_git_question_that_could_not_run_is_unexamined_not_an_answer() {
     let repo = root.join("repo");
     fs::create_dir_all(&repo).unwrap();
     crate::engine::git_cli::git_global(&["init", "-q", repo.to_str().unwrap()]).unwrap();
-    // Not trusted: git refuses to run in it.
+    // Not trusted: git refuses to run in it. (A plain `git init` is inert and
+    // git would run, so the repository names a program.)
+    crate::test_support::name_a_program(&repo);
     fs::write(
         repo.join(".git/info/exclude"),
         ".gitpulse/scratch/target-a/\n",

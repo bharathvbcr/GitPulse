@@ -61,6 +61,9 @@ pub mod prompts;
 pub mod resources;
 #[cfg(test)]
 mod tool_alias_tests;
+// Unix-only: its fixtures are `git init`s and it runs the tools in-process.
+#[cfg(all(test, unix))]
+mod trust_sweep_tests;
 #[cfg(test)]
 mod turn_checkpoints_tool_tests;
 pub mod uri;
@@ -4090,7 +4093,7 @@ fn build_tools() -> Vec<Value> {
                     },
                     "spawn_outcome": {
                         "type": ["string", "null"],
-                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), or owner_offline_queued (the app did not answer and nothing is recorded). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
+                        "description": "What the Waylode app answered to the spawn request, null when no spawn was requested: spawn_requested (a terminal tab was asked to spawn; it has not answered), queued_for_main_wake (the main window is being woken to spawn it), launch_scheduled (a managed run launches on a worker), owner_offline_queued (a desktop build did not answer and nothing is recorded), or no_desktop_on_host (a headless build where no desktop exists to spawn it and nothing was queued). None of these proves a process is running; check waylode_terminal_list or waylode_agent_peers, and see started"
                     }
                 },
                 "required": [
@@ -5428,8 +5431,39 @@ fn resolve_orchestrate_context(
     caller_session_id: Option<String>,
     caller_token: Option<String>,
 ) -> Result<OrchestrateContext, String> {
-    crate::repository_trust::require(std::path::Path::new(repo_path))
-        .map_err(CommandError::into_message)?;
+    resolve_orchestrate_context_by(
+        crate::repository_trust::require,
+        repo_path,
+        caller_session_id,
+        caller_token,
+    )
+}
+
+/// [`resolve_orchestrate_context`] for the three terminal reads (`list`, `read`,
+/// `wait`): an inert repository is admitted too. The resolution reads the
+/// environment and the filesystem and starts nothing; a terminal can only be
+/// started in an approved repository, so on an inert one these report that
+/// there is none. Spawn, exec, send, close and open_file stay on an approval.
+fn resolve_orchestrate_context_read(
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<OrchestrateContext, String> {
+    resolve_orchestrate_context_by(
+        crate::repository_trust::require_git_safe,
+        repo_path,
+        caller_session_id,
+        caller_token,
+    )
+}
+
+fn resolve_orchestrate_context_by(
+    admit: fn(&std::path::Path) -> Result<(), CommandError>,
+    repo_path: &str,
+    caller_session_id: Option<String>,
+    caller_token: Option<String>,
+) -> Result<OrchestrateContext, String> {
+    admit(std::path::Path::new(repo_path)).map_err(CommandError::into_message)?;
     let root = crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path))
         .ok_or_else(|| format!("{repo_path} is not inside a git repository"))?;
     let repo = root.to_string_lossy().into_owned();
@@ -5587,7 +5621,7 @@ fn with_current_board_status<'a>(name: &str, arguments: &'a Value) -> std::borro
     std::borrow::Cow::Borrowed(arguments)
 }
 
-fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
+pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String> {
     // Read an alias as the listed name before anything keys on it: schema
     // validation is skipped for a name the catalog does not list, so mapping
     // later would let an aliased call past it.
@@ -6532,7 +6566,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_terminal_list" => {
             let a: TerminalListArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                resolve_orchestrate_context_read(
+                    &a.repo_path,
+                    a.caller_session_id,
+                    a.caller_token,
+                )?;
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::List {
                 repo_path,
                 caller_session_id,
@@ -6545,7 +6583,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_terminal_wait" => {
             let a: TerminalWaitArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                resolve_orchestrate_context_read(
+                    &a.repo_path,
+                    a.caller_session_id,
+                    a.caller_token,
+                )?;
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Wait {
                 repo_path,
                 caller_session_id,
@@ -6565,7 +6607,11 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
         "waylode_terminal_read" => {
             let a: TerminalReadArgs = parse(name, arguments)?;
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
-                resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
+                resolve_orchestrate_context_read(
+                    &a.repo_path,
+                    a.caller_session_id,
+                    a.caller_token,
+                )?;
             ask_app_to_orchestrate(crate::terminal::orchestrate::OrchestrateCall::Read {
                 repo_path,
                 caller_session_id,
@@ -7196,7 +7242,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             // repository) is a tool error. `compute_freshness` would answer it
             // with an all-null "unexamined" record, which a caller reads as
             // "looked and found nothing".
-            crate::engine::git_cli::validate_repo(&a.repo_path)
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             Ok(json!(crate::engine::provenance::compute_freshness(
                 &a.repo_path,
@@ -7208,7 +7254,7 @@ fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Value, String>
             let a: LandedArgs = parse(name, arguments)?;
             // Same refusal as provenance: an unexaminable repository is a
             // tool error, not an answer whose only sign of it is `error`.
-            crate::engine::git_cli::validate_repo(&a.repo_path)
+            crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             Ok(json!(crate::engine::provenance::landed(
                 &a.repo_path,
@@ -12384,6 +12430,9 @@ mod tests {
             .status_locked()
             .unwrap()
             .success());
+        // A plain repository is inert and its reads are answered; untrusted
+        // here means one whose Git config names a program.
+        crate::test_support::name_a_program(repo.path());
         for (tool, arguments) in [
             (
                 "waylode_provenance",
@@ -14071,6 +14120,19 @@ mod tests {
             error && message.as_str().unwrap().contains("untrusted_repository"),
             "{message}"
         );
+        let (error, message) = tool_json(
+            "waylode_merge_tasks",
+            json!({
+                "repo_path": repo,
+                "into_task_id": "anything",
+                "sources": [{ "task_id": "other" }],
+                "reason": "Duplicate."
+            }),
+        );
+        assert!(
+            error && message.as_str().unwrap().contains("untrusted_repository"),
+            "{message}"
+        );
         // Refused before anything was registered under the repository.
         let store = dc_store::Store::open(profile.path().join("workbench.sqlite")).unwrap();
         let repos: Value =
@@ -14082,7 +14144,21 @@ mod tests {
     #[test]
     fn worktree_writes_are_refused_for_an_untrusted_repository() {
         let (_dir, _profile, repo) = task_fixture();
-        for (name, args) in [
+        // The fixture is a plain `git init`: an inert repository, which admits
+        // Git and read tools and nothing else. Say so, so a change to the
+        // fixture cannot turn this into a test of a different state.
+        // Inert admission is unix-only (`inert::assess` refuses elsewhere), so
+        // elsewhere the repository has no scope and the same tools refuse.
+        assert_eq!(
+            crate::repository_trust::inspect(&repo).unwrap().scope,
+            if cfg!(unix) {
+                crate::repository_trust::TrustScope::Inert
+            } else {
+                crate::repository_trust::TrustScope::None
+            },
+            "the fixture must be an inert repository"
+        );
+        let table = [
             (
                 "waylode_worktree_create",
                 json!({ "repo_path": repo, "branch": "feat/untrusted" }),
@@ -14180,17 +14256,96 @@ mod tests {
                 "waylode_worktree_overlay_sync",
                 json!({ "repo_path": repo }),
             ),
-        ] {
+            (
+                "waylode_terminal_adopt_pool",
+                json!({ "repo_path": repo, "pool_id": "pool-probe", "pool_token": "gppt_probe_0123456789" }),
+            ),
+            (
+                "waylode_inbox_answer",
+                json!({ "repo_path": repo, "from_agent": "agent-untrusted", "thread_key": "t-untrusted", "body": "probe" }),
+            ),
+            (
+                "waylode_agent_deregister",
+                json!({ "repo_path": repo, "peer_id": "agy:b" }),
+            ),
+            (
+                "waylode_claim_transfer",
+                json!({ "repo_path": repo, "from_peer": "claude:a", "to_peer": "agy:b" }),
+            ),
+            (
+                "waylode_session_teardown",
+                json!({ "repo_path": repo, "dry_run": true }),
+            ),
+            (
+                "waylode_worktree_merge_batch",
+                json!({ "repo_path": repo, "lanes": [{ "branch": "feat/untrusted" }] }),
+            ),
+            (
+                "waylode_land_proposals",
+                json!({ "repo_path": repo, "action": "list" }),
+            ),
+            (
+                "waylode_stack_restack",
+                json!({ "repo_path": repo, "branch": "feat/untrusted", "onto": "main" }),
+            ),
+            (
+                "waylode_checkpoint_restore",
+                json!({ "repo_path": repo, "list_op_snapshots": true }),
+            ),
+            (
+                "waylode_worktree_commit",
+                json!({ "repo_path": repo, "message": "probe" }),
+            ),
+        ];
+        // Every tool that is not read-only must be probed here on the inert
+        // fixture (or by `task_writes_are_refused_for_an_untrusted_repository`
+        // for the board), so a write tool added later cannot reach an inert
+        // repository without a test saying it is refused.
+        let probed: std::collections::BTreeSet<&str> = table
+            .iter()
+            .map(|(name, _)| *name)
+            .chain([
+                "waylode_add_task",
+                "waylode_import_tasks",
+                "waylode_complete_task",
+                "waylode_delete_task",
+                "waylode_merge_tasks",
+            ])
+            .chain(
+                super::trust_sweep_tests::REPOSITORY_INDEPENDENT_WRITES
+                    .iter()
+                    .map(|(name, _)| *name),
+            )
+            .collect();
+        let unprobed: Vec<String> = tools()
+            .iter()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] != true)
+            .filter_map(|tool| tool["name"].as_str())
+            .filter(|name| !probed.contains(name))
+            .map(str::to_string)
+            .collect();
+        assert!(
+            unprobed.is_empty(),
+            "write tools with no inert-repository refusal probe: {unprobed:?}"
+        );
+        // Every probe is run and every miss is reported together, so one
+        // wrongly shaped probe does not hide the others.
+        let mut unrefused = Vec::new();
+        for (name, args) in table {
             let (error, message) = tool_json(name, args);
-            assert!(
-                error
-                    && message
-                        .as_str()
-                        .unwrap_or_default()
-                        .contains(crate::repository_trust::REQUIRED),
-                "{name} did not refuse untrusted repository: {message}"
-            );
+            let refused = error
+                && message
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains(crate::repository_trust::REQUIRED);
+            if !refused {
+                unrefused.push(format!("{name}: {message}"));
+            }
         }
+        assert!(
+            unrefused.is_empty(),
+            "tools that did not refuse an inert repository: {unrefused:#?}"
+        );
     }
 
     #[test]

@@ -9,9 +9,12 @@
 //! which does exactly what the engine used to; in `gitpulse-ptyd` it is a frame
 //! to whichever app is connected (`host::server`).
 
+#[cfg(feature = "gui")]
 use super::{incident, session_ledger};
 use super::{TerminalExitPayload, TerminalLossPayload};
+#[cfg(feature = "gui")]
 use std::sync::Arc;
+#[cfg(feature = "gui")]
 use tauri::{AppHandle, Emitter};
 
 /// How a session ended, with what the incident recorder needs.
@@ -49,12 +52,14 @@ pub trait SessionEvents: Send + Sync {
 
 /// The engine's events, inside the app: the Tauri events and banners the
 /// frontend listens for, and the incident record.
+#[cfg(feature = "gui")]
 pub struct AppEvents<R: tauri::Runtime> {
     app: AppHandle<R>,
     incidents: Arc<incident::Recorder>,
     session_ledger: Arc<session_ledger::SessionLedger>,
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> AppEvents<R> {
     pub fn new(
         app: &AppHandle<R>,
@@ -69,6 +74,7 @@ impl<R: tauri::Runtime> AppEvents<R> {
     }
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
     fn loss(&self, payload: TerminalLossPayload) {
         if let Err(error) = self.app.emit("terminal-loss", payload) {

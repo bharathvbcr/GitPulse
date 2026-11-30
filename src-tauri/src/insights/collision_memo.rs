@@ -383,7 +383,7 @@ impl CollisionMemo {
 /// canonical path otherwise. Trust is validated before resolving the common
 /// directory so an untrusted path cannot collide with a trusted slot.
 pub(super) fn memo_key(repo_path: &str) -> String {
-    if let Ok(repo) = crate::engine::git_cli::validate_repo(repo_path) {
+    if let Ok(repo) = crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         if let Ok(common) = crate::engine::git_cli::resolve_git_common_dir(&repo) {
             return common.to_string_lossy().into_owned();
         }

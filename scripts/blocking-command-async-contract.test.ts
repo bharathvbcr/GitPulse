@@ -27,6 +27,9 @@ function attributeOf(source: string, command: string): string {
   for (let i = at - 1; i >= 0; i -= 1) {
     const line = lines[i].trim();
     if (line.startsWith("#[tauri::command")) return line;
+    // The headless build compiles the same function without the attribute.
+    const gated = /^#\[cfg_attr\(feature = "gui", (tauri::command[^\]]*)\)\]$/.exec(line);
+    if (gated) return `#[${gated[1]}]`;
     if (!line.startsWith("#[") && !line.startsWith("///")) break;
   }
   return "";

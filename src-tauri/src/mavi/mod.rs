@@ -287,11 +287,7 @@ fn command_for(program: &str, path: Option<std::ffi::OsString>) -> Command {
     }
     // A GitPulse started from inside an agent session must not make the
     // child believe it is nested in that session.
-    for name in [
-        "CLAUDECODE",
-        "CLAUDE_CODE_ENTRYPOINT",
-        "CLAUDE_CODE_SSE_PORT",
-    ] {
+    for name in crate::agent_env::CLAUDE_CODE_ENV {
         command.env_remove(name);
     }
     // Nor may a Waylode started from one of its own terminals hand the agent

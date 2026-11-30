@@ -1,3 +1,6 @@
+// The headless build (`--no-default-features`) compiles the whole library but not the
+// desktop shell that calls much of it, so a lot is unreachable there by design.
+#![cfg_attr(not(feature = "gui"), allow(dead_code, unused_imports))]
 #[cfg(test)]
 mod adv_b2073_tests;
 // Unix only: it writes `#!/bin/sh` wrappers and sets `PermissionsExt` modes.
@@ -14,13 +17,19 @@ mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
+pub mod agent_env;
 pub mod browser;
 pub mod ci_local;
 pub mod codeintel;
+#[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
 pub mod daemon_lock;
 pub(crate) mod deadline;
+#[cfg(feature = "gui")]
+pub mod desktop;
+#[cfg(not(feature = "gui"))]
+#[path = "desktop_headless.rs"]
 pub mod desktop;
 pub mod devmap;
 pub mod diff;
@@ -34,7 +43,9 @@ pub mod grants;
 pub mod graph;
 pub mod harness;
 pub mod hooks;
+#[cfg(feature = "gui")]
 pub mod host_platform;
+#[cfg(feature = "gui")]
 pub mod idle_trim;
 pub mod ingest;
 pub mod insights;
@@ -49,17 +60,28 @@ pub mod local_socket;
 pub mod logging;
 pub mod lru_map;
 pub mod markdown;
+#[cfg(feature = "gui")]
 pub mod mavi;
 pub mod mcp;
+// Declarative mods are a desktop customization surface: the watcher emits to the
+// Tauri webview, and every caller is the desktop shell. Headless builds have no
+// Tauri in the graph (spec 004 T-25).
+#[cfg(feature = "gui")]
 pub mod mods;
+#[cfg(feature = "gui")]
 pub mod native_rendering;
 pub mod ndjson;
 pub mod ops;
 pub mod output;
 mod pools;
+// Linux only: the group-of-one rule it exercises is applied there only, and it
+// reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
+#[cfg(all(test, unix))]
+mod private_group_live_tests;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
+pub(crate) mod rt;
 pub mod secrets;
 pub mod singleflight;
 pub mod stack;
@@ -75,19 +97,28 @@ pub(crate) mod test_support;
 pub mod tool_capability;
 pub mod tool_config;
 pub mod tool_install;
+// The CLI grant path exists only where there is no desktop to grant: the
+// headless build ships it, and the desktop build compiles it for its tests
+// alone, so the shipped app carries no second way to grant trust.
+#[cfg(any(test, not(feature = "gui")))]
+pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
 pub mod workspace_registry;
 
+#[cfg(feature = "gui")]
 use commands::*;
+#[cfg(feature = "gui")]
 use desktop::shell::{cmd_open_worktree_path, cmd_reveal_worktree_path};
+#[cfg(feature = "gui")]
 use desktop::{
     cmd_exit_app, cmd_exit_request_answer, cmd_idle_memory_status, cmd_main_hibernate,
     cmd_main_ready, cmd_resolve_git_root, cmd_set_exit_guard_ready, cmd_set_recent_menu,
     cmd_take_pending_open, cmd_webview_idle_hint,
 };
+#[cfg(feature = "gui")]
 use logging::{
     cmd_diagnostic_log_files, cmd_diagnostic_log_forward, cmd_diagnostic_log_tail,
     cmd_diagnostic_persisted_log, cmd_diagnostic_reveal_logs, cmd_diagnostic_set_detailed,
@@ -100,6 +131,7 @@ use logging::{
 /// bridge tests made the linker warn about a duplicate `__EMBED_INFO_PLIST`
 /// symbol. Generating it here lets the tests build a webview with the app's
 /// real capabilities from the same source `run` uses.
+#[cfg(feature = "gui")]
 pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
     tauri::generate_context!()
 }
@@ -107,6 +139,7 @@ pub fn context<R: tauri::Runtime>() -> tauri::Context<R> {
 /// Starts the app's host-load sampler, emitting each tick's pulse as
 /// `host-load-pulse`. A platform with no sensor, or no config directory,
 /// logs why and runs without one; Health then reports the sensor dead.
+#[cfg(feature = "gui")]
 fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     use tauri::Emitter as _;
     let Some(dir) = tool_config::default_config_dir() else {
@@ -137,6 +170,7 @@ fn start_host_load_sampler<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 /// (`sysload::lease::bin_dir`), pointing at the `waylode-hook` beside this
 /// executable. A failure is logged and shown by Health ("not gated"); the
 /// builds then run unleased, never blocked.
+#[cfg(feature = "gui")]
 #[cfg(unix)]
 fn install_lease_links() {
     let Some(config) = tool_config::default_config_dir() else {
@@ -179,6 +213,7 @@ fn install_lease_links() {
     }
 }
 
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // First: tauri builds its default async runtime on the first use of any
@@ -718,6 +753,10 @@ pub fn run() {
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,
             repository_trust::cmd_list_trusted_repositories,
+            cmd_inspect_trusted_folder,
+            cmd_grant_trusted_folder,
+            cmd_list_trusted_folders,
+            cmd_revoke_trusted_folder,
             cmd_adopt_ledger,
             cmd_list_worktrees,
             cmd_add_worktree,

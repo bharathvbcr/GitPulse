@@ -1449,6 +1449,7 @@ impl SessionLedger {
     }
 
     /// Emits `SESSION_LEDGER_EVENT` to all webview listeners with the current view.
+    #[cfg(feature = "gui")]
     pub fn emit_view<R: tauri::Runtime>(&self, app: &tauri::AppHandle<R>) {
         use tauri::Emitter as _;
         let snapshot = self.view();

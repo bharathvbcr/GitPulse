@@ -1528,6 +1528,18 @@ enum GitAnswer {
 /// status was obtained (the host shed the spawn, the repository is not trusted,
 /// it timed out, git could not start).
 fn git_status(dir: &Path, args: &[&str]) -> Result<(i32, String), String> {
+    // The cleaner deletes what these answers clear, and deleting is neither Git
+    // nor a read (spec 004 T-52): Git would answer in an inert repository
+    // nobody approved, so the approval is asked for here, once, for every
+    // question the cleaner puts at preview and at delete time. Without it the
+    // folder is kept and counted as unexamined, never offered.
+    if let Err(refusal) = crate::repository_trust::require(dir) {
+        return Err(format!(
+            "this repository is not approved, and Waylode only reads an unapproved \
+             repository, it never deletes inside one ({})",
+            refusal.message()
+        ));
+    }
     // Every git question the cleaner asks about a candidate, at preview and at
     // delete time alike, goes through here, so the relief is granted here and
     // covers exactly this one read-only spawn.

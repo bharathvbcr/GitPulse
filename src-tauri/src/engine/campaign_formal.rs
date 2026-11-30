@@ -4,7 +4,9 @@
 //! 2. Append-only SHA-256 hash-chained `BULLETIN` monotonicity, and
 //! 3. Sole-committer `Integrator` target-branch authority.
 
-use crate::engine::git_cli::{git_captured, git_with_stdin, resolve_git_common_dir, validate_repo};
+use crate::engine::git_cli::{
+    git_captured, git_with_stdin, resolve_git_common_dir, validate_repo_git_safe,
+};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2166,7 +2168,7 @@ fn verify_campaign_against_git_odb(
 /// Resolves the canonical repository path and `<git-common-dir>/gitpulse/campaign.json`
 /// without creating any directories or files on disk.
 pub fn resolve_campaign_state_path(repo_path: &str) -> Result<(PathBuf, PathBuf), CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let common = resolve_git_common_dir(&repo)?;
     let state_path = common.join("gitpulse").join("campaign.json");
     Ok((repo, state_path))
@@ -2191,7 +2193,7 @@ pub fn audit_repo_campaign(
     since_seq: Option<u64>,
     limit: Option<u32>,
 ) -> Result<CampaignAuditReport, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let common = resolve_git_common_dir(&repo)?;
     let state_path = common.join("gitpulse").join("campaign.json");
     let repo_str = repo.to_string_lossy().into_owned();

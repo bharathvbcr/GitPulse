@@ -250,6 +250,22 @@ export const GATES = [
     covers: [`cargo clippy --manifest-path ${CARGO_MANIFEST} --locked --all-targets -- -D warnings`],
   },
   {
+    id: "headless-check",
+    name: "Headless binaries build (no Tauri)",
+    program: "bun",
+    args: ["run", "check:headless"],
+    covers: ["bun run check:headless"],
+    why: "ci.yml compiles waylode-hook, waylode-mcp, wayloded and waylode-ptyd with --no-default-features on Linux; the stand-ins (desktop_headless.rs, workbench/*_headless.rs) are built nowhere else, so a break shows up only on that runner unless it runs here too",
+  },
+  {
+    id: "headless-tests",
+    name: "Headless build tests (trust CLI, no Tauri)",
+    program: "bun",
+    args: ["run", "check:headless-tests"],
+    covers: ["bun run check:headless-tests"],
+    why: "the trust CLI end-to-end module is cfg(not(feature = gui)), so no default-feature test run compiles it; the script fails when none of its tests executed",
+  },
+  {
     id: "cargo-tests",
     name: "Rust tests with coverage",
     program: "cargo",

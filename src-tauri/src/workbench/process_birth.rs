@@ -43,7 +43,7 @@ pub(crate) fn read(pid: u32) -> Result<String, String> {
 
 /// Is the process recorded as `pid` with creation identity `expected` still
 /// running? A PID now held by a different process means ours is gone.
-pub(super) fn probe(pid: u32, expected: &str) -> Liveness {
+pub(crate) fn probe(pid: u32, expected: &str) -> Liveness {
     judge_identity(observe(pid), expected)
 }
 
@@ -64,10 +64,83 @@ fn judge_identity(observed: Result<Option<Birth>, String>, expected: &str) -> Li
 /// later: a process that started *after* that moment is a reuse of the PID,
 /// so the one that was there is gone.
 pub(crate) fn running_since(pid: u32, instant: u128) -> Liveness {
-    match observe(pid) {
-        Ok(Some(birth)) if birth.started_unix_nanos <= instant && !birth.zombie => Liveness::Alive,
+    judge_since(observe(pid), instant, START_SKEW_WINDOW_NS)
+}
+
+/// [`running_since`]'s decision, apart from reading the OS, with the clock-step window as an
+/// argument so the Linux rule is testable on every platform.
+fn judge_since(
+    observed: Result<Option<Birth>, String>,
+    instant: u128,
+    window_ns: u128,
+) -> Liveness {
+    match observed {
+        Ok(Some(birth)) if birth.zombie => Liveness::Gone,
+        Ok(Some(birth)) if birth.started_unix_nanos <= instant => Liveness::Alive,
+        Ok(Some(birth)) if birth.started_unix_nanos - instant < window_ns => Liveness::Unknown(
+            "the process started later than recorded, within the clock-step window".to_string(),
+        ),
         Ok(_) => Liveness::Gone,
         Err(reason) => Liveness::Unknown(reason),
+    }
+}
+
+/// How much later than a recorded instant a process may appear to have started before
+/// [`running_since`] calls the recorded one gone, instead of "could not tell".
+///
+/// Linux only. There the start is `btime` (whole seconds of boot time, from the wall clock
+/// minus uptime) plus the process's ticks since boot, and `btime` moves forward when the
+/// clock is stepped (an NTP step, a VM resume or snapshot restore, WSL2 host sleep): a process
+/// recorded earlier then reads as starting after its own recorded start. macOS and Windows
+/// read an absolute creation stamp that never moves, so their window is zero and a later
+/// start is always a PID reuse.
+///
+/// This is a trade the owner owns. A larger window forgives bigger steps but leaves a slot or
+/// brief whose agent really exited and whose PID was reused within the window held (never
+/// handed to a second agent) until the window passes; a smaller one releases sooner and
+/// risks dropping a live agent after a big step. Records that carry a creation identity
+/// ([`stamp`]) do not depend on it.
+#[cfg(target_os = "linux")]
+pub(crate) const START_SKEW_WINDOW_NS: u128 = 120 * 1_000_000_000;
+#[cfg(not(target_os = "linux"))]
+pub(crate) const START_SKEW_WINDOW_NS: u128 = 0;
+
+/// A process's start as one observation: the wall-clock stamp recorded as `proc_start_ns` and
+/// the creation identity, read together so they describe the same process. Record both or
+/// neither, and never pair an identity with a start (or a pid) that came from elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    pub start_ns: u64,
+    pub identity: String,
+}
+
+/// The [`Stamp`] of a live, non-zombie `pid`, or `None` when it cannot be read.
+pub(crate) fn stamp(pid: u32) -> Option<Stamp> {
+    observe(pid)
+        .ok()
+        .flatten()
+        .filter(|birth| !birth.zombie)
+        .and_then(|birth| {
+            Some(Stamp {
+                start_ns: u64::try_from(birth.started_unix_nanos).ok()?,
+                identity: birth.identity,
+            })
+        })
+}
+
+/// Is the process a record names still running? The creation identity answers when the
+/// record has one: it is the kernel's own name for the process and does not move with the
+/// wall clock. A legacy record without one falls back to `fallback(pid, start_ns)`, which is
+/// [`running_since`] in production and an injected probe in tests.
+pub(crate) fn recorded_liveness(
+    pid: u32,
+    start_ns: u64,
+    identity: Option<&str>,
+    fallback: &dyn Fn(u32, u128) -> Liveness,
+) -> Liveness {
+    match identity.filter(|id| !id.is_empty()) {
+        Some(identity) => probe(pid, identity),
+        None => fallback(pid, u128::from(start_ns)),
     }
 }
 
@@ -251,7 +324,10 @@ compile_error!("Task terminal process identity requires a platform adapter");
 
 #[cfg(test)]
 mod tests {
-    use super::{judge_identity, probe, read, running_since, stat_is_zombie, Birth, Liveness};
+    use super::{
+        judge_identity, judge_since, probe, read, recorded_liveness, running_since, stamp,
+        stat_is_zombie, Birth, Liveness, START_SKEW_WINDOW_NS,
+    };
     use crate::procguard::LockedSpawn;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -376,6 +452,134 @@ mod tests {
         // A moment before this process existed: whatever holds the PID now is
         // not what held it then.
         assert_eq!(running_since(me, 1), Liveness::Gone);
+    }
+
+    fn birth_at(started_unix_nanos: u128, zombie: bool) -> Result<Option<Birth>, String> {
+        Ok(Some(Birth {
+            identity: "id".into(),
+            started_unix_nanos,
+            zombie,
+        }))
+    }
+
+    const SECOND: u128 = 1_000_000_000;
+
+    /// The defect: on Linux `btime` moves forward when the clock is stepped, so a live
+    /// process read as starting a second after its own recorded start and was called gone.
+    /// With the Linux window that is "could not tell"; past the window it is a PID reuse.
+    #[test]
+    fn a_start_slightly_after_the_instant_is_not_gone_within_the_clock_step_window() {
+        let window = 120 * SECOND;
+        let instant = 1_000 * SECOND;
+        assert_eq!(
+            judge_since(birth_at(instant + SECOND, false), instant, window),
+            Liveness::Unknown(
+                "the process started later than recorded, within the clock-step window".into()
+            )
+        );
+        assert!(matches!(
+            judge_since(birth_at(instant + window - 1, false), instant, window),
+            Liveness::Unknown(_)
+        ));
+        // At and past the window the recorded process is gone: PID reuse is still caught.
+        assert_eq!(
+            judge_since(birth_at(instant + window, false), instant, window),
+            Liveness::Gone
+        );
+        assert_eq!(
+            judge_since(birth_at(instant + 10 * window, false), instant, window),
+            Liveness::Gone
+        );
+        // Earlier or equal is alive; a zombie is gone whatever its start; no process is gone.
+        assert_eq!(
+            judge_since(birth_at(instant, false), instant, window),
+            Liveness::Alive
+        );
+        assert_eq!(
+            judge_since(birth_at(instant - SECOND, true), instant, window),
+            Liveness::Gone
+        );
+        assert_eq!(judge_since(Ok(None), instant, window), Liveness::Gone);
+        assert_eq!(
+            judge_since(Err("denied".into()), instant, window),
+            Liveness::Unknown("denied".into())
+        );
+        // Without a window (macOS, Windows) any later start is a reuse.
+        assert_eq!(
+            judge_since(birth_at(instant + 1, false), instant, 0),
+            Liveness::Gone
+        );
+    }
+
+    #[test]
+    fn the_clock_step_window_is_linux_only() {
+        assert_eq!(
+            START_SKEW_WINDOW_NS,
+            if cfg!(target_os = "linux") {
+                120 * SECOND
+            } else {
+                0
+            }
+        );
+    }
+
+    /// A record with a creation identity is judged by the kernel's name for the process, so a
+    /// recorded start that no longer agrees with the wall clock (here five seconds early,
+    /// which `running_since` alone reads as a PID reuse) does not matter. A different
+    /// identity on the same PID is still a reuse; a legacy record uses the fallback probe.
+    #[test]
+    fn a_recorded_identity_outranks_a_start_the_clock_has_moved_away_from() {
+        let me = std::process::id();
+        let Some(here) = stamp(me) else {
+            panic!("this process has a readable stamp");
+        };
+        let early = here.start_ns - 5_000_000_000;
+        let reuse = |_: u32, _: u128| Liveness::Gone;
+        assert_eq!(
+            running_since(me, u128::from(early)),
+            if START_SKEW_WINDOW_NS == 0 {
+                Liveness::Gone
+            } else {
+                Liveness::Unknown(
+                    "the process started later than recorded, within the clock-step window".into(),
+                )
+            },
+            "the start alone is not enough"
+        );
+        assert_eq!(
+            recorded_liveness(me, early, Some(&here.identity), &reuse),
+            Liveness::Alive
+        );
+        assert_eq!(
+            recorded_liveness(me, early, Some(&format!("{}0", here.identity)), &|_, _| {
+                Liveness::Alive
+            }),
+            Liveness::Gone,
+            "another process's identity on this PID is a reuse"
+        );
+        assert_eq!(
+            recorded_liveness(me, early, None, &reuse),
+            Liveness::Gone,
+            "a legacy record goes through the fallback probe"
+        );
+        assert_eq!(
+            recorded_liveness(me, early, Some(""), &reuse),
+            Liveness::Gone,
+            "an empty identity is no identity"
+        );
+    }
+
+    #[test]
+    fn a_stamp_pairs_the_start_and_identity_of_one_observation() {
+        let me = std::process::id();
+        let stamp = stamp(me).expect("own stamp");
+        assert_eq!(stamp.identity, read(me).unwrap());
+        assert_eq!(probe(me, &stamp.identity), Liveness::Alive);
+        assert_eq!(
+            running_since(me, u128::from(stamp.start_ns)),
+            Liveness::Alive
+        );
+        assert_eq!(super::stamp(u32::MAX), None);
     }
 
     #[cfg(unix)]

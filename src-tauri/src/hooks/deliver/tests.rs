@@ -840,6 +840,7 @@ fn trusted_bus_root_prefers_prov_repo_root_for_cross_repo_hydration_and_ack() {
             turn_state: Some("idle".into()),
             auto_wake: Some(true),
             pid: Some(std::process::id()),
+            proc_identity: None,
             proc_start_ns: crate::workbench::process_birth::started_unix_nanos(std::process::id()),
             transcript_path: None,
         },

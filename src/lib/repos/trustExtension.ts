@@ -22,3 +22,17 @@ export const trustExtended = writable(0);
 export function announceTrustExtended(): void {
   trustExtended.update((count) => count + 1);
 }
+
+/**
+ * The checkout whose approval was just granted, with a counter so two grants of
+ * one path are two events. Announced by `requestRepositoryTrust` itself, so a
+ * grant made anywhere (the launch seam, a mutation's retry, a terminal's Trust
+ * button, the sidebar) reaches the sidebar notice and the facets a refusal had
+ * left out; before this only the banner's own button did.
+ */
+export const trustGranted = writable<{ path: string; count: number } | null>(null);
+
+/** Call after an approval that now covers `path` was recorded. */
+export function announceTrustGranted(path: string): void {
+  trustGranted.update((last) => ({ path, count: (last?.count ?? 0) + 1 }));
+}

@@ -3301,3 +3301,69 @@ fn status_of_a_broadcast_names_the_peers_its_receipts_say_it_reached() {
     assert_eq!(reached["receipt"], true, "{reached}");
     assert!(reached["delivery_outcome"].is_string(), "{reached}");
 }
+
+/// `spawn_outcome` is the desktop's `delivery_outcome`, or what a kickoff
+/// reports when no desktop answered. A caller reads it to decide whether a
+/// spawned lane is coming, so the schema has to name every value it can hold.
+#[test]
+fn the_kickoff_schema_names_every_spawn_outcome() {
+    let kickoff = crate::mcp::tools()
+        .into_iter()
+        .find(|tool| tool["name"] == "waylode_kickoff_agent")
+        .expect("waylode_kickoff_agent is listed");
+    let description = kickoff["outputSchema"]["properties"]["spawn_outcome"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    for outcome in [
+        "spawn_requested",
+        "queued_for_main_wake",
+        "launch_scheduled",
+        "owner_offline_queued",
+        "no_desktop_on_host",
+    ] {
+        assert!(
+            description.contains(outcome),
+            "spawn_outcome's description lacks {outcome}: {description:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unreached_spawn_is_queued_with_a_desktop_and_not_queued_without_one() {
+    assert_eq!(
+        super::a2a::unreached_spawn_outcome(false),
+        "owner_offline_queued"
+    );
+    assert_eq!(
+        super::a2a::unreached_spawn_outcome(true),
+        "no_desktop_on_host"
+    );
+}
+
+/// The kickoff path takes the answer from that function, for this build.
+#[test]
+fn a_kickoff_with_no_desktop_owner_reports_this_builds_unreached_outcome() {
+    let (_dir, repo) = trusted_git_repo();
+    let outcome = super::a2a::dispatch_kickoff_spawn(
+        &repo,
+        "terminal",
+        "agy",
+        "main",
+        "do the thing",
+        "gp-a2a-unreached",
+        "msg-unreached",
+        None,
+    )
+    .expect("an unreachable owner is an outcome, not an error");
+    // Literals per build, not `unreached_spawn_outcome(cfg!(..))`: that compares
+    // the function to itself and passes whichever way the wiring points. A host
+    // with no desktop must say the spawn was not made; a desktop build says it
+    // was queued for the owner. The lib's test target does not compile without
+    // the gui feature, so the headless arm cannot run here: the real binary's
+    // answer is pinned in `tests/headless_wiring_process.rs`, which
+    // `check:headless-tests` runs.
+    #[cfg(not(feature = "gui"))]
+    assert_eq!(outcome.delivery_outcome, "no_desktop_on_host");
+    #[cfg(feature = "gui")]
+    assert_eq!(outcome.delivery_outcome, "owner_offline_queued");
+}

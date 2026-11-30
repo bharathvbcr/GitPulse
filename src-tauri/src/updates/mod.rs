@@ -156,6 +156,7 @@ pub fn classify_install_method(
                 if crate::desktop::launch_agent::is_translocated(path) {
                     return "macos_translocated";
                 }
+                #[cfg(feature = "gui")]
                 if crate::desktop::permissions::app_bundle_root(path).is_some() {
                     return "macos_app";
                 }

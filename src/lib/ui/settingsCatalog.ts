@@ -568,6 +568,12 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Runtime isolation level",
     keywords: "isolation sandbox posture native contained container seatbelt bwrap docker podman orbstack apple microvm devcontainer enterprise floor egress",
   },
+  {
+    id: "trusted-folders",
+    section: "agents",
+    label: "Trusted folders",
+    keywords: "trusted folder trust approve repository repositories inside folder code directory later added hooks scripts tools agents revoke remove",
+  },
   // macOS-only: on every other host the framework cannot exist, so the row
   // would be a permanent "unavailable" with nothing the reader could do.
   {

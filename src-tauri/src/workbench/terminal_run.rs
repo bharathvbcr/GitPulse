@@ -391,7 +391,7 @@ fn start<R: tauri::Runtime>(
             launch: options,
         },
     )?;
-    let isolation_policy = crate::commands::effective_isolation_policy()
+    let isolation_policy = crate::isolation::effective::effective_isolation_policy()
         .map_err(|message| WorkbenchError::new("isolation_error", message))?;
     let (args, isolation) = terminal_command::apply_isolation_posture(
         Some(&source.provider),

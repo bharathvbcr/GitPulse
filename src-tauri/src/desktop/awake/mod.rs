@@ -5,6 +5,7 @@ pub mod app_nap;
 pub mod audio;
 pub mod backstop;
 pub mod browser_throttle;
+#[cfg(feature = "gui")]
 pub mod commands;
 pub mod display;
 pub mod docker;
@@ -92,6 +93,7 @@ pub fn global() -> Arc<AwakeManager> {
 
 /// Attaches the Tauri app handle, reconciles leftover `session.json` state,
 /// refreshes a stale LaunchAgent backstop if present, and starts the monitor loop.
+#[cfg(feature = "gui")]
 pub fn init_and_start<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Arc<AwakeManager> {
     let manager = global();
     manager.set_own_bundle_id(app.config().identifier.clone());

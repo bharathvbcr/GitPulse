@@ -365,16 +365,19 @@ pub trait OrchestrateUiSink: Send + Sync {
 }
 
 /// Production UI sink backed by a Tauri `AppHandle`.
+#[cfg(feature = "gui")]
 pub struct AppOrchestrateUiSink<R: tauri::Runtime = tauri::Wry> {
     app: tauri::AppHandle<R>,
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> AppOrchestrateUiSink<R> {
     pub fn new(app: tauri::AppHandle<R>) -> Self {
         Self { app }
     }
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
     fn child_spawned(&self, payload: TerminalChildSpawnedPayload) {
         if let Err(error) =
@@ -482,6 +485,7 @@ pub trait ChildStateEmitter: Send + Sync {
     fn mavi_child_state(&self, payload: MaviChildStatePayload);
 }
 
+#[cfg(feature = "gui")]
 impl<R: tauri::Runtime> ChildStateEmitter for AppOrchestrateUiSink<R> {
     fn mavi_child_state(&self, payload: MaviChildStatePayload) {
         use tauri::Emitter as _;
@@ -2897,6 +2901,18 @@ fn resolve_repo_family_cwd(
     )
 }
 
+/// [`canonical_trusted_repo`] for the three terminal reads (`list`, `read`,
+/// `wait`), which only look at the registry: an inert repository is admitted
+/// too. Every call that starts, writes to, closes or opens something stays on
+/// [`canonical_trusted_repo`].
+pub(crate) fn canonical_readable_repo(repo_path: &str) -> Result<std::path::PathBuf, String> {
+    crate::repository_trust::require_git_safe(Path::new(repo_path))
+        .map_err(|e| e.into_message())?;
+    let validated =
+        crate::engine::git_cli::validate_repo_git_safe(repo_path).map_err(|e| e.into_message())?;
+    Ok(std::fs::canonicalize(&validated).unwrap_or(validated))
+}
+
 #[derive(Debug, Clone)]
 enum CallerIdentity {
     Session {
@@ -3638,7 +3654,7 @@ fn spawn_child_internal(
     // child (the pool hash, a lane worktree and its branch), so a refused spawn
     // leaves the host as it found it.
     let parent_posture = caller.isolation_posture();
-    let effective_policy = crate::commands::effective_isolation_policy()?;
+    let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
     if want_isolate {
@@ -4994,7 +5010,7 @@ pub(crate) fn execute_with_shell_reads(
             include_repo_shells,
             label,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let repo_buf = canonical_readable_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -5108,7 +5124,7 @@ pub(crate) fn execute_with_shell_reads(
             wait_for_idle,
             since_seq,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let repo_buf = canonical_readable_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -5193,7 +5209,7 @@ pub(crate) fn execute_with_shell_reads(
             grep,
             last_command_only,
         } => {
-            let repo_buf = canonical_trusted_repo(&repo_path)?;
+            let repo_buf = canonical_readable_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
             let caller = authorize_caller(
                 &state.orchestration,
@@ -9111,7 +9127,7 @@ pub(crate) mod tests {
         let cfg_dir = tempfile::tempdir().unwrap();
         std::fs::write(cfg_dir.path().join("isolation-policy.json"), "{not-json").unwrap();
         assert!(
-            crate::commands::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
+            crate::isolation::effective::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
         );
 
         // #29: Codex child spawn with `mode: None` defaults to `"ask"` (`--sandbox read-only`)

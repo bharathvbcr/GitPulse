@@ -949,6 +949,7 @@ pub fn warn_line(incident: &Incident, payload: &TerminalIncidentPayload) -> Stri
 /// death. `ended_by_gitpulse` is the session's `dead` flag as the reader found
 /// it: set by Close, shutdown and the reader's own failure paths, so those
 /// never count. Emits `terminal-incident` when an incident closes.
+#[cfg(feature = "gui")]
 pub(super) fn report_exit<R: tauri::Runtime>(
     recorder: &Arc<Recorder>,
     app: &tauri::AppHandle<R>,

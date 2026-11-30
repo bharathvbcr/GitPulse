@@ -32,6 +32,44 @@ pub use waylode_protocol::wire::{
 };
 use waylode_protocol::ProtocolError;
 
+/// Builds the rustls client configuration for the hosted-relay `wss://` connection.
+///
+/// The provider is `ring`, named explicitly so no process-default install is needed
+/// (rustls panics at connect time when none is set). Trust anchors are the OS root store,
+/// so a CA a user or their organisation installed keeps working. An empty store is an
+/// error, never an empty `RootCertStore` that would fail every handshake later, and
+/// certificate verification is rustls's default WebPKI verifier: it is never disabled.
+pub(crate) fn relay_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if !loaded.errors.is_empty() {
+        log::warn!(target: "wayloded", "relay tls: {} native root certificate load error(s): {:?}", loaded.errors.len(), loaded.errors);
+    }
+    relay_tls_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
+}
+
+/// The config for a given root set, split from the OS lookup so the fail-closed refusal is
+/// testable on every host. `load_errors` is only text for the refusal.
+pub(super) fn relay_tls_config_from_roots(
+    certs: Vec<rustls::pki_types::CertificateDer<'static>>,
+    load_errors: &str,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        return Err(format!(
+            "no usable root certificates in the OS trust store (errors: {load_errors})"
+        ));
+    }
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("protocol versions: {e}"))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(Arc::new(config))
+}
+
 /// WS close code sent by `gitpulse-relay` on device revocation or tier downgrade.
 pub const WS_CLOSE_REVOKED_OR_DOWNGRADED: u16 = 4003;
 
@@ -668,10 +706,17 @@ pub async fn run_host_tunnel_once(
         }
     }
 
-    let (ws_stream, _resp) = match tokio_tungstenite::connect_async(req).await {
-        Ok(pair) => pair,
-        Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
+    let connector = match relay_tls_client_config() {
+        Ok(cfg) => tokio_tungstenite::Connector::Rustls(cfg),
+        Err(e) => return TunnelSessionEnd::TransportError(format!("relay tls config: {e}")),
     };
+    let (ws_stream, _resp) =
+        match tokio_tungstenite::connect_async_tls_with_config(req, None, false, Some(connector))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) => return TunnelSessionEnd::TransportError(format!("ws connect failed: {e}")),
+        };
 
     let host_epoch = noise_mgr
         .lock()

@@ -220,7 +220,7 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
-    let isolation_policy = crate::commands::effective_isolation_policy().map_err(|msg| {
+    let isolation_policy = crate::isolation::effective::effective_isolation_policy().map_err(|msg| {
         release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
     })?;
     if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {
@@ -375,6 +375,7 @@ pub(crate) fn sync_peer_from_run_item(
             .and_then(|p| u32::try_from(p).ok())
             .filter(|p| *p > 0)
     });
+    let stamp = pid.and_then(process_birth::stamp);
     let _ = crate::engine::agent_bus::upsert_peer(
         cwd,
         crate::engine::agent_bus::PeerUpsert {
@@ -390,7 +391,8 @@ pub(crate) fn sync_peer_from_run_item(
             turn_state: Some(turn_state.to_owned()),
             auto_wake: Some(true),
             pid,
-            proc_start_ns: pid.and_then(process_birth::started_unix_nanos),
+            proc_start_ns: stamp.as_ref().map(|stamp| stamp.start_ns),
+            proc_identity: stamp.map(|stamp| stamp.identity),
             transcript_path: None,
         },
     );
@@ -663,10 +665,9 @@ pub(crate) fn deliver_peer_follow_up(
             "This managed attempt has no running process to send a follow-up to.",
         ));
     }
-    follow_up_answer(state.worker_call_current(
-        OP_CONTINUE,
-        continue_params_queued(id, request_id, message),
-    ))
+    follow_up_answer(
+        state.worker_call_current(OP_CONTINUE, continue_params_queued(id, request_id, message)),
+    )
 }
 
 #[cfg(test)]

@@ -20,10 +20,10 @@
 use crate::codeintel::worktree_overlay::{
     compute_worktree_dirty_nodes_readonly, open_worktree_or_anchor_csr, DirtyNodeScan,
 };
-use crate::engine::git_cli::{resolve_git_common_dir, validate_repo};
+use crate::engine::git_cli::{resolve_git_common_dir, validate_repo, validate_repo_git_safe};
 use crate::engine::object_quarantine::MergeCandidate;
 use crate::engine::worktree::{
-    admit_worktree_pair, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
+    admit_worktree_pair_git_safe, head_branch_from_metadata, list_worktrees_lite, WorktreeInfo,
 };
 use crate::ipc_error::CommandError;
 use devmap_query::RoaringBitmap;
@@ -122,6 +122,12 @@ pub struct AgentLaneClaim {
     pub owner_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_proc_start_ns: Option<u64>,
+    /// The owner's creation identity (see [`crate::workbench::process_birth::Stamp`]), recorded
+    /// with `owner_pid` and `owner_proc_start_ns` from one observation. It is the kernel's name
+    /// for the process, so a clock step cannot make a live owner read as a PID reuse. Absent on
+    /// records written before it existed, which fall back to the start stamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_proc_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
 }
@@ -182,6 +188,10 @@ pub struct PeerRecord {
     pub pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proc_start_ns: Option<u64>,
+    /// The process's creation identity, recorded with `pid` and `proc_start_ns` from one
+    /// observation; see [`AgentLaneClaim::owner_proc_identity`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_path: Option<String>,
     /// Short skill tokens the peer advertised (see [`PeerPresence`]); untrusted.
@@ -312,6 +322,9 @@ pub struct PeerUpsert {
     pub auto_wake: Option<bool>,
     pub pid: Option<u32>,
     pub proc_start_ns: Option<u64>,
+    /// Creation identity of `pid`, paired with `proc_start_ns`; `None` when the writer could
+    /// not observe both together.
+    pub proc_identity: Option<String>,
     pub transcript_path: Option<String>,
 }
 
@@ -1313,8 +1326,20 @@ fn with_bus_lock<T>(
     f()
 }
 
+/// The lanes directory of a repository a person approved. The bus is Waylode
+/// state under the repository's `.git` (claims, peers, messages), so every
+/// writer, and every reader that acknowledges, resolves it here.
 fn lanes_dir_for_repo(repo_path: &str) -> Result<(PathBuf, PathBuf), CommandError> {
-    let repo = validate_repo(repo_path)?;
+    lanes_dir_admitted(validate_repo(repo_path)?)
+}
+
+/// [`lanes_dir_for_repo`] for a view that only reads the bus: an inert
+/// repository is admitted too.
+fn lanes_dir_for_repo_git_safe(repo_path: &str) -> Result<(PathBuf, PathBuf), CommandError> {
+    lanes_dir_admitted(validate_repo_git_safe(repo_path)?)
+}
+
+fn lanes_dir_admitted(repo: PathBuf) -> Result<(PathBuf, PathBuf), CommandError> {
     let common = resolve_git_common_dir(&repo)?;
     let dir = LANES_SUBDIR
         .split('/')
@@ -1493,18 +1518,65 @@ fn find_peer_for_selector<'a>(peers: &'a [PeerRecord], selector: &str) -> Option
     })
 }
 
-fn resolve_lane_owner_from_peers(
-    peers: &[PeerRecord],
-    agent_id: &str,
-) -> (Option<u32>, Option<u64>, Option<String>) {
+/// What `peers.json` knows of a lane owner: the process (pid, start, identity as recorded,
+/// one unit) and the session.
+struct LaneOwnerFromPeer {
+    pid: Option<u32>,
+    start_ns: Option<u64>,
+    identity: Option<String>,
+    session_id: Option<String>,
+}
+
+fn resolve_lane_owner_from_peers(peers: &[PeerRecord], agent_id: &str) -> LaneOwnerFromPeer {
     if let Some(peer) = find_peer_for_selector(peers, agent_id) {
-        return (
-            peer.pid,
-            peer.proc_start_ns,
-            peer.provider_session_id.clone(),
-        );
+        return LaneOwnerFromPeer {
+            pid: peer.pid,
+            start_ns: peer.proc_start_ns,
+            identity: peer.proc_identity.clone(),
+            session_id: peer.provider_session_id.clone(),
+        };
     }
-    (None, None, uuid_suffix_if_canonical(agent_id))
+    LaneOwnerFromPeer {
+        pid: None,
+        start_ns: None,
+        identity: None,
+        session_id: uuid_suffix_if_canonical(agent_id),
+    }
+}
+
+/// The creation identity a peer record keeps after `update`. pid, start and identity are one
+/// observation: the previous identity survives only when the update leaves the process it
+/// names untouched. An update that moves the pid or the start without supplying an identity
+/// clears it, so a stale identity can never be paired with a different process (that would
+/// read a live agent as gone).
+fn merged_proc_identity(prev: &PeerRecord, update: &PeerUpsert) -> Option<String> {
+    if let Some(identity) = update.proc_identity.clone() {
+        return Some(identity);
+    }
+    let same_pid = update.pid.is_none() || update.pid == prev.pid;
+    let same_start = update.proc_start_ns.is_none() || update.proc_start_ns == prev.proc_start_ns;
+    (same_pid && same_start)
+        .then(|| prev.proc_identity.clone())
+        .flatten()
+}
+
+/// The owner process a lane claim records: an explicit pid wins, else the peer's. Start and
+/// identity are bound with the pid they were observed for, never mixed across sources.
+fn bind_lane_owner(
+    owner_pid: Option<u32>,
+    owner_proc_start_ns: Option<u64>,
+    peer: &LaneOwnerFromPeer,
+) -> (Option<u32>, Option<u64>, Option<String>) {
+    match (owner_pid, owner_proc_start_ns) {
+        // The caller named the pid and the start: no identity was observed for that pair.
+        (Some(pid), Some(start)) => (Some(pid), Some(start), None),
+        (Some(pid), None) => match crate::workbench::process_birth::stamp(pid) {
+            Some(stamp) => (Some(pid), Some(stamp.start_ns), Some(stamp.identity)),
+            None => (Some(pid), None, None),
+        },
+        (None, Some(start)) => (peer.pid, Some(start), None),
+        (None, None) => (peer.pid, peer.start_ns, peer.identity.clone()),
+    }
 }
 
 /// Registers or updates an agent lane's active worktree, sparse cone, and pre-edit
@@ -1581,16 +1653,10 @@ pub fn register_or_update_lane_with_owner(
             &resolve_live_sessions_for_lanes,
         );
 
-        let (peer_pid, peer_start, peer_sid) =
-            resolve_lane_owner_from_peers(&peers_state.peers, &agent);
-        let bound_pid = owner_pid.or(peer_pid);
-        let bound_start = if owner_pid.is_some() {
-            owner_proc_start_ns
-                .or_else(|| owner_pid.and_then(crate::workbench::process_birth::started_unix_nanos))
-        } else {
-            owner_proc_start_ns.or(peer_start)
-        };
-        let bound_sid = explicit_sid.or(peer_sid);
+        let peer_owner = resolve_lane_owner_from_peers(&peers_state.peers, &agent);
+        let (bound_pid, bound_start, bound_identity) =
+            bind_lane_owner(owner_pid, owner_proc_start_ns, &peer_owner);
+        let bound_sid = explicit_sid.or(peer_owner.session_id);
 
         let record = AgentLaneClaim {
             agent_id: agent.clone(),
@@ -1605,6 +1671,7 @@ pub fn register_or_update_lane_with_owner(
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
             owner_pid: bound_pid,
             owner_proc_start_ns: bound_start,
+            owner_proc_identity: bound_identity,
             session_id: bound_sid,
         };
 
@@ -1816,7 +1883,12 @@ fn is_lane_structurally_live_with_peers(lane: &AgentLaneClaim, peers: &[PeerReco
     if let Some(pid) = lane.owner_pid {
         if let Some(start_ns) = lane.owner_proc_start_ns {
             if matches!(
-                crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+                crate::workbench::process_birth::recorded_liveness(
+                    pid,
+                    start_ns,
+                    lane.owner_proc_identity.as_deref(),
+                    &crate::workbench::process_birth::running_since,
+                ),
                 crate::workbench::process_birth::Liveness::Gone
             ) {
                 return false;
@@ -1832,7 +1904,12 @@ fn is_lane_structurally_live_with_peers(lane: &AgentLaneClaim, peers: &[PeerReco
         }) {
             if let (Some(pid), Some(start_ns)) = (peer.pid, peer.proc_start_ns) {
                 if matches!(
-                    crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+                    crate::workbench::process_birth::recorded_liveness(
+                        pid,
+                        start_ns,
+                        peer.proc_identity.as_deref(),
+                        &crate::workbench::process_birth::running_since,
+                    ),
                     crate::workbench::process_birth::Liveness::Gone
                 ) {
                     return false;
@@ -1929,7 +2006,7 @@ fn filter_live_lanes_with_peers(
 
 /// Lists all registered parallel agent lanes in this repository family (raw persisted rows).
 pub fn list_lanes(repo_path: &str) -> Result<Vec<AgentLaneClaim>, CommandError> {
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: ClaimsState = read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
         Ok(state.lanes)
@@ -1946,7 +2023,7 @@ pub(crate) fn list_live_lanes_at(
     repo_path: &str,
     now_ms: u64,
 ) -> Result<Vec<AgentLaneClaim>, CommandError> {
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let (lanes, peers) = with_bus_lock(&lanes_dir, false, || {
         let state: ClaimsState = read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
         let peers_state: PeersState =
@@ -2095,7 +2172,12 @@ fn transfer_lanes_claims_locked(
         })
         .unwrap_or_else(|| repo_path.trim().to_string());
 
-    let (to_pid, to_start, to_sid) = resolve_lane_owner_from_peers(&peers_state.peers, to_peer);
+    let LaneOwnerFromPeer {
+        pid: to_pid,
+        start_ns: to_start,
+        identity: to_identity,
+        session_id: to_sid,
+    } = resolve_lane_owner_from_peers(&peers_state.peers, to_peer);
     let to_agent_id = to_record
         .map(|r| r.peer_id.clone())
         .unwrap_or_else(|| to_peer.to_string());
@@ -2131,6 +2213,7 @@ fn transfer_lanes_claims_locked(
         if lane.owner_pid.is_none() {
             lane.owner_pid = to_pid;
             lane.owner_proc_start_ns = to_start;
+            lane.owner_proc_identity = to_identity.clone();
         }
         if lane.session_id.is_none() {
             lane.session_id = to_sid.clone();
@@ -2153,6 +2236,7 @@ fn transfer_lanes_claims_locked(
             expires_at_ms: Some(now.saturating_add(LANE_CLAIM_TTL_MS)),
             owner_pid: to_pid,
             owner_proc_start_ns: to_start,
+            owner_proc_identity: to_identity,
             session_id: to_sid.clone(),
         };
         state.lanes.push(lane.clone());
@@ -2898,9 +2982,9 @@ fn post_message_locked(
         append_bus_message_in_lock(&lanes_dir, prepared)
     })
     .inspect(|persisted| {
-        #[cfg(not(test))]
+        #[cfg(all(not(test), feature = "gui"))]
         crate::workbench::notifications::sync_graft_inbox_message(persisted);
-        #[cfg(test)]
+        #[cfg(any(test, not(feature = "gui")))]
         let _ = persisted;
     })
 }
@@ -3850,7 +3934,12 @@ fn peer_provably_dead(p: &PeerRecord) -> bool {
     }
     if let (Some(pid), Some(start_ns)) = (p.pid, p.proc_start_ns) {
         if !matches!(
-            crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+            crate::workbench::process_birth::recorded_liveness(
+                pid,
+                start_ns,
+                p.proc_identity.as_deref(),
+                &crate::workbench::process_birth::running_since,
+            ),
             crate::workbench::process_birth::Liveness::Gone
         ) {
             return false;
@@ -4186,6 +4275,7 @@ fn upsert_peer_checked(
                 auto_wake: update.auto_wake.unwrap_or(prev.auto_wake),
                 pid: update.pid.or(prev.pid),
                 proc_start_ns: update.proc_start_ns.or(prev.proc_start_ns),
+                proc_identity: merged_proc_identity(prev, &update),
                 transcript_path: transcript_path.or_else(|| prev.transcript_path.clone()),
                 skills: prev.skills.clone(),
                 status_note: prev.status_note.clone(),
@@ -4227,6 +4317,7 @@ fn upsert_peer_checked(
                 auto_wake: update.auto_wake.unwrap_or(false),
                 pid: update.pid,
                 proc_start_ns: update.proc_start_ns,
+                proc_identity: update.proc_identity.clone(),
                 transcript_path,
                 skills: Vec::new(),
                 status_note: None,
@@ -4714,7 +4805,12 @@ pub(crate) fn is_external_peer_auto_wake_opted_in(repo_path: &str, session_id: &
             return false;
         };
         matches!(
-            crate::workbench::process_birth::running_since(pid, u128::from(start_ns)),
+            crate::workbench::process_birth::recorded_liveness(
+                pid,
+                start_ns,
+                peer.proc_identity.as_deref(),
+                &crate::workbench::process_birth::running_since,
+            ),
             crate::workbench::process_birth::Liveness::Alive
         )
     })
@@ -4836,7 +4932,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
     has_transcript: &dyn Fn(&str, &str) -> bool,
     parent_of: &dyn Fn(u32) -> Option<(u32, u64)>,
 ) -> Result<Vec<ReconciledPeer>, CommandError> {
-    let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     let repo_common = resolve_git_common_dir(&repo).ok();
     let stored: PeersState = with_bus_lock(&lanes_dir, false, || {
         read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)
@@ -4865,7 +4961,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
     // and `<private_git_dir>/HEAD` with zero subprocess spawns so active sessions in
     // sibling linked worktrees are never invisible during critical pressure.
     if wt_paths.is_empty() {
-        let fallback_checkouts = admit_worktree_pair(repo_path, repo_path)
+        let fallback_checkouts = admit_worktree_pair_git_safe(repo_path, repo_path)
             .map(|pair| pair.best_effort_checkouts())
             .unwrap_or_else(|_| vec![repo.clone()]);
         // Recorded in the spelling `git worktree list` gives the same
@@ -4933,7 +5029,12 @@ pub(crate) fn list_reconciled_peers_with_tree(
         }
         if let Some(start_ns) = peer.proc_start_ns {
             if !matches!(
-                alive_probe(pid, u128::from(start_ns)),
+                crate::workbench::process_birth::recorded_liveness(
+                    pid,
+                    start_ns,
+                    peer.proc_identity.as_deref(),
+                    alive_probe,
+                ),
                 crate::workbench::process_birth::Liveness::Alive
             ) {
                 continue;
@@ -4995,7 +5096,12 @@ pub(crate) fn list_reconciled_peers_with_tree(
         if !is_alive {
             if let (Some(pid), Some(start_ns)) = (peer.pid, peer.proc_start_ns) {
                 if peer.turn_state != "exited" {
-                    match alive_probe(pid, u128::from(start_ns)) {
+                    match crate::workbench::process_birth::recorded_liveness(
+                        pid,
+                        start_ns,
+                        peer.proc_identity.as_deref(),
+                        alive_probe,
+                    ) {
                         crate::workbench::process_birth::Liveness::Alive => is_alive = true,
                         crate::workbench::process_birth::Liveness::Gone => {}
                         crate::workbench::process_birth::Liveness::Unknown(why) => {
@@ -5132,6 +5238,7 @@ pub(crate) fn list_reconciled_peers_with_tree(
                 auto_wake: false,
                 pid: Some(sess.pid),
                 proc_start_ns: sess.start_us.map(|us| us.saturating_mul(1000)),
+                proc_identity: None,
                 transcript_path: None,
                 updated_at_ms: now_epoch_ms(),
                 capabilities: None,
@@ -5395,7 +5502,7 @@ pub fn read_thread_messages(
         None => None,
     };
     let t_filter = thread_key.map(str::trim).filter(|s| !s.is_empty());
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let latest_seq = state.next_seq;
@@ -5767,7 +5874,7 @@ pub fn create_work_handoff(
         Ok((handoff, msg))
     })?;
 
-    #[cfg(not(test))]
+    #[cfg(all(not(test), feature = "gui"))]
     crate::workbench::notifications::sync_graft_inbox_message(&msg);
     Ok((handoff, msg))
 }
@@ -5945,7 +6052,7 @@ pub fn transition_work_handoff(
     }
 
     release_work_ref_if_ended(&repo, &handoff);
-    #[cfg(not(test))]
+    #[cfg(all(not(test), feature = "gui"))]
     crate::workbench::notifications::sync_graft_inbox_message(&msg);
     Ok((handoff, msg))
 }
@@ -6222,7 +6329,7 @@ pub fn list_inbox_threads_filtered(
         .filter(|s| !s.is_empty() && *s != "all")
         .map(str::to_string);
 
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
     with_bus_lock(&lanes_dir, false, || {
         let state: MessagesState = read_messages_readonly(&lanes_dir.join(MESSAGES_FILE))?;
         let peers_state: PeersState =
@@ -6622,6 +6729,7 @@ fn merge_file_claims_into_radar_holders(
             updated_at_ms: ts_ms,
             expires_at_ms: None,
             owner_pid: None,
+            owner_proc_identity: None,
             owner_proc_start_ns: None,
             session_id,
         });
@@ -6715,7 +6823,7 @@ pub fn scan_parallel_agent_radar(
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
 
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let lanes = list_live_lanes(repo_path)?;
     let worktrees = list_worktrees_lite(repo_path)?;
     let non_bare: Vec<_> = worktrees.iter().filter(|w| !w.is_bare).collect();
@@ -7964,6 +8072,7 @@ mod tests {
                     turn_state: "idle".into(),
                     auto_wake: false,
                     pid: Some(101),
+                    proc_identity: None,
                     proc_start_ns: Some(1000),
                     transcript_path: None,
                     skills: Vec::new(),
@@ -7994,6 +8103,7 @@ mod tests {
                     turn_state: "running".into(),
                     auto_wake: true,
                     pid: Some(102),
+                    proc_identity: None,
                     proc_start_ns: Some(2000),
                     transcript_path: None,
                     skills: Vec::new(),
@@ -8273,6 +8383,7 @@ mod tests {
                 turn_state: Some("idle".into()),
                 auto_wake: None,
                 pid: Some(99001),
+                proc_identity: None,
                 proc_start_ns: Some(100),
                 transcript_path: Some("/tmp/ide.pb".into()),
             },
@@ -8296,6 +8407,7 @@ mod tests {
                 turn_state: Some("idle".into()),
                 auto_wake: None,
                 pid: Some(99002),
+                proc_identity: None,
                 proc_start_ns: Some(100),
                 transcript_path: None,
             },
@@ -10125,6 +10237,188 @@ mod tests {
             v["proc_start_ns"] = s.into();
         }
         v
+    }
+
+    /// `pid`, a recorded start that is `behind_secs` earlier than the process's real one (what a
+    /// clock step does to a Linux start stamp), and optionally its real identity.
+    fn own_process_json(behind_secs: u64, with_identity: bool) -> (u32, serde_json::Value) {
+        let me = std::process::id();
+        let stamp = crate::workbench::process_birth::stamp(me).expect("own stamp");
+        let mut v = serde_json::json!({
+            "pid": me,
+            "start": stamp.start_ns - behind_secs * 1_000_000_000,
+        });
+        if with_identity {
+            v["identity"] = stamp.identity.into();
+        }
+        (me, v)
+    }
+
+    /// The defect: a live agent whose recorded start the wall clock has since moved away from
+    /// (600 s here, past any window) read as a PID reuse and lost its lane. The creation
+    /// identity recorded beside the start answers instead; without one the start stamp still
+    /// decides, so a genuine reuse is still caught.
+    #[test]
+    fn a_lane_owner_with_a_creation_identity_stays_live_when_its_start_stamp_has_moved() {
+        let lane = |owner: &serde_json::Value, identity: Option<&str>| -> AgentLaneClaim {
+            let mut v = serde_json::json!({
+                "agent_id": "claude:a", "branch": "main", "worktree_path": null,
+                "sparse_cone": [], "claimed_files": [], "claimed_symbols": [],
+                "updated_at_ms": 1,
+                "owner_pid": owner["pid"], "owner_proc_start_ns": owner["start"],
+            });
+            if let Some(id) = identity {
+                v["owner_proc_identity"] = id.into();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let (_, moved) = own_process_json(600, true);
+        let identity = moved["identity"].as_str().unwrap().to_string();
+        assert!(
+            is_lane_structurally_live_with_peers(&lane(&moved, Some(&identity)), &[]),
+            "a live owner with its identity must keep its lane"
+        );
+        assert!(
+            !is_lane_structurally_live_with_peers(&lane(&moved, None), &[]),
+            "a legacy claim is still judged by its start stamp (PID reuse caught)"
+        );
+        assert!(
+            !is_lane_structurally_live_with_peers(
+                &lane(&moved, Some(&format!("{identity}0"))),
+                &[]
+            ),
+            "another process's identity on this PID is a reuse"
+        );
+    }
+
+    #[test]
+    fn a_peer_with_a_creation_identity_is_not_provably_dead_when_its_start_stamp_has_moved() {
+        let peer = |owner: &serde_json::Value, with_identity: bool| -> PeerRecord {
+            let mut v = peer_json(
+                "claude:a",
+                "claude",
+                owner["pid"].as_u64().map(|p| p as u32),
+                owner["start"].as_u64(),
+                1,
+            );
+            if with_identity {
+                v["proc_identity"] = owner["identity"].clone();
+            }
+            serde_json::from_value(v).unwrap()
+        };
+        let (_, moved) = own_process_json(600, true);
+        assert!(!peer_provably_dead(&peer(&moved, true)));
+        assert!(
+            peer_provably_dead(&peer(&moved, false)),
+            "without an identity the stale start stamp still reads as a reuse"
+        );
+    }
+
+    #[test]
+    fn a_peer_update_that_moves_the_process_clears_the_identity_it_cannot_vouch_for() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let sid = "66666666-6666-4666-8666-666666666666";
+        let upsert = |pid: Option<u32>, start: Option<u64>, identity: Option<&str>| {
+            upsert_peer(
+                anchor,
+                PeerUpsert {
+                    provider: "claude".into(),
+                    surface: "external_cli".into(),
+                    provider_session_id: Some(sid.into()),
+                    worktree_path: anchor.into(),
+                    pid,
+                    proc_start_ns: start,
+                    proc_identity: identity.map(str::to_string),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let first = upsert(Some(4242), Some(10), Some("linux:boot:4242:10"));
+        assert_eq!(first.proc_identity.as_deref(), Some("linux:boot:4242:10"));
+        // A heartbeat that names no process keeps the whole unit.
+        assert_eq!(
+            upsert(None, None, None).proc_identity.as_deref(),
+            Some("linux:boot:4242:10")
+        );
+        // The same pid and start restated without an identity keeps it too.
+        assert_eq!(
+            upsert(Some(4242), Some(10), None).proc_identity.as_deref(),
+            Some("linux:boot:4242:10")
+        );
+        // A new start for the pid is another process: the old identity must not survive.
+        assert_eq!(upsert(Some(4242), Some(99), None).proc_identity, None);
+        let again = upsert(Some(4242), Some(99), Some("linux:boot:4242:99"));
+        assert_eq!(again.proc_identity.as_deref(), Some("linux:boot:4242:99"));
+        // A different pid with no identity clears it.
+        let moved = upsert(Some(5151), None, None);
+        assert_eq!(moved.pid, Some(5151));
+        assert_eq!(moved.proc_identity, None);
+    }
+
+    #[test]
+    fn the_creation_identity_round_trips_and_older_or_newer_files_still_load() {
+        let with: PeerRecord = serde_json::from_value({
+            let mut v = peer_json("claude:a", "claude", Some(7), Some(9), 1);
+            v["proc_identity"] = "linux:b:7:9".into();
+            v["a_field_a_newer_build_wrote"] = true.into();
+            v
+        })
+        .expect("an unknown key never fails the record");
+        assert_eq!(with.proc_identity.as_deref(), Some("linux:b:7:9"));
+        let echoed = serde_json::to_value(&with).unwrap();
+        assert_eq!(echoed["proc_identity"], "linux:b:7:9");
+        let without: PeerRecord =
+            serde_json::from_value(peer_json("claude:a", "claude", Some(7), Some(9), 1)).unwrap();
+        assert_eq!(without.proc_identity, None);
+        assert!(
+            serde_json::to_value(&without)
+                .unwrap()
+                .get("proc_identity")
+                .is_none(),
+            "an absent identity is not written, so older readers see the file they know"
+        );
+        let lane: AgentLaneClaim = serde_json::from_value(serde_json::json!({
+            "agent_id": "a", "branch": "b", "worktree_path": null, "sparse_cone": [],
+            "claimed_files": [], "claimed_symbols": [], "updated_at_ms": 1,
+            "owner_proc_identity": "linux:b:7:9"
+        }))
+        .unwrap();
+        assert_eq!(lane.owner_proc_identity.as_deref(), Some("linux:b:7:9"));
+    }
+
+    #[test]
+    fn a_lane_owner_is_bound_with_the_process_its_identity_was_observed_for() {
+        let me = std::process::id();
+        let here = crate::workbench::process_birth::stamp(me).unwrap();
+        let peer = LaneOwnerFromPeer {
+            pid: Some(31),
+            start_ns: Some(32),
+            identity: Some("linux:b:31:32".into()),
+            session_id: None,
+        };
+        // No pid named: the peer's whole unit.
+        assert_eq!(
+            bind_lane_owner(None, None, &peer),
+            (Some(31), Some(32), Some("linux:b:31:32".to_string()))
+        );
+        // A pid named: observed together with its own identity, never the peer's.
+        assert_eq!(
+            bind_lane_owner(Some(me), None, &peer),
+            (Some(me), Some(here.start_ns), Some(here.identity.clone()))
+        );
+        // A caller-supplied pid and start: nothing was observed for that pair.
+        assert_eq!(
+            bind_lane_owner(Some(me), Some(5), &peer),
+            (Some(me), Some(5), None)
+        );
+        // A caller-supplied start with the peer's pid: the peer's identity is not vouched for.
+        assert_eq!(
+            bind_lane_owner(None, Some(5), &peer),
+            (Some(31), Some(5), None)
+        );
     }
 
     #[test]

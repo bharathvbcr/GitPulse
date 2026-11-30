@@ -29,6 +29,8 @@ import { toastStore, type ToastAction } from "../stores/toastStore";
 import {
   attemptNotices,
   consumeTaskTerminal,
+  clearTrustPending,
+  taskTerminalRequests,
   enqueueTaskTerminal,
   hasTaskTerminalRequest,
   hostTabFor,
@@ -51,6 +53,9 @@ import { PROVIDER_LABELS } from "./vocabulary";
 import { defaultHandoff, type HandoffSettings } from "./taskHandoff";
 import { bounded, TASK_ACTION_TIMEOUT_MS } from "./taskActions";
 import { fallbackOnDeadline, withDeadline } from "../async/deadline";
+import { invoke } from "../ipc/invoke";
+import { isFullyTrusted, type TrustPreview } from "../repos/repositoryTrust";
+import { trustGranted } from "../repos/trustExtension";
 
 /**
  * The longest one host step of an attempt's start is waited for: the root
@@ -94,17 +99,18 @@ export function checkoutLabel(path: string): string {
  */
 export async function startTaskTerminal(run: RunRef): Promise<AttemptStart> {
   const place = await hostFor(await checkoutFor(run.cwd));
+  const unapproved = await lacksApproval(place.root);
   if (place.host) {
-    queueAttempt(run, place);
-    return { kind: "started" };
+    queueAttempt(run, place, unapproved);
+    return unapproved ? { kind: "waiting", reason: "trust", checkout: place.root } : { kind: "started" };
   }
   const refused = openRefusal(place.root);
   if (refused) return { kind: "failed", checkout: place.root, reason: refused };
-  queueAttempt(run, place);
+  queueAttempt(run, place, unapproved);
   // Queued already, so an open still in progress at the bound is "waiting
   // for the checkout" — true, and the request starts when the tab opens.
   const opened = await withDeadline(repoStore.openRepo(place.root, backgroundOpen()), ATTEMPT_HOST_STEP_MS).catch(fallbackOnDeadline(false));
-  return afterOpen(run, place.root, opened, "started");
+  return afterOpen(run, place.root, opened, "started", unapproved);
 }
 
 /**
@@ -127,13 +133,13 @@ function startFailure(object: string, reason: unknown): string {
   return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
 }
 
-function afterOpen(run: Pick<TaskRun, "id">, root: string, opened: boolean, success: "opened" | "started"): AttemptStart {
+function afterOpen(run: Pick<TaskRun, "id">, root: string, opened: boolean, success: "opened" | "started", unapproved: boolean): AttemptStart {
   const refused = openRefusal(root);
   if (refused) {
     consumeTaskTerminal(run.id);
     return { kind: "failed", checkout: root, reason: refused };
   }
-  if (trustPending(root)) return { kind: "waiting", reason: "trust", checkout: root };
+  if (unapproved || trustPending(root)) return { kind: "waiting", reason: "trust", checkout: root };
   return opened ? { kind: success } : { kind: "waiting", reason: "checkout", checkout: root };
 }
 
@@ -158,6 +164,22 @@ function openRefusal(root: string): string | null {
   return refused ? `${refused} Show terminal starts it once one is free.` : null;
 }
 
+/**
+ * Whether no person's approval covers `root`, so a terminal there would be
+ * refused by the backend: true for a refused repository and for an inert one
+ * (Git and read tools only), which a tab does not show as blocked. A read
+ * that fails counts as "no approval", never as approved: the request then
+ * waits as "Needs trust", and the button that resolves it re-reads and says
+ * what went wrong.
+ */
+async function lacksApproval(root: string): Promise<boolean> {
+  try {
+    return !isFullyTrusted(await withDeadline(invoke<TrustPreview>("cmd_repository_trust", { repoPath: root }), ATTEMPT_HOST_STEP_MS));
+  } catch {
+    return true;
+  }
+}
+
 /** The checkout opened as a repository GitPulse has not been told to trust. */
 function trustPending(root: string): boolean {
   return tabFor(root)?.trustRequired === true;
@@ -166,15 +188,41 @@ function trustPending(root: string): boolean {
 /**
  * Asks the reader to trust the checkout an attempt is waiting for — the
  * repository's own trust prompt, without switching the repository behind the
- * task sheet. Resolves to whether a tab was there to ask about.
+ * task sheet.
+ *
+ * Always asks, whether or not the checkout has a tab. A worktree hosted by
+ * another open checkout has none (`hostFor`), and the approval can cover the
+ * host and not the worktree, so "no tab" is not "nothing to ask": the prompt
+ * is about the worktree's own path (`repoStore.trustRepo` takes any path).
  */
-export async function trustAttemptCheckout(run: Pick<TaskRun, "cwd">): Promise<boolean> {
+export async function trustAttemptCheckout(run: Pick<TaskRun, "cwd">): Promise<void> {
   const place = await checkoutFor(run.cwd);
   const tab = tabFor(place.root);
-  if (!tab) return false;
-  await repoStore.trustTab(tab.id);
-  return true;
+  // A tab that opened blocked is granted in place and re-hydrated (`trustTab`).
+  // One that opened inert (Git and read tools only, no approval) is not blocked,
+  // so `trustTab` had nothing to do and the button was a silent no-op; it asks
+  // the same question through the repository's own prompt.
+  if (tab?.trustRequired) await repoStore.trustTab(tab.id);
+  else await repoStore.trustRepo(tab?.path ?? place.root);
+  // Waiting requests start only once the approval is confirmed to cover the
+  // checkout: a declined prompt leaves them waiting, a grant lifts the wait.
+  await liftTrustWait(place.root);
 }
+
+/** Lifts the trust wait on `root` when a person's approval now covers it. */
+async function liftTrustWait(root: string): Promise<void> {
+  if (!(await lacksApproval(root))) clearTrustPending(root, { caseInsensitive: isCaseInsensitiveFs() });
+}
+
+// A grant made anywhere (the sidebar notice, the launch seam, a mutation's
+// retry, Settings' folder list) is announced by `requestRepositoryTrust`. A
+// wait is read again against the approval, never lifted on the announcement
+// alone: the grant may have been for a different checkout.
+trustGranted.subscribe((granted) => {
+  if (!granted) return;
+  const roots = new Set(get(taskTerminalRequests).filter((request) => request.trustPending).map((request) => request.repoPath));
+  for (const root of roots) void liftTrustWait(root);
+});
 
 /** The checkout a directory belongs to, and where below its root the directory is. */
 interface Placement {
@@ -275,16 +323,18 @@ export async function showAttemptTerminal(run: RunRef): Promise<AttemptStart> {
     if (focused.ok) return { kind: "opened" };
   }
   const place = await hostFor(await checkoutFor(run.cwd));
+  const unapproved = await lacksApproval(place.root);
   if (place.host) {
-    queueAttempt(run, place);
+    queueAttempt(run, place, unapproved);
     const shown = await showCheckout(place.host);
+    if (unapproved) return { kind: "waiting", reason: "trust", checkout: place.root };
     return shown === "opened" ? { kind: "opened" } : { kind: "waiting", reason: "checkout", checkout: place.host };
   }
   const refused = openRefusal(place.root);
   if (refused) return { kind: "failed", checkout: place.root, reason: refused };
-  queueAttempt(run, place);
+  queueAttempt(run, place, unapproved);
   const shown = await showCheckout(place.root);
-  return afterOpen(run, place.root, shown === "opened", "opened");
+  return afterOpen(run, place.root, shown === "opened", "opened", unapproved);
 }
 
 /**
@@ -302,7 +352,7 @@ export function attemptStartNote(outcome: AttemptStart): string | null {
   switch (outcome.kind) {
     case "failed": return openFailure(outcome.checkout, outcome.reason);
     case "waiting": return outcome.reason === "trust"
-      ? `Waiting for you to trust ${checkoutLabel(outcome.checkout)}. It opened without asking; trust it and the agent starts.`
+      ? `Waiting for you to trust ${checkoutLabel(outcome.checkout)}. Choose Trust checkout and the agent starts.`
       : `Waiting for ${checkoutLabel(outcome.checkout)} to open.`;
     default: return null;
   }
@@ -414,12 +464,17 @@ function liveAttemptSession(runId: string): TerminalSessionRecord | undefined {
   );
 }
 
-function queueAttempt(run: RunRef, place: Placement): void {
+function queueAttempt(run: RunRef, place: Placement, trustPending = false): void {
   enqueueTaskTerminal({
     runId: run.id, repoPath: place.root, provider: run.provider, title: run.task_title,
+    ...(trustPending ? { trustPending: true } : {}),
     ...(place.startDir ? { startDir: place.startDir } : {}),
     ...(place.family ? { family: place.family } : {}),
   });
+  // A request already queued is absorbed by the queue, so a read that finds the
+  // checkout approved must lift its wait itself: it was queued unapproved, and
+  // a grant made elsewhere since has not reached it.
+  if (!trustPending) clearTrustPending(place.root, { caseInsensitive: isCaseInsensitiveFs() });
   // A session a reloaded page left running for this attempt gives up its
   // adopted record now, before the tab that takes the same process over
   // reserves a slot. Queued first, so the request that stands is this one.

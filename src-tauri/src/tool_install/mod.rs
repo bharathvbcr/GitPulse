@@ -382,13 +382,16 @@ fn store_network_ladder(tool: ExternalTool, assessment: LadderAssessment) {
     });
 }
 
+#[cfg(feature = "gui")]
 static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
 static PROGRESS_LAST: Mutex<Option<Instant>> = Mutex::new(None);
 
+#[cfg(feature = "gui")]
 pub fn set_app_handle(handle: tauri::AppHandle) {
     let _ = APP.set(handle);
 }
 
+#[cfg(feature = "gui")]
 fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
     let trimmed = line.trim();
     if trimmed.is_empty() {
@@ -417,6 +420,10 @@ fn emit_progress(tool: ExternalTool, line: &str, rung: Option<InstallRung>) {
         );
     }
 }
+
+/// No window to tell without the desktop shell.
+#[cfg(not(feature = "gui"))]
+fn emit_progress(_tool: ExternalTool, _line: &str, _rung: Option<InstallRung>) {}
 
 pub fn request_cancel() {
     cancel_flag().store(true, Ordering::SeqCst);

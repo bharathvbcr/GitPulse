@@ -1943,7 +1943,7 @@ pub(crate) fn compute_worktree_dirty_nodes_readonly(
     repo_path: &str,
     fallback_anchor: Option<&Path>,
 ) -> Result<DirtyNodeScan, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = crate::engine::validate_repo_git_safe(repo_path)?;
     refuse_legacy_base_store_ref(&repo)?;
 
     let prefer_stacked = is_sparse_worktree(&repo) && has_stack_lease_or_legacy_ref(&repo);

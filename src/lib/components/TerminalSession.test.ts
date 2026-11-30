@@ -517,7 +517,9 @@ describe("TerminalSession bypass prompt and status announcements", () => {
   });
 
   it("announces the error assertively, in full", () => {
-    const alert = source.match(/<span role="alert"[^>]*>\{error\}<\/span>/)?.[0] ?? "";
+    // The text is the error itself, or, for a trust refusal, the sentence that
+    // names the Trust button beside it; never a truncated or tooltip-only one.
+    const alert = source.match(/<span role="alert"[^>]*>\{(?:error|trustNeeded[\s\S]*?: error)\}<\/span>/)?.[0] ?? "";
     expect(alert).not.toBe("");
     expect(alert).not.toContain("truncate");
     expect(alert).toContain("break-words");

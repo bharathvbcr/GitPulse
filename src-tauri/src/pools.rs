@@ -22,6 +22,7 @@
 //! `Admission::Background` scope, so background work yields to the UI, WebKit
 //! and the PTY threads on a loaded Mac.
 
+#[cfg(feature = "gui")]
 use std::sync::OnceLock;
 
 /// Most threads tokio may start for `spawn_blocking`.
@@ -29,6 +30,7 @@ pub(crate) const MAX_BLOCKING_THREADS: usize = 64;
 
 /// The runtime tauri's `async_runtime` runs on. `async_runtime::set` takes a
 /// handle and "cannot drop the underlying runtime", so it lives here.
+#[cfg(feature = "gui")]
 static ASYNC_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 /// Async workers for a host with `cpus` logical cores: at least 2, so one
@@ -65,12 +67,13 @@ pub(crate) fn build_async_runtime(cpus: usize) -> std::io::Result<tokio::runtime
 /// A failure leaves tauri on its default runtime, which works; the returned
 /// note says so, for the caller to log once logging exists (this runs before
 /// it does).
+#[cfg(feature = "gui")]
 pub(crate) fn install_async_runtime() -> Option<String> {
     match build_async_runtime(logical_cpus()) {
         Ok(runtime) => {
             let handle = runtime.handle().clone();
             if ASYNC_RUNTIME.set(runtime).is_ok() {
-                tauri::async_runtime::set(handle);
+                crate::rt::set(handle);
             }
             None
         }

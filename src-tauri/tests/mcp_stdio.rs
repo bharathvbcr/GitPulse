@@ -215,11 +215,16 @@ fn command_line_arguments_are_answered_without_serving() {
         let (code, stdout, stderr) = run_with_args(&[flag]);
         assert_eq!(code, Some(0), "{flag}: {stderr}");
         // The first line is the version alone, as it always was; the second
-        // names the one-shot commands, for mcp:doctor.
+        // names the one-shot commands, for mcp:doctor. `trust` is listed in
+        // every build, because every build routes it (`CLI_COMMANDS`, pinned
+        // to `SERVER_COMMANDS` in scripts/check-mcp-install.mjs): the headless
+        // build grants, and the desktop build answers it with a pointer to the
+        // app and exit 1 rather than "unexpected argument". What each build
+        // does with it is `trust_cli_process.rs`, which is cfg-split by build.
         assert_eq!(
             stdout,
             format!(
-                "waylode-mcp {}\ncommands: tools, describe, call, read\n",
+                "waylode-mcp {}\ncommands: tools, describe, call, read, trust\n",
                 env!("CARGO_PKG_VERSION")
             ),
             "{flag}"
@@ -514,12 +519,22 @@ fn a_one_shot_write_is_held_to_repository_trust() {
     assert!(stderr.contains("untrusted_repository"), "{stderr}");
 }
 
-/// A read that could not look must not exit like one that looked and found
-/// nothing. On an untrusted repository the DevMap tools answer
-/// `available: false` (exit 3), and `gitpulse_provenance` is a tool error
-/// (exit 1) rather than an all-null "unexamined" record under exit 0.
-#[test]
-fn a_one_shot_read_on_an_untrusted_repository_is_not_exit_zero() {
+/// A repository whose Git config names a program (a hooks path), the way a
+/// hostile clone would. Only a person's approval admits it; a plain
+/// `git init` is inert and is admitted for Git and read tools without one.
+fn program_naming_repository() -> tempfile::TempDir {
+    let repo = plain_repository();
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(repo.path().join(".git/config"))
+        .expect("the repository's config");
+    config
+        .write_all(b"[core]\n\thooksPath = hooks-elsewhere\n")
+        .expect("append a hooks path");
+    repo
+}
+
+fn plain_repository() -> tempfile::TempDir {
     let repo = tempfile::tempdir().expect("repo");
     assert!(Command::new("git")
         .args(["init", "-q"])
@@ -527,6 +542,125 @@ fn a_one_shot_read_on_an_untrusted_repository_is_not_exit_zero() {
         .status_locked()
         .expect("git init")
         .success());
+    repo
+}
+
+/// A plain repository with one commit, so a read about `HEAD` has something to
+/// answer about.
+fn committed_repository() -> tempfile::TempDir {
+    let repo = plain_repository();
+    assert!(Command::new("git")
+        .args([
+            "-c",
+            "user.name=Inert Fixture",
+            "-c",
+            "user.email=inert@fixture.invalid"
+        ])
+        .args(["commit", "-q", "--allow-empty", "-m", "first"])
+        .current_dir(repo.path())
+        .status_locked()
+        .expect("git commit")
+        .success());
+    repo
+}
+
+/// What each of an inert repository's reads actually returns, one pinned
+/// outcome per tool, read from a real run of the binary rather than guessed.
+/// The companion of the test below, which pins the refusal for a repository
+/// that names a program. An answer can be an incomplete one (exit 3: a DevMap
+/// index nobody built, a ledger nobody initialised), which is a different thing
+/// from "trust required"; the two are told apart here by the exact exit and the
+/// parsed envelope, not by one absent string. A tool that now fails for an
+/// unrelated reason, or is rerouted through either refusal code, fails this.
+#[test]
+fn a_one_shot_read_on_an_inert_repository_is_answered_not_refused() {
+    let repo = committed_repository();
+    let path = format!("repo_path={}", repo.path().to_str().expect("utf-8 path"));
+    let json = |code: Option<i32>, stdout: &str, stderr: &str| -> Value {
+        serde_json::from_str(stdout).unwrap_or_else(|e| {
+            panic!("exit {code:?}, stdout is not JSON ({e}): {stdout}\n{stderr}")
+        })
+    };
+    let not_refused = |what: &str, stdout: &str, stderr: &str| {
+        for refusal in ["REPOSITORY_TRUST_REQUIRED", "untrusted_repository"] {
+            assert!(
+                !stdout.contains(refusal) && !stderr.contains(refusal),
+                "{what} was refused ({refusal}) for an inert repository\nstdout: {stdout}\nstderr: {stderr}"
+            );
+        }
+    };
+
+    // The status board: an answer, flagged incomplete (exit 3) because this
+    // fixture has no DevMap index and no ledger, and it says which parts.
+    for name in ["waylode_status", "gitpulse_status"] {
+        let (code, stdout, stderr) = run_one_shot(&["call", name, &path]);
+        not_refused(name, &stdout, &stderr);
+        assert_eq!(code, Some(3), "{name}\nstdout: {stdout}\nstderr: {stderr}");
+        let answer = json(code, &stdout, &stderr);
+        assert!(answer.is_object(), "{name}: {answer}");
+        assert_eq!(answer["codeintel"]["available"], false, "{name}: {answer}");
+        assert!(stderr.contains("incomplete"), "{name}: {stderr}");
+    }
+
+    // DevMap: no index was built, said as `available: false` with the reason.
+    let (code, stdout, stderr) = run_one_shot(&["call", "devmap_status", &path]);
+    not_refused("devmap_status", &stdout, &stderr);
+    assert_eq!(code, Some(3), "stdout: {stdout}\nstderr: {stderr}");
+    let answer = json(code, &stdout, &stderr);
+    assert_eq!(answer["available"], false, "{answer}");
+    assert!(
+        answer["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("No devmap database")),
+        "{answer}"
+    );
+
+    // Whether a commit landed: a complete answer about the one commit.
+    let (code, stdout, stderr) = run_one_shot(&["call", "waylode_landed", &path, "commit=HEAD"]);
+    not_refused("waylode_landed", &stdout, &stderr);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let answer = json(code, &stdout, &stderr);
+    assert_eq!(answer["landed"], true, "{answer}");
+    assert_eq!(answer["error"], "", "{answer}");
+
+    // Provenance of a commit that exists: measured against the base.
+    let (code, stdout, stderr) =
+        run_one_shot(&["call", "waylode_provenance", &path, "commit_sha=HEAD"]);
+    not_refused("waylode_provenance HEAD", &stdout, &stderr);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let answer = json(code, &stdout, &stderr);
+    assert_eq!(answer["on_base"], true, "{answer}");
+    assert_eq!(answer["unmeasured_reason"], "", "{answer}");
+
+    // Provenance of a commit that does not exist is an answer that says so,
+    // not a trust refusal and not an all-null record that reads as examined.
+    let (code, stdout, stderr) = run_one_shot(&[
+        "call",
+        "waylode_provenance",
+        &path,
+        "commit_sha=0000000000000000000000000000000000000000",
+    ]);
+    not_refused("waylode_provenance zero sha", &stdout, &stderr);
+    assert_eq!(code, Some(0), "stdout: {stdout}\nstderr: {stderr}");
+    let answer = json(code, &stdout, &stderr);
+    assert_eq!(answer["verified"], false, "{answer}");
+    assert!(
+        answer["unmeasured_reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("does not name a commit")),
+        "{answer}"
+    );
+}
+
+/// A read that could not look must not exit like one that looked and found
+/// nothing. On an untrusted repository the DevMap tools answer
+/// `available: false` (exit 3), and `gitpulse_provenance` is a tool error
+/// (exit 1) rather than an all-null "unexamined" record under exit 0.
+#[test]
+fn a_one_shot_read_on_an_untrusted_repository_is_not_exit_zero() {
+    // A plain `git init` is inert (spec 004 T-52) and its reads are answered, so
+    // "untrusted" needs a repository whose own Git config names a program.
+    let repo = program_naming_repository();
     let path = format!("repo_path={}", repo.path().to_str().expect("utf-8 path"));
 
     let (code, stdout, stderr) = run_one_shot(&["call", "devmap_status", &path]);

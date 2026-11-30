@@ -103,7 +103,7 @@ pub fn serve(repo: &str) -> Result<AppFacets, String> {
     // Trust is decided here, before any memory is consulted, for every request.
     // Every read below is of the canonical path validation returned, never of
     // the string the peer sent, so a link swapped in afterwards is not followed.
-    let canonical = crate::engine::validate_repo(repo)
+    let canonical = crate::engine::validate_repo_git_safe(repo)
         .map_err(CommandError::into_message)?
         .to_string_lossy()
         .into_owned();

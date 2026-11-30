@@ -571,7 +571,7 @@ pub fn compute_freshness(
     commit_sha: &str,
     base_branch: Option<&str>,
 ) -> ProvenanceFreshness {
-    let repo = match validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(e) => return ProvenanceFreshness::unexamined(commit_sha, e.into_message()),
     };
@@ -1954,7 +1954,7 @@ pub fn landed(repo_path: &str, commit: &str, base_branch: Option<&str>) -> Lande
 /// The body of [`landed`], run with lazy fetch off.
 fn landed_unfenced(repo_path: &str, commit: &str, base_branch: Option<&str>) -> Landed {
     let base_name = base_branch.unwrap_or(DEFAULT_BASE);
-    let repo = match validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(error) => {
             return Landed::unknown(
@@ -2376,7 +2376,7 @@ pub fn freshness_batch_within(
     base_branch: Option<&str>,
     budget: usize,
 ) -> Vec<ProvenanceFreshness> {
-    let repo = match validate_repo(repo_path) {
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
         Ok(repo) => repo,
         Err(e) => {
             return revisions

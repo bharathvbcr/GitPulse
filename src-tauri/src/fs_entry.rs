@@ -4,6 +4,9 @@
 use std::io;
 use std::path::Path;
 
+#[cfg(unix)]
+mod private_group;
+
 /// Strips an ASCII `suffix` from the end of `text`, comparing ASCII
 /// case-insensitively, and returns what is left.
 ///
@@ -200,7 +203,10 @@ pub(crate) struct PinnedDir {
     /// established.
     ///
     /// Mode bits are the same signal Git's own `safe.directory` ownership
-    /// check uses. It does not model POSIX/NFSv4 ACLs: an ACL granting another
+    /// check uses, with one addition: on Linux, group write counts as private
+    /// when the group is this user's own and nobody else can be in it (see
+    /// `private_group`), so the 775 directories a `umask 002` host makes are
+    /// not refused. It does not model POSIX/NFSv4 ACLs: an ACL granting another
     /// user write on an ancestor would not show up here, so this answers
     /// "provably private", never "provably shared".
     pub(crate) exclusive: bool,
@@ -318,6 +324,38 @@ fn held_by_a_trusted_owner(metadata: &std::fs::Metadata) -> bool {
     owner == unsafe { libc::geteuid() } || owner == 0
 }
 
+/// Whether nobody but this user can write `entry`: no other-write bit, and a
+/// group-write bit only when the entry's group is a proven user-private group
+/// ([`private_group`], the T-57 rule). Owner is the caller's question. One
+/// predicate for every "is this ours alone" decision (inert admission, trusted
+/// folders, the holder test below), so they cannot drift apart.
+#[cfg(unix)]
+pub(crate) fn writable_by_this_user_only(entry: &std::fs::Metadata) -> bool {
+    writable_by_this_user_only_with(entry, private_group::is_private)
+}
+
+/// Whether `gid` is a group only this user can be in (the T-57 verdict), for
+/// callers outside this module that state the group question themselves.
+#[cfg(unix)]
+pub(crate) fn user_private_group(gid: u32) -> bool {
+    private_group::is_private(gid)
+}
+
+/// [`writable_by_this_user_only`] with the group verdict supplied, so a test can
+/// state a group on a host whose groups cannot be arranged.
+#[cfg(unix)]
+pub(crate) fn writable_by_this_user_only_with(
+    entry: &std::fs::Metadata,
+    group_holds_only_this_user: impl FnOnce(u32) -> bool,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match entry.mode() & 0o022 {
+        0 => true,
+        0o020 => group_holds_only_this_user(entry.gid()),
+        _ => false,
+    }
+}
+
 /// Is `entry` beyond the reach of every principal but this user and root?
 ///
 /// Answers the question the name asks, in the direction the name asks it:
@@ -328,13 +366,29 @@ fn held_by_a_trusted_owner(metadata: &std::fs::Metadata) -> bool {
 /// entry's own owner or root may rename it. That carve-out is what keeps a
 /// world-writable `/tmp` or `/Users/Shared` usable: without it every checkout
 /// under one would read as shared and be refused a terminal.
+///
+/// Group write alone does not cost privacy when the holder's group is one only
+/// this user can be in: a `umask 002` host gives every directory mode 775 and
+/// every user a group of their own, and refusing that would refuse every
+/// checkout under the home directory. Other write always does.
 #[cfg(unix)]
 fn holder_keeps_entry_private(holder: &std::fs::Metadata, entry: &std::fs::Metadata) -> bool {
+    holder_keeps_entry_private_with(holder, entry, private_group::is_private)
+}
+
+/// [`holder_keeps_entry_private`] with the group verdict supplied, so the
+/// decision can be tested on a host whose groups cannot be arranged.
+#[cfg(unix)]
+fn holder_keeps_entry_private_with(
+    holder: &std::fs::Metadata,
+    entry: &std::fs::Metadata,
+    group_holds_only_this_user: impl FnOnce(u32) -> bool,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     if !held_by_a_trusted_owner(holder) {
         return false;
     }
-    if holder.mode() & 0o022 == 0 {
+    if writable_by_this_user_only_with(holder, group_holds_only_this_user) {
         return true;
     }
     holder.mode() & 0o1000 != 0 && held_by_a_trusted_owner(entry)
@@ -888,6 +942,80 @@ mod bounded_read_tests {
 #[cfg(test)]
 mod tests {
     use super::rename_noreplace;
+
+    /// Group write is private exactly when the group verdict says so, other
+    /// write never is, and a holder with no group or other write is decided
+    /// without asking about its group at all.
+    #[cfg(unix)]
+    #[test]
+    fn group_write_is_private_only_when_the_group_holds_this_user_alone() {
+        use std::cell::Cell;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = tempfile::tempdir().unwrap();
+        let holder = base.path().join("holder");
+        let entry = holder.join("entry");
+        std::fs::create_dir_all(&entry).unwrap();
+        let decide = |mode: u32, alone: bool| {
+            std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(mode)).unwrap();
+            let holder_meta = std::fs::metadata(&holder).unwrap();
+            let entry_meta = std::fs::metadata(&entry).unwrap();
+            let asked = Cell::new(None);
+            let private =
+                super::holder_keeps_entry_private_with(&holder_meta, &entry_meta, |gid| {
+                    asked.set(Some(gid));
+                    alone
+                });
+            (private, asked.get())
+        };
+        let gid = std::fs::metadata(&holder).unwrap().gid();
+
+        assert_eq!(decide(0o775, true), (true, Some(gid)));
+        assert_eq!(decide(0o770, true), (true, Some(gid)));
+        assert_eq!(decide(0o775, false), (false, Some(gid)));
+        assert_eq!(
+            decide(0o777, true),
+            (false, None),
+            "other write is never private"
+        );
+        assert_eq!(decide(0o757, true), (false, None));
+        assert_eq!(
+            decide(0o755, false),
+            (true, None),
+            "no group lookup for a 755 holder"
+        );
+        assert_eq!(
+            decide(0o1777, false),
+            (true, None),
+            "the sticky carve-out is unchanged"
+        );
+        std::fs::set_permissions(&holder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Off Linux the group-of-one rule cannot be proved, so it never applies.
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn the_group_of_one_rule_never_applies_off_linux() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let gid = std::fs::metadata(home.path()).unwrap().gid();
+        assert!(!super::private_group::is_private(gid));
+        // SAFETY: `getegid` reads this process's own credentials and cannot fail.
+        assert!(!super::private_group::is_private(unsafe {
+            libc::getegid()
+        }));
+    }
+
+    /// The real lookup, where it runs: the root group has root as a member by
+    /// its own primary group, so it is never this (non-root) user's alone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_root_group_is_never_held_by_this_user_alone() {
+        // SAFETY: `geteuid` reads this process's own credentials and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        assert!(!super::private_group::is_private(0));
+    }
 
     #[cfg(windows)]
     #[test]

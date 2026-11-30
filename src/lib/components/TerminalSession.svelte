@@ -249,6 +249,7 @@
   import { openExternal } from "../desktop/openExternal";
   import { isLoopbackUrl } from "../browser/browserSession";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
+  import { requestRepositoryTrust } from "../repos/repositoryTrust";
   import { repoStore } from "../stores/repoStore";
   import { linksForRow, resolveLinkAction, type LinkBuffer, type LinkRange } from "../terminal/links";
   import {
@@ -517,6 +518,13 @@
   let startedIn = $state("");
   let exited = $state(false);
   let error = $state<string | null>(null);
+  /**
+   * The checkout the backend refused to start this session in because it is not
+   * trusted, or null. Set from the refusal's kind (never its text) and cleared
+   * the next time a start begins, so the error row can offer the trust prompt
+   * instead of a sentence that points at the app the person is already in.
+   */
+  let trustNeeded = $state<string | null>(null);
   let spawning = $state(false);
   let findOpen = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
@@ -1561,6 +1569,7 @@
         state(status, message) {
           spawning = status === "starting";
           if (spawning) {
+            trustNeeded = null;
             withdrawOffer();
             osc7501Origin.onStatus(null);
             osc52Gate.discardHeld();
@@ -1700,6 +1709,7 @@
         },
         admitted() { onAdmitted?.(); },
         refused(message) { return onRefused?.(message) ?? false; },
+        trustRefused(path) { trustNeeded = path ?? repoPath; },
       },
     });
   }
@@ -1769,6 +1779,17 @@
   }
 
   export function restart() { void lifecycle?.restart(); }
+
+  /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
+  async function trustAndRestart() {
+    const wanted = trustNeeded;
+    if (!wanted) return;
+    try {
+      if (await requestRepositoryTrust(wanted, "Trust Repository")) restart();
+    } catch (cause: unknown) {
+      error = describeError(cause, "terminal");
+    }
+  }
 
   /**
    * The user's Close: ends the process. Called before the tab is dropped, so
@@ -3264,10 +3285,18 @@
         <span aria-hidden="true" class="text-textMuted text-meta">{startingLabel}</span>
       {:else if error}
         <AlertCircle size={13} class="text-danger shrink-0" />
-        <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{error}</span>
-        <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
-          <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
-        </button>
+        <span role="alert" class="text-danger flex-1 min-w-0 break-words whitespace-pre-wrap max-h-24 overflow-y-auto text-meta">{trustNeeded
+          ? "This repository is not trusted for terminals and agents. Git and Waylode's read tools work here; starting a session in it needs your approval."
+          : error}</span>
+        {#if trustNeeded}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-trust-repository" onclick={() => void trustAndRestart()}>
+            Trust this repository
+          </button>
+        {:else}
+          <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
+            <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
+          </button>
+        {/if}
       {:else if exited}
         <span aria-hidden="true" class="text-textMuted flex-1 text-meta">{endedLabel}</span>
         {#if linkedRunId}

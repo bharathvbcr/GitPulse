@@ -39,7 +39,7 @@
   - Disk is bounded only by a free-space floor at probe time. There is no clean-up of old sessions or mirrors.
 - **Cloud sessions:** the provider clones the repository. `scripts/cloud/setup.sh` installs only `devmap`, and its stale fallback still names `gitpulse-mcp`.
 - **Tools on a remote:**
-  - `waylode-mcp` refuses every repository-scoped tool without trust, and only the desktop grants trust.
+  - `waylode-mcp` refuses every repository-scoped tool without trust, and only the desktop grants trust. (superseded by `[T-49]` on 2026-11-29: `waylode-mcp trust` grants on a headless host, `[T-52]` admits an inert repository's Git and read tools, `[T-53]` a trusted folder; the MCP server still never grants)
   - Desktop delivery (`reach_desktop_agent_deliver`) is macOS-only and returns nothing elsewhere.
   - Marketplaces are local-directory sources.
   - Generated devmap and Codex/Cursor configs embed this Mac's absolute paths.
