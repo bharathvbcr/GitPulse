@@ -48,8 +48,12 @@ const START_DEADLINE: Duration = Duration::from_secs(5);
 /// How long a closed session's exit may take to be recorded here once the
 /// host has reaped it.
 const EXIT_RECORD_DEADLINE: Duration = Duration::from_secs(5);
-/// How often expired calls are failed.
+/// How late an expired call may be failed: what a caller allows beyond its
+/// deadline before it stops waiting for the sweeper.
 const SWEEP_EVERY: Duration = Duration::from_millis(250);
+/// The longest a call waits by default. An idle sweeper sleeps this long, and
+/// a call due sooner wakes it.
+const LONGEST_CALL: Duration = CALL_DEADLINE;
 /// A probe of another protocol's host.
 const PROBE_DEADLINE: Duration = Duration::from_secs(2);
 /// Session ids whose exit was recorded, kept to recognise a second report of it.
@@ -125,6 +129,15 @@ struct Connection {
     caught_up: std::sync::Condvar,
     /// The delivery thread, which never waits on itself.
     delivery: std::sync::OnceLock<std::thread::ThreadId>,
+    /// What the deadline sweeper sleeps on, with `pending`'s lock.
+    sweep_wake: std::sync::Condvar,
+    /// When the sweeper next wakes of its own accord, in milliseconds after
+    /// `epoch`. A call due earlier than that wakes it; one due later does not,
+    /// so ordinary traffic never wakes it at all.
+    sweep_at_ms: AtomicU64,
+    epoch: Instant,
+    /// How many times the sweeper has looked. Idle, that is almost never.
+    sweeps: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -132,6 +145,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Connection {
+    /// A connection over `stream`, with nothing pending and no sweeper yet.
+    fn over(stream: &UnixStream) -> Result<Arc<Self>, String> {
+        Ok(Arc::new(Self {
+            writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
+            control: stream.try_clone().map_err(|e| e.to_string())?,
+            next_id: AtomicU64::new(1),
+            pending: Mutex::default(),
+            closed: AtomicBool::new(false),
+            host_pid: std::sync::atomic::AtomicU32::new(0),
+            queued: AtomicU64::new(0),
+            delivered: Mutex::new(0),
+            caught_up: std::sync::Condvar::new(),
+            delivery: std::sync::OnceLock::new(),
+            sweep_wake: std::sync::Condvar::new(),
+            sweep_at_ms: AtomicU64::new(0),
+            epoch: Instant::now(),
+            sweeps: AtomicU64::new(0),
+        }))
+    }
+
+    fn ms_after_epoch(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.epoch).as_millis()).unwrap_or(u64::MAX)
+    }
+
     fn send(
         &self,
         request: Request,
@@ -143,7 +180,11 @@ impl Connection {
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         if let Some((within, waiter)) = waiter {
-            lock(&self.pending).insert(id, (Instant::now() + within, waiter));
+            let due = Instant::now() + within;
+            lock(&self.pending).insert(id, (due, waiter));
+            if self.ms_after_epoch(due) < self.sweep_at_ms.load(Ordering::Acquire) {
+                self.sweep_wake.notify_one();
+            }
         }
         let mut writer = lock(&self.writer);
         if let Err(error) = proto::write_frame(&mut *writer, &Envelope { id, request }, payload) {
@@ -219,24 +260,52 @@ impl Connection {
         }
     }
 
-    /// Fails every call past its deadline. Returns whether to keep sweeping.
-    fn sweep(&self) -> bool {
-        let now = Instant::now();
-        let expired: Vec<Waiter> = {
-            let mut pending = lock(&self.pending);
-            let ids: Vec<u64> = pending
-                .iter()
-                .filter(|(_, (deadline, _))| *deadline <= now)
-                .map(|(id, _)| *id)
-                .collect();
-            ids.into_iter()
-                .filter_map(|id| pending.remove(&id).map(|(_, waiter)| waiter))
-                .collect()
-        };
-        for waiter in expired {
-            waiter(Err("The terminal host did not answer in time.".into()));
+    /// Fails every call at its deadline until the connection closes.
+    ///
+    /// It sleeps until the earliest deadline, or `LONGEST_CALL` when nothing is
+    /// pending (no call waits longer without waking it: see `send`), and is
+    /// woken early only by a call due sooner than that or by `close`. It used to
+    /// look every 250 ms whether or not anything was pending.
+    fn sweep_until_closed(&self) {
+        let mut pending = lock(&self.pending);
+        loop {
+            self.sweeps.fetch_add(1, Ordering::Relaxed);
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            let now = Instant::now();
+            let expired: Vec<Waiter> = {
+                let ids: Vec<u64> = pending
+                    .iter()
+                    .filter(|(_, (deadline, _))| *deadline <= now)
+                    .map(|(id, _)| *id)
+                    .collect();
+                ids.into_iter()
+                    .filter_map(|id| pending.remove(&id).map(|(_, waiter)| waiter))
+                    .collect()
+            };
+            if !expired.is_empty() {
+                // A waiter may take this lock (a call that gives up, a retry).
+                drop(pending);
+                for waiter in expired {
+                    waiter(Err("The terminal host did not answer in time.".into()));
+                }
+                pending = lock(&self.pending);
+                continue;
+            }
+            let wake_at = pending
+                .values()
+                .map(|(deadline, _)| *deadline)
+                .min()
+                .unwrap_or(now + LONGEST_CALL);
+            self.sweep_at_ms
+                .store(self.ms_after_epoch(wake_at), Ordering::Release);
+            pending = self
+                .sweep_wake
+                .wait_timeout(pending, wake_at.saturating_duration_since(now))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
-        !self.closed.load(Ordering::Acquire)
     }
 
     fn close(&self) {
@@ -245,6 +314,9 @@ impl Connection {
         }
         let _ = self.control.shutdown(std::net::Shutdown::Both);
         let pending: Vec<Waiter> = lock(&self.pending).drain().map(|(_, (_, w))| w).collect();
+        // After the lock above: a sweeper that read `closed` as false still
+        // held it, so it is waiting by now and hears this.
+        self.sweep_wake.notify_all();
         for waiter in pending {
             waiter(Err(LOST.into()));
         }
@@ -1499,18 +1571,7 @@ impl Inner {
         stream
             .set_write_timeout(Some(super::server::WRITE_DEADLINE))
             .map_err(|e| e.to_string())?;
-        let conn = Arc::new(Connection {
-            writer: Mutex::new(stream.try_clone().map_err(|e| e.to_string())?),
-            control: stream.try_clone().map_err(|e| e.to_string())?,
-            next_id: AtomicU64::new(1),
-            pending: Mutex::default(),
-            closed: AtomicBool::new(false),
-            host_pid: std::sync::atomic::AtomicU32::new(0),
-            queued: AtomicU64::new(0),
-            delivered: Mutex::new(0),
-            caught_up: std::sync::Condvar::new(),
-            delivery: std::sync::OnceLock::new(),
-        });
+        let conn = Connection::over(&stream)?;
         let reader = {
             let (inner, conn) = (Arc::downgrade(self), conn.clone());
             crate::supervisor::spawn_one_of_many(
@@ -1530,11 +1591,7 @@ impl Inner {
             let swept = crate::supervisor::spawn_one_of_many(
                 "terminal-host-sweep",
                 "terminal host deadlines",
-                move || {
-                    while sweeping.sweep() {
-                        std::thread::sleep(SWEEP_EVERY);
-                    }
-                },
+                move || sweeping.sweep_until_closed(),
             );
             if let Err(error) = swept {
                 conn.close();
@@ -2644,5 +2701,66 @@ mod upgrade_tests {
             scan.hosts[0].status,
             super::super::legacy::LegacyStatus::Listed { .. }
         ));
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    /// A connection to a peer that never answers, with its sweeper running.
+    fn silent_connection() -> (Arc<Connection>, UnixStream) {
+        let (ours, peer) = UnixStream::pair().expect("socket pair");
+        let conn = Connection::over(&ours).expect("connection");
+        let sweeping = conn.clone();
+        crate::supervisor::spawn_one_of_many(
+            "unit-host-sweep",
+            "unit test host deadlines",
+            move || sweeping.sweep_until_closed(),
+        )
+        .expect("sweeper");
+        (conn, peer)
+    }
+
+    /// The defect: the sweeper looked every 250 ms for as long as the
+    /// connection lived, four wakeups a second for a host with nothing to say.
+    #[test]
+    fn an_idle_connection_does_not_wake_its_sweeper() {
+        let (conn, _peer) = silent_connection();
+        std::thread::sleep(Duration::from_millis(1200));
+        let laps = conn.sweeps.load(Ordering::Relaxed);
+        conn.close();
+        assert!(laps <= 2, "the sweeper looked {laps} times in 1.2 s of idling");
+    }
+
+    /// What the quiet must not cost: a call still fails when it is due, though
+    /// the sweeper was asleep for far longer than that when it was made.
+    #[test]
+    fn a_call_due_sooner_than_the_sleeping_sweeper_still_fails_on_time() {
+        let (conn, _peer) = silent_connection();
+        std::thread::sleep(Duration::from_millis(100));
+        let started = Instant::now();
+        let outcome = conn.call(Request::Hello { protocol: PROTOCOL, build: String::new() }, &[], Duration::from_millis(300));
+        let waited = started.elapsed();
+        conn.close();
+        assert_eq!(outcome, Err("The terminal host did not answer in time.".to_string()));
+        assert!(waited >= Duration::from_millis(300), "failed early: {waited:?}");
+        assert!(
+            waited < crate::test_support::coverage_relaxed(Duration::from_millis(550)),
+            "failed late: {waited:?}"
+        );
+    }
+
+    /// Closing wakes the sweeper, which then stops.
+    #[test]
+    fn closing_a_connection_ends_its_sweeper() {
+        let (conn, _peer) = silent_connection();
+        std::thread::sleep(Duration::from_millis(100));
+        conn.close();
+        std::thread::sleep(Duration::from_millis(150));
+        let settled = conn.sweeps.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(conn.sweeps.load(Ordering::Relaxed), settled);
+        assert!(settled <= 3, "it looked {settled} times");
     }
 }
