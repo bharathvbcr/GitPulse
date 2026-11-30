@@ -346,6 +346,8 @@ impl Resolver {
         // value (e.g. `onclick={interfaceStore.resetZoom}`), matching call
         // ladder rung 2a''.
         if family == LangFamily::JsTs {
+            let called = Self::called_receiver(receiver);
+            let receiver = called.unwrap_or(receiver);
             let first = receiver.split('.').next().unwrap_or(receiver);
             let first_binding = ext.local_binding_at(reference.span.start_byte, first);
             let exact_binding = if first == receiver {
@@ -359,7 +361,8 @@ impl Resolver {
                     .enclosing_symbol
                     .as_deref()
                     .is_some_and(|scope| self.scope_declares_local(&ext.file_path, scope, first));
-            let chained_call = Self::is_chained_factory_receiver(ext, &reference.span, receiver);
+            let chained_call = called.is_some()
+                || Self::is_chained_factory_receiver(ext, &reference.span, receiver);
             let answer = if !shadowed {
                 let use_at = reference
                     .enclosing_symbol

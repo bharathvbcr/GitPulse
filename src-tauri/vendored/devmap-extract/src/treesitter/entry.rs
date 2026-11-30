@@ -629,7 +629,7 @@ pub(super) fn extract_treesitter_before_deadline(
                 }
             }
             ParseAttempt::Parsed(tree)
-                if matches!(lang, "typescript" | "tsx" | "rust" | "shell")
+                if matches!(lang, "typescript" | "tsx" | "rust" | "go" | "shell")
                     && tree.root_node().has_error() =>
             {
                 match crate::parse_repair::repair(lang, &mut parser, &tree, source, deadline) {

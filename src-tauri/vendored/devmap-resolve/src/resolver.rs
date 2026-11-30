@@ -687,6 +687,15 @@ pub struct Resolver {
     /// package here gets no unexported-selector answers at all: one unseen file
     /// could declare the second method or the vetoing field.
     go_package_dirs_unvouched: BTreeSet<String>,
+    /// Where a declaration may have been lost to the parse
+    /// ([`ParseOutcome::may_have_lost_declarations`]): the path of every such
+    /// file, and for a `.go` file also `go:<directory>`, since a Go package's
+    /// declarations are visible from every file in its directory. Read by
+    /// [`Resolver::bare_name_miss`]: "nothing declares this name" is evidence
+    /// only where every declaration that could be in scope was read.
+    ///
+    /// [`ParseOutcome::may_have_lost_declarations`]: devmap_extract::model::ParseOutcome::may_have_lost_declarations
+    declaration_loss_scopes: BTreeSet<String>,
     /// Go files carrying a build constraint (`//go:build`, `// +build` or a
     /// `_GOOS`/`_GOARCH` suffix), from [`Extraction::go_build_constrained`].
     /// Read by [`Resolver::go_build_variants`].
@@ -875,6 +884,7 @@ impl Resolver {
             go_package_methods: BTreeMap::new(),
             go_package_member_vetoes: BTreeSet::new(),
             go_package_dirs_unvouched: BTreeSet::new(),
+            declaration_loss_scopes: BTreeSet::new(),
             go_constrained_files: BTreeSet::new(),
             go_model: GoModel::default(),
             swift_module_by_file: BTreeMap::new(),

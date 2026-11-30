@@ -1,5 +1,5 @@
 //! Same-width parse repairs for upstream tree-sitter grammar gaps in
-//! TypeScript/TSX, Rust, and Shell (Bash).
+//! TypeScript/TSX, Rust, Go, and Shell (Bash).
 //!
 //! Each repair follows the exact contract of [`crate::sveltetext`] and
 //! [`crate::kotlinsemi`]:
@@ -38,7 +38,8 @@ pub(crate) struct Repaired {
 /// and fixed in bounded time.
 const MAX_REPAIR_ROUNDS: usize = 4;
 
-/// Try to reduce grammar-gap parse errors for TypeScript/TSX, Rust, or Shell.
+/// Try to reduce grammar-gap parse errors for TypeScript/TSX, Rust, Go, or
+/// Shell.
 ///
 /// `None` leaves the file untouched (unsupported language, no applicable sites,
 /// no strict error reduction, or deadline exhausted).
@@ -55,6 +56,7 @@ pub(crate) fn repair(
     let kind = match lang {
         "typescript" | "tsx" => "typescript grammar quirk",
         "rust" => "rust grammar quirk",
+        "go" => "go new(expr) quirk",
         "shell" => "shell parameter expansion quirk",
         _ => return None,
     };
@@ -79,6 +81,7 @@ pub(crate) fn repair(
         let edits = match lang {
             "typescript" | "tsx" => repair_typescript(&mut text, &error_spans),
             "rust" => repair_rust(&mut text, &error_spans),
+            "go" => repair_go(&mut text, &error_spans),
             "shell" => repair_shell(&mut text, &error_spans),
             _ => 0,
         };
@@ -451,6 +454,146 @@ fn skip_js_non_code(text: &[u8], i: usize) -> Option<usize> {
             }
             Some(len)
         }
+        _ => None,
+    }
+}
+
+// -------------------------------------------------------------------------- Go
+
+/// Operand spellings that only a type can open. A `new(` whose operand starts
+/// with one is a type operand the grammar already reads, so it is never
+/// renamed: as an ordinary call's argument it would not parse.
+const GO_TYPE_ONLY_OPENERS: &[&[u8]] = &[b"map", b"chan", b"func", b"struct", b"interface"];
+
+/// Repair the `tree-sitter-go` 0.23.4 gap for Go 1.26's `new(expr)`.
+///
+/// The grammar parses `new` and `make` with a special argument list whose
+/// first element must be a type, so `new(25)` or `new(parseBool(q, true))`
+/// is an ERROR region, and error recovery can swallow the declarations after
+/// it (on scholarlm a whole top-level function disappeared). Renaming `new`
+/// to `neW` turns the site into an ordinary call, which takes any expression;
+/// the extractor reads `"new"` from the original bytes, so the recorded call
+/// is unchanged.
+///
+/// Only a `new` identifier (not a selector `x.new`, not inside a string, rune
+/// or comment) whose parenthesised operand overlaps an error span is renamed,
+/// and never one whose operand opens with a type-only spelling (`[`, `<-`,
+/// `map`, `chan`, `func`, `struct`, `interface`).
+fn repair_go(text: &mut [u8], error_spans: &[(usize, usize)]) -> usize {
+    let mut edits = 0usize;
+    let len = text.len();
+    let mut i = 0usize;
+    while i < len {
+        if let Some(next) = skip_go_non_code(text, i) {
+            i = next;
+            continue;
+        }
+        if text[i..].starts_with(b"new")
+            && (i == 0 || (!is_rust_ident_byte(text[i - 1]) && text[i - 1] != b'.'))
+            && text.get(i + 3).is_none_or(|&b| !is_rust_ident_byte(b))
+        {
+            let mut open = i + 3;
+            while open < len && matches!(text[open], b' ' | b'\t') {
+                open += 1;
+            }
+            if text.get(open) == Some(&b'(') {
+                if let Some(close) = go_matching_paren(text, open) {
+                    if !go_operand_is_type_only(&text[open + 1..close])
+                        && near_error(error_spans, open, close + 1, 0)
+                    {
+                        text[i + 2] = b'W';
+                        edits += 1;
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    edits
+}
+
+/// Whether a `new(...)` operand opens with a spelling only a type can have.
+fn go_operand_is_type_only(operand: &[u8]) -> bool {
+    let start = operand
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(operand.len());
+    let rest = &operand[start..];
+    rest.starts_with(b"[")
+        || rest.starts_with(b"<-")
+        || GO_TYPE_ONLY_OPENERS.iter().any(|kw| {
+            rest.starts_with(kw) && rest.get(kw.len()).is_none_or(|&b| !is_rust_ident_byte(b))
+        })
+}
+
+/// The `)` closing the `(` at `open`, skipping strings, runes and comments;
+/// `None` when the file ends first.
+fn go_matching_paren(text: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < text.len() {
+        if let Some(next) = skip_go_non_code(text, j) {
+            j = next;
+            continue;
+        }
+        match text[j] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
+}
+
+/// The end of the Go comment, string or rune starting at `i`, or `None` when
+/// none starts there. A raw string has no escapes.
+fn skip_go_non_code(text: &[u8], i: usize) -> Option<usize> {
+    let len = text.len();
+    match text[i] {
+        b'/' if text.get(i + 1) == Some(&b'/') => {
+            let mut j = i + 2;
+            while j < len && text[j] != b'\n' {
+                j += 1;
+            }
+            Some(j)
+        }
+        b'/' if text.get(i + 1) == Some(&b'*') => {
+            let mut j = i + 2;
+            while j + 1 < len {
+                if text[j] == b'*' && text[j + 1] == b'/' {
+                    return Some(j + 2);
+                }
+                j += 1;
+            }
+            Some(len)
+        }
+        b'"' | b'\'' => {
+            let q = text[i];
+            let mut j = i + 1;
+            while j < len {
+                match text[j] {
+                    b'\\' => j = (j + 2).min(len),
+                    b'\n' => return Some(j),
+                    b if b == q => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            Some(len)
+        }
+        b'`' => Some(
+            text[i + 1..]
+                .iter()
+                .position(|&b| b == b'`')
+                .map_or(len, |p| i + 1 + p + 1),
+        ),
         _ => None,
     }
 }

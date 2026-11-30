@@ -1218,12 +1218,53 @@ fn go_argument_is_a_handler(argument: &str, takes_handler_value: bool) -> bool {
 
 /// A Go handler argument's symbol: the final segment of an identifier path,
 /// or nothing for a `func` literal or a wrapping call.
+///
+/// `http.HandlerFunc(fn)` is the one call that is read through: it is a type
+/// conversion, not middleware, so it runs nothing of its own and the handler
+/// is `fn` (L-Go AC5, row go.C14c.route). `auth(fn)` stays unnamed — a
+/// wrapper's handler is the wrapper's result, which this pass cannot see.
 fn go_handler_name(argument: &str) -> String {
-    if argument.contains('(') || argument.starts_with("func") {
+    let argument = go_handler_func_conversion(argument).unwrap_or(argument);
+    if argument.contains('(') || go_is_func_literal(argument) {
         return String::new();
     }
     let (name, _) = middleware_reference(argument);
     name
+}
+
+/// Whether a Go argument is a function literal: the keyword `func` followed by
+/// its signature. A handler *named* `funcHandler` starts with the same four
+/// letters, and reading it as a literal dropped its name.
+fn go_is_func_literal(argument: &str) -> bool {
+    argument
+        .trim_start()
+        .strip_prefix("func")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|next| next == '(' || next.is_whitespace())
+}
+
+/// The operand of `HandlerFunc(x)` or `<pkg>.HandlerFunc(x)`, when `x` is an
+/// identifier path (`fn`, `h.Serve`); `None` for anything else, including a
+/// conversion of a call (`http.HandlerFunc(wrap(fn))`), whose handler is again
+/// a wrapper's result.
+fn go_handler_func_conversion(argument: &str) -> Option<&str> {
+    let text = argument.trim();
+    let open = text.find('(')?;
+    let callee = text[..open].trim();
+    let converts = match callee.rsplit_once('.') {
+        Some((package, name)) => {
+            name == "HandlerFunc"
+                && !package.is_empty()
+                && package.chars().all(is_binding_char)
+        }
+        None => callee == "HandlerFunc",
+    };
+    if !converts {
+        return None;
+    }
+    let operand = text[open + 1..].strip_suffix(')')?.trim();
+    (!operand.is_empty() && operand.chars().all(|c| is_binding_char(c) || c == '.'))
+        .then_some(operand)
 }
 
 /// The methods gorilla/mux chains after a registration:
@@ -1417,6 +1458,7 @@ fn go_routes(source: &str) -> Result<Vec<ExtractedRoute>, String> {
                     end_byte: full.end(),
                 },
                 middleware: Some(middleware.clone()),
+                handler_inline: go_is_func_literal(handler),
             });
         }
     }
@@ -1456,6 +1498,7 @@ pub fn extract_framework_routes(
                     // `Depends` are not read, so middleware is unknown here,
                     // not absent.
                     middleware: None,
+                    handler_inline: false,
                 });
             }
         }
@@ -1511,6 +1554,7 @@ pub fn extract_framework_routes(
                     // Django's middleware is a settings list, not a URLconf
                     // fact; no producer reads it.
                     middleware: None,
+                    handler_inline: false,
                 });
             }
         }
@@ -1532,6 +1576,7 @@ pub fn extract_framework_routes(
                 },
                 // Axum layers (`.layer(...)`) are not read.
                 middleware: None,
+                handler_inline: false,
             });
         }
     }
@@ -1610,6 +1655,7 @@ pub fn extract_framework_routes(
                     end_byte: full.end(),
                 },
                 middleware,
+                handler_inline: false,
             });
         }
     }
@@ -3040,6 +3086,68 @@ func Wire(mux *http.ServeMux, r *mux.Router) {
                 "ANY /static/ ->  []",
                 "GET /users -> users []",
                 "POST /users -> users []",
+            ]
+        );
+    }
+
+    /// `http.HandlerFunc(fn)` converts `fn`; the route's handler is `fn`.
+    /// A wrapping call is middleware whose result this pass cannot name, so it
+    /// stays unnamed, and so does a conversion of one.
+    #[test]
+    fn a_handler_func_conversion_names_the_function_it_converts() {
+        let source = r#"package web
+
+import "net/http"
+
+func Wire(mux *http.ServeMux, h *H) {
+	mux.Handle("/wrapped", http.HandlerFunc(handleWrapped))
+	mux.Handle("/method", http.HandlerFunc(h.Serve))
+	mux.Handle("/bare", HandlerFunc(local))
+	mux.Handle("/auth", auth(handleWrapped))
+	mux.Handle("/twice", http.HandlerFunc(wrap(handleWrapped)))
+	mux.Handle("/other", http.OtherFunc(handleWrapped))
+}
+"#;
+        assert_eq!(
+            shape("go", source),
+            [
+                "ANY /wrapped -> handleWrapped []",
+                "ANY /method -> Serve []",
+                "ANY /bare -> local []",
+                "ANY /auth ->  []",
+                "ANY /twice ->  []",
+                "ANY /other ->  []",
+            ]
+        );
+    }
+
+    /// A function literal handler is marked inline and has no name; a handler
+    /// whose name merely begins with `func` is named.
+    #[test]
+    fn a_go_function_literal_handler_is_inline_and_a_func_prefixed_name_is_not() {
+        let source = r#"package web
+
+import "net/http"
+
+func Wire(mux *http.ServeMux) {
+	mux.HandleFunc("/lit", func(w http.ResponseWriter, r *http.Request) {})
+	mux.HandleFunc("/spaced", func (w http.ResponseWriter, r *http.Request) {})
+	mux.HandleFunc("/named", funcList)
+	mux.Handle("/wrapped", auth(funcList))
+}
+"#;
+        let routes = extract_framework_routes("go", source).expect("matchers compile");
+        let shape: Vec<(String, String, bool)> = routes
+            .iter()
+            .map(|r| (r.path_pattern.clone(), r.handler_name.clone(), r.handler_inline))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("/lit".to_string(), String::new(), true),
+                ("/spaced".to_string(), String::new(), true),
+                ("/named".to_string(), "funcList".to_string(), false),
+                ("/wrapped".to_string(), String::new(), false),
             ]
         );
     }

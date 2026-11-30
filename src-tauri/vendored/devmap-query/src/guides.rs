@@ -471,7 +471,8 @@ environment file, a Terraform file, a package marker, a fixture tree, a shebang 
 tool config; how many were left out, and why, is in `liveness_meta.unwired.excluded_*`, so an \
 empty list means nothing is unwired rather than that the filter swallowed the repository."
             .to_string(),
-        "8. Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \
+        format!(
+            "8. Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, \
 `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, \
 `devmap_blast`, `devmap_suspects`) \
 or the matching `devmap` CLI commands: `devmap explore <name>`, `devmap search`, \
@@ -495,13 +496,8 @@ Always pass `repo_path` (the absolute repository path) on every `devmap_*` call,
 check `repository.root` in the envelope before trusting the answer — Cursor shares one \
 MCP process across workspace tabs. \
 Read `truncated` and `total` on every envelope before treating a list as complete. \
-When DevMap cannot answer, record a gap with \
-`devmap gap-record --tool <tool> --gap-id <id> --reason <why>` — do not switch \
-indexes. Give `--reason` what you asked, what came back, and why that is a gap. \
-It appends to `.devcouncil/codeintel/sessions/gaps.jsonl`, which \
-`devmap session-report` reads; go through the command rather than writing that \
-file, because the state directory is protected and a redirect at it is refused."
-            .to_string(),
+{GAP_RECORD_RULE}"
+        ),
         format!(
             "9. The store (`{store_rel}`) is canonical — prefer `devmap` commands when \
 `{graph_rel}` is missing or a size-capped stub. `devmap preview` asks what an unsaved edit would \
@@ -526,6 +522,18 @@ break before it is written."
     lines.join("\n")
 }
 
+/// How an agent records a question DevMap could not answer, in every guide.
+///
+/// One source for the agent guide and the Cursor rule: the Cursor copy once
+/// said only "record a gap", and an agent that then appended to the ledger by
+/// hand was refused, because the state directory is write-protected.
+pub const GAP_RECORD_RULE: &str = "When DevMap cannot answer, record a gap with \
+`devmap gap-record --tool <tool> --gap-id <id> --reason <why>` — do not switch \
+indexes. Give `--reason` what you asked, what came back, and why that is a gap. \
+It appends to `.devcouncil/codeintel/sessions/gaps.jsonl`, which \
+`devmap session-report` reads; go through the command rather than writing that \
+file, because the state directory is protected and a redirect at it is refused.";
+
 /// Cursor rule body: workflow summary plus the canonical hygiene rules.
 ///
 /// Frontmatter sets `alwaysApply: true` so every Cursor session gets DevMap
@@ -545,7 +553,7 @@ alwaysApply: true\n\
 \n\
 Use `{map_rel}` as the primary file index for this workspace. Run `devmap paths --json` and `devmap status --json` before relying on graph answers. Generated state is per-worktree and is not copied by Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root.\n\
 \n\
-Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. When DevMap cannot answer, record a gap rather than silently switching indexes.\n\
+Prefer DevMap MCP tools (`devmap_explore`, `devmap_search`, `devmap_ask_evidence`, `devmap_impact`, `devmap_trace`, `devmap_neighbors`, `devmap_dead_symbols`, `devmap_affected_tests`, `devmap_blast`, `devmap_suspects`) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` separates the direct callers (band 1) from the rest of the walk. Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
 Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
 \n\
@@ -554,6 +562,7 @@ Before editing a symbol, run impact analysis. Before committing, review the diff
 {rules}\n",
         map_rel = map_rel,
         waylode = WAYLODE_STEP,
+        gap_record = GAP_RECORD_RULE,
         delegation = DELEGATION_RULE,
         rules = crate::hygiene::AGENT_RULES
     )
@@ -1465,6 +1474,30 @@ mod tests {
                 "an absent `waylode-mcp` (or legacy `gitpulse-mcp`) is reported the way an absent `devmap` is"
             ),
             "an absent waylode-mcp is reported like an absent devmap: {text}"
+        );
+    }
+
+    // The Cursor rule said "record a gap" and named no way to do it; an agent
+    // that then appended to gaps.jsonl by hand was refused by the write
+    // policy. Both guides must carry the one command-bearing sentence.
+    #[test]
+    fn the_cursor_rule_and_the_agent_guide_carry_the_same_gap_record_rule() {
+        let rule = cursor_rule_text("m.json");
+        let guide = agent_guide_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        for text in [&rule, &guide] {
+            assert!(
+                text.contains("devmap gap-record --tool <tool> --gap-id <id> --reason <why>"),
+                "{text}"
+            );
+            assert!(
+                text.contains("go through the command rather than writing that file"),
+                "{text}"
+            );
+            assert!(text.contains(GAP_RECORD_RULE), "{text}");
+        }
+        assert!(
+            !rule.contains("record a gap rather than silently switching indexes"),
+            "the command-less gap sentence must be gone from the Cursor rule: {rule}"
         );
     }
 

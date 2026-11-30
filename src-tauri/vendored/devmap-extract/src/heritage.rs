@@ -493,6 +493,23 @@ fn go_embedded_name_node(node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+/// The package a Go embedding is qualified by: `io` for `io.Reader` and
+/// `*io.Reader`, `None` for a type of the declaring package.
+///
+/// Carried as the reference's receiver so the resolver follows the qualifier
+/// through the file's imports, as it does for `pkg.F()`. Without it the
+/// embedding reached the resolver as a bare `Reader`, and the global rung
+/// bound the standard library's `io.Reader` to an in-repo `usage.Reader`.
+fn go_embedding_qualifier(lang: &str, name: Node, source: &str) -> Option<String> {
+    if lang != "go" {
+        return None;
+    }
+    let qualified = name.parent().filter(|p| p.kind() == "qualified_type")?;
+    qualified
+        .child_by_field_name("package")
+        .map(|package| text(package, source).to_string())
+}
+
 /// Go states embedding by omitting the field name. A struct field with a name,
 /// and an interface element that is a method or a union, add no supertype.
 /// The grammar does not spell `implements`; an embedded interface is still
@@ -706,7 +723,7 @@ pub(crate) fn push_heritage_references(
                 },
                 enclosing_symbol: Some(enclosing.clone()),
                 assigned_to: None,
-                receiver_expr: None,
+                receiver_expr: go_embedding_qualifier(lang, clause, source),
             });
         }
     }

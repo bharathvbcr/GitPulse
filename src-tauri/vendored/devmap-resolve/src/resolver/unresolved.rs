@@ -3,12 +3,32 @@ use super::*;
 impl Resolver {
     /// Bare-name miss: [`NoNamesake`] when the corpus has no symbol of that
     /// name, otherwise [`Unresolved`].
-    pub(super) fn bare_name_miss(&self, callee_name: &str) -> UnresolvedClass {
-        if self.symbol_index.contains_key(callee_name) {
+    ///
+    /// Absence is evidence only where every declaration in scope was read. A
+    /// call in a file whose parse may have lost a declaration — or, for Go, in
+    /// a package one of whose files may have — is [`Unresolved`] even with no
+    /// namesake: the declaration may be the one the parser dropped. On
+    /// scholarlm at 155f2e82 every call to `readHybridSearchRequestBody` was
+    /// filed `no_namesake` (explained, so silent) because its declaration sat
+    /// inside an ERROR region of `search.go`.
+    pub(super) fn bare_name_miss(&self, file_path: &str, callee_name: &str) -> UnresolvedClass {
+        if self.symbol_index.contains_key(callee_name)
+            || self.declaration_may_be_lost_for(file_path)
+        {
             UnresolvedClass::Unresolved
         } else {
             UnresolvedClass::NoNamesake
         }
+    }
+
+    /// Whether a declaration visible to a bare name in `file_path` may have
+    /// been lost to the parse: in the file itself, or in its Go package.
+    fn declaration_may_be_lost_for(&self, file_path: &str) -> bool {
+        self.declaration_loss_scopes.contains(file_path)
+            || (file_path.ends_with(".go")
+                && self
+                    .declaration_loss_scopes
+                    .contains(&format!("go:{}", Self::parent_dir(file_path))))
     }
 
     /// Resolve a spelling in the nearest declaring scope, retaining the full
@@ -525,7 +545,7 @@ impl Resolver {
             if local_gap.is_some_and(|imports| imports.contains_key(STAR_IMPORT)) {
                 return UnresolvedClass::Unresolved;
             }
-            return self.bare_name_miss(callee_name);
+            return self.bare_name_miss(file_path, callee_name);
         };
 
         // A path receiver is rooted at its leftmost segment, so

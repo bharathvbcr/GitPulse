@@ -859,6 +859,18 @@ pub(super) fn extract_node(
                                 ReferenceKind::Call,
                                 assignment_binding(node, source),
                             ));
+                            // `goBack()` after `const { goBack } = useNav()` is
+                            // `useNav().goBack()`: the member of the call's
+                            // result, which the receiver rungs bind.
+                            let (callee_name, receiver_expr) = match receiver_expr {
+                                None if f.kind() == "identifier" => {
+                                    match js_destructured_call_member(f, source) {
+                                        Some((member, receiver)) => (member, Some(receiver)),
+                                        None => (callee_name, None),
+                                    }
+                                }
+                                receiver_expr => (callee_name, receiver_expr),
+                            };
                             calls.push(ExtractedCall {
                                 caller_symbol: enclosing_callable_qualified(
                                     node,

@@ -67,6 +67,7 @@ impl Resolver {
         self.go_package_methods.clear();
         self.go_package_member_vetoes.clear();
         self.go_package_dirs_unvouched.clear();
+        self.declaration_loss_scopes.clear();
         self.go_constrained_files.clear();
         self.go_model = GoModel::default();
         self.swift_module_by_file.clear();
@@ -416,6 +417,13 @@ impl Resolver {
             // A `Partial` parse vouches only because its extraction vetoes every
             // unexported token in the file (see `go_unexported_tokens`); every
             // other non-clean outcome contributed no member list worth trusting.
+            if ext.parse_outcome.may_have_lost_declarations() {
+                self.declaration_loss_scopes.insert(ext.file_path.clone());
+                if ext.file_path.ends_with(".go") {
+                    self.declaration_loss_scopes
+                        .insert(format!("go:{}", Self::parent_dir(&ext.file_path)));
+                }
+            }
             if ext.file_path.ends_with(".go")
                 && (!matches!(
                     ext.parse_outcome,
