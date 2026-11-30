@@ -246,13 +246,17 @@ flowchart TD
   terminal and the typed name for a setup script and records the grant as
   `cli_scripted`. Every grant form (`trust <path>` and `trust --folder <dir>`,
   with or without `--yes`) is refused inside an agent session, which it
-  recognises by the environment the agent runs in (Claude Code, Codex's
-  sandbox, Antigravity, and sessions Waylode launched), and no refusal an
-  agent can read names `--yes`. `--list` and `--revoke [--folder]` are not
+  recognises by the environment the agent runs in (Claude Code; Codex, by
+  its sandbox variables and by the thread and session ids it gives every
+  command; Cursor's `CURSOR_AGENT`; Gemini CLI's `GEMINI_CLI`; Antigravity;
+  and sessions Waylode launched; the full list is `AGENT_MARKERS` in
+  `src-tauri/src/agent_env.rs`, with the source cited beside each new one), and
+  no refusal an agent can read names `--yes`. `--list` and `--revoke [--folder]` are not
   gated: they grant nothing, and a revoke only makes the repository ask
   again. That check is a
-  speed bump, not a boundary: an agent that clears its environment, or Codex
-  run without its sandbox, is not recognised, and on such a host the trust
+  speed bump, not a boundary: an agent that clears its environment, or an
+  agent with no variable that is both citable and agent-only (OpenCode, Copilot,
+  Windsurf, Aider and Amp, as of 2026-11-30), is not recognised, and on such a host the trust
   store is a plain file the same user can write. So the typed name stops only
   an accident; `--yes` and `--yes --folder` can be run by a same-user agent
   that gets past the marker check, and a grant there records how it was made

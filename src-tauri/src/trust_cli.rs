@@ -857,6 +857,37 @@ mod tests {
         assert!(!trusted(&repo));
     }
 
+    /// `--yes` under one agent marker is refused, the refusal names the marker
+    /// and not the flag, and nothing is recorded.
+    fn assert_yes_refused_under(marker: &str) {
+        let (_keep, repo) = untrusted_repo("yes-further-marker");
+        let out = run_as(&["--yes", path(&repo)], false, &[(marker, "1")], "");
+        assert_eq!(out.code, exit::REFUSED, "{marker}: {}", out.stderr);
+        assert!(out.stderr.contains(marker), "{marker}: {}", out.stderr);
+        assert!(!out.stderr.contains("--yes"), "{}", out.stderr);
+        assert!(!trusted(&repo), "{marker}: --yes must not grant");
+    }
+
+    #[test]
+    fn yes_under_cursor_agent_is_refused_and_records_nothing() {
+        assert_yes_refused_under("CURSOR_AGENT");
+    }
+
+    #[test]
+    fn yes_under_gemini_cli_is_refused_and_records_nothing() {
+        assert_yes_refused_under("GEMINI_CLI");
+    }
+
+    #[test]
+    fn yes_under_codex_thread_id_is_refused_and_records_nothing() {
+        assert_yes_refused_under("CODEX_THREAD_ID");
+    }
+
+    #[test]
+    fn yes_under_codex_session_id_is_refused_and_records_nothing() {
+        assert_yes_refused_under("CODEX_SESSION_ID");
+    }
+
     #[test]
     fn a_wrong_or_missing_folder_name_refuses_and_records_nothing() {
         let (_keep, repo) = untrusted_repo("typed-name");
