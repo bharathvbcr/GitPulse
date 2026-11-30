@@ -763,6 +763,7 @@ pub fn run() {
             cmd_terminal_clipboard_files,
             cmd_terminal_read_agent_artifact,
             cmd_terminal_resize,
+            cmd_terminal_set_split_child_grid,
             cmd_terminal_kill,
             cmd_mavi_close_thread_children,
             cmd_terminal_incidents,

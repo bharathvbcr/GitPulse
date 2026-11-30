@@ -62,6 +62,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       let legacySessions = [];
       /** Every `cmd_terminal_resize`: which session was told which grid, in order. */
       const resizeLog = [];
+      /** The grid each session last reported for its next split child (`cmd_terminal_set_split_child_grid`); a cleared one is absent. */
+      const splitHints = new Map();
       /**
        * The size each "warm-" fixture session's PTY has, as the host would. The
        * host repaints an attached program with a two-step resize (a nudge, then
@@ -184,6 +186,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             resizeLog.push({ id: args.sessionId, rows: args.rows, cols: args.cols });
             if (sessions.has(args.sessionId)) void output(args.sessionId, `\r\u001b[2K${sessions.get(args.sessionId)} $ `);
             showReport(); return null;
+          case "cmd_terminal_set_split_child_grid":
+            if (args.grid) splitHints.set(args.sessionId, args.grid); else splitHints.delete(args.sessionId);
+            return sessions.has(args.sessionId);
           case "cmd_terminal_kill": sessions.delete(args.sessionId); report.killed++; (report.killOrigins ??= []).push({ sessionId: args.sessionId, origin: args.origin ?? null }); showReport(); return null;
           // A tab unmounted without Close: the host keeps the process.
           case "cmd_terminal_detach": {
@@ -4079,6 +4084,71 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         return results;
       }
 
+      /**
+       * An orchestrated child spawned to be split beside its parent. The
+       * backend starts it at the grid the view reported for that pane
+       * (`cmd_terminal_set_split_child_grid`), else at its parent's, and the
+       * modelled host nudges the PTY in `cmd_terminal_attach` whenever the grid
+       * it is adopted at differs: the SIGWINCH that has an agent repaint. For
+       * each of the first three children, adoption must send the child nothing.
+       */
+      async function runAdopt() {
+        const { results, check, stopped } = createChecks();
+        let appRoot = null, rootStyle = null;
+        try {
+          const REPO = "/fixture/Adopt";
+          const PARENT = "warm-adopt-parent";
+          warmRingLines = 0;
+          sessions.set(PARENT, REPO); detachedIds.add(PARENT);
+          const strip = { activeId: "t1", order: ["t1"], leaves: { t1: { launcher: "shell", slotIndex: 0, backendSessionId: PARENT } } };
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          const { emit } = await import("@tauri-apps/api/event");
+          interfaceStore.setTerminalGpu(true);
+          // The blocks before may leave the dock at the side: a child is only split beside its parent in a dock wide enough for two panes.
+          interfaceStore.setTerminalDockPosition("bottom");
+          // An earlier block can leave the page narrow (it squeezes the root to test a window drag): two panes need room.
+          appRoot = document.querySelector(".h-screen");
+          rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
+          appRoot.style.maxWidth = ""; appRoot.style.width = "";
+          await adoptDetachedSessions();
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return predicate(); };
+          const attachOf = (id) => (report.attaches ?? []).filter((row) => row.sessionId === id);
+          await until(() => attachOf(PARENT).length > 0, 10000);
+          // The report is debounced and follows the layout: let it go quiet before reading it.
+          const settle = async () => { let last = JSON.stringify(splitHints.get(PARENT)); for (;;) { await wait(500); const now = JSON.stringify(splitHints.get(PARENT)); if (now === last) return; last = now; } };
+          await until(() => splitHints.has(PARENT), 5000);
+          await settle();
+          check("the shown session tells the backend the grid its next split child will have", () => splitHints.get(PARENT) && splitHints.get(PARENT).rows > 1 && splitHints.get(PARENT).cols > 1, () => JSON.stringify({ hints: [...splitHints], parentAttaches: attachOf(PARENT), errors: report.errors.slice(-3) }));
+          const seenHints = [];
+          for (const n of [1, 2, 3]) {
+            const child = `warm-adopt-child-${n}`;
+            const hint = splitHints.get(PARENT) ?? null;
+            seenHints.push(hint);
+            // The backend spawns the child at the reported grid, else at the parent's.
+            livePty.set(child, hint ?? livePty.get(PARENT) ?? livePtyDefault);
+            sessions.set(child, REPO);
+            const before = { resizes: resizeLog.length, nudges: attachNudges.length, calls: warmResizeCalls.length };
+            await emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true });
+            await until(() => attachOf(child).length > 0, 10000);
+            await settle();
+            const told = () => resizeLog.slice(before.resizes).filter((row) => row.id === child);
+            const nudged = () => attachNudges.slice(before.nudges).filter((row) => row.id === child);
+            const called = () => warmResizeCalls.slice(before.calls).filter((row) => row.id === child);
+            check(`child ${n} is adopted at the grid it was spawned at (${hint ? `${hint.rows}x${hint.cols}` : "no report"})`, () => hint && attachOf(child)[0] && attachOf(child)[0].rows === hint.rows && attachOf(child)[0].cols === hint.cols, () => JSON.stringify({ hint, attached: attachOf(child) }));
+            check(`adopting child ${n} sends its PTY no resize and no attach nudge`, () => told().length === 0 && nudged().length === 0 && called().length === 0, () => JSON.stringify({ told: told(), nudged: nudged(), called: called() }));
+          }
+          check("the grid reported for the next child follows the layout", () => new Set(seenHints.map((h) => JSON.stringify(h))).size > 1, () => JSON.stringify(seenHints));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          if (appRoot) { appRoot.style.maxWidth = rootStyle.maxWidth; appRoot.style.width = rootStyle.width; }
+        }
+        return results;
+      }
+
       document.querySelector("#checks").onclick = async (event) => { event.currentTarget.disabled = true; await runChecks(); };
       document.querySelector("#stress").onclick = async (event) => { event.currentTarget.disabled = true; await runStress(); };
       document.querySelector("#checks").disabled = false;
@@ -4109,7 +4179,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         await wait(600);
         // `?only=warm` runs the warm-up block alone: a quick loop for that work,
         // never what the gate runs.
-        if (params.get("only") === "warm") {
+        if (params.get("only") === "adopt") {
+          const adoptOnly = await runAdopt();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: adoptOnly, errors: report.errors, diagnostics: "only=adopt" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
@@ -4121,7 +4195,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await runBypass() : [];
         const splitUx = bypass.length && bypass.every((row) => row.pass) ? await runSplitUx() : [];
         const warm = splitUx.length && splitUx.every((row) => row.pass) ? await runWarm() : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm];
+        const adopt = warm.length && warm.every((row) => row.pass) ? await runAdopt() : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });

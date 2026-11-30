@@ -110,6 +110,7 @@
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
+  import { nextSplitChildGrid } from "../terminal/splitChildGrid";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
@@ -171,7 +172,7 @@
     findGroupForPane,
     flipSplitOrientation,
     hasPane,
-    insertChildSplitPane,
+    planChildSplit,
     leafPaneIds,
     MAX_SPLIT_PANES,
     minimumSplitHeight,
@@ -2805,6 +2806,7 @@
   onDestroy(() => {
     if (publishedRecipientsFor) forgetRecipients(publishedRecipientsFor);
     flushPendingSplitPersist();
+    if (splitGridTimer !== null) clearTimeout(splitGridTimer);
     for (const tab of tabState.tabs) {
       terminalLaunchRequests.forget(tab.id);
       forgetEndedTail(tab.id);
@@ -3194,26 +3196,94 @@
     const parentGroup = parentTabId ? findGroupForPane(splitGroups, parentTabId) : null;
     const parentTree = parentGroup?.tree ?? null;
     if (payload.split && parentTabId && parentTabId !== result.id && !hasPane(parentTree, result.id)) {
-      const splitTarget = parentTree
-        ? (hasPane(parentTree, parentTabId) ? parentTabId : leafPaneIds(parentTree)[0])
-        : parentTabId;
-      if (splitTarget && leafPaneIds(parentTree).length < MAX_SPLIT_PANES) {
-        const nextTree = insertChildSplitPane(
-          parentTree,
-          splitTarget,
-          result.id,
-          panesContainerEl?.clientWidth ?? 1200,
-          panesContainerEl?.clientHeight ?? 700,
-        );
-        if (nextTree) {
-          if (zoomedPaneId && zoomedPaneId !== parentTabId) zoomedPaneId = null;
-          upsertGroupForAnchor(parentTabId, nextTree, result.state, result.state.activeId);
-          return;
-        }
+      const nextTree = planChildSplit(
+        parentTree,
+        parentTabId,
+        result.id,
+        panesContainerEl?.clientWidth ?? 1200,
+        panesContainerEl?.clientHeight ?? 700,
+      );
+      if (nextTree) {
+        if (zoomedPaneId && zoomedPaneId !== parentTabId) zoomedPaneId = null;
+        upsertGroupForAnchor(parentTabId, nextTree, result.state, result.state.activeId);
+        return;
       }
     }
     tabState = result.state;
   }
+
+  /**
+   * Tells the backend, per shown session, the grid its next split child will be
+   * shown at (`nextSplitChildGrid`), so the child is spawned at it and adopting
+   * it resizes nothing. Sent only when it changes; a session that would not
+   * split its child, or is not shown, is told "none" once.
+   */
+  /** The width a classic vertical scrollbar takes from a scrolling area (0 where scrollbars overlay), measured once. */
+  let measuredScrollbarWidth: number | null = null;
+  function classicScrollbarWidth(): number {
+    if (measuredScrollbarWidth !== null) return measuredScrollbarWidth;
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:absolute;visibility:hidden;width:100px;height:100px;overflow:scroll";
+    document.body.append(probe);
+    measuredScrollbarWidth = probe.offsetWidth - probe.clientWidth;
+    probe.remove();
+    return measuredScrollbarWidth;
+  }
+  const reportedSplitGrids = new Map<string, string>();
+  let splitGridTimer: ReturnType<typeof setTimeout> | null = null;
+  function reportSplitChildGrids() {
+    splitGridTimer = null;
+    const canvas = panesContainerEl;
+    for (const tab of tabState.tabs) {
+      const instance = sessions[tab.id];
+      const backendId = instance?.backendSessionId?.();
+      if (!instance || !backendId) continue;
+      const shown = canvas !== null && hasRenderedBox(canvas) && visibleIds.includes(tab.id);
+      const grid = shown
+        ? nextSplitChildGrid({
+            parentTree: splitRoot && hasPane(splitRoot, tab.id) ? splitRoot : null,
+            parentPaneId: tab.id,
+            canvas: { width: canvas.clientWidth, height: canvas.clientHeight },
+            areaHeight: canvas.parentElement?.clientHeight ?? canvas.clientHeight,
+            scrollbarWidth: classicScrollbarWidth(),
+            metrics: instance.fitMetrics?.() ?? null,
+          })
+        : null;
+      const key = grid ? `${grid.rows}x${grid.cols}` : "";
+      if ((reportedSplitGrids.get(backendId) ?? "") === key) continue;
+      reportedSplitGrids.set(backendId, key);
+      try {
+        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grid })).catch(() => {
+          // A session the backend has let go of: nothing to size a child from.
+          reportedSplitGrids.delete(backendId);
+        });
+      } catch {
+        reportedSplitGrids.delete(backendId);
+      }
+    }
+  }
+  function scheduleSplitGridReport() {
+    if (splitGridTimer !== null) return;
+    splitGridTimer = setTimeout(reportSplitChildGrids, 80);
+  }
+  // The layout (a pane added or removed, a sash dragged, a zoom) and the area it is laid out in.
+  $effect(() => {
+    void splitGroups;
+    void activeId;
+    void zoomedPaneId;
+    void visibleIds;
+    void tabState.tabs.length;
+    void visible;
+    untrack(scheduleSplitGridReport);
+  });
+  $effect(() => {
+    const canvas = panesContainerEl;
+    if (!canvas || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => scheduleSplitGridReport());
+    observer.observe(canvas);
+    if (canvas.parentElement) observer.observe(canvas.parentElement);
+    return () => observer.disconnect();
+  });
 
   function handleChildClosed(payload: TerminalChildClosedPayload) {
     if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
@@ -7792,6 +7862,7 @@
               initialPermissionMode={tab.permissionMode ?? null}
               parentSessionId={tab.parentSessionId ?? null}
               childAlias={tab.childAlias ?? null}
+              onGridChange={scheduleSplitGridReport}
               attentionLabel={oscAttentionLabel(effectiveAgentStatuses[tab.id])}
               onStatus={(status) => { tabStatuses = { ...tabStatuses, [tab.id]: status }; terminalLaunchRequests.update(tab.id, status); }}
               onActivity={() => { if (paneOnScreen({ visible, mode, splitIds, activeId: tabState.activeId, tabId: tab.id })) return; if (!unread.has(tab.id)) unread = new Set([...unread, tab.id]); }}

@@ -304,6 +304,30 @@ pub async fn cmd_terminal_resize(
     crate::terminal::resize_async(&state, session_id, rows, cols).await
 }
 
+/// The grid of a pane, in cells.
+#[derive(serde::Deserialize)]
+pub struct SplitChildGrid {
+    rows: u16,
+    cols: u16,
+}
+
+/// Tells a session which grid its next split child will be shown at, or (no
+/// `grid`) that it will be shown at none, so a child spawned beside it starts
+/// at the size it is adopted at instead of being resized by its adoption. The
+/// view reports this whenever the layout changes. It resizes nothing: it is
+/// the app's record of a pane, so it neither takes the geometry lane nor
+/// reaches the terminal host. Answers whether the session is known.
+#[tauri::command(async)]
+pub async fn cmd_terminal_set_split_child_grid(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    session_id: String,
+    grid: Option<SplitChildGrid>,
+) -> Result<bool, String> {
+    Ok(state
+        .orchestration()
+        .set_split_child_grid(&session_id, grid.map(|g| (g.rows, g.cols))))
+}
+
 /// Leaves a session running with no view, for a tab that went away without
 /// being closed. Returns whether there was a live session to detach.
 #[tauri::command(async)]

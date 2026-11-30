@@ -893,6 +893,11 @@ struct OrchestratedRecord {
     needs_transcript_refresh: bool,
     rows: u16,
     cols: u16,
+    /// The grid the pane that would show this session's next split child has,
+    /// as the view last reported it (`set_split_child_grid`). `None`: the view
+    /// would not split (cramped, full, hidden) or has said nothing, and a child
+    /// starts at this session's own grid.
+    split_child_grid: Option<(u16, u16)>,
     ended: bool,
     exit_code: Option<i32>,
     observed_bytes: u64,
@@ -1225,6 +1230,7 @@ impl OrchestrationRegistry {
                 needs_transcript_refresh: false,
                 rows: size.rows,
                 cols: size.cols,
+                split_child_grid: None,
                 ended: false,
                 exit_code: None,
                 observed_bytes: 0,
@@ -1354,6 +1360,7 @@ impl OrchestrationRegistry {
                     needs_transcript_refresh: false,
                     rows: size.rows,
                     cols: size.cols,
+                    split_child_grid: None,
                     ended: snap.telemetry.ended,
                     exit_code: snap.telemetry.last_exit_code,
                     observed_bytes: 0,
@@ -1433,6 +1440,21 @@ impl OrchestrationRegistry {
                     .set_size(nz_u16(size.rows), nz_u16(size.cols));
             }
         }
+    }
+
+    /// Records the grid the view will give `session_id`'s next split child, or
+    /// that it will give none (`None`). A session this registry does not know
+    /// answers `false`: the report is for a session that is gone.
+    pub(crate) fn set_split_child_grid(&self, session_id: &str, grid: Option<(u16, u16)>) -> bool {
+        let mut inner = self.lock();
+        let Some(record) = inner.sessions.get_mut(session_id) else {
+            return false;
+        };
+        record.split_child_grid = grid.map(|(rows, cols)| {
+            let size = bounded_pty_size(rows, cols);
+            (size.rows, size.cols)
+        });
+        true
     }
 
     /// Revokes `session_id`'s caller token immediately on exit. Non-child
@@ -3444,29 +3466,34 @@ struct SpawnResult {
     shared_cwd_warning: Option<String>,
 }
 
-/// The grid an orchestrated child is spawned at. A caller's explicit size wins;
-/// otherwise the child starts at the size its calling session's pane has now,
-/// because the view that adopts the child is the same panel at the same size.
+/// The grid an orchestrated child is spawned at. A caller's explicit size wins.
+/// A child that will be split beside its calling session starts at the grid the
+/// view reported for that pane; every other child starts at the size its
+/// calling session's pane has now, the same panel at the same size.
 /// Spawning at a fixed default and letting the adopting view resize it sent the
 /// child a `SIGWINCH` and a full repaint of its screen on every adoption.
 fn child_spawn_grid(
     state: &TerminalSessions,
     caller: &CallerIdentity,
+    split: bool,
     rows: Option<u16>,
     cols: Option<u16>,
 ) -> (u16, u16) {
-    let parent = match caller {
+    let (parent, hint) = match caller {
         CallerIdentity::Session(id) => state
             .orchestration
             .lock()
             .sessions
             .get(id)
-            .map(|rec| (rec.rows, rec.cols)),
-        CallerIdentity::External(_) => None,
+            .map_or((None, None), |rec| {
+                (Some((rec.rows, rec.cols)), rec.split_child_grid)
+            }),
+        CallerIdentity::External(_) => (None, None),
     };
+    let from = hint.filter(|_| split).or(parent);
     (
-        rows.or(parent.map(|(r, _)| r)).unwrap_or(DEFAULT_CHILD_ROWS),
-        cols.or(parent.map(|(_, c)| c)).unwrap_or(DEFAULT_CHILD_COLS),
+        rows.or(from.map(|(r, _)| r)).unwrap_or(DEFAULT_CHILD_ROWS),
+        cols.or(from.map(|(_, c)| c)).unwrap_or(DEFAULT_CHILD_COLS),
     )
 }
 
@@ -3754,7 +3781,7 @@ fn spawn_child_internal(
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty());
     let want_split = params.split.unwrap_or(true);
-    let (pty_rows, pty_cols) = child_spawn_grid(state, caller, params.rows, params.cols);
+    let (pty_rows, pty_cols) = child_spawn_grid(state, caller, want_split, params.rows, params.cols);
     let events = ui.session_events(state);
 
     let spawned = spawn_at(
@@ -5559,6 +5586,26 @@ pub(crate) mod tests {
     use crate::procguard::LockedSpawn;
     use crate::terminal::{SessionEnded, TerminalLossPayload};
     use std::sync::Arc;
+
+    /// A caller's own size outranks the view's report, a child that is not
+    /// split ignores it, and a withdrawn report is none.
+    #[test]
+    fn child_spawn_grid_prefers_size_then_split_report_then_parent() {
+        let state = TerminalSessions::default();
+        let dir = tempfile::tempdir().unwrap();
+        let parent = "term-93002-1";
+        state.orchestration.register_test_parent(parent, dir.path());
+        state.orchestration.resize(parent, 36, 120);
+        let caller = CallerIdentity::Session(parent.into());
+        let grid = |split, rows, cols| child_spawn_grid(&state, &caller, split, rows, cols);
+        assert!(state.orchestration.set_split_child_grid(parent, Some((30, 50))));
+        assert_eq!(grid(true, None, None), (30, 50));
+        assert_eq!(grid(true, Some(10), None), (10, 50));
+        assert_eq!(grid(false, None, None), (36, 120));
+        assert!(state.orchestration.set_split_child_grid(parent, None));
+        assert_eq!(grid(true, None, None), (36, 120));
+        assert!(!state.orchestration.set_split_child_grid("term-gone", None));
+    }
 
     #[test]
     fn mavi_owner_key_accepts_only_canonical_uuid_thread_keys() {

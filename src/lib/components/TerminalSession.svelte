@@ -242,6 +242,7 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
+  import { readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
@@ -352,6 +353,7 @@
     initialPermissionMode = null,
     parentSessionId = null,
     childAlias = null,
+    onGridChange = () => {},
   }: {
     /** The repository tab hosting this session: its slot, its Sessions row, its close. */
     repoPath: string;
@@ -377,6 +379,8 @@
     initialPermissionMode?: PermissionMode | null;
     parentSessionId?: string | null;
     childAlias?: string | null;
+    /** The grid or the cell size changed: what a pane next to this one would hold is worth asking again. */
+    onGridChange?: () => void;
     active: boolean;
     /**
      * Whether the user can actually see this session right now — the selected
@@ -1148,6 +1152,7 @@
     created.onResize(({ cols, rows }) => {
       container?.setAttribute("data-grid", `${cols}x${rows}`);
       if (!startingAtGrid) lifecycle?.resize(rows, cols, fitCause);
+      onGridChange();
     });
     // OSC 0/2: what the running program calls itself. A shell configured to
     // report its directory, or an agent CLI reporting its task, then names its
@@ -1618,6 +1623,8 @@
           // left behind it pushes the live one out of the bounded report.
           if (nativeSessionId && nativeSessionId !== spawned.id) { terminalAttendance.forget(nativeSessionId); sessionActivity.forget(nativeSessionId); }
           nativeSessionId = spawned.id;
+          // This session can now be told what a child of it would be shown at.
+          onGridChange();
           activePtyId = spawned.id;
           boundRunThreadId = null;
           const startupCmd = takeInitialCommand();
@@ -2097,6 +2104,12 @@
 
   export function isLive(): boolean {
     return !disposed && !exited;
+  }
+
+  /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */
+  export function fitMetrics(): FitMetrics | null {
+    if (disposed || !term || !hasRenderedBox(container)) return null;
+    return readFitMetrics(term);
   }
 
   export function backendSessionId(): string | null {

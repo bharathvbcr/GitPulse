@@ -385,7 +385,7 @@ describe("annotated but unregistered commands", () => {
     // cmd_diagnostic_set_detailed and cmd_diagnostic_reveal_logs.
     // 390 with cmd_mods_* (6) and cmd_config_{export,import} (2).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(390);
+    expect(found.size).toBe(391);
     for (const legacy of ["hosts", "kill", "transcript"]) {
       expect(found.has(`cmd_terminal_legacy_${legacy}`)).toBe(true);
     }
