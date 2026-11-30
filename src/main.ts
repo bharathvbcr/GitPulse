@@ -9,7 +9,6 @@ import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
 import { installLogForwarding } from "./lib/diagnostics/forward";
-import { installResizeLogForwarding } from "./lib/terminal/resizeLogDiagnostics";
 import { installResponsivenessDiagnostics } from "./lib/diagnostics/responsiveness";
 import { installNavigationDiagnostics } from "./lib/diagnostics/navigation";
 import { get } from "svelte/store";
@@ -55,9 +54,18 @@ installGlobalDiagnostics(diagnostics);
 const stopLogForwarding = installLogForwarding(diagnostics);
 import.meta.hot?.dispose(stopLogForwarding);
 // One info line per terminal resize, renderer swap and context loss, so a flicker
-// can be matched to its cause in the same log.
-const stopResizeLogForwarding = installResizeLogForwarding();
-import.meta.hot?.dispose(stopResizeLogForwarding);
+// can be matched to its cause in the same log. Loaded apart from the main chunk:
+// the ring itself lives with the (lazy) terminal code, which records into it
+// whether or not this forwarder has attached yet.
+const stopResizeLogForwarding = import("./lib/terminal/resizeLogDiagnostics")
+  .then(({ installResizeLogForwarding }) => installResizeLogForwarding())
+  .catch((error: unknown) => {
+    console.warn("[terminal] resize lines are not reaching the app log:", error);
+    return null;
+  });
+import.meta.hot?.dispose(() => {
+  void stopResizeLogForwarding.then((stop) => stop?.());
+});
 // Late samples name the visible surface; a repository view also names its tab.
 const stopResponsivenessDiagnostics = installResponsivenessDiagnostics(diagnostics, {
   view: () => {
