@@ -2410,6 +2410,9 @@ fn adopt_legacy_policy(legacy_dir: &Path, target_dir: &Path) -> Result<bool, Com
         }
         Ok(_) => {}
     }
+    // The same ancestor check `Cleaner::read` makes: a symlinked legacy
+    // directory is not the profile it claims to be.
+    tree::no_symlinks(&legacy)?;
     let cleaner = Cleaner::new(target_dir.to_path_buf());
     let _lock = cleaner.lock("state.lock")?;
     // Checked under the lock: another process may have adopted or saved first.

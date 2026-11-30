@@ -2164,6 +2164,23 @@ fn an_invalid_or_too_new_legacy_policy_is_not_adopted() {
     }
 }
 
+/// Adoption makes the ancestor check `Cleaner::read` makes: a legacy hygiene
+/// directory that is a symlink to elsewhere is not adopted, even when the file
+/// it leads to is a valid policy.
+#[cfg(unix)]
+#[test]
+fn a_legacy_policy_behind_a_symlinked_directory_is_not_adopted() {
+    let temp = tempfile::tempdir().unwrap();
+    let real = temp.path().join("elsewhere");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("state.json"), legacy_state_bytes(1)).unwrap();
+    let legacy = temp.path().join("GitPulse");
+    std::os::unix::fs::symlink(&real, &legacy).unwrap();
+    let target = temp.path().join("Waylode");
+    assert!(super::adopt_legacy_policy(&legacy, &target).is_err());
+    assert!(!target.join("state.json").exists());
+}
+
 #[test]
 fn a_missing_legacy_policy_adopts_nothing() {
     let temp = tempfile::tempdir().unwrap();
