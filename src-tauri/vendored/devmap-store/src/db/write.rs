@@ -821,6 +821,32 @@ impl Store {
         )
     }
 
+    /// [`Self::save_generation_timed`] that also records the corpus-policy
+    /// rule-set stamp and any [`crate::GAP_EXCLUDED_BY_POLICY`] inventory rows.
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_generation_timed_with_policy(
+        &self,
+        extractions: &[Extraction],
+        resolution: &ResolutionResult,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        head_sha: &str,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+    ) -> Result<(u32, WriteBreakdown)> {
+        self.save_generation_tuned_with_policy(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            head_sha,
+            &PayloadTuning::default(),
+            excluded_by_policy,
+            policy_rule_set,
+        )
+    }
+
     /// [`save_generation_timed`](Self::save_generation_timed) with the payload
     /// serialization's thread count, byte budget and serializer named by the
     /// caller. The only caller that names anything but the defaults is a test:
@@ -919,6 +945,31 @@ impl Store {
         head_sha: &str,
         tuning: &PayloadTuning,
     ) -> Result<(u32, WriteBreakdown)> {
+        self.save_generation_tuned_with_policy(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            head_sha,
+            tuning,
+            None,
+            None,
+        )
+    }
+
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn save_generation_tuned_with_policy(
+        &self,
+        extractions: &[Extraction],
+        resolution: &ResolutionResult,
+        analysis: &AnalysisSummary,
+        opts: GenerationWriteOpts,
+        head_sha: &str,
+        tuning: &PayloadTuning,
+        excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
+        policy_rule_set: Option<&str>,
+    ) -> Result<(u32, WriteBreakdown)> {
         if tuning.threads == 0 {
             return Err(refusal(
                 "payload serialization needs at least one thread to serialize on",
@@ -1003,10 +1054,24 @@ impl Store {
             .map_err(|error| refusal(format!("analysis serialization failed: {error}")))?
         };
 
+        let prev_policy_rule_set: Option<String> = if policy_rule_set.is_none() {
+            tx.query_row(
+                "SELECT policy_rule_set FROM generations ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+        let effective_policy_rule_set: Option<&str> =
+            policy_rule_set.or(prev_policy_rule_set.as_deref());
+
         tx.execute(
-            "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![now, head_sha, analysis_json, repo_root],
+            "INSERT INTO generations (created_at, head_sha, analysis_json, repo_root, policy_rule_set)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![now, head_sha, analysis_json, repo_root, effective_policy_rule_set],
         )?;
         let gen_id = u32::try_from(tx.last_insert_rowid()).map_err(|_| {
             refusal("generation ID space exhausted; cannot represent another generation")
@@ -1759,14 +1824,17 @@ impl Store {
         // The extraction gaps carry forward exactly as the file rows above do,
         // and for the same reason: a differential write is handed only the
         // extractions it re-read, so deriving the whole inventory from them
-        // would drop every gap in a file this batch did not touch. Skipping
-        // `affected` and `deleted` is what lets a file that used to fail to
-        // parse leave the list on the build that parses it.
+        // would drop every gap in a file this batch did not touch. Gating on
+        // `carry` (not just `deleted || affected`) ensures that any file whose
+        // content hash or extractor identity moved — even when omitted from
+        // `affected_paths`, such as a full-slice write with `deleted_paths`
+        // non-empty — drops its stale gap from `prev_gen` and relies on its
+        // fresh extraction below.
         if let Some(prev) = prev_gen {
             if !full_rewrite {
                 let mut stmt = tx.prepare(
                     "SELECT gap, path, reason FROM generation_coverage_gaps
-                     WHERE generation_id = ?1 AND gap NOT IN (?2, ?3, ?4)",
+                     WHERE generation_id = ?1 AND gap NOT IN (?2, ?3, ?4, ?5)",
                 )?;
                 let rows = stmt.query_map(
                     params![
@@ -1774,7 +1842,8 @@ impl Store {
                         crate::coverage::GAP_DISCOVERY_REFUSED,
                         crate::coverage::GAP_OVER_LIMIT,
                         // Re-derived from this write's own resolution below.
-                        crate::coverage::GAP_RESOLUTION_BUDGET
+                        crate::coverage::GAP_RESOLUTION_BUDGET,
+                        crate::coverage::GAP_EXCLUDED_BY_POLICY
                     ],
                     |row| {
                         Ok((
@@ -1786,7 +1855,7 @@ impl Store {
                 )?;
                 for row in rows {
                     let (gap, path, reason) = row?;
-                    if deleted.contains(&path) || affected.contains(&path) {
+                    if !carry.contains(&path) {
                         continue;
                     }
                     gap_rows.push((gap, path, reason));
@@ -1886,6 +1955,44 @@ impl Store {
                  the inventory and the two must be one measurement",
                 analysis.discovery_refused_files
             )));
+        }
+        if let Some(excluded) = excluded_by_policy {
+            let mut unique: std::collections::BTreeMap<&str, &str> =
+                std::collections::BTreeMap::new();
+            for row in excluded {
+                unique
+                    .entry(row.path.as_str())
+                    .or_insert(row.reason.as_str());
+            }
+            for (path, reason) in unique {
+                gap_rows.push((
+                    crate::coverage::GAP_EXCLUDED_BY_POLICY.to_string(),
+                    path.to_string(),
+                    reason.to_string(),
+                ));
+            }
+        } else if let Some(prev) = prev_gen {
+            if !full_rewrite {
+                let mut stmt = tx.prepare(
+                    "SELECT path, reason FROM generation_coverage_gaps
+                     WHERE generation_id = ?1 AND gap = ?2",
+                )?;
+                let rows = stmt.query_map(
+                    params![prev, crate::coverage::GAP_EXCLUDED_BY_POLICY],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )?;
+                for row in rows {
+                    let (path, reason) = row?;
+                    if unique_paths.contains(path.as_str()) || deleted.contains(&path) {
+                        continue;
+                    }
+                    gap_rows.push((
+                        crate::coverage::GAP_EXCLUDED_BY_POLICY.to_string(),
+                        path,
+                        reason,
+                    ));
+                }
+            }
         }
         {
             let _charge = charge(&mut spent.gaps);

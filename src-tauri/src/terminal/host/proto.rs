@@ -23,7 +23,9 @@ use std::io::{self, Read, Write};
 /// 5 added the `screen` notice channel (an agent dialog read off the screen)
 /// and the prompt fields of `Telemetry`. A protocol-4 host never sends either,
 /// so its sessions cannot say "waiting on you": it is another protocol's host.
-pub const PROTOCOL: u32 = 5;
+/// 6 added `SpawnRequest.isolation` (`Option<IsolationSpawnSpec>`) for runtime
+/// isolation postures (`Native` / `Contained` / `Container`).
+pub const PROTOCOL: u32 = 6;
 
 /// Longest JSON header accepted. A spawn request (argv and environment are
 /// bounded at 128 KiB each by `validate_pty_options`) is the largest a caller
@@ -35,8 +37,14 @@ pub const MAX_HEADER_BYTES: usize = 512 * 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// App → host. Every request gets exactly one reply.
+///
+/// `Spawn` is large (its request carries the isolation spec), but a request is
+/// built once per call, serialized onto the socket and consumed, never stored,
+/// so boxing it would only add an allocation per spawn and a deref at every
+/// constructor and match arm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Request {
     /// Frozen. Answered with [`Hello`].
     Hello {
@@ -507,7 +515,7 @@ mod tests {
     /// named for the protocol.
     #[test]
     fn the_transcript_request_has_a_pinned_shape_and_lives_on_protocol_three() {
-        assert_eq!(PROTOCOL, 5);
+        assert_eq!(PROTOCOL, 6);
         assert_ne!(
             crate::terminal::host::socket_name(PROTOCOL),
             crate::terminal::host::socket_name(3)
@@ -708,5 +716,82 @@ mod tests {
             malformed.agent_id = Some(bad.into());
             assert!(malformed.into_notice().is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn protocol_six_spawn_request_with_isolation_round_trips_and_omits_when_none() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, EgressPolicy, IsolationPosture, IsolationSpawnSpec,
+            ResourceLimits, SandboxOwner,
+        };
+        use crate::terminal::Place;
+
+        let req_none = SpawnRequest {
+            session_id: "term-1-a".into(),
+            place: Place::Task { cwd: "/tmp".into() },
+            rows: 24,
+            cols: 80,
+            program: None,
+            args: None,
+            env: None,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+        let wire_none = serde_json::to_value(Envelope {
+            id: 1,
+            request: Request::Spawn {
+                request: req_none.clone(),
+            },
+        })
+        .unwrap();
+        assert!(wire_none["request"].get("isolation").is_none());
+        let back_none: Envelope = serde_json::from_value(wire_none).unwrap();
+        assert_eq!(back_none.request, Request::Spawn { request: req_none });
+
+        let req_iso = SpawnRequest {
+            session_id: "term-1-b".into(),
+            place: Place::Task { cwd: "/tmp".into() },
+            rows: 24,
+            cols: 80,
+            program: Some("grok".into()),
+            args: None,
+            env: None,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: Some(IsolationSpawnSpec {
+                posture: IsolationPosture::Contained,
+                owner: SandboxOwner::WaylodeSeatbelt,
+                runtime: ContainerRuntimeKind::Auto,
+                egress: EgressPolicy::default(),
+                limits: ResourceLimits::default(),
+                repo_root: Some("/tmp".into()),
+                git_common_dir: None,
+                deny_read: vec!["~/.ssh".into()],
+                deny_write: vec!["/tmp/.git/hooks".into()],
+                allow_write: vec!["/tmp".into()],
+                claude_settings_json: None,
+                devcontainer_path: None,
+                lane_id: Some("lane-1".into()),
+                provider: Some("grok".into()),
+                egress_proxy_addr: Some("127.0.0.1:4444".into()),
+                degraded_reason: None,
+            }),
+        };
+        let wire_iso = serde_json::to_string(&Envelope {
+            id: 2,
+            request: Request::Spawn {
+                request: req_iso.clone(),
+            },
+        })
+        .unwrap();
+        let back_iso: Envelope = serde_json::from_str(&wire_iso).unwrap();
+        assert_eq!(back_iso.request, Request::Spawn { request: req_iso });
     }
 }

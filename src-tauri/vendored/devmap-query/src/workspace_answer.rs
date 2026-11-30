@@ -1,0 +1,340 @@
+//! The workspace answers behind `devmap_workspace_search`,
+//! `devmap_workspace_links` and `devmap_federate_impact`: one owner for the
+//! envelope, the bound and the refusals, so every server that publishes the
+//! tools — `devmap mcp`, and Waylode's `waylode-mcp` over its vendored copy of
+//! this crate — answers them the same way.
+//!
+//! Every other DevMap answer comes from one repository's store. These read
+//! every repository the **calling repository's own** registry declares
+//! (`.devmap/workspace.json` or `.devcouncil/workspace.json`, written by
+//! `devmap workspace add`), so they are the one deliberate exception to "a
+//! call never reads outside its repository". What bounds that:
+//!
+//! - The registry is found from the owner's root and nowhere else. There is no
+//!   manifest-path argument and no allow-external-roots flag: a caller can
+//!   widen nothing the CLI's default would not.
+//! - Every store is opened by the one guarded loader `devmap federate` uses:
+//!   read-only, symlinks refused, the inode re-checked after open. A registry
+//!   Git tracks (or one whose tracking Git could not confirm) is read as a
+//!   manifest someone else wrote, and its roots are confined to the owning
+//!   repository's directory.
+//! - The fan-out is bounded: one workspace answer at a time per process, a
+//!   deadline after which no further repository is started, and a row cap. A
+//!   repository the bound stopped is named in `unavailable` with the reason;
+//!   it is never silently left out.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Map, Value};
+
+use crate::workspace::workspace_path;
+use crate::{
+    federate_impact_in, link_candidates, workspace_search, Cancel, FederateOptions, Freshness,
+    OpenedWorkspace, WorkspaceBound,
+};
+
+/// One workspace question.
+#[derive(Debug, Clone)]
+pub enum WorkspaceQuestion {
+    /// `devmap_workspace_search`.
+    Search { query: String, budget: u32 },
+    /// `devmap_workspace_links`.
+    Links { limit: u32 },
+    /// `devmap_federate_impact`.
+    Impact {
+        symbol: String,
+        source_repo: Option<String>,
+        limit: u32,
+    },
+}
+
+/// When a workspace answer stops starting repositories. Under the MCP call
+/// timeout (30 s), so a slow workspace returns what it reached and names the
+/// rest rather than being cancelled with nothing.
+pub const WORKSPACE_CALL_BUDGET: Duration = Duration::from_secs(20);
+
+/// Rows a links or impact answer returns when the caller names no limit.
+pub const DEFAULT_WORKSPACE_ROWS: u32 = 100;
+
+/// The most rows a links or impact answer may be asked for.
+pub const MAX_WORKSPACE_ROWS: u32 = 1000;
+
+/// One workspace call at a time in this process. A links answer over a
+/// 21-repository registry peaked at 1.5 GB; two at once in a long-lived server
+/// is the memory a host under pressure does not have.
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+/// Answer `question` for the repository rooted at `owner`, under
+/// [`WORKSPACE_CALL_BUDGET`].
+pub fn answer(owner: &Path, question: WorkspaceQuestion, cancel: &Cancel) -> anyhow::Result<Value> {
+    answer_within(owner, question, cancel, WORKSPACE_CALL_BUDGET)
+}
+
+/// [`answer`] under a budget the caller names — for a host whose own call
+/// timeout differs from MCP's 30 s.
+pub fn answer_within(
+    owner: &Path,
+    question: WorkspaceQuestion,
+    cancel: &Cancel,
+    budget: Duration,
+) -> anyhow::Result<Value> {
+    let entered = Instant::now();
+    let deadline = entered + budget;
+    let _turn = take_turn(cancel, deadline)?;
+    // Part of the budget: the call timeout runs from the request, so time spent
+    // waiting for another workspace call is time this one does not have. Said
+    // in the answer, so "the time budget ran out" is not read as "this
+    // workspace is too slow" when it queued behind another call.
+    let queued_ms = entered.elapsed().as_millis() as u64;
+
+    let registry = workspace_path(owner);
+    // A repository with no registry is told so. An empty answer here would
+    // read as "these repositories share nothing" when nothing was asked.
+    if matches!(std::fs::symlink_metadata(&registry), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        anyhow::bail!(
+            "no workspace registry at {}: register the repositories to search together with \
+             `devmap workspace add <path>` run in {}",
+            registry.display(),
+            owner.display()
+        );
+    }
+    let workspace = OpenedWorkspace::from_manifest(
+        &registry,
+        &FederateOptions {
+            allow_external_roots: false,
+            registry_owner: Some(owner.to_path_buf()),
+        },
+        // The tree walk is the slowest part of a store's status and the
+        // answer names staleness from the generation and pending queue.
+        Freshness::GenerationOnly,
+    )?
+    .with_bound(WorkspaceBound {
+        deadline: Some(deadline),
+        cancel: Some(cancel.clone()),
+    });
+    let roots: BTreeMap<String, String> = workspace
+        .repo_roots()
+        .into_iter()
+        .map(|(name, root)| (name.to_string(), root.display().to_string()))
+        .collect();
+
+    let (mut body, unavailable) = match question {
+        WorkspaceQuestion::Search { query, budget } => search(&workspace, &query, budget, &roots)?,
+        WorkspaceQuestion::Links { limit } => links(&workspace, limit, &roots)?,
+        WorkspaceQuestion::Impact {
+            symbol,
+            source_repo,
+            limit,
+        } => impact(&workspace, &symbol, source_repo.as_deref(), limit, &roots)?,
+    };
+    let complete = unavailable.is_empty();
+    body.insert("registry_root".into(), json!(owner.display().to_string()));
+    body.insert("registry".into(), json!(registry.display().to_string()));
+    body.insert(
+        "root_confinement".into(),
+        serde_json::to_value(&workspace.root_confinement)?,
+    );
+    body.insert("repos_total".into(), json!(workspace.repos_total()));
+    body.insert("unavailable".into(), Value::Array(unavailable));
+    body.insert("complete".into(), json!(complete));
+    body.insert("queued_ms".into(), json!(queued_ms));
+    // What `stale` rests on, said as `devmap_search` says it: each store's
+    // generation and pending queue, not a walk of the working tree. A tree
+    // edited since its last build with no watcher running reads as fresh here.
+    body.insert(
+        "source_freshness".into(),
+        json!({
+            "fresh": null,
+            "reason": "the working trees were not walked: `stale` names stores with pending \
+                unindexed changes, read from each store's generation and pending queue; run \
+                `devmap workspace list` for a verdict that walks each tree"
+        }),
+    );
+    Ok(Value::Object(body))
+}
+
+/// Wait for the one workspace slot, giving up at the deadline or on cancel.
+fn take_turn(
+    cancel: &Cancel,
+    deadline: Instant,
+) -> anyhow::Result<std::sync::MutexGuard<'static, ()>> {
+    loop {
+        match ONE_AT_A_TIME.try_lock() {
+            Ok(turn) => return Ok(turn),
+            // A panicked call left nothing behind that this one reads.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Ok(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            anyhow::bail!(
+                "another workspace call is still running in this server, and only one runs at a \
+                 time; retry when it finishes"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// `{name, root}` for a declared repository.
+fn repository(name: &str, roots: &BTreeMap<String, String>) -> Value {
+    json!({"name": name, "root": roots.get(name).cloned().unwrap_or_default()})
+}
+
+/// An `unavailable` row: which repository, where, and why.
+fn unavailable_row(repo: &str, reason: &str, roots: &BTreeMap<String, String>) -> Value {
+    json!({"repo": repo, "root": roots.get(repo).cloned().unwrap_or_default(), "reason": reason})
+}
+
+type Answer = (Map<String, Value>, Vec<Value>);
+
+fn object(value: Value) -> anyhow::Result<Map<String, Value>> {
+    match value {
+        Value::Object(map) => Ok(map),
+        other => anyhow::bail!("a workspace answer serialised as {other}, not an object"),
+    }
+}
+
+fn search(
+    workspace: &OpenedWorkspace,
+    query: &str,
+    budget: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<Answer> {
+    let found = workspace_search(workspace, query, budget, false)?;
+    let unavailable = found
+        .unavailable
+        .iter()
+        .map(|row| unavailable_row(&row.repo, &row.reason, roots))
+        .collect();
+    let mut body = object(serde_json::to_value(&found)?)?;
+    body.remove("unavailable");
+    if let Some(Value::Array(items)) = body.get_mut("items") {
+        for item in items.iter_mut() {
+            let name = item["repo"].as_str().unwrap_or_default().to_string();
+            item["repository"] = repository(&name, roots);
+        }
+    }
+    Ok((body, unavailable))
+}
+
+fn links(
+    workspace: &OpenedWorkspace,
+    limit: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<Answer> {
+    let found = link_candidates(workspace)?;
+    let unavailable = found
+        .coverage_gaps
+        .iter()
+        .map(|row| unavailable_row(&row.repo, &row.reason, roots))
+        .collect();
+    let total = found.links.len();
+    let mut rows = Vec::with_capacity(total.min(limit as usize));
+    for link in found.links.iter().take(limit as usize) {
+        let mut row = serde_json::to_value(link)?;
+        row["from_repository"] = repository(&link.from_repo, roots);
+        row["to_repository"] = repository(&link.to_repo, roots);
+        rows.push(row);
+    }
+    let shown = rows.len();
+    let mut body = Map::new();
+    body.insert("links".into(), Value::Array(rows));
+    body.insert("shown".into(), json!(shown));
+    body.insert("total".into(), json!(total));
+    body.insert("truncated".into(), json!(shown < total));
+    body.insert("stale".into(), serde_json::to_value(&found.stale)?);
+    body.insert(
+        "evidence_tiers".into(),
+        json!({
+            "import": "an import another registered repository declares the module for — a go.mod \
+                module path, a Python package directory, a package.json name — or reaches through a \
+                Cargo `path` dependency. A candidate with evidence, not a resolved edge.",
+            "entry_name": "a string naming another registered repository's Metal entry point."
+        }),
+    );
+    Ok((body, unavailable))
+}
+
+fn impact(
+    workspace: &OpenedWorkspace,
+    symbol: &str,
+    source_repo: Option<&str>,
+    limit: u32,
+    roots: &BTreeMap<String, String>,
+) -> anyhow::Result<Answer> {
+    let report = federate_impact_in(workspace, symbol, source_repo, limit as usize)?;
+    let unavailable = report
+        .repos_degraded
+        .iter()
+        .filter(|row| report.repos_unexamined.contains(&row.repo))
+        .map(|row| unavailable_row(&row.repo, &row.degraded_reason, roots))
+        .collect();
+    let mut body = object(serde_json::to_value(&report)?)?;
+    if let Some(Value::Array(hits)) = body.get_mut("hits") {
+        for hit in hits.iter_mut() {
+            let name = hit["repo"].as_str().unwrap_or_default().to_string();
+            hit["repository"] = repository(&name, roots);
+        }
+    }
+    body.insert(
+        "evidence_tiers".into(),
+        json!({
+            "import_and_call": "0.85-0.90: calls the name in a file whose import reaches the package \
+                or module holding a definition (0.90 when the import names the symbol).",
+            "import_and_reference": "0.85: the same, for a non-call reference.",
+            "cross_repo_import": "the import itself: 0.85 when it names the symbol and reaches a \
+                definition, 0.75 when it reaches the defining module, 0.6/0.5 when it reaches only the \
+                defining repository, 0.5 for the name imported from a module no registered \
+                repository is shown to provide.",
+            "defining_repo_import_and_call": "0.6: the file imports the defining repository, but not \
+                a module that holds a definition. The call's own qualifier is not checked, so a call \
+                to a same-named local or standard-library function lands here.",
+            "defining_repo_import_and_reference": "0.6: the same, for a non-call reference.",
+            "namesake_call": "0.45-0.5: the name matches and no import proves where it comes from.",
+            "namesake_reference": "0.45-0.5: the same, for a non-call reference."
+        }),
+    );
+    Ok((body, unavailable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A second answer waits for the slot and, when its budget runs out
+    /// first, says another call holds it — never runs beside it.
+    #[test]
+    fn a_call_that_cannot_get_the_slot_in_time_says_another_is_running() {
+        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let started = Instant::now();
+        let refused = match take_turn(&Cancel::new(), started + Duration::from_millis(60)) {
+            Ok(_) => panic!("the slot is held, so the turn must be refused"),
+            Err(refused) => refused,
+        };
+        assert!(started.elapsed() >= Duration::from_millis(60));
+        assert!(
+            refused
+                .to_string()
+                .contains("another workspace call is still running"),
+            "{refused}"
+        );
+        drop(held);
+        assert!(take_turn(&Cancel::new(), Instant::now() + Duration::from_millis(60)).is_ok());
+    }
+
+    /// A cancelled caller stops waiting at once.
+    #[test]
+    fn a_cancelled_call_stops_waiting_for_the_slot() {
+        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|p| p.into_inner());
+        let cancel = Cancel::new();
+        cancel.cancel();
+        let started = Instant::now();
+        assert!(take_turn(&cancel, started + Duration::from_secs(5)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(held);
+    }
+}

@@ -178,8 +178,12 @@ impl Counts {
     /// `read_convicted` is a conviction; any `unavailable_*` names why this
     /// watch never could.
     fn line(&self) -> String {
+        self.line_as("[poll-skip]")
+    }
+
+    fn line_as(&self, prefix: &str) -> String {
         format!(
-            "[poll-skip] skipped={} read_after_events={} read_aged={} read_suspect={} read_convicted={} unavailable_no_root={} unavailable_not_recursive={} unavailable_ended={} unavailable_no_identity={} unavailable_root_moved={}",
+            "{prefix} skipped={} read_after_events={} read_aged={} read_suspect={} read_convicted={} unavailable_no_root={} unavailable_not_recursive={} unavailable_ended={} unavailable_no_identity={} unavailable_root_moved={}",
             self.get(Outcome::Skipped),
             self.get(Outcome::ReadAfterEvents),
             self.get(Outcome::ReadAged),
@@ -196,9 +200,19 @@ impl Counts {
 
 static TOTALS: Counts = Counts::new();
 
+/// Decisions the worktree status cell made on a watch's word (see
+/// [`PollSkip::vouch_for_cell`]): kept apart from the poll's, so `[poll-skip]`
+/// still describes the 6 s poll alone.
+static SCAN_TOTALS: Counts = Counts::new();
+
 /// The process-wide counts since start.
 pub(crate) fn summary() -> String {
     TOTALS.line()
+}
+
+/// The status cell's counts since start, as one `[scan-skip]` line.
+pub(crate) fn scan_summary() -> String {
+    SCAN_TOTALS.line_as("[scan-skip]")
 }
 
 /// Remembers the last line it let through, so reading the diagnostics twice
@@ -465,15 +479,10 @@ impl PollSkip {
     /// moved makes the watch suspect.
     pub(crate) fn settle(&self, epoch: u64, rows: &[FileStatus], now: Instant) {
         let mut trust = self.lock();
-        if let Some(previous) = &trust.kept {
-            if previous.epoch == epoch
-                && self.epoch_now() == epoch
-                && trust.suspect.is_none()
-                && deterministic(&previous.rows) != deterministic(rows)
-            {
-                trust.suspect = Some(Suspicion { epoch, since: now });
-            }
-        }
+        let disagree = trust.kept.as_ref().is_some_and(|previous| {
+            previous.epoch == epoch && deterministic(&previous.rows) != deterministic(rows)
+        });
+        self.suspect_if(&mut trust, disagree, epoch, now);
         if rows.len() > MAX_KEPT_ROWS && !self.oversize_reported.swap(true, Ordering::AcqRel) {
             log::info!(
                 target: "watcher",
@@ -488,6 +497,73 @@ impl PollSkip {
             at: now,
             rows: Arc::new(rows.to_vec()),
         });
+    }
+
+    /// Suspicion is raised when two reads at one unchanged epoch disagree:
+    /// `disagree` already says the reads were taken under the same epoch and
+    /// differ; the live epoch must still be that one, and a watch already
+    /// suspect keeps the moment it first became so.
+    fn suspect_if(&self, trust: &mut Trust, disagree: bool, epoch: u64, now: Instant) {
+        if disagree && self.epoch_now() == epoch && trust.suspect.is_none() {
+            trust.suspect = Some(Suspicion { epoch, since: now });
+        }
+    }
+
+    // ---- the worktree status cell: a second consumer of the same trust ----
+    //
+    // `engine::worktree`'s status cell keeps its own read (raw porcelain bytes,
+    // shared by the listing, insights and collision scans) and asks this watch
+    // the same question the poll asks: has anything at all happened since that
+    // read began? Every rule above (recursive, not ended, root unmoved, not
+    // convicted or suspect, the age cap) applies unchanged; only the kept answer
+    // lives with the cell. Its decisions are counted under `[scan-skip]`.
+
+    /// The epoch a cell read starting now is kept under, or `None` when this
+    /// watch vouches for nothing (the read is then kept without a voucher).
+    /// Taken before the read starts, so an event that lands while it runs
+    /// leaves it older than the epoch reported next.
+    pub(crate) fn cover_for_cell(&self, now: Instant) -> Option<u64> {
+        self.cover(now).ok()
+    }
+
+    /// Whether a cell read kept under `epoch`, whose real read began at
+    /// `read_at`, may be served at `now` with no read: the live epoch is still
+    /// `epoch`, the watch is neither suspect nor convicted, and the read is
+    /// younger than the age cap (counted from the real read, never from a
+    /// previous vouch, so inputs no watch sees are read at least that often).
+    pub(crate) fn vouch_for_cell(&self, epoch: u64, read_at: Instant, now: Instant) -> bool {
+        let outcome = match self.cover(now) {
+            Err(outcome) => outcome,
+            Ok(live) if live != epoch => Outcome::ReadAfterEvents,
+            Ok(_) => {
+                let trust = self.lock();
+                let max_age = Duration::from_millis(self.max_age_ms.load(Ordering::Acquire));
+                if trust.convicted {
+                    Outcome::ReadConvicted
+                } else if trust.suspect.is_some() {
+                    Outcome::ReadSuspect
+                } else if self.epoch_now() != epoch {
+                    // Read under the lock, after the decision: an event that
+                    // landed in between is not covered.
+                    Outcome::ReadAfterEvents
+                } else if now.saturating_duration_since(read_at) >= max_age {
+                    Outcome::ReadAged
+                } else {
+                    Outcome::Skipped
+                }
+            }
+        };
+        SCAN_TOTALS.add(outcome);
+        outcome == Outcome::Skipped
+    }
+
+    /// A real cell read made under `epoch` gave the same bytes as the read it
+    /// replaces (`same`), which was kept under `previous`. Bytes that differ
+    /// while the epoch never moved are a change no event announced: the watch
+    /// becomes suspect, exactly as a disagreeing poll read makes it.
+    pub(crate) fn witness_cell_read(&self, previous: u64, epoch: u64, same: bool, now: Instant) {
+        let mut trust = self.lock();
+        self.suspect_if(&mut trust, previous == epoch && !same, epoch, now);
     }
 }
 

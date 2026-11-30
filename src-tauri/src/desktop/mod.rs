@@ -1,5 +1,6 @@
 pub mod accessibility;
 pub mod actions;
+pub mod awake;
 pub mod confirm;
 pub mod editor;
 pub mod exit;
@@ -539,7 +540,9 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
         | instance::Request::TerminalOrchestrate { .. }
         | instance::Request::AgentDeliver { .. }
         | instance::Request::RecordGitOp { .. }
-        | instance::Request::RecordTurnCheckpoint { .. } => {}
+        | instance::Request::RecordTurnCheckpoint { .. }
+        | instance::Request::AwakeStatus { .. }
+        | instance::Request::AwakeSession { .. } => {}
         // An agent's `gitpulse_browser_open`. The window opens the repository
         // and its dock's browser tab (`browseRequests.ts`); the request was
         // validated (absolute repository, loopback URL) before it got here.
@@ -1535,10 +1538,11 @@ pub fn menu_state<R: Runtime>(app: &AppHandle<R>) -> MenuState {
 pub fn set_menu_state<R: Runtime>(app: &AppHandle<R>, next: MenuState) -> Result<(), String> {
     next.validate()?;
     let previous = menu_state(app);
-    // The renderer does not know the host's pressure, so its state never
-    // carries it: keep what the native poller last set.
+    // The renderer does not know the host's pressure or native Keep Awake
+    // status, so its state never carries them: keep what the native pollers set.
     let next = MenuState {
         pressure: previous.pressure,
+        awake: previous.awake.clone(),
         ..next
     };
     let rebuild_menu = previous
@@ -1590,6 +1594,30 @@ pub fn set_host_pressure<R: Runtime>(
         .lock()
         .map_err(|error| error.to_string())? = next;
     Ok(())
+}
+
+/// Records the active Keep Awake summary for the status item and popover,
+/// redrawing the tray or updating the open popover whenever it changes.
+pub fn set_awake_summary<R: Runtime>(
+    app: &AppHandle<R>,
+    awake: Option<awake::model::AwakeSummary>,
+) -> Result<(), String> {
+    let previous = menu_state(app);
+    if previous.awake == awake {
+        return Ok(());
+    }
+    let next = MenuState {
+        awake,
+        ..previous.clone()
+    };
+    if tray::needs_apply(&previous, &next) {
+        tray::apply(app, &next)?;
+    }
+    *app.state::<DesktopState>()
+        .menu_state
+        .lock()
+        .map_err(|error| error.to_string())? = next.clone();
+    popover::publish(app, &next)
 }
 
 /// Runs `update`, turning a panic into the error the caller is waiting for.

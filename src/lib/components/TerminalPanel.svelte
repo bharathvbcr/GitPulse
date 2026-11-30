@@ -144,6 +144,7 @@
     type TerminalOpenFileRequestPayload,
   } from "../terminal/agentEvents";
   import type { AgentOscStatus } from "../terminal/commandBlocks";
+  import { gatePostureBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import { getCollisionRisk } from "../insights/client";
   import type { CollisionRisk } from "../insights/types";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
@@ -1344,7 +1345,8 @@
       nextKeys.every(
         (key) =>
           prevEffectiveAgentStatuses[key]?.state === next[key]?.state &&
-          prevEffectiveAgentStatuses[key]?.detail === next[key]?.detail,
+          prevEffectiveAgentStatuses[key]?.detail === next[key]?.detail &&
+          prevEffectiveAgentStatuses[key]?.local === next[key]?.local,
       )
     ) {
       return prevEffectiveAgentStatuses;
@@ -1592,30 +1594,6 @@
     };
   });
 
-  function oscStatusBadge(status: AgentOscStatus | null | undefined): { label: string; cls: string } | null {
-    if (!status) return null;
-    switch (status.state) {
-      case "working":
-        return { label: "Working", cls: "text-accent" };
-      case "blocked":
-        return { label: "Input", cls: "text-warn" };
-      case "done":
-        return { label: "Done", cls: "text-ok" };
-      case "error":
-        return { label: "Failed", cls: "text-danger" };
-      case "idle":
-        return { label: "Idle", cls: "text-textMuted" };
-      default:
-        return null;
-    }
-  }
-
-  function oscAttentionLabel(status: AgentOscStatus | null | undefined): string | null {
-    if (!status) return null;
-    if (status.state === "blocked") return "Needs input";
-    if (status.state === "error") return "Failed";
-    return null;
-  }
   // Reads the live limit, so raising it in Settings lets a waiting task
   // terminal open at once rather than when a session next closes.
   // Two bounds, each saying itself: live sessions (the user's limit, across
@@ -5335,7 +5313,7 @@
             onkeydown={handleTabKey}
             title={`${launcherLabel(tab.launcher)} — ${display.fullTitle}${groupMeta ? ` (${groupMeta.label} #${groupMeta.slot}${isActiveTab ? ", active" : ""})` : isActiveTab ? " (Active)" : ""}${tab.pinned ? " · Pinned in split" : ""}${canOpenInSplit ? " · Drag to reorder · Alt+Drag or Alt+Click to split · Right-click for options" : " · Drag to reorder · Right-click for options"}`}
           >
-            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
+            <LauncherIcon kind={tab.launcher} size={12} class="mr-1 align-[-2px]" />{#if splitSlot}<span aria-hidden="true" data-testid="terminal-tab-split-slot" class="inline-flex items-center justify-center min-w-3.5 h-3.5 px-1 mr-1 rounded text-micro tabular-nums align-[1px] {isActiveTab ? 'bg-accent/15 text-accent border border-accent/65 font-semibold' : 'bg-surfaceHover text-textMuted border border-border/65'}">{splitSlot}</span>{/if}{#if tab.pinned}<span aria-hidden="true" data-testid="terminal-tab-pinned-icon" class="inline-flex mr-1 align-[-1px] text-accent"><Pin size={10} /></span>{/if}{#if isTabProtected(tab.id)}<span data-testid="terminal-tab-protected-icon" class="inline-flex mr-1 align-[-1px] text-textMuted" role="img" aria-label="Protected from batch close" title="Protected from batch close"><Lock size={10} /></span>{/if}{#if unread.has(tab.id)}<span aria-label="Unread output" class="text-accent">● </span>{/if}{#if tab.parentSessionId}<span class="text-accent mr-0.5" data-testid="terminal-tab-child-badge" title={parentTitleForTab(tab) ? `Child of ${parentTitleForTab(tab)}` : "Child session spawned by parent agent"}>↳</span>{/if}{tabLabel(tab)}{#if gatePostureBadge(tab.launcher)}{@const gate = gatePostureBadge(tab.launcher)}{#if gate}<span class="text-warn" data-testid="terminal-tab-no-gate" title={gate.title}> · {gate.label}</span>{/if}{/if}{#if tabStatuses[tab.id] === "exited"}<span class="text-textMuted"> · Ended</span>{:else if tabStatuses[tab.id] === "error"}<span class="text-danger"> · Error</span>{:else if oscStatusBadge(effectiveAgentStatuses[tab.id])}{@const badge = oscStatusBadge(effectiveAgentStatuses[tab.id])}{#if badge}<span class={badge.cls} data-testid="terminal-tab-osc-status" title={effectiveAgentStatuses[tab.id]?.detail ?? badge.label}> · {badge.label}</span>{/if}{/if}
           </button>
           {#if canOpenInSplit}
             <button

@@ -1,4 +1,4 @@
-import { PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
+import { KEEP_AWAKE_SUMMARY, PRIVACY_PERMISSIONS_SUMMARY } from "./platformCopy";
 
 /**
  * The Settings modal's category rail.
@@ -22,6 +22,7 @@ export const SETTINGS_SECTION_IDS = [
   "agents",
   "permissions",
   "hygiene",
+  "awake",
   "updates",
 ] as const;
 
@@ -102,6 +103,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     label: "Repository hygiene",
     summary:
       "Defaults every repository inherits, and the scheduled cleaner's own roots, limits and history.",
+  },
+  {
+    id: "awake",
+    label: "Keep Awake",
+    summary: KEEP_AWAKE_SUMMARY,
   },
   {
     id: "updates",

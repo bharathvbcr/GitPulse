@@ -2,7 +2,7 @@
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same
 //! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 72 legacy aliases alongside the 83 canonical tools, and
+//! listing all 74 legacy aliases alongside the 85 canonical tools, and
 //! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 11 embedded `devmap_*` tools.
 
 use super::*;
@@ -65,12 +65,12 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    assert_eq!(names.len(), 83, "expected 72 waylode_* + 11 devmap_*");
+    assert_eq!(names.len(), 85, "expected 74 waylode_* + 11 devmap_*");
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 72, "expected 72 waylode_* tools");
+    assert_eq!(own.len(), 74, "expected 74 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -84,7 +84,7 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 }
 
 #[test]
-fn expose_legacy_lists_all_72_deprecated_aliases_beside_canonical_83() {
+fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_85() {
     let serial = crate::test_support::env::env_serial();
     let guard = crate::test_support::env::bind_env(&serial)
         .remove(NO_DEVMAP_ENV)
@@ -92,7 +92,7 @@ fn expose_legacy_lists_all_72_deprecated_aliases_beside_canonical_83() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    assert_eq!(names.len(), 155, "expected 83 canonical + 72 legacy tools");
+    assert_eq!(names.len(), 159, "expected 85 canonical + 74 legacy tools");
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
     assert!(names.contains(&"devmap_search".to_string()));
@@ -120,8 +120,8 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        72,
-        "expected 72 waylode_* tools with NO_DEVMAP=1"
+        74,
+        "expected 74 waylode_* tools with NO_DEVMAP=1"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
     assert!(names.contains(&"waylode_insights".to_string()));
@@ -129,7 +129,7 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
 }
 
 #[test]
-fn no_devmap_and_expose_legacy_combined_lists_144_tools() {
+fn no_devmap_and_expose_legacy_combined_lists_148_tools() {
     let serial = crate::test_support::env::env_serial();
     let _guard = crate::test_support::env::bind_env(&serial)
         .set(NO_DEVMAP_ENV, "1")
@@ -138,8 +138,8 @@ fn no_devmap_and_expose_legacy_combined_lists_144_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        144,
-        "expected 72 canonical waylode_* + 72 legacy gitpulse_* tools"
+        148,
+        "expected 74 canonical waylode_* + 74 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
 }

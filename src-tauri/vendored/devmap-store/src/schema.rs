@@ -1770,7 +1770,14 @@ pub const MIGRATION_V28_TO_V29: &str = r#"
 ALTER TABLE file_payloads ADD COLUMN entry_wiring_json TEXT;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 29;
+/// v30: stamp the active `PathPolicy` rule set on each generation so changes
+/// to `DEVMAP_INDEX_EXCLUDES` or built-in exclusions are recorded and
+/// comparable against live status/builds.
+pub const MIGRATION_V29_TO_V30: &str = r#"
+ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 30;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -1802,13 +1809,13 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 29;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 29;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
 /// MIN_READER_SCHEMA_VERSION)`; a unit test holds that, so bumping the schema
 /// without deciding the new floor fails rather than silently inheriting one.
-pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29)];
+pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[(26, 25), (27, 25), (28, 28), (29, 29), (30, 30)];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
 ///
@@ -1885,6 +1892,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // The one column v29 adds; the compression of existing rows is Rust, and a
     // fresh store has none (see `Store::migrate_to_v29`).
     MIGRATION_V28_TO_V29,
+    // v30 adds `policy_rule_set` on `generations`.
+    MIGRATION_V29_TO_V30,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

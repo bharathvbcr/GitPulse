@@ -11,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{ensure, Context, Result};
-use devmap_extract::model::Extraction;
 use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +121,9 @@ pub struct FederatedRepoStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FederatedStatusReport {
     pub workspace_path: String,
+    /// Whether repository roots were confined to the manifest's directory,
+    /// and why.
+    pub root_confinement: RootConfinement,
     pub repos_total: usize,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
@@ -150,6 +152,13 @@ pub enum FederatedHitKind {
     ImportAndReference,
     /// Sibling repo explicitly imports a defining repo's module or symbol.
     CrossRepoImport,
+    /// Sibling repo calls a matching name in a file that imports a module of a
+    /// defining repository — but not the module that holds the definition.
+    /// Importing `lib/flags` proves nothing about a `Store` in `lib/store`;
+    /// a re-export through a facade module lands here too.
+    DefiningRepoImportAndCall,
+    /// As [`Self::DefiningRepoImportAndCall`], for a non-call reference.
+    DefiningRepoImportAndReference,
     /// Sibling repo calls a matching symbol name without a proven module import.
     NamesakeCall,
     /// Sibling repo references a matching symbol name without a proven module import.
@@ -176,9 +185,17 @@ pub struct FederatedImpactHit {
 pub struct FederatedImpactReport {
     pub target: String,
     pub workspace_path: String,
+    /// Whether repository roots were confined to the manifest's directory,
+    /// and why.
+    pub root_confinement: RootConfinement,
     pub defining_repos: Vec<FederatedDefinition>,
     pub repos_queried: usize,
     pub repos_degraded: Vec<FederatedDegradedRepo>,
+    /// The repositories in `repos_degraded` that were not examined at all —
+    /// refused, unreadable, or stopped by the bound. The rest of
+    /// `repos_degraded` was examined and is stale.
+    #[serde(default)]
+    pub repos_unexamined: Vec<String>,
     pub walk_incomplete: bool,
     pub walk_incomplete_reasons: Vec<String>,
     pub truncated: bool,
@@ -188,7 +205,7 @@ pub struct FederatedImpactReport {
 }
 
 /// Policy options controlling workspace root confinement (C11).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct FederateOptions {
     /// When `false` (default), every repository `root` in `workspace.json` MUST
     /// reside strictly beneath the workspace manifest's parent directory so an
@@ -196,6 +213,115 @@ pub struct FederateOptions {
     /// such as `/` or sibling user directories. Pass `true` (`--allow-external-roots`)
     /// to opt into absolute roots outside the workspace directory.
     pub allow_external_roots: bool,
+    /// The repository whose *own* registry this manifest is — the file
+    /// `devmap workspace add` writes into its state directory — when the caller
+    /// resolved it that way rather than being handed a path.
+    ///
+    /// Such a registry names repositories anywhere, because that is what
+    /// `workspace add` records, and confining it to its own directory refused
+    /// every entry: the state directory holds no repository, not even its own.
+    /// It is trusted only while Git does not track it. A cloned repository can
+    /// commit `.devmap/workspace.json`, and that file is somebody else's
+    /// manifest — exactly the one C11 exists to confine.
+    pub registry_owner: Option<PathBuf>,
+}
+
+/// Whether a manifest's repository roots were confined to its directory, and
+/// why. Part of every answer, so a refusal can be read for its cause and a
+/// trusted registry is never trusted silently.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootConfinement {
+    pub confined: bool,
+    pub reason: String,
+}
+
+/// Bounds on the one Git question the trust decision asks.
+const REGISTRY_GIT_BOUNDS: devmap_extract::subprocess::Bounds =
+    devmap_extract::subprocess::Bounds {
+        deadline: std::time::Duration::from_secs(5),
+        stdout_cap: 64 * 1024,
+        stderr_cap: 16 * 1024,
+    };
+
+/// Whether Git tracks `registry` in the repository at `owner`: `Ok(true)`
+/// tracked, `Ok(false)` untracked, `Err` when Git could not say — not a
+/// repository, Git missing, a timeout. An `Err` is never read as untracked.
+fn registry_tracked(owner: &Path, registry: &Path) -> std::result::Result<bool, String> {
+    let owner = owner.canonicalize().unwrap_or_else(|_| owner.to_path_buf());
+    let registry = registry
+        .canonicalize()
+        .unwrap_or_else(|_| registry.to_path_buf());
+    let relative = registry
+        .strip_prefix(&owner)
+        .map_err(|_| format!("{} is not inside {}", registry.display(), owner.display()))?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    let mut command =
+        devmap_extract::subprocess::git(&owner, ["ls-files", "-z", "--", relative.as_str()])
+            .map_err(|error| format!("git could not be started: {error}"))?;
+    let out = devmap_extract::subprocess::run_bounded(&mut command, REGISTRY_GIT_BOUNDS)
+        .map_err(|error| format!("git ls-files did not answer: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git ls-files failed ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    if out.stdout_truncated {
+        return Err("git ls-files answered more than it should for one path".to_string());
+    }
+    Ok(!out.stdout.is_empty())
+}
+
+/// Decide whether `manifest_path`'s repository roots are confined to its
+/// directory.
+fn root_confinement(manifest_path: &Path, opts: &FederateOptions) -> RootConfinement {
+    if opts.allow_external_roots {
+        return RootConfinement {
+            confined: false,
+            reason: "--allow-external-roots was passed".to_string(),
+        };
+    }
+    let Some(owner) = &opts.registry_owner else {
+        return RootConfinement {
+            confined: true,
+            reason: "an explicitly named manifest is confined to its own directory".to_string(),
+        };
+    };
+    let own = crate::workspace::workspace_path(owner);
+    let same = |a: &Path, b: &Path| {
+        a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .map_or(a == b, |(a, b)| a == b)
+    };
+    if !same(&own, manifest_path) {
+        return RootConfinement {
+            confined: true,
+            reason: format!(
+                "{} is not {}'s own registry ({})",
+                manifest_path.display(),
+                owner.display(),
+                own.display()
+            ),
+        };
+    }
+    match registry_tracked(owner, manifest_path) {
+        Ok(false) => RootConfinement {
+            confined: false,
+            reason: "the registry is this repository's own and git does not track it".to_string(),
+        },
+        Ok(true) => RootConfinement {
+            confined: true,
+            reason:
+                "the registry is tracked by git, so it is read as a manifest someone else wrote"
+                    .to_string(),
+        },
+        Err(why) => RootConfinement {
+            confined: true,
+            reason: format!("could not confirm git does not track the registry ({why})"),
+        },
+    }
 }
 
 /// Resolve a repo root against the workspace manifest's parent directory (never CWD)
@@ -229,17 +355,15 @@ fn lexically_normalize(path: &Path) -> PathBuf {
 /// and the database file's `(dev, ino)` identity when it could be read.
 type ValidatedStorePath = (PathBuf, PathBuf, Option<(u64, u64)>);
 
-/// One repository loaded for federation: its spec, its latest extractions,
-/// and the `(module, path)` pairs collected from its root.
-type LoadedRepo = (FederatedRepoSpec, Vec<Extraction>, Vec<(String, String)>);
-
-fn resolve_and_validate_store_path(
+/// The repository root, when it may be read at all: inside the manifest's
+/// directory unless confinement is lifted, not a symlink, a directory.
+fn admit_root(
     workspace_dir: &Path,
     repo: &FederatedRepoSpec,
-    opts: FederateOptions,
-) -> std::result::Result<ValidatedStorePath, String> {
+    policy: &RootConfinement,
+) -> std::result::Result<PathBuf, String> {
     let resolved_root = lexically_normalize(&resolve_repo_root(workspace_dir, &repo.root));
-    if !opts.allow_external_roots {
+    if policy.confined {
         let base = workspace_dir
             .canonicalize()
             .unwrap_or_else(|_| lexically_normalize(workspace_dir));
@@ -251,9 +375,10 @@ fn resolve_and_validate_store_path(
             .is_some_and(|c| c.starts_with(&base));
         if !inside_lexical && !inside_canon {
             return Err(format!(
-                "refused: repository root {} lies outside workspace directory {} (pass --allow-external-roots to allow)",
+                "refused: repository root {} lies outside workspace directory {}: {} (pass --allow-external-roots to allow)",
                 resolved_root.display(),
-                workspace_dir.display()
+                workspace_dir.display(),
+                policy.reason
             ));
         }
     }
@@ -275,6 +400,15 @@ fn resolve_and_validate_store_path(
             resolved_root.display()
         ));
     }
+    Ok(resolved_root)
+}
+
+fn resolve_and_validate_store_path(
+    workspace_dir: &Path,
+    repo: &FederatedRepoSpec,
+    policy: &RootConfinement,
+) -> std::result::Result<ValidatedStorePath, String> {
+    let resolved_root = admit_root(workspace_dir, repo, policy)?;
 
     let rel_db: PathBuf = match repo.db.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(spec) => {
@@ -329,7 +463,7 @@ fn resolve_and_validate_store_path(
                     Ok(_) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         return Err(format!(
-                            "missing store at {}",
+                            "no store at {}",
                             resolved_root.join(&rel_db).display()
                         ));
                     }
@@ -353,7 +487,7 @@ fn resolve_and_validate_store_path(
 
     let db_meta = std::fs::symlink_metadata(&cur).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            format!("missing store at {}", cur.display())
+            format!("no store at {}", cur.display())
         } else {
             format!("cannot inspect store at {}: {e}", cur.display())
         }
@@ -378,19 +512,321 @@ fn resolve_and_validate_store_path(
     Ok((resolved_root, cur, dev_ino))
 }
 
-struct OpenedRepo {
-    spec: FederatedRepoSpec,
-    resolved_root: PathBuf,
-    db_path: PathBuf,
-    store: Store,
-    status: devmap_store::StoreStatus,
-    staleness_reason: Option<String>,
+/// How much an opened store's freshness is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Freshness {
+    /// Full `devmap status`: counts, stored degradation, and a walk of the
+    /// working tree against the indexed generation. Seconds per large
+    /// repository; what a health report needs.
+    WalkTree,
+    /// The generation and the pending queue only. A store this calls stale is
+    /// stale; one it does not was not checked against its tree. What a query
+    /// across many stores needs: `workspace search` and `links` never walked
+    /// a tree, and over 21 repositories a status per store cost 25x the search.
+    GenerationOnly,
+}
+
+pub(crate) struct OpenedRepo {
+    pub(crate) spec: FederatedRepoSpec,
+    pub(crate) resolved_root: PathBuf,
+    pub(crate) db_path: PathBuf,
+    pub(crate) store: Store,
+    /// The full status, under [`Freshness::WalkTree`].
+    pub(crate) status: Option<devmap_store::StoreStatus>,
+    pub(crate) latest_generation: u32,
+    pub(crate) staleness_reason: Option<String>,
+}
+
+/// One declared repository: its spec, and its root when that was admitted.
+pub(crate) struct WorkspaceEntry {
+    pub(crate) spec: FederatedRepoSpec,
+    /// The root, when it was admitted — the one thing that may then be read
+    /// from disk beside the store (its `go.mod`, `Cargo.toml`, packages). A
+    /// root refused by confinement or as a symlink is never read.
+    pub(crate) admitted_root: Option<PathBuf>,
+}
+
+/// Every repository a workspace declares, behind the one guarded loader:
+/// strictly read-only, symlinks refused, the store's inode re-checked after
+/// open, roots confined unless the manifest is trusted.
+///
+/// `federate status|impact`, `workspace list|search|links` all open their
+/// stores here. They used to read one file under two postures: `federate`
+/// refused every entry `workspace add` wrote, while the others opened them
+/// with no guard at all.
+///
+/// Stores are opened one at a time by [`Self::open_entry`] and dropped by the
+/// caller before the next: a workspace of 21 large stores held open at once
+/// cost 800 MB before a query ran.
+pub struct OpenedWorkspace {
+    pub(crate) entries: Vec<WorkspaceEntry>,
+    workspace_dir: PathBuf,
+    freshness: Freshness,
+    /// Whether roots were confined, and why.
+    pub root_confinement: RootConfinement,
+    bound: WorkspaceBound,
+    /// The manifest this was loaded from; empty for an in-memory registry.
+    manifest_path: PathBuf,
+}
+
+/// How long a workspace answer may spend, and what ends it early.
+///
+/// Checked before each repository's store is opened and before each file's
+/// extraction is decoded — the decode is the cost, and it cannot be pre-empted
+/// from outside. A repository the bound stopped is reported as not examined,
+/// never left out: an answer over the repositories that fitted reads exactly
+/// like the whole unless it says which did not.
+///
+/// The CLI runs unbounded. A long-lived server answering many callers sets a
+/// deadline under its own call timeout, so a slow workspace returns what it
+/// reached and names the rest instead of being cancelled with nothing.
+#[derive(Clone, Default)]
+pub struct WorkspaceBound {
+    /// When to stop starting work.
+    pub deadline: Option<std::time::Instant>,
+    /// The caller's cancellation, observed at the same points.
+    pub cancel: Option<crate::Cancel>,
+}
+
+impl WorkspaceBound {
+    /// Why the bound has run out, if it has.
+    pub(crate) fn spent(&self) -> Option<&'static str> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            return Some("the call was cancelled");
+        }
+        if self
+            .deadline
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+        {
+            return Some("the call's time budget ran out");
+        }
+        None
+    }
+}
+
+/// Why a repository's extractions were not read.
+pub(crate) enum ExtractionsUnread {
+    /// The [`WorkspaceBound`] ran out part-way; what was decoded is discarded.
+    Stopped(&'static str),
+    /// The store would not give them up; the store's own message.
+    Failed(String),
+}
+
+impl OpenedWorkspace {
+    /// Load the manifest at `path` and admit the repositories it declares.
+    ///
+    /// The repository's own registry (`opts.registry_owner`) that does not
+    /// exist yet is an empty workspace — a repository nobody has added to one
+    /// is the ordinary case. An explicitly named manifest that does not exist
+    /// is an error.
+    pub fn from_manifest(
+        path: &Path,
+        opts: &FederateOptions,
+        freshness: Freshness,
+    ) -> Result<Self> {
+        let manifest = if opts.registry_owner.is_some()
+            && matches!(std::fs::symlink_metadata(path), Err(ref e) if e.kind() == std::io::ErrorKind::NotFound)
+        {
+            FederatedWorkspaceManifest {
+                version: WORKSPACE_VERSION,
+                repos: Vec::new(),
+            }
+        } else {
+            FederatedWorkspaceManifest::load_from_path(path)?
+        };
+        let root_confinement = root_confinement(path, opts);
+        let workspace_dir = path.parent().unwrap_or_else(|| Path::new("."));
+        Ok(Self::admit(workspace_dir, manifest.repos, root_confinement, freshness).at(path))
+    }
+
+    /// The repositories of a registry the caller already holds in memory.
+    ///
+    /// The caller vouches for it — there is no file whose provenance could be
+    /// checked — so roots are not confined; every other guard still applies.
+    pub fn from_registry(workspace: &crate::workspace::Workspace, freshness: Freshness) -> Self {
+        let specs = workspace
+            .repos
+            .iter()
+            .map(|repo| FederatedRepoSpec {
+                name: repo.name.clone(),
+                root: repo.root.clone(),
+                db: Some(repo.db.clone()),
+            })
+            .collect();
+        Self::admit(
+            Path::new(""),
+            specs,
+            RootConfinement {
+                confined: false,
+                reason: "a registry supplied in memory by the caller".to_string(),
+            },
+            freshness,
+        )
+    }
+
+    fn admit(
+        workspace_dir: &Path,
+        specs: Vec<FederatedRepoSpec>,
+        root_confinement: RootConfinement,
+        freshness: Freshness,
+    ) -> Self {
+        let entries = specs
+            .into_iter()
+            .map(|spec| WorkspaceEntry {
+                admitted_root: admit_root(workspace_dir, &spec, &root_confinement).ok(),
+                spec,
+            })
+            .collect();
+        Self {
+            entries,
+            workspace_dir: workspace_dir.to_path_buf(),
+            freshness,
+            root_confinement,
+            bound: WorkspaceBound::default(),
+            manifest_path: PathBuf::new(),
+        }
+    }
+
+    fn at(mut self, manifest_path: &Path) -> Self {
+        self.manifest_path = manifest_path.to_path_buf();
+        self
+    }
+
+    /// The manifest this workspace was loaded from; empty when the caller
+    /// supplied the registry in memory.
+    pub fn manifest_path(&self) -> &Path {
+        &self.manifest_path
+    }
+
+    /// Answer under `bound`: repositories it stops are reported as not
+    /// examined, with the reason.
+    pub fn with_bound(mut self, bound: WorkspaceBound) -> Self {
+        self.bound = bound;
+        self
+    }
+
+    /// One opened repository's extractions, abandoned when the bound runs out.
+    pub(crate) fn read_extractions(
+        &self,
+        opened: &OpenedRepo,
+    ) -> std::result::Result<Vec<devmap_extract::model::Extraction>, ExtractionsUnread> {
+        let mut why = None;
+        let read = opened.store.latest_extractions_until(&mut || {
+            why = self.bound.spent();
+            why.is_some()
+        });
+        match read {
+            Ok(Some(extractions)) => Ok(extractions),
+            Ok(None) => Err(ExtractionsUnread::Stopped(
+                why.unwrap_or("the call's time budget ran out"),
+            )),
+            Err(error) => Err(ExtractionsUnread::Failed(error.to_string())),
+        }
+    }
+
+    /// Open one declared repository's store, read-only and guarded. Each call
+    /// opens anew; open one, use it, drop it.
+    pub(crate) fn open_entry(
+        &self,
+        entry: &WorkspaceEntry,
+    ) -> std::result::Result<OpenedRepo, FederatedDegradedRepo> {
+        self.open_entry_with(entry, self.freshness)
+    }
+
+    /// [`Self::open_entry`] with the freshness check named, for a second pass
+    /// over stores whose freshness the first pass already reported.
+    pub(crate) fn open_entry_with(
+        &self,
+        entry: &WorkspaceEntry,
+        freshness: Freshness,
+    ) -> std::result::Result<OpenedRepo, FederatedDegradedRepo> {
+        if let Some(why) = self.bound.spent() {
+            return Err(FederatedDegradedRepo {
+                repo: entry.spec.name.clone(),
+                root: entry.spec.root.display().to_string(),
+                db_path: String::new(),
+                degraded_reason: format!("not examined: {why} before this repository was reached"),
+            });
+        }
+        open_repo_readonly(
+            &self.workspace_dir,
+            &entry.spec,
+            &self.root_confinement,
+            freshness,
+        )
+    }
+
+    /// How many repositories the workspace declares.
+    pub fn repos_total(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// One health row per declared repository, in manifest order: what its
+    /// store holds when it opened, or why it did not. Counts are present only
+    /// under [`Freshness::WalkTree`].
+    pub fn status_rows(&self) -> Vec<FederatedRepoStatus> {
+        self.entries
+            .iter()
+            .map(|entry| match self.open_entry(entry) {
+                Ok(opened) => FederatedRepoStatus {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    healthy: opened.staleness_reason.is_none(),
+                    schema_version: Some(CURRENT_SCHEMA_VERSION),
+                    generation: Some(opened.latest_generation),
+                    symbols: opened
+                        .status
+                        .as_ref()
+                        .map(|status| status.node_count as u64),
+                    edges: opened
+                        .status
+                        .as_ref()
+                        .map(|status| status.edge_count as u64),
+                    degraded_reason: opened.staleness_reason.clone(),
+                },
+                Err(refused) => FederatedRepoStatus {
+                    repo: refused.repo.clone(),
+                    root: refused.root.clone(),
+                    db_path: refused.db_path.clone(),
+                    healthy: false,
+                    schema_version: None,
+                    generation: None,
+                    symbols: None,
+                    edges: None,
+                    degraded_reason: Some(refused.degraded_reason),
+                },
+            })
+            .collect()
+    }
+
+    /// Each declared repository's name and root as the registry spells it,
+    /// in manifest order.
+    pub fn repo_roots(&self) -> Vec<(&str, &Path)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.spec.name.as_str(), entry.spec.root.as_path()))
+            .collect()
+    }
+
+    /// The declared repository names, in manifest order.
+    pub fn repo_names(&self) -> Vec<&str> {
+        self.entries
+            .iter()
+            .map(|entry| entry.spec.name.as_str())
+            .collect()
+    }
 }
 
 fn open_repo_readonly(
     workspace_dir: &Path,
     repo: &FederatedRepoSpec,
-    opts: FederateOptions,
+    policy: &RootConfinement,
+    freshness: Freshness,
 ) -> std::result::Result<OpenedRepo, FederatedDegradedRepo> {
     let resolved_fallback_root = lexically_normalize(&resolve_repo_root(workspace_dir, &repo.root));
     let fallback_db = repo
@@ -407,7 +843,7 @@ fn open_repo_readonly(
         .unwrap_or_else(|| devmap_extract::paths::store_path(&resolved_fallback_root));
 
     let (resolved_root, db_path, expected_dev_ino) =
-        match resolve_and_validate_store_path(workspace_dir, repo, opts) {
+        match resolve_and_validate_store_path(workspace_dir, repo, policy) {
             Ok(triple) => triple,
             Err(reason) => {
                 return Err(FederatedDegradedRepo {
@@ -426,7 +862,10 @@ fn open_repo_readonly(
                 repo: repo.name.clone(),
                 root: resolved_root.display().to_string(),
                 db_path: db_path.display().to_string(),
-                degraded_reason: format!("store open refused or damaged: {err}"),
+                degraded_reason: format!(
+                    "store at {} could not be opened ({err})",
+                    db_path.display()
+                ),
             });
         }
     };
@@ -456,50 +895,60 @@ fn open_repo_readonly(
     #[cfg(not(unix))]
     let _ = expected_dev_ino;
 
-    let status = match store.status(&db_path.display().to_string()) {
-        Ok(st) => st,
-        Err(err) => {
-            return Err(FederatedDegradedRepo {
-                repo: repo.name.clone(),
-                root: resolved_root.display().to_string(),
-                db_path: db_path.display().to_string(),
-                degraded_reason: format!("store status unreadable or damaged: {err}"),
-            });
-        }
+    let fail = |reason: String| FederatedDegradedRepo {
+        repo: repo.name.clone(),
+        root: resolved_root.display().to_string(),
+        db_path: db_path.display().to_string(),
+        degraded_reason: reason,
     };
-
-    if status.latest_generation.is_none() {
-        return Err(FederatedDegradedRepo {
-            repo: repo.name.clone(),
-            root: resolved_root.display().to_string(),
-            db_path: db_path.display().to_string(),
-            degraded_reason: "store has no indexed generation (run `devmap build`)".to_string(),
-        });
-    }
+    let (status, latest_generation, pending) = match freshness {
+        Freshness::WalkTree => match store.status(&db_path.display().to_string()) {
+            Ok(status) => {
+                let (generation, pending) = (status.latest_generation, status.pending_count);
+                (Some(status), generation, pending)
+            }
+            Err(err) => {
+                return Err(fail(format!(
+                    "store at {} could not be opened to read its status ({err})",
+                    db_path.display()
+                )));
+            }
+        },
+        Freshness::GenerationOnly => match store.generation_and_pending() {
+            Ok((generation, pending)) => (None, generation, pending),
+            Err(err) => {
+                return Err(fail(format!(
+                    "store at {} could not be opened to read its generation ({err})",
+                    db_path.display()
+                )));
+            }
+        },
+    };
+    let Some(latest_generation) = latest_generation else {
+        return Err(fail(
+            "store has no indexed generation (run `devmap build`)".to_string(),
+        ));
+    };
 
     // C10: surface ANY degradation or staleness honestly (never treat stale or
     // partially-degraded stores as complete/healthy).
     let mut staleness_parts: Vec<String> = Vec::new();
-    if let Some(reason) = &status.degraded_reason {
-        let lower = reason.to_ascii_lowercase();
-        if lower.contains("damaged") || lower.contains("corrupt") {
-            return Err(FederatedDegradedRepo {
-                repo: repo.name.clone(),
-                root: resolved_root.display().to_string(),
-                db_path: db_path.display().to_string(),
-                degraded_reason: format!("store is damaged: {reason}"),
-            });
+    if let Some(status) = &status {
+        if let Some(reason) = &status.degraded_reason {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("damaged") || lower.contains("corrupt") {
+                return Err(fail(format!(
+                    "store is damaged, so its extractions could not be read: {reason}"
+                )));
+            }
+            staleness_parts.push(reason.clone());
         }
-        staleness_parts.push(reason.clone());
+        if status.source_freshness == Some(false) {
+            staleness_parts.push("index is stale relative to working tree".to_string());
+        }
     }
-    if status.pending_count > 0 {
-        staleness_parts.push(format!(
-            "{} pending unindexed change(s)",
-            status.pending_count
-        ));
-    }
-    if status.source_freshness == Some(false) {
-        staleness_parts.push("index is stale relative to working tree".to_string());
+    if pending > 0 {
+        staleness_parts.push(format!("{pending} pending unindexed change(s)"));
     }
     let staleness_reason = (!staleness_parts.is_empty()).then(|| staleness_parts.join("; "));
 
@@ -509,6 +958,7 @@ fn open_repo_readonly(
         db_path,
         store,
         status,
+        latest_generation,
         staleness_reason,
     })
 }
@@ -523,58 +973,26 @@ pub fn federate_status_with_opts(
     workspace_path: &Path,
     opts: FederateOptions,
 ) -> Result<FederatedStatusReport> {
-    let manifest = FederatedWorkspaceManifest::load_from_path(workspace_path)?;
-    let workspace_dir = workspace_path.parent().unwrap_or_else(|| Path::new("."));
-    let mut repos = Vec::with_capacity(manifest.repos.len());
-    let mut degraded = Vec::new();
-    let mut queried = 0usize;
-
-    for spec in &manifest.repos {
-        match open_repo_readonly(workspace_dir, spec, opts) {
-            Ok(opened) => {
-                queried += 1;
-                let healthy = opened.staleness_reason.is_none();
-                if let Some(reason) = &opened.staleness_reason {
-                    degraded.push(FederatedDegradedRepo {
-                        repo: opened.spec.name.clone(),
-                        root: opened.resolved_root.display().to_string(),
-                        db_path: opened.db_path.display().to_string(),
-                        degraded_reason: reason.clone(),
-                    });
-                }
-                repos.push(FederatedRepoStatus {
-                    repo: opened.spec.name,
-                    root: opened.resolved_root.display().to_string(),
-                    db_path: opened.db_path.display().to_string(),
-                    healthy,
-                    schema_version: Some(CURRENT_SCHEMA_VERSION),
-                    generation: opened.status.latest_generation,
-                    symbols: Some(opened.status.node_count as u64),
-                    edges: Some(opened.status.edge_count as u64),
-                    degraded_reason: opened.staleness_reason,
-                });
-            }
-            Err(deg) => {
-                repos.push(FederatedRepoStatus {
-                    repo: deg.repo.clone(),
-                    root: deg.root.clone(),
-                    db_path: deg.db_path.clone(),
-                    healthy: false,
-                    schema_version: None,
-                    generation: None,
-                    symbols: None,
-                    edges: None,
-                    degraded_reason: Some(deg.degraded_reason.clone()),
-                });
-                degraded.push(deg);
-            }
-        }
-    }
-
+    let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    let repos = workspace.status_rows();
+    let degraded: Vec<FederatedDegradedRepo> = repos
+        .iter()
+        .filter(|row| !row.healthy)
+        .map(|row| FederatedDegradedRepo {
+            repo: row.repo.clone(),
+            root: row.root.clone(),
+            db_path: row.db_path.clone(),
+            degraded_reason: row.degraded_reason.clone().unwrap_or_default(),
+        })
+        .collect();
+    // A repository is queried when its store opened; one that opened stale is
+    // queried *and* degraded.
+    let queried = repos.iter().filter(|row| row.generation.is_some()).count();
     let walk_incomplete = !degraded.is_empty() || queried == 0;
     Ok(FederatedStatusReport {
         workspace_path: workspace_path.display().to_string(),
-        repos_total: manifest.repos.len(),
+        root_confinement: workspace.root_confinement.clone(),
+        repos_total: workspace.repos_total(),
         repos_queried: queried,
         repos_degraded: degraded,
         walk_incomplete,
@@ -597,6 +1015,34 @@ fn bare_symbol_name(target: &str) -> &str {
     trimmed
 }
 
+/// Whether another module can import `sym` by name — what makes it a
+/// definition another repository's call can reach.
+///
+/// `is_exported` answers that for most languages. Python's is `__all__`
+/// membership, which governs `from m import *` and nothing else: `from m
+/// import name` reaches any module-scope binding. Requiring `is_exported`
+/// found no Python definition at all, so every Python caller, however well its
+/// import was proven, was reported as a namesake. A leading underscore is the
+/// language's own "not for importers" mark, and is honoured.
+fn importable(
+    ext: &devmap_extract::model::Extraction,
+    sym: &devmap_extract::model::ExtractedSymbol,
+) -> bool {
+    use devmap_extract::model::SymbolKind;
+    if sym.is_exported {
+        return true;
+    }
+    ext.language == "python"
+        && matches!(
+            sym.kind,
+            SymbolKind::Function | SymbolKind::Class | SymbolKind::Variable
+        )
+        && !sym.name.starts_with('_')
+        // Module scope: `pkg/__init__.py::shared_helper`, not
+        // `pkg/__init__.py::Widget.render`.
+        && sym.qualified_name == format!("{}::{}", ext.file_path, sym.name)
+}
+
 fn name_matches_target(candidate: &str, full_target: &str, bare: &str) -> bool {
     let c = candidate.trim();
     if c.is_empty() {
@@ -610,89 +1056,18 @@ fn name_matches_target(candidate: &str, full_target: &str, bare: &str) -> bool {
     })
 }
 
-/// Collect module prefixes declared by a repository (Go `go.mod`, Python
-/// packages, Rust `Cargo.toml` crate names, JS/TS `package.json` name).
-fn collect_repo_modules(root: &Path) -> Vec<(String, String)> {
-    let mut modules = Vec::new();
-    if let Ok(manifests) = devmap_extract::collect_project_manifests(root) {
-        for m in manifests.go_modules {
-            if !m.prefix.is_empty() {
-                let src = if m.dir.is_empty() {
-                    "go.mod".to_string()
-                } else {
-                    format!("{}/go.mod", m.dir)
-                };
-                modules.push((m.prefix.clone(), format!("{src} declares `{}`", m.prefix)));
-            }
-        }
-    }
-    // Python top-level / src packages
-    for base in [root.to_path_buf(), root.join("src")] {
-        if let Ok(entries) = std::fs::read_dir(&base) {
-            for entry in entries.flatten() {
-                if entry.path().join("__init__.py").is_file() {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    if !name.starts_with('.') {
-                        modules.push((name.clone(), format!("Python package `{name}`")));
-                    }
-                }
-            }
-        }
-    }
-    // Rust Cargo.toml [package] name
-    let cargo_toml = root.join("Cargo.toml");
-    if let Ok(text) = std::fs::read_to_string(&cargo_toml) {
-        let mut in_pkg = false;
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') {
-                in_pkg = trimmed == "[package]";
-                continue;
-            }
-            if in_pkg {
-                if let Some(rest) = trimmed.strip_prefix("name") {
-                    let rest = rest.trim_start();
-                    if let Some(rest) = rest.strip_prefix('=') {
-                        let val = rest.trim().trim_matches('"');
-                        if !val.is_empty() {
-                            modules.push((val.to_string(), format!("Cargo.toml crate `{val}`")));
-                            let normalized = val.replace('-', "_");
-                            if normalized != val {
-                                modules.push((
-                                    normalized.clone(),
-                                    format!("Cargo.toml crate `{val}` (ident `{normalized}`)"),
-                                ));
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // JS/TS package.json name
-    let pkg_json = root.join("package.json");
-    if let Ok(text) = std::fs::read_to_string(&pkg_json) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
-                if !name.is_empty() {
-                    modules.push((name.to_string(), format!("package.json `{name}`")));
-                }
-            }
-        }
-    }
-    modules.sort();
-    modules.dedup();
-    modules
-}
-
-fn specifier_matches_module(specifier: &str, prefix: &str) -> bool {
-    if specifier == prefix {
-        return true;
-    }
-    specifier.strip_prefix(prefix).is_some_and(|rest| {
-        rest.starts_with('/') || rest.starts_with('.') || rest.starts_with("::")
-    })
+/// How strongly a file's imports tie it to a defining repository, weakest
+/// first. The strongest import in a file sets the tier its calls and
+/// references are reported at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ImportTier {
+    /// The target's name, imported from a module no registered repository is
+    /// shown to provide.
+    NameOnly,
+    /// A module of a defining repository that holds no definition.
+    DefiningRepo,
+    /// The package or module that holds a definition.
+    DefiningPackage,
 }
 
 /// Find cross-repo references, imports, and namesakes matching `target` across
@@ -712,6 +1087,92 @@ pub fn federate_impact(
     )
 }
 
+/// What step 2 of [`federate_impact_with_opts`] reads from one file, kept
+/// from step 1's single decode of the store: the imports, the re-export count,
+/// and only the calls and references that name the target or a local alias
+/// of it. Everything else in the extraction is dropped before the next store
+/// is opened.
+struct ScanFile {
+    file_path: String,
+    language: String,
+    imports: Vec<devmap_extract::model::ExtractedImport>,
+    calls: Vec<devmap_extract::model::ExtractedCall>,
+    references: Vec<devmap_extract::model::ExtractedReference>,
+    /// Re-exports of the target (or `*`) from another module.
+    reexports: usize,
+}
+
+impl ScanFile {
+    fn keep(ext: devmap_extract::model::Extraction, target: &str, bare: &str) -> Self {
+        let aliases = target_aliases(&ext.imports, target, bare);
+        let wanted = |name: &str| {
+            name_matches_target(name, target, bare)
+                || aliases
+                    .iter()
+                    .any(|alias| name_matches_target(name, alias, alias))
+        };
+        let reexports = ext
+            .exports
+            .iter()
+            .filter(|exp| {
+                exp.module_specifier.is_some()
+                    && (name_matches_target(&exp.exported_name, target, bare)
+                        || exp.exported_name == "*")
+            })
+            .count();
+        let mut calls = ext.calls;
+        calls.retain(|call| wanted(&call.callee_name));
+        calls.shrink_to_fit();
+        let mut references = ext.references;
+        references.retain(|reference| wanted(&reference.name));
+        references.shrink_to_fit();
+        Self {
+            file_path: ext.file_path,
+            language: ext.language,
+            imports: ext.imports,
+            calls,
+            references,
+            reexports,
+        }
+    }
+}
+
+/// The local names a file binds the target to through its imports
+/// (`from m import Foo as Bar`, `use m::Foo as Bar`): the same rule step 2
+/// applies when it matches calls, so what [`ScanFile::keep`] keeps is exactly
+/// what step 2 can match.
+fn target_aliases(
+    imports: &[devmap_extract::model::ExtractedImport],
+    target: &str,
+    bare: &str,
+) -> Vec<String> {
+    let mut aliases = Vec::new();
+    for imp in imports {
+        if imp.path_load.is_some() {
+            continue;
+        }
+        let imports_target_name = imp
+            .imported_names
+            .iter()
+            .any(|n| name_matches_target(n, target, bare))
+            || name_matches_target(imp.module_specifier.trim(), target, bare);
+        if !imports_target_name {
+            continue;
+        }
+        for (orig, local) in imp.imported_names.iter().zip(imp.local_names.iter()) {
+            if name_matches_target(orig, target, bare) && !local.is_empty() && local != bare {
+                aliases.push(local.clone());
+            }
+        }
+        if let Some(alias) = &imp.alias {
+            if !alias.is_empty() && alias != bare {
+                aliases.push(alias.clone());
+            }
+        }
+    }
+    aliases
+}
+
 /// Find cross-repo references, imports, and namesakes matching `target` across
 /// sibling repositories declared in `workspace_path` with explicit root-confinement options.
 pub fn federate_impact_with_opts(
@@ -721,74 +1182,88 @@ pub fn federate_impact_with_opts(
     limit: usize,
     opts: FederateOptions,
 ) -> Result<FederatedImpactReport> {
+    let workspace = OpenedWorkspace::from_manifest(workspace_path, &opts, Freshness::WalkTree)?;
+    federate_impact_in(&workspace, target, source_repo, limit)
+}
+
+/// [`federate_impact_with_opts`] over a workspace the caller already opened —
+/// with the freshness and [`WorkspaceBound`] it chose.
+pub fn federate_impact_in(
+    workspace: &OpenedWorkspace,
+    target: &str,
+    source_repo: Option<&str>,
+    limit: usize,
+) -> Result<FederatedImpactReport> {
+    let workspace_path = workspace.manifest_path.as_path();
     let target = target.trim();
     ensure!(!target.is_empty(), "target symbol must not be empty");
     let bare = bare_symbol_name(target);
     let capped_limit = limit.clamp(1, MAX_FEDERATE_LIMIT);
 
-    let manifest = FederatedWorkspaceManifest::load_from_path(workspace_path)?;
     if let Some(src) = source_repo {
         ensure!(
-            manifest.repos.iter().any(|r| r.name == src),
+            workspace.entries.iter().any(|entry| entry.spec.name == src),
             "--source-repo {src:?} is not declared in {}",
             workspace_path.display()
         );
     }
 
-    let workspace_dir = workspace_path.parent().unwrap_or_else(|| Path::new("."));
     let mut repos_degraded: Vec<FederatedDegradedRepo> = Vec::new();
-    let mut loaded: Vec<LoadedRepo> = Vec::new();
-
-    for spec in &manifest.repos {
-        match open_repo_readonly(workspace_dir, spec, opts) {
-            Ok(opened) => {
-                if let Some(stale_reason) = opened.staleness_reason {
-                    repos_degraded.push(FederatedDegradedRepo {
-                        repo: opened.spec.name.clone(),
-                        root: opened.resolved_root.display().to_string(),
-                        db_path: opened.db_path.display().to_string(),
-                        degraded_reason: stale_reason,
-                    });
-                }
-                match opened.store.latest_extractions() {
-                    Ok(extractions) => {
-                        let modules = collect_repo_modules(&opened.resolved_root);
-                        loaded.push((opened.spec, extractions, modules));
-                    }
-                    Err(err) => {
-                        repos_degraded.push(FederatedDegradedRepo {
-                            repo: opened.spec.name,
-                            root: opened.resolved_root.display().to_string(),
-                            db_path: opened.db_path.display().to_string(),
-                            degraded_reason: format!(
-                                "stored extractions could not be decoded: {err}"
-                            ),
-                        });
-                    }
-                }
-            }
-            Err(deg) => repos_degraded.push(deg),
-        }
-    }
-
-    let repos_queried = loaded.len();
-
-    // Step 1: Identify defining repositories for the target symbol.
+    let mut repos_unexamined: Vec<String> = Vec::new();
+    // Step 1, one repository at a time with full freshness, keeping only what
+    // defines the target. Holding every repository's extractions at once peaked
+    // at 5 GB over a 21-repository registry.
+    let mut queried: Vec<(&WorkspaceEntry, PathBuf, Vec<ScanFile>)> = Vec::new();
     let mut defining_repos: Vec<FederatedDefinition> = Vec::new();
     let mut defining_repo_names: BTreeSet<String> = BTreeSet::new();
-    let mut provider_modules: Vec<(String, String, String)> = Vec::new(); // (repo, prefix, evidence)
 
-    for (spec, extractions, modules) in &loaded {
-        if let Some(src) = source_repo {
-            if spec.name != src {
+    for entry in &workspace.entries {
+        let opened = match workspace.open_entry(entry) {
+            Ok(opened) => opened,
+            Err(refused) => {
+                repos_unexamined.push(refused.repo.clone());
+                repos_degraded.push(refused);
                 continue;
             }
+        };
+        if let Some(stale_reason) = &opened.staleness_reason {
+            repos_degraded.push(FederatedDegradedRepo {
+                repo: opened.spec.name.clone(),
+                root: opened.resolved_root.display().to_string(),
+                db_path: opened.db_path.display().to_string(),
+                degraded_reason: stale_reason.clone(),
+            });
         }
+        let extractions = match workspace.read_extractions(&opened) {
+            Ok(extractions) => extractions,
+            Err(unread) => {
+                let degraded_reason = match unread {
+                    ExtractionsUnread::Failed(err) => {
+                        format!("stored extractions could not be decoded: {err}")
+                    }
+                    ExtractionsUnread::Stopped(why) => {
+                        format!("not examined: {why} while its extractions were being read")
+                    }
+                };
+                repos_unexamined.push(opened.spec.name.clone());
+                repos_degraded.push(FederatedDegradedRepo {
+                    repo: opened.spec.name.clone(),
+                    root: opened.resolved_root.display().to_string(),
+                    db_path: opened.db_path.display().to_string(),
+                    degraded_reason,
+                });
+                continue;
+            }
+        };
+        let spec = &entry.spec;
+        // Only the named --source-repo is searched for definitions; every
+        // repository is still scanned for uses in step 2.
+        let finds_definitions = source_repo.is_none_or(|src| spec.name == src);
         let mut repo_defines = false;
-        for ext in extractions {
+        for ext in extractions.iter().filter(|_| finds_definitions) {
             let mut seen_def_names: BTreeSet<String> = BTreeSet::new();
             for sym in &ext.symbols {
-                if sym.is_exported
+                if importable(ext, sym)
                     && (name_matches_target(&sym.name, target, bare)
                         || name_matches_target(&sym.qualified_name, target, bare))
                 {
@@ -823,10 +1298,34 @@ pub fn federate_impact_with_opts(
         }
         if repo_defines {
             defining_repo_names.insert(spec.name.clone());
-            for (prefix, evidence) in modules {
-                provider_modules.push((spec.name.clone(), prefix.clone(), evidence.clone()));
-            }
         }
+        // What step 2 reads, kept from this one decode. Decoding every store
+        // a second time for step 2 made this a third slower than holding all
+        // of them, and holding all of them peaked at 5 GB.
+        let files = extractions
+            .into_iter()
+            .map(|ext| ScanFile::keep(ext, target, bare))
+            .collect();
+        queried.push((entry, opened.resolved_root.clone(), files));
+    }
+
+    let repos_queried = queried.len();
+    // Which repository an import reaches is answered once, by the owner
+    // `devmap workspace links` asks too. What it could not read is part of
+    // this answer's incompleteness, never silently nothing.
+    let providers = crate::engine::ImportProviders::collect(
+        queried
+            .iter()
+            .map(|(entry, root, _)| (entry.spec.name.as_str(), root.as_path())),
+    );
+    // The files that hold a definition, per defining repository: an import
+    // proves a call only when it reaches one of them.
+    let mut defining_files: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for definition in &defining_repos {
+        defining_files
+            .entry(definition.repo.as_str())
+            .or_default()
+            .push(definition.file_path.as_str());
     }
 
     // Step 2: Scan sibling repositories for imports, calls, references, and namesakes.
@@ -835,7 +1334,8 @@ pub fn federate_impact_with_opts(
     let mut skipped_reexports: usize = 0;
     let mut suppressed_multi_definer_files: usize = 0;
 
-    for (spec, extractions, _) in &loaded {
+    for (entry, _, files) in &queried {
+        let spec = &entry.spec;
         let is_defining_repo = defining_repo_names.contains(&spec.name);
         // Skip the explicit --source-repo or the sole defining repository.
         // When 2+ repos define the symbol, a defining repo only emits hits if a
@@ -847,20 +1347,20 @@ pub fn federate_impact_with_opts(
         } else if defining_repo_names.len() == 1 && is_defining_repo {
             continue;
         }
+        for ext in files {
+            // Re-exports referencing another module (not transitively followed).
+            skipped_reexports += ext.reexports;
 
-        for ext in extractions {
-            // Note re-exports referencing another module (not transitively followed).
-            for exp in &ext.exports {
-                if exp.module_specifier.is_some()
-                    && (name_matches_target(&exp.exported_name, target, bare)
-                        || exp.exported_name == "*")
-                {
-                    skipped_reexports += 1;
-                }
-            }
-
-            // Determine whether this file imports a defining repo's module or the target symbol.
-            let mut file_import_evidence: Option<String> = None;
+            // Determine whether this file imports a defining repo's module or the
+            // target symbol, and how strongly: the best import in the file sets
+            // the tier every matching call and reference in it is reported at.
+            let mut file_import_evidence: Option<(String, ImportTier)> = None;
+            let raise =
+                |evidence: &mut Option<(String, ImportTier)>, detail: &str, tier: ImportTier| {
+                    if evidence.as_ref().is_none_or(|(_, held)| *held < tier) {
+                        *evidence = Some((detail.to_string(), tier));
+                    }
+                };
             let mut explicit_symbol_import = false;
             let mut imported_aliases: Vec<String> = Vec::new();
 
@@ -876,13 +1376,22 @@ pub fn federate_impact_with_opts(
                     .any(|n| name_matches_target(n, target, bare))
                     || name_matches_target(specifier, target, bare);
 
-                let mut matched_provider: Option<(&str, &str)> = None;
-                for (prov_repo, prefix, ev) in &provider_modules {
-                    if prov_repo != &spec.name && specifier_matches_module(specifier, prefix) {
-                        matched_provider = Some((prov_repo.as_str(), ev.as_str()));
-                        break;
-                    }
-                }
+                let provisions: Vec<crate::engine::Provision<'_>> = providers
+                    .providers_of(&spec.name, &ext.file_path, specifier)
+                    .into_iter()
+                    .filter(|provision| defining_repo_names.contains(provision.repo))
+                    .collect();
+                // Prefer an import that reaches a defining file over one that
+                // only reaches the defining repository.
+                let matched_provider = provisions
+                    .iter()
+                    .find(|provision| {
+                        defining_files.get(provision.repo).is_some_and(|files| {
+                            files.iter().any(|file| provision.reach.reaches(file))
+                        })
+                    })
+                    .map(|provision| (provision, true))
+                    .or_else(|| provisions.first().map(|provision| (provision, false)));
 
                 // Track local aliases for imported target symbol (e.g. `from m import Foo as Bar`).
                 if imports_target_name {
@@ -901,20 +1410,38 @@ pub fn federate_impact_with_opts(
                     }
                 }
 
-                if let Some((prov_repo, ev)) = matched_provider {
-                    let detail = format!("imports `{specifier}` from `{prov_repo}` ({ev})");
-                    if file_import_evidence.is_none() {
-                        file_import_evidence = Some(detail.clone());
-                    }
+                if let Some((provision, reaches_definition)) = matched_provider {
+                    let prov_repo = provision.repo;
+                    let ev = provision.evidence;
+                    let (detail, tier) = if reaches_definition {
+                        (
+                            format!("imports `{specifier}` from `{prov_repo}` ({ev})"),
+                            ImportTier::DefiningPackage,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "imports `{specifier}` from `{prov_repo}` ({ev}), a module that holds no definition of `{bare}`"
+                            ),
+                            ImportTier::DefiningRepo,
+                        )
+                    };
+                    raise(&mut file_import_evidence, &detail, tier);
                     if imports_target_name || !specifier.is_empty() {
-                        if imports_target_name {
+                        if imports_target_name && reaches_definition {
                             explicit_symbol_import = true;
                         }
+                        let confidence = match (reaches_definition, imports_target_name) {
+                            (true, true) => 0.85,
+                            (true, false) => 0.75,
+                            (false, true) => 0.6,
+                            (false, false) => 0.5,
+                        };
                         hits.push(FederatedImpactHit {
                             repo: spec.name.clone(),
                             file_path: ext.file_path.clone(),
                             kind: FederatedHitKind::CrossRepoImport,
-                            confidence: if imports_target_name { 0.85 } else { 0.75 },
+                            confidence,
                             matched_name: if imports_target_name {
                                 bare.to_string()
                             } else {
@@ -927,16 +1454,29 @@ pub fn federate_impact_with_opts(
                         });
                     }
                 } else if imports_target_name && !is_defining_repo {
-                    explicit_symbol_import = true;
-                    let detail = format!("imports `{bare}` via `{specifier}`");
-                    if file_import_evidence.is_none() {
-                        file_import_evidence = Some(detail.clone());
+                    // A name equal to the target, from a module no registered
+                    // repository is shown to provide: `from vendor_pkg import
+                    // Store` says nothing about whose `Store` it is.
+                    let mut detail = format!(
+                        "imports `{bare}` via `{specifier}`, which no registered repository is shown to provide"
+                    );
+                    // A top-level module file (`lib.py`) is not taken as
+                    // evidence: `utils`, `config` and `conftest` exist in
+                    // most repositories, so a file name would claim imports
+                    // for whichever registered repository happens to have one.
+                    if ext.language == "python" {
+                        detail.push_str(
+                            " (a Python module is credited to a repository through a package \
+                             directory with `__init__.py`; a top-level module file is not taken as \
+                             evidence)",
+                        );
                     }
+                    raise(&mut file_import_evidence, &detail, ImportTier::NameOnly);
                     hits.push(FederatedImpactHit {
                         repo: spec.name.clone(),
                         file_path: ext.file_path.clone(),
                         kind: FederatedHitKind::CrossRepoImport,
-                        confidence: 0.70,
+                        confidence: 0.5,
                         matched_name: bare.to_string(),
                         enclosing_symbol: None,
                         byte_start: imp.span.start_byte,
@@ -974,12 +1514,26 @@ pub fn federate_impact_with_opts(
             // Calls matching target (or aliased import of target)
             for call in &ext.calls {
                 if matches_name_or_alias(&call.callee_name) {
-                    let (kind, confidence, evidence) = if let Some(imp_ev) = &file_import_evidence {
-                        (
-                            FederatedHitKind::ImportAndCall,
-                            if explicit_symbol_import { 0.90 } else { 0.85 },
-                            format!("calls `{}` in file that {imp_ev}", call.callee_name),
-                        )
+                    let (kind, confidence, evidence) = if let Some((imp_ev, tier)) =
+                        &file_import_evidence
+                    {
+                        match tier {
+                            ImportTier::DefiningPackage => (
+                                FederatedHitKind::ImportAndCall,
+                                if explicit_symbol_import { 0.90 } else { 0.85 },
+                                format!("calls `{}` in file that {imp_ev}", call.callee_name),
+                            ),
+                            ImportTier::DefiningRepo => (
+                                FederatedHitKind::DefiningRepoImportAndCall,
+                                0.6,
+                                format!("calls `{}` in file that {imp_ev}", call.callee_name),
+                            ),
+                            ImportTier::NameOnly => (
+                                FederatedHitKind::NamesakeCall,
+                                0.5,
+                                format!("namesake call `{}`; the file {imp_ev}", call.callee_name),
+                            ),
+                        }
                     } else {
                         (
                             FederatedHitKind::NamesakeCall,
@@ -1007,10 +1561,21 @@ pub fn federate_impact_with_opts(
             // Non-call references matching target (or aliased import of target)
             for reference in &ext.references {
                 if matches_name_or_alias(&reference.name) {
-                    let (kind, confidence, evidence) = if let Some(imp_ev) = &file_import_evidence {
+                    let (kind, confidence, evidence) = if let Some((imp_ev, tier)) =
+                        &file_import_evidence
+                    {
+                        let (kind, confidence) = match tier {
+                            ImportTier::DefiningPackage => {
+                                (FederatedHitKind::ImportAndReference, 0.85)
+                            }
+                            ImportTier::DefiningRepo => {
+                                (FederatedHitKind::DefiningRepoImportAndReference, 0.6)
+                            }
+                            ImportTier::NameOnly => (FederatedHitKind::NamesakeReference, 0.5),
+                        };
                         (
-                            FederatedHitKind::ImportAndReference,
-                            0.85,
+                            kind,
+                            confidence,
                             format!(
                                 "references `{}` ({:?}) in file that {imp_ev}",
                                 reference.name, reference.kind
@@ -1093,6 +1658,14 @@ pub fn federate_impact_with_opts(
             repos_degraded.len()
         ));
     }
+    // A manifest that could not be read takes the modules it declares with it,
+    // and every import of them reads as a namesake.
+    for gap in &providers.gaps {
+        walk_incomplete_reasons.push(format!(
+            "{}: {} (imports it would prove are reported as namesakes)",
+            gap.repo, gap.reason
+        ));
+    }
     if defining_repos.is_empty() {
         walk_incomplete_reasons.push(
             "no exported definition of target symbol was found in any queried workspace repository (hits are namesake candidates only)"
@@ -1124,9 +1697,11 @@ pub fn federate_impact_with_opts(
     Ok(FederatedImpactReport {
         target: target.to_string(),
         workspace_path: workspace_path.display().to_string(),
+        root_confinement: workspace.root_confinement.clone(),
         defining_repos,
         repos_queried,
         repos_degraded,
+        repos_unexamined,
         walk_incomplete,
         walk_incomplete_reasons,
         truncated,

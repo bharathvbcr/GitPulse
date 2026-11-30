@@ -40,7 +40,7 @@ use super::{
     WorktreeFacet, MAX_SNAPSHOT_WORKTREES,
 };
 use crate::engine::git_reader::GitReader;
-use crate::engine::process::{with_admission, Admission};
+use crate::engine::process::{read_cancel, with_admission, Admission};
 use crate::engine::worktree::{self, ScanDeadline, StatusRead, WorktreeInfo};
 use crate::ipc_error::CommandError;
 
@@ -280,7 +280,11 @@ fn serve_with(
     // age reported is the age of what this answer used, not of what the cache
     // happens to hold when the answer is sent.
     let mut stamps = Stamps::capture(&listing, repo, asked, floor);
-    let mut read = read_listing(repo, &clock, Some(listing));
+    // A worktree whose live watch saw nothing since its kept read may be
+    // answered from that read (it counts as read now; see `status_cell`). The
+    // re-read of a positive below is outside this and is always a real read.
+    let mut read = read_cancel::with_reuse_unchanged(|| read_listing(repo, &clock, Some(listing)));
+    stamps.note_vouched(asked);
     // A failure beside a listing served from memory may be the listing being
     // out of date (a worktree removed in the last few seconds). One listing
     // from scratch settles it; a failure that survives is real.
@@ -290,7 +294,8 @@ fn serve_with(
         list_age = age;
         listed_at = Instant::now();
         stamps = Stamps::capture(&listing, repo, asked, floor);
-        read = read_listing(repo, &clock, Some(listing));
+        read = read_cancel::with_reuse_unchanged(|| read_listing(repo, &clock, Some(listing)));
+        stamps.note_vouched(asked);
     }
     let list_began = listed_at.checked_sub(list_age).unwrap_or(floor);
     let mut derived = derive_facets(
@@ -493,6 +498,25 @@ impl Stamps {
                         .collect()
                 })
                 .unwrap_or_default(),
+        }
+    }
+
+    /// After the reading: a worktree whose kept read was really read before
+    /// `asked` was not read for this ask, even if a watch vouched it current
+    /// (its age is then the vouch's, which `capture` already took as `asked`).
+    /// It is memory, so a positive on it is read again before it is believed.
+    fn note_vouched(&mut self, asked: Instant) {
+        let now = Instant::now();
+        for (path, _, from_memory) in &mut self.worktrees {
+            if *from_memory {
+                continue;
+            }
+            if worktree::status_read_age(Path::new(path))
+                .and_then(|age| now.checked_sub(age))
+                .is_some_and(|read_at| read_at < asked)
+            {
+                *from_memory = true;
+            }
         }
     }
 

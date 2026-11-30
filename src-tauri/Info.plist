@@ -14,5 +14,7 @@
   <string>Waylode accesses repositories you open in Documents to read changes and perform the Git operations you request.</string>
   <key>NSDownloadsFolderUsageDescription</key>
   <string>Waylode accesses repositories you open in Downloads to read changes and perform the Git operations you request.</string>
+  <key>NSLocationUsageDescription</key>
+  <string>Waylode uses Location Services only when Keep Awake Hotspot Failover is enabled to read the current Wi-Fi network name and return to your primary Wi-Fi automatically.</string>
 </dict>
 </plist>

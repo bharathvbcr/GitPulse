@@ -961,6 +961,16 @@ impl Pending {
         self.open.len()
     }
 
+    /// Every open request is a question (`AskUserQuestion`), none a
+    /// permission. False when nothing is open.
+    pub(crate) fn questions_only(&self) -> bool {
+        !self.open.is_empty()
+            && self
+                .open
+                .values()
+                .all(|(tool, _)| tool == "AskUserQuestion")
+    }
+
     /// Every open request is void once the process is gone or the turn ended.
     pub(crate) fn clear(&mut self) {
         self.open.clear();

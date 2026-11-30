@@ -133,6 +133,10 @@ export interface HostSample {
   memory?: Reading<MemorySample>;
   total_disk?: Reading<number>;
   thermal_temp_c?: Reading<number>;
+  battery_pct?: Reading<number>;
+  battery_charging?: Reading<boolean>;
+  battery_present?: Reading<boolean>;
+  instant_watts?: Reading<number>;
 }
 
 export interface SessionCount {

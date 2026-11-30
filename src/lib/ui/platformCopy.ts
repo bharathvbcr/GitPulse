@@ -315,6 +315,16 @@ export function bundleLocationGuidance(inApplications: boolean, isBundled: boole
     : "Running outside /Applications. Move Waylode.app to /Applications so macOS privacy approvals and updates stay consistent.";
 }
 
+/**
+ * Setup-wizard install tip about launching from a translocated disk image, or
+ * null on hosts that have no such thing, so the wizard renders nothing there.
+ */
+export function bundleInstallTip(os: HostOS): string | null {
+  return os === "macos"
+    ? "macOS tip: run Waylode from /Applications rather than a translocated DMG so permissions and CLI links persist."
+    : null;
+}
+
 /** Signing-kind summary and macOS TCC persistence guidance. */
 export function signingGuidanceCopy(kind: "developer_id" | "apple_development" | "adhoc" | "unsigned" | "unknown"): {
   readonly label: string;
@@ -361,6 +371,52 @@ export function repoTrustBoundaryCopy(os: HostOS): string {
     return "macOS Files and Folders controls whether the operating system lets Waylode read a directory such as Desktop, Documents, or Downloads. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). A repository whose Git setup runs nothing opens for Git and read-only tools without asking.";
   }
   return "Operating system folder permissions control whether Waylode can read files on disk. Waylode Repository Trust is separate: it controls whether Waylode runs a repository's own code (its Git hooks, scripts, installs, agents and terminals). A repository whose Git setup runs nothing opens for Git and read-only tools without asking.";
+}
+
+/**
+ * Keep Awake (Settings → Keep Awake) is built on macOS power management, so its
+ * copy names macOS, the Keychain and a LaunchAgent. The section renders that copy
+ * only on macOS; every other host sees `keepAwakeUnavailableNotice` alone.
+ */
+export const KEEP_AWAKE_SUMMARY =
+  "Keep your Mac awake while agents run, including safely managing lid-closed power, thermal and audio state on macOS.";
+
+/** Shown in place of the Keep Awake controls on every host but macOS. */
+export function keepAwakeUnavailableNotice(): string {
+  return "Keep Awake is only available on macOS.";
+}
+
+/** Fixed Keep Awake sentences that name macOS furniture. */
+export const KEEP_AWAKE_COPY = {
+  lockScreenDescription:
+    "Locks the macOS session immediately when the lid closes without an external display (opt-in).",
+  lowPowerDescription:
+    "Enables macOS battery Low Power Mode while the lid is closed (requires sudoers setup) and restores it when the lid opens.",
+  hotspotPasswordMissing: "Enter a password to store in the macOS Keychain.",
+  hotspotPasswordPlaceholder: "Stored in macOS Keychain (never shown)",
+  hotspotPrivacyNote:
+    "Passwords are stored directly in the macOS Keychain and never echoed back to the UI or written to disk config. Open networks are refused. macOS CoreWLAN requires opt-in Location Services permission to verify the active Wi-Fi SSID; no location coordinates are read or sent.",
+} as const;
+
+/** The confirmation body for relaunching a Chromium browser without occlusion throttling. */
+export function keepAwakeRelaunchBrowserMessage(name: string, bundleId: string, pid: number): string {
+  return `${name} (${bundleId}, PID ${pid}) was started without Chromium's occlusion-throttling override flags, so macOS will throttle background tabs when the lid is closed. Relaunching quits the browser and reopens it with --disable-backgrounding-occluded-windows and --disable-renderer-backgrounding while preserving your other flags.`;
+}
+
+/** State of the per-user LaunchAgent that restores power settings if Waylode exits mid-session. */
+export function keepAwakeBackstopLabel(installed: boolean, current: boolean): string {
+  if (!installed) return "LaunchAgent backstop not installed";
+  return current ? "LaunchAgent backstop current" : "LaunchAgent backstop outdated";
+}
+
+/** Why built-in brightness was not restored after the lid opened. */
+export function keepAwakeBrightnessRestoreRefused(display: boolean, keyboard: boolean): string {
+  if (display && keyboard) {
+    return "macOS refused to restore both built-in display and keyboard brightness via private framework gates; restore them from Control Center or System Settings.";
+  }
+  return display
+    ? "macOS refused to restore built-in display brightness; adjust brightness in Control Center or System Settings."
+    : "macOS refused to restore keyboard backlight brightness; adjust keyboard brightness in Control Center or System Settings.";
 }
 
 /** Copy when the OS permissions section is viewed on non-macOS hosts. */

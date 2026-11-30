@@ -1,5 +1,6 @@
 import { displayName, identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { launcherLabel, type TabKind } from "./tabs";
+import type { AgentOscStatus } from "./commandBlocks";
 
 export interface DockAgentStatus {
   label: string;
@@ -271,4 +272,90 @@ export function groupDockAgentsByRepo(
       if (byName !== 0) return byName;
       return a.key.localeCompare(b.key);
     });
+}
+
+/** The words added to an OSC 7501 status no local agent CLI was seen to send (spec 004 [T-41]). */
+export const NOT_LOCAL_AGENT_SUFFIX = "not a local agent";
+
+/**
+ * A tab's OSC 7501 status as its badge. A status no local agent CLI was seen
+ * to send (`local === false`) says so: a shell that has `ssh`ed to another
+ * host, or a local script, could have written it.
+ */
+export function oscStatusBadge(status: AgentOscStatus | null | undefined): DockAgentStatus | null {
+  if (!status) return null;
+  const badge = ((): DockAgentStatus | null => {
+    switch (status.state) {
+      case "working":
+        return { label: "Working", cls: "text-accent" };
+      case "blocked":
+        return { label: "Input", cls: "text-warn" };
+      case "done":
+        return { label: "Done", cls: "text-ok" };
+      case "error":
+        return { label: "Failed", cls: "text-danger" };
+      case "idle":
+        return { label: "Idle", cls: "text-textMuted" };
+      default:
+        return null;
+    }
+  })();
+  if (!badge || status.local !== false) return badge;
+  return { ...badge, label: `${badge.label} (${NOT_LOCAL_AGENT_SUFFIX})` };
+}
+
+/** The attention a tab's OSC 7501 status asks for, marked when no local agent CLI was seen to send it. */
+export function oscAttentionLabel(status: AgentOscStatus | null | undefined): string | null {
+  if (!status) return null;
+  const label = status.state === "blocked" ? "Needs input" : status.state === "error" ? "Failed" : null;
+  if (!label || status.local !== false) return label;
+  return `${label} (${NOT_LOCAL_AGENT_SUFFIX})`;
+}
+
+/**
+ * What gates an agent session's tool calls (`gate` in spec 004's data model):
+ * `enforced` fails closed and the agent's own user cannot remove it,
+ * `advisory` is Waylode's command gate answering the provider's pre-tool hook
+ * (it fails open when Waylode cannot answer), and `none` means nothing checks
+ * a command or an edit before it runs.
+ */
+export type GatePosture = "none" | "advisory" | "enforced";
+
+/**
+ * The gate posture of a local session started by `launcher`, or null when
+ * this build states none for it. The dock tab and the Agents row both ask
+ * here, so the two can never disagree (spec 004 [T-05]).
+ *
+ * - Claude Code runs Waylode's command gate as its `PreToolUse` hook: advisory.
+ * - Antigravity (`agy`) registers no `PreToolUse` hook (`workbench/agy_plugin.rs`:
+ *   Antigravity 2.32.1 denies every answer that is not "allow"), so no gate runs.
+ *
+ * Every other launcher is left unstated: no badge is better than a guessed one.
+ */
+export function sessionGatePosture(launcher: TabKind): GatePosture | null {
+  switch (launcher) {
+    case "claude":
+      return "advisory";
+    case "agy":
+      return "none";
+    default:
+      return null;
+  }
+}
+
+/** The posture badge for a session, shown only when no gate runs (local Claude gets none). */
+export interface GatePostureBadge {
+  label: string;
+  title: string;
+}
+
+export const NO_GATE_LABEL = "No gate";
+
+export function gatePostureBadge(launcher: TabKind): GatePostureBadge | null {
+  if (sessionGatePosture(launcher) !== "none") return null;
+  return {
+    label: NO_GATE_LABEL,
+    title:
+      "Waylode's command gate does not run for this agent: it has no pre-tool hook, so its commands and edits are not checked before they run. Waylode still records the files it edits.",
+  };
 }

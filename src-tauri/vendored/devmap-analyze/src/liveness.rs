@@ -2745,6 +2745,14 @@ fn is_template_snippet(symbol: &ExtractedSymbol) -> bool {
 /// the extractor reported them, duplicates removed. Empty for any other
 /// outcome.
 ///
+/// **Partial-parse charge policy (D-7 closed, Owner Decision A3):** the owner
+/// finalized the inside-declaration rule alone as the partial-parse charge
+/// policy, with no grammar-version false-positive allowlist. A nonzero-width
+/// region holding an identifier is exempt only when it lies inside a surviving
+/// non-`File`, non-snippet declaration (`InsideDeclaration`); nameless regions
+/// and zero-width `MISSING` tokens are also exempt (`Nameless`, `ZeroWidth`),
+/// and everything else is `Charged`.
+///
 /// Inside a declaration, the innermost one is named: a method is more use to
 /// a reader than the `impl` around it.
 fn partial_region_verdicts(ext: &Extraction) -> Vec<(TextRange, PartialRegionVerdict<'_>)> {

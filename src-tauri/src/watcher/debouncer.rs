@@ -275,6 +275,9 @@ impl Registration {
         // The new stream is running; only now does the old one stop.
         let old = state.watcher.replace(watcher);
         drop(old);
+        // A wider registration now covers directories whose earlier writes no
+        // event announced, so no read kept before the swap may vouch past it.
+        self.forwarder.filter.skip().event();
         let previous = std::mem::replace(&mut state.plan, plan);
         state.registered = paths;
         state.pending = false;

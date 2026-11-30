@@ -651,6 +651,181 @@ fn caller_settings_at(args: &[String]) -> Option<usize> {
     args[..end].iter().position(|arg| arg == "--settings")
 }
 
+/// Inserts `(key, value)` into an existing `--settings` JSON flag inside `args`,
+/// or inserts a new `--settings` pair before `--` (or `--prompt-interactive`) if absent.
+///
+/// Fails closed if `--settings=...` is used, if multiple `--settings` flags appear before
+/// `--`, or if `--settings` was provided as a non-JSON path/invalid JSON so a Contained
+/// Claude Code launch never silently proceeds without sandbox/permission rules.
+fn merge_settings_value_into_args(
+    args: &mut Vec<String>,
+    key: &str,
+    value: serde_json::Value,
+) -> Result<(), String> {
+    let end = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
+    let head = &args[..end];
+    if head.iter().any(|arg| arg.starts_with("--settings=")) {
+        return Err(
+            "cannot apply Contained Claude Code sandbox: caller --settings=<value> form is unsupported; pass a single JSON object via --settings"
+                .to_owned(),
+        );
+    }
+    let settings_indices: Vec<usize> = head
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, arg)| (arg == "--settings").then_some(idx))
+        .collect();
+    if settings_indices.len() > 1 {
+        return Err(
+            "cannot apply Contained Claude Code sandbox: multiple --settings flags are not permitted"
+                .to_owned(),
+        );
+    }
+    if let Some(&at) = settings_indices.first() {
+        let Some(raw) = args.get(at + 1) else {
+            return Err(
+                "cannot apply Contained Claude Code sandbox: --settings flag is missing a value"
+                    .to_owned(),
+            );
+        };
+        let mut obj = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(raw)
+            .map_err(|_| {
+                "cannot apply Contained Claude Code sandbox: caller --settings must be a JSON object rather than a file path or invalid JSON"
+                    .to_owned()
+            })?;
+        obj.insert(key.to_owned(), value);
+        args[at + 1] = serde_json::Value::Object(obj).to_string();
+        return Ok(());
+    }
+
+    let mut obj = serde_json::Map::new();
+    obj.insert(key.to_owned(), value);
+    let insert_at = args
+        .iter()
+        .position(|arg| arg == "--" || arg == "--prompt-interactive")
+        .unwrap_or(0);
+    args.insert(insert_at, "--settings".to_owned());
+    args.insert(insert_at + 1, serde_json::Value::Object(obj).to_string());
+    Ok(())
+}
+
+fn home_dir_best_effort() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+}
+
+/// Builds an [`crate::isolation::policy::IsolationSpawnSpec`] for `Container` posture.
+pub(crate) fn build_container_spawn_spec(
+    provider: Option<&str>,
+    repo_root: &Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+) -> crate::isolation::policy::IsolationSpawnSpec {
+    use crate::isolation::policy::{
+        ContainerRuntimeKind, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+    };
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, normalize_provider_name,
+    };
+
+    let git_common_dir = detect_git_common_dir_best_effort(repo_root)
+        .map(|p| p.to_string_lossy().into_owned());
+    let owner = if cfg!(target_os = "macos")
+        && matches!(policy.runtime, ContainerRuntimeKind::AppleContainer)
+    {
+        SandboxOwner::AppleMicrovm
+    } else {
+        SandboxOwner::OciContainer
+    };
+    let limits = crate::sysload::container_lane_memory_budget(&policy.limits, 1);
+    let norm_provider = provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|p| normalize_provider_name(Some(p)));
+
+    IsolationSpawnSpec {
+        posture: IsolationPosture::Container,
+        owner,
+        runtime: policy.runtime,
+        egress: policy.egress.clone(),
+        limits,
+        repo_root: Some(repo_root.to_string_lossy().into_owned()),
+        git_common_dir,
+        deny_read: policy.deny_read.clone(),
+        deny_write: policy.deny_write.clone(),
+        allow_write: policy.writable_roots.clone(),
+        claude_settings_json: None,
+        devcontainer_path: None,
+        lane_id: None,
+        provider: norm_provider,
+        egress_proxy_addr: None,
+        degraded_reason: None,
+    }
+}
+
+/// Applies Waylode's configured isolation posture (`Native` / `Contained` / `Container`)
+/// onto already-built launcher arguments without double-sandboxing providers.
+pub(crate) fn apply_isolation_posture(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    policy: &crate::isolation::policy::IsolationPolicy,
+    args: Option<Vec<String>>,
+) -> Result<(Option<Vec<String>>, Option<crate::isolation::policy::IsolationSpawnSpec>), String> {
+    use crate::isolation::policy::IsolationPosture;
+    use crate::isolation::provider_sandbox::{
+        detect_git_common_dir_best_effort, reject_bypass_args, resolve_contained_strategy,
+    };
+
+    match policy.posture {
+        IsolationPosture::Native => Ok((args, None)),
+        IsolationPosture::Container => {
+            if let Some(ref raw_args) = args {
+                reject_bypass_args(raw_args)?;
+            }
+            Ok((args, Some(build_container_spawn_spec(provider, repo_root, policy))))
+        }
+        IsolationPosture::Contained => {
+            if let Some(ref raw_args) = args {
+                reject_bypass_args(raw_args)?;
+            }
+            let git_common_dir = detect_git_common_dir_best_effort(repo_root);
+            let home_dir = home_dir_best_effort();
+            let strategy = resolve_contained_strategy(
+                provider,
+                permission_mode,
+                repo_root,
+                git_common_dir.as_deref(),
+                policy,
+                home_dir.as_deref(),
+            )?;
+
+            let mut updated = args.unwrap_or_default();
+            let claude_entries = strategy.claude_settings_entries();
+            if !claude_entries.is_empty() {
+                for (key, value) in claude_entries {
+                    merge_settings_value_into_args(&mut updated, key, value)?;
+                }
+            } else if !strategy.extra_args.is_empty() {
+                let insert_at = updated
+                    .iter()
+                    .position(|arg| arg == "--" || arg == "--prompt-interactive")
+                    .unwrap_or(0);
+                for (offset, flag) in strategy.extra_args.into_iter().enumerate() {
+                    updated.insert(insert_at + offset, flag);
+                }
+            }
+
+            let out_args = if updated.is_empty() {
+                None
+            } else {
+                Some(updated)
+            };
+            Ok((out_args, Some(strategy.spawn_spec)))
+        }
+    }
+}
+
 /// Folds the launch's `--settings` object into one the caller already passed.
 ///
 /// `--settings` takes one value, so two occurrences would drop the first —
@@ -4075,5 +4250,135 @@ mod hook_launch_tests {
         assert!(super::super::claude_hook::for_launch("agy")
             .binary()
             .is_none());
+    }
+
+    #[test]
+    fn contained_posture_merges_claude_sandbox_without_duplicate_settings_and_avoids_double_sandbox() {
+        use crate::isolation::policy::{IsolationPolicy, IsolationPosture, SandboxOwner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let initial = Some(vec![
+            "--settings".to_owned(),
+            r#"{"model":"claude-sonnet-4-6"}"#.to_owned(),
+            "--".to_owned(),
+            "hello".to_owned(),
+        ]);
+        let (args, spec) = super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            initial,
+        )
+        .unwrap();
+        let args = args.unwrap();
+        let settings_count = args.iter().filter(|a| a.as_str() == "--settings").count();
+        assert_eq!(settings_count, 1, "must merge into existing --settings");
+        let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+        assert_eq!(parsed["model"], "claude-sonnet-4-6");
+        assert_eq!(parsed["sandbox"]["enabled"], true);
+        assert_eq!(
+            parsed["permissions"]["disableBypassPermissionsMode"],
+            "disable"
+        );
+        let spec = spec.unwrap();
+        assert_eq!(spec.owner, SandboxOwner::ProviderClaude);
+        assert!(!spec.owner.is_waylode_os_sandbox());
+
+        // Non-object --settings path, --settings=path, and duplicate --settings MUST fail closed under Contained posture (#13).
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec![
+                "--settings".to_owned(),
+                "/tmp/user-settings.json".to_owned()
+            ]),
+        )
+        .is_err());
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec!["--settings=/tmp/user-settings.json".to_owned()]),
+        )
+        .is_err());
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec![
+                "--settings".to_owned(),
+                "{}".to_owned(),
+                "--settings".to_owned(),
+                "/tmp/override.json".to_owned(),
+            ]),
+        )
+        .is_err());
+
+        // Raw bypass flags MUST be refused under Contained and Container (#20).
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("edit"),
+            dir.path(),
+            &policy,
+            Some(vec!["--dangerously-skip-permissions".to_owned()]),
+        )
+        .is_err());
+        let container_policy = IsolationPolicy {
+            posture: IsolationPosture::Container,
+            ..Default::default()
+        };
+        assert!(super::apply_isolation_posture(
+            Some("codex"),
+            None,
+            dir.path(),
+            &container_policy,
+            Some(vec!["--yolo".to_owned()]),
+        )
+        .is_err());
+
+        let (codex_args, codex_spec) = super::apply_isolation_posture(
+            Some("codex"),
+            None,
+            dir.path(),
+            &policy,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            codex_args.unwrap(),
+            vec!["--sandbox".to_owned(), "workspace-write".to_owned()]
+        );
+        assert_eq!(codex_spec.unwrap().owner, SandboxOwner::ProviderCodex);
+
+        assert!(super::apply_isolation_posture(
+            Some("claude"),
+            Some("bypass"),
+            dir.path(),
+            &policy,
+            None,
+        )
+        .is_err());
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let (_grok_args, grok_spec) = super::apply_isolation_posture(
+                Some("grok"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                None,
+            )
+            .unwrap();
+            assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
+        }
     }
 }

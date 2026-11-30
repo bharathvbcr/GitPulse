@@ -5,6 +5,8 @@ import {
   formatTerminalMarkdownBlock,
   MAX_AGENT_SELECTION_BYTES,
   MAX_OSC52_BASE64_BYTES,
+  createOsc52Gate,
+  isLocalLauncher,
   newOsc52TabState,
   normalizeSelectedText,
   osc52WriteDecision,
@@ -176,7 +178,9 @@ describe("Markdown and agent formatting", () => {
 
 describe("osc52WriteDecision", () => {
   it("allows a write from a known local launcher without asking or remembering anything", () => {
-    for (const fg of ["claude", "codex", "grok", "agy", "manvi", "/opt/homebrew/bin/Claude"]) {
+    // Not grok: the backend's classifier does not know it, so its notices are
+    // labelled not local and its clipboard writes ask (spec 004 T-41 review).
+    for (const fg of ["claude", "codex", "agy", "manvi", "/opt/homebrew/bin/Claude"]) {
       const out = osc52WriteDecision(newOsc52TabState(), fg);
       expect(out.decision).toBe("allow");
       expect(out.state).toEqual(newOsc52TabState());
@@ -215,5 +219,161 @@ describe("osc52WriteDecision", () => {
   it("a remembered answer does not outrank the launcher allow-list, and a deny never blocks a local launcher", () => {
     const denied = recordOsc52Answer("deny");
     expect(osc52WriteDecision(denied, "claude").decision).toBe("allow");
+  });
+});
+
+describe("isLocalLauncher", () => {
+  it("knows the local launchers by name or path, case-insensitively", () => {
+    for (const fg of ["claude", "codex", "agy", "antigravity", "manvi", "cursor", "devcouncil", "/usr/local/bin/claude", "Claude"]) {
+      expect(isLocalLauncher(fg)).toBe(true);
+    }
+  });
+
+  it("is false for shells, ssh, a version number and an unknown foreground", () => {
+    // Claude Code's own process name is its version; the backend's `agent` says it is Claude.
+    for (const fg of ["zsh", "ssh", "2.1.332", "node", "grok", "", "   ", null, undefined]) {
+      expect(isLocalLauncher(fg)).toBe(false);
+    }
+  });
+});
+
+describe("createOsc52Gate", () => {
+  function gate(foregrounds: Array<string | null | Error>, live = () => true) {
+    const copied: string[] = [];
+    const asks: boolean[] = [];
+    const g = createOsc52Gate({
+      readForeground: async () => {
+        const next = foregrounds.length > 1 ? foregrounds.shift()! : foregrounds[0];
+        if (next instanceof Error) throw next;
+        return next;
+      },
+      copy: (text) => copied.push(text),
+      onAskChange: (asking) => asks.push(asking),
+      isLive: live,
+    });
+    return { g, copied, asks };
+  }
+
+  it("copies a local launcher's write without asking", async () => {
+    const { g, copied, asks } = gate(["claude"]);
+    await g.write("from claude");
+    expect(copied).toEqual(["from claude"]);
+    expect(asks).toEqual([]);
+  });
+
+  it("holds a write from anything else and copies it only after Allow", async () => {
+    const { g, copied, asks } = gate(["ssh"]);
+    await g.write("from a remote host");
+    expect(copied).toEqual([]);
+    expect(g.asking).toBe(true);
+    expect(asks).toEqual([true]);
+    g.answer("allow");
+    expect(copied).toEqual(["from a remote host"]);
+    expect(g.asking).toBe(false);
+    await g.write("again");
+    expect(copied).toEqual(["from a remote host", "again"]);
+    expect(asks).toEqual([true, false]);
+  });
+
+  it("drops the held write on Block and every later one from this tab", async () => {
+    const { g, copied } = gate(["ssh"]);
+    await g.write("one");
+    g.answer("deny");
+    await g.write("two");
+    expect(copied).toEqual([]);
+    expect(g.asking).toBe(false);
+  });
+
+  it("keeps only the latest write while the question is open", async () => {
+    const { g, copied, asks } = gate(["zsh"]);
+    await g.write("first");
+    await g.write("second");
+    await g.write("third");
+    expect(asks).toEqual([true]);
+    g.answer("allow");
+    expect(copied).toEqual(["third"]);
+  });
+
+  it("asks, never allows, when the foreground cannot be read", async () => {
+    for (const fg of [null, new Error("context read timed out")]) {
+      const { g, copied } = gate([fg]);
+      await g.write("unknown writer");
+      expect(copied).toEqual([]);
+      expect(g.asking).toBe(true);
+    }
+  });
+
+  it("drops a write that resolves after the tab is gone", async () => {
+    let live = true;
+    const copied: string[] = [];
+    const g = createOsc52Gate({
+      readForeground: async () => {
+        live = false;
+        return "claude";
+      },
+      copy: (text) => copied.push(text),
+      onAskChange: () => {},
+      isLive: () => live,
+    });
+    await g.write("late");
+    expect(copied).toEqual([]);
+  });
+
+  it("still copies a launcher's write after this tab was blocked", async () => {
+    const { g, copied } = gate(["ssh", "ssh", "claude"]);
+    await g.write("remote");
+    g.answer("deny");
+    await g.write("remote again");
+    await g.write("from claude");
+    expect(copied).toEqual(["from claude"]);
+  });
+
+  it("reads the foreground once for a burst of writes and decides the newest", async () => {
+    let release: (fg: string | null) => void = () => {};
+    const reads = vi.fn(() => new Promise<string | null>((resolve) => (release = resolve)));
+    const copied: string[] = [];
+    const asks: boolean[] = [];
+    const g = createOsc52Gate({ readForeground: reads, copy: (t) => copied.push(t), onAskChange: (a) => asks.push(a), isLive: () => true });
+    const writes = ["one", "two", "three", "four", "five"].map((t) => g.write(t));
+    expect(reads).toHaveBeenCalledTimes(1);
+    release("ssh");
+    await Promise.all(writes);
+    expect(asks).toEqual([true]);
+    g.answer("allow");
+    expect(copied).toEqual(["five"]);
+    // The next write after the burst starts a fresh read.
+    const next = g.write("six");
+    expect(reads).toHaveBeenCalledTimes(2);
+    release("ssh");
+    await next;
+    expect(copied).toEqual(["five", "six"]);
+  });
+
+  it("ignores an answer when no question is open", () => {
+    const { g, copied, asks } = gate(["ssh"]);
+    g.answer("allow");
+    expect(copied).toEqual([]);
+    expect(asks).toEqual([]);
+  });
+});
+
+describe("createOsc52Gate across a restart", () => {
+  it("drops a held write without answering, and keeps an answer already given", async () => {
+    const copied: string[] = [];
+    const asks: boolean[] = [];
+    const g = createOsc52Gate({ readForeground: async () => "ssh", copy: (t) => copied.push(t), onAskChange: (a) => asks.push(a), isLive: () => true });
+    await g.write("from the old process");
+    expect(g.asking).toBe(true);
+    g.discardHeld();
+    expect(g.asking).toBe(false);
+    expect(asks).toEqual([true, false]);
+    g.answer("allow");
+    expect(copied).toEqual([]);
+    await g.write("new");
+    g.answer("deny");
+    g.discardHeld();
+    await g.write("after restart");
+    expect(copied).toEqual([]);
+    expect(g.asking).toBe(false);
   });
 });

@@ -51,6 +51,8 @@ pub mod devmap_parity;
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 #[cfg(test)]
+mod kickoff_placement_tests;
+#[cfg(test)]
 mod merge_conflicts_adv_tests;
 #[cfg(test)]
 mod merge_conflicts_tool_tests;
@@ -2445,6 +2447,160 @@ tool_args! {
             10,
         ),
     }
+}
+
+tool_args! {
+    struct AwakeStatusArgs {
+        repo_path: Option<String> = Spec::bytes(
+            "Optional repository path (ignored; Keep Awake is host-wide)",
+            1,
+            4096,
+        ),
+    }
+}
+
+tool_args! {
+    struct AwakeSessionArgs {
+        action: String = Spec::one_of(
+            "Keep Awake session action: 'start', 'extend', or 'end'",
+            &["start", "extend", "end"],
+        ),
+        duration_secs: Option<u64> = Spec::int(
+            "Session or extension duration in seconds (60..=86400)",
+            crate::desktop::awake::model::MIN_DURATION_SECS as i64,
+            crate::desktop::awake::model::MAX_DURATION_SECS,
+        ),
+        auto_agents: Option<bool> = Spec::flag(
+            "Use Auto-Agents mode for 'start' (ends when agents go idle after grace window)",
+        ),
+        screen_awake: Option<bool> = Spec::flag(
+            "Also prevent display sleep while open during 'start'",
+        ),
+        repo_path: Option<String> = Spec::bytes(
+            "Optional repository path (ignored; Keep Awake is host-wide)",
+            1,
+            4096,
+        ),
+    }
+}
+
+fn awake_sudoers_output_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    for (k, v) in [
+        ("supported", json!({ "type": "boolean" })),
+        ("installed", json!({ "type": "boolean" })),
+        ("username", json!({ "type": "string" })),
+        ("sudoersPath", json!({ "type": "string" })),
+        ("installCommand", json!({ "type": "string" })),
+        ("uninstallCommand", json!({ "type": "string" })),
+        (
+            "uninstallBlockedReason",
+            json!({ "type": ["string", "null"] }),
+        ),
+        ("probeError", json!({ "type": ["string", "null"] })),
+        ("backstopInstalled", json!({ "type": "boolean" })),
+        ("backstopCurrent", json!({ "type": "boolean" })),
+        ("foreignSleepDisabled", json!({ "type": "boolean" })),
+    ] {
+        props.insert(k.into(), v);
+    }
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": [
+            "supported", "installed", "username", "sudoersPath",
+            "installCommand", "uninstallCommand", "uninstallBlockedReason",
+            "probeError", "backstopInstalled", "backstopCurrent", "foreignSleepDisabled"
+        ]
+    })
+}
+
+fn awake_snapshot_output_schema() -> Value {
+    let mut props = serde_json::Map::new();
+    let mut put = |k: &str, v: Value| {
+        props.insert(k.to_string(), v);
+    };
+    put("supported", json!({ "type": "boolean" }));
+    put("active", json!({ "type": "boolean" }));
+    put("tier", json!({ "type": "string" }));
+    put("sessionId", json!({ "type": ["string", "null"] }));
+    put("mode", json!({ "type": ["object", "null"] }));
+    put("startedAtUnixMs", json!({ "type": ["integer", "null"] }));
+    put("expiresAtUnixMs", json!({ "type": ["integer", "null"] }));
+    put("remainingSecs", json!({ "type": ["integer", "null"] }));
+    put("screenAwake", json!({ "type": "boolean" }));
+    put("lidState", json!({ "type": ["string", "null"] }));
+    put("batteryPct", json!({ "type": ["integer", "null"] }));
+    put("batteryCharging", json!({ "type": ["boolean", "null"] }));
+    put("batteryPresent", json!({ "type": ["boolean", "null"] }));
+    put("instantWatts", json!({ "type": ["number", "null"] }));
+    put("thermalState", json!({ "type": ["string", "null"] }));
+    put("lowPowerMode", json!({ "type": ["boolean", "null"] }));
+    put("sleepDisabled", json!({ "type": ["boolean", "null"] }));
+    put("foreignSleepDisabled", json!({ "type": "boolean" }));
+    put("displayDarkened", json!({ "type": "boolean" }));
+    put("displayRestoreRefused", json!({ "type": "boolean" }));
+    put("keyboardRestoreRefused", json!({ "type": "boolean" }));
+    put("frozenCount", json!({ "type": "integer", "minimum": 0 }));
+    put("dockerFrozen", json!({ "type": "boolean" }));
+    put(
+        "waitingAudioDevices",
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "saveId": { "type": "integer", "minimum": 0 },
+                    "deviceUid": { "type": "string" },
+                    "name": { "type": "string" }
+                },
+                "required": ["saveId", "deviceUid", "name"]
+            }
+        }),
+    );
+    put(
+        "throttledBrowsers",
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "bundleId": { "type": "string" },
+                    "name": { "type": "string" },
+                    "pid": { "type": "integer" },
+                    "flags": { "type": "array", "items": { "type": "string" } },
+                    "startedAtUs": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["bundleId", "name", "pid", "flags", "startedAtUs"]
+            }
+        }),
+    );
+    put("sudoers", awake_sudoers_output_schema());
+    put("backstopArmed", json!({ "type": "boolean" }));
+    put("hotspotActive", json!({ "type": "boolean" }));
+    put("hotspotLastError", json!({ "type": ["string", "null"] }));
+    put("lastEndReason", json!({ "type": ["string", "null"] }));
+    put("lastEndOutcome", json!({ "type": ["object", "null"] }));
+    put("lastError", json!({ "type": ["string", "null"] }));
+    put(
+        "warnings",
+        json!({ "type": "array", "items": { "type": "string" } }),
+    );
+
+    json!({
+        "type": "object",
+        "properties": Value::Object(props),
+        "required": [
+            "supported", "active", "tier", "sessionId", "mode", "startedAtUnixMs",
+            "expiresAtUnixMs", "remainingSecs", "screenAwake", "lidState",
+            "batteryPct", "batteryCharging", "batteryPresent", "instantWatts",
+            "thermalState", "lowPowerMode", "sleepDisabled", "foreignSleepDisabled",
+            "displayDarkened", "displayRestoreRefused", "keyboardRestoreRefused",
+            "frozenCount", "dockerFrozen", "waitingAudioDevices", "throttledBrowsers",
+            "sudoers", "backstopArmed", "hotspotActive", "hotspotLastError",
+            "lastEndReason", "lastEndOutcome", "lastError", "warnings"
+        ]
+    })
 }
 
 /// Read a tool's arguments, which [`validate_arguments`] has already accepted.
@@ -4929,6 +5085,23 @@ fn build_tools() -> Vec<Value> {
                 ]
             }),
         ),
+        tool(
+            "waylode_awake_status",
+            "Read macOS Keep Awake status",
+            "Inspect the host Keep Awake session state, lid/battery/thermal readings, sudoers & LaunchAgent backstop readiness, waiting audio outputs, and throttled Chromium browsers. Queries the running Waylode app over its mailbox on macOS when available, or reads persisted session state otherwise.",
+            AwakeStatusArgs::properties(),
+            &AwakeStatusArgs::required(),
+            awake_snapshot_output_schema(),
+        ),
+        mutating_tool(
+            "waylode_awake_session",
+            "Control macOS Keep Awake session",
+            "Start, extend, or end the running Waylode (macOS) Keep Awake session via its single-instance mailbox. Refused off macOS, when the Waylode desktop app is not running, or while the awake tool family is off: it starts off, and the person enables it with \"mcp\": {\"awake\": true} in tools.json.",
+            AwakeSessionArgs::properties(),
+            &AwakeSessionArgs::required(),
+            awake_snapshot_output_schema(),
+            false,
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -4953,7 +5126,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (83 canonical tools by default: 72 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (85 canonical tools by default: 74 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -7088,6 +7261,55 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 &a.commit,
                 a.base.as_deref()
             )))
+        }
+        "waylode_awake_status" => {
+            let a: AwakeStatusArgs = parse(name, arguments)?;
+            let _ = a.repo_path;
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(dir) = crate::browser::profile_dir() {
+                    if let Some(owner) = crate::desktop::instance::reach_owner(
+                        &dir,
+                        std::time::Duration::from_secs(1),
+                    ) {
+                        let req = crate::desktop::instance::Request::AwakeStatus {
+                            id: format!("mcp-awake-status-{}", std::process::id()),
+                        };
+                        if let Ok(snap) =
+                            owner.awake_status(&req, std::time::Duration::from_secs(5))
+                        {
+                            return Ok(snap);
+                        }
+                    }
+                }
+            }
+            serde_json::to_value(crate::desktop::awake::status_from_disk())
+                .map_err(|e| format!("Failed to serialize Keep Awake status: {e}"))
+        }
+        "waylode_awake_session" => {
+            let a: AwakeSessionArgs = parse(name, arguments)?;
+            let _ = a.repo_path;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (a.action, a.duration_secs, a.auto_agents, a.screen_awake);
+                Err("Keep Awake session control is available on macOS only for now".to_string())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let dir = crate::browser::profile_dir()
+                    .ok_or("Waylode's profile directory is unknown (no HOME)")?;
+                let owner =
+                    crate::desktop::instance::reach_owner(&dir, std::time::Duration::from_secs(2))
+                        .ok_or("Waylode is not running, so there is no Keep Awake session host")?;
+                let req = crate::desktop::instance::Request::AwakeSession {
+                    id: format!("mcp-awake-session-{}", std::process::id()),
+                    action: a.action,
+                    duration_secs: a.duration_secs,
+                    auto_agents: a.auto_agents,
+                    screen_awake: a.screen_awake,
+                };
+                owner.awake_session(&req, std::time::Duration::from_secs(25))
+            }
         }
         _ => Err(format!("Unknown tool: {requested}")),
     }
@@ -9333,6 +9555,7 @@ mod tests {
                             | "waylode_agent_inbox"
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
+                            | "waylode_awake_session"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -10241,7 +10464,7 @@ mod tests {
     /// validate. On macOS they are validated like any other; off it the test
     /// calls each with arguments that parse and a trusted repository, and checks
     /// it refuses for want of the platform and for nothing else.
-    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 10] {
+    fn answered_on_macos_only(repo: &str) -> [(&'static str, Value); 11] {
         [
             (
                 "waylode_browser_open",
@@ -10277,6 +10500,7 @@ mod tests {
                 "waylode_terminal_adopt_pool",
                 json!({ "repo_path": repo, "pool_id": "pool-1", "pool_token": "tok_0123456789abcdef" }),
             ),
+            ("waylode_awake_session", json!({ "action": "end" })),
         ]
     }
 
@@ -10354,6 +10578,14 @@ mod tests {
         (
             "waylode_terminal_wait",
             "single-child wait probes populate results only in multi-child fan-in mode",
+        ),
+        (
+            "waylode_awake_status",
+            "no waiting audio devices, throttled browsers, or warnings in headless fixture",
+        ),
+        (
+            "waylode_awake_session",
+            "no waiting audio devices, throttled browsers, or warnings in headless fixture",
         ),
     ];
 
@@ -10972,6 +11204,23 @@ mod tests {
                 &pooled_child_id,
                 crate::terminal::KillOrigin::Unspecified,
             );
+            owner.attach_awake_status(std::sync::Arc::new(|| {
+                serde_json::to_value(crate::desktop::awake::status_from_disk())
+                    .map_err(|e| e.to_string())
+            }));
+            owner.attach_awake_session(std::sync::Arc::new(|_| {
+                serde_json::to_value(crate::desktop::awake::status_from_disk())
+                    .map_err(|e| e.to_string())
+            }));
+            // The `awake` family starts off; this probe validates the answer
+            // the tool gives once it is on.
+            with_awake_family_on(|| {
+                call_writer(
+                    "waylode_awake_session",
+                    json!({ "action": "end" }),
+                    &mut validated,
+                )
+            });
             drop(owner);
             crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
         }
@@ -11469,7 +11718,9 @@ mod tests {
         );
         if !cfg!(target_os = "macos") {
             for (name, arguments) in &macos_only {
-                let answer = handle_tool_call(name, arguments);
+                // `waylode_awake_session` sits behind the `awake` family, which
+                // starts off: switched on, it must refuse for the platform.
+                let answer = with_awake_family_on(|| handle_tool_call(name, arguments));
                 assert!(
                     answer
                         .as_ref()
@@ -11606,12 +11857,86 @@ mod tests {
             "waylode_checkpoint_restore",
             "waylode_stack_restack",
             "waylode_claim_transfer",
+            "waylode_awake_session",
         ] {
             assert!(matches!(
                 crate::tool_config::mcp_tool_gate(name),
                 Some(crate::tool_config::McpGate::Families(_))
             ));
         }
+    }
+
+    /// Runs `body` with a `tools.json` whose `mcp` block turns the `awake`
+    /// family on, bound only for `body`: the family starts off, and a call that
+    /// exercises `waylode_awake_session` past its gate has to say so.
+    fn with_awake_family_on<T>(body: impl FnOnce() -> T) -> T {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tools_json = dir.path().join("tools.json");
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
+            .expect("write tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+        body()
+    }
+
+    /// `waylode_awake_session` can hold the Mac awake for a day, so it answers
+    /// only once the person turns the `awake` family on. Checked through the
+    /// dispatcher an MCP client reaches, not only the pure gate.
+    #[test]
+    fn awake_session_is_refused_until_the_awake_family_is_enabled() {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let tools_json = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &tools_json)
+            .invalidating(crate::tool_config::invalidate_cache);
+        let call = || handle_tool_call("waylode_awake_session", &json!({ "action": "end" }));
+        let refused_by_family = |answer: &Result<Value, String>| {
+            answer
+                .as_ref()
+                .is_err_and(|e| e.contains("'awake' tool family") && e.contains("tools.json"))
+        };
+
+        // No tools.json at all, one saved before the family existed, and one
+        // that says false: each refuses.
+        for config in [
+            None,
+            Some(r#"{"version":1,"mcp":{"devmap":true}}"#),
+            Some(r#"{"version":1,"mcp":{"awake":false}}"#),
+        ] {
+            if let Some(text) = config {
+                std::fs::write(&tools_json, text).expect("write tools.json");
+            }
+            crate::tool_config::invalidate_cache();
+            let answer = call();
+            assert!(refused_by_family(&answer), "{config:?}: {answer:?}");
+        }
+
+        // Enabled, the call passes the gate and reaches the tool itself, which
+        // answers from the desktop session (none runs here) or the platform.
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
+            .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        let answer = call();
+        assert!(!refused_by_family(&answer), "{answer:?}");
+        assert!(
+            answer.is_ok()
+                || answer
+                    .as_ref()
+                    .is_err_and(|e| e.contains("Keep Awake") || e.contains("profile directory")),
+            "the admitted call should be answered by the tool itself: {answer:?}"
+        );
+
+        // Read-only status never asks the family.
+        std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":false}}"#)
+            .expect("write tools.json");
+        crate::tool_config::invalidate_cache();
+        assert_eq!(
+            crate::tool_config::mcp_tool_refusal("waylode_awake_status"),
+            None
+        );
     }
 
     #[test]
@@ -14560,27 +14885,31 @@ mod tests {
 
     #[test]
     fn a_u32_argument_of_4294967296_is_refused() {
-        for tool in tools() {
-            let name = tool["name"].as_str().unwrap();
-            for (argument, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
-                // The arguments that reach a `u32` (or narrower) parameter.
-                let reaches_u32 = schema["maximum"]
-                    .as_u64()
-                    .is_some_and(|max| max <= u64::from(u32::MAX));
-                if schema["type"] != "integer" || !reaches_u32 {
-                    continue;
+        // Every tool must reach argument validation, so the off-by-default awake family is switched on.
+        with_awake_family_on(|| {
+            for tool in tools() {
+                let name = tool["name"].as_str().unwrap();
+                for (argument, schema) in tool["inputSchema"]["properties"].as_object().unwrap() {
+                    // The arguments that reach a `u32` (or narrower) parameter.
+                    let reaches_u32 = schema["maximum"]
+                        .as_u64()
+                        .is_some_and(|max| max <= u64::from(u32::MAX));
+                    if schema["type"] != "integer" || !reaches_u32 {
+                        continue;
+                    }
+                    let mut arguments = sample(&tool["inputSchema"]);
+                    arguments["repo_path"] = json!("/no/such/repo");
+                    arguments[argument] = json!(4_294_967_296_u64);
+                    let error = handle_tool_call(name, &arguments)
+                        .expect_err(&format!("{name}.{argument} accepted 2^32"));
+                    assert!(
+                        error.starts_with("invalid arguments for")
+                            && error.contains(argument.as_str()),
+                        "{name}.{argument}: {error}"
+                    );
                 }
-                let mut arguments = sample(&tool["inputSchema"]);
-                arguments["repo_path"] = json!("/no/such/repo");
-                arguments[argument] = json!(4_294_967_296_u64);
-                let error = handle_tool_call(name, &arguments)
-                    .expect_err(&format!("{name}.{argument} accepted 2^32"));
-                assert!(
-                    error.starts_with("invalid arguments for") && error.contains(argument.as_str()),
-                    "{name}.{argument}: {error}"
-                );
             }
-        }
+        });
     }
 
     /// The slice of this file's production code that holds `start` up to `end`.
@@ -14756,59 +15085,62 @@ mod tests {
 
     #[test]
     fn every_bounded_string_accepts_its_limit_and_refuses_one_more() {
-        let (_dir, _profile, _repo) = task_fixture();
-        let invalid = |result: &Result<Value, String>| matches!(result, Err(error) if error.starts_with("invalid arguments for"));
-        for field in bounded_strings() {
-            let unit = declared_unit(&field)
-                .unwrap_or_else(|| panic!("{}.{} names no unit", field.tool, field.name));
-            let schema = tools()
-                .into_iter()
-                .find(|t| t["name"] == field.tool.as_str())
-                .unwrap()["inputSchema"]
-                .clone();
-            let attempt = |text: String| {
-                let mut arguments = sample(&schema);
-                arguments["repo_path"] = json!("/no/such/repo");
-                set_at(&mut arguments, &field.path, json!(text));
-                handle_tool_call(&field.tool, &arguments)
-            };
-            let max = field.max as usize;
-            let (euro_fit, euro_over) = if unit == "bytes" {
-                (max / 3, max / 3 + 1)
-            } else {
-                (max, max + 1)
-            };
-            for (what, text) in [
-                ("ASCII at the limit", "a".repeat(max)),
-                (
-                    "3-byte characters at the limit",
-                    "\u{20ac}".repeat(euro_fit),
-                ),
-            ] {
-                let result = attempt(text);
-                assert!(
-                    !invalid(&result),
-                    "{}.{} {what} was refused: {result:?}",
-                    field.tool,
-                    field.name
-                );
+        // Every tool must reach argument validation, so the off-by-default awake family is switched on.
+        with_awake_family_on(|| {
+            let (_dir, _profile, _repo) = task_fixture();
+            let invalid = |result: &Result<Value, String>| matches!(result, Err(error) if error.starts_with("invalid arguments for"));
+            for field in bounded_strings() {
+                let unit = declared_unit(&field)
+                    .unwrap_or_else(|| panic!("{}.{} names no unit", field.tool, field.name));
+                let schema = tools()
+                    .into_iter()
+                    .find(|t| t["name"] == field.tool.as_str())
+                    .unwrap()["inputSchema"]
+                    .clone();
+                let attempt = |text: String| {
+                    let mut arguments = sample(&schema);
+                    arguments["repo_path"] = json!("/no/such/repo");
+                    set_at(&mut arguments, &field.path, json!(text));
+                    handle_tool_call(&field.tool, &arguments)
+                };
+                let max = field.max as usize;
+                let (euro_fit, euro_over) = if unit == "bytes" {
+                    (max / 3, max / 3 + 1)
+                } else {
+                    (max, max + 1)
+                };
+                for (what, text) in [
+                    ("ASCII at the limit", "a".repeat(max)),
+                    (
+                        "3-byte characters at the limit",
+                        "\u{20ac}".repeat(euro_fit),
+                    ),
+                ] {
+                    let result = attempt(text);
+                    assert!(
+                        !invalid(&result),
+                        "{}.{} {what} was refused: {result:?}",
+                        field.tool,
+                        field.name
+                    );
+                }
+                for (what, text) in [
+                    ("ASCII over the limit", "a".repeat(max + 1)),
+                    (
+                        "3-byte characters over the limit",
+                        "\u{20ac}".repeat(euro_over),
+                    ),
+                ] {
+                    let result = attempt(text);
+                    assert!(
+                        invalid(&result),
+                        "{}.{} {what} was accepted: {result:?}",
+                        field.tool,
+                        field.name
+                    );
+                }
             }
-            for (what, text) in [
-                ("ASCII over the limit", "a".repeat(max + 1)),
-                (
-                    "3-byte characters over the limit",
-                    "\u{20ac}".repeat(euro_over),
-                ),
-            ] {
-                let result = attempt(text);
-                assert!(
-                    invalid(&result),
-                    "{}.{} {what} was accepted: {result:?}",
-                    field.tool,
-                    field.name
-                );
-            }
-        }
+        });
     }
 
     #[test]
@@ -15214,6 +15546,8 @@ mod tests {
             ("waylode_codeintel_blast", CodeintelBlastArgs),
             ("waylode_provenance", ProvenanceArgs),
             ("waylode_landed", LandedArgs),
+            ("waylode_awake_status", AwakeStatusArgs),
+            ("waylode_awake_session", AwakeSessionArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -15365,6 +15699,8 @@ mod tests {
                 ("waylode_codeintel_blast", CodeintelBlastArgs),
                 ("waylode_provenance", ProvenanceArgs),
                 ("waylode_landed", LandedArgs),
+                ("waylode_awake_status", AwakeStatusArgs),
+                ("waylode_awake_session", AwakeSessionArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),

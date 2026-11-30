@@ -41,6 +41,7 @@
     ArrowUp,
     ArrowDown,
     EyeOff,
+    Moon,
   } from "@lucide/svelte";
 
   const loadModsSection = () => import("./settings/ModsSettingsSection.svelte");
@@ -123,6 +124,7 @@
   import AgentConnectPanel from "./AgentConnectPanel.svelte";
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
+  import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
   import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
@@ -139,6 +141,7 @@
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
+  import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
     isOpen = false,
@@ -615,6 +618,7 @@
     agents: Plug,
     permissions: Lock,
     hygiene: ShieldCheck,
+    awake: Moon,
     updates: RefreshCw,
   };
 
@@ -1457,6 +1461,14 @@
                     <AgentDefaultsSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-isolation"])}>
+                  <div data-setting="agent-isolation" hidden={!shown("agent-isolation")}>
+                    <IsolationSettingsSection
+                      active={isOpen && activeSection === "agents"}
+                      repoPath={$repoStore.currentPath}
+                    />
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
@@ -1723,7 +1735,7 @@
                             onclick={() => void copyMcp("antigravity", buildHostMcpConfig("antigravity", mcpInfo?.binary_path ?? ""))}
                           >
                             {#if mcpCopied === "antigravity"}<Check size={10} />{:else}<Copy size={10} />{/if}
-                            Antigravity mcp_config.json
+                            Antigravity MCP config
                           </button>
                           <button
                             type="button"
@@ -1814,6 +1826,12 @@
                   </div>
                   <div class="gp-card p-4" data-setting="global-cleaner" hidden={!shown("global-cleaner")}><GlobalCleaner active={isOpen && activeSection === "hygiene"} /></div>
                 </div>
+              {:else if entry.id === "awake"}
+                <AwakeSettings
+                  {shown}
+                  filtering={!filter.all}
+                  active={isOpen && activeSection === "awake"}
+                />
               {:else if entry.id === "updates"}
                 <section
                   class="gp-card p-4 flex flex-col gap-2"

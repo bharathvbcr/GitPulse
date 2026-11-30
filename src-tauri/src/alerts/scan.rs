@@ -940,13 +940,36 @@ fn osc7(payload: &[u8]) -> Option<String> {
 ///
 /// The names are cached, but a miss reads the hostname again before calling
 /// the host foreign: macOS can rename the machine when the network changes,
-/// and a shell started after that reports the new name.
+/// and a shell started after that reports the new name. Every name this
+/// machine has had while the app ran stays local: a shell started before the
+/// rename keeps reporting the name it started under, and it is still a shell
+/// on this machine.
 fn osc7_host_is_local(host: &str) -> bool {
-    static NAMES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
-    let mut cached = NAMES
+    let mut cached = SEEN_NAMES
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     host_is_local_with(host, &mut cached, || host_names_from(local_hostname()))
+}
+
+/// Every name this machine has had since the app started, newest last.
+static SEEN_NAMES: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// How many names [`SEEN_NAMES`] keeps. Each rename adds up to three (the
+/// name, its short form and `<short>.local`), so this covers several renames
+/// in one run; past it the oldest names go first, never the current ones.
+const MAX_SEEN_NAMES: usize = 24;
+
+/// Adds `fresh`, the names read just now, to the remembered ones. They move to
+/// the end, so trimming to [`MAX_SEEN_NAMES`] drops only names the machine no
+/// longer has.
+fn remember_names(cached: &mut Option<Vec<String>>, fresh: Vec<String>) {
+    let names = cached.get_or_insert_with(Vec::new);
+    names.retain(|name| !fresh.contains(name));
+    names.extend(fresh);
+    if names.len() > MAX_SEEN_NAMES {
+        let excess = names.len() - MAX_SEEN_NAMES;
+        names.drain(..excess);
+    }
 }
 
 /// [`osc7_host_is_local`] with the cache and the hostname reader given, so a
@@ -960,13 +983,36 @@ fn host_is_local_with(
     if host.is_empty() || host == "localhost" {
         return true;
     }
-    if cached.get_or_insert_with(&read).contains(&host) {
+    if cached.is_none() {
+        remember_names(cached, read());
+    }
+    if cached.as_ref().is_some_and(|names| names.contains(&host)) {
         return true;
     }
-    let fresh = read();
-    let matched = fresh.contains(&host);
-    *cached = Some(fresh);
-    matched
+    remember_names(cached, read());
+    cached.as_ref().is_some_and(|names| names.contains(&host))
+}
+
+/// This machine's own names as the OSC 7 check compares them (its hostname,
+/// the short form and `<short>.local`, lowercased), read fresh on each call
+/// and added to every name it has had since the app started ([`SEEN_NAMES`]).
+/// Empty when the hostname has never been readable, which leaves only an empty
+/// host and `localhost` local, as [`osc7_host_is_local`] does. The terminal
+/// frontend asks for these (`cmd_terminal_local_hostnames`), so its OSC 7
+/// parser and this scanner hold one definition of "this machine".
+pub(crate) fn local_host_names() -> Vec<String> {
+    let mut cached = SEEN_NAMES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    local_host_names_with(&mut cached, host_names_from(local_hostname()))
+}
+
+/// [`local_host_names`] with the cache and the fresh read given.
+fn local_host_names_with(cached: &mut Option<Vec<String>>, fresh: Vec<String>) -> Vec<String> {
+    remember_names(cached, fresh);
+    let mut names = cached.clone().unwrap_or_default();
+    names.sort();
+    names
 }
 
 /// This machine's own name, its short form and `<short>.local`, lowercased.
@@ -980,6 +1026,9 @@ fn host_names_from(own: Option<String>) -> Vec<String> {
     }
     let short = own.split('.').next().unwrap_or(&own).to_owned();
     let mut names = vec![format!("{short}.local"), short, own];
+    // Empty and `localhost` are local whatever the machine is called; a host
+    // literally named so adds nothing.
+    names.retain(|name| !name.is_empty() && name != "localhost");
     names.sort();
     names.dedup();
     names
@@ -1539,6 +1588,25 @@ mod tests {
     }
 
     #[test]
+    fn local_host_names_are_the_names_the_scanner_accepts() {
+        let names = local_host_names();
+        assert_eq!(names.is_empty(), local_hostname().is_none());
+        for name in &names {
+            assert_eq!(name, &name.to_ascii_lowercase());
+            assert!(
+                osc7_host_is_local(name),
+                "{name} is in the list but the scanner calls it foreign"
+            );
+        }
+        assert!(!names.iter().any(|n| n.is_empty() || n == "localhost"));
+        // A machine named "localhost" adds only its `.local` form.
+        assert_eq!(
+            host_names_from(Some("LocalHost".into())),
+            vec!["localhost.local".to_string()]
+        );
+    }
+
+    #[test]
     fn osc7_host_rereads_the_hostname_after_a_rename() {
         use std::cell::{Cell, RefCell};
         // The machine was "old-mac" when the cache filled, and is "new-mac" now.
@@ -1563,9 +1631,10 @@ mod tests {
         assert!(host_is_local_with("new-mac.example", &mut cached, read));
         assert_eq!(reads.get(), 2, "the refreshed names are cached");
         assert!(
-            !host_is_local_with("old-mac", &mut cached, read),
-            "the old name is no longer this machine"
+            host_is_local_with("old-mac", &mut cached, read),
+            "a shell started before the rename still reports the old name, and is still here"
         );
+        assert_eq!(reads.get(), 2, "the old name is remembered, not re-read");
         assert!(!host_is_local_with(
             "build-box.example.com",
             &mut cached,
@@ -1578,6 +1647,44 @@ mod tests {
         *current.borrow_mut() = None;
         let mut empty = None;
         assert!(!host_is_local_with("new-mac", &mut empty, read));
+    }
+
+    /// The frontend's list is the scanner's list: every name seen, current
+    /// ones included, and a long run of renames trims only the oldest.
+    #[test]
+    fn remembered_host_names_keep_the_current_ones_and_drop_the_oldest() {
+        let mut cached = None;
+        let first = local_host_names_with(
+            &mut cached,
+            host_names_from(Some("old-mac.example".to_owned())),
+        );
+        assert_eq!(first, ["old-mac", "old-mac.example", "old-mac.local"]);
+        let both = local_host_names_with(&mut cached, host_names_from(Some("new-mac".to_owned())));
+        assert!(both.contains(&"old-mac".to_owned()), "{both:?}");
+        assert!(both.contains(&"new-mac.local".to_owned()), "{both:?}");
+        // An unreadable hostname adds nothing and forgets nothing.
+        let same = local_host_names_with(&mut cached, Vec::new());
+        assert_eq!(same, both);
+
+        for rename in 0..20 {
+            remember_names(
+                &mut cached,
+                host_names_from(Some(format!("mac-{rename}.example"))),
+            );
+        }
+        let names = cached.clone().unwrap_or_default();
+        assert_eq!(names.len(), MAX_SEEN_NAMES);
+        assert!(!names.contains(&"old-mac".to_owned()), "{names:?}");
+        for current in ["mac-19", "mac-19.example", "mac-19.local"] {
+            assert!(names.contains(&current.to_owned()), "{names:?}");
+        }
+        // Re-reading a name already held moves it to the newest end, so it is
+        // not the one trimmed next.
+        remember_names(&mut cached, vec!["mac-12".to_owned()]);
+        assert_eq!(
+            cached.as_ref().and_then(|n| n.last()).map(String::as_str),
+            Some("mac-12")
+        );
     }
 
     #[test]

@@ -10,6 +10,16 @@
 import { applyLine, continueInNewSession, emptyThread } from "./reduce";
 import { fallbackTitleForAttachments, mergeAttachments, toAttachmentInputs } from "./attachments";
 import { changedPaths } from "./files";
+import {
+  MAX_SHARED_BYTES,
+  MAX_SHARED_CONTEXTS,
+  clipSharedText,
+  composeWithSharedContext,
+  sharedContextBytes,
+  splitSharedContext,
+  type SharedContext,
+  type SharedContextKind,
+} from "./sharedContext";
 import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
@@ -54,7 +64,11 @@ export function buildClientTranscript(timeline: ThreadState | null | undefined):
   for (const item of timeline.items) {
     let line: string | null = null;
     if (item.kind === "user") {
-      const text = item.text.trim();
+      // Context shared in from another thread is that thread's, not this one's:
+      // naming it keeps a share back from nesting one transcript in another.
+      const { contexts, body } = splitSharedContext(item.text);
+      const sharedNote = contexts.map((c) => `[shared context from “${c.fromTitle}”]`).join(" ");
+      const text = [sharedNote, body.trim()].filter(Boolean).join(" ");
       const attNames = item.attachments?.map((a) => a.name).filter(Boolean) ?? [];
       const attNote = attNames.length > 0 ? `[attached: ${attNames.join(", ")}]` : "";
       if (text) {
@@ -120,6 +134,49 @@ function readUnsent(store: Storage | null): Record<string, string> {
   }
 }
 
+const PANES_KEY = "gitpulse.mavi.panes";
+
+/** Conversations side by side on the Mavi page; more would leave each too narrow to read. */
+export const MAX_MAVI_PANES = 4;
+
+/** One conversation column: a thread, or the new-thread form when `key` is null. */
+export interface MaviPane {
+  readonly id: string;
+  key: string | null;
+}
+
+let paneSerial = 0;
+function newPaneId(): string {
+  paneSerial += 1;
+  return `pane-${paneSerial}`;
+}
+
+/** The pane layout kept across a restart: which thread each column showed, and the focused one. */
+function readPanes(store: Storage | null, known: ReadonlySet<string>): { keys: (string | null)[]; focused: number } | null {
+  try {
+    const raw = store?.getItem(PANES_KEY);
+    const value: unknown = raw ? JSON.parse(raw) : null;
+    if (!value || typeof value !== "object") return null;
+    const { keys, focused } = value as { keys?: unknown; focused?: unknown };
+    if (!Array.isArray(keys) || keys.length === 0) return null;
+    const seen = new Set<string>();
+    const out: (string | null)[] = [];
+    for (const key of keys.slice(0, MAX_MAVI_PANES)) {
+      // A thread forgotten since, or shown twice, comes back as an empty column.
+      if (typeof key === "string" && known.has(key) && !seen.has(key)) {
+        seen.add(key);
+        out.push(key);
+      } else {
+        out.push(null);
+      }
+    }
+    const index = typeof focused === "number" && Number.isInteger(focused) && focused >= 0 && focused < out.length ? focused : 0;
+    return { keys: out, focused: index };
+  } catch {
+    return null;
+  }
+}
+
 function newKey(): string {
   try {
     return crypto.randomUUID();
@@ -135,6 +192,8 @@ export interface NewThreadOptions {
   model?: string;
   firstMessage: string;
   attachments?: readonly MaviAttachmentDraft[];
+  /** The pane the thread opens in; the focused one when absent. */
+  paneId?: string;
 }
 
 class MaviStore {
@@ -149,7 +208,12 @@ class MaviStore {
   drafts = $state<Record<string, string>>({});
   /** Unsent composer attachments per thread. */
   draftAttachments = $state<Record<string, MaviAttachmentDraft[]>>({});
-  openKey = $state<string | null>(null);
+  /** Conversation columns, left to right. Never empty; a thread is shown in at most one. */
+  panes = $state<MaviPane[]>([{ id: newPaneId(), key: null }]);
+  /** The column the reader last worked in: the rail, the changes column and compose requests act on it. */
+  focusedPaneId = $state<string>(this.panes[0]!.id);
+  /** Context shared in from other threads, waiting to ride along with each thread's next message. */
+  sharedContext = $state<Record<string, SharedContext[]>>({});
   /**
    * The Mavi view is on screen (mounted, and the window visible). Only then
    * does the open thread count as seen: being the last thread opened, while
@@ -184,6 +248,11 @@ class MaviStore {
     if (!this.#started) {
       this.records = readThreadRecords(storage());
       const known = new Set(this.records.map((r) => r.key));
+      const layout = readPanes(storage(), known);
+      if (layout) {
+        this.panes = layout.keys.map((key) => ({ id: newPaneId(), key }));
+        this.focusedPaneId = this.panes[layout.focused]!.id;
+      }
       for (const [key, text] of Object.entries(readUnsent(storage()))) {
         if (known.has(key) && !this.drafts[key]) this.drafts[key] = text;
       }
@@ -200,6 +269,11 @@ class MaviStore {
     }
     for (const summary of live) this.#onSummary(summary);
     this.#persist();
+    // Restored panes replay their threads; a load that fails says so in its pane.
+    for (const pane of this.panes) {
+      const record = pane.key ? this.record(pane.key) : undefined;
+      if (record) void this.#ensureLoaded(record);
+    }
   }
 
   recordFor(sessionId: string): ThreadRecord | undefined {
@@ -215,7 +289,102 @@ class MaviStore {
   }
 
   status(record: ThreadRecord): ThreadStatus {
-    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.viewing && this.openKey === record.key);
+    return threadStatus(record, this.summaryOf(record), this.timelines[record.key] ?? null, this.isShown(record.key));
+  }
+
+  /** The focused pane's thread: what the rail marks as open and the changes column follows. */
+  get openKey(): string | null {
+    return this.focusedPane.key;
+  }
+
+  get focusedPane(): MaviPane {
+    return this.panes.find((p) => p.id === this.focusedPaneId) ?? this.panes[0]!;
+  }
+
+  /** The pane showing `key`, if any. */
+  paneShowing(key: string): MaviPane | undefined {
+    return this.panes.find((p) => p.key === key);
+  }
+
+  /**
+   * The one rule for "the reader can see this thread": the Mavi view is on
+   * screen and some pane shows it. Status, seen-marks and notifications all ask here.
+   */
+  isShown(key: string): boolean {
+    return this.viewing && this.panes.some((p) => p.key === key);
+  }
+
+  #persistPanes(): void {
+    const keys = this.panes.map((p) => p.key);
+    const focused = Math.max(0, this.panes.findIndex((p) => p.id === this.focusedPaneId));
+    try {
+      storage()?.setItem(PANES_KEY, JSON.stringify({ keys, focused }));
+    } catch {
+      /* storage full or blocked: in memory only */
+    }
+  }
+
+  /**
+   * Shows `key` in a pane and focuses it. A thread already on screen keeps
+   * its pane (two composers on one conversation would race each other); else
+   * it goes to `paneId`, or the focused pane when that one is gone.
+   */
+  #place(key: string, paneId?: string): void {
+    const shown = this.paneShowing(key);
+    const pane = shown ?? (paneId ? this.panes.find((p) => p.id === paneId) : undefined) ?? this.focusedPane;
+    pane.key = key;
+    this.focusedPaneId = pane.id;
+    this.#persistPanes();
+  }
+
+  focusPane(paneId: string): void {
+    if (this.focusedPaneId === paneId || !this.panes.some((p) => p.id === paneId)) return;
+    this.focusedPaneId = paneId;
+    this.#persistPanes();
+  }
+
+  /**
+   * Opens a new pane to the right of the focused one, showing `key` (or the
+   * new-thread form). A thread already on screen is focused where it is.
+   * Resolves the pane's id, or null when the page already holds the most panes.
+   */
+  async split(key: string | null = null): Promise<string | null> {
+    const shown = key ? this.paneShowing(key) : undefined;
+    if (shown) {
+      this.focusPane(shown.id);
+      return shown.id;
+    }
+    if (this.panes.length >= MAX_MAVI_PANES) return null;
+    const id = newPaneId();
+    const at = this.panes.findIndex((p) => p.id === this.focusedPaneId);
+    this.panes = [...this.panes.slice(0, at + 1), { id, key: null }, ...this.panes.slice(at + 1)];
+    this.focusedPaneId = id;
+    this.#persistPanes();
+    if (key) await this.open(key, id);
+    return id;
+  }
+
+  /** Closes a pane; its thread keeps running. The last pane stays, emptied to the new-thread form. */
+  closePane(paneId: string): void {
+    const index = this.panes.findIndex((p) => p.id === paneId);
+    if (index < 0) return;
+    if (this.panes.length === 1) {
+      this.panes[0]!.key = null;
+      this.#persistPanes();
+      return;
+    }
+    const remaining = this.panes.filter((p) => p.id !== paneId);
+    this.panes = remaining;
+    if (this.focusedPaneId === paneId) this.focusedPaneId = remaining[Math.min(index, remaining.length - 1)]!.id;
+    this.#persistPanes();
+  }
+
+  /** Points a pane at the new-thread form, leaving the thread it showed running. */
+  clearPane(paneId: string): void {
+    const pane = this.panes.find((p) => p.id === paneId);
+    if (!pane || pane.key === null) return;
+    pane.key = null;
+    this.#persistPanes();
   }
 
   #persist(): void {
@@ -271,7 +440,7 @@ class MaviStore {
         record.mode = summary.mode;
         changed = true;
       }
-      if (this.viewing && this.openKey === record.key) {
+      if (this.isShown(record.key)) {
         record.seenAt = Date.now();
         changed = true;
       }
@@ -340,18 +509,27 @@ class MaviStore {
     }
     const timeline = this.timelines[record.key];
     if (!timeline) return;
-    for (const entry of entries) applyLine(timeline, entry.line, entry.seq);
+    for (const entry of entries) applyLine(timeline, entry.line, entry.seq, entry.at_ms ?? null);
   }
 
-  /** Opens a thread: replays what the host kept, then follows it live. */
-  async open(key: string): Promise<void> {
-    this.openKey = key;
+  /**
+   * Opens a thread in a pane (the focused one unless `paneId` names another),
+   * replays what the host kept, then follows it live.
+   */
+  async open(key: string, paneId?: string): Promise<void> {
+    this.#place(key, paneId);
     const record = this.record(key);
     if (!record) return;
     if (this.viewing) {
       record.seenAt = Date.now();
       this.#persist();
     }
+    await this.#ensureLoaded(record);
+  }
+
+  /** Fills a thread's timeline once: live events reach only timelines that exist. */
+  async #ensureLoaded(record: ThreadRecord): Promise<void> {
+    const key = record.key;
     if (this.timelines[key] || !record.sessionId) {
       if (!this.timelines[key]) this.timelines[key] = emptyThread();
       return;
@@ -378,7 +556,7 @@ class MaviStore {
       if (!this.record(record.key)) return;
       this.timelines[record.key] = timeline;
       const live = this.timelines[record.key]!;
-      for (const entry of replay.entries) applyLine(live, entry.line, entry.seq);
+      for (const entry of replay.entries) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
       this.#onSummary(replay.summary);
     } catch (error) {
       if (!this.record(record.key)) return;
@@ -389,11 +567,13 @@ class MaviStore {
       const buffered = this.#buffer.get(record.key) ?? [];
       this.#buffer.delete(record.key);
       const live = this.timelines[record.key];
-      if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq);
+      if (live) for (const entry of buffered) applyLine(live, entry.line, entry.seq, entry.at_ms ?? null);
     }
   }
 
   async create(options: NewThreadOptions): Promise<string> {
+    // Bound before the first await: focus may move to another pane while the agent starts.
+    const paneId = options.paneId ?? this.focusedPaneId;
     const request: StartRequest =
       options.target.kind === "local"
         ? { repoPath: options.target.repoPath, mode: options.mode }
@@ -423,7 +603,7 @@ class MaviStore {
     this.summaries[summary.id] = summary;
     this.timelines[record.key] = emptyThread();
     this.#persist();
-    this.openKey = record.key;
+    this.#place(record.key, paneId);
     // Anything the agent printed before the record existed (a startup hook).
     await this.#load(record);
     try {
@@ -493,6 +673,7 @@ class MaviStore {
     acknowledged?: boolean;
     title?: string;
   }): Promise<string> {
+    const paneId = this.focusedPaneId;
     const request: StartRequest = { repoPath: options.root, mode: options.mode, resume: options.conversationId };
     if (options.acknowledged) request.acknowledged = true;
     // A thread this conversation already had keeps its key (and its tabs);
@@ -543,7 +724,7 @@ class MaviStore {
     }
     this.summaries[summary.id] = summary;
     this.timelines[key] = emptyThread();
-    this.openKey = key;
+    this.#place(key, paneId);
     await this.#load(this.record(key) ?? record);
     // A thread adopted under a placeholder title takes its first prompt's.
     // Written through the store's own copy: a write to the object passed in
@@ -569,9 +750,77 @@ class MaviStore {
       this.#saveUnsent();
       return;
     }
+    const shared = this.sharedContext[key] ?? [];
+    const outgoing = composeWithSharedContext(text, shared);
     const inputs = toAttachmentInputs(items);
-    if (inputs.length > 0) await maviClient.send(record.sessionId, text, inputs);
-    else await maviClient.send(record.sessionId, text);
+    if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+    else await maviClient.send(record.sessionId, outgoing);
+    this.#dropDelivered(key, shared);
+  }
+
+  /**
+   * Context shared into a thread rides with the next turn the host actually
+   * takes, and is dropped only then: a failed send keeps it beside the composer.
+   * Shares added while the send was on its way stay for the turn after.
+   */
+  #dropDelivered(key: string, delivered: readonly SharedContext[]): void {
+    if (delivered.length === 0) return;
+    const sent = new Set(delivered.map((c) => c.id));
+    const left = (this.sharedContext[key] ?? []).filter((c) => !sent.has(c.id));
+    if (left.length > 0) this.sharedContext[key] = left;
+    else delete this.sharedContext[key];
+  }
+
+  /**
+   * Holds `fromKey`'s work summary (or, without one, a bounded transcript of
+   * its conversation) beside `toKey`'s composer, to go with its next message.
+   * A second share from the same thread replaces the first. Resolves why not
+   * when there is nothing to share or no room.
+   */
+  async shareContext(
+    fromKey: string,
+    toKey: string,
+    kind?: SharedContextKind,
+  ): Promise<{ ok: true; context: SharedContext } | { ok: false; reason: string }> {
+    if (fromKey === toKey) return { ok: false, reason: "A thread cannot share context with itself." };
+    const from = this.record(fromKey);
+    if (!from) return { ok: false, reason: "That thread is gone." };
+    if (!this.record(toKey)) return { ok: false, reason: "The thread to share into is gone." };
+    const chosen: SharedContextKind = kind ?? (from.workSummary?.text.trim() ? "summary" : "transcript");
+    let text: string;
+    if (chosen === "summary") {
+      text = from.workSummary?.text ?? "";
+      if (!text.trim()) return { ok: false, reason: `“${from.title}” has no work summary yet.` };
+    } else {
+      // A thread never opened this run has no timeline: replay it first.
+      await this.#ensureLoaded(from);
+      text = buildClientTranscript(this.timelines[fromKey]);
+      if (!text.trim()) return { ok: false, reason: `“${from.title}” has no conversation to share yet.` };
+    }
+    const others = (this.sharedContext[toKey] ?? []).filter((c) => c.fromKey !== fromKey);
+    if (others.length >= MAX_SHARED_CONTEXTS) {
+      return { ok: false, reason: `At most ${MAX_SHARED_CONTEXTS} shares can wait for one message; remove one first.` };
+    }
+    const context: SharedContext = {
+      id: newKey(),
+      fromKey,
+      fromTitle: from.title,
+      kind: chosen,
+      text: clipSharedText(text),
+      createdAt: Date.now(),
+    };
+    const next = [...others, context];
+    if (sharedContextBytes(next) > MAX_SHARED_BYTES) {
+      return { ok: false, reason: "That would make the message too large for the agent; remove a share or share a work summary instead." };
+    }
+    this.sharedContext[toKey] = next;
+    return { ok: true, context };
+  }
+
+  removeSharedContext(key: string, id: string): void {
+    const left = (this.sharedContext[key] ?? []).filter((c) => c.id !== id);
+    if (left.length > 0) this.sharedContext[key] = left;
+    else delete this.sharedContext[key];
   }
 
   unqueue(key: string, index: number): void {
@@ -598,9 +847,12 @@ class MaviStore {
       const mergedAtts = mergeAttachments([], queuedAtts.flat()).items;
       this.queues[key] = [];
       this.queuedAttachments[key] = [];
+      const shared = this.sharedContext[key] ?? [];
+      const outgoing = composeWithSharedContext(text, shared);
       const inputs = toAttachmentInputs(mergedAtts);
-      if (inputs.length > 0) await maviClient.send(record.sessionId, text, inputs);
-      else await maviClient.send(record.sessionId, text);
+      if (inputs.length > 0) await maviClient.send(record.sessionId, outgoing, inputs);
+      else await maviClient.send(record.sessionId, outgoing);
+      this.#dropDelivered(key, shared);
       delete this.errors[key];
       this.#saveUnsent();
     } catch (error) {
@@ -732,13 +984,21 @@ class MaviStore {
     delete this.queuedAttachments[key];
     delete this.drafts[key];
     delete this.draftAttachments[key];
+    delete this.sharedContext[key];
     this.#saveUnsent();
     delete this.errors[key];
     delete this.summarizing[key];
     delete this.summaryErrors[key];
     this.#buffer.delete(key);
     if (record?.sessionId) delete this.summaries[record.sessionId];
-    if (this.openKey === key) this.openKey = null;
+    let emptied = false;
+    for (const pane of this.panes) {
+      if (pane.key === key) {
+        pane.key = null;
+        emptied = true;
+      }
+    }
+    if (emptied) this.#persistPanes();
     this.#persist();
   }
 
@@ -782,11 +1042,16 @@ class MaviStore {
 
   setViewing(on: boolean): void {
     this.viewing = on;
-    const record = on && this.openKey ? this.record(this.openKey) : undefined;
-    if (record) {
-      record.seenAt = Date.now();
-      this.#persist();
+    if (!on) return;
+    let changed = false;
+    for (const pane of this.panes) {
+      const record = pane.key ? this.record(pane.key) : undefined;
+      if (record) {
+        record.seenAt = Date.now();
+        changed = true;
+      }
     }
+    if (changed) this.#persist();
   }
 
   requestCompose(message: string, options: { newWorktree?: boolean } = {}): void {

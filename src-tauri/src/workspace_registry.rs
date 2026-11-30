@@ -413,8 +413,10 @@ pub fn search(
     }
     let root = resolve_registry_root(registry_root)?;
     let workspace = Workspace::load(&root).map_err(|e| e.to_string())?;
+    let opened =
+        devmap_query::OpenedWorkspace::from_registry(&workspace, devmap_query::Freshness::GenerationOnly);
     let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
-    let result = devmap_query::workspace_search(&workspace, trimmed, budget, semantic)
+    let result = devmap_query::workspace_search(&opened, trimmed, budget, semantic)
         .map_err(|e| e.to_string())?;
     Ok(map_search(result, semantic))
 }
@@ -423,7 +425,9 @@ pub fn search(
 pub fn link_candidates(registry_root: &str) -> Result<WorkspaceLinksResult, CommandError> {
     let root = resolve_registry_root(registry_root)?;
     let workspace = Workspace::load(&root).map_err(|e| e.to_string())?;
-    let found = devmap_query::link_candidates(&workspace).map_err(|e| e.to_string())?;
+    let opened =
+        devmap_query::OpenedWorkspace::from_registry(&workspace, devmap_query::Freshness::GenerationOnly);
+    let found = devmap_query::link_candidates(&opened).map_err(|e| e.to_string())?;
     let count = found.links.len();
     Ok(WorkspaceLinksResult {
         links: found.links,

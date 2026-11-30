@@ -1861,6 +1861,21 @@ where
     Ok(ManviStewardSettings::from_stored(raw))
 }
 
+fn lenient_awake<'de, D>(
+    deserializer: D,
+) -> Result<crate::desktop::awake::model::AwakeConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(
+        serde_json::from_value::<crate::desktop::awake::model::AwakeConfig>(raw)
+            .ok()
+            .filter(|cfg| cfg.validate().is_ok())
+            .unwrap_or_default(),
+    )
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -2040,6 +2055,14 @@ pub struct ToolConfig {
     pub notifications: NotificationPreferences,
     #[serde(default)]
     pub mcp: McpFamilySettings,
+    /// Lid-closed Keep Awake preferences. Absent or invalid entries fall back
+    /// cleanly to safe defaults.
+    #[serde(
+        default,
+        deserialize_with = "lenient_awake",
+        skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
+    )]
+    pub awake: crate::desktop::awake::model::AwakeConfig,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2089,6 +2112,11 @@ pub struct McpFamilySettings {
     pub insights: bool,
     #[serde(default = "bool_true")]
     pub browser: bool,
+    /// Host Keep Awake control (`waylode_awake_session`), which can hold the
+    /// Mac awake for up to 24 hours. Off until the person enables it, so a
+    /// `tools.json` written before this family existed leaves it off too.
+    #[serde(default)]
+    pub awake: bool,
 }
 
 impl Default for McpFamilySettings {
@@ -2100,6 +2128,7 @@ impl Default for McpFamilySettings {
             worktrees: true,
             insights: true,
             browser: true,
+            awake: false,
         }
     }
 }
@@ -2138,6 +2167,7 @@ impl Default for ToolConfig {
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
+            awake: crate::desktop::awake::model::AwakeConfig::default(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -3018,6 +3048,7 @@ pub enum McpFamily {
     Browser,
     Tasks,
     Insights,
+    Awake,
 }
 
 impl McpFamily {
@@ -3030,6 +3061,7 @@ impl McpFamily {
             Self::Browser => "browser",
             Self::Tasks => "tasks",
             Self::Insights => "insights",
+            Self::Awake => "awake",
         }
     }
 
@@ -3041,7 +3073,13 @@ impl McpFamily {
             Self::Browser => mcp.browser,
             Self::Tasks => mcp.tasks,
             Self::Insights => mcp.insights,
+            Self::Awake => mcp.awake,
         }
+    }
+
+    /// Whether the family is on when the `mcp` block does not name it.
+    fn on_by_default(self) -> bool {
+        self.allowed(&McpFamilySettings::default())
     }
 }
 
@@ -3056,7 +3094,7 @@ pub enum McpGate {
     Ungated(&'static str),
 }
 
-use McpFamily::{Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
+use McpFamily::{Awake, Browser, Devmap, Insights, Tasks, Terminal, Worktrees};
 
 /// Tools by exact name, beyond the prefixes `mcp_tool_gate` matches.
 const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
@@ -3085,6 +3123,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_ledger_events", &[Insights]),
     ("waylode_campaign_audit", &[Insights]),
     ("waylode_landed", &[Insights]),
+    ("waylode_awake_session", &[Awake]),
 ];
 
 /// Tools no family covers, each with why.
@@ -3096,6 +3135,10 @@ const UNGATED_TOOLS: &[(&str, &str)] = &[
     (
         "waylode_host_load",
         "host protection: an agent must always be able to see memory pressure",
+    ),
+    (
+        "waylode_awake_status",
+        "host-wide Keep Awake state, like waylode_host_load: no repository capability to switch off",
     ),
     (
         "waylode_sessions",
@@ -3224,14 +3267,21 @@ fn mcp_gate_refusal(gate: McpGate, mcp: &McpFamilySettings) -> Option<McpFamily>
 
 fn refusal_message(what: &str, name: &str, family: McpFamily) -> String {
     let key = family.key();
-    format!(
-        "MCP {what} '{name}' is turned off: the '{key}' tool family is disabled by \"mcp\": {{\"{key}\": false}} in tools.json. Set it to true to allow it."
-    )
+    if family.on_by_default() {
+        format!(
+            "MCP {what} '{name}' is turned off: the '{key}' tool family is disabled by \"mcp\": {{\"{key}\": false}} in tools.json. Set it to true to allow it."
+        )
+    } else {
+        format!(
+            "MCP {what} '{name}' is turned off: the '{key}' tool family is off until it is enabled. Set \"mcp\": {{\"{key}\": true}} in tools.json to allow it."
+        )
+    }
 }
 
 /// Why an MCP tool call is refused because a family it needs is turned off in
 /// the `mcp` block of `tools.json`, or `None` when the call may proceed. A
-/// config that cannot be read refuses nothing: turning a family off is an opt-in.
+/// config that cannot be read counts as the defaults: the families that start
+/// on stay on, and one that starts off (`awake`) stays refused.
 pub fn mcp_tool_refusal(tool_name: &str) -> Option<String> {
     let gate = mcp_tool_gate(tool_name)?;
     let family = mcp_gate_refusal(gate, &load_or_default().mcp)?;
@@ -4012,6 +4062,30 @@ pub fn save_idle_memory_mode(mode: IdleMemoryMode) -> Result<IdleMemoryMode, Str
     Ok(save_idle_memory_settings(IdleMemorySettings { mode })?.mode)
 }
 
+/// Stored lid-closed Keep Awake settings, or safe defaults.
+pub fn awake_settings() -> crate::desktop::awake::model::AwakeConfig {
+    load().map(|cfg| cfg.awake).unwrap_or_default()
+}
+
+/// [`awake_settings`] read from `tools.json` in `dir`, for tests and hooks.
+pub fn awake_settings_in(dir: &Path) -> crate::desktop::awake::model::AwakeConfig {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.awake)
+        .unwrap_or_default()
+}
+
+/// Validates and atomically saves [`crate::desktop::awake::model::AwakeConfig`] to `tools.json`.
+pub fn save_awake_settings(
+    next: crate::desktop::awake::model::AwakeConfig,
+) -> Result<crate::desktop::awake::model::AwakeConfig, String> {
+    next.validate()?;
+    update(|cfg| {
+        cfg.awake = next;
+        Ok(())
+    })?;
+    Ok(awake_settings())
+}
+
 /// Host-wide and per-repository Manvi system steward settings, or defaults.
 pub fn manvi_steward_settings() -> ManviStewardSettings {
     load().map(|cfg| cfg.manvi_steward).unwrap_or_default()
@@ -4429,6 +4503,43 @@ mod tests {
         assert_eq!(refused("waylode_worktree_create", &mcp), None);
         assert_eq!(refused("waylode_status", &mcp), None);
         assert_eq!(refused("waylode_agent_send", &mcp), None);
+    }
+
+    #[test]
+    fn the_awake_family_starts_off_even_for_a_config_written_before_it_existed() {
+        let defaults = McpFamilySettings::default();
+        assert!(!defaults.awake);
+        assert_eq!(refused("waylode_awake_session", &defaults), Some("awake"));
+        // Read-only status stays ungated whatever the family says.
+        assert_eq!(refused("waylode_awake_status", &defaults), None);
+        assert_eq!(
+            mcp_tool_gate("waylode_awake_status"),
+            Some(McpGate::Ungated(
+                "host-wide Keep Awake state, like waylode_host_load: no repository capability to switch off"
+            ))
+        );
+
+        // An `mcp` block that names other families but not `awake` (every
+        // tools.json saved before the family existed) leaves it off.
+        let older = parse_config(r#"{"version":1,"mcp":{"devmap":false}}"#).unwrap();
+        assert!(!older.mcp.awake);
+        assert!(!older.mcp.devmap);
+        assert!(older.mcp.terminal, "a family that starts on stays on");
+        let enabled = parse_config(r#"{"version":1,"mcp":{"awake":true}}"#).unwrap();
+        assert!(enabled.mcp.awake);
+        assert_eq!(refused("waylode_awake_session", &enabled.mcp), None);
+
+        // The refusal tells the person to switch it on, not that something
+        // switched it off.
+        let message = refusal_message("tool", "waylode_awake_session", McpFamily::Awake);
+        assert!(
+            message.contains("off until it is enabled")
+                && message.contains("\"awake\": true")
+                && message.contains("tools.json"),
+            "{message}"
+        );
+        let message = refusal_message("tool", "devmap_search", McpFamily::Devmap);
+        assert!(message.contains("\"devmap\": false"), "{message}");
     }
 
     #[test]

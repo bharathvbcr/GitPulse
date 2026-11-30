@@ -220,6 +220,22 @@ fn launch_with(
     // A refusal here, before Manvi is asked, hands the repository back like
     // any other: left at `prepared`, the row would hold it until expiry.
     terminal_launch::revalidate(&row).map_err(|error| release_unclaimed(state, &id, error))?;
+    let isolation_policy = crate::commands::effective_isolation_policy().map_err(|msg| {
+        release_unclaimed(state, &id, WorkbenchError::new("isolation_error", msg))
+    })?;
+    if isolation_policy.posture != crate::isolation::policy::IsolationPosture::Native {
+        return Err(release_unclaimed(
+            state,
+            &id,
+            WorkbenchError::new(
+                "isolation_unsupported",
+                format!(
+                    "Managed Manvi runs execute in host-native posture and do not enforce '{}' runtime isolation; switch the attempt to a terminal adapter or set runtime isolation posture to Native.",
+                    isolation_policy.posture.as_str()
+                ),
+            ),
+        ));
+    }
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(

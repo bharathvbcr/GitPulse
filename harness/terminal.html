@@ -72,6 +72,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await Promise.resolve();
         }
       };
+      /** A finished command as the shell integration reports it (OSC 133 A/B/C/D), with a real duration. */
+      const emitOsc133Block = async (id, exit = 0) => {
+        await output(id, "\r\n\u001b]133;A\u0007$ sudo purge\u001b]133;B\u0007\r\n\u001b]133;C\u0007Password:\r\n");
+        await wait(700);
+        await output(id, `\u001b]133;D;${exit}\u0007\r\n${sessions.get(id) ?? ""} $ `);
+        await wait(250);
+      };
       /** One line carrying every span class the linkifier must judge: an
        * openable URL with a query, a repository file with line and column, a
        * refused scheme, and a path that climbs out of the repository. */
@@ -183,6 +190,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             showReport();
             return { id: args.sessionId, cwd: "/fixture/GitPulse", shell: "/bin/zsh" };
           }
+          // This machine's names for the OSC 7 host check.
+          case "cmd_terminal_local_hostnames":
+            return ["fixture-mac", "fixture-mac.local"];
           case "cmd_terminal_context": {
             if (args.sessionId === "fixture-claude-root") {
               return {
@@ -344,6 +354,37 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return true;
           });
 
+          // ---- OSC 133 command chip. xterm re-applies display/width/right to the
+          // decoration element on every render and clears `right` at x = 0, so a
+          // chip that styled itself once collapsed into a one-cell column at the
+          // left edge of the prompt row. Measured, not inferred from styles.
+          await emitOsc133Block("fixture-1");
+          {
+            const chipEl = () => visible('[data-testid="terminal-osc133-chip"]')[0];
+            const geometry = () => {
+              const chip = chipEl();
+              if (!chip) return null;
+              const screen = visible(".xterm-screen")[0].getBoundingClientRect();
+              const c = chip.getBoundingClientRect(), shell = chip.parentElement.getBoundingClientRect();
+              return { screenLeft: screen.left, screenRight: screen.right, left: c.left, right: c.right, top: c.top, bottom: c.bottom, width: c.width, height: c.height, shellTop: shell.top, shellBottom: shell.bottom, text: chip.querySelector('.gp-block-chip__badge')?.textContent ?? '' };
+            };
+            const g0 = geometry();
+            check("a finished command's chip sits at the right edge of the terminal, not the left", () => g0 && g0.screenRight - g0.right >= 0 && g0.screenRight - g0.right <= 14 && g0.left - g0.screenLeft > 100, () => JSON.stringify(g0));
+            check("the chip is a single row inside its prompt row", () => g0.height > 0 && g0.top >= g0.shellTop - 0.5 && g0.bottom <= g0.shellBottom + 0.5, () => JSON.stringify(g0));
+            check("the chip rests as a status badge that names the result", () => /^✓( [\d.]+m?s)?$/.test(g0.text.trim()) && g0.width < 90, () => JSON.stringify(g0));
+            // A resize makes xterm re-render and reset the decoration's styles.
+            await output("fixture-1", "\u001b[?25l"); await wait(60); await output("fixture-1", "\u001b[?25h");
+            await wait(150);
+            const g1 = geometry();
+            check("the chip keeps its place across a later xterm render", () => g1 && Math.abs(g1.right - g0.right) < 1 && Math.abs(g1.top - g0.top) < 1, () => JSON.stringify({ g0, g1 }));
+            const copyBtn = visible('[data-testid="terminal-osc133-copy-block"]')[0] ?? document.querySelector('[data-testid="terminal-osc133-copy-block"]');
+            check("the copy action has an accessible name", () => !!copyBtn?.getAttribute("aria-label"));
+            copyBtn.focus();
+            await wait(250);
+            const g2 = geometry();
+            check("keyboard focus reveals the actions leftward, still one row at the right edge", () => g2.width > g0.width + 20 && Math.abs(g2.right - g0.right) < 1 && g2.height === g0.height && g2.left - g2.screenLeft > 40, () => JSON.stringify({ g0, g2 }));
+            copyBtn.blur();
+          }
           // ---- xterm options that only the real renderer can show.
           // Option+B on a Mac keyboard composes a glyph unless Option is Meta;
           // xterm keys the ESC prefix off keyCode, not the composed character.
@@ -647,6 +688,25 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             void output("fixture-1", "\u001b[?1049l");
             await wait();
             check("leaving the alternate screen restores the main one", () => visible(".xterm-rows > div").some((row) => row.textContent.includes("needle end")));
+          }
+
+          // ---- OSC 52 consent (spec 004 T-04). fixture-1's foreground is the
+          // shell (the context mock answers "zsh"), not a local agent launcher,
+          // so a clipboard write from its output asks before it reaches the
+          // clipboard, and the answer holds for the tab.
+          {
+            const osc52 = (text) => `\u001b]52;c;${btoa(text)}\u0007`;
+            const asked = () => visible('[data-testid="terminal-osc52-ask"]').length === 1;
+            void output("fixture-1", osc52("from a remote shell"));
+            const askDeadline = performance.now() + 3000;
+            while (!asked() && performance.now() < askDeadline) await wait(20);
+            check("an OSC 52 write from a shell asks before it reaches the clipboard", asked);
+            visible('[data-testid="terminal-osc52-deny"]')[0]?.click();
+            await wait();
+            check("Block closes the OSC 52 question", () => !asked());
+            void output("fixture-1", osc52("again"));
+            await wait(400);
+            check("after Block, later OSC 52 writes from the tab are dropped without asking", () => !asked());
           }
 
           // ---- Tabs, layout and session management.
@@ -3677,6 +3737,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       // Driven by scripts/browser-regressions.mjs. Everything above stays
       // clickable for local work; `?check=1` is what makes the harness a gate
       // instead of something a person has to remember to press.
+      // `?osc133=ok|fail` leaves one finished command on screen for a person (or a
+      // screenshot) and runs no checks.
+      if (params.has("osc133")) {
+        while (!visible('[aria-label="Find in terminal"]').length) await wait(50);
+        await wait(600);
+        await emitOsc133Block("fixture-1", params.get("osc133") === "fail" ? 1 : 0);
+        // `&expand` focuses the first action, which is what hovering shows.
+        if (params.has("expand")) document.querySelector('[data-testid="terminal-osc133-copy-block"]')?.focus();
+        document.documentElement.dataset.gpOsc133Ready = "1";
+      }
       if (params.has("check")) {
         // Mount first, on a real predicate rather than a stopwatch: a slow
         // runner otherwise starts the checks against an empty page.

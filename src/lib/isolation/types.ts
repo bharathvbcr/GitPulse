@@ -1,0 +1,139 @@
+/**
+ * TypeScript wire contracts mirroring `src-tauri/src/isolation/*` and `src-tauri/src/commands/isolation.rs`.
+ */
+
+export type IsolationPosture = "native" | "contained" | "container";
+
+export type FloorTrustLevel = "none" | "local_advisory" | "enterprise_enforced";
+
+export type SandboxOwner =
+  | "none"
+  | "provider_codex"
+  | "provider_claude"
+  | "provider_agy"
+  | "waylode_seatbelt"
+  | "waylode_bwrap"
+  | "oci_container"
+  | "apple_microvm"
+  | "remote_container";
+
+export type ContainerRuntimeKind =
+  | "auto"
+  | "docker"
+  | "podman"
+  | "kiri"
+  | "orbstack"
+  | "colima"
+  | "rancher"
+  | "apple_container"
+  | "remote_ssh";
+
+export type EgressMode = "open" | "allowlist" | "deny_all";
+
+export type FindingSeverity = "block" | "warn";
+
+export type EgressDecision =
+  | "allowed"
+  | "blocked_allowlist"
+  | "blocked_raw_ip"
+  | "blocked_metadata_ssrf"
+  | "blocked_deny_all"
+  | "blocked_invalid_target"
+  | "blocked_unauthorized";
+
+export interface CredentialBinding {
+  env_var: string;
+  allowed_origins: string[];
+  header_name: string;
+  header_prefix?: string;
+}
+
+export interface EgressPolicy {
+  mode: EgressMode;
+  allowed_domains: string[];
+  deny_raw_ips: boolean;
+  inject_credential_origins: string[];
+  credential_bindings?: CredentialBinding[];
+}
+
+export interface ResourceLimits {
+  memory_mib: number;
+  cpus: number;
+  pids_limit: number;
+}
+
+export interface IsolationPolicy {
+  posture: IsolationPosture;
+  runtime: ContainerRuntimeKind;
+  egress: EgressPolicy;
+  limits: ResourceLimits;
+  deny_read: string[];
+  deny_write: string[];
+  writable_roots: string[];
+  allow_devcontainer: boolean;
+  break_glass_devcontainer: boolean;
+}
+
+export interface EnterprisePostureFloor {
+  min_posture: IsolationPosture;
+  mandatory_deny_read: string[];
+  allowed_domains_cap: string[];
+  allow_break_glass_devcontainer: boolean;
+}
+
+export interface FloorViolation {
+  field: string;
+  rule: string;
+  message: string;
+}
+
+export interface EnforcedIsolationPolicy {
+  saved_policy: IsolationPolicy;
+  policy: IsolationPolicy;
+  violations: FloorViolation[];
+  floor?: EnterprisePostureFloor;
+  trust_level: FloorTrustLevel;
+  org_id?: string;
+}
+
+export interface BackendProbe {
+  kind: ContainerRuntimeKind;
+  available: boolean;
+  version?: string;
+  detail: string;
+}
+
+export interface DevcontainerFinding {
+  severity: FindingSeverity;
+  field: string;
+  value: string;
+  reason: string;
+}
+
+export interface DevcontainerAudit {
+  found: boolean;
+  path?: string;
+  admitted: boolean;
+  findings: DevcontainerFinding[];
+  safe_image?: string;
+  safe_workspace_folder?: string;
+  safe_remote_user?: string;
+  safe_features: string[];
+}
+
+export interface ReconcileReport {
+  boot_id: string;
+  removed: string[];
+  kept: string[];
+  errors: string[];
+}
+
+export interface EgressAuditEntry {
+  timestamp_secs: number;
+  method: string;
+  target_host: string;
+  target_origin: string;
+  decision: EgressDecision;
+  credential_injected: boolean;
+  detail: string;
+}

@@ -101,14 +101,72 @@ pub fn tray_tooltip(state: &MenuState) -> String {
         .into_iter()
         .map(|line| format!("{line}\n"))
         .collect();
+    let awake = awake_tooltip_lines(state.awake.as_ref());
     // The detail and the summary carry repository and branch names, which a
     // repository controls: each is cleaned to one line, and the newlines here
     // are the tooltip's own.
     format!(
-        "Waylode\n{pressure}{agents}{}\n{}",
+        "Waylode\n{pressure}{awake}{agents}{}\n{}",
         crate::alerts::text::sanitize(&state.tray_detail),
         crate::alerts::text::sanitize(&state.tray_summary.text)
     )
+}
+
+fn awake_tooltip_lines(awake: Option<&super::awake::model::AwakeSummary>) -> String {
+    let Some(awake) = awake else {
+        return String::new();
+    };
+    let mut out = String::new();
+    if awake.active {
+        let mode = match awake.mode {
+            Some(super::awake::model::AwakeSessionMode::AutoAgents { .. }) => "Auto-agents",
+            _ => "Keep Awake",
+        };
+        let tier = if awake.lid_closed_armed {
+            "lid-closed ready"
+        } else {
+            "lid-open only"
+        };
+        let countdown = awake
+            .tray_countdown
+            .as_deref()
+            .map(crate::alerts::text::sanitize)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                awake
+                    .remaining_secs
+                    .map(super::awake::format_countdown_short)
+            });
+        if let Some(cd) = countdown {
+            out.push_str(&format!("{mode} active ({cd} · {tier})\n"));
+        } else {
+            out.push_str(&format!("{mode} active ({tier})\n"));
+        }
+    }
+    if let Some(ref warn) = awake.warning {
+        let clean = crate::alerts::text::sanitize(warn);
+        if !clean.is_empty() {
+            out.push_str(&format!("Keep Awake: {clean}\n"));
+        }
+    }
+    out
+}
+
+fn effective_tray_title(state: &MenuState) -> String {
+    let base = crate::alerts::text::sanitize(state.tray_title.as_deref().unwrap_or_default());
+    let countdown = state
+        .awake
+        .as_ref()
+        .filter(|a| a.active)
+        .and_then(|a| a.tray_countdown.as_deref())
+        .map(crate::alerts::text::sanitize)
+        .unwrap_or_default();
+    match (base.is_empty(), countdown.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => base,
+        (true, false) => countdown,
+        (false, false) => format!("{base} · {countdown}"),
+    }
 }
 
 /// Whether `next` changes anything the status item shows, so `apply` must run.
@@ -134,6 +192,7 @@ pub fn needs_apply(previous: &MenuState, next: &MenuState) -> bool {
         || previous.agents_running != next.agents_running
         || previous.agents_informational != next.agents_informational
         || previous.pressure != next.pressure
+        || previous.awake != next.awake
         || glyph_variant(previous) != glyph_variant(next)
 }
 
@@ -541,7 +600,7 @@ pub fn apply<R: Runtime>(app: &AppHandle<R>, state: &MenuState) -> Result<(), St
     // title is what actually clears the button, and it is what `None` already
     // means on the other two platforms (GTK maps it to `""`; Windows ignores
     // titles entirely), so this is the value every platform gets.
-    let title = crate::alerts::text::sanitize(state.tray_title.as_deref().unwrap_or_default());
+    let title = effective_tray_title(state);
     let title = title.as_str();
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         // Never leave a menu attached at rest — that is what steals left clicks on macOS.

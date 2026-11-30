@@ -1,0 +1,786 @@
+//! Step 1: Provider-first containment strategy resolver.
+//!
+//! Avoids double-sandboxing and macOS Keychain lockouts by delegating to each
+//! provider's native sandbox when available while reporting capabilities honestly:
+//! - `codex`: native `--sandbox` only (does NOT enforce Waylode `deny_read` or egress allowlists).
+//! - `agy`: native `--sandbox` enforces terminal restrictions only (NOT filesystem/network isolation).
+//! - `claude`: lane-scoped `--settings` JSON enabling BOTH Claude's Bash sandbox
+//!   (`sandbox.enabled`, `failIfUnavailable`, `sandbox.filesystem.denyRead`/`denyWrite`,
+//!   `sandbox.network.allowedDomains`) AND `permissions.deny` (`Read(...)`, `Edit(...)`,
+//!   `Write(...)`, `WebFetch`) + `permissions.disableBypassPermissionsMode: "disable"`
+//!   to cover non-Bash built-in tools (`Read`/`Edit`/`Write`/`WebFetch`), while keeping
+//!   the outer `claude` process unsandboxed so macOS Keychain OAuth access remains intact.
+//! - `grok` & raw shells: routed to Waylode's OS sandbox (`os_sandbox.rs`).
+
+use crate::isolation::policy::{
+    expand_protected_git_paths, expand_protected_home_paths, resolve_git_toplevel, EgressMode,
+    EgressPolicy, IsolationPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+/// Resolved Contained-posture launch strategy for a provider or login shell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainedStrategy {
+    pub owner: SandboxOwner,
+    /// Extra CLI flags to append (or merge for `--settings`), excluding flags
+    /// `terminal_command` already added for the chosen permission mode.
+    pub extra_args: Vec<String>,
+    /// When `owner == SandboxOwner::ProviderClaude`, holds the serialized JSON
+    /// object suitable for `--settings` (containing both `"sandbox"` and `"permissions"`).
+    pub claude_settings_json: Option<String>,
+    /// Structured `"sandbox"` value for merging into an existing `--settings` JSON object.
+    pub claude_sandbox_value: Option<Value>,
+    /// Structured `"permissions"` value (`deny` + `disableBypassPermissionsMode: "disable"`).
+    pub claude_permissions_value: Option<Value>,
+    /// True ONLY for sandbox-less providers (`grok`) and raw shells.
+    pub needs_os_sandbox: bool,
+    /// Truthful note when the selected provider sandbox does not enforce all policy fields.
+    pub degraded_reason: Option<String>,
+    /// Spec handed to `SpawnRequest.isolation` for `terminal::mod` / `host::server`.
+    pub spawn_spec: IsolationSpawnSpec,
+}
+
+impl ContainedStrategy {
+    /// Returns all `--settings` key/value pairs to merge into a Claude launch's `--settings` object.
+    pub fn claude_settings_entries(&self) -> Vec<(&'static str, Value)> {
+        let mut out = Vec::new();
+        if let Some(sb) = &self.claude_sandbox_value {
+            out.push(("sandbox", sb.clone()));
+        }
+        if let Some(perms) = &self.claude_permissions_value {
+            out.push(("permissions", perms.clone()));
+        }
+        out
+    }
+}
+
+/// Normalizes a launcher/program path or name to its lowercase binary basename.
+pub fn normalize_provider_name(program: Option<&str>) -> String {
+    let raw = program.map(str::trim).unwrap_or_default();
+    if raw.is_empty() {
+        return "shell".to_owned();
+    }
+    Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .to_ascii_lowercase()
+}
+
+fn collect_deny_read(policy: &IsolationPolicy, home_dir: Option<&Path>) -> Vec<String> {
+    let mut deny_read = Vec::new();
+    if let Some(home) = home_dir {
+        for p in expand_protected_home_paths(home) {
+            deny_read.push(p.to_string_lossy().into_owned());
+        }
+    } else {
+        for rel in crate::isolation::policy::default_protected_home_rel_paths() {
+            deny_read.push(format!("~/{rel}"));
+        }
+    }
+    deny_read.extend(policy.deny_read.iter().cloned());
+    dedup_strings(&mut deny_read);
+    deny_read
+}
+
+fn collect_deny_write(
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+) -> Vec<String> {
+    let mut deny_write: Vec<String> = expand_protected_git_paths(repo_root, git_common_dir)
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    deny_write.extend(policy.deny_write.iter().cloned());
+    dedup_strings(&mut deny_write);
+    deny_write
+}
+
+fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String> {
+    let mut allow_write = vec![repo_root.to_string_lossy().into_owned()];
+    allow_write.extend(policy.writable_roots.iter().cloned());
+    dedup_strings(&mut allow_write);
+    allow_write
+}
+
+/// Builds Claude Code's `--settings` JSON object (`sandbox` + `permissions`).
+pub fn build_claude_sandbox_settings(
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Value {
+    let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
+    let permissions_value =
+        build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir);
+    json!({
+        "sandbox": sandbox_value,
+        "permissions": permissions_value,
+    })
+}
+
+/// Builds only the `"sandbox"` sub-object for Claude Code's `--settings`.
+pub fn build_claude_sandbox_value(
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Value {
+    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+    let allow_write = collect_allow_write(repo_root, policy);
+
+    let allowed_domains: Vec<String> = match policy.egress.mode {
+        EgressMode::DenyAll => Vec::new(),
+        EgressMode::Allowlist => policy.egress.allowed_domains.clone(),
+        EgressMode::Open => {
+            if policy.egress.allowed_domains.is_empty() {
+                vec!["*".to_owned()]
+            } else {
+                policy.egress.allowed_domains.clone()
+            }
+        }
+    };
+
+    json!({
+        "enabled": true,
+        "failIfUnavailable": true,
+        "allowUnsandboxedCommands": false,
+        "filesystem": {
+            "denyRead": deny_read,
+            "denyWrite": deny_write,
+            "allowWrite": allow_write,
+        },
+        "network": {
+            "allowedDomains": allowed_domains,
+        }
+    })
+}
+
+fn claude_permission_path_pattern(path: &str) -> String {
+    let norm = path.trim().trim_end_matches('/');
+    if norm.starts_with('/') {
+        // Per Claude Code permissions docs, a single leading `/` is relative to the
+        // settings file; absolute filesystem paths require double leading `//`.
+        format!("/{norm}")
+    } else {
+        norm.to_owned()
+    }
+}
+
+fn looks_like_file_path(norm: &str) -> bool {
+    norm.ends_with("/config")
+        || norm.ends_with("/.git")
+        || norm.ends_with("/commondir")
+        || norm.ends_with("/config.worktree")
+        || norm.ends_with("/.netrc")
+        || norm.ends_with("/.git-credentials")
+        || norm.ends_with("/.npmrc")
+        || norm.ends_with("/.pypirc")
+        || norm.ends_with("/config.json")
+        || norm.ends_with("/credentials.toml")
+        || norm.ends_with("/auth.json")
+        || Path::new(norm).is_file()
+}
+
+/// Builds the `"permissions"` sub-object for Claude Code's `--settings` so built-in
+/// tools (`Read`, `Edit`, `Write`, `WebFetch`) outside the Bash sandbox are also
+/// restricted and bypass mode cannot be activated inside a `Contained` lane.
+///
+/// Absolute filesystem paths use `//` prefix per Claude Code's permissions rule syntax
+/// (whereas `sandbox.filesystem` uses single-slash absolute paths).
+pub fn build_claude_permissions_value(
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Value {
+    let deny_read = collect_deny_read(policy, home_dir);
+    let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+    let mut deny_rules = Vec::new();
+
+    for path in &deny_read {
+        let norm = path.trim().trim_end_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        let pat = claude_permission_path_pattern(norm);
+        deny_rules.push(format!("Read({pat}/**)"));
+        deny_rules.push(format!("Edit({pat}/**)"));
+        deny_rules.push(format!("Write({pat}/**)"));
+        if looks_like_file_path(norm) {
+            deny_rules.push(format!("Read({pat})"));
+            deny_rules.push(format!("Edit({pat})"));
+            deny_rules.push(format!("Write({pat})"));
+        }
+    }
+
+    for path in &deny_write {
+        let norm = path.trim().trim_end_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        let pat = claude_permission_path_pattern(norm);
+        deny_rules.push(format!("Edit({pat}/**)"));
+        deny_rules.push(format!("Write({pat}/**)"));
+        if looks_like_file_path(norm) {
+            deny_rules.push(format!("Edit({pat})"));
+            deny_rules.push(format!("Write({pat})"));
+        }
+    }
+
+    if policy.egress.mode != EgressMode::Open {
+        deny_rules.push("WebFetch".to_owned());
+    }
+
+    dedup_strings(&mut deny_rules);
+
+    json!({
+        "deny": deny_rules,
+        "disableBypassPermissionsMode": "disable",
+    })
+}
+
+/// Scans raw caller-supplied CLI arguments for permission/sandbox bypass flags
+/// (including Codex `danger-full-access` / `sandbox_mode=danger-full-access`, Claude
+/// `--dangerously-skip-permissions` / `--permission-mode bypassPermissions`, and `--yolo`)
+/// and refuses them under both `Contained` and `Container` postures.
+pub fn reject_bypass_args(args: &[String]) -> Result<(), String> {
+    let mut iter = args.iter().peekable();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "--" {
+            break;
+        }
+        if matches!(
+            lower.as_str(),
+            "--dangerously-bypass-approvals-and-sandbox"
+                | "--dangerously-skip-permissions"
+                | "--yolo"
+                | "--permission-mode=bypasspermissions"
+                | "--sandbox=danger-full-access"
+        ) {
+            return Err(format!(
+                "Refusing bypass flag '{trimmed}' under isolated posture."
+            ));
+        }
+        if lower == "--permission-mode" {
+            if let Some(next) = iter.peek() {
+                if next.trim().eq_ignore_ascii_case("bypasspermissions") {
+                    return Err(
+                        "Refusing '--permission-mode bypassPermissions' under isolated posture."
+                            .into(),
+                    );
+                }
+            }
+        }
+        if lower == "--sandbox" {
+            if let Some(next) = iter.peek() {
+                if next.trim().eq_ignore_ascii_case("danger-full-access") {
+                    return Err(
+                        "Refusing '--sandbox danger-full-access' under isolated posture.".into(),
+                    );
+                }
+            }
+        }
+        if let Some(rest) = lower
+            .strip_prefix("--config=")
+            .or_else(|| lower.strip_prefix("-c"))
+            .filter(|r| !r.is_empty())
+        {
+            if is_danger_full_access_config(rest) {
+                return Err(format!(
+                    "Refusing bypass config '{trimmed}' under isolated posture."
+                ));
+            }
+        }
+        if lower == "-c" || lower == "--config" {
+            if let Some(next) = iter.peek() {
+                if is_danger_full_access_config(next) {
+                    return Err(format!(
+                        "Refusing bypass config '{trimmed} {}' under isolated posture.",
+                        next.trim()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_danger_full_access_config(expr: &str) -> bool {
+    let clean = expr.trim();
+    let Some((k, v)) = clean.split_once('=') else {
+        return false;
+    };
+    let key = k.trim().to_ascii_lowercase();
+    let val = v
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase();
+    key == "sandbox_mode" && val == "danger-full-access"
+}
+
+/// Resolves the [`ContainedStrategy`] for launching `provider` under `Contained` posture.
+///
+/// Refuses `"bypass"` permission mode under `Contained` posture so an agent cannot
+/// bypass its own sandbox while Waylode reports the session as Contained.
+pub fn resolve_contained_strategy(
+    provider: Option<&str>,
+    permission_mode: Option<&str>,
+    repo_root: &Path,
+    git_common_dir: Option<&Path>,
+    policy: &IsolationPolicy,
+    home_dir: Option<&Path>,
+) -> Result<ContainedStrategy, String> {
+    let norm = normalize_provider_name(provider);
+    let mode = permission_mode.map(str::trim).unwrap_or_default();
+
+    if mode == "bypass" {
+        return Err(
+            "Permission mode 'bypass' cannot be combined with Contained isolation posture.".into(),
+        );
+    }
+
+    let effective_root = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let repo_root = effective_root.as_path();
+    let repo_str = repo_root.to_string_lossy().into_owned();
+    let common_str = git_common_dir.map(|p| p.to_string_lossy().into_owned());
+
+    match norm.as_str() {
+        "codex" => {
+            let extra_args = if matches!(mode, "inspect" | "ask" | "edit" | "preapproved") {
+                Vec::new()
+            } else {
+                vec!["--sandbox".into(), "workspace-write".into()]
+            };
+            let degraded = Some(
+                "codex --sandbox enforces workspace-write containment only; custom deny_read and egress domain allowlists are not enforced by codex"
+                    .to_owned(),
+            );
+            Ok(ContainedStrategy {
+                owner: SandboxOwner::ProviderCodex,
+                extra_args,
+                claude_settings_json: None,
+                claude_sandbox_value: None,
+                claude_permissions_value: None,
+                needs_os_sandbox: false,
+                degraded_reason: degraded.clone(),
+                spawn_spec: IsolationSpawnSpec {
+                    posture: IsolationPosture::Contained,
+                    owner: SandboxOwner::ProviderCodex,
+                    runtime: policy.runtime,
+                    egress: EgressPolicy {
+                        mode: EgressMode::Open,
+                        ..Default::default()
+                    },
+                    limits: policy.limits.clone(),
+                    repo_root: Some(repo_str),
+                    git_common_dir: common_str,
+                    deny_read: Vec::new(),
+                    deny_write: Vec::new(),
+                    allow_write: Vec::new(),
+                    claude_settings_json: None,
+                    devcontainer_path: None,
+                    lane_id: None,
+                    provider: Some(norm),
+                    egress_proxy_addr: None,
+                    degraded_reason: degraded,
+                },
+            })
+        }
+        "agy" => {
+            let extra_args = if matches!(mode, "auto_review" | "preapproved") {
+                Vec::new()
+            } else {
+                vec!["--sandbox".into()]
+            };
+            let degraded = Some(
+                "agy --sandbox enforces terminal restrictions only; filesystem deny_read/deny_write and egress domain allowlists are not enforced by agy"
+                    .to_owned(),
+            );
+            Ok(ContainedStrategy {
+                owner: SandboxOwner::ProviderAgy,
+                extra_args,
+                claude_settings_json: None,
+                claude_sandbox_value: None,
+                claude_permissions_value: None,
+                needs_os_sandbox: false,
+                degraded_reason: degraded.clone(),
+                spawn_spec: IsolationSpawnSpec {
+                    posture: IsolationPosture::Contained,
+                    owner: SandboxOwner::ProviderAgy,
+                    runtime: policy.runtime,
+                    egress: EgressPolicy {
+                        mode: EgressMode::Open,
+                        ..Default::default()
+                    },
+                    limits: policy.limits.clone(),
+                    repo_root: Some(repo_str),
+                    git_common_dir: common_str,
+                    deny_read: Vec::new(),
+                    deny_write: Vec::new(),
+                    allow_write: Vec::new(),
+                    claude_settings_json: None,
+                    devcontainer_path: None,
+                    lane_id: None,
+                    provider: Some(norm),
+                    egress_proxy_addr: None,
+                    degraded_reason: degraded,
+                },
+            })
+        }
+        "claude" => {
+            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let allow_write = collect_allow_write(repo_root, policy);
+            let sandbox_value =
+                build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
+            let permissions_value =
+                build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir);
+            let settings_obj = json!({
+                "sandbox": sandbox_value.clone(),
+                "permissions": permissions_value.clone(),
+            });
+            let settings_json = settings_obj.to_string();
+            Ok(ContainedStrategy {
+                owner: SandboxOwner::ProviderClaude,
+                extra_args: vec!["--settings".into(), settings_json.clone()],
+                claude_settings_json: Some(settings_json.clone()),
+                claude_sandbox_value: Some(sandbox_value),
+                claude_permissions_value: Some(permissions_value),
+                needs_os_sandbox: false,
+                degraded_reason: None,
+                spawn_spec: IsolationSpawnSpec {
+                    posture: IsolationPosture::Contained,
+                    owner: SandboxOwner::ProviderClaude,
+                    runtime: policy.runtime,
+                    egress: policy.egress.clone(),
+                    limits: policy.limits.clone(),
+                    repo_root: Some(repo_str),
+                    git_common_dir: common_str,
+                    deny_read,
+                    deny_write,
+                    allow_write,
+                    claude_settings_json: Some(settings_json),
+                    devcontainer_path: None,
+                    lane_id: None,
+                    provider: Some(norm),
+                    egress_proxy_addr: None,
+                    degraded_reason: None,
+                },
+            })
+        }
+        // `grok` and raw login shells have no provider-owned Bash sandbox -> Waylode OS sandbox.
+        _ => {
+            let deny_read = collect_deny_read(policy, home_dir);
+            let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
+            let allow_write = collect_allow_write(repo_root, policy);
+            let os_owner = platform_os_sandbox_owner()?;
+            Ok(ContainedStrategy {
+                owner: os_owner,
+                extra_args: Vec::new(),
+                claude_settings_json: None,
+                claude_sandbox_value: None,
+                claude_permissions_value: None,
+                needs_os_sandbox: true,
+                degraded_reason: None,
+                spawn_spec: IsolationSpawnSpec {
+                    posture: IsolationPosture::Contained,
+                    owner: os_owner,
+                    runtime: policy.runtime,
+                    egress: policy.egress.clone(),
+                    limits: policy.limits.clone(),
+                    repo_root: Some(repo_str),
+                    git_common_dir: common_str,
+                    deny_read,
+                    deny_write,
+                    allow_write,
+                    claude_settings_json: None,
+                    devcontainer_path: None,
+                    lane_id: None,
+                    provider: Some(norm),
+                    egress_proxy_addr: None,
+                    degraded_reason: None,
+                },
+            })
+        }
+    }
+}
+
+fn platform_os_sandbox_owner() -> Result<SandboxOwner, String> {
+    if cfg!(target_os = "macos") {
+        Ok(SandboxOwner::WaylodeSeatbelt)
+    } else if cfg!(target_os = "linux") {
+        Ok(SandboxOwner::WaylodeBwrap)
+    } else {
+        Err("OS-level Contained sandbox is unsupported on this operating system (use Container posture).".into())
+    }
+}
+
+fn dedup_strings(items: &mut Vec<String>) {
+    let mut seen = BTreeSet::new();
+    items.retain(|item| !item.is_empty() && seen.insert(item.clone()));
+}
+
+/// Resolves `<git-common-dir>` from a repository, worktree, or subdirectory root without
+/// shelling out when `.git` is a gitdir pointer file, falling back to `<toplevel>/.git`.
+pub fn detect_git_common_dir_best_effort(repo_root: &Path) -> Option<PathBuf> {
+    let toplevel = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
+    let dot_git = toplevel.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git);
+    }
+    if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let gitdir_raw = content.strip_prefix("gitdir:")?.trim();
+        let gitdir = if Path::new(gitdir_raw).is_absolute() {
+            PathBuf::from(gitdir_raw)
+        } else {
+            toplevel.join(gitdir_raw)
+        };
+        let commondir_file = gitdir.join("commondir");
+        if commondir_file.is_file() {
+            let rel = std::fs::read_to_string(&commondir_file).ok()?;
+            let rel = rel.trim();
+            let joined = if Path::new(rel).is_absolute() {
+                PathBuf::from(rel)
+            } else {
+                gitdir.join(rel)
+            };
+            return Some(joined.canonicalize().unwrap_or(joined));
+        }
+        return Some(gitdir);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isolation::policy::EgressPolicy;
+
+    #[test]
+    fn provider_first_never_nests_os_sandbox_on_codex_claude_or_agy() {
+        let repo = Path::new("/tmp/repo");
+        let common = Path::new("/tmp/main-repo/.git");
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+
+        for provider in ["codex", "claude", "agy", "/usr/local/bin/codex"] {
+            let strategy = resolve_contained_strategy(
+                Some(provider),
+                Some("edit"),
+                repo,
+                Some(common),
+                &policy,
+                Some(Path::new("/Users/test")),
+            )
+            .expect("provider strategy");
+            assert!(
+                strategy.owner.is_provider_owned(),
+                "{provider} should be provider-owned, got {:?}",
+                strategy.owner
+            );
+            assert!(
+                !strategy.needs_os_sandbox,
+                "{provider} must never nest outer OS sandbox"
+            );
+        }
+
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
+            for target in [Some("grok"), Some("/bin/zsh"), None] {
+                let strategy = resolve_contained_strategy(
+                    target,
+                    None,
+                    repo,
+                    Some(common),
+                    &policy,
+                    Some(Path::new("/Users/test")),
+                )
+                .expect("os sandbox strategy");
+                assert!(strategy.owner.is_waylode_os_sandbox());
+                assert!(strategy.needs_os_sandbox);
+            }
+        }
+    }
+
+    #[test]
+    fn codex_and_agy_do_not_overreport_unenforced_fs_or_egress_isolation() {
+        let repo = Path::new("/tmp/repo");
+        let common = Path::new("/tmp/main-repo/.git");
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.openai.com".into()],
+                ..Default::default()
+            },
+            deny_read: vec!["/Users/test/.corporate-secret".into()],
+            ..Default::default()
+        };
+
+        for provider in ["codex", "agy"] {
+            let strategy = resolve_contained_strategy(
+                Some(provider),
+                Some("edit"),
+                repo,
+                Some(common),
+                &policy,
+                Some(Path::new("/Users/test")),
+            )
+            .unwrap();
+            assert!(strategy.spawn_spec.deny_read.is_empty());
+            assert!(strategy.spawn_spec.deny_write.is_empty());
+            assert!(strategy.spawn_spec.allow_write.is_empty());
+            assert_eq!(strategy.spawn_spec.egress.mode, EgressMode::Open);
+            assert!(strategy.degraded_reason.is_some());
+            assert!(strategy.spawn_spec.effective().degraded_reason.is_some());
+        }
+    }
+
+    #[test]
+    fn claude_settings_json_enforces_bash_sandbox_and_permissions_deny_without_keychain_block() {
+        let repo = Path::new("/tmp/wt-lane");
+        let common = Path::new("/tmp/main-repo/.git");
+        let home = Path::new("/Users/alice");
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.anthropic.com".into(), "crates.io".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let strategy = resolve_contained_strategy(
+            Some("claude"),
+            Some("edit"),
+            repo,
+            Some(common),
+            &policy,
+            Some(home),
+        )
+        .expect("claude strategy");
+
+        assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
+        let raw = strategy
+            .claude_settings_json
+            .as_deref()
+            .expect("settings json");
+        let parsed: Value = serde_json::from_str(raw).expect("valid json");
+        assert_eq!(parsed["sandbox"]["enabled"], true);
+        assert_eq!(parsed["sandbox"]["failIfUnavailable"], true);
+        assert_eq!(parsed["sandbox"]["allowUnsandboxedCommands"], false);
+
+        // Built-in tool permissions.deny (double leading `//` for absolute paths!) + disableBypassPermissionsMode
+        assert_eq!(
+            parsed["permissions"]["disableBypassPermissionsMode"],
+            "disable"
+        );
+        let perm_deny: Vec<&str> = parsed["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(perm_deny.contains(&"Read(//Users/alice/.ssh/**)"));
+        assert!(perm_deny.contains(&"Edit(//Users/alice/.ssh/**)"));
+        assert!(perm_deny.contains(&"Write(//Users/alice/.ssh/**)"));
+        assert!(perm_deny.contains(&"Edit(//tmp/wt-lane/.git/hooks/**)"));
+        assert!(perm_deny.contains(&"Write(//tmp/wt-lane/.git/hooks/**)"));
+        assert!(perm_deny.contains(&"Edit(//tmp/main-repo/.git/config)"));
+        assert!(perm_deny.contains(&"Write(//tmp/main-repo/.git/config)"));
+        assert!(perm_deny.contains(&"WebFetch"));
+        assert!(
+            !perm_deny.iter().any(|r| {
+                r.starts_with("Read(/Users/")
+                    || r.starts_with("Edit(/tmp/")
+                    || r.starts_with("Write(/tmp/")
+            }),
+            "single-slash absolute paths must never be emitted in permissions.deny: {perm_deny:?}"
+        );
+
+        let deny_write: Vec<&str> = parsed["sandbox"]["filesystem"]["denyWrite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(deny_write.contains(&"/tmp/wt-lane/.git/hooks"));
+        assert!(deny_write.contains(&"/tmp/wt-lane/.git/config"));
+        assert!(deny_write.contains(&"/tmp/main-repo/.git/hooks"));
+        assert!(deny_write.contains(&"/tmp/main-repo/.git/config"));
+
+        let deny_read: Vec<&str> = parsed["sandbox"]["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(deny_read.contains(&"/Users/alice/.ssh"));
+        assert!(!deny_read.iter().any(|p| p.contains("Keychain")));
+
+        let domains: Vec<&str> = parsed["sandbox"]["network"]["allowedDomains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(domains, vec!["api.anthropic.com", "crates.io"]);
+    }
+
+    #[test]
+    fn bypass_mode_and_raw_bypass_flags_are_refused() {
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let err = resolve_contained_strategy(
+            Some("claude"),
+            Some("bypass"),
+            Path::new("/tmp/repo"),
+            None,
+            &policy,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("bypass"));
+
+        for flag_list in [
+            vec!["--dangerously-bypass-approvals-and-sandbox".to_owned()],
+            vec!["--dangerously-skip-permissions".to_owned()],
+            vec![
+                "--permission-mode".to_owned(),
+                "bypassPermissions".to_owned(),
+            ],
+            vec!["--permission-mode=bypassPermissions".to_owned()],
+            vec!["--sandbox".to_owned(), "danger-full-access".to_owned()],
+            vec!["--sandbox=danger-full-access".to_owned()],
+            vec![
+                "-c".to_owned(),
+                "sandbox_mode=danger-full-access".to_owned(),
+            ],
+            vec![
+                "--config".to_owned(),
+                "sandbox_mode=\"danger-full-access\"".to_owned(),
+            ],
+            vec!["--config=sandbox_mode=danger-full-access".to_owned()],
+            vec!["--yolo".to_owned()],
+        ] {
+            assert!(
+                reject_bypass_args(&flag_list).is_err(),
+                "expected refusal for {flag_list:?}"
+            );
+        }
+        assert!(reject_bypass_args(&["--permission-mode".into(), "acceptEdits".into()]).is_ok());
+    }
+}

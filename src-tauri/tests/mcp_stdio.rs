@@ -706,13 +706,35 @@ struct Session {
 
 impl Session {
     fn open() -> Self {
+        Self::open_with(|_, _| {})
+    }
+
+    /// [`Session::open`] with the `awake` tool family switched on by a
+    /// `tools.json` under the session's own HOME, so `waylode_awake_session`,
+    /// which starts off and is refused before its arguments are read, reaches
+    /// argument validation like every other tool. That HOME holds no running
+    /// app, so a call inside the bounds is answered "not running", never acted
+    /// on.
+    fn open_with_awake_family_on() -> Self {
+        Self::open_with(|home, command| {
+            let tools_json = home.join("tools.json");
+            std::fs::write(&tools_json, r#"{"version":1,"mcp":{"awake":true}}"#)
+                .expect("write tools.json");
+            command.env(waylode_lib::tool_config::TOOL_CONFIG_ENV, tools_json);
+        })
+    }
+
+    fn open_with(configure: impl FnOnce(&std::path::Path, &mut Command)) -> Self {
         let home = tempfile::tempdir().expect("home");
-        let mut child = Command::new(mcp_bin())
+        let mut command = Command::new(mcp_bin());
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .env("HOME", home.path())
-            .env("GITPULSE_LOG_DIR", home.path())
+            .env("GITPULSE_LOG_DIR", home.path());
+        configure(home.path(), &mut command);
+        let mut child = command
             .spawn_locked()
             .unwrap_or_else(|e| panic!("spawn {}: {e}", mcp_bin()));
         let stdin = child.stdin.take();
@@ -1017,10 +1039,11 @@ fn a_refusal_with_a_hundred_thousand_violations_still_gets_an_answer() {
 }
 
 /// Every integer argument of every advertised tool, at its edges, as written
-/// by a client: an integer literal and a whole float.
+/// by a client: an integer literal and a whole float. The off-by-default
+/// `awake` family is switched on so its tool's bounds are probed too.
 #[test]
 fn every_integer_argument_is_held_to_its_advertised_bounds_on_the_wire() {
-    let mut session = Session::open();
+    let mut session = Session::open_with_awake_family_on();
     let tools = advertised_tools(&mut session);
     let mut id = 1000u64;
     let mut checked = 0;

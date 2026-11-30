@@ -6,6 +6,10 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MaviAttachmentDraft, MaviAttachmentInput, MaviEntry, MaviSummary } from "./types";
+import { MAX_SHARED_CONTEXTS as MAX_SHARES } from "./sharedContext";
+
+/** Mirrors `MAX_MAVI_PANES`; the store module is imported fresh per test, so the constant is restated. */
+const MAX_PANES = 4;
 
 type Handler<T> = (value: T) => void;
 
@@ -637,5 +641,237 @@ describe("maviStore", () => {
     expect(buildClientTranscript(tl)).toBe(
       "User: [attached: clip.png]\nUser: Check this [attached: a.ts, docs]",
     );
+  });
+});
+
+describe("maviStore panes and shared context", () => {
+  const local = { kind: "local" as const, repoPath: "/repo" };
+
+  it("splits into side-by-side panes, keeps a thread in at most one, and caps the count", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    expect(store.panes).toHaveLength(1);
+    expect(store.openKey).toBe(b);
+
+    const second = await store.split(a);
+    expect(store.panes.map((p) => p.key)).toEqual([b, a]);
+    expect(store.focusedPaneId).toBe(second);
+    expect(store.openKey).toBe(a);
+
+    // Opening a thread another pane shows focuses that pane instead of duplicating it.
+    await store.open(b);
+    expect(store.panes.map((p) => p.key)).toEqual([b, a]);
+    expect(store.focusedPaneId).toBe(store.panes[0]!.id);
+    expect(await store.split(a)).toBe(second);
+    expect(store.panes).toHaveLength(2);
+
+    expect(await store.split(null)).not.toBeNull();
+    expect(await store.split(null)).not.toBeNull();
+    expect(store.panes).toHaveLength(MAX_PANES);
+    expect(await store.split(null)).toBeNull();
+    expect(store.panes).toHaveLength(MAX_PANES);
+  });
+
+  it("closes a pane without ending its agent, moving focus to a neighbour, and empties the last instead", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    const right = await store.split(null);
+    store.closePane(right!);
+    expect(store.panes).toHaveLength(1);
+    expect(store.openKey).toBe(a);
+    expect(store.record(a)!.sessionId).toBe("s1");
+
+    store.closePane(store.panes[0]!.id);
+    expect(store.panes).toHaveLength(1);
+    expect(store.openKey).toBeNull();
+    expect(store.record(a)).toBeDefined();
+  });
+
+  it("empties every pane showing a forgotten thread", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    await store.split(null);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    expect(store.panes.map((p) => p.key)).toEqual([a, b]);
+    store.forget(a);
+    expect(store.panes.map((p) => p.key)).toEqual([null, b]);
+  });
+
+  it("opens a new thread in the pane it was started from, even when focus moves while the agent starts", async () => {
+    const store = await freshStore();
+    const left = store.panes[0]!.id;
+    const right = await store.split(null);
+    store.focusPane(left);
+    const started = store.create({ target: local, mode: "ask", firstMessage: "from the left" });
+    store.focusPane(right!);
+    const key = await started;
+    expect(store.panes.find((p) => p.id === left)!.key).toBe(key);
+    expect(store.panes.find((p) => p.id === right)!.key).toBeNull();
+  });
+
+  it("counts a thread in any pane as seen while the view is on screen", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    await store.split(null);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    store.setViewing(true);
+    expect(store.openKey).toBe(b);
+    expect(store.isShown(a)).toBe(true);
+    expect(store.isShown(b)).toBe(true);
+    store.setViewing(false);
+    expect(store.isShown(a)).toBe(false);
+
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const before = store.record(a)!.seenAt;
+    vi.setSystemTime(before + 5_000);
+    store.setViewing(true);
+    expect(store.record(a)!.seenAt).toBeGreaterThan(before);
+    vi.useRealTimers();
+  });
+
+  it("keeps the pane layout across a restart and replays the restored threads", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const record = (key: string, sessionId: string) => ({
+      key,
+      sessionId,
+      title: key,
+      target: { kind: "local", root: "/r" },
+      mode: "ask",
+      model: null,
+      conversationId: null,
+      createdAt: 1,
+      lastActivityAt: 1,
+      seenAt: 1,
+      movedToTerminalAt: null,
+    });
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([record("a", "mavi-1"), record("b", "mavi-2")]));
+    host.live = [summary("mavi-1", { target: { kind: "local", root: "/r" } }), summary("mavi-2", { target: { kind: "local", root: "/r" } })];
+    host.replays.set("mavi-1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "left", turn: 1 }) }] });
+    host.replays.set("mavi-2", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "right", turn: 1 }) }] });
+
+    let store = await freshStore();
+    await store.open("a");
+    await store.split("b");
+    expect(store.panes.map((p) => p.key)).toEqual(["a", "b"]);
+
+    store = await freshStore();
+    expect(store.panes.map((p) => p.key)).toEqual(["a", "b"]);
+    expect(store.openKey).toBe("b");
+    // Both restored panes replay, not only the focused one: live lines reach only loaded timelines.
+    await vi.waitFor(() => expect(store.timelines.a?.items.some((i) => i.kind === "user")).toBe(true));
+    await vi.waitFor(() => expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
+  });
+
+  it("restores a forgotten or duplicated thread in the layout as an empty pane", async () => {
+    storage.setItem("gitpulse.mavi.panes", JSON.stringify({ keys: ["gone", "gone", 7], focused: 9 }));
+    const store = await freshStore();
+    expect(store.panes.map((p) => p.key)).toEqual([null, null, null]);
+    expect(store.focusedPaneId).toBe(store.panes[0]!.id);
+  });
+
+  it("shares one thread's conversation into another's next message, and drops it once delivered", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "Map the parser" });
+    host.entries!("s1", [{ seq: 1, line: line({ type: "mavi_user", text: "Map the parser", turn: 1 }) }]);
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+
+    expect(await store.shareContext(b, b)).toEqual({ ok: false, reason: "A thread cannot share context with itself." });
+    expect((await store.shareContext(a, b, "summary")).ok).toBe(false);
+
+    const shared = await store.shareContext(a, b);
+    expect(shared.ok).toBe(true);
+    expect(store.sharedContext[b]).toHaveLength(1);
+    expect(store.sharedContext[b]![0]).toMatchObject({ fromKey: a, fromTitle: "Map the parser", kind: "transcript" });
+    // A second share from the same thread replaces the first.
+    await store.shareContext(a, b);
+    expect(store.sharedContext[b]).toHaveLength(1);
+
+    // Refused: the share stays for the next try.
+    host.sendError = new Error("The agent has ended.");
+    await expect(store.send(b, "Use what the other thread found")).rejects.toThrow("ended");
+    expect(store.sharedContext[b]).toHaveLength(1);
+
+    host.sendError = null;
+    await store.send(b, "Use what the other thread found");
+    const sent = host.sent.at(-1)!;
+    expect(sent.id).toBe("s2");
+    expect(sent.text).toBe(
+      '<shared-context from="Map the parser" kind="transcript">\nUser: Map the parser\n</shared-context>\n\nUse what the other thread found',
+    );
+    expect(store.sharedContext[b]).toBeUndefined();
+  });
+
+  it("holds a share while the message waits in the queue, and sends it with the flushed turn", async () => {
+    const store = await freshStore();
+    const a = await store.create({ target: local, mode: "ask", firstMessage: "a" });
+    store.record(a)!.workSummary = { text: "Parser mapped; tokenizer is the hot spot.", model: "m", engine: "claude", createdAt: 1 };
+    const b = await store.create({ target: { kind: "ssh", host: "gpu", dir: "~/b" }, mode: "ask", firstMessage: "b" });
+    const shared = await store.shareContext(a, b);
+    expect(shared.ok && shared.context.kind).toBe("summary");
+
+    host.status!(summary("s2", { phase: "working" }));
+    await store.send(b, "Go on");
+    expect(store.queues[b]).toEqual(["Go on"]);
+    expect(store.sharedContext[b]).toHaveLength(1);
+
+    host.status!(summary("s2", { phase: "idle", last_activity_ms: 50 }));
+    await vi.waitFor(() => expect(host.sent.at(-1)!.text).toContain("Go on"));
+    expect(host.sent.at(-1)!.text).toBe(
+      '<shared-context from="a" kind="summary">\nParser mapped; tokenizer is the hot spot.\n</shared-context>\n\nGo on',
+    );
+    expect(store.sharedContext[b]).toBeUndefined();
+  });
+
+  it("refuses a share past the limit and drops a forgotten thread's shares", async () => {
+    const store = await freshStore();
+    const target = await store.create({ target: local, mode: "ask", firstMessage: "target" });
+    const sources: string[] = [];
+    for (let i = 0; i < MAX_SHARES + 1; i++) {
+      const key = await store.create({ target: { kind: "ssh", host: `h${i}`, dir: "~" }, mode: "ask", firstMessage: `s${i}` });
+      store.record(key)!.workSummary = { text: `summary ${i}`, model: "m", engine: "claude", createdAt: 1 };
+      sources.push(key);
+    }
+    for (const key of sources.slice(0, MAX_SHARES)) expect((await store.shareContext(key, target)).ok).toBe(true);
+    const over = await store.shareContext(sources[MAX_SHARES]!, target);
+    expect(over.ok).toBe(false);
+    store.removeSharedContext(target, store.sharedContext[target]![0]!.id);
+    expect(store.sharedContext[target]).toHaveLength(MAX_SHARES - 1);
+    store.forget(target);
+    expect(store.sharedContext[target]).toBeUndefined();
+  });
+
+  it("refuses a share that would push the message past what the host accepts", async () => {
+    const store = await freshStore();
+    const target = await store.create({ target: local, mode: "ask", firstMessage: "target" });
+    // Three-byte characters: each share is clipped at 24k characters, ~72 KiB on the wire.
+    const wide = "漢".repeat(30_000);
+    const keys: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const key = await store.create({ target: { kind: "ssh", host: `w${i}`, dir: "~" }, mode: "ask", firstMessage: `w${i}` });
+      store.record(key)!.workSummary = { text: wide, model: "m", engine: "claude", createdAt: 1 };
+      keys.push(key);
+    }
+    expect((await store.shareContext(keys[0]!, target)).ok).toBe(true);
+    expect((await store.shareContext(keys[1]!, target)).ok).toBe(true);
+    const third = await store.shareContext(keys[2]!, target);
+    expect(third.ok).toBe(false);
+    expect(store.sharedContext[target]).toHaveLength(2);
+  });
+
+  it("names shared context in a transcript instead of nesting it", async () => {
+    const { buildClientTranscript } = await import("./store.svelte");
+    const tl = {
+      items: [
+        {
+          kind: "user",
+          id: "u1",
+          turn: 1,
+          text: '<shared-context from="Other" kind="transcript">\nUser: secret plan\n</shared-context>\n\nCarry on',
+          at: null,
+        },
+      ],
+    } as unknown as Parameters<typeof buildClientTranscript>[0];
+    expect(buildClientTranscript(tl)).toBe("User: [shared context from “Other”] Carry on");
   });
 });

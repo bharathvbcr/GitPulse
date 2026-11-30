@@ -26,6 +26,7 @@
     dockRowSecondary,
     filterDockAgents,
     filterDockAgentsByStatus,
+    gatePostureBadge,
     groupDockAgentsByRepo,
     isDockAgentRunning,
     sortDockTriageRows,
@@ -305,6 +306,12 @@
           <span class="truncate font-medium text-textPrimary">{row.title}</span>
           {#if row.childAlias}
             <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+          {/if}
+          {#if gatePostureBadge(row.launcher)}
+            {@const gate = gatePostureBadge(row.launcher)}
+            {#if gate}
+              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title} data-testid="dock-agent-no-gate">{gate.label}</span>
+            {/if}
           {/if}
           {#if row.active}
             <span class="gp-chip shrink-0" data-tone="accent" data-kind="label" data-testid="dock-agent-active">Active</span>
@@ -612,6 +619,12 @@
                         <span class="truncate font-medium text-textPrimary">{row.title}</span>
                         {#if row.childAlias}
                           <span class="gp-chip shrink-0 font-mono" data-tone="neutral" data-kind="label">{row.childAlias}</span>
+                        {/if}
+                        {#if gatePostureBadge(row.launcher)}
+                          {@const gate = gatePostureBadge(row.launcher)}
+                          {#if gate}
+                            <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title}>{gate.label}</span>
+                          {/if}
                         {/if}
                         {#if row.active}
                           <span class="gp-chip shrink-0" data-tone="accent" data-kind="label">Active</span>

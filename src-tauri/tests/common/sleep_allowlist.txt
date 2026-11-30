@@ -19,7 +19,7 @@
 #
 # Files another lane still holds are covered by a prefix with an exact count.
 # That is temporary: replace each with per-site entries once the owner lands.
-prefix | src/engine/worktree.rs | owned-elsewhere:b1108w2 | 2
+prefix | src/engine/worktree.rs | owned-elsewhere:b1108w2 | 4
 prefix | src/insights/ | owned-elsewhere:b1108w2 | 1
 prefix | src/engine/git_reader.rs | owned-elsewhere:b1108w2 | 2
 prefix | src/watcher/mod.rs | owned-elsewhere:ft-ade6e999 | 2

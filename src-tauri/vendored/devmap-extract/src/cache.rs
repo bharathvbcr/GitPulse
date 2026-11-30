@@ -883,7 +883,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// including unmodified local factory spreads. A v101 cache row would keep
 /// stale `Partial` outcomes, missing factory methods, and unstripped Rust
 /// line-continuation literals.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "102";
+/// v103 reflects `PathPolicy` discovery changes (tracked directory names such
+/// as `src/build/x.rs` and arbitrary tracked root dot-directories like
+/// `.github/scripts/` are now admitted while untracked policy-excluded trees
+/// are skipped as `ExcludedByPolicy`, plus Owner Decision A2 relative `gitdir:`
+/// `info/exclude` honouring in the shared walk). A v102 generation/cache
+/// predates the policy/ignore corpus boundary and must be rebuilt.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "103";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

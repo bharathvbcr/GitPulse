@@ -663,6 +663,9 @@ impl ArtifactStamp {
         inputs: &BTreeMap<String, serde_json::Value>,
         outputs: &[(&str, &Path)],
     ) -> bool {
+        if is_inventory_capped(&self.inputs) || is_inventory_capped(inputs) {
+            return false;
+        }
         if self.writer != writer_identity() || &self.inputs != inputs {
             return false;
         }
@@ -692,6 +695,9 @@ impl ArtifactStamp {
         inputs: &BTreeMap<String, serde_json::Value>,
         outputs: &[(&str, &Path)],
     ) -> bool {
+        if is_inventory_capped(&self.inputs) || is_inventory_capped(inputs) {
+            return false;
+        }
         if self.writer != writer_identity() || &self.inputs != inputs {
             return false;
         }
@@ -783,49 +789,60 @@ impl ArtifactCurrency {
             (Some(w), Some(s)) if s >= w => Some(s - w),
             _ => None,
         };
-        let reason = match (written, store_generation) {
-            (_, None) => Some("the store holds no generation to compare against".to_string()),
-            (None, _) => Some("the artifact stamp records no generation".to_string()),
-            (Some(written), Some(store)) if written != store => {
-                let delta_clause = if store > written {
-                    format!(" ({} generation(s) behind)", store - written)
-                } else {
-                    String::new()
-                };
-                let lagging_roles: Vec<&str> = output_generations
-                    .iter()
-                    .filter(|(_, gen)| **gen != store)
-                    .map(|(role, _)| role.as_str())
-                    .collect();
-                let current_roles: Vec<&str> = output_generations
-                    .iter()
-                    .filter(|(role, gen)| {
-                        **gen == store && outputs.get(role.as_str()) == Some(&true)
-                    })
-                    .map(|(role, _)| role.as_str())
-                    .collect();
-                if !lagging_roles.is_empty() && !current_roles.is_empty() {
-                    Some(format!(
-                        "{} was written from generation {written} and the store is at \
-                         {store}{delta_clause}; {} is current at generation {store} and \
-                         queries use devmap.sqlite directly — run `devmap build --manifest` to \
-                         rewrite all artifacts",
-                        lagging_roles.join(", "),
-                        current_roles.join(", "),
-                    ))
-                } else {
-                    Some(format!(
-                        "the artifacts were written from generation {written} and the store is at \
-                         {store}{delta_clause}; queries use devmap.sqlite directly — run \
-                         `devmap build --repo-map` to refresh repo_map.json only or \
-                         `devmap build --manifest` to rewrite all artifacts"
-                    ))
+        let capped_from = stamp
+            .inputs
+            .get("inventory_capped_from")
+            .filter(|value| !value.is_null());
+        let reason = if let Some(capped) = capped_from {
+            Some(format!(
+                "the artifact stamp was built from a capped inventory \
+                 (inventory_capped_from: {capped}); a capped stamp is never fresh"
+            ))
+        } else {
+            match (written, store_generation) {
+                (_, None) => Some("the store holds no generation to compare against".to_string()),
+                (None, _) => Some("the artifact stamp records no generation".to_string()),
+                (Some(written), Some(store)) if written != store => {
+                    let delta_clause = if store > written {
+                        format!(" ({} generation(s) behind)", store - written)
+                    } else {
+                        String::new()
+                    };
+                    let lagging_roles: Vec<&str> = output_generations
+                        .iter()
+                        .filter(|(_, gen)| **gen != store)
+                        .map(|(role, _)| role.as_str())
+                        .collect();
+                    let current_roles: Vec<&str> = output_generations
+                        .iter()
+                        .filter(|(role, gen)| {
+                            **gen == store && outputs.get(role.as_str()) == Some(&true)
+                        })
+                        .map(|(role, _)| role.as_str())
+                        .collect();
+                    if !lagging_roles.is_empty() && !current_roles.is_empty() {
+                        Some(format!(
+                            "{} was written from generation {written} and the store is at \
+                             {store}{delta_clause}; {} is current at generation {store} and \
+                             queries use devmap.sqlite directly — run `devmap build --manifest` to \
+                             rewrite all artifacts",
+                            lagging_roles.join(", "),
+                            current_roles.join(", "),
+                        ))
+                    } else {
+                        Some(format!(
+                            "the artifacts were written from generation {written} and the store is at \
+                             {store}{delta_clause}; queries use devmap.sqlite directly — run \
+                             `devmap build --repo-map` to refresh repo_map.json only or \
+                             `devmap build --manifest` to rewrite all artifacts"
+                        ))
+                    }
                 }
+                _ => outputs
+                    .iter()
+                    .find(|(_, intact)| !**intact)
+                    .map(|(role, _)| format!("{role} no longer stats as it was written")),
             }
-            _ => outputs
-                .iter()
-                .find(|(_, intact)| !**intact)
-                .map(|(role, _)| format!("{role} no longer stats as it was written")),
         };
         Self {
             current: reason.is_none() && !outputs.is_empty(),
@@ -1611,4 +1628,49 @@ mod patch_tests {
 
         fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn capped_inventory_stamp_is_never_current_or_skippable() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-capped-stamp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let repo_map = dir.join("repo_map.json");
+        fs::write(&repo_map, b"{\"ok\":true}").unwrap();
+
+        let mut inputs = BTreeMap::new();
+        inputs.insert("generation_id".to_string(), serde_json::json!(7));
+        inputs.insert("inventory_capped_from".to_string(), serde_json::json!(42));
+
+        let stamp = ArtifactStamp::of(
+            inputs.clone(),
+            Some("head-1".to_string()),
+            &[("repo_map", &repo_map)],
+        )
+        .unwrap();
+
+        assert!(!stamp.still_current(&inputs, &[("repo_map", &repo_map)]));
+        assert!(!stamp.still_current_roles(&inputs, &[("repo_map", &repo_map)]));
+
+        let currency = ArtifactCurrency::of(Some(&stamp), Some(7));
+        assert!(!currency.current, "capped stamp must never report current");
+        let reason = currency.reason.as_deref().unwrap_or("");
+        assert!(
+            reason.contains("inventory_capped_from"),
+            "reason must name inventory_capped_from: {reason}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+fn is_inventory_capped(inputs: &BTreeMap<String, serde_json::Value>) -> bool {
+    inputs
+        .get("inventory_capped_from")
+        .is_some_and(|value| !value.is_null())
 }

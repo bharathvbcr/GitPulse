@@ -197,6 +197,7 @@
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
+  import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { quitRisks } from "./lib/terminal/quitGuard";
   import { maviQuitRisks } from "./lib/mavi/quit";
@@ -212,7 +213,7 @@
   // unsaved-drafts registry, and registers its own quit flush.
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
-  import type { SettingsSectionId } from "./lib/ui/settingsSections";
+  import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -957,6 +958,8 @@
     async function focusAgentRequest(id: string) {
       if (id.startsWith("term:")) {
         const sessionId = id.slice("term:".length);
+        // A Mavi thread asking for the reader is listed by its agent session.
+        if (await showMaviSession(sessionId)) return;
         const record = sessionByNativeId(get(terminalSessions), sessionId);
         if (record) {
           const outcome = await focusTerminalSession(record);
@@ -1165,6 +1168,16 @@
       (err) => diagnostics.warn("boot:ledger-appended", err),
     );
 
+    // The tray, the status popover and a refused quit ask for the Keep Awake
+    // section natively; route them through the one section-opening path so an
+    // already-open modal switches too.
+    const awakeOpenSettingsListenReady = listen<string>("awake-open-settings", (event) => {
+      void openSettingsSection(isSettingsSectionId(event.payload) ? event.payload : "awake");
+    }).then(
+      (unlisten) => track(unlisten),
+      (err) => diagnostics.warn("boot:awake-open-settings", err),
+    );
+
     // Signal main-window readiness only after every boot/event listener is
     // attached so Rust's emit_to("main", ...) replay never drops an event.
     if (isTauri()) {
@@ -1176,6 +1189,7 @@
         devmapListenReady,
         repoGoneListenReady,
         ledgerListenReady,
+        awakeOpenSettingsListenReady,
         tick(),
       ])
         .then(() => {

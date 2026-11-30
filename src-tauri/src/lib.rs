@@ -50,6 +50,7 @@ pub mod idle_trim;
 pub mod ingest;
 pub mod insights;
 pub mod ipc_error;
+pub mod isolation;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
@@ -451,11 +452,20 @@ pub fn run() {
             }
             {
                 use tauri::Manager as _;
+                let awake = desktop::awake::init_and_start(app.handle());
+                app.manage(awake);
+            }
+            {
+                use tauri::Manager as _;
                 harness::steward::install(
                     app.handle(),
                     app.state::<workbench::WorkbenchState>().inner().clone(),
                     app.state::<watcher::WatcherState>().inner().clone(),
                 );
+                // The tab watches, and watches the app keeps on the worktrees
+                // its insights and collision answers read, may vouch that a
+                // worktree is unchanged so its status is not read again.
+                watcher::scan_watch::install(app.state::<watcher::WatcherState>().inner());
             }
             // Off the setup path: making the links runs the hook beside this
             // executable to ask whether it is a lease wrapper, bounded at two
@@ -817,6 +827,7 @@ pub fn run() {
             cmd_terminal_backend,
             cmd_terminal_context,
             cmd_terminal_listening_ports,
+            cmd_terminal_local_hostnames,
             cmd_terminal_sessions,
             cmd_terminal_transcript,
             cmd_terminal_attach,
@@ -962,6 +973,25 @@ pub fn run() {
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            cmd_isolation_probe_backends,
+            cmd_isolation_audit_devcontainer,
+            cmd_isolation_get_policy,
+            cmd_isolation_set_policy,
+            cmd_isolation_enforce_floor,
+            cmd_isolation_reconcile_lanes,
+            cmd_isolation_egress_log,
+            desktop::awake::commands::cmd_awake_status,
+            desktop::awake::commands::cmd_awake_start,
+            desktop::awake::commands::cmd_awake_extend,
+            desktop::awake::commands::cmd_awake_end,
+            desktop::awake::commands::cmd_awake_settings_get,
+            desktop::awake::commands::cmd_awake_settings_save,
+            desktop::awake::commands::cmd_awake_setup_commands,
+            desktop::awake::commands::cmd_awake_relaunch_browser,
+            desktop::awake::commands::cmd_awake_dismiss_audio_device,
+            desktop::awake::commands::cmd_awake_hotspot_secret_save,
+            desktop::awake::commands::cmd_awake_hotspot_secret_delete,
+            desktop::awake::commands::cmd_awake_running_apps,
         ])
         .build(context())
         .expect("error while building Waylode")

@@ -186,6 +186,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "kept on purpose: tests spawn git, cargo and the fixture tools through it",
     ),
     (
+        "USER",
+        "a login name, not a state location: Keep Awake's sudoers setup reads it only when getpwuid(geteuid()) gives no valid name, and validates it",
+    ),
+    (
         "CI",
         "read-only runner marker, selects strictness; carries no state location",
     ),

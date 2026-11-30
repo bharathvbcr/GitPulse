@@ -8,10 +8,212 @@
 //! (observe-and-advise; the PSI level mapping has not been checked on a real
 //! Linux host). Everything else reports every reading as unsupported.
 
-use super::sensor::{CpuUsage, Reading, Why};
+use super::sensor::{CpuUsage, Power, Reading, Why};
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Normalizes `AppleSmartBattery` `InstantAmperage`, which macOS IOKit sometimes
+/// exposes as an unsigned 32-bit two's-complement integer inside a 64-bit `CFNumber`
+/// when discharging (values in `(i32::MAX as i64)..=(u32::MAX as i64)`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn normalize_amperage_ma(raw: i64) -> i64 {
+    if raw > i64::from(i32::MAX) && raw <= i64::from(u32::MAX) {
+        i64::from((raw as u32) as i32)
+    } else {
+        raw
+    }
+}
+
+/// Extracted fields from an IOKit `IOPSCopyPowerSourcesList` description or
+/// `AppleSmartBattery` registry entry, separated for pure unit testing.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PowerSourceDesc {
+    pub ps_type: Option<String>,
+    pub transport_type: Option<String>,
+    pub is_present: Option<bool>,
+    pub is_charging: Option<bool>,
+    pub power_source_state: Option<String>,
+    pub current_capacity: Option<i64>,
+    pub max_capacity: Option<i64>,
+    pub external_connected: Option<bool>,
+    pub instant_amperage_raw: Option<i64>,
+    pub voltage_mv: Option<i64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct BatteryReadings {
+    pub power: Reading<Power>,
+    pub battery_pct: Reading<u8>,
+    pub battery_charging: Reading<bool>,
+    pub battery_present: Reading<bool>,
+    pub instant_watts: Reading<f64>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn pct_from_capacity(current: Option<i64>, max: Option<i64>) -> Reading<u8> {
+    match (current, max) {
+        (Some(cur), Some(max)) if cur >= 0 && max > 0 => {
+            let pct = ((cur as f64) * 100.0 / (max as f64))
+                .round()
+                .clamp(0.0, 100.0) as u8;
+            Reading::Value(pct)
+        }
+        (Some(cur), None) if (0..=100).contains(&cur) => Reading::Value(cur as u8),
+        _ => Reading::Unavailable(Why::Unreadable),
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn watts_from_smart_battery(desc: &PowerSourceDesc) -> Reading<f64> {
+    match (desc.instant_amperage_raw, desc.voltage_mv) {
+        (Some(raw_amp), Some(mv)) if mv > 0 => {
+            let ma = normalize_amperage_ma(raw_amp);
+            let watts = (ma as f64) * (mv as f64) / 1_000_000.0;
+            if watts.is_finite() {
+                Reading::Value(round2(watts))
+            } else {
+                Reading::Unavailable(Why::Failed)
+            }
+        }
+        _ => Reading::Unavailable(Why::Unsupported),
+    }
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_internal_battery(desc: &PowerSourceDesc) -> bool {
+    if desc.ps_type.as_deref() == Some("InternalBattery") {
+        return true;
+    }
+    desc.transport_type.as_deref() == Some("Internal")
+        && desc.ps_type.as_deref() != Some("UPS")
+        && desc.ps_type.as_deref() != Some("Accessory Source")
+}
+
+/// Classifies macOS battery state from `IOPSCopyPowerSourcesList` entries and
+/// optional `AppleSmartBattery` registry properties.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn classify_battery_sources(
+    iops_available: bool,
+    iops_sources: &[PowerSourceDesc],
+    smart_battery: Option<&PowerSourceDesc>,
+) -> BatteryReadings {
+    let internal = iops_sources.iter().find(|s| is_internal_battery(s));
+    let watts = smart_battery
+        .map(watts_from_smart_battery)
+        .unwrap_or(Reading::Unavailable(Why::Unsupported));
+
+    if let Some(src) = internal {
+        let present = src.is_present.unwrap_or(true);
+        if !present {
+            return BatteryReadings {
+                power: src
+                    .power_source_state
+                    .as_deref()
+                    .and_then(|s| match s {
+                        "AC Power" => Some(Power::Ac),
+                        "Battery Power" => Some(Power::Battery),
+                        _ => None,
+                    })
+                    .map_or(Reading::Unavailable(Why::Unsupported), Reading::Value),
+                battery_pct: Reading::Unavailable(Why::Unsupported),
+                battery_charging: Reading::Value(false),
+                battery_present: Reading::Value(false),
+                instant_watts: Reading::Unavailable(Why::Unsupported),
+            };
+        }
+        let power = src
+            .power_source_state
+            .as_deref()
+            .and_then(|s| match s {
+                "AC Power" => Some(Power::Ac),
+                "Battery Power" => Some(Power::Battery),
+                _ => None,
+            })
+            .or_else(|| {
+                smart_battery.and_then(|sb| {
+                    sb.external_connected
+                        .map(|ext| if ext { Power::Ac } else { Power::Battery })
+                })
+            })
+            .map_or(Reading::Unavailable(Why::Unreadable), Reading::Value);
+        let pct = match pct_from_capacity(src.current_capacity, src.max_capacity) {
+            Reading::Value(p) => Reading::Value(p),
+            Reading::Unavailable(_) => smart_battery
+                .map(|sb| pct_from_capacity(sb.current_capacity, sb.max_capacity))
+                .unwrap_or(Reading::Unavailable(Why::Unreadable)),
+        };
+        let charging = src
+            .is_charging
+            .or_else(|| smart_battery.and_then(|sb| sb.is_charging))
+            .map_or(Reading::Unavailable(Why::Unreadable), Reading::Value);
+        let watts = match watts {
+            Reading::Value(w) => Reading::Value(w),
+            Reading::Unavailable(_) => watts_from_smart_battery(src),
+        };
+        return BatteryReadings {
+            power,
+            battery_pct: pct,
+            battery_charging: charging,
+            battery_present: Reading::Value(true),
+            instant_watts: watts,
+        };
+    }
+
+    if let Some(sb) = smart_battery {
+        let present = sb.is_present.unwrap_or(true);
+        if !present {
+            return BatteryReadings {
+                power: sb
+                    .external_connected
+                    .map(|ext| if ext { Power::Ac } else { Power::Battery })
+                    .map_or(Reading::Unavailable(Why::Unsupported), Reading::Value),
+                battery_pct: Reading::Unavailable(Why::Unsupported),
+                battery_charging: Reading::Value(false),
+                battery_present: Reading::Value(false),
+                instant_watts: Reading::Unavailable(Why::Unsupported),
+            };
+        }
+        let power = sb
+            .external_connected
+            .map(|ext| if ext { Power::Ac } else { Power::Battery })
+            .map_or(Reading::Unavailable(Why::Unreadable), Reading::Value);
+        return BatteryReadings {
+            power,
+            battery_pct: pct_from_capacity(sb.current_capacity, sb.max_capacity),
+            battery_charging: sb
+                .is_charging
+                .map_or(Reading::Unavailable(Why::Unreadable), Reading::Value),
+            battery_present: Reading::Value(true),
+            instant_watts: watts,
+        };
+    }
+
+    if iops_available {
+        // IOPS responded cleanly with no internal battery (e.g. Mac Studio / Mac mini).
+        BatteryReadings {
+            power: Reading::Value(Power::Ac),
+            battery_pct: Reading::Unavailable(Why::Unsupported),
+            battery_charging: Reading::Unavailable(Why::Unsupported),
+            battery_present: Reading::Value(false),
+            instant_watts: Reading::Unavailable(Why::Unsupported),
+        }
+    } else {
+        BatteryReadings {
+            power: Reading::Unavailable(Why::Failed),
+            battery_pct: Reading::Unavailable(Why::Failed),
+            battery_charging: Reading::Unavailable(Why::Failed),
+            battery_present: Reading::Unavailable(Why::Failed),
+            instant_watts: Reading::Unavailable(Why::Failed),
+        }
+    }
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -193,6 +395,8 @@ fn hash_boot_id(text: &str) -> u64 {
     hash.max(1)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) use imp::boot_session_uuid;
 pub(super) use imp::{boot_id, shared_monotonic_ns, thread_cpu_ns, Activity, HostProbe};
 
 /// Puts the calling thread in the user-initiated QoS class (macOS), so the
@@ -209,7 +413,8 @@ mod imp {
         MemorySample, Power, Reading, Thermal, Why,
     };
     use super::{
-        cpu_usage_from_deltas, is_soc_die_temp_sensor, round1, select_gpu_sample, GpuEntryReading,
+        classify_battery_sources, cpu_usage_from_deltas, is_soc_die_temp_sensor, round1,
+        select_gpu_sample, BatteryReadings, GpuEntryReading, PowerSourceDesc,
     };
     use std::ffi::{CStr, CString};
     use std::sync::OnceLock;
@@ -287,6 +492,12 @@ mod imp {
         *ID.get_or_init(|| {
             sysctl_string(c"kern.bootsessionuuid").map_or(0, |id| super::hash_boot_id(&id))
         })
+    }
+
+    /// This boot's identity (`kern.bootsessionuuid`) as text, read in-process:
+    /// no child to spawn, so no gate, deadline or load deferral can fail it.
+    pub(crate) fn boot_session_uuid() -> Option<String> {
+        sysctl_string(c"kern.bootsessionuuid").filter(|id| !id.is_empty())
     }
 
     pub(super) fn set_user_initiated_qos() -> Result<(), String> {
@@ -395,6 +606,9 @@ mod imp {
         /// `kIOPSTimeRemainingUnlimited` (-2.0) on external power,
         /// `kIOPSTimeRemainingUnknown` (-1.0) or seconds left on battery.
         fn IOPSGetTimeRemainingEstimate() -> f64;
+        fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+        fn IOPSCopyPowerSourcesList(blob: CFTypeRef) -> CFTypeRef;
+        fn IOPSGetPowerSourceDescription(blob: CFTypeRef, ps: CFTypeRef) -> CFTypeRef;
         fn IOServiceMatching(name: *const libc::c_char) -> *mut libc::c_void;
         fn IOServiceGetMatchingServices(
             main_port: libc::mach_port_t,
@@ -408,6 +622,12 @@ mod imp {
             allocator: *const libc::c_void,
             options: u32,
         ) -> *const libc::c_void;
+        fn IORegistryEntryCreateCFProperties(
+            entry: u32,
+            properties: *mut CFTypeRef,
+            allocator: CFTypeRef,
+            options: u32,
+        ) -> libc::kern_return_t;
         fn IOObjectRelease(object: u32) -> libc::kern_return_t;
     }
 
@@ -467,6 +687,8 @@ mod imp {
         fn CFArrayGetTypeID() -> CFTypeID;
         fn CFArrayGetCount(the_array: CFTypeRef) -> CFIndex;
         fn CFArrayGetValueAtIndex(the_array: CFTypeRef, idx: CFIndex) -> CFTypeRef;
+        fn CFBooleanGetTypeID() -> CFTypeID;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> bool;
     }
 
     struct OwnedCf(CFTypeRef);
@@ -564,6 +786,48 @@ mod imp {
         }
         let text = CStr::from_bytes_until_nul(&buf).ok()?;
         Some(text.to_string_lossy().into_owned())
+    }
+
+    fn cf_dict_bool(dict: CFTypeRef, key: &str) -> Option<bool> {
+        let cf_key = cf_str(key);
+        if cf_key.0.is_null() {
+            return None;
+        }
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFBooleanGetTypeID() } {
+            return None;
+        }
+        // SAFETY: `val` is a verified CFBooleanRef.
+        Some(unsafe { CFBooleanGetValue(val) })
+    }
+
+    fn cf_dict_i64(dict: CFTypeRef, key: &str) -> Option<i64> {
+        let cf_key = cf_str(key);
+        if cf_key.0.is_null() {
+            return None;
+        }
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        if val.is_null() || unsafe { CFGetTypeID(val) != CFNumberGetTypeID() } {
+            return None;
+        }
+        let mut out = 0i64;
+        // SAFETY: `val` is a verified CFNumberRef and `out` is a valid i64 slot.
+        if unsafe { CFNumberGetValue(val, K_CF_NUMBER_SINT64_TYPE, (&raw mut out).cast()) } == 0 {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn cf_dict_string(dict: CFTypeRef, key: &str) -> Option<String> {
+        let cf_key = cf_str(key);
+        if cf_key.0.is_null() {
+            return None;
+        }
+        // SAFETY: `dict` is a verified CFDictionaryRef and `cf_key.0` is a CFStringRef.
+        let val = unsafe { CFDictionaryGetValue(dict, cf_key.0) };
+        cf_string_to_rust(val)
     }
 
     fn gpu() -> Reading<GpuSample> {
@@ -754,6 +1018,103 @@ mod imp {
         }
     }
 
+    fn read_iops_power_sources() -> (bool, Vec<PowerSourceDesc>) {
+        // SAFETY: `IOPSCopyPowerSourcesInfo` returns a +1 CFTypeRef or NULL.
+        let blob = OwnedCf(unsafe { IOPSCopyPowerSourcesInfo() });
+        if blob.0.is_null() {
+            return (false, Vec::new());
+        }
+        // SAFETY: `blob.0` is a valid IOPS info blob; returns +1 CFArrayRef or NULL.
+        let list = OwnedCf(unsafe { IOPSCopyPowerSourcesList(blob.0) });
+        if list.0.is_null() || unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } {
+            return (false, Vec::new());
+        }
+        let count = unsafe { CFArrayGetCount(list.0) };
+        let mut out = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for i in 0..count {
+            let ps = unsafe { CFArrayGetValueAtIndex(list.0, i) };
+            if ps.is_null() {
+                continue;
+            }
+            // SAFETY: `IOPSGetPowerSourceDescription` follows the Get rule (unowned,
+            // borrowed for the lifetime of `blob.0`).
+            let desc = unsafe { IOPSGetPowerSourceDescription(blob.0, ps) };
+            if desc.is_null() || unsafe { CFGetTypeID(desc) != CFDictionaryGetTypeID() } {
+                continue;
+            }
+            out.push(PowerSourceDesc {
+                ps_type: cf_dict_string(desc, "Type"),
+                transport_type: cf_dict_string(desc, "Transport Type"),
+                is_present: cf_dict_bool(desc, "Is Present"),
+                is_charging: cf_dict_bool(desc, "Is Charging"),
+                power_source_state: cf_dict_string(desc, "Power Source State"),
+                current_capacity: cf_dict_i64(desc, "Current Capacity"),
+                max_capacity: cf_dict_i64(desc, "Max Capacity"),
+                external_connected: None,
+                instant_amperage_raw: cf_dict_i64(desc, "Current"),
+                voltage_mv: cf_dict_i64(desc, "Voltage"),
+            });
+        }
+        (true, out)
+    }
+
+    fn read_smart_battery() -> Option<PowerSourceDesc> {
+        // SAFETY: returns a +1 CFMutableDictionaryRef consumed by IOServiceGetMatchingServices.
+        let matching = unsafe { IOServiceMatching(c"AppleSmartBattery".as_ptr()) };
+        if matching.is_null() {
+            return None;
+        }
+        let mut raw_iter: u32 = 0;
+        // SAFETY: consumes one retain on `matching`.
+        let kr = unsafe { IOServiceGetMatchingServices(0, matching.cast(), &mut raw_iter) };
+        if kr != libc::KERN_SUCCESS {
+            return None;
+        }
+        let iter = OwnedIo(raw_iter);
+        // SAFETY: `iter.0` is a live `io_iterator_t`.
+        let raw_entry = unsafe { IOIteratorNext(iter.0) };
+        if raw_entry == 0 {
+            return None;
+        }
+        let entry = OwnedIo(raw_entry);
+        let mut props_ptr: CFTypeRef = std::ptr::null();
+        // SAFETY: `entry.0` is a live registry entry; `props_ptr` receives a +1 CFDictionaryRef.
+        let kr = unsafe {
+            IORegistryEntryCreateCFProperties(entry.0, &mut props_ptr, std::ptr::null(), 0)
+        };
+        let props = OwnedCf(props_ptr);
+        if kr != libc::KERN_SUCCESS
+            || props.0.is_null()
+            || unsafe { CFGetTypeID(props.0) != CFDictionaryGetTypeID() }
+        {
+            return None;
+        }
+        let dict = props.0;
+        Some(PowerSourceDesc {
+            ps_type: Some("InternalBattery".to_string()),
+            transport_type: Some("Internal".to_string()),
+            is_present: cf_dict_bool(dict, "BatteryInstalled"),
+            is_charging: cf_dict_bool(dict, "IsCharging"),
+            power_source_state: None,
+            current_capacity: cf_dict_i64(dict, "CurrentCapacity"),
+            max_capacity: cf_dict_i64(dict, "MaxCapacity"),
+            external_connected: cf_dict_bool(dict, "ExternalConnected"),
+            instant_amperage_raw: cf_dict_i64(dict, "InstantAmperage")
+                .or_else(|| cf_dict_i64(dict, "Amperage")),
+            voltage_mv: cf_dict_i64(dict, "Voltage"),
+        })
+    }
+
+    fn battery() -> BatteryReadings {
+        let (iops_ok, iops_sources) = read_iops_power_sources();
+        let smart = read_smart_battery();
+        let mut readings = classify_battery_sources(iops_ok, &iops_sources, smart.as_ref());
+        if matches!(readings.power, Reading::Unavailable(_)) {
+            readings.power = power();
+        }
+        readings
+    }
+
     pub(crate) struct HostProbe {
         /// The host port, asked for once and deallocated in `Drop`: every
         /// `mach_host_self` call hands out another send right.
@@ -824,6 +1185,7 @@ mod imp {
             let (compressed_bytes, memory) = self.vm_memory();
             let (free_disk, total_disk) = self.disk();
             let swap = self.swap();
+            let bat = battery();
             HostSample {
                 pressure: match sysctl_uint(c"kern.memorystatus_vm_pressure_level") {
                     Reading::Value(raw) => u32::try_from(raw)
@@ -844,12 +1206,16 @@ mod imp {
                 max_files: sysctl_uint(c"kern.maxfiles"),
                 free_disk,
                 thermal: thermal(),
-                power: power(),
+                power: bat.power,
                 cpu_usage: self.cpu_usage(),
                 gpu: gpu(),
                 memory,
                 total_disk,
                 thermal_temp_c: self.thermal_temp_c(),
+                battery_pct: bat.battery_pct,
+                battery_charging: bat.battery_charging,
+                battery_present: bat.battery_present,
+                instant_watts: bat.instant_watts,
             }
         }
 
@@ -1314,6 +1680,10 @@ mod imp {
                 thermal_temp_c: super::linux_thermal_temp_in(std::path::Path::new(
                     "/sys/class/thermal",
                 )),
+                battery_pct: Reading::Unavailable(Why::Unsupported),
+                battery_charging: Reading::Unavailable(Why::Unsupported),
+                battery_present: Reading::Unavailable(Why::Unsupported),
+                instant_watts: Reading::Unavailable(Why::Unsupported),
             }
         }
 
@@ -1736,5 +2106,76 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn classify_battery_sources_handles_iops_smart_battery_twos_complement_and_desktop() {
+        assert_eq!(normalize_amperage_ma(-1500), -1500);
+        // 0xFFFF_FA24 == 4_294_965_796 == -1500 mA encoded as unsigned 32-bit in i64
+        assert_eq!(normalize_amperage_ma(4_294_965_796), -1500);
+        assert_eq!(normalize_amperage_ma(2500), 2500);
+
+        // 1) Internal battery discharging with unsigned 32-bit InstantAmperage on SmartBattery,
+        //    plus a Bluetooth accessory source that must be ignored.
+        let accessory = PowerSourceDesc {
+            ps_type: Some("Accessory Source".into()),
+            transport_type: Some("Bluetooth".into()),
+            is_present: Some(true),
+            current_capacity: Some(12),
+            max_capacity: Some(100),
+            ..PowerSourceDesc::default()
+        };
+        let internal = PowerSourceDesc {
+            ps_type: Some("InternalBattery".into()),
+            transport_type: Some("Internal".into()),
+            is_present: Some(true),
+            is_charging: Some(false),
+            power_source_state: Some("Battery Power".into()),
+            current_capacity: Some(67),
+            max_capacity: Some(100),
+            ..PowerSourceDesc::default()
+        };
+        let smart = PowerSourceDesc {
+            external_connected: Some(false),
+            instant_amperage_raw: Some(4_294_965_796), // -1500 mA
+            voltage_mv: Some(12_000),                  // 12.0 V -> -18.0 W
+            ..PowerSourceDesc::default()
+        };
+        let r = classify_battery_sources(true, &[accessory, internal], Some(&smart));
+        assert_eq!(r.power, Reading::Value(Power::Battery));
+        assert_eq!(r.battery_pct, Reading::Value(67));
+        assert_eq!(r.battery_charging, Reading::Value(false));
+        assert_eq!(r.battery_present, Reading::Value(true));
+        assert_eq!(r.instant_watts, Reading::Value(-18.0));
+
+        // 2) AppleSmartBattery-only fallback (when IOPS list returned empty)
+        let smart_only = PowerSourceDesc {
+            is_present: Some(true),
+            is_charging: Some(true),
+            external_connected: Some(true),
+            current_capacity: Some(40),
+            max_capacity: Some(80),
+            instant_amperage_raw: Some(2500),
+            voltage_mv: Some(12_000),
+            ..PowerSourceDesc::default()
+        };
+        let r2 = classify_battery_sources(true, &[], Some(&smart_only));
+        assert_eq!(r2.power, Reading::Value(Power::Ac));
+        assert_eq!(r2.battery_pct, Reading::Value(50));
+        assert_eq!(r2.battery_charging, Reading::Value(true));
+        assert_eq!(r2.battery_present, Reading::Value(true));
+        assert_eq!(r2.instant_watts, Reading::Value(30.0));
+
+        // 3) Desktop Mac (IOPS available, no internal battery, no SmartBattery)
+        let r3 = classify_battery_sources(true, &[], None);
+        assert_eq!(r3.power, Reading::Value(Power::Ac));
+        assert_eq!(r3.battery_present, Reading::Value(false));
+        assert_eq!(r3.battery_pct, Reading::Unavailable(Why::Unsupported));
+
+        // 4) IOPS failed and no SmartBattery
+        let r4 = classify_battery_sources(false, &[], None);
+        assert_eq!(r4.power, Reading::Unavailable(Why::Failed));
+        assert_eq!(r4.battery_pct, Reading::Unavailable(Why::Failed));
+        assert_eq!(r4.battery_present, Reading::Unavailable(Why::Failed));
     }
 }

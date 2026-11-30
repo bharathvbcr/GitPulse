@@ -14,6 +14,18 @@ export function showMaviThread(key: string): Promise<void> {
   return maviStore.open(key);
 }
 
+/**
+ * Opens the thread a native banner was raised for, by the agent session id
+ * the notifier knows it under (`mavi-…`). False when no thread here holds
+ * that session any more.
+ */
+export async function showMaviSession(sessionId: string): Promise<boolean> {
+  const record = maviStore.recordFor(sessionId);
+  if (!record) return false;
+  await showMaviThread(record.key);
+  return true;
+}
+
 /** Opens the new-thread form, with `message` as the start of the first message. */
 export function composeMaviThread(message = "", options: { newWorktree?: boolean } = {}): void {
   interfaceStore.setGlobalSurface("repository");
