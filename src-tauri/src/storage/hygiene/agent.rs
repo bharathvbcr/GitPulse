@@ -1110,13 +1110,34 @@ pub(crate) fn write_owner_marker(target: &Path, marker: &OwnerMarker) -> std::io
     }
     std::fs::create_dir_all(target)?;
     let body = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
-    let staged = target.join(format!("{OWNER_MARKER}.{}.tmp", std::process::id()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&staged)
-        .and_then(|mut file| std::io::Write::write_all(&mut file, &body))
+    // Created exclusively (O_EXCL), so a file or symlink already at the name is
+    // never written through; the next suffix is tried.
+    let mut staged = None;
+    for attempt in 0..8u32 {
+        let path = target.join(format!(
+            "{OWNER_MARKER}.{}.{attempt}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                staged = Some((path, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((staged, mut file)) = staged else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "every temporary name for the owner marker is taken",
+        ));
+    };
+    let written = std::io::Write::write_all(&mut file, &body)
         .and_then(|()| std::fs::rename(&staged, target.join(OWNER_MARKER)));
     if written.is_err() {
         let _ = std::fs::remove_file(&staged);

@@ -2622,3 +2622,33 @@ fn a_build_from_another_worktree_takes_over_the_marker_and_the_target_is_no_long
         .join(" | ");
     assert!(!evidence.contains("owner_worktree_gone"), "{evidence}");
 }
+
+#[test]
+fn the_owner_marker_never_writes_through_a_symlink_planted_at_its_temporary_name() {
+    let (_temp, root) = temp_root();
+    let target = root.join("target-x");
+    cargo_target(&target, 30);
+    let outside = root.join("outside.txt");
+    fs::write(&outside, "keep").unwrap();
+    let pid = std::process::id();
+    for name in [
+        format!("{OWNER_MARKER}.{pid}.tmp"),
+        format!("{OWNER_MARKER}.{pid}.0.tmp"),
+    ] {
+        std::os::unix::fs::symlink(&outside, target.join(name)).unwrap();
+    }
+    let marker = OwnerMarker {
+        worktree: root.join("w").to_string_lossy().into_owned(),
+        branch: None,
+        session_id: None,
+        pid: 1,
+        created_at: 1,
+    };
+    assert!(write_owner_marker(&target, &marker).unwrap());
+    assert_eq!(
+        fs::read_to_string(&outside).unwrap(),
+        "keep",
+        "written through a symlink"
+    );
+    assert_eq!(read_owner_marker(&target), Some(marker));
+}
