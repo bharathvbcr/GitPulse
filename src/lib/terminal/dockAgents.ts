@@ -32,6 +32,8 @@ export interface DockAgentRow {
   lastActivityAt?: number | null;
   parentSessionId?: string | null;
   childAlias?: string | null;
+  /** The isolation the session runs under, when it reported one; drawn only when reduced. */
+  isolation?: EffectiveIsolation | null;
 }
 
 export type DockAgentFilter = "all" | "running" | "attention" | "done";

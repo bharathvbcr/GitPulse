@@ -1548,6 +1548,7 @@
           lastActivityAt: act?.lastOutputAt ?? null,
           parentSessionId: tab.parentSessionId ?? null,
           childAlias: tab.childAlias ?? null,
+          isolation: tabIsolation[tab.id] ?? null,
         };
       }),
   );
@@ -1612,6 +1613,7 @@
         lastActivityAt: live?.lastOutputAt ?? null,
         parentSessionId: session.parentSessionId ?? null,
         childAlias: session.childAlias ?? null,
+        isolation: session.isolation ?? null,
       };
     }),
   );

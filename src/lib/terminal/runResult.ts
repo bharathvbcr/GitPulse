@@ -232,6 +232,12 @@ export interface TerminalListing {
   quiet_ms?: number | null;
   /** Spared by batch closes, Stop children, agent closes and the load governor. Absent is not protected. */
   protected?: boolean;
+  /**
+   * The isolation the session runs under, as its spawn reported it. Absent for
+   * a session started without isolation, and from an older terminal host:
+   * absent claims nothing.
+   */
+  isolation?: EffectiveIsolation;
 }
 
 /**

@@ -29,6 +29,7 @@
     gatePostureBadge,
     groupDockAgentsByRepo,
     isDockAgentRunning,
+    isolationReducedBadge,
     sortDockTriageRows,
     type DockAgentFilter,
     type DockAgentRow,
@@ -311,6 +312,12 @@
             {@const gate = gatePostureBadge(row.launcher)}
             {#if gate}
               <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={gate.title} data-testid="dock-agent-no-gate">{gate.label}</span>
+            {/if}
+          {/if}
+          {#if isolationReducedBadge(row.isolation)}
+            {@const reduced = isolationReducedBadge(row.isolation)}
+            {#if reduced}
+              <span class="gp-chip shrink-0" data-tone="warn" data-kind="label" title={reduced.title} data-testid="dock-agent-isolation-reduced">{reduced.label}</span>
             {/if}
           {/if}
           {#if row.active}

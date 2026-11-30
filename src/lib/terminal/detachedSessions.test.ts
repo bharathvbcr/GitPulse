@@ -10,6 +10,7 @@ const { createHostedClaudeStore } = await import("./hostedClaude");
 const { taskTerminalRequests, consumeTaskTerminalRequest } = await import("./taskLaunches");
 import type { PtyBus, PtySessionHandlers } from "./ptyBus";
 import type { TerminalListing } from "./runResult";
+import type { EffectiveIsolation } from "../isolation/types";
 
 const row = (patch: Partial<TerminalListing> = {}): TerminalListing => ({
   id: "term-1-a", shell: "/usr/local/bin/claude", cwd: "/repos/app", repo: "/repos/app",
@@ -330,6 +331,47 @@ describe("a tab's process kept after its view went away", () => {
       confirm: async () => true,
     });
     expect(get(liveBeatsStaleRegistry)[0]?.title).toBe("User Pinned Name");
+  });
+});
+
+describe("isolation a reload would otherwise forget", () => {
+  const isolation: EffectiveIsolation = {
+    owner: "provider_codex",
+    posture: "contained",
+    runtime: "auto",
+    egress_mode: "open",
+    limits: { memory_mib: 4096, cpus: 2, pids_limit: 512 },
+    degraded_reason: "Network allowlist not enforced: the provider sandbox has no egress proxy port.",
+  };
+
+  it("is parsed when well formed, and makes a malformed row no row", () => {
+    expect(parseListing({ ...row(), isolation })?.isolation).toEqual(isolation);
+    expect(parseListing({ ...row(), isolation: null })?.isolation).toBeUndefined();
+    for (const bad of [
+      "contained",
+      [],
+      { ...isolation, owner: 7 },
+      { ...isolation, limits: null },
+      { ...isolation, degraded_reason: "r".repeat(2049) },
+      { ...isolation, degraded_reason: "bad\0reason" },
+    ]) {
+      expect(parseListing({ ...row(), isolation: bad })).toBeNull();
+    }
+  });
+
+  it("is on the record a reloaded page adopts", async () => {
+    const { registry, adopt } = setup([{ ...row(), isolation }]);
+    expect(await adopt()).toBe(1);
+    expect(get(registry)[0]?.isolation).toEqual(isolation);
+  });
+
+  it("survives a tab handing its process to Sessions, even from a host that lists none", () => {
+    const registry = createSessionRegistry();
+    const { bus } = fakeBus();
+    const tabSlot = registry.reserve({ key: "tab-iso", repoPath: "/repos/app", label: "Codex", status: "running", sessionId: "term-iso-1", close: async () => {} });
+    tabSlot.setIsolation(isolation);
+    keepDetached(row({ id: "term-iso-1" }), tabSlot, { bus, invoke: async <T,>() => null as T, confirm: async () => true });
+    expect(get(registry).find((r) => r.sessionId === "term-iso-1")?.isolation).toEqual(isolation);
   });
 });
 

@@ -3832,6 +3832,13 @@ pub struct TerminalListing {
     /// can show the lock. Absent from the wire when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub protected: bool,
+    /// The isolation the session runs under, as its spawn reported it
+    /// (`TerminalSpawned::isolation`). Lets a page that did not start the
+    /// session, or was reloaded since, say when that is less than the policy
+    /// asked for. Absent for a session started without isolation, and from an
+    /// older terminal host that does not report it: absent claims nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<crate::isolation::policy::EffectiveIsolation>,
 }
 
 /// Every session the terminal host (or non-Unix engine) still owns, live or
@@ -3895,6 +3902,7 @@ pub(in crate::terminal) fn engine_list_sessions(
                 name: None,
                 quiet_ms: Some(clock_ms().saturating_sub(s.last_output_ms.load(Ordering::Relaxed))),
                 protected: false,
+                isolation: s.spawned.isolation.clone(),
             }
         })
         .collect();
@@ -8753,6 +8761,26 @@ mod tests {
         assert_eq!(
             native.isolation, None,
             "a session without isolation claims none"
+        );
+
+        let listed = list_sessions(&state).unwrap();
+        let listed_isolation = |id: &str| {
+            listed
+                .iter()
+                .find(|item| item.id == id)
+                .unwrap_or_else(|| panic!("{id} is listed"))
+                .isolation
+                .clone()
+        };
+        assert_eq!(
+            listed_isolation(&spawned.id),
+            spawned.isolation,
+            "the listing carries the isolation the spawn reported"
+        );
+        assert_eq!(
+            listed_isolation(&native.id),
+            None,
+            "the listing claims no isolation for a session started without it"
         );
 
         kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();

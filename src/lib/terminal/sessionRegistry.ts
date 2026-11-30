@@ -3,6 +3,7 @@ import { currentSessionLimit } from "./sessionLimit";
 import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { cleanTabName, type LauncherKind } from "./tabs";
 import type { KillOrigin } from "./killOrigin";
+import type { EffectiveIsolation } from "../isolation/types";
 
 export interface TerminalSessionRecord {
   key: string;
@@ -52,6 +53,12 @@ export interface TerminalSessionRecord {
   splitSlot?: number | null;
   /** Urgent agent attention phrase (e.g. "Needs input", "Error") when waiting on the user. */
   attention?: string | null;
+  /**
+   * The isolation the process runs under, as its spawn (or the backend
+   * listing) reported it. Absent when it was started without isolation or
+   * nothing has said yet: absent claims nothing.
+   */
+  isolation?: EffectiveIsolation;
   /** Set when the process is a task attempt's, which a close ends for good. */
   taskRunId?: string;
   /**
@@ -286,6 +293,18 @@ export function createSessionRegistry() {
           splitSlot: nextSplitSlot,
           attention: nextAttention,
         });
+        publish();
+      },
+      /**
+       * Records the isolation the spawn reported. A restart is a new process,
+       * so null clears what the previous one ran under.
+       */
+      setIsolation(isolation: EffectiveIsolation | null) {
+        if (released) return;
+        const current = records.get(record.key) ?? record;
+        if ((current.isolation ?? null) === isolation) return;
+        const { isolation: _previous, ...rest } = current;
+        records.set(record.key, isolation ? { ...rest, isolation } : rest);
         publish();
       },
       /**

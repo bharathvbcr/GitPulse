@@ -8,6 +8,7 @@ import type { PtySessionHandlers } from "./ptyBus";
 import { DEFAULT_TERMINAL_SESSIONS } from "./sessionLimit";
 import { CONTEXT_READ_MS, KILL_HARD_MS } from "./inputQueue";
 import { TASK_TERMINAL_STARTING } from "./sessionMessages";
+import type { EffectiveIsolation } from "../isolation/types";
 
 type Slot = ReturnType<ReturnType<typeof createSessionRegistry>["reserve"]>;
 
@@ -42,6 +43,31 @@ describe("the session record", () => {
     });
     await owner.start();
     expect(get(registry)[0]).toMatchObject({ launcher: "claude", label: "Claude" });
+    owner.dispose(); await flush();
+  });
+});
+
+describe("the isolation on the session record", () => {
+  it("is the one the spawn reported, so a dock in another repository can badge it", async () => {
+    const isolation: EffectiveIsolation = {
+      owner: "provider_codex",
+      posture: "contained",
+      runtime: "auto",
+      egress_mode: "open",
+      limits: { memory_mib: 4096, cpus: 2, pids_limit: 512 },
+      degraded_reason: "Network allowlist not enforced: the provider sandbox has no egress proxy port.",
+    };
+    let next: EffectiveIsolation | undefined = isolation;
+    const registry = createSessionRegistry();
+    const { owner, exit } = fixture({ spawn: async () => ({ id: "native-a", shell: "/bin/sh", cwd: "/repo", ...(next ? { isolation: next } : {}) }) }, registry);
+    await owner.start();
+    expect(get(registry)[0]?.isolation).toEqual(isolation);
+    // A restart is a new process; one started without isolation claims none.
+    next = undefined;
+    exit(); await flush();
+    await owner.restart(); await flush();
+    expect(get(registry)[0]).toBeDefined();
+    expect(get(registry)[0]?.isolation).toBeUndefined();
     owner.dispose(); await flush();
   });
 });

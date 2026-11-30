@@ -366,6 +366,7 @@ export function createSessionLifecycle(options: {
       // Published before the session can produce anything: a notification that
       // arrives before the registry knows this id has no tab to open.
       slot?.identify(spawned.id);
+      slot?.setIsolation(spawned.isolation ?? null);
       if (timedOut) {
         await closeCurrent();
         state("error", "Starting terminal timed out; the late process was closed. Try again to start it.");

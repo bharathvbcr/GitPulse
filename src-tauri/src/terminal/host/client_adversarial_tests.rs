@@ -266,6 +266,7 @@ fn serve(stream: UnixStream, writer: Writer, shared: &Shared) {
                             name: None,
                             quiet_ms: None,
                             protected: false,
+                            isolation: None,
                         })
                         .collect();
                     Ok(serde_json::to_value(listed).unwrap())
