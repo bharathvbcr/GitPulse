@@ -67,14 +67,18 @@ struct CallerIdentity {
 }
 
 fn resolve_caller_identity() -> CallerIdentity {
-    let env_session_id = crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID")
-        .map(|s| s.trim().to_string())
-        .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
-        .map(|s| s.to_ascii_lowercase());
-    let env_terminal_id =
-        crate::env_compat::var_compat("WAYLODE_TERMINAL_SESSION", "GITPULSE_TERMINAL_SESSION")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+    let (env_session_id, env_terminal_id) = super::read_caller_env(|| {
+        let env_session_id =
+            crate::env_compat::var_compat("WAYLODE_SESSION_ID", "GITPULSE_SESSION_ID")
+                .map(|s| s.trim().to_string())
+                .filter(|s| crate::workbench::terminal_command::is_canonical_uuid(s))
+                .map(|s| s.to_ascii_lowercase());
+        let env_terminal_id =
+            crate::env_compat::var_compat("WAYLODE_TERMINAL_SESSION", "GITPULSE_TERMINAL_SESSION")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        (env_session_id, env_terminal_id)
+    });
     let (anc_pid, anc_start_ns, anc_provider) =
         match crate::sysload::procscan::ancestor_agent_process_identity() {
             Some((pid, start_ns, kind)) => {
