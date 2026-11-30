@@ -171,6 +171,7 @@ pub fn waiting_line(
     rank: usize,
     queued: usize,
     holders: &[lease::LeaseHolder],
+    overflow: Option<&lease::LeaseHolder>,
     capacity: &LeaseCapacity,
     now_ns: u64,
 ) -> String {
@@ -203,6 +204,13 @@ pub fn waiting_line(
         format!(" [more held than the capacity: {}]", why.join("; "))
     } else {
         String::new()
+    };
+    let beyond = match overflow {
+        Some(running) => format!(
+            "{beyond} [an overflow build (pid {}) is running beyond the capacity on the single overflow slot]",
+            running.pid
+        ),
+        None => beyond,
     };
     let held = format!(
         "{} of {} slots held{beyond}{}",
@@ -258,6 +266,9 @@ pub fn acquire(
     ports: &mut dyn Ports,
 ) -> Result<Acquired, String> {
     let started = ports.now_ns();
+    // A give-up time before the soft wait would give up before overflowing was
+    // ever allowed: the soft wait is the floor.
+    let wait_hard = policy.wait_hard.max(policy.wait_max);
     let mut ticket = dir.enqueue(template)?;
     say_record_error(ports, &ticket);
     let mut last_said: Option<u64> = None;
@@ -330,7 +341,7 @@ pub fn acquire(
         }
 
         if cap.refuses {
-            if waited >= policy.wait_hard {
+            if waited >= wait_hard {
                 ticket.withdraw();
                 return Ok(Acquired::GaveUp { waited });
             }
@@ -358,7 +369,7 @@ pub fn acquire(
                         capacity: cap,
                     });
                 }
-                Ok(None) if waited >= policy.wait_hard => {
+                Ok(None) if waited >= wait_hard => {
                     ticket.withdraw();
                     return Ok(Acquired::GaveUp { waited });
                 }
@@ -375,6 +386,7 @@ pub fn acquire(
                 rank,
                 board.waiters.len(),
                 &board.holders,
+                board.overflow.as_ref(),
                 &cap,
                 now,
             ));
@@ -438,6 +450,47 @@ pub fn overflow_env(
         )
     });
     (names.iter().map(|n| (*n, "1".to_string())).collect(), note)
+}
+
+/// `args` without a `-j N`, `-jN`, `--jobs N` or `--jobs=N` of cargo's own (an
+/// explicit job count beats `CARGO_BUILD_JOBS`), and each one dropped, as it was
+/// spelled. Words after `--` belong to the program cargo runs and are kept.
+pub fn strip_jobs_flags(args: &[OsString]) -> (Vec<OsString>, Vec<String>) {
+    let mut kept = Vec::with_capacity(args.len());
+    let mut dropped = Vec::new();
+    let mut at = 0;
+    let mut past_separator = false;
+    while at < args.len() {
+        let word = args[at].to_string_lossy().into_owned();
+        if past_separator || word == "--" {
+            past_separator = true;
+            kept.push(args[at].clone());
+            at += 1;
+        } else if word == "-j" || word == "--jobs" {
+            // The value is the next word, unless that is another flag.
+            match args.get(at + 1).map(|v| v.to_string_lossy().into_owned()) {
+                Some(value) if !value.starts_with('-') => {
+                    dropped.push(format!("{word} {value}"));
+                    at += 2;
+                }
+                _ => {
+                    dropped.push(word);
+                    at += 1;
+                }
+            }
+        } else if word.starts_with("--jobs=")
+            || (word.len() > 2
+                && word.starts_with("-j")
+                && word[2..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            dropped.push(word);
+            at += 1;
+        } else {
+            kept.push(args[at].clone());
+            at += 1;
+        }
+    }
+    (kept, dropped)
 }
 
 /// `CARGO_TARGET_DIR` when it is an absolute path inside a repository's
@@ -857,6 +910,8 @@ fn run(program: &str, args: &[OsString]) -> i32 {
     let cpus = std::thread::available_parallelism().map_or(2, usize::from);
     let in_force = slots_in_force(Some(&acquired), settings.slots);
     let mut set: Vec<(&str, String)> = vec![(SHIM_HELD_ENV, "gitpulse-lease".into())];
+    // What the build is run with. Only an overflow build's is ever changed.
+    let mut forwarded: Vec<OsString> = args.to_vec();
     let mut defaults: Vec<(&str, String)> = Vec::new();
     if program == "cargo" {
         if let Some(target) = std::env::var_os("CARGO_TARGET_DIR")
@@ -895,6 +950,19 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         Acquired::Overflow { grant, waited, .. } => {
             let (jobs, preset) = overflow_env(&base_env());
             set.extend(jobs);
+            // An explicit -j on the command line beats CARGO_BUILD_JOBS, so it
+            // is dropped for an overflow build.
+            let mut overridden: Vec<String> = preset.into_iter().collect();
+            if program == "cargo" {
+                let (kept, dropped) = strip_jobs_flags(args);
+                if !dropped.is_empty() {
+                    overridden.push(format!(
+                        "dropping {} from the command line",
+                        dropped.join(" and ")
+                    ));
+                }
+                forwarded = kept;
+            }
             say_stderr(&format!(
                 "gitpulse: WARNING: no build slot freed in {}s, so this build is taking the single OVERFLOW slot{} and runs with CARGO_BUILD_JOBS=1 and GOMAXPROCS=1{}.",
                 waited.as_secs(),
@@ -903,7 +971,10 @@ fn run(program: &str, args: &[OsString]) -> i32 {
                 } else {
                     " (the overflow slot file cannot be used, so it is not recorded either)"
                 },
-                preset.map(|p| format!("; {p}")).unwrap_or_default()
+                overridden
+                    .into_iter()
+                    .map(|note| format!("; {note}"))
+                    .collect::<String>()
             ));
             grant
         }
@@ -945,7 +1016,7 @@ fn run(program: &str, args: &[OsString]) -> i32 {
         }
     }
     let env = exec_env(base_env(), &set, &defaults);
-    let error = exec(&real, program, args, env);
+    let error = exec(&real, program, &forwarded, env);
     finish(error, &real)
 }
 

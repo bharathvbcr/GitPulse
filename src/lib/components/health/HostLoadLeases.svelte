@@ -24,6 +24,7 @@
     footprintOf,
     holderCells,
     missesLine,
+    overflowLine,
     parkOffered,
     unleasedLine,
     waiterCells,
@@ -127,6 +128,9 @@
           </tr>
         {/each}
       </HealthTable>
+    {/if}
+    {#if overflowLine(leases)}
+      <p class="text-warn" data-testid="host-load-lease-overflow">{overflowLine(leases)}</p>
     {/if}
     {#if leases.queue.length > 0}
       <HealthTable caption="Builds waiting for a slot" columns={WAITER_COLUMNS}>

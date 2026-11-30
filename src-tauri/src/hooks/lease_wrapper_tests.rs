@@ -310,6 +310,7 @@ fn the_waiting_line_names_the_place_the_holders_and_the_reason() {
         1,
         3,
         &[holder(1, 10), holder(2, 7)],
+        None,
         &capacity,
         721_000_000_000,
     );
@@ -776,6 +777,7 @@ fn the_waiting_line_explains_more_held_than_the_capacity() {
         0,
         1,
         &[holder(1, 10, false), holder(2, 11, false)],
+        None,
         &capacity,
         2_000_000_000,
     );
@@ -788,6 +790,7 @@ fn the_waiting_line_explains_more_held_than_the_capacity() {
         0,
         1,
         &[holder(1, 10, false), holder(2, 11, true)],
+        None,
         &capacity,
         2_000_000_000,
     );
@@ -796,7 +799,14 @@ fn the_waiting_line_explains_more_held_than_the_capacity() {
         "{line}"
     );
 
-    let line = waiting_line(0, 1, &[holder(1, 10, false)], &capacity, 2_000_000_000);
+    let line = waiting_line(
+        0,
+        1,
+        &[holder(1, 10, false)],
+        None,
+        &capacity,
+        2_000_000_000,
+    );
     assert!(
         !line.contains("more held"),
         "no note when within capacity: {line}"
@@ -985,4 +995,108 @@ fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
 
     let (_, quiet) = overflow_env(&[]);
     assert_eq!(quiet, None);
+}
+
+#[test]
+fn an_overflow_holder_shows_on_the_board_apart_from_the_capacity_and_in_the_waiting_line() {
+    let (_temp, dir) = dir();
+    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
+    let board = dir.board(&crate::sysload::lease::Own::default());
+    let overflow = board
+        .overflow
+        .as_ref()
+        .expect("the overflow holder is on the board");
+    assert_eq!(overflow.slot, 0, "it is not one of the numbered slots");
+    assert!(board.holders.is_empty());
+    assert_eq!(
+        board.occupied(),
+        0,
+        "it does not count against the capacity"
+    );
+
+    let capacity = crate::sysload::lease::capacity(1, &verdict(Tier::Clear, true));
+    let line = waiting_line(
+        0,
+        1,
+        &board.holders,
+        board.overflow.as_ref(),
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(line.contains("0 of 1 slots held"), "{line}");
+    assert!(line.contains("an overflow build"), "{line}");
+    assert!(line.contains("beyond the capacity"), "{line}");
+    assert!(line.contains(&format!("pid {}", overflow.pid)), "{line}");
+}
+
+#[test]
+fn health_status_carries_the_overflow_holder_beside_the_holders() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let dir = Dir::open(&crate::sysload::lease::lease_dir(&config)).unwrap();
+    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
+    let status = crate::sysload::lease::status(
+        Some(&config),
+        &crate::tool_config::HostLoadLeases::default(),
+        &verdict(Tier::Clear, true),
+        Ok((0, false)),
+        false,
+    );
+    assert!(status.holders.is_empty());
+    assert!(status.overflow.is_some(), "{:?}", status.error);
+}
+
+#[test]
+fn an_overflow_build_drops_a_jobs_flag_that_would_beat_its_environment() {
+    let words = |w: &[&str]| os(w);
+    let strip = |w: &[&str]| {
+        let (kept, dropped) = strip_jobs_flags(&words(w));
+        (kept, dropped)
+    };
+    assert_eq!(
+        strip(&["build", "-j", "8", "--release"]),
+        (words(&["build", "--release"]), vec!["-j 8".to_string()])
+    );
+    assert_eq!(
+        strip(&["test", "-j4", "--lib"]),
+        (words(&["test", "--lib"]), vec!["-j4".to_string()])
+    );
+    assert_eq!(
+        strip(&["build", "--jobs", "3"]),
+        (words(&["build"]), vec!["--jobs 3".to_string()])
+    );
+    assert_eq!(
+        strip(&["build", "--jobs=3"]),
+        (words(&["build"]), vec!["--jobs=3".to_string()])
+    );
+    assert_eq!(
+        strip(&["build", "-j"]),
+        (words(&["build"]), vec!["-j".to_string()])
+    );
+    // What follows `--` belongs to the program under test.
+    assert_eq!(
+        strip(&["test", "--", "-j", "2"]),
+        (words(&["test", "--", "-j", "2"]), Vec::new())
+    );
+    assert_eq!(
+        strip(&["build", "--release"]),
+        (words(&["build", "--release"]), Vec::new())
+    );
+}
+
+#[test]
+fn a_give_up_time_shorter_than_the_wait_is_raised_to_it() {
+    let (_temp, dir) = dir();
+    let mut ports = Fake::new(verdict(Tier::Severe, true));
+    let mut skewed = policy();
+    skewed.wait_max = Duration::from_secs(60);
+    skewed.wait_hard = Duration::from_secs(10);
+    let acquired = acquire(&dir, &mine(ports.now), &skewed, &mut ports).unwrap();
+    let Acquired::GaveUp { waited } = acquired else {
+        panic!("{acquired:?}")
+    };
+    assert!(
+        waited >= Duration::from_secs(60),
+        "a refused build waits at least the soft wait before giving up: {waited:?}"
+    );
 }

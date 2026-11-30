@@ -1047,6 +1047,8 @@ export interface LeaseStatus {
   configured: number;
   capacity: LeaseCapacity;
   holders: LeaseHolder[];
+  /** The build on the single overflow slot, running beyond the capacity. */
+  overflow?: LeaseHolder | null;
   queue: LeaseWaiter[];
   unreadable: string[];
   error: string | null;
