@@ -59,10 +59,23 @@ export function harnessDeadlineSeconds(harness, env = process.env) {
   return Math.min(590, Math.ceil(base * scale));
 }
 
+/** Rows a complete harness run reports; fewer means it stopped early. */
+export const MIN_VERDICT_ROWS = 24;
+
+/** The row floor for a run. A `?only=` filter runs part of the page by design,
+ * so it is held to "at least one row, all passing" and its verdict says it was
+ * filtered; it is never what the gate runs.
+ * @param {string | undefined} [query]
+ */
+export function verdictRowFloor(query = process.env.GITPULSE_HARNESS_QUERY) {
+  return query && /(^|&)only=/.test(query) ? 1 : MIN_VERDICT_ROWS;
+}
+
 /** A missing/partial verdict is a failure, even when Chrome exits normally.
  * @param {string} html
+ * @param {number} [minRows]
  */
-export function readBrowserVerdict(html) {
+export function readBrowserVerdict(html, minRows = MIN_VERDICT_ROWS) {
   const encoded = /<html\b[^>]*\bdata-gp-result="([^"]*)"/.exec(html)?.[1];
   if (!encoded) throw new Error("Browser did not finish the diagnostics harness");
   /** @type {unknown} */
@@ -72,9 +85,9 @@ export function readBrowserVerdict(html) {
   }
   /** @type {unknown[]} */
   const rows = result.results;
-  if (rows.length < 24 || rows.some(row => !row || typeof row !== "object" || !("pass" in row) || row.pass !== true)) {
+  if (rows.length < minRows || rows.some(row => !row || typeof row !== "object" || !("pass" in row) || row.pass !== true)) {
     const error = new Error(`Browser regressions failed: ${JSON.stringify(result)}`);
-    /** @type {any} */ (error).failedChecks = failedCheckNames(result, rows);
+    /** @type {any} */ (error).failedChecks = failedCheckNames(result, rows, minRows);
     throw error;
   }
   if ("genuineObserverShapes" in result && Array.isArray(result.genuineObserverShapes) && result.genuineObserverShapes.length) {
@@ -84,7 +97,7 @@ export function readBrowserVerdict(html) {
   // run on a runner nobody can log into otherwise reports only that the margin
   // was positive, which is what let a fixture pass here and fail there.
   if ("diagnostics" in result && typeof result.diagnostics === "string") console.log("diagnostics:", result.diagnostics);
-  return `${rows.length}/${rows.length} browser regressions passed`;
+  return `${rows.length}/${rows.length} browser regressions passed${minRows < MIN_VERDICT_ROWS ? " (filtered run, not the gate)" : ""}`;
 }
 
 export function chromeBinary() {
@@ -473,7 +486,7 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
       request.on("error", reject);
       request.on("end", () => {
         response.end("received");
-        try { resolve(readBrowserVerdict(html)); } catch (error) { reject(error); }
+        try { resolve(readBrowserVerdict(html, verdictRowFloor())); } catch (error) { reject(error); }
       });
       });
     };
@@ -591,13 +604,14 @@ async function runHarness(harness, engine, nativeBinary = null, sharedViteCacheD
  * unexpected native commands. What a reader needs from a 300 KiB JSON line.
  * @param {any} result
  * @param {unknown[]} rows
+ * @param {number} [minRows]
  * @returns {string[]}
  */
-export function failedCheckNames(result, rows) {
+export function failedCheckNames(result, rows, minRows = MIN_VERDICT_ROWS) {
   const names = rows
     .filter(row => !row || typeof row !== "object" || /** @type {any} */ (row).pass !== true)
     .map(row => String(/** @type {any} */ (row)?.name ?? "(unnamed check)"));
-  if (rows.length < 24) names.push(`only ${rows.length} checks reported (at least 24 expected)`);
+  if (rows.length < minRows) names.push(`only ${rows.length} checks reported (at least ${minRows} expected)`);
   for (const crash of Array.isArray(result?.crashes) ? result.crashes : []) names.push(`crash: ${JSON.stringify(crash)}`);
   const unexpected = Array.isArray(result?.unexpected) ? [...new Set(result.unexpected)] : [];
   if (unexpected.length) names.push(`unexpected commands: ${unexpected.join(", ")}`);
