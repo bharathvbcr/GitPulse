@@ -246,7 +246,7 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
-  import { readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
+  import { createCellSizeWatch, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
@@ -1364,10 +1364,14 @@
       /* container collapsed; refit when it has size again */
     } finally {
       fitCause = "unknown";
+      // Every cell-size change (font, renderer swap, pixel ratio) ends in a fit, whether or not it changed the grid.
+      cellSizeWatch();
     }
   }
 
   const fits = createFitScheduler(fitNow);
+  /** A cell size that moved under an unchanged grid still changes what a pane beside this one holds: say so (`onGridChange`). */
+  const cellSizeWatch = createCellSizeWatch(() => term?.dimensions?.css.cell ?? null, () => onGridChange());
 
   function onWindowResize() {
     if (!disposed) fits.hold("window-resize", FIT_WINDOW_SETTLE_MS);
@@ -2683,6 +2687,7 @@
             // fitted to the renderer it will keep, or held through a transient one.
             // `reveal` fits itself, after this decision, so it sends one resize.
             if (!revealingGpu && fitActionForRendererChange(state, previous, transient, onscreen) === "refit") fitNow("swap");
+            else cellSizeWatch();
             terminalResizeLog.renderer({ sessionId: nativeSessionId || tabId, from: previous, to: state, reason: state === "reset" ? "context-loss" : "sync" });
           },
           onContextLoss: () => terminalResizeLog.contextLoss({ sessionId: nativeSessionId || tabId, renderer }),
@@ -3048,7 +3053,7 @@
    */
   $effect(() => {
     // A session with no box has nothing to redraw; the atlas call full-refreshes.
-    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); }, "dpr"));
+    const stop = watchDevicePixelRatio(() => fits.settle(() => { if (hasRenderedBox(container)) term?.clearTextureAtlas(); cellSizeWatch(); }, "dpr"));
     return () => {
       stop();
       fits.cancel();

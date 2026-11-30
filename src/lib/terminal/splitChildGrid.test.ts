@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
+  createCellSizeWatch,
   nextSplitChildGrid,
+  nextSplitChildGrids,
   ownGrid,
   readFitMetrics,
   SPLIT_PANE_HEADER_PX,
@@ -124,6 +126,95 @@ describe("nextSplitChildGrid", () => {
     expect(nextSplitChildGrid({ ...input, metrics: null })).toBeNull();
     const m = terminalIn(null, "p", { canvas: { width: 1403, height: 0 }, areaHeight: 783 });
     expect(nextSplitChildGrid({ ...input, canvas: { width: 0, height: 0 }, metrics: m })).toBeNull();
+  });
+});
+
+describe("nextSplitChildGrids", () => {
+  const shown: Shown = { canvas: { width: 1403, height: 0 }, areaHeight: 300, scrollbar: 15 };
+  const input = (tree: SplitNode | null) => ({
+    parentTree: tree,
+    parentPaneId: "p",
+    canvas: canvasOf(tree, shown),
+    areaHeight: shown.areaHeight,
+    scrollbarWidth: shown.scrollbar ?? 0,
+    metrics: terminalIn(tree, "p", shown),
+  });
+
+  // Consistency with the model the tests above use, not an oracle: the harness's `runAdopt`
+  // measures the real panes' fitted grids against the same prediction.
+  it("predicts each of the next children as the one after the one before it is laid out", () => {
+    const grids = nextSplitChildGrids(input(null), 3);
+    expect(grids).toHaveLength(3);
+    let tree: SplitNode | null = null;
+    grids.forEach((grid, i) => {
+      const { actual, next } = hintAndActual(tree, "p", `c${i}`, shown);
+      expect(grid, `child ${i}`).toEqual(actual);
+      tree = next;
+    });
+    // Back-to-back children are not all given the first one's grid: that is the defect a single hint had.
+    expect(new Set(grids.map((g) => `${g.rows}x${g.cols}`)).size).toBeGreaterThan(1);
+  });
+
+  it("starts with the grid nextSplitChildGrid answers", () => {
+    expect(nextSplitChildGrids(input(null), 3)[0]).toEqual(nextSplitChildGrid(input(null)));
+  });
+
+  it("stops at the first child that will not be split beside its parent", () => {
+    const narrow = { canvas: { width: 1920, height: 1000 }, areaHeight: 1000 };
+    let tree: SplitNode | null = null;
+    for (let i = 1; i < MAX_SPLIT_PANES - 1; i++) tree = planChildSplit(tree, "p", `c${i}`, 1920, 1000);
+    const grids = nextSplitChildGrids({
+      parentTree: tree,
+      parentPaneId: "p",
+      canvas: narrow.canvas,
+      areaHeight: narrow.areaHeight,
+      metrics: terminalIn(tree, "p", { ...narrow, canvas: { width: 1920, height: 0 } }),
+    }, 3);
+    expect(grids).toHaveLength(1);
+  });
+
+  it("answers none while the parent is zoomed: the zoomed box is not the pane box the prediction starts from", () => {
+    // A zoomed pane's terminal fills the whole area, so its measured box is wider than any pane of the split.
+    const tree = planChildSplit(null, "p", "c1", 1403, 600)!;
+    const full = { ...terminalIn(null, "p", { canvas: { width: 1403, height: 0 }, areaHeight: 600 }) };
+    const zoomedInput = { parentTree: tree, parentPaneId: "p", canvas: { width: 1403, height: 600 }, areaHeight: 600, metrics: full };
+    expect(nextSplitChildGrid({ ...zoomedInput, zoomed: true })).toBeNull();
+    expect(nextSplitChildGrids({ ...zoomedInput, zoomed: true })).toEqual([]);
+    // The same input unzoomed predicts a grid, and it is the wrong one: the box it was taken from was not the pane's.
+    const wrong = nextSplitChildGrid(zoomedInput);
+    const right = nextSplitChildGrid({ ...zoomedInput, metrics: terminalIn(tree, "p", { canvas: { width: 1403, height: 0 }, areaHeight: 600 }) });
+    expect(wrong).not.toEqual(right);
+  });
+});
+
+describe("createCellSizeWatch", () => {
+  it("reports a changed cell size under an unchanged grid, once", () => {
+    let cell: { width: number; height: number } | null = { width: 8, height: 16 };
+    const seen: string[] = [];
+    const check = createCellSizeWatch(() => cell, () => seen.push("changed"));
+    check();
+    expect(seen).toHaveLength(1); // the first measurement is news
+    check();
+    check();
+    expect(seen).toHaveLength(1);
+    cell = { width: 9, height: 16 }; // e.g. a renderer swap: the grid may be unchanged, the cell is not
+    check();
+    expect(seen).toHaveLength(2);
+    check();
+    expect(seen).toHaveLength(2);
+  });
+
+  it("does not report a terminal that has no measurement", () => {
+    let cell: { width: number; height: number } | null = null;
+    const seen: string[] = [];
+    const check = createCellSizeWatch(() => cell, () => seen.push("changed"));
+    check();
+    cell = { width: 0, height: 0 };
+    check();
+    expect(seen).toEqual([]);
+    cell = { width: 8, height: 16 };
+    check();
+    expect(seen).toHaveLength(1);
   });
 });
 
