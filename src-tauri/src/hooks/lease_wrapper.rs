@@ -515,27 +515,22 @@ pub fn scratch_target(value: &OsStr) -> Option<PathBuf> {
 /// Best effort: a failure is said and the build goes on. It changes nothing
 /// the storage cleaner removes.
 fn record_scratch_owner(target: &Path, cwd: &str, session_id: &str) {
-    use crate::procguard::LockedSpawn;
     use crate::storage::hygiene::agent::{read_owner_marker, write_owner_marker, OwnerMarker};
     // Cheap path: the marker names exactly the directory this build runs in. A
     // prefix would not do: linked worktrees live inside the main checkout.
     if read_owner_marker(target).is_some_and(|held| Path::new(cwd) == Path::new(&held.worktree)) {
         return;
     }
+    // Through the gated git seam (descriptor gate, timeout, output cap). A
+    // failed or empty answer is "unknown", never an error: the marker is advice.
     let git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output_locked()
-            .ok()
-            .filter(|o| o.status.success())?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!text.is_empty()).then_some(text)
+        let text = crate::engine::git_cli::git_text(Path::new(cwd), args).ok()?;
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_string())
     };
     let marker = OwnerMarker {
         worktree: git(&["rev-parse", "--show-toplevel"]).unwrap_or_else(|| cwd.to_string()),
-        branch: git(&["symbolic-ref", "--short", "-q", "HEAD"]),
+        branch: git(&["branch", "--show-current"]),
         session_id: (!session_id.is_empty()).then(|| session_id.to_string()),
         pid: std::process::id(),
         created_at: std::time::SystemTime::now()

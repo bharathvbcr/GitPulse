@@ -10887,7 +10887,10 @@ done
             ),
             "{headless}"
         );
-        assert!(!headless.contains("yourself") && !headless.contains("--yes"), "{headless}");
+        assert!(
+            !headless.contains("yourself") && !headless.contains("--yes"),
+            "{headless}"
+        );
         assert!(!headless.contains("in Waylode to"), "{headless}");
         assert!(!headless.contains("GitPulse"), "{headless}");
 
