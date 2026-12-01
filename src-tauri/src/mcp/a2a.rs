@@ -1832,6 +1832,37 @@ struct InboxReader {
     canonical_reader: String,
     session_id: Option<String>,
     from_aliases: Option<BTreeSet<String>>,
+    /// Whether the caller may claim and acknowledge this reader's messages: the same identity
+    /// evidence that guards a send, applied to the peer being read. `Err` carries the refusal.
+    caller_may_acknowledge: Result<(), String>,
+}
+
+/// Claiming a mailbox entry or acknowledging a bus row is an action *as the reader*, so it is
+/// held to the identity [`refuse_spoofed_sender`] holds a send to. A caller with no identity
+/// evidence at all (a CLI call, the desktop app) is not refused, as for a send; one that is
+/// provably another session or process is. The session check also covers a reader named only by
+/// a session id that no registered peer carries, which the peer binding cannot see.
+fn caller_may_acknowledge_reader(
+    caller: &CallerIdentity,
+    reconciled: &[agent_bus::ReconciledPeer],
+    canonical_reader: &str,
+    reader_session_id: Option<&str>,
+) -> Result<(), String> {
+    let refuse = |detail: String| {
+        Err(format!(
+            "reader_spoof_refused: the caller is not peer '{canonical_reader}' and may only peek at its inbox ({detail})"
+        ))
+    };
+    if let (Some(caller_sid), Some(reader_sid)) =
+        (caller.env_session_id.as_deref(), reader_session_id)
+    {
+        if !caller_sid.eq_ignore_ascii_case(reader_sid) {
+            return refuse(format!(
+                "caller session '{caller_sid}' is not session '{reader_sid}'"
+            ));
+        }
+    }
+    refuse_spoofed_sender(caller, reconciled, canonical_reader).or_else(refuse)
 }
 
 fn resolve_inbox_reader(
@@ -1933,11 +1964,18 @@ fn resolve_inbox_reader(
             from_aliases
         });
 
+    let caller_may_acknowledge = caller_may_acknowledge_reader(
+        &resolve_caller_identity(),
+        &reconciled,
+        &canonical_reader,
+        resolved_session_id.as_deref(),
+    );
     Ok(InboxReader {
         aliases,
         canonical_reader,
         session_id: resolved_session_id,
         from_aliases,
+        caller_may_acknowledge,
     })
 }
 
@@ -1959,7 +1997,11 @@ fn collect_deduped_peer_inbox(
         canonical_reader,
         session_id: resolved_session_id,
         from_aliases,
+        caller_may_acknowledge,
     } = reader;
+    // Fail closed: whatever a caller passes, a reader the caller is not never reaches the
+    // claiming and acknowledging paths below.
+    let ack = ack && caller_may_acknowledge.is_ok();
     let alias_vec: Vec<String> = aliases.iter().cloned().collect();
     let bus_page = agent_bus::read_messages_for_peer(
         repo_path,
@@ -2491,13 +2533,28 @@ fn post_expired_delivery_notices(mb: &Mailbox, repo_path: &str, now: SystemTime)
     }
 }
 
+/// The acknowledgement a read may perform. A caller that is provably not the reader peeks: an
+/// unspecified `ack` degrades to a peek, and an explicit `ack: true` is refused rather than
+/// silently ignored, so the caller never believes it consumed what it only looked at.
+fn effective_ack(
+    reader: &InboxReader,
+    requested: Option<bool>,
+    default_ack: bool,
+) -> Result<bool, String> {
+    match (&reader.caller_may_acknowledge, requested) {
+        (Ok(()), requested) => Ok(requested.unwrap_or(default_ack)),
+        (Err(refusal), Some(true)) => Err(refusal.clone()),
+        (Err(_), _) => Ok(false),
+    }
+}
+
 pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
     settle_expired_delivery_notices(&a.repo_path);
     // Reading is a peek unless the caller asks to acknowledge: any caller may name any peer in
     // for_peer, so a default acknowledgement would let one agent consume another's messages.
-    let ack = a.ack.unwrap_or(false);
+    // Asking for one is allowed only to the reader itself; see `effective_ack`.
     let limit = a.limit.map(|l| l as usize).unwrap_or(50);
     let reader = resolve_inbox_reader(
         &a.repo_path,
@@ -2505,6 +2562,7 @@ pub(crate) fn handle_agent_inbox(a: super::AgentInboxArgs) -> Result<Value, Stri
         a.provider_session_id.as_deref(),
         None,
     )?;
+    let ack = effective_ack(&reader, a.ack, false)?;
     let res = collect_deduped_peer_inbox(
         &a.repo_path,
         &reader,
@@ -2767,7 +2825,6 @@ pub(crate) fn handle_agent_wait_with_counter(
         .map_err(CommandError::into_message)?;
     let _slot = WaitCallSlot::acquire(counter)?;
     let effective_timeout_ms = clamp_wait_timeout_ms(a.timeout_ms, call_budget_ms);
-    let ack = a.ack.unwrap_or(true);
     let limit = a.limit.map(|l| l as usize).unwrap_or(20);
     let since_seq = a.since_seq.unwrap_or(0);
     let since_mailbox_ms = a.since_mailbox_ms;
@@ -2783,6 +2840,9 @@ pub(crate) fn handle_agent_wait_with_counter(
         a.provider_session_id.as_deref(),
         a.from_peer.as_deref(),
     )?;
+    // Waiting acknowledges by default, which only the reader itself may do; for anyone else the
+    // wait is a peek (see `effective_ack`).
+    let ack = effective_ack(&reader, a.ack, true)?;
     let poll = || {
         collect_deduped_peer_inbox(
             &a.repo_path,
