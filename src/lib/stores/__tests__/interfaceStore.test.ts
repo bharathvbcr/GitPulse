@@ -941,6 +941,30 @@ it("treats smooth mouse-wheel scrolling as on by default, switchable, and falls 
   }
 });
 
+it("keeps the agent prompt box off by default, switchable, and off for a corrupt value", async () => {
+  interfaceStore.reset();
+  expect(get(interfaceStore).terminalAgentComposer).toBe(false);
+  interfaceStore.setTerminalAgentComposer(true);
+  expect(get(interfaceStore).terminalAgentComposer).toBe(true);
+  interfaceStore.reset();
+  expect(get(interfaceStore).terminalAgentComposer).toBe(false);
+
+  const restore = Object.getOwnPropertyDescriptor(globalThis, "window");
+  const storage = memoryStorage({ gitpulse_interface_prefs: JSON.stringify({ terminalAgentComposer: true }) });
+  try {
+    Object.defineProperty(globalThis, "window", { value: { localStorage: storage }, configurable: true, writable: true });
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).terminalAgentComposer).toBe(true);
+    storage.setItem("gitpulse_interface_prefs", JSON.stringify({ terminalAgentComposer: "yes" }));
+    vi.resetModules();
+    expect(get((await import("../interfaceStore")).interfaceStore).terminalAgentComposer).toBe(false);
+  } finally {
+    if (restore) Object.defineProperty(globalThis, "window", restore);
+    else Reflect.deleteProperty(globalThis, "window");
+    vi.resetModules();
+  }
+});
+
 it("treats select to copy as on by default, switchable, and falls back to on for a corrupt value", async () => {
   interfaceStore.reset();
   expect(get(interfaceStore).terminalCopyOnSelect).toBe(true);

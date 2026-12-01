@@ -13,6 +13,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **A prompt box under agent terminals, for dictation and proofreading.** Turn
+  on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
+  box** in an agent tab's options. A terminal's input line is not a text field,
+  so dictation and writing tools that edit the focused field (macOS dictation,
+  Writing Tools, DevType's voice and proofread actions) cannot work inside it.
+  This box is an ordinary text field for them to edit. While the agent is
+  asking a permission question, Send waits and says why, because typed text
+  would answer that question. Return types the prompt into the session through the
+  same path as your own typing (a block of lines as one bracketed paste), then
+  presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
+  Shift+Return adds a line, and Escape goes back to the terminal. The box has a
+  fixed height, so typing never resizes the agent's screen. Off by default.
+
 - **Allowed automatically: repositories whose Git setup runs nothing.** A
   repository whose own Git files name no program to run (no hooks but samples,
   no `include`, no program-naming key, no submodule or embedded repository)
@@ -164,6 +177,22 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The Agents inbox counts only live peers as live.** The "Live peers" strip,
+  the **Peers** button and the **Inbox** tab badge counted every session the
+  registry held (239 on a busy repository, 26 of them live). The app's inbox
+  and peers reads now apply the same default listing as `waylode_agent_peers`
+  (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
+  counted; **Show them** in the Peers panel lists every peer, so an exited one
+  that still holds claims can be named), the strip chips only live peers with a "N not live" count that opens
+  the panel, and the panel lists live peers first, then the rest. Thread
+  selection, "Select visible" (now a select-all box that shows a partial
+  selection), checklist steps and "Transfer claims with handoff" are checkboxes
+  instead of switches.
+- **Old dead peers are pruned again.** A peer write probes at most 32 old
+  records, and always the same first 32 in id order. Resumable sessions, which a
+  saved transcript always keeps, filled that budget, so provably dead records
+  sorted after them were never removed. The probe window now rotates with each
+  write, so every old record is checked within a few writes.
 - **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
   `umask 002` home on Linux** (the headless source build; no Linux build is
   published). A group-write bit counts as private when the group is one only

@@ -362,6 +362,13 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "terminal select to copy selection auto copy mouse highlight clipboard xterm shell console",
   },
   {
+    id: "terminal-agent-composer",
+    section: "appearance",
+    label: "Prompt box under agent terminals",
+    keywords:
+      "terminal agent prompt box composer input field message claude codex dictation voice typing proofread devtype writing tools send",
+  },
+  {
     id: "terminal-scrollback",
     section: "appearance",
     label: "Terminal scrollback",
@@ -825,6 +832,7 @@ export const SECTION_RESET_FIELDS: Partial<
     "terminalLauncher",
     "terminalOptionAsMeta",
     "terminalCopyOnSelect",
+    "terminalAgentComposer",
     "terminalSmoothWheel",
     "terminalGpu",
     "terminalScreenReader",
