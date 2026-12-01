@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func extract(t *testing.T, log string) Report {
@@ -600,5 +602,230 @@ func TestRunExitCodes(t *testing.T) {
 		if got := run(c.args, &out, &errb); got != c.code {
 			t.Errorf("%v: exit %d want %d\n%s%s", c.args, got, c.code, out.String(), errb.String())
 		}
+	}
+}
+
+// cleanBase is ciLocalBase without its one opaque failure, so a batch with no
+// new failure compares clean and a quarantine's effect on the verdict shows.
+var cleanBase = strings.Replace(ciLocalBase,
+	"  FAIL  Coverage floor                                0.1s  (exit 2)\n",
+	"  PASS  Coverage floor                                0.1s\n", 1)
+
+// withAdvPop is cleanBase plus one new nextest failure.
+var withAdvPop = strings.Replace(cleanBase,
+	"        PASS [   0.737s] (   1/9353) gitpulse adv_w3gb2_tests::adv_pop\n",
+	"        FAIL [   0.737s] (   1/9353) gitpulse adv_w3gb2_tests::adv_pop\n", 1)
+
+const advPop = "Rust tests with coverage :: nextest:gitpulse adv_w3gb2_tests::adv_pop"
+
+type qEntry struct{ test, owner, reason, added, expires string }
+
+func quarantineJSON(entries ...qEntry) string {
+	var b strings.Builder
+	b.WriteString("{\"version\": 1, \"entries\": [")
+	for i, e := range entries {
+		if i > 0 {
+			b.WriteString(",")
+		}
+		fmt.Fprintf(&b, "{\"test\": %q, \"owner\": %q, \"reason\": %q, \"added\": %q, \"expires\": %q}", e.test, e.owner, e.reason, e.added, e.expires)
+	}
+	b.WriteString("]}")
+	return b.String()
+}
+
+type cli struct {
+	t   *testing.T
+	dir string
+}
+
+func newCLI(t *testing.T) cli { return cli{t, t.TempDir()} }
+
+func (c cli) file(name, body string) string {
+	c.t.Helper()
+	p := filepath.Join(c.dir, name)
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+	return p
+}
+
+func (c cli) run(args ...string) (int, string, string) {
+	var out, errb bytes.Buffer
+	code := run(args, &out, &errb)
+	return code, out.String(), errb.String()
+}
+
+func TestQuarantinedFailureIsListedAndDoesNotFailTheVerdict(t *testing.T) {
+	c := newCLI(t)
+	base, batch := c.file("base.log", cleanBase), c.file("batch.log", withAdvPop)
+	if code, out, _ := c.run("compare", base, batch); code != 1 {
+		t.Fatalf("without a quarantine the new failure fails the compare: exit %d\n%s", code, out)
+	}
+	for _, test := range []string{advPop, "nextest:gitpulse adv_w3gb2_tests::adv_pop"} {
+		q := c.file("q.json", quarantineJSON(qEntry{test, "fix/adv-pop", "flakes under load", "2026-12-01", "2099-01-01"}))
+		code, out, errs := c.run("compare", "--quarantine", q, base, batch)
+		if code != 0 {
+			t.Fatalf("%s: a quarantined failure must not fail the verdict: exit %d\n%s%s", test, code, out, errs)
+		}
+		if strings.Contains(out, "NEW FAILURES") || strings.Count(section(out, "QUARANTINED"), "\n") != 1 ||
+			!strings.Contains(out, advPop) || !strings.Contains(out, "fix/adv-pop") {
+			t.Fatalf("%s: the failure belongs in its own section, with its owner:\n%s", test, out)
+		}
+		code, out, _ = c.run("compare", "--json", "--quarantine", q, base, batch)
+		if code != 0 || !strings.Contains(out, `"quarantined":[`) || !strings.Contains(out, `"new":[]`) || !strings.Contains(out, `"verdict":"clean"`) {
+			t.Fatalf("%s: json: exit %d\n%s", test, code, out)
+		}
+	}
+}
+
+func TestQuarantineOfAnOpaqueGateKeepsItMasked(t *testing.T) {
+	c := newCLI(t)
+	base, batch := c.file("base.log", ciLocalBase), c.file("batch.log", ciLocalBase)
+	q := c.file("q.json", quarantineJSON(qEntry{"Coverage floor :: *", "card-7", "no lcov while Rust tests fail", "2026-12-01", "2099-01-01"}))
+	code, out, _ := c.run("compare", "--quarantine", q, base, batch)
+	if code != 3 || !strings.Contains(section(out, "MASKED"), "Coverage floor :: *") || strings.Count(section(out, "QUARANTINED"), "\n") != 1 {
+		t.Fatalf("a quarantined opaque gate hides whatever else failed inside it, so it stays partial: exit %d\n%s", code, out)
+	}
+}
+
+func TestExpiredQuarantineFailsTheCompareLoudly(t *testing.T) {
+	c := newCLI(t)
+	base, same := c.file("base.log", cleanBase), c.file("same.log", cleanBase)
+	old := "Rust tests with coverage :: nextest:gitpulse watcher::tests::old_flake"
+	q := c.file("q.json", quarantineJSON(qEntry{old, "fix/old-flake", "known flake", "2020-01-01", "2020-01-31"}))
+	code, out, _ := c.run("compare", "--quarantine", q, base, same)
+	if code != 4 || !strings.Contains(section(out, "EXPIRED QUARANTINE"), "fix/old-flake") || !strings.Contains(out, "VERDICT: quarantine-expired") {
+		t.Fatalf("an expired entry fails the compare by itself: exit %d\n%s", code, out)
+	}
+	// An expired entry no longer covers its failure: the new failure counts.
+	batch := c.file("batch.log", withAdvPop)
+	q = c.file("q2.json", quarantineJSON(qEntry{advPop, "fix/adv-pop", "flake", "2020-01-01", "2020-01-31"}))
+	code, out, _ = c.run("compare", "--quarantine", q, base, batch)
+	if code != 1 || !strings.Contains(section(out, "NEW FAILURES"), advPop) || strings.Count(section(out, "EXPIRED QUARANTINE"), "\n") != 1 {
+		t.Fatalf("an expired entry covers nothing: exit %d\n%s", code, out)
+	}
+}
+
+func TestStaleQuarantineIsReportedOnlyWhereItsGateRanToTheEnd(t *testing.T) {
+	c := newCLI(t)
+	base, batch := c.file("base.log", cleanBase), c.file("batch.log", cleanBase)
+	q := c.file("q.json", quarantineJSON(
+		qEntry{advPop, "fix/adv-pop", "fixed since", "2026-12-01", "2099-01-01"},
+		qEntry{"harness:graph", "fix/graph", "fixed since", "2026-12-01", "2099-01-01"},
+		qEntry{"Worktree crate tests :: *", "fix/lock", "lockfile", "2026-12-01", "2099-01-01"},
+		qEntry{"pytest:tests/test_x.py::test_y", "card-9", "not in this log", "2026-12-01", "2099-01-01"},
+	))
+	code, out, _ := c.run("compare", "--quarantine", q, base, batch)
+	if code != 0 {
+		t.Fatalf("a stale entry is reported, not failed on: exit %d\n%s", code, out)
+	}
+	stale := section(out, "STALE QUARANTINE")
+	if !strings.Contains(stale, advPop) || !strings.Contains(stale, "harness:graph") || strings.Contains(stale, "Worktree crate") || strings.Contains(stale, "pytest:") {
+		t.Fatalf("stale only where the entry's gate or runner ran to the end:\n%s", out)
+	}
+	unchecked := section(out, "QUARANTINE NOT CHECKED")
+	if !strings.Contains(unchecked, "Worktree crate tests :: *") || !strings.Contains(unchecked, "pytest:") {
+		t.Fatalf("an entry this log cannot confirm either way is listed as not checked:\n%s", out)
+	}
+
+	// A runner that stopped part way proves nothing about the tests after the stop.
+	cut := strings.Replace(cleanBase, nextestSummary, "", 1)
+	cutLog := c.file("cut.log", cut)
+	q = c.file("q2.json", quarantineJSON(qEntry{advPop, "fix/adv-pop", "fixed since", "2026-12-01", "2099-01-01"}))
+	_, out, _ = c.run("compare", "--quarantine", q, base, cutLog)
+	if strings.Contains(section(out, "STALE QUARANTINE"), advPop) || !strings.Contains(section(out, "QUARANTINE NOT CHECKED"), advPop) {
+		t.Fatalf("an incomplete gate cannot make an entry stale:\n%s", out)
+	}
+}
+
+// section returns the lines of out under the heading that starts with title.
+func section(out, title string) string {
+	var b strings.Builder
+	in := false
+	for _, l := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(l, title):
+			in = true
+		case in && strings.HasPrefix(l, "  "):
+			b.WriteString(l + "\n")
+		default:
+			in = false
+		}
+	}
+	return b.String()
+}
+
+func TestMalformedQuarantineFailsClosed(t *testing.T) {
+	c := newCLI(t)
+	base, batch := c.file("base.log", cleanBase), c.file("batch.log", withAdvPop)
+	ok := qEntry{advPop, "fix/adv-pop", "flake", "2026-12-01", "2099-01-01"}
+	with := func(f func(*qEntry)) string { e := ok; f(&e); return quarantineJSON(e) }
+	cases := map[string]string{
+		"not json":                "{",
+		"trailing data":           quarantineJSON(ok) + " {}",
+		"no version":              `{"entries": []}`,
+		"unknown version":         `{"version": 2, "entries": []}`,
+		"no entries":              `{"version": 1}`,
+		"unknown top-level field": `{"version": 1, "entries": [], "note": "x"}`,
+		"unknown entry field":     strings.Replace(quarantineJSON(ok), `"owner"`, `"card": "x", "owner"`, 1),
+		"duplicate member":        strings.Replace(quarantineJSON(ok), `"owner"`, `"owner": "a", "owner"`, 1),
+		"empty test":              with(func(e *qEntry) { e.test = "" }),
+		"padded test":             with(func(e *qEntry) { e.test = " " + advPop }),
+		"empty owner":             with(func(e *qEntry) { e.owner = "  " }),
+		"empty reason":            with(func(e *qEntry) { e.reason = "" }),
+		"bad added":               with(func(e *qEntry) { e.added = "2026-13-01" }),
+		"bad expires":             with(func(e *qEntry) { e.expires = "soon" }),
+		"expires before added":    with(func(e *qEntry) { e.added, e.expires = "2026-12-02", "2026-12-01" }),
+		"bare star":               with(func(e *qEntry) { e.test = "*" }),
+		"any gate":                with(func(e *qEntry) { e.test = "* :: nextest:gitpulse x" }),
+		"empty id":                with(func(e *qEntry) { e.test = "Rust tests with coverage :: " }),
+		"bare id with no runner":  with(func(e *qEntry) { e.test = "gitpulse adv_w3gb2_tests::adv_pop" }),
+		"duplicate test":          quarantineJSON(ok, ok),
+	}
+	for name, body := range cases {
+		q := c.file("q.json", body)
+		code, out, errs := c.run("compare", "--quarantine", q, base, batch)
+		if code != 5 || !strings.Contains(errs, "quarantine") {
+			t.Errorf("%s: a malformed quarantine must fail closed (exit 5): exit %d\n%s%s", name, code, out, errs)
+		}
+	}
+	code, out, errs := c.run("compare", "--quarantine", filepath.Join(c.dir, "missing.json"), base, batch)
+	if code != 5 || !strings.Contains(errs, "quarantine") {
+		t.Errorf("a named quarantine that is missing fails closed: exit %d\n%s%s", code, out, errs)
+	}
+	if code, _, _ := c.run("compare", base, batch, "--quarantine"); code != 64 {
+		t.Errorf("--quarantine with no file is a usage error: exit %d", code)
+	}
+}
+
+func TestNoQuarantineFlagLeavesTheOutputUnchanged(t *testing.T) {
+	c := newCLI(t)
+	base, batch := c.file("base.log", cleanBase), c.file("batch.log", withAdvPop)
+	_, out, _ := c.run("compare", "--json", base, batch)
+	for _, field := range []string{"quarantined", "stale_quarantine", "expired_quarantine", "unchecked_quarantine"} {
+		if strings.Contains(out, field) {
+			t.Fatalf("without --quarantine the json carries no %s:\n%s", field, out)
+		}
+	}
+}
+
+func TestQuarantineExpiresAfterItsLastDay(t *testing.T) {
+	base, batch := extract(t, cleanBase), extract(t, withAdvPop)
+	q, err := ParseQuarantine(strings.NewReader(quarantineJSON(qEntry{advPop, "o", "r", "2026-12-01", "2026-12-10"})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	day := func(s string) time.Time {
+		d, err := time.Parse(time.DateOnly, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	if c := ApplyQuarantine(Compare(base, batch), base, batch, q, day("2026-12-10")); c.Verdict != "clean" || len(c.Quarantined) != 1 {
+		t.Fatalf("on its expiry day the entry still applies: %+v", c)
+	}
+	if c := ApplyQuarantine(Compare(base, batch), base, batch, q, day("2026-12-11")); c.Verdict != "new-failures" || len(c.ExpiredQuarantine) != 1 {
+		t.Fatalf("the day after its expiry the entry is expired: %+v", c)
 	}
 }

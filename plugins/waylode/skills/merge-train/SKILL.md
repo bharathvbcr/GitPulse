@@ -77,11 +77,13 @@ mkdir -p "$LOGS"
 go -C <this skill's directory>/failset build -o "$LOGS/failset" .
 ```
 
-`failset compare <base-log> <batch-log>` exits:
+`failset compare [--json] [--quarantine <file>] <base-log> <batch-log>` exits:
 - **0** clean;
 - **1** new failures;
 - **2** cannot compare: a log has no verdict, because it was killed, ran out of disk, or is still running;
-- **3** partial: no new failures where it could compare, but something could not be compared.
+- **3** partial: no new failures where it could compare, but something could not be compared;
+- **4** a quarantine entry has expired (and there is no new failure): renew it with a new expiry and a reason, or remove it;
+- **5** the quarantine file is missing, unreadable or malformed. It fails closed: nothing was compared.
 
 **Supported gate output.** `failset` recognises:
 - **Wrapper summaries:** a `ci-local.mjs`-style summary block (`--continue`, `--only`, or default), a `verify.sh` printing `==> step` lines, and a `local-ci.js` step table.
@@ -120,9 +122,20 @@ Otherwise run it again. A base log from a different main, from different tools o
 
 ### 5. Compare
 
-Run `"$LOGS/failset" compare <base-log> <batch-log>`, and read every section, not just the verdict:
+**Judge the batch against the base with the repository's quarantine applied.** A quarantine is the repository's committed list of failures main is known to carry, each with an owner (a branch or a card), a reason, the date it was added and an expiry date. Waylode keeps its list at `.gitpulse/quarantine.json`; another repository names its own in its instructions.
+
+- **Read the quarantine from main, never from the batch.** A batch that edits the list could quarantine its own failures. Write main's copy beside the logs and pass that:
+  `git show main:.gitpulse/quarantine.json > "$LOGS/quarantine-<main-sha12>.json"`. When the batch changes the file, say so in the report: its entries only take effect once it lands.
+- When the repository has no quarantine file, leave the flag off. Never pass an empty or made-up file to get a clean verdict.
+
+Run `"$LOGS/failset" compare --quarantine "$LOGS/quarantine-<main-sha12>.json" <base-log> <batch-log>`, and read every section, not just the verdict:
 
 - **NEW FAILURES:** failures the batch has and main does not.
+- **QUARANTINED:** batch failures a quarantine entry covers, with the entry's owner, expiry and reason. They do not fail the verdict by themselves. List them in the report.
+  - A quarantined gate with no per-test detail (`<gate> :: *`) stays under MASKED as well: a new failure inside it cannot be seen.
+- **EXPIRED QUARANTINE:** an entry past its expiry covers nothing, and the compare fails (exit 4, or 1 when its failure is now new). Tell the owner; renewing it is their call, with a new reason.
+- **STALE QUARANTINE:** the entry's test did not fail in a gate whose runner ran to the end on the batch. Report it so the entry is removed.
+- **QUARANTINE NOT CHECKED:** the batch log cannot show either way (the entry's gate is absent, skipped, or stopped part way). This is not stale.
 - **MASKED:** the gate already failed on main with no per-test detail (fmt, clippy, lint, a coverage floor). A new failure inside it cannot be told apart. Compare that gate's own error lines by hand and report what you found.
 - **NOT COMPARED:** a gate that ran in only one log, one that was skipped in both, or one whose test runner stopped part way. This is not a pass. Name each one in the report.
   - A gate skipped on this platform in both logs keeps the verdict at `partial`: the batch's effect on it is unknown.

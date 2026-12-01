@@ -3,7 +3,8 @@
 // it was merged onto did not already have?
 //
 //	failset extract <log>            the failures one log reports (JSON)
-//	failset compare <base> <batch>   the batch's failures that are new
+//	failset compare [--json] [--quarantine <file>] <base> <batch>
+//	                                 the batch's failures that are new
 //
 // A gate's own exit status cannot answer it. Main is often already red, so a
 // batch merged onto it fails too, whatever the batch did. What separates the
@@ -24,9 +25,17 @@
 //   - a gate that failed on the base without per-test detail, so a new
 //     failure inside it cannot be told apart from the old one: "partial"
 //
+// A quarantine (--quarantine, see ParseQuarantine) names failures the default
+// branch is known to carry, each with an owner, a reason and an expiry date.
+// A batch failure an entry covers is listed under QUARANTINED and does not by
+// itself fail the verdict; an expired entry fails the compare; an entry whose
+// test did not fail where its gate ran to the end is listed as stale; a
+// quarantine file that is missing or malformed fails closed.
+//
 // Exit status of compare: 0 clean, 1 new failures, 2 not comparable,
 // 3 partial (no new failures where it could compare, but not everything
-// could be compared), 64 usage.
+// could be compared), 4 a quarantine entry has expired (and no new failure),
+// 5 the quarantine file is missing or malformed, 64 usage.
 package main
 
 import (
@@ -38,6 +47,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Opaque is the id recorded for a gate that failed with no finer failure.
@@ -54,6 +64,11 @@ type Report struct {
 	Incomplete []string `json:"incomplete"`
 	Gates      []Gate   `json:"gates"`
 	Failures   []string `json:"failures"`
+	// Kinds names, per gate, the test runners whose output the gate printed
+	// (nextest, libtest, vitest, go, pytest, playwright, harness). A
+	// quarantine reads it to tell a test that did not fail from one whose
+	// runner never ran there.
+	Kinds map[string][]string `json:"-"`
 }
 
 // Gate is one step of the runner, in the order the log first named it.
@@ -76,6 +91,12 @@ type Comparison struct {
 	Masked      []string `json:"masked"`
 	NotCompared []string `json:"not_compared"`
 	Fixed       []string `json:"fixed"`
+
+	// Filled only when a quarantine is applied (ApplyQuarantine).
+	Quarantined         []string `json:"quarantined,omitempty"`
+	StaleQuarantine     []string `json:"stale_quarantine,omitempty"`
+	ExpiredQuarantine   []string `json:"expired_quarantine,omitempty"`
+	UncheckedQuarantine []string `json:"unchecked_quarantine,omitempty"`
 }
 
 const (
@@ -180,6 +201,7 @@ type parser struct {
 	goPending  []string                     // go: failed tests waiting for their package line
 	open       map[string]map[string]string // gate -> runner -> why it is not complete
 	summarised map[string]bool              // gate + runner that printed its summary
+	kinds      map[string]map[string]bool   // gate -> the runner kinds it printed
 
 	// Standalone generic test runners (used only if no wrapper format matched).
 	genericRunners map[string]string // runner -> "passed" | "failed"
@@ -196,7 +218,7 @@ type parser struct {
 }
 
 func newParser() *parser {
-	return &parser{format: FormatUnknown, gate: "(top)", status: map[string]string{}, ids: map[string]map[string]bool{}, open: map[string]map[string]string{}, summarised: map[string]bool{},
+	return &parser{format: FormatUnknown, gate: "(top)", status: map[string]string{}, ids: map[string]map[string]bool{}, open: map[string]map[string]string{}, summarised: map[string]bool{}, kinds: map[string]map[string]bool{},
 		genericRunners: map[string]string{}, genericOpen: map[string]string{},
 		named: map[string]bool{}, prevOf: map[string]string{}, children: map[string][]string{}}
 }
@@ -289,6 +311,14 @@ func (p *parser) runner(name string, started bool, why string) {
 	} else {
 		delete(p.open[p.gate], name)
 	}
+}
+
+// saw records that a runner of the given kind printed output in the current gate.
+func (p *parser) saw(kind string) {
+	if p.kinds[p.gate] == nil {
+		p.kinds[p.gate] = map[string]bool{}
+	}
+	p.kinds[p.gate][kind] = true
 }
 
 func (p *parser) see(gate string) {
@@ -485,6 +515,22 @@ func (p *parser) line(raw string) {
 	}
 
 	// Test runners.
+	switch {
+	case nextestDone.MatchString(l), nextestStart.MatchString(l):
+		p.saw("nextest")
+	case vitestDone.MatchString(l), vitestStart.MatchString(l):
+		p.saw("vitest")
+	case libtestSummary.MatchString(l), libtestBin.MatchString(l):
+		p.saw("libtest")
+	case pytestStart.MatchString(l), pytestDone.MatchString(l), pytestFail.MatchString(l):
+		p.saw("pytest")
+	case goRunStart.MatchString(l), goPkgPass.MatchString(l), goFail.MatchString(l), goPkgFail.MatchString(l):
+		p.saw("go")
+	case pwFail.MatchString(l):
+		p.saw("playwright")
+	case harnessFail.MatchString(l):
+		p.saw("harness")
+	}
 	if m := nextestDone.FindStringSubmatch(l); m != nil {
 		why := ""
 		if m[1] != "" && m[1] != m[2] {
@@ -597,6 +643,12 @@ func (p *parser) foldUnnamed() {
 			}
 			p.open[cur][runner] = why
 		}
+		for kind := range p.kinds[g] {
+			if p.kinds[cur] == nil {
+				p.kinds[cur] = map[string]bool{}
+			}
+			p.kinds[cur][kind] = true
+		}
 		delete(p.status, g)
 	}
 	p.order = kept
@@ -626,7 +678,7 @@ func (p *parser) report() Report {
 		p.foldUnnamed()
 	}
 	if p.format == FormatUnknown && (len(p.genericRunners) > 0 || len(p.genericOpen) > 0) {
-		r := Report{Format: FormatGeneric, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}}
+		r := Report{Format: FormatGeneric, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}, Kinds: map[string][]string{}}
 		runners := map[string]bool{}
 		for name := range p.genericRunners {
 			runners[name] = true
@@ -639,6 +691,10 @@ func (p *parser) report() Report {
 			names = append(names, name)
 		}
 		sort.Strings(names)
+		for _, name := range names {
+			// A standalone runner's gate is the runner itself.
+			r.Kinds[name] = []string{strings.TrimSuffix(name, "-test")}
+		}
 		byGate := map[string]map[string]bool{}
 		for id := range p.ids["(top)"] {
 			g := genericGateForID(id)
@@ -679,7 +735,13 @@ func (p *parser) report() Report {
 		sort.Strings(r.Failures)
 		return r
 	}
-	r := Report{Format: p.format, Complete: p.complete, Reason: p.reason, StoppedAt: p.stoppedAt, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}}
+	r := Report{Format: p.format, Complete: p.complete, Reason: p.reason, StoppedAt: p.stoppedAt, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}, Kinds: map[string][]string{}}
+	for g, kinds := range p.kinds {
+		for kind := range kinds {
+			r.Kinds[g] = append(r.Kinds[g], kind)
+		}
+		sort.Strings(r.Kinds[g])
+	}
 	if p.format == FormatUnknown {
 		r.Complete = false
 		r.Reason = "no gate runner this tool reads (a ci-local.mjs summary or step headers, a verify.sh, a local-ci.js step table, or a standalone cargo/vitest/go/pytest summary) was found in the log"
@@ -890,7 +952,7 @@ func printList(w io.Writer, title string, items []string) {
 
 func run(args []string, stdout, stderr io.Writer) int {
 	usage := func() int {
-		fmt.Fprintln(stderr, "usage: failset extract <log> | failset compare [--json] <base-log> <batch-log>")
+		fmt.Fprintln(stderr, "usage: failset extract <log> | failset compare [--json] [--quarantine <file>] <base-log> <batch-log>")
 		return 64
 	}
 	if len(args) < 1 {
@@ -917,13 +979,33 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	case "compare":
-		rest := args[1:]
-		asJSON := len(rest) > 0 && rest[0] == "--json"
-		if asJSON {
-			rest = rest[1:]
+		var rest []string
+		asJSON, quarantinePath := false, ""
+		for i := 1; i < len(args); i++ {
+			switch args[i] {
+			case "--json":
+				asJSON = true
+			case "--quarantine":
+				if i+1 >= len(args) || args[i+1] == "" {
+					return usage()
+				}
+				i++
+				quarantinePath = args[i]
+			default:
+				rest = append(rest, args[i])
+			}
 		}
 		if len(rest) != 2 {
 			return usage()
+		}
+		var q *Quarantine
+		if quarantinePath != "" {
+			read, err := ReadQuarantine(quarantinePath)
+			if err != nil {
+				fmt.Fprintf(stderr, "failset: quarantine %s: %v\n", quarantinePath, err)
+				return 5
+			}
+			q = &read
 		}
 		base, err := extractFile(rest[0])
 		if err != nil {
@@ -936,6 +1018,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		c := Compare(base, batch)
+		if q != nil {
+			c = ApplyQuarantine(c, base, batch, *q, now())
+		}
 		if asJSON {
 			out, err := json.Marshal(c, json.Deterministic(true))
 			if err != nil {
@@ -949,9 +1034,13 @@ func run(args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintln(stdout, "cannot compare:", r)
 			}
 			printList(stdout, "NEW FAILURES", c.New)
+			printList(stdout, "QUARANTINED: batch failures a quarantine entry covers; they do not fail the verdict by themselves", c.Quarantined)
 			printList(stdout, "MASKED: the gate already failed on base with no per-test detail, so a new failure inside it cannot be told apart", c.Masked)
 			printList(stdout, "NOT COMPARED: ran in only one log, in neither, or stopped part way", c.NotCompared)
 			printList(stdout, "FIXED on the batch", c.Fixed)
+			printList(stdout, "EXPIRED QUARANTINE: these cover nothing, and the compare fails until each is renewed or removed", c.ExpiredQuarantine)
+			printList(stdout, "STALE QUARANTINE: the test did not fail where its gate ran to the end; remove the entry", c.StaleQuarantine)
+			printList(stdout, "QUARANTINE NOT CHECKED: this batch log cannot show whether the test still fails (its gate is absent, skipped or stopped part way)", c.UncheckedQuarantine)
 			fmt.Fprintln(stdout, "VERDICT:", c.Verdict)
 		}
 		switch c.Verdict {
@@ -961,6 +1050,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 1
 		case "partial":
 			return 3
+		case "quarantine-expired":
+			return 4
 		default:
 			return 2
 		}
@@ -968,6 +1059,284 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return usage()
 	}
 }
+
+// A quarantine is a repository's committed list of failures its default
+// branch is known to carry. Each entry is owned (a branch or a card that will
+// remove it), says why, and expires. failset compare --quarantine reads it:
+//
+//   - a batch failure an active entry covers is listed under QUARANTINED and
+//     does not by itself fail the verdict;
+//   - an entry past its expiry date covers nothing and fails the compare
+//     (exit 4) until it is renewed or removed;
+//   - an entry whose test did not fail, in a gate whose runner ran to the
+//     end on the batch, is listed as stale: remove it;
+//   - an entry the batch log cannot confirm either way (its gate is absent,
+//     skipped, or stopped part way) is listed as not checked;
+//   - a file that is missing, unreadable or malformed fails closed (exit 5).
+//
+// The file:
+//
+//	{"version": 1, "entries": [
+//	  {"test": "<id>", "owner": "<branch or card>", "reason": "<why>",
+//	   "added": "YYYY-MM-DD", "expires": "YYYY-MM-DD"}]}
+//
+// test is a failure id as failset extract prints it. Written with its gate
+// ("Rust tests with coverage :: nextest:waylode mcp::x") it covers that
+// failure in that gate only, and "<gate> :: *" covers a gate that fails
+// without per-test detail. Written without one ("nextest:waylode mcp::x") it
+// covers the test under any gate name, so one entry serves both a full
+// ci-local log and a single step's log; it must then start with its runner
+// (nextest:, libtest:, vitest:, go:, pytest:, playwright:, harness:). Dates
+// are UTC calendar days, and an entry applies through its expires day.
+
+// QuarantineVersion is the only file version this tool reads.
+const QuarantineVersion = 1
+
+// Quarantine is a parsed, validated quarantine file.
+type Quarantine struct {
+	Entries []QuarantineEntry
+}
+
+// QuarantineEntry is one quarantined failure.
+type QuarantineEntry struct {
+	Test    string `json:"test"`
+	Owner   string `json:"owner"`
+	Reason  string `json:"reason"`
+	Added   string `json:"added"`
+	Expires string `json:"expires"`
+}
+
+type quarantineFile struct {
+	Version *int               `json:"version"`
+	Entries *[]QuarantineEntry `json:"entries"`
+}
+
+// runnerKinds are the id prefixes failset gives the runners it reads.
+var runnerKinds = []string{"nextest", "libtest", "vitest", "go", "pytest", "playwright", "harness"}
+
+// kindOf returns the runner an id names, or "".
+func kindOf(id string) string {
+	for _, k := range runnerKinds {
+		if strings.HasPrefix(id, k+":") {
+			return k
+		}
+	}
+	return ""
+}
+
+// ParseQuarantine reads and validates a quarantine file. Any doubt about what
+// the file says is an error: an unknown field, a missing one, a duplicate, a
+// date that does not parse, or an id that could cover more than one failure
+// by accident.
+func ParseQuarantine(r io.Reader) (Quarantine, error) {
+	var f quarantineFile
+	if err := json.UnmarshalRead(r, &f, json.RejectUnknownMembers(true)); err != nil {
+		return Quarantine{}, err
+	}
+	if f.Version == nil {
+		return Quarantine{}, fmt.Errorf("no \"version\" (this tool reads version %d)", QuarantineVersion)
+	}
+	if *f.Version != QuarantineVersion {
+		return Quarantine{}, fmt.Errorf("version %d (this tool reads version %d)", *f.Version, QuarantineVersion)
+	}
+	if f.Entries == nil {
+		return Quarantine{}, fmt.Errorf("no \"entries\" list (an empty quarantine is \"entries\": [])")
+	}
+	seen := map[string]int{}
+	for i, e := range *f.Entries {
+		where := fmt.Sprintf("entry %d (%q)", i+1, e.Test)
+		if err := e.validate(); err != nil {
+			return Quarantine{}, fmt.Errorf("%s: %w", where, err)
+		}
+		if j, dup := seen[e.Test]; dup {
+			return Quarantine{}, fmt.Errorf("%s: the same test as entry %d", where, j)
+		}
+		seen[e.Test] = i + 1
+	}
+	return Quarantine{Entries: *f.Entries}, nil
+}
+
+func (e QuarantineEntry) validate() error {
+	for _, field := range []struct{ name, value string }{
+		{"test", e.Test}, {"owner", e.Owner}, {"reason", e.Reason}, {"added", e.Added}, {"expires", e.Expires},
+	} {
+		if strings.TrimSpace(field.value) == "" {
+			return fmt.Errorf("%q is empty", field.name)
+		}
+	}
+	if e.Test != strings.TrimSpace(e.Test) {
+		return fmt.Errorf("\"test\" has leading or trailing space, so it would match nothing")
+	}
+	if gate, id, qualified := strings.Cut(e.Test, " :: "); qualified {
+		if strings.TrimSpace(gate) == "" || strings.TrimSpace(id) == "" {
+			return fmt.Errorf("\"test\" needs both a gate and an id around \" :: \"")
+		}
+		if gate == Opaque {
+			return fmt.Errorf("\"test\" names every gate (%q); name the gate", Opaque)
+		}
+	} else {
+		if e.Test == Opaque {
+			return fmt.Errorf("\"test\" is %q, which would cover every opaque failure; write \"<gate> :: %s\"", Opaque, Opaque)
+		}
+		if kindOf(e.Test) == "" {
+			return fmt.Errorf("\"test\" names no gate, so it must start with its runner (%s:)", strings.Join(runnerKinds, ":, "))
+		}
+	}
+	added, err := time.Parse(time.DateOnly, e.Added)
+	if err != nil {
+		return fmt.Errorf("\"added\" is not a YYYY-MM-DD date: %w", err)
+	}
+	expires, err := time.Parse(time.DateOnly, e.Expires)
+	if err != nil {
+		return fmt.Errorf("\"expires\" is not a YYYY-MM-DD date: %w", err)
+	}
+	if expires.Before(added) {
+		return fmt.Errorf("\"expires\" (%s) is before \"added\" (%s)", e.Expires, e.Added)
+	}
+	return nil
+}
+
+// ReadQuarantine reads a quarantine file by path.
+func ReadQuarantine(path string) (Quarantine, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Quarantine{}, err
+	}
+	defer f.Close()
+	return ParseQuarantine(f)
+}
+
+// covers reports whether the entry names this failure.
+func (e QuarantineEntry) covers(failure string) bool {
+	if strings.Contains(e.Test, " :: ") {
+		return failure == e.Test
+	}
+	_, id, _ := strings.Cut(failure, " :: ")
+	return id == e.Test
+}
+
+func (e QuarantineEntry) label() string {
+	return fmt.Sprintf("[owner: %s; until %s; %s]", e.Owner, e.Expires, e.Reason)
+}
+
+// checkedWithoutFailing reports whether the batch shows the entry's test
+// ran without failing: the gate it names (or, for an id without a gate, a
+// gate whose output came from its runner) ran to the end, passed or failed.
+// A gate that is absent, skipped, not applicable, stopped part way, or whose
+// outcome was never printed proves nothing.
+func (e QuarantineEntry) checkedWithoutFailing(batch Report) bool {
+	finished := func(status string) bool { return status == "passed" || status == "failed" }
+	if gate, _, qualified := strings.Cut(e.Test, " :: "); qualified {
+		for _, g := range batch.Gates {
+			if g.Name == gate {
+				return finished(g.Status)
+			}
+		}
+		return false
+	}
+	kind := kindOf(e.Test)
+	for _, g := range batch.Gates {
+		if !finished(g.Status) {
+			continue
+		}
+		for _, k := range batch.Kinds[g.Name] {
+			if k == kind {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ApplyQuarantine reads a comparison again with the quarantine applied, on
+// the UTC calendar day of today.
+func ApplyQuarantine(c Comparison, base, batch Report, q Quarantine, today time.Time) Comparison {
+	day := today.UTC().Format(time.DateOnly)
+	var active []QuarantineEntry
+	for _, e := range q.Entries {
+		if e.Expires < day { // YYYY-MM-DD sorts as it reads
+			c.ExpiredQuarantine = append(c.ExpiredQuarantine, e.Test+" "+e.label())
+			continue
+		}
+		active = append(active, e)
+	}
+	coveredBy := func(failure string) (QuarantineEntry, bool) {
+		for _, e := range active {
+			if e.covers(failure) {
+				return e, true
+			}
+		}
+		return QuarantineEntry{}, false
+	}
+	if c.Verdict != "not-comparable" {
+		used := map[string]bool{}
+		for _, f := range batch.Failures {
+			if e, ok := coveredBy(f); ok {
+				used[e.Test] = true
+				c.Quarantined = append(c.Quarantined, f+" "+e.label())
+			}
+		}
+		// A quarantined failure leaves NEW. One with no per-test detail
+		// still hides whatever else failed inside its gate, so it is
+		// MASKED rather than gone.
+		var stillNew []string
+		for _, f := range c.New {
+			if e, ok := coveredBy(f); ok {
+				if strings.HasSuffix(f, " :: "+Opaque) {
+					c.Masked = append(c.Masked, f+" (quarantined by "+e.Owner+"; a new failure inside this gate cannot be seen)")
+				}
+				continue
+			}
+			stillNew = append(stillNew, f)
+		}
+		c.New = stillNew
+		if c.New == nil {
+			c.New = []string{}
+		}
+		var stillMasked []string
+		for _, f := range c.Masked {
+			// Per-test failures inside a gate that failed opaquely on the
+			// base leave MASKED when quarantined; the opaque gate itself
+			// stays there.
+			if _, ok := coveredBy(f); ok && !strings.HasSuffix(f, " :: "+Opaque) {
+				continue
+			}
+			stillMasked = append(stillMasked, f)
+		}
+		c.Masked = stillMasked
+		if c.Masked == nil {
+			c.Masked = []string{}
+		}
+		for _, e := range active {
+			if used[e.Test] {
+				continue
+			}
+			if e.checkedWithoutFailing(batch) {
+				c.StaleQuarantine = append(c.StaleQuarantine, e.Test+" "+e.label())
+			} else {
+				c.UncheckedQuarantine = append(c.UncheckedQuarantine, e.Test+" "+e.label())
+			}
+		}
+	}
+	for _, s := range [][]string{c.New, c.Masked, c.Quarantined, c.StaleQuarantine, c.ExpiredQuarantine, c.UncheckedQuarantine} {
+		sort.Strings(s)
+	}
+	switch {
+	case c.Verdict == "not-comparable":
+	case len(c.New) > 0:
+		c.Verdict = "new-failures"
+	case len(c.ExpiredQuarantine) > 0:
+		c.Verdict = "quarantine-expired"
+	case len(c.Masked) > 0 || len(c.NotCompared) > 0:
+		c.Verdict = "partial"
+	default:
+		c.Verdict = "clean"
+	}
+	return c
+}
+
+// now is the clock a quarantine's expiry is read against.
+var now = time.Now
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
