@@ -55,6 +55,31 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     expect(packageVersion("wry"), "wry is in Cargo.lock").toBeDefined();
   });
 
+  // RUSTSEC-2026-0574 to -0582 (heapless 0.8 under faster-hex 0.10, via gix-hash 0.28)
+  // and RUSTSEC-2026-0486 (rustix < 1.1.6). gix 0.91 moved faster-hex to 2.x, which
+  // needs heapless 0.9.4 (patched), so a roll-back of gix re-adds the nine findings.
+  // crates/waylode-worktree carries its own lockfile for the same graph and is
+  // scanned by Scorecard's OSV check separately from src-tauri.
+  it("keeps every Cargo.lock off heapless 0.8 and rustix below 1.1.6", () => {
+    const locks: Array<[string, string]> = [
+      ["src-tauri/Cargo.lock", LOCK],
+      ["crates/waylode-worktree/Cargo.lock", readFileSync(join(REPO, "crates", "waylode-worktree", "Cargo.lock"), "utf8")],
+    ];
+    for (const [label, text] of locks) {
+      const versions = (name: string) =>
+        text
+          .split("[[package]]\n")
+          .filter((block) => new RegExp(`^name = "${name}"$`, "m").test(block))
+          .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1]);
+      expect(versions("gix").length, `${label} locks gix`).toBeGreaterThan(0);
+      for (const v of versions("gix")) expect(atLeast(v, "0.91.0"), `${label} gix ${v}`).toBe(true);
+      for (const v of versions("heapless")) {
+        expect(/^0\.8\./.test(v ?? ""), `${label} heapless ${v}`).toBe(false);
+      }
+      for (const v of versions("rustix")) expect(atLeast(v, "1.1.6"), `${label} rustix ${v}`).toBe(true);
+    }
+  });
+
   it("locks urlpattern 0.6, which does not depend on unic-*", () => {
     expect(packageVersion("urlpattern")).toBe("0.6.0");
     expect(LOCK, "unic-ucd-ident is the urlpattern 0.3 leaf").not.toMatch(
