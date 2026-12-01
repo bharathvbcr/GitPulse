@@ -1478,10 +1478,8 @@
       onError: (error) => console.warn("terminal: split groups were not published", error),
     });
     splitPublisher = publisher;
-    return () => {
-      if (splitPublisher === publisher) splitPublisher = null;
-      void publisher.dispose();
-    };
+    // The next publisher replaces this one; a disposed one ignores later updates.
+    return () => void publisher.dispose();
   });
   $effect(() => {
     void splitPublishKey;
@@ -1508,12 +1506,12 @@
       );
     // Peers register a moment after their pane starts: look again shortly, then now and then.
     const soon = setTimeout(load, 1_500);
-    const every = setInterval(load, 30_000);
+    const stopEvery = createAdaptiveTimer(() => void load(), 30_000);
     void load();
     return () => {
       cancelled = true;
       clearTimeout(soon);
-      clearInterval(every);
+      stopEvery();
     };
   });
   let collisionSummary = $state<CollisionRisk | null>(null);
