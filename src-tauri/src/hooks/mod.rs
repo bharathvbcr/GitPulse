@@ -81,6 +81,7 @@ pub use notify_input::SESSION_END_HOST_TIMEOUT;
 use notify_outcome::send_unsupported as notify_send;
 pub use notify_outcome::{diagnostic, Diagnostic, HookError, SendError};
 pub mod signal_guard;
+mod split_notice;
 mod turn_checkpoint;
 pub mod worktree;
 
@@ -5899,6 +5900,7 @@ pub fn run_peer_inbox(input: &HookInput) -> HookOutput {
     let output = deliver_within(PEER_INBOX_BUDGET, input, move || {
         peer_inbox_in_default(&owned)
     });
+    let output = split_notice::attach(output, input);
     if input.hook_event_name == "UserPromptSubmit" {
         let _ = turn_checkpoint::at_turn_start(input);
     }

@@ -396,6 +396,7 @@
     "allow-cmd-terminal-session-ledger-dismiss",
     "allow-cmd-terminal-session-ledger-reopen-check",
     "allow-cmd-terminal-set-split-child-grid",
+    "allow-cmd-terminal-publish-split-groups",
     "allow-cmd-terminal-set-title",
     "allow-cmd-terminal-spawn",
     "allow-cmd-terminal-transcript",

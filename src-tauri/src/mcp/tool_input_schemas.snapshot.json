@@ -1034,6 +1034,14 @@
         "maxLength": 32,
         "minLength": 1,
         "type": "string"
+      },
+      "split": {
+        "description": "Optional scope 'mine': only peers registered from the other panes of the caller's own terminal split group in the Waylode app",
+        "enum": [
+          "mine"
+        ],
+        "maxLength": 32,
+        "type": "string"
       }
     },
     "required": [

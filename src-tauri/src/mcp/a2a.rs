@@ -10,6 +10,7 @@
 //!   a live GitPulse GUI owner is running).
 
 use crate::agent_mailbox::{EnvelopeProvenance, Mailbox, MailboxError, PeerDeposit};
+use crate::engine::agent_bus::split_groups::{self, SplitLookup};
 use crate::engine::agent_bus::{
     self, AgentBusMessage, ClaimConflict, ClaimTransferRequest, PeerCapabilities,
     PeerDeliveryReceipt, PeerPresence, PeerRecord, PeerResolutionError, PeerRichUpsert, PeerUpsert,
@@ -169,6 +170,55 @@ fn resolve_caller_identity() -> CallerIdentity {
         anc_pid,
         anc_start_ns,
         anc_provider,
+    }
+}
+
+/// The caller's own terminal pane: its `WAYLODE_TERMINAL_SESSION` when that is a plain id, else
+/// the pane recorded by the live peer its ancestor agent process registered as. A claim, like the
+/// rest of the caller's environment: it scopes what the caller is shown, never what it may do.
+fn caller_terminal_session(
+    caller: &CallerIdentity,
+    reconciled: &[agent_bus::ReconciledPeer],
+) -> Option<String> {
+    if let Some(tid) = caller
+        .env_terminal_id
+        .as_deref()
+        .filter(|t| split_groups::is_plain_id(t))
+    {
+        return Some(tid.to_string());
+    }
+    let apid = caller.anc_pid?;
+    reconciled
+        .iter()
+        .find(|p| {
+            p.liveness == "live"
+                && p.record.pid == Some(apid)
+                && match (p.record.proc_start_ns, caller.anc_start_ns) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                }
+        })
+        .and_then(|p| p.record.terminal_session_id.clone())
+        .filter(|t| split_groups::is_plain_id(t))
+}
+
+/// Where the caller's pane stands, and the pane itself.
+fn caller_split(
+    repo_path: &str,
+    reconciled: &[agent_bus::ReconciledPeer],
+) -> (Option<String>, SplitLookup) {
+    let caller = resolve_caller_identity();
+    match caller_terminal_session(&caller, reconciled) {
+        Some(tid) => {
+            let lookup = split_groups::lookup(repo_path, &tid);
+            (Some(tid), lookup)
+        }
+        None => (
+            None,
+            SplitLookup::Unknown(
+                "this caller is not running in a Waylode terminal pane (no WAYLODE_TERMINAL_SESSION, and no live peer of its agent process names one)".to_string(),
+            ),
+        ),
     }
 }
 
@@ -814,6 +864,42 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     if let Some(ref wanted) = capability {
         peers.retain(|p| p.record.skills.iter().any(|c| c == wanted));
     }
+    // `split: "mine"`: only peers registered from the other panes of the caller's split group.
+    // An unknown split empties the list and fails the answer, never reads as "no peers".
+    let split = a.split.as_ref().map(|_| {
+        let (tid, lookup) = caller_split(&a.repo_path, &known);
+        let tid_ref = tid.as_deref().unwrap_or("");
+        let (group_id, members) = match &lookup {
+            SplitLookup::InSplit { group_id, members } => (Some(group_id.clone()), members.clone()),
+            _ => (None, Vec::new()),
+        };
+        peers.retain(|p| {
+            p.record
+                .terminal_session_id
+                .as_deref()
+                .is_some_and(|t| t != tid_ref && members.iter().any(|m| m == t))
+        });
+        let joined = split_groups::join_members(&members, tid_ref, &known);
+        let unreachable = joined
+            .iter()
+            .filter(|m| !m.is_self && m.peers.is_empty())
+            .count();
+        let reason = match &lookup {
+            SplitLookup::Unknown(why) => Some(why.clone()),
+            _ => None,
+        };
+        json!({
+            "state": lookup.state(),
+            "reason": reason,
+            "terminal_session_id": tid,
+            "group_id": group_id,
+            "members": joined,
+            "unreachable_panes": unreachable,
+        })
+    });
+    let split_unknown = split
+        .as_ref()
+        .and_then(|s| s["reason"].as_str().map(str::to_string));
     let mut discovery = discovery_report(
         &a.repo_path,
         &known,
@@ -836,14 +922,22 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     // observe a kind leaves `ok` alone (it would be false on every platform where a kind cannot be
     // scanned) and is reported per peer as `liveness: "unknown"`, never `"exited"`. It is named in
     // `scan_error`, not `error`: a non-empty `error` marks the whole answer incomplete.
-    let error = listing.worktrees_error.as_ref().map(|e| {
-        format!(
-            "the worktree listing failed ({e}); worktrees came from {}",
-            listing.worktrees_source
-        )
-    });
-    Ok(json!({
-        "ok": listing.worktrees_ok,
+    let error = listing
+        .worktrees_error
+        .as_ref()
+        .map(|e| {
+            format!(
+                "the worktree listing failed ({e}); worktrees came from {}",
+                listing.worktrees_source
+            )
+        })
+        .or_else(|| {
+            split_unknown
+                .as_ref()
+                .map(|why| format!("split_unknown: {why}"))
+        });
+    let mut answer = json!({
+        "ok": listing.worktrees_ok && split_unknown.is_none(),
         "repo_path": a.repo_path,
         "total": peers.len(),
         "peers": peers,
@@ -853,7 +947,11 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
         "scan_error": listing.scan_error,
         "error": error,
         "discovery": discovery,
-    }))
+    });
+    if let Some(split) = split {
+        answer["split"] = split;
+    }
+    Ok(answer)
 }
 
 /// Why a peer listing is what it is: how many peers each provider has and whether a hook (or a
@@ -1557,10 +1655,13 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     // `provider:<name>` is a prefix only (peer ids such as `remote:<handle>` contain colons),
     // and fans out to every live peer of that provider like `all` does to every live peer.
     let provider_class = to_peer_opt.and_then(agent_bus::provider_class_of);
+    // `split:mine` fans out to the other panes of the caller's split group. It is matched before
+    // the single-peer path, where it could otherwise name a role or branch of that spelling.
+    let split_class = to_peer_opt.is_some_and(split_groups::is_split_selector);
 
     // Single peer path (exact legacy behavior & response shape).
     if let Some(selector) = to_peer_opt {
-        if !selector.eq_ignore_ascii_case("all") && provider_class.is_none() {
+        if !selector.eq_ignore_ascii_case("all") && provider_class.is_none() && !split_class {
             let target = resolve_send_target(&a.repo_path, selector)?;
             return deliver_to_target(
                 &a.repo_path,
@@ -1585,8 +1686,28 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     let mut failed_count = 0usize;
     let mut first_success: Option<Value> = None;
 
-    if is_broadcast || provider_class.is_some() {
-        let chosen: Vec<ReconciledPeer> = match to_peer_opt.filter(|_| provider_class.is_some()) {
+    // The other panes of the caller's split that run no reachable agent, named in the answer.
+    let mut split_unreachable: Option<Vec<String>> = None;
+    if is_broadcast || provider_class.is_some() || split_class {
+        let chosen: Vec<ReconciledPeer> = match to_peer_opt
+            .filter(|_| provider_class.is_some() || split_class)
+        {
+            Some(_) if split_class => {
+                let (tid, lookup) = caller_split(&a.repo_path, &reconciled);
+                let tid = tid.unwrap_or_default();
+                let chosen =
+                    split_groups::resolve_split_targets(&lookup, &tid, from_clean, &reconciled)?;
+                if let SplitLookup::InSplit { members, .. } = &lookup {
+                    split_unreachable = Some(
+                        split_groups::join_members(members, &tid, &reconciled)
+                            .into_iter()
+                            .filter(|m| !m.is_self && m.peers.is_empty())
+                            .map(|m| m.terminal_session_id)
+                            .collect(),
+                    );
+                }
+                chosen
+            }
             Some(selector) => agent_bus::resolve_provider_class(&reconciled, selector, from_clean)
                 .map_err(|e| e.into_command_error().into_message())?,
             None => reconciled
@@ -1841,6 +1962,8 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
 
     let summary_target = if is_broadcast {
         "all".to_string()
+    } else if split_class {
+        split_groups::SPLIT_SELECTOR.to_string()
     } else if let Some(provider) = &provider_class {
         format!("provider:{provider}")
     } else {
@@ -1914,6 +2037,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "delivered_count": delivered_count,
         "failed_count": failed_count,
         "deliveries": deliveries,
+        "split_unreachable_panes": split_unreachable,
     }))
 }
 
