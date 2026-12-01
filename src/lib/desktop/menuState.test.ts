@@ -761,13 +761,17 @@ describe("createMenuPickGuard", () => {
   });
   it("applies the prompt rule to every lazy command by exactly the dispatcher's per-name rule", () => {
     const { state, guard } = setup();
-    const held = LAZY_MENU_COMMAND_NAMES.filter((name) => blockedWhilePromptingCommand(name));
+    // The oracle is the dispatcher's own per-item set, asked by the item id a name maps to
+    // (createBranch is create-branch), not the helper under test.
+    const heldByDispatcher = (name: string) => blockedWhilePrompting(name.replace(/([A-Z])/g, "-$1").toLowerCase());
+    const held = LAZY_MENU_COMMAND_NAMES.filter((name) => heldByDispatcher(name));
     // The table must split the names, or the loop below checks nothing.
     expect(held.length).toBeGreaterThan(0);
     expect(held.length).toBeLessThan(LAZY_MENU_COMMAND_NAMES.length);
     for (const name of LAZY_MENU_COMMAND_NAMES) {
       state.prompt = true;
-      expect(guard(name)(), `${name} with a prompt open`).toBe(!blockedWhilePromptingCommand(name));
+      expect(blockedWhilePromptingCommand(name), `${name} helper agrees with the dispatcher set`).toBe(heldByDispatcher(name));
+      expect(guard(name)(), `${name} with a prompt open`).toBe(!heldByDispatcher(name));
       state.prompt = false;
       expect(guard(name)(), `${name} with no prompt`).toBe(true);
     }

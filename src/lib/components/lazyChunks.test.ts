@@ -164,6 +164,14 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     // `shellHandlers` is the declaration or the plain hand-off as an argument.
     const mentions = [...app.matchAll(/\bshellHandlers\b(\s*[^\s])?/g)].map((match) => match[1]?.trim());
     expect(mentions, "the declaration and one hand-off, nothing assigned or spread into it").toEqual([":", ","]);
+    // The hand-off to boot is the bare identifier, alone on its line as the last
+    // argument. A spread followed by overrides (`{ ...shellHandlers, checkUpdates }`),
+    // `Object.assign({}, shellHandlers, {...})` or any other wrapper puts something
+    // after the guarded set that this scan of the literal cannot see.
+    expect(app).toMatch(/\[\.\.\.\$repoStore\.recentRepos\],\n[ \t]*shellHandlers,\n[ \t]*\);/);
+    // And no other object literal in App.svelte names a lazy command as a key.
+    const keyed = LAZY_MENU_COMMAND_NAMES.filter((name) => new RegExp(`(?<![\\w$.])${name}\\s*:(?!:)`).test(app.replace(/\/\/[^\n]*/g, "")));
+    expect(keyed, "a lazy command defined as a key somewhere in App.svelte").toEqual([]);
   });
 
   it("no other eager module statically imports them either", () => {

@@ -5,7 +5,19 @@ const diagnosticsError = vi.fn();
 vi.mock("../stores/toastStore", () => ({ toastStore: { error: (m: string) => toastError(m) } }));
 vi.mock("../diagnostics/diagnostics", () => ({ diagnostics: { error: (...a: unknown[]) => diagnosticsError(...a) } }));
 
-import { createLazyMenuCommands, LAZY_MENU_COMMAND_NAMES } from "./menuCommandsLazy";
+import { createLazyMenuCommands, LAZY_MENU_COMMAND_NAMES, type LazyMenuCommands } from "./menuCommandsLazy";
+
+/**
+ * The commands that take arguments, with a representative argument list for each.
+ * Typed from LazyMenuCommands: a command that gains a parameter must be listed
+ * here (the table fails to compile without it), and a command that is listed
+ * here must take exactly these arguments.
+ */
+type ArgTaking = {
+  [K in keyof LazyMenuCommands as Parameters<LazyMenuCommands[K]> extends [] ? never : K]: Parameters<LazyMenuCommands[K]>;
+};
+const ARGUMENTS: ArgTaking = { activateRepo: ["/repo/x"] };
+const argsOf = (name: string): string[] => (ARGUMENTS as Record<string, string[] | undefined>)[name] ?? [];
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -341,6 +353,7 @@ describe("createLazyMenuCommands", () => {
       const checkUpdatesFromMenu = vi.fn(async () => undefined);
       return { fns, checkUpdatesFromMenu, createMenuCommands: vi.fn(() => fns) };
     }
+    type Picks = Record<string, (...args: string[]) => void>;
     const ran = (mod: ReturnType<typeof fullModule>): string[] => [
       ...Object.entries(mod.fns).filter(([, fn]) => fn.mock.calls.length > 0).map(([name]) => name),
       ...(mod.checkUpdatesFromMenu.mock.calls.length > 0 ? ["checkUpdates"] : []),
@@ -358,8 +371,8 @@ describe("createLazyMenuCommands", () => {
     it.each(LAZY_MENU_COMMAND_NAMES)("%s is guarded by its own name and never runs when dropped", async (name) => {
       const mod = fullModule();
       const guard = vi.fn((_picked: string) => () => false);
-      const commands = createLazyMenuCommands(async () => mod as never, guard) as unknown as Record<string, () => void>;
-      commands[name]();
+      const commands = createLazyMenuCommands(async () => mod as never, guard) as unknown as Picks;
+      commands[name](...argsOf(name));
       await flush();
       expect(guard.mock.calls.map((call) => call[0])).toEqual([name]);
       expect(ran(mod)).toEqual([]);
@@ -390,17 +403,17 @@ describe("createLazyMenuCommands", () => {
         const commands = createLazyMenuCommands(async () => {
           await gate;
           return mod as never;
-        }, guard) as unknown as Record<string, () => void>;
+        }, guard) as unknown as Picks;
         const anchor = name === "fetch" ? "pull" : "fetch";
         if (when === "settled") {
           release();
-          commands[anchor]();
+          commands[anchor](...argsOf(anchor));
           await flush();
           tests.length = 0;
         } else {
-          commands[anchor]();
+          commands[anchor](...argsOf(anchor));
         }
-        commands[name]();
+        commands[name](...argsOf(name));
         // Neither pick has been decided: deciding at the pick would miss what happens during the load.
         expect(tests).toEqual([]);
         quit = true;
@@ -422,11 +435,11 @@ describe("createLazyMenuCommands", () => {
         const atPick = context;
         return () => context === atPick;
       };
-      const commands = createLazyMenuCommands(async () => mod as never, guard) as unknown as Record<string, () => void>;
-      commands[name]();
+      const commands = createLazyMenuCommands(async () => mod as never, guard) as unknown as Picks;
+      commands[name](...argsOf(name));
       await flush();
       context = "b";
-      commands[name]();
+      commands[name](...argsOf(name));
       await flush();
       expect(timesRun(mod, name)).toBe(2);
       expect(toastError).not.toHaveBeenCalled();
@@ -434,11 +447,42 @@ describe("createLazyMenuCommands", () => {
 
     it.each(LAZY_MENU_COMMAND_NAMES)("%s runs exactly itself when its guard holds", async (name) => {
       const mod = fullModule();
-      const commands = createLazyMenuCommands(async () => mod as never, () => () => true) as unknown as Record<string, () => void>;
-      commands[name]();
+      const commands = createLazyMenuCommands(async () => mod as never, () => () => true) as unknown as Picks;
+      commands[name](...argsOf(name));
       await flush();
       expect(ran(mod)).toEqual([name]);
+      // The pick's own arguments reach the command, unchanged.
+      if (name !== "checkUpdates") expect(mod.fns[name].mock.calls).toEqual([argsOf(name)]);
       expect(toastError).not.toHaveBeenCalled();
+    });
+
+    // A failed load is one toast, the load failure, however the context moved and
+    // whether the pick was alone or queued behind another pick's load.
+    it.each(LAZY_MENU_COMMAND_NAMES)("%s: a failed load meeting a moved context gives one toast, the load failure", async (name) => {
+      const load = vi.fn().mockRejectedValue(new Error("chunk 404"));
+      const commands = createLazyMenuCommands(load, () => () => false) as unknown as Picks;
+      commands[name](...argsOf(name));
+      await flush();
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError.mock.calls[0][0]).toContain("chunk 404");
+      expect(toastError.mock.calls[0][0]).not.toContain("did not run");
+    });
+
+    it.each(LAZY_MENU_COMMAND_NAMES)("%s picked while another pick's load is in flight and fails: one toast, the load failure", async (name) => {
+      const anchor = name === "fetch" ? "pull" : "fetch";
+      let fail!: () => void;
+      const gate = new Promise<void>((_, reject) => (fail = () => reject(new Error("chunk 404"))));
+      const load = vi.fn(() => gate as never);
+      const commands = createLazyMenuCommands(load, () => () => false) as unknown as Picks;
+      commands[anchor](...argsOf(anchor));
+      commands[name](...argsOf(name));
+      fail();
+      await flush();
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(toastError).toHaveBeenCalledTimes(1);
+      expect(toastError.mock.calls[0][0]).toContain("chunk 404");
+      expect(toastError.mock.calls[0][0]).not.toContain("did not run");
     });
   });
 });
