@@ -407,6 +407,13 @@ export interface InterfacePrefs extends AppearancePrefs {
    * clipboard on mouse/keyboard selection completion. On by default.
    */
   terminalCopyOnSelect: boolean;
+  /**
+   * Shows a prompt box under agent terminals (`AgentComposer`): an ordinary
+   * text field, so dictation and writing tools that edit the focused field
+   * (DevType's voice and proofread actions) work on a prompt before Send
+   * types it into the agent. Off by default.
+   */
+  terminalAgentComposer: boolean;
   terminalLauncher: SessionKind;
   /** Map of dismissed coach mark IDs. */
   seenCoachMarks: Record<string, boolean>;
@@ -711,6 +718,7 @@ const DEFAULTS: InterfacePrefs = {
   terminalSmoothWheel: true,
   terminalGpu: true,
   terminalCopyOnSelect: true,
+  terminalAgentComposer: false,
   terminalLauncher: "shell",
   seenCoachMarks: {},
   checkForUpdates: false,
@@ -977,6 +985,7 @@ function readPrefs(): InterfacePrefs {
       terminalSmoothWheel: bool(parsed.terminalSmoothWheel, DEFAULTS.terminalSmoothWheel),
       terminalGpu: bool(parsed.terminalGpu, DEFAULTS.terminalGpu),
       terminalCopyOnSelect: bool(parsed.terminalCopyOnSelect, DEFAULTS.terminalCopyOnSelect),
+      terminalAgentComposer: bool(parsed.terminalAgentComposer, DEFAULTS.terminalAgentComposer),
       terminalLauncher: SESSION_TYPES.find((launcher) => launcher.kind === parsed.terminalLauncher)?.kind ?? "shell",
       // Clamped on read, not just on write: a height persisted by another
       // build (or hand-edited) must not be able to render a dock too small
@@ -1367,6 +1376,7 @@ function createInterfaceStore() {
     setTerminalSmoothWheel: (on: boolean) => patch({ terminalSmoothWheel: on }),
     setTerminalGpu: (on: boolean) => patch({ terminalGpu: on }),
     setTerminalCopyOnSelect: (on: boolean) => patch({ terminalCopyOnSelect: on }),
+    setTerminalAgentComposer: (on: boolean) => patch({ terminalAgentComposer: on }),
     setTerminalLauncher: (launcher: SessionKind) => patch({ terminalLauncher: SESSION_TYPES.find((l) => l.kind === launcher)?.kind ?? "shell" }),
     setTerminalDockHeight: (px: number) =>
       patch({ terminalDockHeight: clampTerminalDockHeight(px) }),

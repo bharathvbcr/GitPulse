@@ -7843,7 +7843,7 @@ pub(crate) mod tests {
     /// A prompt is data. Before, codex, grok and manvi got it as a bare argv
     /// element, so `--add-dir=/x` or `-c key=value` was parsed by the CLI as
     /// one of its own options. A CLI that takes `--` gets the prompt behind
-    /// it; one we have not confirmed takes it refuses an option-shaped prompt.
+    /// it; manvi takes no opening prompt at all and refuses every one.
     #[test]
     fn an_option_shaped_prompt_never_reaches_a_cli_as_an_option() {
         let dir = tempfile::tempdir().unwrap();
@@ -7867,16 +7867,29 @@ pub(crate) mod tests {
             let args = build("agy", prompt).unwrap().unwrap();
             let at = args.iter().position(|a| a == trimmed).unwrap();
             assert_eq!(args[at - 1], "--prompt-interactive", "{args:?}");
-            for launcher in ["codex", "manvi"] {
-                let err = build(launcher, prompt).unwrap_err();
-                assert!(err.contains("must not start with '-'"), "{launcher}: {err}");
-            }
+            let args = build("codex", prompt).unwrap().unwrap();
+            let at = args.iter().position(|a| a == trimmed).unwrap();
+            assert!(at > 0 && args[at - 1] == "--", "codex: {args:?}");
+            assert_eq!(at, args.len() - 1, "codex: {args:?}");
+            let err = build("manvi", prompt).unwrap_err();
+            assert!(err.contains("takes no opening prompt"), "manvi: {err}");
         }
-        // An ordinary prompt still reaches every launcher, last.
-        for launcher in ["claude", "agy", "codex", "grok", "manvi"] {
+        // Subcommand-shaped text is still the prompt for codex.
+        for word in ["resume", "exec"] {
+            let args = build("codex", word).unwrap().unwrap();
+            assert_eq!(args[args.len() - 2..], ["--", word], "{args:?}");
+        }
+        // An ordinary prompt still reaches every launcher but manvi, last.
+        for launcher in ["claude", "agy", "codex", "grok"] {
             let args = build(launcher, "fix - the build").unwrap().unwrap();
             assert_eq!(args.last().map(String::as_str), Some("fix - the build"));
         }
+        assert!(build("manvi", "fix - the build").is_err());
+        // Without a prompt manvi still launches.
+        assert!(
+            build_agent_child_args("manvi", None, &opts(None, None, None), None, dir.path())
+                .is_ok()
+        );
     }
 
     /// Before: every agent child started in `ask` whatever the caller asked

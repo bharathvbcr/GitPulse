@@ -1772,3 +1772,36 @@ fn relay_connect_passes_the_verified_connector_and_never_disables_verification()
         "the connect call does not pass the connector: {connect}"
     );
 }
+
+/// A symlink planted at the temp name must not receive the approval state, and
+/// what is written is private. (`std::fs::write` followed the link and left the
+/// umask's mode.)
+#[cfg(unix)]
+#[test]
+fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("state dir");
+    let outside = tempfile::tempdir().expect("outside");
+    let victim = outside.path().join("victim");
+    std::fs::write(&victim, "precious").unwrap();
+    let tmp = dir.path().join(format!(
+        "{}.tmp.{}",
+        super::config::REMOTE_APPROVAL_STATE_FILE,
+        std::process::id()
+    ));
+    std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state = super::tunnel::RemoteApprovalState::ReleasedToNative {
+        reason: "test".into(),
+        updated_at_ms: 1,
+    };
+    let target = super::tunnel::write_remote_approval_state(dir.path(), &state).expect("write");
+
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+    assert_eq!(read_remote_approval_state(dir.path()).unwrap(), state);
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&target), 0o600);
+    assert_eq!(mode(dir.path()), 0o700);
+    assert!(!tmp.exists(), "the temp name is gone after the rename");
+}

@@ -21,9 +21,6 @@ export default function PairAndDevicesScreen() {
     setError(null);
     try {
       const parsed = parsePairingQrPayload(raw);
-      if (parsed.expires_at_ms <= Date.now()) {
-        throw new Error("Pairing QR code has expired. Generate a fresh code on Desktop.");
-      }
       setPendingPair(parsed);
       setScannerOpen(false);
     } catch (e) {

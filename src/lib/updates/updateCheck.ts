@@ -53,6 +53,29 @@ export interface InstallGuidance {
 /** Minimum gap between two *automatic* checks. Manual checks ignore it. */
 export const AUTO_CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
+/** How often a background tick may actually run the automatic update check. */
+export const UPDATE_RECHECK_MS = 60 * 60 * 1000;
+
+/**
+ * A gate for a ticking timer whose cadence is shorter than the period wanted:
+ * returns true (and restarts the period) only once `minMs` has passed since the
+ * last pass, counted from creation. A failed check does not burn the 24 h
+ * throttle in `shouldAutoCheck`, so without this an offline machine would
+ * retry on every tick.
+ */
+export function createRecheckGate(now: () => number, minMs: number = UPDATE_RECHECK_MS): () => boolean {
+  let last = now();
+  return () => {
+    const t = now();
+    // A clock moved backwards is not evidence of recency: restart the period
+    // from here rather than wait out the old one (as shouldAutoCheck does).
+    if (t < last) last = t;
+    if (t - last < minMs) return false;
+    last = t;
+    return true;
+  };
+}
+
 const BETA_VERSION_RE = /^\d+\.\d+\.\d+-beta\.[1-9]\d*$/;
 
 /** Whether `version` is a `-beta.N` prerelease string. */

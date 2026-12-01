@@ -359,7 +359,7 @@ export async function runInstallStack(
       if (!outcome?.ok) {
         const reason = outcome?.cancelled
           ? "Cancelled."
-          : (outcome?.reason ?? (outcome?.stderr || `Could not install ${tool}.`));
+          : (outcome?.reason ?? (outcome?.stderr || `Couldn't install ${tool}.`));
         stackInstall.update((s) => ({ ...s, failed: { tool, reason } }));
         return false;
       }
@@ -371,7 +371,7 @@ export async function runInstallStack(
     if (needDevcouncil) {
       const label =
         preset === "analysis"
-          ? "Installing DevCouncil Analysis suite (devmap, dcstore, dcverify, dcgrep)…"
+          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
           : "Installing DevMap…";
       if (!(await installOne("devmap", label, preset))) {
         return false;

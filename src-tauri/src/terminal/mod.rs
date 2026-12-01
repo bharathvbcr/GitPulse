@@ -909,6 +909,29 @@ fn collect_proxy_secrets(
     secrets
 }
 
+/// Drops credential-shaped variables (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
+/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the sandboxed child inherited from this
+/// process, so an ambient token never reaches an agent whose filesystem and
+/// network the sandbox is there to confine. A variable the caller named in
+/// `caller_env` is the launcher's deliberate grant (a provider key for the
+/// CLI being run) and stays. Classification is
+/// [`crate::engine::process::is_credential_env_name`], the env-scrubbing owner's.
+fn scrub_inherited_credential_env(
+    cmd: &mut CommandBuilder,
+    caller_env: Option<&HashMap<String, String>>,
+) {
+    let inherited: Vec<String> = cmd
+        .iter_full_env_as_str()
+        .map(|(key, _)| key)
+        .filter(|key| crate::engine::process::is_credential_env_name(key))
+        .filter(|key| !caller_env.is_some_and(|granted| granted.contains_key(*key)))
+        .map(str::to_owned)
+        .collect();
+    for key in inherited {
+        cmd.env_remove(key);
+    }
+}
+
 fn prepare_os_sandbox_pty_command(
     resolved_program: &str,
     is_default_shell: bool,
@@ -944,6 +967,9 @@ fn prepare_os_sandbox_pty_command(
     {
         cmd.env_remove(key);
     }
+    // Before the proxy placeholders below: a credential bound to the egress
+    // proxy is re-set to its placeholder, never inherited as the real value.
+    scrub_inherited_credential_env(&mut cmd, env);
     for (key, value) in &wrapped.env {
         cmd.env(key, value);
     }
@@ -2504,6 +2530,71 @@ fn cmd_would_reinterpret(arg: &str, inside: &mut bool) -> bool {
 /// `terminal_launcher_kinds_match_the_tab_strip` in `tabs.contract.test.ts`
 /// reads this list and fails if the frontend's drifts from it.
 pub const AGENT_LAUNCHERS: [&str; 5] = ["claude", "manvi", "codex", "grok", "agy"];
+
+/// Names the home directory the agent CLIs Waylode runs itself (today, the
+/// model listing) use, in place of this process's own `HOME`. Opt-in, read
+/// from this process's environment on each run. It sets `HOME` only, so on
+/// Windows, where CLIs read `USERPROFILE`, it does little.
+///
+/// For a Waylode started with a redirected `HOME` (a test build kept apart
+/// from the installed app's state). Its agent CLIs would otherwise inherit that
+/// scratch home, which has no login keychain and none of the person's sign-ins.
+/// `agy models`, run for the model picker, reads its token from the keychain,
+/// and agy saving one there raised macOS's "A keychain cannot be found" dialog.
+/// Applied by [`configured_agent_home`]'s callers. The app's own state stays
+/// under the redirected home.
+pub(crate) const AGENT_HOME_ENV: &str = "WAYLODE_AGENT_HOME";
+
+/// The `HOME` a run of `program` gets from [`AGENT_HOME_ENV`], or `None` when
+/// it keeps the inherited one.
+///
+/// `None` when the variable is unset or empty, when `program` is not an agent
+/// CLI (see [`launcher_kind`]), and when `caller_env` already sets `HOME`. An
+/// explicit caller value always wins. The key is matched exactly where
+/// environment names are case-sensitive, so a `home` key on Unix neither sets
+/// `HOME` nor cancels the override. A value that is not an absolute path to an
+/// existing directory is an error, never a silent fallback to the redirected
+/// home: that fallback is the dialog this setting exists to stop.
+fn agent_home_for_launch(
+    program: Option<&str>,
+    caller_env: &HashMap<String, String>,
+    configured: Option<&std::ffi::OsStr>,
+) -> Result<Option<String>, String> {
+    let Some(configured) = configured.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let sets_home = |key: &String| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case("HOME")
+        } else {
+            key == "HOME"
+        }
+    };
+    if program.and_then(launcher_kind).is_none() || caller_env.keys().any(sets_home) {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(configured);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!(
+            "{AGENT_HOME_ENV} must name an existing directory by absolute path; it is {}",
+            path.display()
+        ));
+    }
+    configured
+        .to_str()
+        .map(|home| Some(home.to_owned()))
+        .ok_or_else(|| format!("{AGENT_HOME_ENV} is not valid UTF-8: {}", path.display()))
+}
+
+/// [`agent_home_for_launch`] for an agent CLI this process runs itself (a
+/// model listing, say), where there is no caller environment to defer to.
+pub(crate) fn configured_agent_home(program: &str) -> Result<Option<String>, String> {
+    agent_home_for_launch(
+        Some(program),
+        &HashMap::new(),
+        std::env::var_os(AGENT_HOME_ENV).as_deref(),
+    )
+}
 
 /// Which agent CLI a PTY program is, or `None` for a shell.
 ///
@@ -12937,6 +13028,88 @@ mod tests {
             .collect()
     }
 
+    // -- WAYLODE_AGENT_HOME ---------------------------------------------------
+
+    #[test]
+    fn an_agent_program_gets_the_configured_home() {
+        let home = tempfile::tempdir().unwrap();
+        let want = home.path().to_str().unwrap().to_owned();
+        for program in ["agy", "/opt/bin/agy", "claude", "manvi", "codex", "grok"] {
+            assert_eq!(
+                agent_home_for_launch(
+                    Some(program),
+                    &HashMap::new(),
+                    Some(home.path().as_os_str())
+                ),
+                Ok(Some(want.clone())),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_or_an_unset_setting_keeps_the_inherited_home() {
+        let home = tempfile::tempdir().unwrap();
+        for program in [
+            None,
+            Some("/bin/zsh"),
+            Some("bash"),
+            Some("/Users/claude/bin/zsh"),
+        ] {
+            assert_eq!(
+                agent_home_for_launch(program, &HashMap::new(), Some(home.path().as_os_str())),
+                Ok(None),
+                "{program:?}"
+            );
+        }
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &HashMap::new(), None),
+            Ok(None)
+        );
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &HashMap::new(), Some(std::ffi::OsStr::new(""))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_caller_home_wins_and_only_an_exact_home_key_counts_off_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let want = Some(home.path().to_str().unwrap().to_owned());
+        let caller = HashMap::from([("HOME".to_string(), "/caller/home".to_string())]);
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &caller, Some(home.path().as_os_str())),
+            Ok(None)
+        );
+        // `home` is a different variable where names are case-sensitive: it
+        // sets no HOME, so it must not cancel the configured one.
+        let lower = HashMap::from([("home".to_string(), "/caller/home".to_string())]);
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &lower, Some(home.path().as_os_str())),
+            if cfg!(windows) { Ok(None) } else { Ok(want) }
+        );
+    }
+
+    /// Falling back to the redirected home is what raised the keychain dialog,
+    /// so a setting that cannot be honoured is an error instead.
+    #[test]
+    fn a_configured_home_that_is_not_an_existing_absolute_directory_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let missing = dir.path().join("missing");
+        for bad in [
+            std::path::Path::new("relative/home"),
+            missing.as_path(),
+            file.as_path(),
+        ] {
+            let refusal =
+                agent_home_for_launch(Some("agy"), &HashMap::new(), Some(bad.as_os_str()))
+                    .unwrap_err();
+            assert!(refusal.contains(AGENT_HOME_ENV), "{refusal}");
+        }
+    }
+
     /// The defect the user saw first: `clear` reporting "TERM environment
     /// variable not set". `CommandBuilder` copies the parent environment
     /// verbatim and never sets TERM, and a GUI-launched app has none — so the
@@ -13986,6 +14159,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A Contained terminal inherits the host environment, but not its ambient
+    /// tokens: `GH_TOKEN` and `AWS_SECRET_ACCESS_KEY` in this process never
+    /// reach the child, the launcher's own grant does, a key bound to the egress
+    /// proxy arrives as its placeholder, and what a terminal needs survives.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_sandbox_pty_command_drops_ambient_credentials_and_keeps_grants_and_placeholders() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, CredentialBinding, EgressMode, EgressPolicy, IsolationPosture,
+            IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GH_TOKEN", "ghp-ambient")
+            .set("AWS_SECRET_ACCESS_KEY", "aws-ambient")
+            .set("NPM_TOKEN", "npm-ambient")
+            .set("OPENAI_API_KEY", "sk-ambient-openai")
+            .set("TERM", "xterm-256color")
+            .set("EDITOR", "vi");
+        let dir = tempfile::tempdir().unwrap();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("XAI_API_KEY".to_owned(), "xai-granted".to_owned());
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::WaylodeSeatbelt,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.openai.com".into()],
+                deny_raw_ips: true,
+                inject_credential_origins: vec![],
+                credential_bindings: vec![CredentialBinding {
+                    env_var: "OPENAI_API_KEY".into(),
+                    allowed_origins: vec!["http://api.openai.com".into()],
+                    header_name: "authorization".into(),
+                    header_prefix: Some("Bearer ".into()),
+                }],
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some(dir.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![dir.path().to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("grok".into()),
+            egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            degraded_reason: None,
+        };
+        let cmd = super::prepare_os_sandbox_pty_command(
+            "/bin/sh",
+            false,
+            None,
+            Some(&caller_env),
+            dir.path(),
+            &spec,
+            None,
+        )
+        .unwrap();
+        let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str());
+        assert_eq!(get("GH_TOKEN"), None);
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), None);
+        assert_eq!(get("NPM_TOKEN"), None);
+        assert_eq!(get("XAI_API_KEY"), Some("xai-granted"));
+        assert_eq!(
+            get("OPENAI_API_KEY"),
+            Some("waylode-proxy-placeholder:OPENAI_API_KEY")
+        );
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("EDITOR"), Some("vi"));
+        assert!(get("PATH").is_some_and(|p| !p.is_empty()));
+    }
+
+    /// The scrub is name-shaped and spares what the caller handed over.
+    #[test]
+    fn scrub_inherited_credential_env_removes_only_ungranted_credential_names() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        for (key, value) in [
+            ("GH_TOKEN", "a"),
+            ("GRANTED_API_KEY", "b"),
+            ("AWS_SECRET_ACCESS_KEY", "c"),
+            ("PATH", "/usr/bin"),
+            ("TERM", "xterm"),
+        ] {
+            cmd.env(key, value);
+        }
+        let granted = HashMap::from([("GRANTED_API_KEY".to_owned(), "b".to_owned())]);
+        scrub_inherited_credential_env(&mut cmd, Some(&granted));
+        assert!(cmd.get_env("GH_TOKEN").is_none());
+        assert!(cmd.get_env("AWS_SECRET_ACCESS_KEY").is_none());
+        assert_eq!(
+            cmd.get_env("GRANTED_API_KEY").and_then(|v| v.to_str()),
+            Some("b")
+        );
+        assert_eq!(
+            cmd.get_env("PATH").and_then(|v| v.to_str()),
+            Some("/usr/bin")
+        );
+        assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
     }
 
     #[test]

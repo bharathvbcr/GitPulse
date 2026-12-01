@@ -13,11 +13,17 @@ function tabs(html: string): string[] {
 }
 
 describe("SidebarViewSwitch", () => {
-  it("is a real tablist: a named list of two tabs, each pointing at the panel it shows", () => {
+  it("is a real tablist: a named list of three tabs, each pointing at the panel it shows", () => {
     const html = body("git");
     expect(html).toMatch(/<div[^>]*role="tablist"[^>]*aria-label="Sidebar view"/);
     expect(html).toContain('data-testid="sidebar-view-switcher"');
-    const [git, files] = tabs(html);
+    expect(tabs(html)).toHaveLength(3);
+    const [git, graph, files] = tabs(html);
+    expect(graph).toContain('role="tab"');
+    expect(graph).toContain('id="sidebar-view-tab-graph"');
+    expect(graph).toContain('aria-controls="sidebar-view-panel-graph"');
+    expect(graph).toContain('data-testid="sidebar-view-graph"');
+    expect(graph).not.toContain("aria-pressed");
     expect(git).toContain('role="tab"');
     expect(git).toContain('id="sidebar-view-tab-git"');
     expect(git).toContain('aria-controls="sidebar-view-panel-git"');
@@ -32,7 +38,9 @@ describe("SidebarViewSwitch", () => {
   });
 
   it("marks only the active view, and only the active tab is in the Tab order (arrows move between them)", () => {
-    const [git, files] = tabs(body("git"));
+    const [git, graph, files] = tabs(body("git"));
+    expect(graph).toContain('aria-selected="false"');
+    expect(graph).toContain('tabindex="-1"');
     expect(git).toContain('aria-selected="true"');
     expect(git).toContain('data-active="true"');
     expect(git).toContain('tabindex="0"');
@@ -40,14 +48,18 @@ describe("SidebarViewSwitch", () => {
     expect(files).toContain('data-active="false"');
     expect(files).toContain('tabindex="-1"');
 
-    const [git2, files2] = tabs(body("files"));
+    const [, graph3] = tabs(body("graph"));
+    expect(graph3).toContain('aria-selected="true"');
+    expect(graph3).toContain('tabindex="0"');
+
+    const [git2, , files2] = tabs(body("files"));
     expect(git2).toContain('aria-selected="false"');
     expect(git2).toContain('tabindex="-1"');
     expect(files2).toContain('aria-selected="true"');
     expect(files2).toContain('tabindex="0"');
   });
 
-  it("centres icon and label on one line in a 28px target that fills its half of the track", () => {
+  it("centres icon and label on one line in a 28px target that fills its share of the track", () => {
     for (const tag of tabs(body("git"))) {
       // gp-seg-btn is not a flex box. Without these the icon sat on its own
       // baseline at the left and the label floated centred beside it.
@@ -60,12 +72,13 @@ describe("SidebarViewSwitch", () => {
     }
   });
 
-  it("names both views in words, with decorative icons hidden from assistive tech", () => {
+  it("names every view in words, with decorative icons hidden from assistive tech", () => {
     const html = body("git");
     expect(html).toMatch(/<span[^>]*>Git<\/span>/);
+    expect(html).toMatch(/<span[^>]*>Graph<\/span>/);
     expect(html).toMatch(/<span[^>]*>Explorer<\/span>/);
     const svgs = [...html.matchAll(/<svg\b[^>]*>/g)].map((m) => m[0]);
-    expect(svgs.length).toBe(2);
+    expect(svgs.length).toBe(3);
     for (const svg of svgs) expect(svg).toContain('aria-hidden="true"');
   });
 });

@@ -2437,7 +2437,11 @@ Known limits of the apparatus, as built:
 
 1. Set `allowTransparency` in `TerminalSession.svelte` to the decided value
    and build. Copy the bundle with `cp -c` under a different bundle id. Pass
-   `--env HOME=/private/tmp/gpe-bench` on every `open`.
+   `--env HOME=/private/tmp/gpe-bench` on every `open`. Also pass
+   `--env WAYLODE_AGENT_HOME=<your real home>`. The model picker then runs
+   `agy models` there, with your sign-in and login keychain. Under the scratch
+   home, agy saving its token raises macOS's "A keychain cannot be found"
+   dialog. Agent terminals in that copy still inherit the scratch home.
 2. Quit the installed app and every other WebKit host app. Size the window to
    1280×850, and record the display refresh rate.
 3. To find the test app's WebContent pid, run

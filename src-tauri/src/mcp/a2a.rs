@@ -66,6 +66,20 @@ struct CallerIdentity {
     anc_provider: Option<&'static str>,
 }
 
+/// The registry provider a process-scan agent kind registers under.
+fn provider_for_agent_kind(kind: crate::sysload::procscan::AgentKind) -> &'static str {
+    use crate::sysload::procscan::AgentKind;
+    match kind {
+        AgentKind::Claude => "claude",
+        AgentKind::Antigravity => "agy",
+        AgentKind::Codex => "codex",
+        AgentKind::Cursor => "cursor",
+        AgentKind::Grok => "grok",
+        AgentKind::DevCouncil => "devcouncil",
+        AgentKind::Manvi => "manvi",
+    }
+}
+
 fn resolve_caller_identity() -> CallerIdentity {
     let (env_session_id, env_terminal_id) = super::read_caller_env(|| {
         let env_session_id =
@@ -82,15 +96,7 @@ fn resolve_caller_identity() -> CallerIdentity {
     let (anc_pid, anc_start_ns, anc_provider) =
         match crate::sysload::procscan::ancestor_agent_process_identity() {
             Some((pid, start_ns, kind)) => {
-                let prov = match kind {
-                    crate::sysload::procscan::AgentKind::Claude => Some("claude"),
-                    crate::sysload::procscan::AgentKind::Antigravity => Some("agy"),
-                    crate::sysload::procscan::AgentKind::Codex => Some("codex"),
-                    crate::sysload::procscan::AgentKind::Cursor => Some("cursor"),
-                    crate::sysload::procscan::AgentKind::DevCouncil => Some("devcouncil"),
-                    crate::sysload::procscan::AgentKind::Manvi => Some("manvi"),
-                };
-                (Some(pid), start_ns, prov)
+                (Some(pid), start_ns, Some(provider_for_agent_kind(kind)))
             }
             None => (None, None, None),
         };
@@ -1873,8 +1879,9 @@ struct InboxReader {
 
 /// Claiming a mailbox entry or acknowledging a bus row is an action *as the reader*, so it is
 /// held to the identity [`refuse_spoofed_sender`] holds a send to. A caller with no identity
-/// evidence at all (a CLI call, the desktop app) is not refused, as for a send; one that is
-/// provably another session or process is. The session check also covers a reader named only by
+/// evidence at all (a CLI call, the desktop app) is not refused, as for a send, unless the reader
+/// is a live session bound to a provider session; one that is provably another session or
+/// process is refused. The session check also covers a reader named only by
 /// a session id that no registered peer carries, which the peer binding cannot see.
 fn caller_may_acknowledge_reader(
     caller: &CallerIdentity,
@@ -1896,7 +1903,38 @@ fn caller_may_acknowledge_reader(
             ));
         }
     }
-    refuse_spoofed_sender(caller, reconciled, canonical_reader).or_else(refuse)
+    refuse_spoofed_sender(caller, reconciled, canonical_reader).or_else(refuse)?;
+    // A caller with no identity evidence at all is not provably another session, but it is not
+    // provably the reader either. Where the reader is somebody's live, bound session, that
+    // anonymity must not let it consume the session's messages: it may only peek. A reader with
+    // no bound session or one that is not live (a person draining a dead session from a shell)
+    // and a reader owned by this very process keep acknowledging.
+    let has_evidence = caller.env_session_id.is_some()
+        || caller.anc_pid.is_some()
+        || proven_caller_session(caller, reconciled).is_some();
+    if has_evidence {
+        return Ok(());
+    }
+    let live_bound_reader = reconciled.iter().find(|p| {
+        p.liveness == "live"
+            && p.record.provider_session_id.is_some()
+            && p.record.pid != Some(std::process::id())
+            && (p.record.peer_id == canonical_reader
+                || p.record.role.as_deref() == Some(canonical_reader)
+                || reader_session_id.is_some_and(|sid| {
+                    p.record
+                        .provider_session_id
+                        .as_deref()
+                        .is_some_and(|bound| bound.eq_ignore_ascii_case(sid))
+                }))
+    });
+    match live_bound_reader {
+        Some(reader) => refuse(format!(
+            "the caller presents no session or process identity, and '{}' is a live session",
+            reader.record.peer_id
+        )),
+        None => Ok(()),
+    }
 }
 
 fn resolve_inbox_reader(
@@ -3111,6 +3149,145 @@ pub(crate) fn handle_claim_transfer(a: super::ClaimTransferArgs) -> Result<Value
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    fn live_peer(
+        peer_id: &str,
+        session: Option<&str>,
+        pid: Option<u32>,
+        liveness: &str,
+    ) -> agent_bus::ReconciledPeer {
+        let mut record: agent_bus::PeerRecord = serde_json::from_value(json!({
+            "peer_id": peer_id,
+            "provider": "claude",
+            "surface": "terminal",
+            "worktree_path": "/tmp/x",
+            "turn_state": "idle",
+            "updated_at_ms": 1,
+        }))
+        .expect("a minimal peer record");
+        record.provider_session_id = session.map(str::to_string);
+        record.role = Some("owner-role".into());
+        record.pid = pid;
+        agent_bus::ReconciledPeer {
+            record,
+            liveness: liveness.into(),
+            liveness_reason: None,
+        }
+    }
+
+    fn anonymous_caller() -> CallerIdentity {
+        CallerIdentity {
+            env_session_id: None,
+            env_terminal_id: None,
+            anc_pid: None,
+            anc_start_ns: None,
+            anc_provider: None,
+        }
+    }
+
+    const READER_SID: &str = "99999999-9999-4999-8999-999999999901";
+    const OTHER_PID: u32 = 1;
+
+    #[test]
+    fn an_anonymous_caller_may_not_consume_a_live_bound_sessions_inbox() {
+        let peers = [live_peer(
+            "claude:owner",
+            Some(READER_SID),
+            Some(OTHER_PID),
+            "live",
+        )];
+        let caller = anonymous_caller();
+        for (reader, session) in [
+            ("claude:owner", None),
+            ("owner-role", None),
+            ("somebody", Some(READER_SID)),
+            ("somebody", Some(READER_SID.to_ascii_uppercase().as_str())),
+        ] {
+            let err = caller_may_acknowledge_reader(&caller, &peers, reader, session)
+                .expect_err("no identity evidence against a live bound reader");
+            assert!(err.contains("reader_spoof_refused"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_anonymous_caller_still_drains_a_dead_unbound_or_own_process_reader() {
+        let caller = anonymous_caller();
+        for peer in [
+            live_peer("claude:owner", Some(READER_SID), Some(OTHER_PID), "exited"),
+            live_peer("claude:owner", Some(READER_SID), Some(OTHER_PID), "dormant"),
+            live_peer("claude:owner", None, Some(OTHER_PID), "live"),
+            live_peer(
+                "claude:owner",
+                Some(READER_SID),
+                Some(std::process::id()),
+                "live",
+            ),
+        ] {
+            let liveness = peer.liveness.clone();
+            caller_may_acknowledge_reader(&caller, &[peer], "claude:owner", None)
+                .unwrap_or_else(|e| panic!("{liveness} reader refused: {e}"));
+        }
+        // A reader nobody registered has no live bound session to protect.
+        caller_may_acknowledge_reader(&caller, &[], "nobody", None).expect("unregistered reader");
+    }
+
+    #[test]
+    fn a_caller_with_identity_evidence_is_judged_by_it_not_by_the_anonymity_rule() {
+        let peers = [live_peer(
+            "claude:owner",
+            Some(READER_SID),
+            Some(OTHER_PID),
+            "live",
+        )];
+        let mut session = anonymous_caller();
+        session.env_session_id = Some(READER_SID.to_string());
+        caller_may_acknowledge_reader(&session, &peers, "claude:owner", Some(READER_SID))
+            .expect("the owning session acknowledges");
+        let mut ancestor = anonymous_caller();
+        ancestor.anc_pid = Some(OTHER_PID);
+        caller_may_acknowledge_reader(&ancestor, &peers, "claude:owner", None)
+            .expect("the owning process acknowledges");
+        let mut other = anonymous_caller();
+        other.env_session_id = Some("99999999-9999-4999-8999-999999999902".into());
+        assert!(
+            caller_may_acknowledge_reader(&other, &peers, "claude:owner", Some(READER_SID))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_refusal_of_an_anonymous_caller_is_a_peek_for_an_unspecified_ack_and_an_error_for_true() {
+        let peers = [live_peer(
+            "claude:owner",
+            Some(READER_SID),
+            Some(OTHER_PID),
+            "live",
+        )];
+        let reader = InboxReader {
+            aliases: BTreeSet::new(),
+            canonical_reader: "claude:owner".into(),
+            session_id: None,
+            from_aliases: None,
+            caller_may_acknowledge: caller_may_acknowledge_reader(
+                &anonymous_caller(),
+                &peers,
+                "claude:owner",
+                None,
+            ),
+        };
+        assert_eq!(effective_ack(&reader, None, false), Ok(false));
+        assert_eq!(effective_ack(&reader, None, true), Ok(false));
+        assert!(effective_ack(&reader, Some(true), true)
+            .is_err_and(|e| e.contains("reader_spoof_refused")));
+    }
+
+    #[test]
+    fn every_agent_kind_registers_under_its_provider_and_grok_is_one() {
+        use crate::sysload::procscan::AgentKind;
+        assert_eq!(provider_for_agent_kind(AgentKind::Grok), "grok");
+        assert_eq!(provider_for_agent_kind(AgentKind::Claude), "claude");
+        assert_eq!(provider_for_agent_kind(AgentKind::Antigravity), "agy");
+    }
 
     #[test]
     fn fanout_msg_id_is_deterministic_per_target_peer_and_bounded() {

@@ -322,8 +322,8 @@ on, and an older reader would otherwise misread what an omitted field means.
 Version 2 reads a version 1 file, pins the omitted fields of its recorded preview
 off (its saved scopes take the new defaults), and writes it back as version 2 on
 the next save. When the Waylode profile has no `hygiene/state.json` and the
-pre-rename GitPulse profile has a valid one, it is copied once into the Waylode
-profile (the GitPulse file is left in place); an invalid or newer one is
+pre-rename `GitPulse` profile has a valid one, it is copied once into the Waylode
+profile (the old file is left in place); an invalid or newer one is
 skipped. Nothing is adopted while `WAYLODE_TOOL_CONFIG` is set. A scope turned off is written explicitly
 (`false`) so it reads back off.
 

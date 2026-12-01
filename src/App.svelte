@@ -103,6 +103,7 @@
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
+  import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
   import {
     startIdleShedder,
     stopIdleShedder,
@@ -178,6 +179,7 @@
   import {
     REPOSITORY_URL,
     checkForAppUpdate,
+    createRecheckGate,
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
@@ -196,6 +198,7 @@
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
+  import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { maviStore } from "./lib/mavi/store.svelte";
@@ -288,12 +291,12 @@
   // used to open the dock over every other repository the user switched to,
   // and — because hosting a panel starts a shell — spawn a process in each.
   const terminalDockOpen = $derived($repoStore.terminalOpen);
-  let terminalDockExpanded = $state(false);
-  // An expanded dock takes the whole column. The view keeps its box (no
+  // An expanded dock takes the whole column (`terminal/dockExpansion.ts`, so
+  // the sidebar's Graph view can shrink it to show what a pick opened). The view keeps its box (no
   // display:none, which would replay the .gp-view entrance fade on restore and
   // hand every measuring child a zero width), but nothing in it may paint over
   // the terminal or take focus behind it.
-  const viewCoveredByTerminal = $derived(terminalDockOpen && terminalDockExpanded);
+  const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);
 
   // The Manvi pill lives in the status bar while that bar is on screen: on the
   // repository surface, with the bar not hidden by its setting. Everywhere else
@@ -1363,10 +1366,18 @@
       }),
     );
 
-    const updateCheckTimer = setInterval(() => {
-      if (!listeners.disposed) runBackgroundUpdateCheck();
-    }, 60 * 60 * 1000);
-    track(() => clearInterval(updateCheckTimer));
+    // The adaptive timer stops while the window is in the background (hidden or
+    // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
+    // period is kept here: a tick runs the check only once an hour has passed
+    // since the last one (a failed check does not burn the 24 h throttle, so
+    // without this an offline machine would retry every tick).
+    const updateRecheckDue = createRecheckGate(Date.now);
+    track(
+      createAdaptiveTimer(() => {
+        if (listeners.disposed || !updateRecheckDue()) return;
+        runBackgroundUpdateCheck();
+      }, 60_000),
+    );
 
     return () => {
       listeners.dispose();
@@ -1724,7 +1735,7 @@
                  unmount the PTY. -->
             <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("terminal", error)}>
               <TerminalDock
-                bind:expanded={terminalDockExpanded}
+                bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}
                 open={terminalDockOpen}
                 onClose={() => repoStore.setTerminalOpen(false)}
                 load={loadTerminalPanel}

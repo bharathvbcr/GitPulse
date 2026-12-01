@@ -285,12 +285,29 @@ const FAILURE_TTL: Duration = Duration::from_secs(5);
 /// write an entry, never across the CLI: concurrent requests for one launcher
 /// share a single run, and a slow listing blocks nothing else.
 pub(crate) fn models_for(launcher: &str, refresh: bool) -> Result<AgentModelCatalog, CommandError> {
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    // `crate::terminal::AGENT_HOME_ENV` moves an agent CLI Waylode runs
+    // itself to the person's real home; Claude's settings are read from that
+    // same home, so both catalogs describe one account.
+    // A setting that cannot be honoured never costs Claude's aliases, which
+    // need no CLI: its settings are read from the inherited home instead. A
+    // listed launcher reports it as the listing's error, beside an empty list.
+    let agent_home = crate::terminal::configured_agent_home(launcher);
     match listing_kind(launcher) {
-        Some("known") => Ok(claude_catalog(
-            read_claude_settings(home.as_deref()).as_deref(),
-        )),
-        Some("listed") => Ok(listed_models(launcher, refresh, || list_with_cli(launcher))),
+        Some("known") => {
+            let home = agent_home
+                .ok()
+                .flatten()
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("HOME"))
+                .or_else(|| std::env::var_os("USERPROFILE"));
+            Ok(claude_catalog(
+                read_claude_settings(home.as_deref()).as_deref(),
+            ))
+        }
+        Some("listed") => Ok(listed_models(launcher, refresh, || {
+            let home = agent_home.clone().map_err(CommandError::from)?;
+            list_with_cli(launcher, home.as_deref())
+        })),
         _ => Err(format!("{launcher} has no model list Waylode can read.").into()),
     }
 }
@@ -338,14 +355,16 @@ fn cached(launcher: &str) -> Option<AgentModelCatalog> {
 
 /// Runs the CLI's own listing command from the temporary directory: never the
 /// open repository, because an agent CLI may write project files where it runs.
-fn list_with_cli(launcher: &str) -> Result<CapturedOutput, CommandError> {
+/// `home`, when given, replaces the inherited `HOME`.
+fn list_with_cli(launcher: &str, home: Option<&str>) -> Result<CapturedOutput, CommandError> {
     let program = terminal_command::program(launcher).map_err(|error| error.message)?;
+    let env: Vec<(&str, &str)> = home.map(|home| ("HOME", home)).into_iter().collect();
     crate::engine::process::capture_command(
         &program,
         &["models"],
         Some(&std::env::temp_dir()),
         LISTING_TIMEOUT,
-        &[],
+        &env,
     )
 }
 
@@ -539,6 +558,96 @@ mod tests {
         file.set_len(MAX_SETTINGS_BYTES + 1).unwrap();
         assert_eq!(read_claude_settings(Some(home.path().as_os_str())), None);
         assert_eq!(read_claude_settings(None), None);
+    }
+
+    /// A Waylode run under a scratch HOME with `WAYLODE_AGENT_HOME` set lists
+    /// Claude's models from the agent home, the one a launch would use.
+    #[test]
+    fn claude_settings_come_from_the_agent_home_when_one_is_configured() {
+        let lock = crate::test_support::env::env_serial();
+        let scratch = tempfile::tempdir().unwrap();
+        let agent = tempfile::tempdir().unwrap();
+        for (home, model) in [(&scratch, "claude-scratch-1"), (&agent, "claude-agent-1")] {
+            std::fs::create_dir(home.path().join(".claude")).unwrap();
+            std::fs::write(
+                home.path().join(".claude").join("settings.json"),
+                format!(r#"{{"model":"{model}"}}"#),
+            )
+            .unwrap();
+        }
+        let ids = |catalog: AgentModelCatalog| -> Vec<String> {
+            catalog.models.into_iter().map(|m| m.id).collect()
+        };
+        let _home = crate::test_support::env::bind_env(&lock)
+            .set("HOME", scratch.path())
+            .remove(crate::terminal::AGENT_HOME_ENV);
+        let without = ids(models_for("claude", false).unwrap());
+        assert!(
+            without.contains(&"claude-scratch-1".to_string()),
+            "{without:?}"
+        );
+        let _agent = crate::test_support::env::bind_env(&lock)
+            .set(crate::terminal::AGENT_HOME_ENV, agent.path());
+        let with = ids(models_for("claude", false).unwrap());
+        assert!(with.contains(&"claude-agent-1".to_string()), "{with:?}");
+        assert!(!with.contains(&"claude-scratch-1".to_string()), "{with:?}");
+    }
+
+    /// The listing CLI itself runs under the agent home: `agy models` reads
+    /// its sign-in from the keychain, which a scratch HOME does not have.
+    #[cfg(unix)]
+    #[test]
+    fn the_model_listing_cli_runs_under_the_agent_home() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = crate::test_support::env::env_serial();
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        let scratch = root.path().join("scratchhome");
+        let agent = root.path().join("agenthome");
+        for dir in [&bin, &scratch, &agent] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let agy = bin.join("agy");
+        std::fs::write(
+            &agy,
+            "#!/bin/sh\nprintf 'm-%s\\tFrom home\\n' \"$(basename \"$HOME\")\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:/usr/bin:/bin", bin.display());
+        let _env = crate::test_support::env::bind_env(&lock)
+            .set("PATH", &path)
+            .set("HOME", &scratch)
+            .remove(crate::terminal::AGENT_HOME_ENV);
+        let ids = || -> Vec<String> {
+            models_for("agy", true)
+                .unwrap()
+                .models
+                .into_iter()
+                .map(|m| m.id)
+                .collect()
+        };
+        assert_eq!(ids(), ["m-scratchhome"]);
+        let _agent =
+            crate::test_support::env::bind_env(&lock).set(crate::terminal::AGENT_HOME_ENV, &agent);
+        assert_eq!(ids(), ["m-agenthome"]);
+    }
+
+    /// A value that cannot be honoured keeps Claude's aliases and turns an
+    /// agy listing into a reported error, never a silent run under the
+    /// redirected home.
+    #[test]
+    fn a_bad_agent_home_keeps_claudes_aliases_and_fails_the_listing_loudly() {
+        let lock = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&lock)
+            .set(crate::terminal::AGENT_HOME_ENV, "relative/home");
+        let claude = models_for("claude", false).unwrap();
+        assert_eq!(claude.error, None);
+        assert!(claude.models.len() >= CLAUDE_ALIASES.len());
+        let agy = models_for("agy", true).unwrap();
+        assert!(agy.models.is_empty());
+        let error = agy.error.unwrap_or_default();
+        assert!(error.contains(crate::terminal::AGENT_HOME_ENV), "{error}");
     }
 
     fn good_listing() -> Result<CapturedOutput, CommandError> {

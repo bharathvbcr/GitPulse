@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Agent prompt box checks</title>
+    <style>
+      body { margin: 0; padding: 12px; background: rgb(11 14 23); }
+      #stage { width: 640px; }
+      #result { font: 12px ui-monospace, monospace; white-space: pre-wrap; padding: 12px; color: #ccc; }
+    </style>
+  </head>
+  <body>
+    <div id="stage"></div>
+    <div id="stage-disabled"></div>
+    <div id="stage-held"></div>
+    <pre id="result">Loading…</pre>
+    <script type="module">
+      import "../src/app.css";
+
+      const params = new URLSearchParams(location.search);
+      const errors = [];
+      addEventListener("error", (event) => errors.push(event.message));
+      addEventListener("unhandledrejection", (event) => errors.push(String(event.reason)));
+
+      const { mount, tick } = await import("svelte");
+      const { createChecks } = await import("./checks.ts");
+      const AgentComposer = (await import("../src/lib/components/AgentComposer.svelte")).default;
+
+      const { results, check, stopped } = createChecks();
+      const frames = (n = 2) => new Promise((resolve) => {
+        const step = (left) => left === 0 ? resolve() : requestAnimationFrame(() => step(left - 1));
+        step(n);
+      });
+      const settle = async () => { await tick(); await frames(2); await tick(); };
+      const report_ = () => {
+        document.getElementById("result").textContent = results.map((row) => `${row.pass ? "PASS" : "FAIL"} ${row.name}`).join("\n");
+      };
+
+      // The session side: every Send is recorded, and its answer is whatever the
+      // next queued outcome says (or a promise the page resolves by hand).
+      const sent = [];
+      const queued = [];
+      let left = 0;
+      const submit = (text) => {
+        sent.push(text);
+        const next = queued.shift() ?? { ok: true };
+        return next instanceof Promise ? next : Promise.resolve(next);
+      };
+
+      (async () => {
+        try {
+          mount(AgentComposer, {
+            target: document.getElementById("stage"),
+            props: { agentLabel: "Claude", submit, onLeave: () => { left += 1; } },
+          });
+          await settle();
+          const field = document.querySelector('[data-testid="agent-composer-input"]');
+          const send = document.querySelector('[data-testid="agent-composer-send"]');
+          const note = () => document.querySelector('[data-testid="agent-composer-note"]');
+          const type = async (value) => {
+            field.value = value;
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            await settle();
+          };
+          const key = (init) => {
+            const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init });
+            field.dispatchEvent(event);
+            return event;
+          };
+
+          check("the field is a textarea named for the agent", () => field instanceof HTMLTextAreaElement && field.getAttribute("aria-label") === "Prompt for Claude");
+          check("Send is off while the box is empty", () => send.disabled);
+          check("the placeholder tells the keys, and Send's title names the agent", () =>
+            /Return sends/.test(field.placeholder) && /Shift\+Return/.test(field.placeholder) && /Escape/.test(field.placeholder) && send.title.includes("Claude"));
+
+          await type("fix the flaky test");
+          check("Send turns on once there is text", () => !send.disabled);
+          const enter = key({ key: "Enter" });
+          await settle();
+          check("Return sends the text and claims the key", () => enter.defaultPrevented && sent.at(-1) === "fix the flaky test", () => JSON.stringify(sent));
+          check("a sent prompt empties the box", () => field.value === "", () => field.value);
+
+          await type("line one");
+          const shiftEnter = key({ key: "Enter", shiftKey: true });
+          const altEnter = key({ key: "Enter", altKey: true });
+          await settle();
+          check("Shift+Return and Option+Return leave the newline to the field", () => !shiftEnter.defaultPrevented && !altEnter.defaultPrevented && sent.length === 1);
+          const composing = key({ key: "Enter", isComposing: true });
+          const ime = key({ key: "Enter", keyCode: 229 });
+          await settle();
+          check("Return while an input method is composing sends nothing", () => !composing.defaultPrevented && !ime.defaultPrevented && sent.length === 1);
+          const meta = key({ key: "Enter", metaKey: true });
+          await settle();
+          check("⌘Return also sends", () => meta.defaultPrevented && sent.at(-1) === "line one" && field.value === "");
+          await type("by control");
+          const ctrl = key({ key: "Enter", ctrlKey: true });
+          await settle();
+          check("Ctrl+Return also sends", () => ctrl.defaultPrevented && sent.at(-1) === "by control");
+          await type("by button");
+          field.focus();
+          send.click();
+          await settle();
+          check("the Send button sends", () => sent.at(-1) === "by button" && field.value === "");
+          await type("typed");
+          field.focus();
+          const letter = key({ key: "a" });
+          key({ key: "Enter" });
+          await settle();
+          check("ordinary keys are the field's, and focus stays in the box after a send so dictation can go on", () =>
+            !letter.defaultPrevented && sent.at(-1) === "typed" && document.activeElement === field, () => document.activeElement?.tagName);
+
+          const composingEscape = key({ key: "Escape", isComposing: true });
+          await settle();
+          check("Escape during composition cancels the composition, not the box", () => !composingEscape.defaultPrevented && left === 0);
+          const escape = key({ key: "Escape" });
+          await settle();
+          check("Escape hands focus back to the session", () => escape.defaultPrevented && left === 1);
+
+          await type("   \n  ");
+          const blank = key({ key: "Enter" });
+          await settle();
+          check("whitespace is not a prompt: nothing is sent and the box says why", () => blank.defaultPrevented && !sent.includes("   \n  ") && /Write a prompt/.test(note()?.textContent ?? ""), () => note()?.textContent);
+          check("the note is a live status, so it is read out", () => note()?.getAttribute("role") === "status");
+          const sentBeforeHuge = sent.length;
+          await type("€".repeat(6000));
+          key({ key: "Enter" });
+          await settle();
+          check("a prompt past 16 KiB of UTF-8 is refused before it reaches the session", () =>
+            sent.length === sentBeforeHuge && /limit is 16,384/.test(note()?.textContent ?? "") && send.disabled, () => note()?.textContent);
+
+          queued.push({ ok: false, inserted: false, reason: "That session has ended." });
+          await type("keep me");
+          key({ key: "Enter" });
+          await settle();
+          check("a refused prompt stays in the box with the reason", () => field.value === "keep me" && note()?.textContent === "That session has ended." && note()?.classList.contains("text-danger"), () => `${field.value} | ${note()?.textContent}`);
+          await type("keep me, edited");
+          check("typing clears an error note", () => note() === null);
+
+          queued.push({ ok: false, inserted: true, reason: "The prompt is in the session but was not submitted: gone" });
+          await type("half sent");
+          key({ key: "Enter" });
+          await settle();
+          check("text that reached the session leaves the box, so a retry cannot type it twice", () => field.value === "" && note()?.classList.contains("text-warn"), () => `${field.value} | ${note()?.className}`);
+
+          let release;
+          queued.push(new Promise((resolve) => { release = resolve; }));
+          await type("first");
+          const before = sent.length;
+          key({ key: "Enter" });
+          key({ key: "Enter" });
+          send.click();
+          await settle();
+          check("a send in flight is not repeated by more presses", () => sent.length === before + 1 && send.disabled, () => sent.length - before);
+          await type("second, written meanwhile");
+          release({ ok: true });
+          await settle();
+          check("an edit made while sending stays: it is a new prompt", () => field.value === "second, written meanwhile", () => field.value);
+
+          const height = field.offsetHeight;
+          const box = document.querySelector('[data-testid="agent-composer"]').offsetHeight;
+          await type(Array.from({ length: 40 }, (_, i) => `line ${i}`).join("\n"));
+          check("forty lines scroll inside the box rather than grow it (the terminal above never refits)", () =>
+            field.offsetHeight === height && document.querySelector('[data-testid="agent-composer"]').offsetHeight === box && field.scrollHeight > field.clientHeight);
+
+          mount(AgentComposer, {
+            target: document.getElementById("stage-disabled"),
+            props: { agentLabel: "Codex", submit, disabled: true },
+          });
+          await settle();
+          const ended = document.querySelector('#stage-disabled [data-testid="agent-composer-input"]');
+          check("an ended session's box is disabled and named for its agent", () => ended.disabled && ended.getAttribute("aria-label") === "Prompt for Codex");
+
+          const sentBeforeHold = sent.length;
+          mount(AgentComposer, {
+            target: document.getElementById("stage-held"),
+            props: { agentLabel: "Claude", submit, hold: "Claude is waiting for an answer in the terminal." },
+          });
+          await settle();
+          const heldField = document.querySelector('#stage-held [data-testid="agent-composer-input"]');
+          const heldSend = document.querySelector('#stage-held [data-testid="agent-composer-send"]');
+          heldField.value = "1";
+          heldField.dispatchEvent(new Event("input", { bubbles: true }));
+          await settle();
+          check("while the agent asks a question, the box says so and Send stays off, though the text is editable", () =>
+            heldSend.disabled && !heldField.disabled && /waiting for an answer/.test(document.querySelector('#stage-held [data-testid="agent-composer-hold"]')?.textContent ?? ""));
+          heldField.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          await settle();
+          check("Return during a question sends nothing (a digit there would pick an option)", () => sent.length === sentBeforeHold && heldField.value === "1");
+          check("no unhandled runtime errors", () => errors.length === 0, () => errors.join(" | "));
+          report_();
+        } catch (error) {
+          stopped(error);
+          report_();
+        }
+        document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors }));
+        const reportPath = params.get("report");
+        if (reportPath?.startsWith("/__gp_result/")) {
+          await fetch(reportPath, { method: "POST", body: document.documentElement.outerHTML });
+        }
+      })();
+    </script>
+  </body>
+</html>

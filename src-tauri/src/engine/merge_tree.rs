@@ -544,7 +544,7 @@ pub(crate) fn verify_in_scratch_with_free_space(
         );
     };
     let pool_root = common.join("gitpulse").join("verify-scratch");
-    if let Err(err) = ensure_private_dir(&pool_root) {
+    if let Err(err) = crate::fs_entry::ensure_private_dir(&pool_root) {
         log::warn!(
             "Cold scratch fallback (pool unavailable): pooled verify scratch dir {} unavailable ({err}); using temp_dir",
             pool_root.display()
@@ -626,23 +626,6 @@ pub(crate) fn verify_in_scratch_with_free_space(
             ),
             candidate: candidate.to_string(),
         }),
-    }
-}
-
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
     }
 }
 

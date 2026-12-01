@@ -6364,7 +6364,10 @@ pub(crate) fn read_working_tree_file(path: &Path, max_bytes: u64) -> Result<Vec<
         return Err("Expected a regular working-tree file".into());
     }
     check_working_tree_size(path, max_bytes)?;
-    let file = open_working_tree_file(path).map_err(|e| format!("Cannot open file: {e}"))?;
+    // Pinned: the checks above resolved the parent chain by name, so a
+    // directory swapped for a link since then must not redirect this open.
+    let file = crate::fs_entry::open_nofollow_pinned(path)
+        .map_err(|e| format!("Cannot open file: {e}"))?;
     let file_meta = file
         .metadata()
         .map_err(|e| format!("Cannot inspect open file: {e}"))?;
@@ -7893,13 +7896,15 @@ fn tally_file(path: &Path, len: u64, rel_path: &str, path_info: LanguageInfo) ->
 }
 
 /// Up to `limit` bytes of the regular file at `path`, which measured `len`
-/// bytes. Opened without following a final link and without blocking (a FIFO
+/// bytes. Opened without following a link at any component (the parent chain
+/// is pinned, so a directory swapped for a link after the caller resolved the
+/// path is refused) and without blocking (a FIFO
 /// swapped in after the caller's `lstat` cannot hang the read), and refused
 /// unless the open handle is a regular file. The buffer is sized from `len`
 /// so an unchanged file takes one read and one end-of-file read: `open`,
 /// `fstat`, two `read`s and `close`.
 fn read_file_prefix(path: &Path, limit: u64, len: u64) -> std::io::Result<Vec<u8>> {
-    let mut file = open_working_tree_file(path)?;
+    let mut file = crate::fs_entry::open_nofollow_pinned(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
@@ -18482,6 +18487,44 @@ diff --git \"a/\\\"lead.txt\" \"b/\\\"lead.txt\"\nnew file mode 100644\nindex 0.
             "evil merge"
         );
         assert_rename_pairs(path, &oid, "evil.txt", "old.txt", "evil merge");
+    }
+
+    /// A directory swapped for a link after a path was validated must not
+    /// redirect the read: both readers open through a pinned, no-follow parent
+    /// chain. (A check by name, then an open by name, followed the link.)
+    #[cfg(unix)]
+    mod swapped_parent_directory {
+        use super::*;
+
+        /// `<root>/a/f.txt` was validated; `a` is then replaced by a link to a
+        /// directory outside holding its own `f.txt`.
+        fn swapped() -> (tempfile::TempDir, tempfile::TempDir, PathBuf) {
+            let root = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let base = root.path().canonicalize().unwrap();
+            std::fs::create_dir(base.join("a")).unwrap();
+            std::fs::write(base.join("a/f.txt"), "inside").unwrap();
+            std::fs::write(outside.path().join("f.txt"), "outside").unwrap();
+            let validated = base.join("a/f.txt");
+            assert_eq!(read_working_tree_file(&validated, 1024).unwrap(), b"inside");
+            std::fs::rename(base.join("a"), base.join("a.parked")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), base.join("a")).unwrap();
+            (root, outside, validated)
+        }
+
+        #[test]
+        fn read_working_tree_file_refuses_a_link_swapped_into_the_parent_chain() {
+            let (_root, _outside, validated) = swapped();
+            let result = read_working_tree_file(&validated, 1024);
+            assert!(result.is_err(), "read through a swapped link: {result:?}");
+        }
+
+        #[test]
+        fn read_file_prefix_refuses_a_link_swapped_into_the_parent_chain() {
+            let (_root, _outside, validated) = swapped();
+            let result = read_file_prefix(&validated, 1024, 7);
+            assert!(result.is_err(), "read through a swapped link: {result:?}");
+        }
     }
 
     /// Adversarial review of the ownership sample (card 21, S4-09). Tests that

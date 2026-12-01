@@ -362,6 +362,15 @@ fn only_git_is_covered_at_the_spawn_seam() {
     inside.current_dir(repo.path());
     refused_with_required(check_command(&mut inside).map(|_| ()));
 
+    // A link named `git` outside the repository that resolves to another
+    // program is that program, not Git.
+    let outside = tempfile::tempdir().unwrap();
+    let disguised = outside.path().join("git");
+    std::os::unix::fs::symlink("/bin/sh", &disguised).unwrap();
+    let mut linked = std::process::Command::new(&disguised);
+    linked.current_dir(repo.path());
+    refused_with_required(check_command(&mut linked).map(|_| ()));
+
     // Outside any repository nothing changes: the neutral directory is not one.
     let elsewhere = tempfile::tempdir().unwrap();
     let mut plain = std::process::Command::new("/bin/sh");

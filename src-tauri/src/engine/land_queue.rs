@@ -2345,7 +2345,7 @@ impl LandTicketStore {
             message: e.into_message(),
         })?;
         let dir = common.join("gitpulse");
-        ensure_private_dir(&dir).map_err(|e| LandError::Failed {
+        crate::fs_entry::ensure_private_dir(&dir).map_err(|e| LandError::Failed {
             message: format!("failed creating {}: {e}", dir.display()),
         })?;
         Ok(Self {
@@ -2637,7 +2637,7 @@ fn validate_tickets_db_paths(db_path: &Path) -> Result<(), LandError> {
 fn open_tickets_db(db_path: &Path) -> Result<Connection, LandError> {
     validate_tickets_db_paths(db_path)?;
     if let Some(parent) = db_path.parent() {
-        ensure_private_dir(parent).map_err(|e| LandError::Failed {
+        crate::fs_entry::ensure_private_dir(parent).map_err(|e| LandError::Failed {
             message: format!("failed creating {}: {e}", parent.display()),
         })?;
     }
@@ -2805,23 +2805,6 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        if let Some(parent) = dir.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder.create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
 }
 
 fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, LandError> {
