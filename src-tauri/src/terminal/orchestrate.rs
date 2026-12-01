@@ -3033,10 +3033,15 @@ impl CallerIdentity {
         matches!(self, Self::External(_))
     }
 
-    fn isolation_posture(&self) -> crate::isolation::policy::IsolationPosture {
+    fn isolation_posture(
+        &self,
+        effective: crate::isolation::policy::IsolationPosture,
+    ) -> crate::isolation::policy::IsolationPosture {
         match self {
             Self::Session { posture, .. } => *posture,
-            Self::External(_) => crate::isolation::policy::IsolationPosture::Native,
+            // No session, so no sandbox of its own: it is held to what the host
+            // is configured for rather than assumed to be unconfined.
+            Self::External(_) => effective,
         }
     }
 }
@@ -3267,11 +3272,9 @@ fn build_agent_child_args(
     }
     let prompt_args = match prompt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(text) => {
-            match launcher {
-                "claude" => leading.extend(["--".to_string(), text.to_string()]),
-                "agy" => leading.extend(["--prompt-interactive".to_string(), text.to_string()]),
-                _ => leading.push(text.to_string()),
-            }
+            leading.extend(crate::workbench::terminal_command::prompt_args(
+                launcher, text,
+            )?);
             Some(leading)
         }
         None => (!leading.is_empty()).then_some(leading),
@@ -3877,8 +3880,8 @@ fn spawn_child_internal(
     // Posture checks run before anything that records or creates state for the
     // child (the pool hash, a lane worktree and its branch), so a refused spawn
     // leaves the host as it found it.
-    let parent_posture = caller.isolation_posture();
     let effective_policy = crate::isolation::effective::effective_isolation_policy()?;
+    let parent_posture = caller.isolation_posture(effective_policy.posture);
     enforce_child_spawn_posture(parent_posture, effective_policy.posture)?;
     let want_isolate = params.isolate_worktree.unwrap_or(false) || params.worktree_branch.is_some();
     if want_isolate {
@@ -5832,6 +5835,9 @@ pub(crate) fn execute_with_shell_reads(
                 &canonical_repo,
             )?;
             let presented_hash = hash_token(&pool_token)?;
+            let caller_posture = caller.isolation_posture(
+                crate::isolation::effective::effective_isolation_policy()?.posture,
+            );
             let mut adopted = Vec::new();
             {
                 let mut inner = state.orchestration.lock();
@@ -5849,7 +5855,6 @@ pub(crate) fn execute_with_shell_reads(
                 // monotonic rule as a spawn applies: a contained caller may not
                 // take over a less contained child. Checked for the whole pool
                 // before anything is reparented.
-                let caller_posture = caller.isolation_posture();
                 if let Some((cid, rec)) = inner.sessions.iter().find(|(_, rec)| {
                     rec.pool_id.as_deref() == Some(pool_id.as_str())
                         && same_repo_family(&rec.repo_path, &canonical_repo)
@@ -7793,6 +7798,45 @@ pub(crate) mod tests {
         }
     }
 
+    /// A prompt is data. Before, codex, grok and manvi got it as a bare argv
+    /// element, so `--add-dir=/x` or `-c key=value` was parsed by the CLI as
+    /// one of its own options. A CLI that takes `--` gets the prompt behind
+    /// it; one we have not confirmed takes it refuses an option-shaped prompt.
+    #[test]
+    fn an_option_shaped_prompt_never_reaches_a_cli_as_an_option() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |launcher: &str, prompt: &str| {
+            build_agent_child_args(
+                launcher,
+                Some(prompt),
+                &opts(None, None, None),
+                None,
+                dir.path(),
+            )
+        };
+        for prompt in ["--add-dir=/x", "-c key=value", "  --add-dir=/x"] {
+            let trimmed = prompt.trim();
+            for launcher in ["claude", "grok"] {
+                let args = build(launcher, prompt).unwrap().unwrap();
+                let at = args.iter().position(|a| a == trimmed).unwrap();
+                assert!(at > 0 && args[at - 1] == "--", "{launcher}: {args:?}");
+                assert_eq!(at, args.len() - 1, "{launcher}: {args:?}");
+            }
+            let args = build("agy", prompt).unwrap().unwrap();
+            let at = args.iter().position(|a| a == trimmed).unwrap();
+            assert_eq!(args[at - 1], "--prompt-interactive", "{args:?}");
+            for launcher in ["codex", "manvi"] {
+                let err = build(launcher, prompt).unwrap_err();
+                assert!(err.contains("must not start with '-'"), "{launcher}: {err}");
+            }
+        }
+        // An ordinary prompt still reaches every launcher, last.
+        for launcher in ["claude", "agy", "codex", "grok", "manvi"] {
+            let args = build(launcher, "fix - the build").unwrap().unwrap();
+            assert_eq!(args.last().map(String::as_str), Some("fix - the build"));
+        }
+    }
+
     /// Before: every agent child started in `ask` whatever the caller asked
     /// for, which sent the Mavi agent to `launcher: shell` and hand-typed flags.
     #[test]
@@ -9433,6 +9477,31 @@ pub(crate) mod tests {
         );
     }
 
+    /// An MCP caller with no session token has no sandbox of its own, so it
+    /// inherits the posture the host is configured for. Before, it counted as
+    /// `Native` whatever the policy said, which let it skip
+    /// `authorize_host_mutation` and adopt a pool at any posture.
+    #[test]
+    fn an_external_caller_takes_the_effective_posture_not_native() {
+        use crate::isolation::policy::IsolationPosture::{Contained, Container, Native};
+        let external = CallerIdentity::External("mcp-4242".to_owned());
+        for effective in [Native, Contained, Container] {
+            assert_eq!(external.isolation_posture(effective), effective);
+        }
+        assert!(
+            authorize_host_mutation(external.isolation_posture(Contained), "create_worktree")
+                .is_err()
+        );
+        assert!(
+            authorize_host_mutation(external.isolation_posture(Native), "create_worktree").is_ok()
+        );
+        let session = CallerIdentity::Session {
+            id: "term-1-1".to_owned(),
+            posture: Contained,
+        };
+        assert_eq!(session.isolation_posture(Native), Contained);
+    }
+
     #[test]
     fn session_token_tracks_isolation_posture_and_enforces_monotonic_containment() {
         use crate::isolation::policy::IsolationPosture;
@@ -9473,7 +9542,10 @@ pub(crate) mod tests {
             &repo_str,
         )
         .unwrap();
-        assert_eq!(caller.isolation_posture(), IsolationPosture::Contained);
+        assert_eq!(
+            caller.isolation_posture(IsolationPosture::Native),
+            IsolationPosture::Contained
+        );
 
         // Monotonic containment: Contained cannot spawn Native; Container cannot spawn Contained/Native.
         assert!(
