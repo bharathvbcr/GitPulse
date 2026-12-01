@@ -166,14 +166,14 @@ describe("TerminalSession PTY contracts", () => {
     expect(ensureBody).not.toContain(".open(");
   });
 
-  it("guards ResizeObserver refits with proposeDimensions + shouldRefit", () => {
+  it("guards ResizeObserver refits with proposeGrid + shouldRefit", () => {
     const refitBody = source.slice(
       source.indexOf("function refitIfResized"),
       source.indexOf("function launcherConfig"),
     );
-    expect(refitBody).toContain("proposeDimensions()");
+    expect(refitBody).toContain("proposeGrid(term)");
     expect(refitBody).toContain("shouldRefit(");
-    expect(refitBody).toContain("fitAddon.fit()");
+    expect(refitBody).toContain("term.resize(proposed.cols, proposed.rows)");
   });
 
   it("keeps the resize IPC wired to real dimension changes via onResize", () => {

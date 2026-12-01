@@ -20,6 +20,7 @@ import {
   planChildSplit,
   type SplitNode,
 } from "./splitTree";
+import { fitCell } from "./cellAdvance";
 
 /** Height of the header a pane has only inside a split (the template's `h-7`). */
 export const SPLIT_PANE_HEADER_PX = 28;
@@ -55,6 +56,12 @@ function cells(hostWidth: number, hostHeight: number, m: FitMetrics): Grid {
     cols: Math.min(MAX_CELLS, Math.max(2, Math.floor(width / m.cellWidth))),
     rows: Math.min(MAX_CELLS, Math.max(1, Math.floor(height / m.cellHeight))),
   };
+}
+
+/** The grid `term`'s box holds under the cell `fitCell` names; `undefined` while it has no cell size or box. */
+export function proposeGrid(term: FitSource): Grid | undefined {
+  const metrics = readFitMetrics(term);
+  return metrics ? ownGrid(metrics) : undefined;
 }
 
 /** The grid a terminal's own box holds. It must equal `m.rows` x `m.cols`: the formula's check against reality. */
@@ -155,22 +162,23 @@ const DEFAULT_SCROLLBAR_WIDTH = 14;
 export interface FitSource {
   element?: HTMLElement | null;
   options: { scrollback?: number; scrollbar?: { showScrollbar?: boolean; width?: number } };
-  dimensions?: { css: { cell: { width: number; height: number } } };
+  dimensions?: { css: { cell: { width: number; height: number } }; device?: { cell: { width: number; height: number } } };
   rows: number;
   cols: number;
 }
 
 /**
- * Reads the box and the cell size `FitAddon.proposeDimensions` computes the
- * terminal's grid from, with the same reads, so `ownGrid` of the answer is the
- * grid the fit produced. `null` while the terminal has no cell size or box.
+ * Reads the box and the cell size the fit (`proposeGrid`, FitAddon's arithmetic
+ * over `fitCell`) computes the terminal's grid from, with the same reads, so
+ * `ownGrid` of the answer is the grid the fit produced. `null` while the terminal has no cell size or box.
  */
 export function readFitMetrics(term: FitSource): FitMetrics | null {
   const element = term.element;
   const host = element?.parentElement;
-  const cell = term.dimensions?.css.cell;
-  if (!element || !host || !cell || !(cell.width > 0) || !(cell.height > 0)) return null;
+  if (!element || !host || !term.dimensions) return null;
   const view = host.ownerDocument.defaultView ?? window;
+  const cell = fitCell(term.dimensions, view.devicePixelRatio);
+  if (!(cell.width > 0) || !(cell.height > 0)) return null;
   const hostStyle = view.getComputedStyle(host);
   const style = view.getComputedStyle(element);
   const px = (value: string) => parseInt(value, 10) || 0;

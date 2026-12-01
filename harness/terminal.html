@@ -976,6 +976,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check(`turning the GPU setting off and on again tells no PTY a new size (renderer ${offRenderer} then ${target.dataset.renderer}; saw ${JSON.stringify(resizeLog.slice(mark))})`,
                 () => offRenderer === "dom" && target.dataset.renderer === "webgl" && resizeLog.length === mark);
             }
+            // The same at every font size: a device cell of odd width (font 16 at pixel ratio 2, font 14 in WebKit)
+            // is where a cell taken from the DOM renderer's whole canvas disagrees with WebGL's.
+            {
+              const rows = [];
+              for (const size of [13, 14, 15, 16, 12]) {
+                interfaceStore.setTerminalFontSize(size); await wait(700);
+                const mark = resizeLog.length;
+                interfaceStore.setTerminalGpu(false); await wait(400);
+                const off = target.dataset.renderer;
+                interfaceStore.setTerminalGpu(true); await wait(400);
+                rows.push({ size, off, on: target.dataset.renderer, resizes: resizeLog.slice(mark).length });
+              }
+              check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
+                () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)
+                  && shown().length > 0 && shown().every((el) => el.dataset.cellPin === "on"));
+            }
             const firstCanvas = glCanvas(target);
             const firstGl = firstCanvas?.getContext("webgl2");
             check("the on-screen session's canvas holds a live WebGL2 context", () => !!firstGl && !firstGl.isContextLost());

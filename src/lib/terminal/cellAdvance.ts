@@ -18,7 +18,16 @@ import type { Terminal } from "@xterm/xterm";
  * The snap wraps the measure strategy's result, a private seam of xterm, so it
  * is checked and refuses quietly when xterm no longer has that shape: the grid
  * is then the stock one (renderers fitted separately), never a broken one.
- * `TerminalSession.fit.test.ts` and the terminal harness fail when it does.
+ * The session reports that on its element (`data-cell-pin`), and the terminal
+ * harness fails when it is not `on` or when a renderer swap changes a grid.
+ *
+ * The snap alone leaves one difference: the DOM renderer derives its CSS cell
+ * from the whole canvas (`round(device cell * cols / dpr) / cols`), so at an odd
+ * device cell width it depends on the column count held, while WebGL's is
+ * `device cell / dpr` outright. `fitCell` is the cell a fit measures: the
+ * device cell over the pixel ratio for both, which does not depend on the grid
+ * held, so the same box gives the same grid under either renderer and the same
+ * answer on every fit.
  */
 
 interface MeasureResult { width: number; height: number }
@@ -61,4 +70,21 @@ export function pinCellAdvance(term: Terminal): boolean {
   pinned.add(service);
   service.measure();
   return true;
+}
+
+interface CellDims { device?: { cell: { width: number; height: number } }; css: { cell: { width: number; height: number } } }
+
+/**
+ * The cell a fit divides the box by: the device cell over the pixel ratio, the
+ * same arithmetic for WebGL and for a pinned DOM renderer (whose device width
+ * is the whole count plus the guard). A DOM renderer that was not pinned has a
+ * fractional device width, and its own CSS cell is then the only honest one.
+ */
+export function fitCell(dims: CellDims, dpr: number): { width: number; height: number } {
+  const css = dims.css.cell;
+  const device = dims.device?.cell;
+  if (!device || !(dpr > 0) || !(device.width > 0) || !(device.height > 0)) return { width: css.width, height: css.height };
+  const whole = Math.floor(device.width);
+  if (device.width - whole > 2 * GUARD) return { width: css.width, height: css.height };
+  return { width: whole / dpr, height: device.height / dpr };
 }
