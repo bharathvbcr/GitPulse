@@ -51,6 +51,8 @@ pub mod devmap_parity;
 mod git_argv_injection_tests;
 #[cfg(test)]
 mod handoff_tests;
+#[cfg(test)]
+mod split_scope_tests;
 pub(crate) mod handoff_tools;
 #[cfg(test)]
 mod kickoff_placement_tests;
@@ -1537,6 +1539,7 @@ const KICKOFF_SPAWN_SURFACES: &[&str] = &["terminal", "managed"];
 const KICKOFF_PERMISSION_MODES: &[&str] = &["edit", "auto_review", "preapproved", "ask", "inspect"];
 const PEER_SURFACES: &[&str] = &["terminal", "managed", "external_cli", "ide"];
 const PEER_WAKE_MODES: &[&str] = &["boundary", "auto"];
+const PEER_SPLIT_SCOPES: &[&str] = &["mine"];
 
 tool_args! {
     struct KickoffAgentArgs {
@@ -1716,6 +1719,10 @@ tool_args! {
             1,
             32,
         ),
+        split: Option<String> = Spec::one_of(
+            "Optional scope 'mine': only peers registered from the other panes of the caller's own terminal split group in the Waylode app (the caller is identified by WAYLODE_TERMINAL_SESSION, else by its agent process). The answer gains a split object: state in_split, not_in_split or unknown, the group, and every pane with the live peers registered from it (a pane with none runs no reachable agent). unknown (the app is not running, never published, or cannot vouch for the pane) sets ok false. Split membership is the app's claim, no more private than 'all'",
+            PEER_SPLIT_SCOPES,
+        ),
     }
 }
 
@@ -1821,7 +1828,7 @@ tool_args! {
         repo_path: String = repo_spec(),
         from_peer: String = Spec::bytes("Sender peer or agent identifier", 1, 128),
         to_peer: Option<String> = Spec::bytes(
-            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. Provide either to_peer or to_peers",
+            "Target peer selector (peer_id, provider_session_id, terminal_session_id, run_id, role, branch, bare provider when unambiguous, or 'all' to broadcast to all live peers except from_peer). A single selector that matches both a live and a dormant or exited peer picks the live one (live, then dormant, then resumable). 'provider:<name>' (a prefix, so peer ids containing a colon are unaffected) fans out to every live peer of that provider except the sender, at most 32 and live peers only; no live peer, or more than 32, is refused. 'split:mine' fans out to every live peer registered from another pane of the caller's own terminal split group in the Waylode app, never the caller's own pane, at most 32; split_unknown, not_in_split and no_live_split_peers are refused, never a silent empty send. Provide either to_peer or to_peers",
             1,
             128,
         ),
@@ -4156,7 +4163,32 @@ fn build_tools() -> Vec<Value> {
                     "worktrees_source": { "type": "string", "enum": ["git", "metadata", "this_checkout"], "description": "Where the set of worktrees came from" },
                     "scan_ok": { "type": "boolean", "description": "Whether the live-session scan observed every agent kind. When false, a peer of an unobserved kind is `liveness: \"unknown\"`, never `\"exited\"`" },
                     "scan_error": { "type": ["string", "null"], "description": "Which agent kinds the live-session scan could not observe, when `scan_ok` is false" },
-                    "error": { "type": ["string", "null"], "description": "Why the worktree listing failed, when `ok` is false" },
+                    "error": { "type": ["string", "null"], "description": "Why the worktree listing failed, or why the caller's split could not be resolved, when `ok` is false" },
+                    "split": {
+                        "type": "object",
+                        "description": "Present when split was asked for: where the caller's terminal pane stands",
+                        "properties": {
+                            "state": { "type": "string", "enum": ["in_split", "not_in_split", "unknown"] },
+                            "reason": { "type": ["string", "null"], "description": "Why the state is unknown" },
+                            "terminal_session_id": { "type": ["string", "null"], "description": "The caller's own pane" },
+                            "group_id": { "type": ["string", "null"] },
+                            "members": {
+                                "type": "array",
+                                "description": "Every pane of the group in pane order, with the live peers registered from it (empty: no reachable agent there)",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "terminal_session_id": { "type": "string" },
+                                        "self": { "type": "boolean" },
+                                        "peers": { "type": "array", "items": { "type": "object", "properties": { "peer_id": { "type": "string" }, "provider": { "type": "string" } }, "required": ["peer_id", "provider"] } }
+                                    },
+                                    "required": ["terminal_session_id", "self", "peers"]
+                                }
+                            },
+                            "unreachable_panes": { "type": "integer", "minimum": 0, "description": "Other panes with no live registered peer" }
+                        },
+                        "required": ["state", "members"]
+                    },
                     "discovery": {
                         "type": "object",
                         "description": "Why the list is what it is: per-provider counts of hook-registered and scan-only peers, whether the Antigravity plugin is staged, and hints for an empty answer",

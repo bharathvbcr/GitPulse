@@ -7,6 +7,7 @@
 //!   pre-edit file/symbol intent claims (`MAX_ACTIVE_LANES = 64`).
 //! - `messages.json`: bounded monotonic ring of agent-to-agent handoff, contract-change,
 //!   and blocker messages (`MAX_BUS_MESSAGES = 256`, `MAX_MESSAGE_BODY_BYTES = 16 KiB`).
+//! - `split_groups.json`: which terminal panes share a split group ([`split_groups`]).
 //!
 //! [`scan_parallel_agent_radar`] combines three orthogonal conflict detectors:
 //! 1. **Intent Claim Overlaps**: pre-edit file/directory and symbol claim collisions.
@@ -34,6 +35,8 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+pub mod split_groups;
 
 pub const MAX_ACTIVE_LANES: usize = 64;
 pub const MAX_PEER_RECORDS: usize = 256;
