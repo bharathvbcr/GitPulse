@@ -6,6 +6,7 @@ import { render } from "svelte/server";
 import SettingsModal from "./SettingsModal.svelte";
 import { SETTINGS_SECTIONS } from "../ui/settingsSections";
 import { SETTINGS_CATALOG, matchSettings } from "../ui/settingsCatalog";
+import { SETTINGS_GROUPS } from "../ui/settingsGroups";
 import { ACCENTS } from "../ui/accents";
 import { TAB_WIDTHS } from "../ui/codeDisplay";
 import { VIEW_TABS } from "../repos/persist";
@@ -648,25 +649,36 @@ describe("SettingsModal Manvi deep links", () => {
   });
 
   it("opens the destination section with the search cleared before scrolling to the card", () => {
+    const inOrder = (text: string, needles: readonly string[]) => {
+      const order = needles.map((needle) => {
+        const at = text.indexOf(needle);
+        expect(at, needle).toBeGreaterThan(-1);
+        return at;
+      });
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+    };
     const reveal = source.slice(
       source.indexOf("async function revealManviFocus"),
-      source.indexOf("$effect(", source.indexOf("async function revealManviFocus")),
+      source.indexOf("function groupTarget"),
     );
-    const order = [
+    inOrder(reveal, [
       'query = "";',
       "activeSection = destination.section;",
       "await tick();",
       "document.getElementById(manviSectionId(id))",
+      "revealCard(card)",
+    ]);
+    // The scroll, focus and flash steps live in the shared reveal path.
+    const card = source.slice(
+      source.indexOf("function revealCard"),
+      source.indexOf("async function revealManviFocus"),
+    );
+    inOrder(card, [
       "card.scrollIntoView({ block: \"start\" });",
       "card.focus({ preventScroll: true });",
       'card.classList.add("gp-focus-flash");',
       "window.setTimeout(clearFlash, 1600)",
-    ].map((needle) => {
-      const at = reveal.indexOf(needle);
-      expect(at, needle).toBeGreaterThan(-1);
-      return at;
-    });
-    expect(order).toEqual([...order].sort((a, b) => a - b));
+    ]);
   });
 
   it("clears the flash and any pending re-alignment on close and on destroy", () => {
@@ -837,5 +849,78 @@ describe("SettingsModal Keep Awake panel", () => {
       expect(awakePanel).toContain(`data-setting="${entry.id}"`);
     }
     resetHostPlatformForTests();
+  });
+});
+
+describe("SettingsModal group pills and rail tooltips", () => {
+  const body = open();
+  const sectionOf = new Map(SETTINGS_CATALOG.map((entry) => [entry.id, entry.section]));
+  /** Each file's `data-setting` ids in source order; a page's rows all live in one file. */
+  const stampedIn = (text: string) =>
+    [...withoutComments(text).matchAll(/data-setting="([^"]+)"/g)].map((m) => m[1]);
+  const stampedOrder = [source, appearanceSource, permissionsSource, awakeSource].flatMap(stampedIn);
+
+  it.each(SETTINGS_SECTIONS.map((entry) => [entry.id] as const))(
+    "walks %s's groups in the order the page draws its rows",
+    (id) => {
+      const fromGroups = SETTINGS_GROUPS.filter((group) => group.section === id).flatMap(
+        (group) => group.settings,
+      );
+      const onPage = stampedOrder.filter((setting) => sectionOf.get(setting) === id);
+      expect(fromGroups).toEqual(onPage);
+    },
+  );
+
+  it("puts a pill per group of the open page above the scroller, each with its settings as hover text", () => {
+    const start = body.indexOf('data-settings-groups="appearance"');
+    expect(start).toBeGreaterThan(-1);
+    const nav = body.slice(start, body.indexOf("</nav>", start));
+    for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
+      expect(nav, label).toContain(asRendered(label));
+    }
+    expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
+    // Outside the scroller, so it stays in view while the page scrolls.
+    expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
+    // One bar, for the open page only.
+    expect(body.match(/data-settings-groups=/g) ?? []).toHaveLength(1);
+  });
+
+  it("marks no pill current until the page has been measured", () => {
+    // The server render cannot measure; the browser harness checks the marking.
+    expect(body).not.toContain('aria-current="true"');
+    expect(source).toContain('aria-current={current ? "true" : undefined}');
+  });
+
+  it("splits Terminal and Profiles into a row per card, each still lazily loaded", () => {
+    for (const [id, part] of [
+      ["terminal-dock", "dock"],
+      ["terminal-type", "type"],
+      ["terminal-input", "input"],
+      ["profiles-presets", "presets"],
+      ["profiles-portable", "portable"],
+    ] as const) {
+      const row = source.slice(source.indexOf(`data-setting="${id}"`));
+      expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
+    }
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
+  });
+
+  it("lists a page's groups and settings in its rail tab's tooltip", () => {
+    const tab = body.slice(body.indexOf('id="settings-tab-graph"'));
+    const tag = tab.slice(0, tab.indexOf(">"));
+    expect(tag).toContain(
+      asRendered("Commit graph\nGraph: Graph width, Refs drawn\nAuthors: Author avatars, GitHub profile pictures"),
+    );
+  });
+
+  it("jumps through the shared reveal path, without an attribute selector that would read as a row", () => {
+    const fn = source.slice(source.indexOf("function groupTarget"), source.indexOf("// --- where the reader is"));
+    expect(fn).toContain("revealCard(target)");
+    expect(fn).toContain("el.dataset.setting === first");
+    // The dialog is itself a gp-card: the card search must stop at the panel.
+    expect(fn).toContain("panelEl.contains(card)");
+    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
+    expect(manvi).toContain("revealCard(card)");
   });
 });

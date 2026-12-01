@@ -14,6 +14,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       import "../src/app.css";
 
       const params = new URLSearchParams(location.search);
+      // `?only=winzoom` hosts the whole page in a frame whose size the page can change: a frame's
+      // viewport is a real window size (innerWidth, innerHeight and a native `resize` event), which
+      // the page cannot give itself. This top page only holds the frame; the framed copy of the
+      // page (`frame=1`) runs the check and posts the verdict.
+      if (params.get("only") === "winzoom" && !params.has("frame")) {
+        document.body.replaceChildren();
+        const frameEl = document.createElement("iframe");
+        frameEl.id = "winzoom-frame";
+        frameEl.style.cssText = "border:0;position:absolute;left:0;top:0;width:900px;height:600px";
+        frameEl.src = `${location.pathname}?${params}&frame=1`;
+        document.body.append(frameEl);
+        await new Promise(() => {});
+      }
       const sessions = new Map();
       /** Every `cmd_terminal_ack` the view sent, so a painted chunk that never released its credit fails a check. */
       const acks = [];
@@ -2600,6 +2613,160 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       }
 
       /**
+       * A window Zoom that GROWS the window, in the layout the release app has: the dock maximized
+       * with two split panes. The dock's pixel height is derived in JS (TerminalDock: a
+       * ResizeObserver on its parent sets `containerHeight`, Svelte then renders the new height), so
+       * a grown window gives the terminal box its new width from CSS first and its new height only
+       * after that script has run. The release app told each pane's PTY twice on every grow
+       * (observer, then window-resize ~98 ms later) and once on every shrink.
+       *
+       * STATUS: opt-in (`?only=winzoom`, about 14 s on its own; the default run ends within ~30 s of
+       * its 300 s deadline, so it is not part of it). The PTY-count checks pass on the old code too:
+       * the engine delivers the window's `resize` before the ResizeObserver reports, so the window
+       * event's hold owns the fit. What does tell the old dock from the CSS-length one is the
+       * ResizeObserver count per terminal box: the pixel height derived in script gave each box its
+       * new width and, a render later, its new height (two reports, ~8.6 ms apart in Chrome), and
+       * the CSS height gives one. Checked against 3ef0bdd3e's TerminalDock.svelte and dockMetrics.ts:
+       * "each terminal box reports one size change" fails there in Chrome and WebKit.
+       *
+       * It then un-maximizes the dock and drives its handle with pointer events and the keyboard,
+       * reading `getComputedStyle(dock).height` from the engine: mid-drag it follows the pointer
+       * while the store keeps its value, release commits it, ArrowUp/ArrowDown move it by
+       * TERMINAL_DOCK_RESIZE_STEP. (Making the rendered height ignore the drag fails the mid-drag check.)
+       *
+       * The page is hosted in a frame (`?only=winzoom`, see the top of this script) and the frame's
+       * width and height change in one statement, which is what Zoom does to a window: the frame's
+       * `innerWidth`/`innerHeight` are real, and its `resize` event is the engine's own.
+       */
+      async function runWinZoom() {
+        const { results, check, stopped } = createChecks();
+        const trace = [];
+        const note = (entry) => trace.push({ t: Math.round(performance.now() * 10) / 10, ...entry });
+        let diagnostics = "";
+        try {
+          const frameEl = window.frameElement;
+          check("the page runs in a frame whose size it can change", () => Boolean(frameEl) && frameEl.style.width !== "");
+          const setWindow = (width, height) => { frameEl.style.width = `${width}px`; frameEl.style.height = `${height}px`; };
+          setWindow(900, 600);
+          await wait(400);
+          const { get } = await import("svelte/store");
+          const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
+          if (get(promptState)) { completePrompt(false); await wait(200); }
+          interfaceStore.setTerminalFontSize(12);
+          interfaceStore.setTerminalDockHeight(300);
+          if (label("Close split view")) { button("Close split view").click(); await wait(); }
+          button("Repository GitPulse").click(); await wait();
+          if (!visible("[data-terminal-dock]").length) { button("Show terminal").click(); await wait(); }
+          const tabs = () => visible('[role="tab"]');
+          tabs()[0].click(); await wait(300);
+          button("Split terminal right").click(); await wait(500);
+          if (label("Expand the dock")) { button("Expand the dock").click(); await wait(600); }
+          const dockHost = () => visible("[data-terminal-host]")[0];
+          const panels = () => [...dockHost().querySelectorAll('[role="tabpanel"]')].filter((panel) => panel.getClientRects().length);
+          const boxOf = (panel) => panel.querySelector("[data-terminal-session]");
+          const rowsOf = (panel) => panel.querySelectorAll(".xterm-rows > div").length;
+          const rowHeight = (panel) => parseFloat(panel.querySelector(".xterm-rows > div")?.style.height) || 0;
+          const fitsHeight = (panel) => {
+            const box = boxOf(panel).clientHeight, rows = rowsOf(panel), height = rowHeight(panel);
+            return rows > 0 && rows * height <= box + 1 && box - rows * height < height + 1;
+          };
+          check(`setup: two panes in the maximized dock (${panels().length} panes, dock ${document.querySelector("[data-terminal-dock]")?.getBoundingClientRect().height}px of ${innerHeight}px)`, () => panels().length === 2 && label("Restore dock size"));
+          // The size of everything that takes part, as the engine delivers it (an unthrottled observer).
+          // Every report, in order, so a window change can be counted per box: the box's size is a
+          // CSS function of the column, so one layout pass must give it one report (width and height
+          // together). A height that lands a render after the width reports twice.
+          const roReports = [];
+          const watch = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const w = Math.round(entry.contentRect.width), h = Math.round(entry.contentRect.height);
+              note({ ev: "ro-raw", el: entry.target.dataset.rawName, w, h });
+              roReports.push({ el: entry.target.dataset.rawName, w, h });
+            }
+          });
+          const dockEl = document.querySelector("[data-terminal-dock]");
+          dockEl.dataset.rawName = "dock"; watch.observe(dockEl);
+          dockEl.parentElement.dataset.rawName = "dock-parent"; watch.observe(dockEl.parentElement);
+          panels().forEach((panel, i) => { boxOf(panel).dataset.rawName = `box${i}`; watch.observe(boxOf(panel)); });
+          window.addEventListener("resize", () => note({ ev: "win-resize-raw", iw: innerWidth, ih: innerHeight }));
+          const original = resizeLog.push.bind(resizeLog);
+          resizeLog.push = (...rows) => { for (const row of rows) note({ ev: "pty", id: row.id, grid: `${row.cols}x${row.rows}` }); return original(...rows); };
+          const cycle = async (width, height) => {
+            const mark = resizeLog.length, roMark = roReports.length;
+            note({ ev: "set-window", width, height });
+            setWindow(width, height);
+            await wait(900);
+            const told = resizeLog.slice(mark);
+            const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
+            const reports = roReports.slice(roMark);
+            const perBox = (name) => reports.filter((row) => row.el === name);
+            return { told, perPane, reports, perBox };
+          };
+          const describeReports = ({ reports }) => reports.filter((row) => row.el.startsWith("box")).map((row) => `${row.el}:${row.w}x${row.h}`).join(" ");
+          const dockFillsColumn = () => {
+            const dockBox = document.querySelector("[data-terminal-dock]");
+            const style = getComputedStyle(dockBox.parentElement);
+            // The percentage resolves against the column's content box, not its border box.
+            const column = dockBox.parentElement.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+            return { dock: dockBox.getBoundingClientRect().height, column };
+          };
+          const describe = ({ told }) => told.map((row) => `${row.id}:${row.cols}x${row.rows}`).join(" ");
+          for (let i = 0; i < 3; i++) {
+            const grow = await cycle(1200, 800);
+            check(`window grow ${i + 1}: each pane's PTY is told once (${describe(grow)})`, () => Object.keys(grow.perPane).length === 2 && Object.values(grow.perPane).every((count) => count === 1));
+            check(`window grow ${i + 1}: and it is told the final grid, where the box is filled (rows ${panels().map(rowsOf).join(",")})`, () => panels().every(fitsHeight));
+            const shrink = await cycle(900, 600);
+            check(`window shrink ${i + 1}: each pane's PTY is told once (${describe(shrink)})`, () => Object.keys(shrink.perPane).length === 2 && Object.values(shrink.perPane).every((count) => count === 1));
+            check(`window shrink ${i + 1}: and the box is filled (rows ${panels().map(rowsOf).join(",")})`, () => panels().every(fitsHeight));
+            check(`window grow ${i + 1}: each terminal box reports one size change, width and height together (${describeReports(grow)})`, () => grow.perBox("box0").length === 1 && grow.perBox("box1").length === 1);
+            check(`window shrink ${i + 1}: each terminal box reports one size change, width and height together (${describeReports(shrink)})`, () => shrink.perBox("box0").length === 1 && shrink.perBox("box1").length === 1);
+            // An expanded dock is the whole column: reserve 0, so it follows the column to the pixel.
+            const filled = dockFillsColumn();
+            check(`window shrink ${i + 1}: the expanded dock's height is its column's (${filled.dock}px of ${filled.column}px)`, () => Math.abs(filled.dock - filled.column) <= 0.5);
+          }
+          watch.disconnect();
+          // The un-maximized dock: its height is a CSS length the drag, the store and the keyboard
+          // each feed. Read from the engine (getComputedStyle), not from the component's own state.
+          setWindow(1200, 900);
+          button("Restore dock size").click();
+          await wait(700);
+          const dock = () => document.querySelector("[data-terminal-dock]");
+          const computed = () => parseFloat(getComputedStyle(dock()).height);
+          const stored = () => get(interfaceStore).terminalDockHeight;
+          const near = (a, b) => Math.abs(a - b) <= 0.5;
+          const handle = dock().querySelector('[role="separator"]');
+          check("the restored dock has a resize handle", () => Boolean(handle));
+          check(`the restored dock renders the stored height (${computed()}px, stored ${stored()})`, () => near(computed(), 300) && stored() === 300);
+          if (handle) {
+            // A synthetic pointer id is not an active pointer, so capture would throw; the handle's
+            // own listeners (the ones startPaneDrag adds) still receive the events.
+            handle.setPointerCapture = () => {}; handle.releasePointerCapture = () => {};
+            const at = (type, clientY) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 52, clientX: 100, clientY }));
+            const y0 = 500;
+            at("pointerdown", y0); await wait(100);
+            at("pointermove", y0 - 100); await wait(150);
+            check(`mid-drag (100px up) the dock follows the pointer to 400px (${computed()}px) without writing the store (${stored()})`, () => near(computed(), 400) && stored() === 300);
+            at("pointermove", y0 + 50); await wait(150);
+            check(`mid-drag (50px down) the dock follows the pointer to 250px (${computed()}px)`, () => near(computed(), 250) && stored() === 300);
+            at("pointerup", y0 + 50); await wait(250);
+            check(`after release the dock keeps the committed height (${computed()}px, stored ${stored()})`, () => near(computed(), 250) && stored() === 250);
+            handle.focus();
+            const key = (name) => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+            check("the handle takes keyboard focus", () => document.activeElement === handle);
+            const { TERMINAL_DOCK_RESIZE_STEP } = await import("../src/lib/terminal/dockMetrics.ts");
+            key("ArrowUp"); await wait(200);
+            check(`ArrowUp on the focused handle grows the dock by one step (${computed()}px, step ${TERMINAL_DOCK_RESIZE_STEP})`, () => near(computed(), 250 + TERMINAL_DOCK_RESIZE_STEP) && stored() === 250 + TERMINAL_DOCK_RESIZE_STEP);
+            key("ArrowDown"); key("ArrowDown"); await wait(200);
+            check(`two ArrowDown shrink it by two steps (${computed()}px)`, () => near(computed(), 250 - TERMINAL_DOCK_RESIZE_STEP) && stored() === 250 - TERMINAL_DOCK_RESIZE_STEP);
+          }
+          check("no runtime errors", () => report.errors.length === 0);
+        } catch (error) {
+          stopped(error);
+        }
+        diagnostics = `trace ${JSON.stringify(trace)}`;
+        return { results, diagnostics };
+      }
+
+      /**
        * A saved "Skip permissions" default for Claude, through the real dock
        * and on the renderer the app uses. The agreement is an overlay laid on
        * the grid; WebGL adds a full-size link-layer canvas with its own
@@ -4551,6 +4718,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         } else if (params.get("only") === "drain") {
           const drainOnly = await runMountDrain();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: drainOnly, errors: report.errors, diagnostics: "only=drain" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "winzoom") {
+          const zoomOnly = await runWinZoom();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: zoomOnly.results, errors: report.errors, diagnostics: `only=winzoom; ${zoomOnly.diagnostics}` }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();

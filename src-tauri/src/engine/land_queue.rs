@@ -736,7 +736,12 @@ impl LandQueueRegistry {
                             } else {
                                 green_ref_note.clone()
                             };
-                            flag_unverified(&repo, ok, batch[orig_idx].req.verify_in_scratch);
+                            flag_unverified(
+                                &repo,
+                                ok,
+                                batch[orig_idx].req.verify_in_scratch,
+                                attempt.cur_tip != tip,
+                            );
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -941,7 +946,12 @@ impl LandQueueRegistry {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
                         ok.green_ref_note = join_notes(green_ref_note, scratch_note);
-                        flag_unverified(&req.repo, ok, req.verify_in_scratch);
+                        flag_unverified(
+                            &req.repo,
+                            ok,
+                            req.verify_in_scratch,
+                            attempt.cur_tip != tip,
+                        );
                     }
                     return res;
                 }
@@ -1502,8 +1512,10 @@ fn would_refuse_reason(verify_requested: bool, verified: bool) -> Option<WouldRe
 /// Phase A of fail-closed landing: a landing that really moved the target and
 /// ran no verification says so in its result, in the log and in the ledger. It
 /// is still allowed.
-fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verify_requested: bool) {
-    if landed.already_landed {
+fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verify_requested: bool, moved: bool) {
+    // Nothing to verify when nothing landed: an already-landed lane, or a
+    // candidate that is the target's own tip.
+    if landed.already_landed || !moved {
         return;
     }
     let Some(why) = would_refuse_reason(verify_requested, false) else {
@@ -3032,7 +3044,7 @@ mod tests {
     }
 
     fn would_refuse_events(repo: &Path) -> Vec<String> {
-        let page = crate::ledger::query_readonly_page(
+        let events = crate::ledger::query_readonly_page(
             &repo.to_string_lossy(),
             &crate::ledger::EventQuery {
                 descending: true,
@@ -3042,8 +3054,9 @@ mod tests {
             64 * 1024,
         )
         .expect("query ledger")
-        .expect("the ledger exists");
-        page.events
+        // No landing flagged means no ledger row, and possibly no ledger.
+        .map_or_else(Vec::new, |page| page.events);
+        events
             .iter()
             .filter(|row| row.action == "land.would_refuse")
             .map(|row| row.detail_json.clone().unwrap_or_default())
@@ -3094,6 +3107,33 @@ mod tests {
         let reason = outcome.would_refuse.expect("no verification ran");
         assert!(reason.starts_with("not_verified:"), "{reason}");
         assert_eq!(would_refuse_events(repo).len(), 1);
+    }
+
+    /// A landing that moved nothing (the branch is the target's tip) has
+    /// nothing to verify, so it is not flagged.
+    #[test]
+    fn a_landing_that_moved_nothing_is_not_flagged() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        git(repo, &["branch", "lane-same", &base]);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let outcome = registry
+            .submit(LandRequest::new(
+                repo.to_path_buf(),
+                "lane-same",
+                "main",
+                base.clone(),
+            ))
+            .expect("a no-op landing succeeds");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "nothing moved"
+        );
+        assert_eq!(outcome.would_refuse, None, "{outcome:?}");
+        assert!(would_refuse_events(repo).is_empty());
     }
 
     #[test]
