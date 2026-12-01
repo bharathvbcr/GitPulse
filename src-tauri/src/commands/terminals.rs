@@ -331,7 +331,7 @@ pub async fn cmd_terminal_publish_split_groups(
         crate::terminal::list_sessions(state)
     })
     .await?;
-    tauri::async_runtime::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let want = crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(&repo_path))
             .map_err(CommandError::into_message)?;
         let owned = crate::engine::agent_bus::split_groups::owned_sessions(
