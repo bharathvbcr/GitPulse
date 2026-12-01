@@ -2628,19 +2628,25 @@ fn pin_and_admit(
 const INERT_PROGRAMS: &[&str] = &["git"];
 
 #[cfg(unix)]
-fn covers_inert(program: &std::ffi::OsStr, identity: &Identity) -> bool {
-    let path = Path::new(program);
-    if !path.is_absolute() {
-        return false;
-    }
+fn is_inert_program_name(path: &Path) -> bool {
     let named = path.file_name().and_then(|name| name.to_str());
     let named = named.map(|name| name.strip_suffix(".exe").unwrap_or(name));
-    if !named.is_some_and(|name| INERT_PROGRAMS.contains(&name)) {
+    named.is_some_and(|name| INERT_PROGRAMS.contains(&name))
+}
+
+/// The name is checked twice: on the path as given, and on the file it
+/// resolves to. A link named `git` that points at another program is that
+/// program, and the program is what runs.
+#[cfg(unix)]
+fn covers_inert(program: &std::ffi::OsStr, identity: &Identity) -> bool {
+    let path = Path::new(program);
+    if !path.is_absolute() || !is_inert_program_name(path) {
         return false;
     }
     match path.canonicalize() {
         Ok(real) => {
-            !real.starts_with(&identity.checkout.path)
+            is_inert_program_name(&real)
+                && !real.starts_with(&identity.checkout.path)
                 && !real.starts_with(&identity.common_dir.path)
         }
         Err(_) => false,

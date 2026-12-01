@@ -171,8 +171,10 @@ flowchart TD
   worktree's cache, `.worktreeinclude` or DevMap-seed copy, or anything else
   on `require`, which an inert repository does not satisfy; those prompt as
   before. At the process seam the only program covered is `git`, and only as an
-  absolute path that resolves outside the repository, because a bare `git` is
-  resolved by the child against its own `PATH`, relative entries included.
+  absolute path named `git` that resolves to a file named `git` outside the
+  repository (a link named `git` that points at another program is refused),
+  because a bare `git` is resolved by the child against its own `PATH`,
+  relative entries included.
   Security impact: this widens who can run Git in a repository without
   asking, but only against a configuration that names no program, and a
   same-user process could already write the trust store, so it is not a
@@ -825,8 +827,19 @@ flowchart TD
 - **Temporary directories.** State kept under the system temporary directory
   (Firebase CLI debug logs, hook notice markers) lives in a directory named
   for the uid, created `0700`, and refused if it is a symlink, owned by another
-  user or open to group or other. If the Firebase log root is refused, the CLI
-  runs without `FIREBASE_DEBUG_PATH` and the refusal is logged.
+  user or open to group or other. If the Firebase log root is refused, the
+  refusal is logged and the CLI's debug log goes to a fresh directory made with
+  a random name and mode `0700` under the temporary directory, removed after
+  the run; only if that cannot be made does the CLI run without
+  `FIREBASE_DEBUG_PATH`, writing `firebase-debug.log` into its working
+  directory.
+- **Child agent prompts** are data, so the argv that carries one ends option
+  parsing first: `--` before the prompt for Claude Code, Grok and Codex (for
+  Codex it also keeps a prompt such as `resume` from being read as a
+  subcommand), and the value of `--prompt-interactive` for Antigravity. Manvi's
+  CLI reads its first argument as a subcommand and takes no opening prompt, so
+  a prompt for a `manvi` launch is refused. Any other launcher refuses a
+  prompt that starts with `-`.
 - **Forwarded frontend logs** are redacted before they are length-bounded, so
   a token cannot be split across the truncation marker into halves no
   detector matches.

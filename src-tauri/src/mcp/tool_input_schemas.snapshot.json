@@ -3354,7 +3354,7 @@
         "type": "string"
       },
       "prompt": {
-        "description": "Optional initial task prompt when launcher is an agent ('claude', 'agy', 'codex', 'manvi', or 'grok') (at most 8192 bytes, UTF-8)",
+        "description": "Optional initial task prompt when launcher is an agent ('claude', 'agy', 'codex', or 'grok'; 'manvi' takes none) (at most 8192 bytes, UTF-8)",
         "maxLength": 8192,
         "minLength": 1,
         "type": "string"

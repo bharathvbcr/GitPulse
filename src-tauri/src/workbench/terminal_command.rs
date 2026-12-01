@@ -1115,11 +1115,20 @@ fn is_shell_program(program: Option<&str>) -> bool {
 /// MCP caller and a bare argv element is parsed as an option when it starts
 /// with `-` (`--add-dir=/x`, `-c key=value`). Claude Code and Grok (clap)
 /// take `--` before the prompt; Antigravity takes it as the value of
-/// `--prompt-interactive`. For a CLI we have not confirmed ends options at
-/// `--` the prompt cannot be protected, so an option-shaped one is refused.
+/// `--prompt-interactive`. Codex (clap, one positional PROMPT beside an optional
+/// subcommand) also takes `--`, and needs it for every prompt: without it a
+/// prompt such as `resume` or `exec` is read as a subcommand, not as text.
+/// Manvi's CLI reads its first argument as a subcommand and its terminal face
+/// (`manvi tui`) takes no opening prompt, so no prompt can reach it safely and
+/// any is refused. For a CLI we have not confirmed ends options at `--` the
+/// prompt cannot be protected, so an option-shaped one is refused.
 pub(crate) fn prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, String> {
     match launcher {
-        "claude" | "grok" => Ok(vec!["--".to_owned(), text.to_owned()]),
+        "claude" | "grok" | "codex" => Ok(vec!["--".to_owned(), text.to_owned()]),
+        "manvi" => Err(
+            "manvi takes no opening prompt: launch it without one and type the prompt in its terminal"
+                .to_owned(),
+        ),
         "agy" => Ok(vec!["--prompt-interactive".to_owned(), text.to_owned()]),
         _ if text.trim_start().starts_with('-') => Err(format!(
             "{launcher} prompt must not start with '-': it would be read as a command-line option"
@@ -3884,6 +3893,41 @@ mod launch_choice_tests {
         };
         let refused = model_choice_record(&joined).unwrap_err();
         assert!(refused.contains("fallback"), "{refused}");
+    }
+}
+
+#[cfg(test)]
+mod prompt_args_tests {
+    use super::prompt_args;
+
+    /// Before: codex got the bare text, so `-c x=y` was a config override and
+    /// `resume` / `exec` selected a subcommand instead of being the prompt.
+    #[test]
+    fn codex_gets_every_prompt_behind_the_option_terminator() {
+        for text in ["fix the build", "-c x=y", "--model=evil", "resume", "exec"] {
+            assert_eq!(
+                prompt_args("codex", text).unwrap(),
+                ["--", text],
+                "codex prompt {text:?}"
+            );
+        }
+    }
+
+    /// Before: manvi got the bare text as argv[1], which its CLI reads as a
+    /// subcommand ("unknown command"), so every prompt launch failed inside it.
+    #[test]
+    fn manvi_refuses_any_prompt() {
+        for text in ["fix the build", "-c x=y", "tui"] {
+            let err = prompt_args("manvi", text).unwrap_err();
+            assert!(err.contains("manvi takes no opening prompt"), "{err}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_launcher_refuses_an_option_shaped_prompt_only() {
+        let err = prompt_args("other", "  --add-dir=/x").unwrap_err();
+        assert!(err.contains("must not start with '-'"), "{err}");
+        assert_eq!(prompt_args("other", "plain").unwrap(), ["plain"]);
     }
 }
 
