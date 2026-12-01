@@ -188,3 +188,95 @@ export function readFitMetrics(term: FitSource): FitMetrics | null {
     insetHeight: px(style.paddingTop) + px(style.paddingBottom),
   };
 }
+
+/**
+ * The `split_grid_seq`s a view has laid out for one parent: every seq up to
+ * `floor`, plus the ones in `above`. Two spawns from one parent can be
+ * announced out of order, so a single high-water mark cannot describe the
+ * gap; the backend counts as not laid out whatever this does not hold.
+ */
+export interface SplitSeqSeen {
+  floor: number;
+  above: Set<number>;
+}
+
+/** How many seqs above a gap are kept; the backend forgets unseen children past the same bound. */
+export const MAX_SPLIT_SEQ_ABOVE = 64;
+
+/** Records that the view laid out the child that took `seq` for `parent`. */
+export function noteSplitSeq(seen: Map<string, SplitSeqSeen>, parent: string, seq: number): void {
+  let entry = seen.get(parent);
+  if (!entry) {
+    entry = { floor: 0, above: new Set() };
+    seen.set(parent, entry);
+  }
+  if (seq <= entry.floor) return;
+  entry.above.add(seq);
+  // A gap that never fills (a spawn that failed before it was announced) must not hold the set open for good.
+  if (entry.above.size > MAX_SPLIT_SEQ_ABOVE) {
+    const lowest = Math.min(...entry.above);
+    entry.above.delete(lowest);
+    entry.floor = lowest;
+  }
+  while (entry.above.delete(entry.floor + 1)) entry.floor += 1;
+}
+
+/** The two fields a report carries: the contiguous floor and the seqs laid out above it. */
+export function splitSeqReport(seen: SplitSeqSeen | undefined): { seenSeq: number; seenSeqs: number[] } {
+  if (!seen) return { seenSeq: 0, seenSeqs: [] };
+  return { seenSeq: seen.floor, seenSeqs: [...seen.above].sort((a, b) => a - b) };
+}
+
+/** How many parents' seqs are kept: parents that never start (a tab that never appears) are dropped oldest first. */
+export const MAX_SPLIT_SEQ_PARENTS = 64;
+
+/**
+ * Forgets the parents that are gone. A parent is gone once it has been `live`
+ * (named by a report) and no longer is: its tab closed or exited. A parent
+ * that has not been live yet, whether its attach has not reached `started`
+ * or its tab is not restored at all, keeps its seqs, which the first report
+ * after its start still needs. `everLive` is the caller's record of the ids a
+ * previous call saw live; it is updated here. Parents that never become live
+ * are bounded by `MAX_SPLIT_SEQ_PARENTS`, oldest first.
+ */
+export function pruneSplitSeq(seen: Map<string, SplitSeqSeen>, live: ReadonlySet<string>, everLive: Set<string>): void {
+  for (const id of live) everLive.add(id);
+  for (const id of [...seen.keys()]) {
+    if (!live.has(id) && everLive.has(id)) seen.delete(id);
+  }
+  for (const id of [...everLive]) if (!live.has(id)) everLive.delete(id);
+  for (const id of seen.keys()) {
+    if (seen.size <= MAX_SPLIT_SEQ_PARENTS) break;
+    if (!live.has(id)) seen.delete(id);
+  }
+}
+
+/**
+ * What a panel keeps of the split children it has been told about: the seqs
+ * per parent and the parents a report has named. The panel owns one and goes
+ * through it, so the prune rule (a parent not yet started keeps what a mount
+ * drained for it; one that has left loses it) has a single owner.
+ */
+export class SplitSeqBook {
+  private readonly seen = new Map<string, SplitSeqSeen>();
+  private readonly started = new Set<string>();
+
+  /** Records that the view laid out the child that took `seq` for `parent`. */
+  note(parent: string, seq: number): void {
+    noteSplitSeq(this.seen, parent, seq);
+  }
+
+  /** The `seenSeq` and `seenSeqs` a report for `parent` carries. */
+  report(parent: string): { seenSeq: number; seenSeqs: number[] } {
+    return splitSeqReport(this.seen.get(parent));
+  }
+
+  /** Forgets the parents that have been live and no longer are; `live` is every parent the latest report named. */
+  prune(live: ReadonlySet<string>): void {
+    pruneSplitSeq(this.seen, live, this.started);
+  }
+
+  has(parent: string): boolean {
+    return this.seen.has(parent);
+  }
+}
