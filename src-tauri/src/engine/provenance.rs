@@ -209,6 +209,20 @@ fn ref_arg(notes_ref: &str) -> String {
     format!("--ref={notes_ref}")
 }
 
+/// `git notes` takes the object as a positional argument, where git reads a leading `-` as
+/// an option (`--file=<path>` would load a note from a file). `--end-of-options` is not
+/// understood by every git a host may have, and no object name begins with a dash, so such a
+/// name is refused before git runs.
+fn refuse_option_like_object(commit_sha: &str) -> Result<(), CommandError> {
+    if commit_sha.starts_with('-') {
+        return Err(format!(
+            "refusing object {commit_sha:?}: it begins with '-', so git would read it as an option"
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Writes `payload` as `commit_sha`'s note on `notes_ref`, replacing any note
 /// already there.
 fn write_note(
@@ -217,6 +231,7 @@ fn write_note(
     commit_sha: &str,
     payload: &str,
 ) -> Result<(), CommandError> {
+    refuse_option_like_object(commit_sha)?;
     let ref_arg = ref_arg(notes_ref);
     git(
         repo,
@@ -244,6 +259,7 @@ fn read_note<T: DeserializeOwned>(
     notes_ref: &str,
     commit_sha: &str,
 ) -> Result<Option<T>, CommandError> {
+    refuse_option_like_object(commit_sha)?;
     let ref_arg = ref_arg(notes_ref);
     let run = git_captured(repo, &["notes", &ref_arg, "show", commit_sha])?;
     if !run.success {
@@ -623,6 +639,40 @@ mod tests {
             .expect("initial commit");
         crate::test_support::trust_repo(dir.path());
         dir
+    }
+
+    #[test]
+    fn an_object_that_looks_like_an_option_is_refused_before_git_reads_it() {
+        let dir = init_git_repo();
+        let path = dir.path().to_str().expect("utf8 path");
+        let payload_file = dir.path().join("payload.txt");
+        std::fs::write(&payload_file, "secret").expect("payload file");
+        let note = VerificationNote {
+            verdict: "pass".into(),
+            verified_at: 1,
+            checked_by: "x".into(),
+            task_id: None,
+            details: None,
+            tree_oid: None,
+        };
+        for evil in [
+            format!("--file={}", payload_file.display()),
+            "--output=/tmp/x".to_string(),
+            "-c core.pager=sh".to_string(),
+        ] {
+            let write = write_verification_note(path, &evil, &note).expect_err("write refused");
+            assert!(
+                write.message().contains("begins with '-'"),
+                "{evil}: {}",
+                write.message()
+            );
+            let read = read_verification_note(path, &evil).expect_err("read refused");
+            assert!(
+                read.message().contains("begins with '-'"),
+                "{evil}: {}",
+                read.message()
+            );
+        }
     }
 
     #[test]

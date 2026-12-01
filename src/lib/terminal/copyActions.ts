@@ -115,10 +115,11 @@ const LOCAL_OSC52_LAUNCHERS: ReadonlySet<string> = new Set([
   "devcouncil",
   "manvi",
   "cursor",
+  "grok",
   // ... and the CLI's own process name, seen when a host predates that field.
   // Nothing the backend cannot classify belongs here: a launcher it does not
-  // know (grok) is labelled not local in its notices, and must be treated the
-  // same here (pinned both ways by the contract test).
+  // know is labelled not local in its notices, and must be treated the same
+  // here (pinned both ways by the contract test).
   "agy",
 ]);
 

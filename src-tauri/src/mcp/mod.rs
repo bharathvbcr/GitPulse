@@ -48,6 +48,8 @@ mod budget;
 pub mod complete;
 pub mod devmap_parity;
 #[cfg(test)]
+mod git_argv_injection_tests;
+#[cfg(test)]
 mod handoff_tests;
 pub(crate) mod handoff_tools;
 #[cfg(test)]
