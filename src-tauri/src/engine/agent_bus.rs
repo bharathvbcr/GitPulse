@@ -3917,23 +3917,52 @@ const MAX_PRUNE_PROBES: usize = 32;
 /// Drops records older than [`PEER_PRUNE_AFTER_MS`] that `is_dead` proves dead, never
 /// `keep_peer_id`. Age is tested first, so a registry of fresh records probes nothing, and at
 /// most [`MAX_PRUNE_PROBES`] records are probed per call (the rest wait for a later write).
+///
+/// Which old records a call probes rotates with `now` ([`prune_window_start`]). The registry is
+/// kept sorted by id, so a fixed window would re-probe the same leading records on every write:
+/// resumable sessions, which a saved transcript always keeps, would spend the whole budget and the
+/// provably dead records sorted after them would never be reached.
 fn prune_dead_peers(
     peers: &mut Vec<PeerRecord>,
     keep_peer_id: &str,
     now: u64,
     is_dead: &dyn Fn(&PeerRecord) -> bool,
 ) {
-    let mut probes = 0usize;
-    peers.retain(|p| {
-        if p.peer_id == keep_peer_id || now.saturating_sub(p.updated_at_ms) < PEER_PRUNE_AFTER_MS {
-            return true;
-        }
-        if probes >= MAX_PRUNE_PROBES {
-            return true;
-        }
-        probes += 1;
-        !is_dead(p)
+    let candidates: Vec<usize> = peers
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            p.peer_id != keep_peer_id && now.saturating_sub(p.updated_at_ms) >= PEER_PRUNE_AFTER_MS
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let start = prune_window_start(now, candidates.len());
+    let mut dead = vec![false; peers.len()];
+    for k in 0..candidates.len().min(MAX_PRUNE_PROBES) {
+        let i = candidates[(start + k) % candidates.len()];
+        dead[i] = is_dead(&peers[i]);
+    }
+    let mut index = 0usize;
+    peers.retain(|_| {
+        let drop = dead[index];
+        index += 1;
+        !drop
     });
+}
+
+/// Where in the `candidates` old records a prune call starts probing. Writes in successive
+/// seconds start [`MAX_PRUNE_PROBES`] further on, so while the set of old records is unchanged
+/// their windows tile it and every one is probed within `ceil(candidates / MAX_PRUNE_PROBES)`
+/// writes a second apart. A write that removes records shifts the ones after them, so a pass
+/// that is pruning can take a few writes more (this repository's 195 old records, 43 of them
+/// dead, were all reached within 8 writes).
+fn prune_window_start(now_ms: u64, candidates: usize) -> usize {
+    debug_assert!(candidates > 0);
+    let step = (now_ms / 1000) % candidates as u64;
+    ((step * MAX_PRUNE_PROBES as u64) % candidates as u64) as usize
 }
 
 /// Whether a record's session is provably gone: no resumable transcript and either its process
@@ -10860,6 +10889,57 @@ mod tests {
             9,
             "unprobed old records wait for a later write"
         );
+    }
+
+    #[test]
+    fn dead_records_sorted_after_a_full_budget_of_kept_ones_are_still_reached() {
+        // The registry is sorted by id; resumable records (kept: they have a transcript) sort
+        // first and fill the whole probe budget. Successive writes must still reach the dead ones.
+        let day = PEER_PRUNE_AFTER_MS;
+        let record = |id: String| -> PeerRecord {
+            serde_json::from_value(peer_json(&id, "claude", None, None, 1)).unwrap()
+        };
+        let mut peers: Vec<PeerRecord> = (0..(MAX_PRUNE_PROBES + 8))
+            .map(|i| record(format!("claude:a-resumable-{i:03}")))
+            .chain((0..8).map(|i| record(format!("claude:z-dead-{i}"))))
+            .collect();
+        peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
+        let is_dead = |p: &PeerRecord| p.peer_id.starts_with("claude:z-dead-");
+        let total = peers.len();
+        let writes = total.div_ceil(MAX_PRUNE_PROBES);
+        let base = 10 * day;
+        for w in 0..writes as u64 {
+            prune_dead_peers(&mut peers, "claude:none", base + w * 1000, &is_dead);
+        }
+        let left: Vec<&str> = peers
+            .iter()
+            .map(|p| p.peer_id.as_str())
+            .filter(|id| id.starts_with("claude:z-dead-"))
+            .collect();
+        assert!(left.is_empty(), "dead records never probed: {left:?}");
+        assert_eq!(
+            peers.len(),
+            MAX_PRUNE_PROBES + 8,
+            "every kept record survives"
+        );
+    }
+
+    #[test]
+    fn prune_windows_in_successive_seconds_tile_the_old_records() {
+        for candidates in [1usize, 5, MAX_PRUNE_PROBES, MAX_PRUNE_PROBES + 1, 195, 1000] {
+            let writes = candidates.div_ceil(MAX_PRUNE_PROBES);
+            let mut seen = vec![false; candidates];
+            for w in 0..writes as u64 {
+                let start = prune_window_start(7_000_000 + w * 1000, candidates);
+                for k in 0..candidates.min(MAX_PRUNE_PROBES) {
+                    seen[(start + k) % candidates] = true;
+                }
+            }
+            assert!(
+                seen.iter().all(|s| *s),
+                "{candidates} candidates not covered in {writes} writes"
+            );
+        }
     }
 
     #[test]

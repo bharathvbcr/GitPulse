@@ -681,6 +681,46 @@ pub(crate) fn default_hide_reason(peer: &ReconciledPeer, now_ms: u64) -> Option<
     }
 }
 
+/// How many peers the default listing left out, by why.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HiddenPeerCounts {
+    pub exited: usize,
+    pub dormant: usize,
+    pub stale_resumable: usize,
+}
+
+impl HiddenPeerCounts {
+    pub fn total(&self) -> usize {
+        self.exited + self.dormant + self.stale_resumable
+    }
+}
+
+/// Applies the default listing to `peers`: drops every peer [`default_hide_reason`] hides and
+/// counts what it dropped, so a caller can say what is not shown rather than drop it silently.
+/// The one place the MCP listing and the app's inbox/peers commands decide what is listed.
+pub(crate) fn retain_default_visible_peers(
+    peers: &mut Vec<ReconciledPeer>,
+    now_ms: u64,
+) -> HiddenPeerCounts {
+    let mut hidden = HiddenPeerCounts::default();
+    peers.retain(|p| match default_hide_reason(p, now_ms) {
+        None => true,
+        Some(HideReason::Exited) => {
+            hidden.exited += 1;
+            false
+        }
+        Some(HideReason::Dormant) => {
+            hidden.dormant += 1;
+            false
+        }
+        Some(HideReason::StaleResumable) => {
+            hidden.stale_resumable += 1;
+            false
+        }
+    });
+    hidden
+}
+
 pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -695,18 +735,12 @@ pub(crate) fn handle_agent_peers(a: super::AgentPeersArgs) -> Result<Value, Stri
     }
     // What the default listing leaves out is counted, never dropped silently: exited peers, IDE
     // conversations that are only dormant, and resumable ones untouched for over a day.
-    let now_ms = agent_bus::now_epoch_ms();
-    let (mut dormant_hidden, mut stale_resumable_hidden) = (0usize, 0usize);
-    if !include_exited {
-        for peer in &peers {
-            match default_hide_reason(peer, now_ms) {
-                Some(HideReason::Dormant) => dormant_hidden += 1,
-                Some(HideReason::StaleResumable) => stale_resumable_hidden += 1,
-                Some(HideReason::Exited) | None => {}
-            }
-        }
-        peers.retain(|p| default_hide_reason(p, now_ms).is_none());
-    }
+    let hidden = if include_exited {
+        HiddenPeerCounts::default()
+    } else {
+        retain_default_visible_peers(&mut peers, agent_bus::now_epoch_ms())
+    };
+    let (dormant_hidden, stale_resumable_hidden) = (hidden.dormant, hidden.stale_resumable);
     let capability = a
         .skill
         .as_deref()

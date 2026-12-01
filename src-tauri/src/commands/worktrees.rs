@@ -1030,8 +1030,11 @@ pub struct InboxSnapshot {
     pub repo_path: String,
     pub threads: Vec<crate::engine::agent_bus::AgentInboxThread>,
     pub lanes: Vec<crate::engine::agent_bus::AgentLaneClaim>,
+    /// The default peer listing: exited, dormant and day-old resumable sessions are left out
+    /// and counted in `peers_hidden`, as `waylode_agent_peers` does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub peers_hidden: crate::mcp::a2a::HiddenPeerCounts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
     pub total: usize,
@@ -1048,7 +1051,9 @@ pub struct InboxMessageReceipt {
 pub struct AgentPeersSnapshot {
     pub ok: bool,
     pub repo_path: String,
+    /// The default peer listing; what it left out is counted in `peers_hidden`.
     pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub peers_hidden: crate::mcp::a2a::HiddenPeerCounts,
     pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
 }
 
@@ -1091,7 +1096,7 @@ pub async fn cmd_inbox_read(
             threads.truncate(cap);
         }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
-        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path)?;
+        let (peers, peers_hidden) = listed_peers(&repo_path, false)?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
@@ -1099,6 +1104,7 @@ pub async fn cmd_inbox_read(
             threads,
             lanes,
             peers,
+            peers_hidden,
             handoffs,
             total,
         })
@@ -1255,17 +1261,45 @@ pub async fn cmd_inbox_answer(
     .await
 }
 
-/// Lists live reconciled peers (`peers.json` + OS/lock/transcript truth) and
-/// durable structured work handoffs (`handoffs.json`).
+/// The reconciled peers the app lists, and what that listing left out. By default that is the
+/// MCP default listing; `include_hidden` lists every peer (as `include_exited` does there), with
+/// nothing counted as hidden, so a person can still find an exited peer that holds claims.
+fn listed_peers(
+    repo_path: &str,
+    include_hidden: bool,
+) -> Result<
+    (
+        Vec<crate::engine::agent_bus::ReconciledPeer>,
+        crate::mcp::a2a::HiddenPeerCounts,
+    ),
+    CommandError,
+> {
+    let mut peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)?;
+    if include_hidden {
+        return Ok((peers, crate::mcp::a2a::HiddenPeerCounts::default()));
+    }
+    let hidden = crate::mcp::a2a::retain_default_visible_peers(
+        &mut peers,
+        crate::engine::agent_bus::now_epoch_ms(),
+    );
+    Ok((peers, hidden))
+}
+
+/// Lists reconciled peers (`peers.json` + OS/lock/transcript truth) by the default listing,
+/// or every peer with `include_hidden`, and durable structured work handoffs (`handoffs.json`).
 #[tauri::command(async)]
-pub async fn cmd_agent_peers(repo_path: String) -> Result<AgentPeersSnapshot, IpcError> {
+pub async fn cmd_agent_peers(
+    repo_path: String,
+    include_hidden: Option<bool>,
+) -> Result<AgentPeersSnapshot, IpcError> {
     off_thread(move || {
-        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path)?;
+        let (peers, peers_hidden) = listed_peers(&repo_path, include_hidden.unwrap_or(false))?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(AgentPeersSnapshot {
             ok: true,
             repo_path,
             peers,
+            peers_hidden,
             handoffs,
         })
     })
@@ -1435,6 +1469,66 @@ pub async fn cmd_claim_transfer(
 mod tests {
     use super::*;
     use std::cell::RefCell;
+
+    #[test]
+    fn the_inbox_and_peers_commands_list_peers_by_the_default_listing() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let lanes = anchor_dir.path().join(".git/gitpulse/lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        let now = crate::engine::agent_bus::now_epoch_ms();
+        // A process that is gone and left no transcript is exited and left out; this test
+        // process is alive, so a record naming it is listed.
+        let me = std::process::id();
+        let my_start =
+            crate::workbench::process_birth::started_unix_nanos(me).expect("own start time");
+        let state = serde_json::json!({ "peers": [
+            { "peer_id": "claude:gone", "provider": "claude", "surface": "external_cli",
+              "worktree_path": anchor, "turn_state": "idle", "updated_at_ms": now,
+              "pid": 2_000_000_000u32, "proc_start_ns": 1u64 },
+            { "peer_id": "claude:alive", "provider": "claude", "surface": "external_cli",
+              "worktree_path": anchor, "turn_state": "idle", "updated_at_ms": now,
+              "pid": me, "proc_start_ns": my_start },
+        ]});
+        std::fs::write(
+            lanes.join("peers.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let all = crate::engine::agent_bus::list_reconciled_peers(anchor).unwrap();
+        let gone = all
+            .iter()
+            .find(|p| p.record.peer_id == "claude:gone")
+            .expect("the stored exited record is reconciled");
+        assert_eq!(gone.liveness, "exited", "{all:?}");
+
+        let (listed, hidden) = listed_peers(anchor, false).unwrap();
+        assert_eq!(hidden.exited, 1, "{hidden:?}");
+        assert!(
+            !listed.iter().any(|p| p.record.peer_id == "claude:gone"),
+            "{listed:?}"
+        );
+        assert!(
+            listed.iter().any(|p| p.record.peer_id == "claude:alive"),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.len() + hidden.total(),
+            all.len(),
+            "every reconciled peer is either listed or counted"
+        );
+
+        // Asked for everything, the exited peer is listed and nothing is counted as hidden.
+        let (everything, none_hidden) = listed_peers(anchor, true).unwrap();
+        assert_eq!(none_hidden.total(), 0);
+        assert!(
+            everything.iter().any(|p| p.record.peer_id == "claude:gone"),
+            "{everything:?}"
+        );
+        assert_eq!(everything.len(), all.len());
+    }
 
     #[test]
     fn add_worktree_guarded_supports_zero_copy_devmap_and_sparse_cone() {
