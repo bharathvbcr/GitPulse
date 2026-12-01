@@ -810,18 +810,65 @@ fn literal_paths(repo: &Path, files: &[String]) -> Result<Vec<String>, CommandEr
 /// call made. A level that appeared since the caller looked (a neighbour made
 /// it) is not ours: it is neither recorded, so a failure never removes it, nor
 /// an error, as `create_dir_all` also tolerated it.
-fn create_levels(
-    levels: &[&std::path::Path],
+///
+/// The folders are made and the parent is pinned in one walk that never
+/// follows a symlink ([`crate::fs_entry::pin_parent_recording`]), so a level
+/// swapped for a link between the policy check and here is refused instead of
+/// redirecting the move out of the repository. The returned pin keeps that
+/// parent's identity for the rename that follows.
+fn create_destination_parents(
+    to_abs: &std::path::Path,
     created: &mut Vec<std::path::PathBuf>,
-) -> std::io::Result<()> {
-    for dir in levels {
-        match std::fs::create_dir(dir) {
-            Ok(()) => created.push(dir.to_path_buf()),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
+) -> std::io::Result<PinnedParents> {
+    #[cfg(unix)]
+    {
+        crate::fs_entry::pin_parent_recording(to_abs, created)
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        crate::fs_entry::pin_parents_recording(to_abs, true, Some(created))
+    }
+}
+
+/// The pinned destination parent: one descriptor on unix, the whole handle
+/// chain on Windows (see [`crate::fs_entry::pin_dir_chain`]).
+#[cfg(unix)]
+type PinnedParents = std::fs::File;
+#[cfg(windows)]
+type PinnedParents = Vec<std::fs::File>;
+
+/// Renames an untracked entry through pinned parents and never replaces an
+/// existing destination: a name that appeared after `move_path`'s existence
+/// check makes this fail instead of being overwritten, and the source parent is
+/// opened without following a link, like the destination's.
+fn rename_untracked_noreplace(
+    from_abs: &std::path::Path,
+    to_abs: &std::path::Path,
+    to_parent: &PinnedParents,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let name = |path: &std::path::Path| {
+            path.file_name()
+                .ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, "Missing entry name")
+                })
+                .and_then(|name| Ok(std::ffi::CString::new(name.as_bytes())?))
+        };
+        let from_parent = crate::fs_entry::pin_parent(from_abs, false)?;
+        crate::fs_entry::rename_noreplace_at(
+            &from_parent,
+            &name(from_abs)?,
+            to_parent,
+            &name(to_abs)?,
+        )
+    }
+    #[cfg(windows)]
+    {
+        let _ = to_parent;
+        crate::fs_entry::rename_noreplace(from_abs, to_abs)
+    }
 }
 
 /// What [`GitWriter::move_path`] decided to run, handed to its gate before
@@ -1244,22 +1291,15 @@ impl GitWriter {
         // removes exactly those, and never a folder that was already there.
         let mut created: Vec<std::path::PathBuf> = Vec::new();
         let moved = (|| -> Result<(), CommandError> {
-            if let Some(parent) = to_abs.parent() {
-                let mut missing: Vec<&std::path::Path> = parent
-                    .ancestors()
-                    .take_while(|dir| std::fs::symlink_metadata(dir).is_err())
-                    .collect();
-                missing.reverse();
-                create_levels(&missing, &mut created)
-                    .map_err(|e| format!("Failed to create destination parent: {e}"))?;
-            }
+            let to_parent = create_destination_parents(&to_abs, &mut created)
+                .map_err(|e| format!("Failed to create destination parent: {e}"))?;
             match &plan {
                 MovePlan::Git { argv } => {
                     let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
                     git_text(&repo, &args)?;
                 }
                 MovePlan::Untracked { .. } => {
-                    std::fs::rename(&from_abs, &to_abs)
+                    rename_untracked_noreplace(&from_abs, &to_abs, &to_parent)
                         .map_err(|e| format!("Failed to move {from} to {to}: {e}"))?;
                 }
             }
@@ -12636,13 +12676,99 @@ mod move_path_leftovers {
     #[test]
     fn a_level_a_neighbour_created_first_is_not_recorded_as_ours() {
         let dir = repo();
-        let a = dir.path().join("a");
+        // Canonical, as every path `move_path` hands the pinned walk is.
+        let base = dir.path().canonicalize().unwrap();
+        let a = base.join("a");
         let ab = a.join("b");
         std::fs::create_dir(&a).unwrap();
         let mut created = Vec::new();
-        create_levels(&[a.as_path(), ab.as_path()], &mut created).expect("create");
+        create_destination_parents(&ab.join("t.txt"), &mut created).expect("create");
         assert_eq!(created, vec![ab]);
         assert!(a.is_dir());
+    }
+
+    /// An untracked file at `u.txt`, beside the tracked `t.txt` of [`repo`].
+    fn untracked_move(
+        dir: &tempfile::TempDir,
+        from: &str,
+        to: &str,
+        gate: impl FnOnce(&MovePlan) -> Result<(), CommandError>,
+    ) -> Result<MovePlan, CommandError> {
+        GitWriter::move_path(dir.path().to_str().unwrap(), from, to, gate)
+    }
+
+    /// The gate runs after the existence check and before the rename, so a
+    /// destination created inside it is exactly the late arrival the pinned
+    /// no-replace rename must not overwrite (`std::fs::rename` replaced it).
+    #[test]
+    fn an_untracked_move_does_not_overwrite_a_destination_that_appeared_after_the_check() {
+        let dir = repo();
+        std::fs::write(dir.path().join("u.txt"), "mine").unwrap();
+        let late = dir.path().join("late.txt");
+        let late_in_gate = late.clone();
+        let result = untracked_move(&dir, "u.txt", "late.txt", move |plan| {
+            assert!(matches!(plan, MovePlan::Untracked { .. }));
+            std::fs::write(&late_in_gate, "theirs").unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "the move replaced a late destination");
+        assert_eq!(std::fs::read_to_string(&late).unwrap(), "theirs");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("u.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_move_refuses_a_destination_folder_swapped_for_a_link_after_the_check() {
+        let dir = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("u.txt"), "mine").unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let (a, parked, target) = (
+            dir.path().join("a"),
+            dir.path().join("a.parked"),
+            outside.path().to_path_buf(),
+        );
+        let result = untracked_move(&dir, "u.txt", "a/b/u.txt", move |_| {
+            std::fs::rename(&a, &parked).unwrap();
+            std::os::unix::fs::symlink(&target, &a).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "the move followed the swapped link");
+        assert_eq!(
+            std::fs::read_dir(outside.path()).unwrap().count(),
+            0,
+            "something was created or moved outside the repository"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("u.txt")).unwrap(),
+            "mine"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_move_refuses_a_source_folder_swapped_for_a_link_after_the_check() {
+        let dir = repo();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("u.txt"), "outside").unwrap();
+        std::fs::create_dir(dir.path().join("s")).unwrap();
+        std::fs::write(dir.path().join("s/u.txt"), "mine").unwrap();
+        let (s, parked, target) = (
+            dir.path().join("s"),
+            dir.path().join("s.parked"),
+            outside.path().to_path_buf(),
+        );
+        let result = untracked_move(&dir, "s/u.txt", "moved.txt", move |_| {
+            std::fs::rename(&s, &parked).unwrap();
+            std::os::unix::fs::symlink(&target, &s).unwrap();
+            Ok(())
+        });
+        assert!(result.is_err(), "the move followed the swapped source link");
+        assert!(outside.path().join("u.txt").exists());
+        assert!(!dir.path().join("moved.txt").exists());
     }
 
     #[test]

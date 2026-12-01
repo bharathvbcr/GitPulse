@@ -2057,23 +2057,11 @@ fn check_not_symlink(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The ledger refuses a symlinked ancestor on top of what
+/// [`crate::fs_entry::ensure_private_dir`] guarantees for the directory.
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     check_not_symlink(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(dir)
-            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    }
-    Ok(())
+    crate::fs_entry::ensure_private_dir(dir)
 }
 
 fn write_entries_atomically(path: &Path, entries: &[Entry]) -> Result<(), String> {

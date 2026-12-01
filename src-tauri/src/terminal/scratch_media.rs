@@ -59,30 +59,6 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true).mode(0o700);
-        builder
-            .create(dir)
-            .map_err(|e| format!("could not create scratch capture directory: {e}"))?;
-        let meta = fs::symlink_metadata(dir)
-            .map_err(|e| format!("could not inspect scratch capture directory: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err("scratch capture directory must not be a symlink".into());
-        }
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)
-            .map_err(|e| format!("could not create scratch capture directory: {e}"))
-    }
-}
-
 /// Removes `.png` entries inside `dir` whose `modified` timestamp is older than `max_age`.
 pub fn prune_expired_in(dir: &Path, now: SystemTime, max_age: Duration) -> usize {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -124,7 +100,8 @@ pub fn write_scratch_png_in(
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
     validate_png_bytes(bytes)?;
-    ensure_private_dir(dir)?;
+    crate::fs_entry::ensure_private_dir(dir)
+        .map_err(|e| format!("scratch capture directory: {e}"))?;
 
     let now = SystemTime::now();
     let _ = prune_expired_in(dir, now, RETENTION);
