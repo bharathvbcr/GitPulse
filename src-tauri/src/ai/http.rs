@@ -15,7 +15,7 @@ use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use crate::deadline::DeadlineStream;
-use crate::terminal::port_probe::{self, ListenerOwner};
+use crate::listeners::{self, ListenerOwner};
 
 /// Hard ceiling on a response body. A model server answering a completion in
 /// gigabytes is a malfunction, and reading it into memory would make the
@@ -281,7 +281,7 @@ fn username_for_uid(_uid: u32) -> Option<String> {
 /// The check runs on the established connection's peer address, as close to the
 /// send as the platform allows. A connection that has not been accepted yet is
 /// held by no process, so the socket tables cannot name it; the listener on the
-/// port is what they can name (see [`port_probe::listener_owner`]).
+/// port is what they can name (see [`listeners::listener_owner`]).
 fn connect_verified(
     endpoint: &Endpoint,
     deadline: Instant,
@@ -316,7 +316,7 @@ pub fn verify_listener(endpoint: &Endpoint, timeout: Duration) -> Result<(), Str
     connect_verified(
         endpoint,
         Instant::now() + timeout,
-        &port_probe::listener_owner,
+        &listeners::listener_owner,
     )
     .map(drop)
 }
@@ -337,7 +337,7 @@ pub fn request(
         path,
         body,
         timeout,
-        &port_probe::listener_owner,
+        &listeners::listener_owner,
     )
 }
 
