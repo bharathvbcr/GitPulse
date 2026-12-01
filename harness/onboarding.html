@@ -66,7 +66,9 @@
       if (!button || button.disabled) throw Error(`Unavailable button ${label}`);
       button.click(); await settle();
     };
-    const next = () => click(get(tour).step === 0 ? "Start tour" : [...body().querySelectorAll("button")].find(b => b.classList.contains("gp-btn-primary")).textContent.trim());
+    // The footer's step button is the last primary button: since af5b42313 the
+    // Tools step carries its own primary action (Install DevCouncil & Manvi) above it.
+    const next = () => click(get(tour).step === 0 ? "Start tour" : [...body().querySelectorAll("button")].filter(b => b.classList.contains("gp-btn-primary")).at(-1).textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
       check("first launch opens", () => body());
