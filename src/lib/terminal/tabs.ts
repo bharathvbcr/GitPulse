@@ -695,10 +695,6 @@ export function childTabsForParent(
   );
 }
 
-const ANSI_CSI_OR_OSC =
-  // eslint-disable-next-line no-control-regex
-  /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g;
-
 export type AgentLauncherKind = Exclude<LauncherKind, "shell">;
 
 export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKind {
@@ -709,109 +705,6 @@ export function isHandoffCapableLauncher(kind: TabKind): kind is AgentLauncherKi
     kind === "grok" ||
     kind === "agy"
   );
-}
-
-export interface PairHandoffTarget {
-  readonly id: string;
-  readonly launcher: AgentLauncherKind;
-  readonly slot: number;
-  readonly fromSlot: number;
-  readonly label: string;
-  readonly buttonLabel: string;
-}
-
-/**
- * Resolves live prompt-capable agent peers visible in the current split workspace
- * relative to `activeId`, supporting any agent CLI combination (including same-agent
- * splits like two Claude panes) with `#slot` disambiguation.
- */
-export function resolvePairHandoffTargets(
-  tabs: readonly TerminalTab[],
-  visibleIds: readonly string[],
-  activeId: string | null,
-  statuses?: Readonly<Record<string, string | undefined>>,
-): PairHandoffTarget[] {
-  if (!activeId || visibleIds.length < 2) return [];
-  const fromIdx = visibleIds.indexOf(activeId);
-  if (fromIdx === -1) return [];
-  const activeTab = tabs.find((tab) => tab.id === activeId);
-  if (!activeTab || !isHandoffCapableLauncher(activeTab.launcher)) return [];
-  if (statuses?.[activeTab.id] === "exited") return [];
-
-  const rawTargets: Array<{ tab: TerminalTab; launcher: AgentLauncherKind; slot: number }> = [];
-  const launcherCounts = new Map<AgentLauncherKind, number>();
-  launcherCounts.set(activeTab.launcher, 1);
-
-  for (let i = 0; i < visibleIds.length; i += 1) {
-    const id = visibleIds[i];
-    if (id === activeId) continue;
-    const candidate = tabs.find((tab) => tab.id === id);
-    if (!candidate || !isHandoffCapableLauncher(candidate.launcher)) continue;
-    if (statuses?.[candidate.id] === "exited") continue;
-    rawTargets.push({ tab: candidate, launcher: candidate.launcher, slot: i + 1 });
-    launcherCounts.set(candidate.launcher, (launcherCounts.get(candidate.launcher) ?? 0) + 1);
-  }
-
-  return rawTargets.map(({ tab, launcher, slot }) => {
-    const base = launcherLabel(launcher);
-    const needsSlot =
-      (launcherCounts.get(launcher) ?? 0) > 1 || rawTargets.length > 1;
-    const targetName = needsSlot ? `${base} #${slot}` : base;
-    return {
-      id: tab.id,
-      launcher,
-      slot,
-      fromSlot: fromIdx + 1,
-      label: targetName,
-      buttonLabel: `Handoff -> ${targetName}`,
-    };
-  });
-}
-
-/**
- * Builds a bounded, ANSI-stripped handoff prompt for 1-click context transfer
- * between visible agent split panes.
- */
-export function buildPairHandoffPrompt(options: {
-  fromLauncher: TabKind;
-  fromSlot?: number | null;
-  toLauncher?: TabKind | null;
-  toSlot?: number | null;
-  checkoutBranch?: string | null;
-  openFilePath?: string | null;
-  openFileLine?: number | null;
-  terminalTail?: string | null;
-}): string {
-  const senderBase = launcherLabel(options.fromLauncher);
-  const senderSlot = typeof options.fromSlot === "number" && options.fromSlot > 0 ? ` #${options.fromSlot}` : "";
-  const receiverPart = options.toLauncher
-    ? ` -> ${launcherLabel(options.toLauncher)}${typeof options.toSlot === "number" && options.toSlot > 0 ? ` #${options.toSlot}` : ""}`
-    : "";
-  const branchTag = options.checkoutBranch?.trim() ? ` (${options.checkoutBranch.trim()})` : "";
-  const parts: string[] = [`[Handoff from ${senderBase}${senderSlot}${receiverPart}${branchTag}]`];
-  const filePath = options.openFilePath?.trim();
-  if (filePath) {
-    const lineRef =
-      typeof options.openFileLine === "number" && options.openFileLine > 0
-        ? `#L${options.openFileLine}`
-        : "";
-    parts.push(`Context file: @${filePath}${lineRef}`);
-  }
-  const cleanedTail = (options.terminalTail ?? "")
-    .replace(ANSI_CSI_OR_OSC, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .split("\n")
-    .map((line) => line.trimEnd())
-    .filter((line) => line.trim().length > 0);
-  if (cleanedTail.length > 0) {
-    let tailText = cleanedTail.slice(-20).join("\n");
-    if (tailText.length > 1600) {
-      tailText = `…${tailText.slice(tailText.length - 1600)}`;
-    }
-    parts.push(`Recent terminal context:\n\`\`\`\n${tailText}\n\`\`\``);
-  }
-  return `${parts.join("\n")}\n`;
 }
 
 /**

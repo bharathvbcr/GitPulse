@@ -221,11 +221,9 @@
   import RepoLogo from "./RepoLogo.svelte";
   import {
     activateTab,
-    buildPairHandoffPrompt,
     childTabsForParent,
     dockTabTypesFor,
     offeredDockTabKind,
-    resolvePairHandoffTargets,
     sessionTypesFor,
     canOpenTab,
     MAX_STRIP_TABS,
@@ -247,7 +245,6 @@
     setTabStartDir,
     setTabInitialCommand,
     type BrowserPageState,
-    type PairHandoffTarget,
     type ResumeLaunch,
     setTabTitle,
     setTabUrl,
@@ -1465,10 +1462,6 @@
   const activeChildTabs = $derived(
     childTabsForParent(tabState, activeBackendSessionId, tabStatuses),
   );
-  const pairHandoffTargets = $derived(
-    splitRoot ? resolvePairHandoffTargets(tabState.tabs, visibleIds, activeId, tabStatuses) : [],
-  );
-  const pairHandoffTarget = $derived(pairHandoffTargets[0] ?? null);
   let collisionSummary = $state<CollisionRisk | null>(null);
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */
   let dockMenuOpen = $state(false);
@@ -3371,33 +3364,6 @@
       if (tabState.tabs.some((candidate) => candidate.id === child.id)) {
         dropTab(child.id);
       }
-    }
-  }
-
-  function handOffToPairPartner(target: PairHandoffTarget | null = pairHandoffTarget) {
-    const partner = target;
-    if (!activeTab || !partner) return;
-    const visibleFileTab = tabState.tabs.find(
-      (tab) => tab.launcher === "file" && visibleIds.includes(tab.id) && tab.filePath,
-    );
-    const tail =
-      sessions[activeTab.id]?.retainedOutput() ||
-      sessions[activeTab.id]?.serializeVisualOutput() ||
-      "";
-    const prompt = buildPairHandoffPrompt({
-      fromLauncher: activeTab.launcher,
-      fromSlot: partner.fromSlot,
-      toLauncher: partner.launcher,
-      toSlot: partner.slot,
-      checkoutBranch: checkoutInfo?.currentBranch ?? null,
-      openFilePath: visibleFileTab?.filePath ?? null,
-      openFileLine: visibleFileTab?.revealLine ?? null,
-      terminalTail: tail,
-    });
-    selectTab(partner.id);
-    const inserted = sessions[partner.id]?.insertText(prompt, { focus: true }) ?? false;
-    if (!inserted) {
-      sessionError = `${partner.label} session is not ready to receive input yet.`;
     }
   }
 
@@ -5837,15 +5803,6 @@
             {/if}
           </div>
         {/if}
-        {#each pairHandoffTargets as target (target.id)}
-          <button
-            type="button"
-            class="gp-btn py-0! px-1.5! text-micro!"
-            data-testid="terminal-pair-handoff-btn"
-            title={`Send bounded context handoff to ${target.label}`}
-            onclick={() => handOffToPairPartner(target)}
-          ><LauncherIcon kind={target.launcher} size={11} class="shrink-0" />Hand off → {target.label}</button>
-        {/each}
         <button
           type="button"
           class="terminal-follow-agent gp-icon-btn {followAgent ? 'text-accent bg-accent/15' : ''}"

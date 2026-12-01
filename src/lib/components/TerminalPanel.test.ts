@@ -474,13 +474,16 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("onclick={() => { if (followAgent) stopFollowing(); else startFollowing(); }}");
   });
 
-  it("wires parent-child supervision (↳ badge, Stop children, onChildClosed) and 1-click Claude <-> Antigravity pair handoff", () => {
+  it("wires parent-child supervision (↳ badge, Stop children, onChildClosed) and offers no pane-to-pane handoff button", () => {
     expect(source).toContain("onChildClosed: handleChildClosed");
     expect(source).toContain("function handleChildClosed(payload: TerminalChildClosedPayload)");
     expect(source).toContain('data-testid="terminal-tab-child-badge"');
     expect(source).toContain('data-testid="terminal-stop-children-btn"');
-    expect(source).toContain('data-testid="terminal-pair-handoff-btn"');
-    expect(source).toContain("buildPairHandoffPrompt(");
+    // The header's "Hand off → <agent>" buttons were removed: they pasted a screen tail
+    // into the peer pane and spent header width per peer. Context goes through the
+    // recipient / context tray, and work transfer through the A2A handoff.
+    expect(source).not.toContain("terminal-pair-handoff-btn");
+    expect(source).not.toContain("PairHandoff");
   });
 
   it("offers all four Workspace Split Presets and delegates isolated worktree provisioning to the dock host", () => {
@@ -561,8 +564,7 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain('data-testid="terminal-inline-rename-input"');
     expect(headerSource).toContain("→ Shell");
 
-    // P2.9: multi-agent pair handoff targets + Sessions across repositories Active & Split #slot badges
-    expect(source).toContain("resolvePairHandoffTargets(");
+    // P2.9: Sessions across repositories Active & Split #slot badges
     expect(source).toContain('data-testid="session-split-slot"');
     expect(source).toContain('data-testid="session-active-badge"');
     expect(source).toContain('data-testid="session-attention-badge"');

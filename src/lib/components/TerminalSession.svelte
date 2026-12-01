@@ -2124,14 +2124,6 @@
     catch (err) { if (!disposed) warning = describeError(err, "terminal"); }
   }
 
-  export function serializeVisualOutput(): string {
-    try {
-      return serializeAddon?.serialize() ?? retainedOutput();
-    } catch {
-      return retainedOutput();
-    }
-  }
-
   /**
    * The panel is about to move this pane's box along with many others (unzoom): hold
    * the fits that follow and fit once after the layout is quiet.
