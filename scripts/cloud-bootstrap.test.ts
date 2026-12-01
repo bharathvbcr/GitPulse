@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -532,5 +532,50 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
 
   it("the devcontainer setup calls the same installer", () => {
     expect(readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8")).toContain("scripts/cloud/setup.sh");
+  });
+});
+
+describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifacts)", () => {
+  const setupSh = readFileSync(path.join(root, ".devcontainer/setup.sh"), "utf8");
+
+  it("the devcontainer setup runs no downloaded script and no unpinned global npm install", () => {
+    expect(setupSh).not.toMatch(/\|\s*(ba)?sh\b/);
+    expect(setupSh).not.toMatch(/npm\s+(install|i)\s+(-g|--global)/);
+  });
+
+  it("every devcontainer download goes through the sha256-verified helper with a pinned digest", () => {
+    const curls = setupSh.split("\n").filter((line) => /^\s*curl\s+-/.test(line));
+    expect(curls).toHaveLength(1); // the body of fetch_pinned, nothing else
+    expect(setupSh).toMatch(/echo "\$2  \$DOWNLOAD_DIR\/\$3" \| sha256sum -c -/);
+    const digests = [...setupSh.matchAll(/^\s*(?:ACTIONLINT|BUN)_SHA256=(\S+)$/gm)].map((m) => m[1]);
+    expect(digests).toHaveLength(4); // two tools x two architectures
+    for (const digest of digests) expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    const fetches = setupSh.split("\n").filter((line) => /^\s*fetch_pinned\s+"/.test(line));
+    expect(fetches).toHaveLength(2);
+  });
+
+  it("the devcontainer installs the bun version package.json names", () => {
+    const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as { packageManager: string };
+    expect(setupSh).toContain(`BUN_VERSION=${pkg.packageManager.replace("bun@", "")} `);
+  });
+
+  it("the vendored framework tree holds no WebAssembly binary and PATCHES.json records its removal", () => {
+    const framework = path.join(root, "src-tauri/framework");
+    const found: string[] = [];
+    const walk = (dir: string) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else if (entry.name.endsWith(".wasm")) found.push(path.relative(framework, full));
+      }
+    };
+    walk(framework);
+    expect(found).toEqual([]);
+    const manifest = JSON.parse(readFileSync(path.join(framework, "PATCHES.json"), "utf8")) as {
+      crates: { name: string; files: Record<string, string>; changes: Record<string, { patched: string | null }> }[];
+    };
+    const wry = manifest.crates.find((crate) => crate.name === "wry");
+    expect(wry?.files["examples/custom_protocol/wasm.wasm"]).toBeUndefined();
+    expect(wry?.changes["examples/custom_protocol/wasm.wasm"]?.patched).toBeNull();
   });
 });

@@ -9,6 +9,7 @@
 set -euo pipefail
 
 ACTIONLINT_VERSION=1.7.12
+BUN_VERSION=1.4.2 # same version as packageManager in package.json
 
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
@@ -22,21 +23,58 @@ sudo apt-get install -y --no-install-recommends \
   libssl-dev \
   libayatana-appindicator3-dev \
   librsvg2-dev \
-  pkg-config
+  pkg-config \
+  unzip
 
 rustup component add clippy rustfmt llvm-tools-preview
 
-# Pinned rather than tracking main: this script runs unattended at container
-# build time, so the version it installs should be the version it was tested
-# against.
-curl -fsSL "https://raw.githubusercontent.com/rhysd/actionlint/v${ACTIONLINT_VERSION}/scripts/download-actionlint.bash" \
-  | bash -s -- "${ACTIONLINT_VERSION}" /usr/local/bin
+# Release archives are pinned by version and sha256, and verified before they
+# are unpacked: this script runs unattended at container build time, so it must
+# neither track a branch nor execute a downloaded script, and a tampered or
+# truncated download has to stop it. The amd64 actionlint sum is the one ci.yml
+# pins. The sums come from each release's published checksum file.
+case "$(uname -m)" in
+  x86_64 | amd64)
+    ACTIONLINT_ARCH=amd64
+    ACTIONLINT_SHA256=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+    BUN_ARCH=x64
+    BUN_SHA256=36368faef7527875d5ffa52e53cd48021741f2a83eb6208a8dd64068d422a913
+    ;;
+  aarch64 | arm64)
+    ACTIONLINT_ARCH=arm64
+    ACTIONLINT_SHA256=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+    BUN_ARCH=aarch64
+    BUN_SHA256=54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7
+    ;;
+  *)
+    echo "unsupported architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
+DOWNLOAD_DIR="$(mktemp -d)"
+trap 'rm -rf "$DOWNLOAD_DIR"' EXIT
+
+# fetch_pinned URL SHA256 FILE: download into DOWNLOAD_DIR, refuse a mismatch.
+fetch_pinned() {
+  curl -fsSL --retry 3 -o "$DOWNLOAD_DIR/$3" "$1"
+  echo "$2  $DOWNLOAD_DIR/$3" | sha256sum -c -
+}
+
+ACTIONLINT_ARCHIVE="actionlint_${ACTIONLINT_VERSION}_linux_${ACTIONLINT_ARCH}.tar.gz"
+fetch_pinned "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/${ACTIONLINT_ARCHIVE}" \
+  "$ACTIONLINT_SHA256" "$ACTIONLINT_ARCHIVE"
+sudo tar -xzf "$DOWNLOAD_DIR/$ACTIONLINT_ARCHIVE" -C /usr/local/bin actionlint
 
 cargo install cargo-llvm-cov --locked
 
 # Bun installs and runs the package scripts (packageManager in package.json).
-# The node feature supplies npm; pin to the same version package.json names.
-npm install -g bun@1.4.2
+# The release zip is pinned by sha256 (an npm global install cannot be).
+BUN_ARCHIVE="bun-linux-${BUN_ARCH}.zip"
+fetch_pinned "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/${BUN_ARCHIVE}" \
+  "$BUN_SHA256" "$BUN_ARCHIVE"
+unzip -q -o -j "$DOWNLOAD_DIR/$BUN_ARCHIVE" "bun-linux-${BUN_ARCH}/bun" -d "$DOWNLOAD_DIR/bun"
+sudo install -m 0755 "$DOWNLOAD_DIR/bun/bun" /usr/local/bin/bun
 
 # DevMap at the repo's pin (DEVMAP_REV in ci.yml): one installer shared with the
 # cloud/SSH bootstrap. --strict so a container without it refuses to come up.
