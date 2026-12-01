@@ -87,15 +87,28 @@ pub fn is_valid_mod_id(id: &str) -> bool {
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
 }
 
+/// A mod-relative file name that cannot leave the directory it is joined to.
+/// `:` is refused outright: `C:/x` and `C:x` are drive-qualified, and on
+/// Windows `Path::join` discards the base for them (and `a:b` names an NTFS
+/// alternate data stream). The components pass mirrors `sandbox_join`, so a
+/// prefix or root the string checks missed is refused on the host that reads
+/// it that way, not only on the one the test runs on.
 pub fn is_safe_relative_path(rel: &str) -> bool {
     if rel.is_empty() || rel.len() > 256 || rel.starts_with('/') || rel.starts_with('\\') {
         return false;
     }
-    if rel.contains('\0') || rel.contains('\\') {
+    if rel.contains('\0') || rel.contains('\\') || rel.contains(':') {
         return false;
     }
-    !rel.split('/')
+    if rel
+        .split('/')
         .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return false;
+    }
+    std::path::Path::new(rel)
+        .components()
+        .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
 fn inspect_forbidden_content(val: &Value, path: &str, errors: &mut Vec<String>) {
@@ -209,6 +222,32 @@ pub fn validate_manifest_value(val: &Value) -> Result<ModManifest, Vec<String>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn safe_relative_path_refuses_drive_prefixes_streams_and_non_normal_components() {
+        // Host-independent: on macOS `join` would not escape, but on Windows a
+        // drive-qualified name replaces the base directory outright.
+        for bad in [
+            "C:/x",
+            "C:x",
+            "c:\\x",
+            "a/b:c",
+            "theme.css:stream",
+            "\\\\?\\C:\\x",
+            "//server/share/x",
+            "/etc/passwd",
+            "../x",
+            "a/../x",
+            "a//b",
+            "./a",
+            "",
+        ] {
+            assert!(!is_safe_relative_path(bad), "{bad:?} must be refused");
+        }
+        for good in ["theme.css", "assets/theme.css", "a/b/c.d-e_f.css"] {
+            assert!(is_safe_relative_path(good), "{good:?} must be accepted");
+        }
+    }
 
     #[test]
     fn rejects_forbidden_script_css_and_url_fields() {
