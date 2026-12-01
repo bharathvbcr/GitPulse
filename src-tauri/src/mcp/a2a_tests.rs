@@ -3201,6 +3201,48 @@ fn the_default_listing_hides_dormant_exited_and_day_old_resumable_peers_and_name
 }
 
 #[test]
+fn the_default_listing_filter_drops_and_counts_each_hidden_peer_by_reason() {
+    use super::a2a::{retain_default_visible_peers, HiddenPeerCounts};
+    let now_ms = crate::engine::agent_bus::now_epoch_ms();
+    let day_ms = crate::engine::agent_bus::PEER_PRUNE_AFTER_MS;
+    let peer =
+        |id: &str, liveness: &str, idle_ms: u64| -> crate::engine::agent_bus::ReconciledPeer {
+            serde_json::from_value(json!({
+                "peer_id": id, "provider": "claude", "surface": "cli", "worktree_path": "/w",
+                "turn_state": "idle", "updated_at_ms": now_ms - idle_ms, "liveness": liveness,
+            }))
+            .unwrap()
+        };
+    let mut peers = vec![
+        peer("live", "live", 0),
+        peer("gone-1", "exited", 0),
+        peer("gone-2", "exited", day_ms * 2),
+        peer("ide", "dormant", 0),
+        peer("fresh-resumable", "resumable", 60_000),
+        peer("old-resumable", "resumable", day_ms + 60_000),
+        peer("unseen", "unknown", day_ms * 3),
+    ];
+    let hidden = retain_default_visible_peers(&mut peers, now_ms);
+    assert_eq!(
+        hidden,
+        HiddenPeerCounts {
+            exited: 2,
+            dormant: 1,
+            stale_resumable: 1
+        }
+    );
+    assert_eq!(hidden.total(), 4);
+    let ids: Vec<&str> = peers.iter().map(|p| p.record.peer_id.as_str()).collect();
+    assert_eq!(ids, ["live", "fresh-resumable", "unseen"]);
+
+    let mut none: Vec<crate::engine::agent_bus::ReconciledPeer> = Vec::new();
+    assert_eq!(
+        retain_default_visible_peers(&mut none, now_ms),
+        HiddenPeerCounts::default()
+    );
+}
+
+#[test]
 fn a_deposit_to_a_peer_that_is_not_live_names_how_it_will_be_read() {
     assert_eq!(deposit_outcome_for_liveness("resumable"), "requires_resume");
     assert_eq!(

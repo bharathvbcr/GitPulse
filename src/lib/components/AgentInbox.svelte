@@ -40,6 +40,7 @@
     AgentLaneClaim,
     AgentWorkHandoff,
     BusMessage,
+    HiddenPeerCounts,
     InboxDecomposeReceipt,
     InboxMessageReceipt,
     InboxSnapshot,
@@ -58,9 +59,12 @@
     kickOffAgentFromInboxThread,
     parseMobileKickoffDirective,
     parseMobileTaskBreakdown,
+    hiddenPeerTotal,
+    partitionPeersByLiveness,
     selectVisibleThreads,
     toggleThreadSelection,
     transferPeerClaims,
+    visibleSelectionState,
     type KickoffMode,
     type KickoffProvider,
     type MobileKickoffDirective,
@@ -71,7 +75,7 @@
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { hostPlatform } from "../stores/platformStore";
   import EmptyState from "./EmptyState.svelte";
-  import Toggle from "./Toggle.svelte";
+  import Checkbox from "./Checkbox.svelte";
   import { isMacOS } from "../platform";
   import { invoke } from "../ipc/invoke";
   import {
@@ -102,6 +106,8 @@
     repoPath?: string;
     initialThreads?: AgentInboxThread[];
     initialLanes?: AgentLaneClaim[];
+    initialPeers?: ReconciledPeer[];
+    initialPeersHidden?: HiddenPeerCounts;
     initialSelectedKeys?: string[];
     focusThreadKey?: string | null;
     focusSeq?: number;
@@ -114,6 +120,8 @@
     repoPath,
     initialThreads,
     initialLanes,
+    initialPeers,
+    initialPeersHidden,
     initialSelectedKeys,
     focusThreadKey = null,
     focusSeq = 0,
@@ -160,6 +168,8 @@
       threads = [];
       lanes = [];
       peers = [];
+      peersHidden = undefined;
+      showHiddenPeers = false;
       handoffs = [];
       selectedKeys = new Set();
       error = "";
@@ -218,7 +228,18 @@
 
   // Composer drawer modes: New Ask (`cmd_inbox_post`), Task Breakdown (`cmd_inbox_decompose_task`), and Peers/Handoffs
   let activeDrawer = $state<"none" | "ask" | "decompose" | "peers">("none");
-  let peers = $state<ReconciledPeer[]>([]);
+  let peers = $state<ReconciledPeer[]>(
+    untrack(() => (initialPeers ? [...initialPeers] : []))
+  );
+  /** What the backend's default listing left out (exited, dormant, resumable idle over a day). */
+  let peersHidden = $state<HiddenPeerCounts | undefined>(untrack(() => initialPeersHidden));
+  /** The person asked for every peer, hidden ones included (claim transfer from an exited peer). */
+  let showHiddenPeers = $state(false);
+  /** Live peers lead; resumable, dormant and exited sessions are counted, not chipped. */
+  const peerGroups = $derived(partitionPeersByLiveness(peers));
+  const hiddenPeers = $derived(hiddenPeerTotal(peersHidden));
+  /** Every peer that cannot take a turn now: listed ones plus the ones the listing left out. */
+  const notLiveTotal = $derived(peerGroups.notLive.length + hiddenPeers);
   let handoffs = $state<AgentWorkHandoff[]>([]);
   let handoffTitle = $state<string>("");
   let handoffToPeer = $state<string>("");
@@ -293,7 +314,13 @@
       if (res?.lanes) {
         lanes = res.lanes;
       }
-      peers = res?.peers ?? [];
+      if (showHiddenPeers) {
+        // The inbox read carries the default listing; keep the full one the person asked for.
+        void refreshPeersPanel();
+      } else {
+        peers = res?.peers ?? [];
+        peersHidden = res?.peers_hidden;
+      }
       handoffs = res?.handoffs ?? [];
     } catch (err: unknown) {
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
@@ -723,8 +750,17 @@
     threads.filter((t) => selectedKeys.has(t.thread_key) && t.status === "open").length
   );
 
+  /** "some" draws the select-all checkbox mixed. */
+  const visibleSelection = $derived(visibleSelectionState(filteredThreads, selectedKeys));
+
   function handleToggleThreadSelect(key: string) {
     selectedKeys = toggleThreadSelection(selectedKeys, key);
+  }
+
+  /** The select-all checkbox: ticking selects every visible thread, unticking clears. */
+  function handleSelectAllVisible(next: boolean) {
+    if (next) handleSelectVisible();
+    else handleClearSelection();
   }
 
   function handleSelectVisible() {
@@ -970,13 +1006,22 @@
 
   async function refreshPeersPanel() {
     if (!repoPath) return;
+    const targetRepo = repoPath;
     try {
-      const snap = await fetchAgentPeers(repoPath);
+      const snap = await fetchAgentPeers(targetRepo, { includeHidden: showHiddenPeers });
+      if (targetRepo !== repoPath) return;
       peers = snap.peers;
+      peersHidden = snap.peers_hidden;
       handoffs = snap.handoffs;
     } catch (err: unknown) {
       error = failure("load", "live peers", err);
     }
+  }
+
+  /** Lists every peer, or goes back to the default listing, and re-reads. */
+  function setShowHiddenPeers(next: boolean) {
+    showHiddenPeers = next;
+    void refreshPeersPanel();
   }
 
   async function handleOfferHandoff() {
@@ -1147,9 +1192,9 @@
           if (activeDrawer === "peers") void refreshPeersPanel();
         }}
         data-testid="peers-handoffs-btn"
-        title="Inspect live peers, structured handoffs, and claim transfers"
+        title="Live peers / structured handoffs: inspect peers, handoffs, and claim transfers"
       >
-        <Users class="w-3.5 h-3.5" /> Peers{peers.length + handoffs.length > 0 ? ` (${peers.length}/${handoffs.length})` : ""}
+        <Users class="w-3.5 h-3.5" /> Peers{peerGroups.live.length + handoffs.length > 0 ? ` (${peerGroups.live.length}/${handoffs.length})` : ""}
       </button>
 
       <button
@@ -1166,7 +1211,7 @@
     </div>
   </header>
 
-  {#if lanes.length > 0 || peers.length > 0}
+  {#if lanes.length > 0 || peers.length > 0 || hiddenPeers > 0}
     <div class="lanes-strip" data-testid="active-lanes-strip" aria-label="Active agent worktrees and peers">
       {#if lanes.length > 0}
         <span class="lanes-label">Active worktrees ({lanes.length}):</span>
@@ -1179,17 +1224,32 @@
           </span>
         {/each}
       {/if}
-      {#if peers.length > 0}
-        <span class="lanes-label">Live peers ({peers.length}):</span>
-        {#each peers as peer (peer.peer_id)}
+      {#if peers.length > 0 || hiddenPeers > 0}
+        <span class="lanes-label">Live peers ({peerGroups.live.length}):</span>
+        {#if notLiveTotal > 0}
+          <button
+            type="button"
+            class="gp-chip"
+            data-kind="label"
+            data-testid="peers-not-live-btn"
+            title="Resumable, dormant and exited sessions: open the peers panel to see them"
+            onclick={() => {
+              activeDrawer = "peers";
+              void refreshPeersPanel();
+            }}
+          >
+            {notLiveTotal} not live
+          </button>
+        {/if}
+        {#each peerGroups.live as peer (peer.peer_id)}
           <span
             class="gp-chip"
-            data-tone={peer.liveness === "live" ? "ok" : "neutral"}
+            data-tone="ok"
             data-kind="label"
-            title={`${peer.provider} · ${peer.surface} · ${peer.turn_state} · ${peer.liveness}`}
+            title={`${peer.peer_id} · ${peer.provider} · ${peer.surface} · ${peer.turn_state}${peer.branch ? ` · ${peer.branch}` : ""}`}
           >
             <Users class="w-3 h-3" />
-            <span class="font-medium">{peer.peer_id}</span>
+            <span class="font-medium font-mono">{peer.peer_id}</span>
             <span class="opacity-80">{peer.turn_state}</span>
           </span>
         {/each}
@@ -1213,28 +1273,62 @@
 
       <div class="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
         <div class="space-y-1.5">
-          <div class="font-medium text-textPrimary">Live peers ({peers.length})</div>
-          {#if peers.length === 0}
-            <p class="text-micro text-textMuted">No live local peers registered yet.</p>
+          <div class="font-medium text-textPrimary">Live peers ({peerGroups.live.length})</div>
+          {#snippet peerRow(peer: ReconciledPeer)}
+            <li class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <span class="font-mono font-medium">{peer.peer_id}</span>
+                <span class="text-textMuted"> · {peer.provider} ({peer.surface})</span>
+                {#if peer.branch}<span class="font-mono text-textMuted"> · {peer.branch}</span>{/if}
+                {#if peer.liveness !== "live" && peer.liveness_reason}
+                  <span class="text-textMuted"> · {peer.liveness_reason}</span>
+                {/if}
+              </div>
+              <div class="flex items-center gap-1 shrink-0">
+                <span class="gp-chip" data-kind="label" data-tone={peer.liveness === "live" ? "ok" : "neutral"}>{peer.liveness}</span>
+                <span class="gp-chip" data-kind="label">{peer.turn_state}</span>
+                {#if peer.capabilities?.supports_idle_wake}
+                  <span class="gp-chip" data-kind="label" data-tone={peer.auto_wake ? "accent" : "neutral"}>wake:{peer.auto_wake ? "on" : "off"}</span>
+                {/if}
+              </div>
+            </li>
+          {/snippet}
+          {#if peerGroups.live.length === 0}
+            <p class="text-micro text-textMuted">No live local peers right now.</p>
           {:else}
-            <ul class="space-y-1 max-h-36 overflow-y-auto">
-              {#each peers as peer (peer.peer_id)}
-                <li class="rounded border border-edgeSoft px-2 py-1 flex items-center justify-between gap-2">
-                  <div class="min-w-0">
-                    <span class="font-mono font-medium">{peer.peer_id}</span>
-                    <span class="text-textMuted"> · {peer.provider} ({peer.surface})</span>
-                    {#if peer.branch}<span class="font-mono text-textMuted"> · {peer.branch}</span>{/if}
-                  </div>
-                  <div class="flex items-center gap-1 shrink-0">
-                    <span class="gp-chip" data-kind="label" data-tone={peer.liveness === "live" ? "ok" : "neutral"}>{peer.liveness}</span>
-                    <span class="gp-chip" data-kind="label">{peer.turn_state}</span>
-                    {#if peer.capabilities?.supports_idle_wake}
-                      <span class="gp-chip" data-kind="label" data-tone={peer.auto_wake ? "accent" : "neutral"}>wake:{peer.auto_wake ? "on" : "off"}</span>
-                    {/if}
-                  </div>
-                </li>
+            <ul class="space-y-1 max-h-36 overflow-y-auto" data-testid="peers-live-list">
+              {#each peerGroups.live as peer (peer.peer_id)}
+                {@render peerRow(peer)}
               {/each}
             </ul>
+          {/if}
+          {#if peerGroups.notLive.length > 0}
+            <details class="text-micro" data-testid="peers-not-live-group">
+              <summary class="cursor-pointer text-textMuted">
+                Not live ({peerGroups.notLive.length}): resumable or unconfirmed sessions
+              </summary>
+              <ul class="mt-1 space-y-1 max-h-36 overflow-y-auto">
+                {#each peerGroups.notLive as peer (peer.peer_id)}
+                  {@render peerRow(peer)}
+                {/each}
+              </ul>
+            </details>
+          {/if}
+          {#if showHiddenPeers}
+            <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
+              Listing every peer, including exited, dormant and day-old sessions.
+              <button type="button" class="gp-btn" data-size="sm" data-testid="peers-hide-hidden-btn" onclick={() => setShowHiddenPeers(false)}>
+                Hide them
+              </button>
+            </p>
+          {:else if hiddenPeers > 0 && peersHidden}
+            <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
+              {hiddenPeers} older session(s) not listed: {peersHidden.exited} exited, {peersHidden.dormant} dormant IDE,
+              {peersHidden.stale_resumable} resumable but idle over a day.
+              <button type="button" class="gp-btn" data-size="sm" data-testid="peers-show-hidden-btn" onclick={() => setShowHiddenPeers(true)}>
+                Show them
+              </button>
+            </p>
           {/if}
 
           <div class="pt-1 font-medium text-textPrimary">Atomic claim transfer</div>
@@ -1477,16 +1571,6 @@
           type="button"
           class="gp-btn"
           data-size="sm"
-          onclick={handleSelectVisible}
-          disabled={busy || filteredThreads.length === 0}
-          data-testid="batch-select-visible-btn"
-        >
-          Select visible ({filteredThreads.length})
-        </button>
-        <button
-          type="button"
-          class="gp-btn"
-          data-size="sm"
           onclick={handleClearSelection}
           disabled={busy}
           data-testid="batch-clear-btn"
@@ -1538,17 +1622,16 @@
   <div class="inbox-body">
     <!-- Thread List Pane -->
     <aside class="threads-pane gp-float-card" aria-label="Conversation threads">
-      {#if filteredThreads.length > 0 && selectedKeys.size === 0}
+      {#if filteredThreads.length > 0}
         <div class="threads-pane-tools">
-          <button
-            type="button"
-            class="gp-btn"
-            data-size="sm"
-            onclick={handleSelectVisible}
+          <Checkbox
+            label="Select visible ({filteredThreads.length})"
+            checked={visibleSelection === "all"}
+            indeterminate={visibleSelection === "some"}
             disabled={busy}
-          >
-            Select visible ({filteredThreads.length})
-          </button>
+            testId="thread-select-all"
+            onchange={handleSelectAllVisible}
+          />
         </div>
       {/if}
       {#if filteredThreads.length === 0}
@@ -1567,7 +1650,7 @@
             {@const ask = thread.ask_type}
             <li class="thread-row">
               <span class="thread-checkbox" data-testid="thread-select-{thread.thread_key}">
-                <Toggle
+                <Checkbox
                   checked={selectedKeys.has(thread.thread_key)}
                   onchange={() => handleToggleThreadSelect(thread.thread_key)}
                   ariaLabel="Select thread {thread.title}"
@@ -1868,7 +1951,7 @@
                 {#each currentDoSteps as step, idx}
                   <div class="checklist-item">
                     <span data-testid="do-step-{idx}">
-                      <Toggle
+                      <Checkbox
                         checked={completedSteps[idx] === true}
                         onchange={(next) => (completedSteps[idx] = next)}
                         ariaLabel="Mark done: {step}"
@@ -2154,6 +2237,11 @@
     white-space: nowrap;
   }
 
+  /* The strip scrolls sideways; a chip that shrank to fit drew as an empty pill. */
+  .lanes-strip > :global(*) {
+    flex-shrink: 0;
+  }
+
   .composer-drawer {
     padding: 12px 16px;
     background: var(--mac-fill-bg, rgb(var(--c-bg)));
@@ -2226,9 +2314,9 @@
   }
 
   /* A thread is a multi-line row: tone on rest, accent on hover and selection.
-     It shares its row with the selection toggle, so it takes the space that is
+     It shares its row with the selection checkbox, so it takes the space that is
      left (flex: 1) and may shrink below its one-line title (min-width: 0);
-     `width: 100%` plus the toggle pushed it past the column's clip. */
+     `width: 100%` plus the checkbox pushed it past the column's clip. */
   .thread-card {
     flex: 1 1 0;
     min-width: 0;
@@ -2576,10 +2664,11 @@
     flex-wrap: wrap;
   }
 
+  /* Lines the select-all box up over the row boxes (list padding + row inset). */
   .threads-pane-tools {
-    padding: 6px 10px 2px;
+    padding: 4px 12px 0;
     display: flex;
-    justify-content: flex-end;
+    justify-content: flex-start;
   }
 
   .thread-row {
@@ -2589,7 +2678,7 @@
   }
 
   .thread-checkbox {
-    margin-top: 10px;
+    margin-top: 12px;
     margin-left: 6px;
     flex-shrink: 0;
   }
