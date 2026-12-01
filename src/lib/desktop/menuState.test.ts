@@ -2,8 +2,9 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { createRepoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
+import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, createMenuPickGuard, sameMenuContext, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
 import { MENU_LIMITS } from "./menuContract";
+import { LAZY_MENU_COMMAND_NAMES } from "./menuCommandsLazy";
 import { projectMenuAgentState } from "./menuState";
 import { parseAttention, type AttentionKind, type SessionActivity } from "../terminal/sessionActivity";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
@@ -670,5 +671,157 @@ describe("blockedWhilePromptingCommand", () => {
     for (const name of ["fetch", "pull", "push", "copyBranch", "revealRepo", "checkUpdates", "clearRecents"]) {
       expect(blockedWhilePromptingCommand(name), name).toBe(false);
     }
+  });
+});
+
+describe("sameMenuContext", () => {
+  const base = (): RepoState => ({ ...loaded(), generation: 3, activeTabId: "tab-1" });
+  it("holds for an identical state, and for a distinct object carrying the same identity", () => {
+    expect(sameMenuContext(base(), base())).toBe(true);
+    expect(sameMenuContext(base(), { ...base(), isLoading: true })).toBe(true);
+  });
+  it.each([
+    ["currentPath", { currentPath: "/r/b" }],
+    ["generation", { generation: 4 }],
+    ["currentBranch", { currentBranch: "other" }],
+    ["activeTabId", { activeTabId: "tab-2" }],
+  ] as const)("fails when %s changes", (_field, change) => {
+    expect(sameMenuContext(base(), { ...base(), ...change })).toBe(false);
+    expect(sameMenuContext({ ...base(), ...change }, base())).toBe(false);
+  });
+});
+
+describe("createMenuPickGuard", () => {
+  function setup() {
+    const state = { repo: { ...loaded(), generation: 1, activeTabId: "t1" } as RepoState, quit: false, prompt: false };
+    const reads: string[] = [];
+    const guard = createMenuPickGuard({
+      readRepo: () => {
+        reads.push("read");
+        return state.repo;
+      },
+      quitRequested: () => state.quit,
+      promptOpen: () => state.prompt,
+    });
+    return { state, reads, guard };
+  }
+  it("holds while nothing changed", () => {
+    const { guard } = setup();
+    expect(guard("fetch")()).toBe(true);
+    expect(guard("createBranch")()).toBe(true);
+  });
+  it("reads the workspace at the pick, not when the test runs", () => {
+    const { reads, guard } = setup();
+    const test = guard("fetch");
+    expect(reads).toHaveLength(1);
+    test();
+    expect(reads).toHaveLength(2);
+  });
+  it("compares against the workspace as it was at the pick", () => {
+    const { state, guard } = setup();
+    const test = guard("fetch");
+    state.repo = { ...state.repo, currentPath: "/r/b" };
+    expect(test()).toBe(false);
+    // A pick made after the move is judged against the new workspace.
+    expect(guard("fetch")()).toBe(true);
+    // Moving back to where the first pick started does not unmoor a later one.
+    const later = guard("fetch");
+    state.repo = { ...state.repo, currentPath: "/r/a" };
+    expect(later()).toBe(false);
+  });
+  it.each([
+    ["currentPath", { currentPath: "/r/b" }],
+    ["generation", { generation: 2 }],
+    ["currentBranch", { currentBranch: "other" }],
+    ["activeTabId", { activeTabId: "t2" }],
+  ] as const)("drops the pick when %s changed during the load", (_field, change) => {
+    const { state, guard } = setup();
+    const test = guard("fetch");
+    state.repo = { ...state.repo, ...change };
+    expect(test()).toBe(false);
+  });
+  it("drops the pick when a quit was asked for after it, but not one asked for and withdrawn before it", () => {
+    const { state, guard } = setup();
+    const test = guard("fetch");
+    state.quit = true;
+    expect(test()).toBe(false);
+    state.quit = false;
+    expect(test()).toBe(true);
+  });
+  it("holds a command the dispatcher holds while a prompt is open, and only that command", () => {
+    const { state, guard } = setup();
+    state.prompt = true;
+    expect(guard("createBranch")()).toBe(false);
+    expect(guard("activateRepo")()).toBe(false);
+    expect(guard("quickCommit")()).toBe(false);
+    expect(guard("fetch")()).toBe(true);
+    expect(guard("checkUpdates")()).toBe(true);
+    state.prompt = false;
+    expect(guard("createBranch")()).toBe(true);
+  });
+  it("applies the prompt rule to every lazy command by exactly the dispatcher's per-name rule", () => {
+    const { state, guard } = setup();
+    // The oracle is the dispatcher's own per-item set, asked by the item id a name maps to
+    // (createBranch is create-branch), not the helper under test.
+    const heldByDispatcher = (name: string) => blockedWhilePrompting(name.replace(/([A-Z])/g, "-$1").toLowerCase());
+    const held = LAZY_MENU_COMMAND_NAMES.filter((name) => heldByDispatcher(name));
+    // The table must split the names, or the loop below checks nothing.
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.length).toBeLessThan(LAZY_MENU_COMMAND_NAMES.length);
+    for (const name of LAZY_MENU_COMMAND_NAMES) {
+      state.prompt = true;
+      expect(blockedWhilePromptingCommand(name), `${name} helper agrees with the dispatcher set`).toBe(heldByDispatcher(name));
+      expect(guard(name)(), `${name} with a prompt open`).toBe(!heldByDispatcher(name));
+      state.prompt = false;
+      expect(guard(name)(), `${name} with no prompt`).toBe(true);
+    }
+  });
+  it("reads the prompt afresh at every evaluation of a test", () => {
+    const { state, guard } = setup();
+    const test = guard("createBranch");
+    expect(test()).toBe(true);
+    state.prompt = true;
+    expect(test()).toBe(false);
+    state.prompt = false;
+    expect(test()).toBe(true);
+  });
+  it("tests the prompt when the chunk lands, not at the pick", () => {
+    const { state, guard } = setup();
+    const test = guard("createBranch");
+    state.prompt = true;
+    expect(test()).toBe(false);
+  });
+  it("drops a quit-asked-for pick even while a prompt is open", () => {
+    const { state, guard } = setup();
+    for (const name of ["fetch", "createBranch"]) {
+      const test = guard(name);
+      state.quit = true;
+      state.prompt = true;
+      expect(test(), name).toBe(false);
+      state.quit = false;
+      state.prompt = false;
+    }
+  });
+  it("keeps each pick's own workspace when several picks wait at once", () => {
+    const { state, guard } = setup();
+    const first = guard("fetch");
+    state.repo = { ...state.repo, currentPath: "/r/b" };
+    const second = guard("fetch");
+    // Both are tested after the later pick: the first moved, the second did not.
+    expect(first()).toBe(false);
+    expect(second()).toBe(true);
+  });
+  it("keeps each pick's own name when several picks wait at once", () => {
+    const { state, guard } = setup();
+    const createBranch = guard("createBranch");
+    const fetch = guard("fetch");
+    state.prompt = true;
+    expect(createBranch()).toBe(false);
+    expect(fetch()).toBe(true);
+    // And in the other order of picking.
+    const fetchFirst = guard("fetch");
+    const createBranchLast = guard("createBranch");
+    expect(fetchFirst()).toBe(true);
+    expect(createBranchLast()).toBe(false);
   });
 });
