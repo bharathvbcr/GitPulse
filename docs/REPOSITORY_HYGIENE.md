@@ -368,9 +368,11 @@ It does not cover project build output. See the [Cargo configuration reference](
 
 A home-wide `cargo sweep -r` cron job obscures the scope and can contend with
 active work. A single `CARGO_TARGET_DIR` also mixes final binaries from different
-projects and invalidation contexts. Prefer per-project targets. Teams needing
-cross-project compiler reuse can evaluate a compiler cache separately; Waylode
-does not install one or rewrite shell/Cargo configuration. Cargo's newer
+projects and invalidation contexts. Give each concurrent lane its own target
+directory (`<repo>/.gitpulse/scratch/target-<label>`, `CARGO_INCREMENTAL=0` for
+throwaway builds) and remove it when the lane ends; never point two concurrent
+lanes at one target. Waylode does not install a compiler cache, set
+`RUSTC_WRAPPER`, or rewrite shell/Cargo configuration. Cargo's newer
 `build.build-dir` can separate intermediates from final artifacts, but any
 shared-directory policy must use distinct workspace paths and explicit retention.
 See [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html).
