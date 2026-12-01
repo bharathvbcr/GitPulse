@@ -4499,8 +4499,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.getElementById(`terminal-tab-${parentTabId()}`)?.click();
           await until(() => parentCalls().length > 0, 8000);
           await wait(800);
-          const last = () => parentCalls().at(-1);
-          check("the parent's first report after it starts counts the children the mount drained", () => last() && last().seenSeq === 2, () => JSON.stringify({ calls: parentCalls().slice(0, 4), allCalls: splitHintCalls.slice(-6), panels: [...document.querySelectorAll('[role="tabpanel"][data-pane-id]')].map((el) => ({ id: el.dataset.paneId, shown: el.getClientRects().length > 0, w: el.clientWidth, h: el.clientHeight })), attaches: report.attaches, errors: report.errors.slice(-3) }));
+          // The FIRST report after the parent starts: nothing was sent before it (checked above), so it is index 0. A later
+          // report would count the same seqs again whatever the first one did, so only the first can show the mount drained them.
+          const first = () => parentCalls()[0];
+          check("the parent's first report after it starts counts the children the mount drained", () => first() && first().seenSeq === 2, () => JSON.stringify({ calls: parentCalls().slice(0, 4), allCalls: splitHintCalls.slice(-6), panels: [...document.querySelectorAll('[role="tabpanel"][data-pane-id]')].map((el) => ({ id: el.dataset.paneId, shown: el.getClientRects().length > 0, w: el.clientWidth, h: el.clientHeight })), attaches: report.attaches, errors: report.errors.slice(-3) }));
           check("the backend counts neither drained child as unseen", () => parentCalls().length > 0 && (splitUnseen.get(PARENT) ?? []).length === 0, () => JSON.stringify({ unseen: splitUnseen.get(PARENT), calls: parentCalls().slice(0, 4) }));
         } catch (error) {
           stopped(error);
