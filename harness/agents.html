@@ -600,7 +600,7 @@
         await until(() => card(), "the inbox thread did not arrive");
         const pane = root().querySelector(".threads-pane");
         const inside = (node) => node.getBoundingClientRect().right <= pane.getBoundingClientRect().right - 1;
-        check("an inbox thread card fits its column beside the selection toggle", () =>
+        check("an inbox thread card fits its column beside the selection checkbox", () =>
           pane.scrollWidth <= pane.clientWidth + 1 && inside(card()));
         check("the card's status chip and time stay inside the column", () =>
           inside(card().querySelector(".thread-card-header > .gp-chip")) && inside(card().querySelector(".thread-time")));
@@ -912,7 +912,9 @@
           root().querySelector("[aria-label='Refresh inbox']").click();
           await until(() => text().includes("Batch One") && text().includes("Batch Two"), "batch threads did not load");
           const beforeBatchResolve = inboxChangedEvents;
-          button("Select visible (2)").click();
+          const selectAll2 = root().querySelector("[data-testid=thread-select-all]");
+          if (!selectAll2 || !selectAll2.closest("label")?.textContent.includes("Select visible (2)")) throw new Error("select-visible checkbox for 2 thread(s) missing");
+          selectAll2.click();
           await settle();
           await setField(root().querySelector("[aria-label='Batch resolution note']"), "Resolved together");
           root().querySelector("[data-testid=batch-resolve-btn]").click();
@@ -924,7 +926,9 @@
           root().querySelector("[aria-label='Refresh inbox']").click();
           await until(() => text().includes("Batch Withdraw One"), "batch withdraw thread did not load");
           const beforeBatchWithdraw = inboxChangedEvents;
-          button("Select visible (1)").click();
+          const selectAll1 = root().querySelector("[data-testid=thread-select-all]");
+          if (!selectAll1 || !selectAll1.closest("label")?.textContent.includes("Select visible (1)")) throw new Error("select-visible checkbox for 1 thread(s) missing");
+          selectAll1.click();
           await settle();
           root().querySelector("[data-testid=batch-withdraw-btn]").click();
           await until(() => inboxChangedEvents > beforeBatchWithdraw, "handleBatchWithdraw did not dispatch gitpulse:inbox-changed");

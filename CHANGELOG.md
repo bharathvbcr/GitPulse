@@ -164,6 +164,16 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Fixed
 
+- **The Agents inbox counts only live peers as live.** The "Live peers" strip,
+  the **Peers** button and the **Inbox** tab badge counted every session the
+  registry held (239 on a busy repository, 26 of them live). The app's inbox
+  and peers reads now apply the same default listing as `waylode_agent_peers`
+  (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
+  counted), the strip chips only live peers with a "N not live" count that opens
+  the panel, and the panel lists live peers first, then the rest. Thread
+  selection, "Select visible" (now a select-all box that shows a partial
+  selection), checklist steps and "Transfer claims with handoff" are checkboxes
+  instead of switches.
 - **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
   `umask 002` home on Linux** (the headless source build; no Linux build is
   published). A group-write bit counts as private when the group is one only

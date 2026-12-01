@@ -1030,8 +1030,11 @@ pub struct InboxSnapshot {
     pub repo_path: String,
     pub threads: Vec<crate::engine::agent_bus::AgentInboxThread>,
     pub lanes: Vec<crate::engine::agent_bus::AgentLaneClaim>,
+    /// The default peer listing: exited, dormant and day-old resumable sessions are left out
+    /// and counted in `peers_hidden`, as `waylode_agent_peers` does.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub peers_hidden: crate::mcp::a2a::HiddenPeerCounts,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
     pub total: usize,
@@ -1048,7 +1051,9 @@ pub struct InboxMessageReceipt {
 pub struct AgentPeersSnapshot {
     pub ok: bool,
     pub repo_path: String,
+    /// The default peer listing; what it left out is counted in `peers_hidden`.
     pub peers: Vec<crate::engine::agent_bus::ReconciledPeer>,
+    pub peers_hidden: crate::mcp::a2a::HiddenPeerCounts,
     pub handoffs: Vec<crate::engine::agent_bus::AgentWorkHandoff>,
 }
 
@@ -1091,7 +1096,7 @@ pub async fn cmd_inbox_read(
             threads.truncate(cap);
         }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
-        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path)?;
+        let (peers, peers_hidden) = default_listed_peers(&repo_path)?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
@@ -1099,6 +1104,7 @@ pub async fn cmd_inbox_read(
             threads,
             lanes,
             peers,
+            peers_hidden,
             handoffs,
             total,
         })
@@ -1255,17 +1261,36 @@ pub async fn cmd_inbox_answer(
     .await
 }
 
+/// The reconciled peers the app lists by default, and what that listing left out.
+fn default_listed_peers(
+    repo_path: &str,
+) -> Result<
+    (
+        Vec<crate::engine::agent_bus::ReconciledPeer>,
+        crate::mcp::a2a::HiddenPeerCounts,
+    ),
+    CommandError,
+> {
+    let mut peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)?;
+    let hidden = crate::mcp::a2a::retain_default_visible_peers(
+        &mut peers,
+        crate::engine::agent_bus::now_epoch_ms(),
+    );
+    Ok((peers, hidden))
+}
+
 /// Lists live reconciled peers (`peers.json` + OS/lock/transcript truth) and
 /// durable structured work handoffs (`handoffs.json`).
 #[tauri::command(async)]
 pub async fn cmd_agent_peers(repo_path: String) -> Result<AgentPeersSnapshot, IpcError> {
     off_thread(move || {
-        let peers = crate::engine::agent_bus::list_reconciled_peers(&repo_path)?;
+        let (peers, peers_hidden) = default_listed_peers(&repo_path)?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(AgentPeersSnapshot {
             ok: true,
             repo_path,
             peers,
+            peers_hidden,
             handoffs,
         })
     })

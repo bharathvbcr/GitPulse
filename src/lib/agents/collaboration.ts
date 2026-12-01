@@ -41,10 +41,12 @@ import type {
   AgentInboxThread,
   AgentPeersSnapshot,
   ClaimTransferResult,
+  HiddenPeerCounts,
   HandoffStatus,
   InboxDecomposeReceipt,
   InboxMessageReceipt,
   InboxSnapshot,
+  ReconciledPeer,
   StructuredAsk,
 } from "./inboxTypes";
 
@@ -91,6 +93,44 @@ export function selectVisibleThreads(
   visibleThreads: readonly AgentInboxThread[]
 ): Set<string> {
   return new Set(visibleThreads.map((t) => t.thread_key));
+}
+
+/**
+ * How many of the visible threads are selected, for a select-all checkbox:
+ * `"some"` draws it mixed. Selected keys filtered out of view do not count.
+ */
+export function visibleSelectionState(
+  visibleThreads: readonly AgentInboxThread[],
+  selected: ReadonlySet<string>
+): "none" | "some" | "all" {
+  let hits = 0;
+  for (const t of visibleThreads) {
+    if (selected.has(t.thread_key)) hits += 1;
+  }
+  if (hits === 0) return "none";
+  return hits === visibleThreads.length ? "all" : "some";
+}
+
+/** How many peers a listing left out; 0 when the backend did not say. */
+export function hiddenPeerTotal(hidden: HiddenPeerCounts | undefined): number {
+  if (!hidden) return 0;
+  return hidden.exited + hidden.dormant + hidden.stale_resumable;
+}
+
+/**
+ * Splits reconciled peers into the ones the backend saw live and the rest
+ * (resumable, dormant, exited, unknown), each newest first. The verdict is the
+ * backend's `liveness`; this never re-derives it, so a resumable session that
+ * could be woken is "not live" here exactly as it is in `waylode_agent_peers`.
+ */
+export function partitionPeersByLiveness(peers: readonly ReconciledPeer[]): {
+  live: ReconciledPeer[];
+  notLive: ReconciledPeer[];
+} {
+  const newestFirst = (a: ReconciledPeer, b: ReconciledPeer) => b.updated_at_ms - a.updated_at_ms;
+  const live = peers.filter((p) => p.liveness === "live").sort(newestFirst);
+  const notLive = peers.filter((p) => p.liveness !== "live").sort(newestFirst);
+  return { live, notLive };
 }
 
 export interface BatchWithdrawResult {
