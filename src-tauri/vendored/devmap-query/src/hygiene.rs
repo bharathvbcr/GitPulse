@@ -210,8 +210,12 @@ mod hygiene_tests {
     }
     #[test]
     fn generated_guides_include_the_canonical_rules_without_overwriting_custom_guides() {
-        let text =
-            crate::guides::agent_guide_text(&serde_json::json!({}), "m.json", "g.json", "s.sqlite");
+        let text = crate::guides::agent_reference_text(
+            &serde_json::json!({}),
+            "m.json",
+            "g.json",
+            "s.sqlite",
+        );
         assert!(text.contains(AGENT_RULES));
         assert_eq!(text.matches("## Repository hygiene").count(), 1);
     }

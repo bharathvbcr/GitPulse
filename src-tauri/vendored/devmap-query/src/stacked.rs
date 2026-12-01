@@ -3483,6 +3483,7 @@ fn phrase_matches_tokens(haystack: &[String], phrase: &[String]) -> bool {
 fn bare_tail(symbol: &str) -> Option<&str> {
     let tail = symbol.rsplit("::").next().unwrap_or(symbol);
     let tail = tail.rsplit('.').next().unwrap_or(tail).trim();
+    let tail = tail.trim_start_matches(['-', '+']);
     (!tail.is_empty()).then_some(tail)
 }
 
@@ -3719,6 +3720,211 @@ fn go_same_dir_has_other_method(
     Ok(false)
 }
 
+fn is_jvm_plain_ident(segment: &str) -> bool {
+    let mut chars = segment.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Mirror `devmap_resolve::Resolver::jvm_qualified_member` over delta + unmasked
+/// base files without relaxing `LangFamily::admits`.
+///
+/// Kotlin and Java live in separate families (`LangFamily::Kotlin` vs
+/// `LangFamily::Java`), so bare calls never cross between them. Qualified calls
+/// (`LegacyMath.twice(2)`, `Registry.INSTANCE.register(1)`,
+/// `com.fx.app.Registry.INSTANCE.register(1)`) cross through explicit imports,
+/// same-package declarations, or fully-qualified package prefixes, reading
+/// `jvm_package` lazily only for the candidate `.java`/`.kt` files that declare
+/// `Type.member`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_stacked_jvm_qualified_member(
+    rel_path: &str,
+    ext: &Extraction,
+    raw_recv: &str,
+    callee: &str,
+    overlay: &WorktreeOverlay,
+    base: &Store,
+    lookups: &mut BTreeMap<String, (Vec<StoredSymbol>, bool)>,
+    jvm_packages: &mut HashMap<String, Option<String>>,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Option<(String, String)>> {
+    let receiver = raw_recv
+        .strip_suffix(".INSTANCE")
+        .or_else(|| raw_recv.strip_suffix(".Companion"))
+        .unwrap_or(raw_recv);
+    let parts: Vec<&str> = receiver.split('.').collect();
+    if parts
+        .iter()
+        .any(|part| part.is_empty() || !is_jvm_plain_ident(part))
+    {
+        return Ok(None);
+    }
+
+    let (want_pkg_exact, type_name, imported_specs): (Option<String>, String, Vec<String>) =
+        if let [only] = parts.as_slice() {
+            // Kotlin `import com.fx.LegacyMath as LM`: resolve alias to target package+type.
+            let aliased = ext.imports.iter().find_map(|imp| {
+                if imp.alias.as_deref().map(str::trim) != Some(*only) {
+                    return None;
+                }
+                let spec = imp.module_specifier.trim();
+                if spec.is_empty() || spec.ends_with(".*") {
+                    return None;
+                }
+                Some(spec.to_string())
+            });
+            if let Some(spec) = aliased {
+                match spec.rsplit_once('.') {
+                    Some((pkg, ty)) if !pkg.is_empty() && !ty.is_empty() => {
+                        (Some(pkg.to_string()), ty.to_string(), vec![spec])
+                    }
+                    _ => (None, spec.clone(), vec![spec]),
+                }
+            } else {
+                let suffix = format!(".{only}");
+                let specs: Vec<String> = ext
+                    .imports
+                    .iter()
+                    .filter(|imp| imp.alias.is_none())
+                    .map(|imp| imp.module_specifier.trim())
+                    .filter(|spec| {
+                        !spec.is_empty()
+                            && !spec.ends_with(".*")
+                            && (*spec == *only || spec.ends_with(&suffix))
+                    })
+                    .map(str::to_string)
+                    .collect();
+                (None, (*only).to_string(), specs)
+            }
+        } else {
+            let Some((ty, pkg_parts)) = parts.split_last() else {
+                return Ok(None);
+            };
+            (Some(pkg_parts.join(".")), (*ty).to_string(), Vec::new())
+        };
+
+    if !lookups.contains_key(callee) {
+        cancel.check()?;
+        lookups.insert(callee.to_string(), base_symbols_for_callee(base, callee)?);
+    }
+    let (base_rows, base_exhaustive) = &lookups[callee];
+    if !*base_exhaustive {
+        return Ok(None);
+    }
+
+    let own = format!("{type_name}.{callee}");
+    let nested = format!(".{own}");
+    let scoped = format!("::{own}");
+    let matches_member = |qualified: &str| {
+        qualified == own || qualified.ends_with(&nested) || qualified.ends_with(&scoped)
+    };
+
+    let mut raw_candidates: BTreeSet<(String, String)> = BTreeSet::new();
+    for (other_path, other_ext) in &overlay.added_extractions {
+        if other_path == rel_path || !(other_path.ends_with(".java") || other_path.ends_with(".kt"))
+        {
+            continue;
+        }
+        for s in &other_ext.symbols {
+            if matches!(
+                s.kind,
+                devmap_extract::model::SymbolKind::Method
+                    | devmap_extract::model::SymbolKind::Function
+            ) && s.name == callee
+                && matches_member(&s.qualified_name)
+            {
+                raw_candidates.insert((other_path.clone(), s.qualified_name.clone()));
+            }
+        }
+    }
+    for sym in base_rows {
+        if sym.path == rel_path || !(sym.path.ends_with(".java") || sym.path.ends_with(".kt")) {
+            continue;
+        }
+        let p = Path::new(&sym.path);
+        if overlay.is_file_tombstoned(p)
+            || overlay.modified_files.contains_key(p)
+            || overlay.is_symbol_tombstoned(&sym.qualified_name)
+        {
+            continue;
+        }
+        if matches!(sym.kind.as_str(), "Method" | "Function")
+            && sym.name == callee
+            && matches_member(&sym.qualified_name)
+        {
+            raw_candidates.insert((sym.path.clone(), sym.qualified_name.clone()));
+        }
+    }
+    if raw_candidates.is_empty() {
+        return Ok(None);
+    }
+
+    // Lazily read `jvm_package` only for the candidate files that matched `Type.member`.
+    let candidate_files: BTreeSet<String> = raw_candidates.iter().map(|(f, _)| f.clone()).collect();
+    for cand_file in &candidate_files {
+        if jvm_packages.contains_key(cand_file) {
+            continue;
+        }
+        cancel.check()?;
+        let pkg = if let Some(other_ext) = overlay.added_extractions.get(cand_file) {
+            other_ext.jvm_package.clone()
+        } else {
+            base.latest_extraction_for_path(cand_file)?
+                .and_then(|e| e.jvm_package)
+        };
+        jvm_packages.insert(cand_file.clone(), pkg);
+    }
+
+    let filter_by_pkg = |want_pkg: &str| -> Vec<(String, String)> {
+        raw_candidates
+            .iter()
+            .filter(|(file, _)| {
+                jvm_packages
+                    .get(file)
+                    .and_then(Option::as_deref)
+                    .is_some_and(|p| p == want_pkg)
+            })
+            .cloned()
+            .collect()
+    };
+
+    let matched: Vec<(String, String)> = if let Some(want_pkg) = want_pkg_exact.as_deref() {
+        filter_by_pkg(want_pkg)
+    } else {
+        let imported: Vec<(String, String)> = if imported_specs.is_empty() {
+            Vec::new()
+        } else {
+            raw_candidates
+                .iter()
+                .filter(|(file, _)| {
+                    let cand_pkg = jvm_packages.get(file).and_then(Option::as_deref);
+                    imported_specs.iter().any(|spec| {
+                        cand_pkg.is_some_and(|p| format!("{p}.{type_name}") == *spec)
+                            || specifier_matches_path(spec, file)
+                    })
+                })
+                .cloned()
+                .collect()
+        };
+        if !imported.is_empty() {
+            imported
+        } else if let Some(caller_pkg) = ext.jvm_package.as_deref() {
+            filter_by_pkg(caller_pkg)
+        } else {
+            Vec::new()
+        }
+    };
+
+    let distinct_files: BTreeSet<&str> = matched.iter().map(|(f, _)| f.as_str()).collect();
+    if distinct_files.len() == 1 && matched.len() == 1 {
+        Ok(matched.into_iter().next())
+    } else {
+        Ok(None)
+    }
+}
+
 /// The edges one dirty file contributes to the merged index.
 ///
 /// `base_scope_paths` is every path the base indexes, read once per merge by the
@@ -3849,6 +4055,7 @@ fn resolve_delta_stored_edges(
             .capabilities()
             .contains(devmap_extract::languages::Capability::Calls)
     {
+        let mut jvm_packages: HashMap<String, Option<String>> = HashMap::new();
         for (call_idx, call) in ext.calls.iter().enumerate() {
             cancel.check_every(call_idx)?;
             let raw_caller = call.caller_symbol.as_deref().unwrap_or(rel_path);
@@ -3888,6 +4095,37 @@ fn resolve_delta_stored_edges(
             let raw_recv = call.receiver_expr.as_deref().map(str::trim).filter(|r| {
                 !r.is_empty() && !matches!(*r, "self" | "this" | "Self" | "super" | "cls")
             });
+
+            // Kotlin <-> Java qualified-member bridge (mirrors `Resolver::jvm_qualified_member`).
+            if matches!(caller_family, LangFamily::Kotlin | LangFamily::Java) {
+                if let Some(recv_text) = raw_recv {
+                    if let Some((target_file, target_symbol)) =
+                        resolve_stacked_jvm_qualified_member(
+                            rel_path,
+                            ext,
+                            recv_text,
+                            raw_callee,
+                            overlay,
+                            base,
+                            lookups,
+                            &mut jvm_packages,
+                            cancel,
+                        )?
+                    {
+                        out.push(StoredEdge {
+                            source_file: rel_path.to_string(),
+                            target_file,
+                            source_symbol,
+                            target_symbol,
+                            edge_kind: "Calls".to_string(),
+                            confidence: ResolutionKind::ImportScoped.confidence().persist_real()
+                                as f32,
+                            resolution: Some(ResolutionKind::ImportScoped.label().to_string()),
+                        });
+                        continue;
+                    }
+                }
+            }
 
             // Resolve symbol and module import aliases (`use a::b as c`, `import { b as c }`,
             // `use crate::mod_a as m`, `import * as m`).

@@ -1747,7 +1747,7 @@ pub(super) fn extract_node(
                     name,
                     qualified_name: qualified,
                     kind: declaration.emitted_kind(),
-                    span,
+                    span: span.clone(),
                     is_exported: crate::langdecl::is_exported_of(
                         lang,
                         node,
@@ -1771,6 +1771,31 @@ pub(super) fn extract_node(
                     declaration_hash: None,
                     return_type: None,
                 });
+                if c_family {
+                    for extra in c_family_extra_declarations(node, source) {
+                        let extra_qualified = extra.qualified(file_symbol_name);
+                        let extra_exported = crate::langdecl::is_exported_of(
+                            lang,
+                            node,
+                            source,
+                            &extra.name,
+                            file_symbol_name,
+                        );
+                        symbols.push(ExtractedSymbol {
+                            name: extra.name.clone(),
+                            qualified_name: extra_qualified,
+                            kind: extra.emitted_kind(),
+                            span: span.clone(),
+                            is_exported: extra_exported,
+                            docstring: None,
+                            signature: None,
+                            parent_symbol: Some(extra.parent_symbol(file_symbol_name)),
+                            body_signature: None,
+                            declaration_hash: None,
+                            return_type: None,
+                        });
+                    }
+                }
                 // Same SC12 binding Rust and Go already emit: a parameter's
                 // declared type is the only typed binding available when the
                 // function did not construct the value. Without it, C-family

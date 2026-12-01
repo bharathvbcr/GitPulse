@@ -286,8 +286,13 @@ fn consumer_manifest_json(
     let mut frameworks: BTreeSet<String> = BTreeSet::new();
     let mut files = Vec::new();
     for ext in extractions {
-        if !ext.language.is_empty() && ext.language != "unknown" {
-            languages.insert(ext.language.clone());
+        let lang = if ext.language == "c" {
+            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+        } else {
+            ext.language.as_str()
+        };
+        if !lang.is_empty() && lang != "unknown" {
+            languages.insert(lang.to_string());
         }
         for route in &ext.routes {
             if !route.framework.is_empty() {
@@ -303,8 +308,8 @@ fn consumer_manifest_json(
         files.push(json!({
             "path": ext.file_path,
             "area": file_area(&ext.file_path),
-            "kind": file_kind(&ext.file_path, &ext.language),
-            "language": ext.language,
+            "kind": file_kind(&ext.file_path, lang),
+            "language": lang,
         }));
     }
     files.sort_by(|left, right| {
@@ -1161,11 +1166,13 @@ fn subsystem_summary(
     let members: BTreeSet<&str> = area_files.iter().copied().collect();
     let mut by_language: BTreeMap<&str, usize> = BTreeMap::new();
     for ext in extractions {
-        if members.contains(ext.file_path.as_str())
-            && !ext.language.is_empty()
-            && ext.language != "unknown"
-        {
-            *by_language.entry(ext.language.as_str()).or_insert(0) += 1;
+        let lang = if ext.language == "c" {
+            devmap_extract::model::code_language_of(&ext.language, &ext.engine)
+        } else {
+            ext.language.as_str()
+        };
+        if members.contains(ext.file_path.as_str()) && !lang.is_empty() && lang != "unknown" {
+            *by_language.entry(lang).or_insert(0) += 1;
         }
     }
     let mut ranked: Vec<(&&str, &usize)> = by_language.iter().collect();

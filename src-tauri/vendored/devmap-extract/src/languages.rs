@@ -378,7 +378,7 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
         extractor_id: ExtractorId::CSharp,
         lsp_id: "omnisharp",
         viz_color: "#178600",
-        capabilities: Capabilities::new(CALLS | REFERENCES | HERITAGE),
+        capabilities: Capabilities::new(CALLS | IMPORTS | REFERENCES | HERITAGE),
         liveness_unit: LivenessUnit::Module,
     },
     LanguageSpec {
@@ -428,7 +428,7 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
     LanguageSpec {
         name: "C++",
         grammar: "cpp",
-        extensions: &[".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"],
+        extensions: &[".cc", ".cpp", ".cxx", ".C", ".hh", ".hpp", ".hxx"],
         embedded: &[],
         extractor_id: ExtractorId::Cpp,
         lsp_id: "clangd",
@@ -683,11 +683,18 @@ pub static LANGUAGE_SPECS: &[LanguageSpec] = &[
 ];
 
 pub fn find_spec_by_extension(ext: &str) -> Option<&'static LanguageSpec> {
-    let ext_lower = if ext.starts_with('.') {
-        ext.to_lowercase()
+    let ext_exact = if ext.starts_with('.') {
+        ext.to_string()
     } else {
-        format!(".{}", ext.to_lowercase())
+        format!(".{ext}")
     };
+    if let Some(spec) = LANGUAGE_SPECS
+        .iter()
+        .find(|spec| spec.extensions.contains(&ext_exact.as_str()))
+    {
+        return Some(spec);
+    }
+    let ext_lower = ext_exact.to_lowercase();
     LANGUAGE_SPECS.iter().find(|spec| {
         spec.extensions
             .iter()
@@ -1586,7 +1593,7 @@ pub fn is_indexable_source(rel_path: &str) -> bool {
 /// `unavailable:{language}`, the same answer `grammar_version_for` gives it.
 pub const PAYLOAD_GRAMMAR_IDENTITIES: &[(&str, &str)] = &[
     ("astro", "tree-sitter-astro-next@0.1.1:astro:abi14+embedded[tree-sitter-typescript@0.23.2:typescript:abi14,tree-sitter-javascript@0.23.1:javascript:abi14]"),
-    ("c", "tree-sitter-c@0.24.2:c:abi15"),
+    ("c", "tree-sitter-c@0.24.2:c:abi15+embedded[tree-sitter-cpp@0.23.4:cpp:abi14]"),
     ("cfml", "tree-sitter-cfml@0.26.36:cfml:abi15"),
     ("cpp", "tree-sitter-cpp@0.23.4:cpp:abi14"),
     ("csharp", "tree-sitter-c-sharp@0.23.5:csharp:abi15"),
@@ -1603,7 +1610,7 @@ pub const PAYLOAD_GRAMMAR_IDENTITIES: &[(&str, &str)] = &[
     ("luau", "tree-sitter-luau@1.2.0:luau:abi14"),
     ("nix", "tree-sitter-nix@0.3.0:nix:abi13"),
     ("notebook", "unavailable:notebook+embedded[tree-sitter-python@0.23.6:python:abi14,tree-sitter-r@1.3.0:r:abi14,unavailable:julia,tree-sitter-typescript@0.23.2:typescript:abi14,tree-sitter-rust@0.23.3:rust:abi14,tree-sitter-scala@0.26.2:scala:abi15]"),
-    ("objc", "tree-sitter-objc@3.0.2:objc:abi14"),
+    ("objc", "tree-sitter-objc@3.0.2:objc:abi14+embedded[tree-sitter-cpp@0.23.4:cpp:abi14]"),
     ("pascal", "tree-sitter-pascal@0.10.2:pascal:abi14"),
     ("php", "tree-sitter-php@0.24.2:php:abi15"),
     ("python", "tree-sitter-python@0.23.6:python:abi14"),
