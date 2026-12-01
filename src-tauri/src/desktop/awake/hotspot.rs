@@ -390,125 +390,12 @@ mod imp {
     use objc2::rc::{autoreleasepool, Retained};
     use objc2::runtime::{AnyClass, AnyObject, Bool};
     use objc2_foundation::{NSError, NSSet, NSString};
-    use std::ffi::c_void;
     use std::sync::OnceLock;
 
-    type CFTypeRef = *const c_void;
-    type CFIndex = libc::c_long;
-    type OSStatus = i32;
+    use crate::secitem::{GenericPasswords, SecItems};
 
-    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
-    const ERR_SEC_SUCCESS: OSStatus = 0;
-    const ERR_SEC_DUPLICATE_ITEM: OSStatus = -25299;
-    const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    extern "C" {
-        static kCFBooleanTrue: CFTypeRef;
-        static kCFTypeDictionaryKeyCallBacks: u8;
-        static kCFTypeDictionaryValueCallBacks: u8;
-        fn CFRelease(cf: CFTypeRef);
-        fn CFGetTypeID(cf: CFTypeRef) -> libc::c_ulong;
-        fn CFDictionaryCreate(
-            allocator: CFTypeRef,
-            keys: *const CFTypeRef,
-            values: *const CFTypeRef,
-            num_values: CFIndex,
-            key_callbacks: *const c_void,
-            value_callbacks: *const c_void,
-        ) -> CFTypeRef;
-        fn CFStringCreateWithBytes(
-            alloc: CFTypeRef,
-            bytes: *const u8,
-            num_bytes: CFIndex,
-            encoding: u32,
-            is_external_representation: u8,
-        ) -> CFTypeRef;
-        fn CFDataCreate(allocator: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
-        fn CFDataGetTypeID() -> libc::c_ulong;
-        fn CFDataGetLength(the_data: CFTypeRef) -> CFIndex;
-        fn CFDataGetBytePtr(the_data: CFTypeRef) -> *const u8;
-    }
-
-    #[link(name = "Security", kind = "framework")]
-    extern "C" {
-        static kSecClass: CFTypeRef;
-        static kSecClassGenericPassword: CFTypeRef;
-        static kSecAttrService: CFTypeRef;
-        static kSecAttrAccount: CFTypeRef;
-        static kSecAttrAccessible: CFTypeRef;
-        static kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly: CFTypeRef;
-        static kSecValueData: CFTypeRef;
-        static kSecReturnData: CFTypeRef;
-        static kSecMatchLimit: CFTypeRef;
-        static kSecMatchLimitOne: CFTypeRef;
-
-        fn SecItemCopyMatching(query: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
-        fn SecItemAdd(attributes: CFTypeRef, result: *mut CFTypeRef) -> OSStatus;
-        fn SecItemUpdate(query: CFTypeRef, attributes_to_update: CFTypeRef) -> OSStatus;
-        fn SecItemDelete(query: CFTypeRef) -> OSStatus;
-    }
-
-    struct CfOwned(CFTypeRef);
-
-    impl CfOwned {
-        fn wrap(ptr: CFTypeRef) -> Result<Self, String> {
-            if ptr.is_null() {
-                Err("CoreFoundation allocation returned null".into())
-            } else {
-                Ok(Self(ptr))
-            }
-        }
-    }
-
-    impl Drop for CfOwned {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` is an owned CF object.
-                unsafe { CFRelease(self.0) };
-            }
-        }
-    }
-
-    fn cf_str(s: &str) -> Result<CfOwned, String> {
-        // SAFETY: `s` is valid UTF-8.
-        let ptr = unsafe {
-            CFStringCreateWithBytes(
-                std::ptr::null(),
-                s.as_ptr(),
-                s.len() as CFIndex,
-                K_CF_STRING_ENCODING_UTF8,
-                0,
-            )
-        };
-        CfOwned::wrap(ptr)
-    }
-
-    fn cf_data(bytes: &[u8]) -> Result<CfOwned, String> {
-        // SAFETY: `bytes` is a live slice.
-        let ptr = unsafe { CFDataCreate(std::ptr::null(), bytes.as_ptr(), bytes.len() as CFIndex) };
-        CfOwned::wrap(ptr)
-    }
-
-    fn cf_dict(pairs: &[(CFTypeRef, CFTypeRef)]) -> Result<CfOwned, String> {
-        let keys: Vec<CFTypeRef> = pairs.iter().map(|(k, _)| *k).collect();
-        let vals: Vec<CFTypeRef> = pairs.iter().map(|(_, v)| *v).collect();
-        // SAFETY: `kCFTypeDictionaryKeyCallBacks` and `kCFTypeDictionaryValueCallBacks`
-        // are CoreFoundation standard callbacks and `keys`/`vals` have equal length.
-        let ptr = unsafe {
-            CFDictionaryCreate(
-                std::ptr::null(),
-                keys.as_ptr(),
-                vals.as_ptr(),
-                pairs.len() as CFIndex,
-                (&raw const kCFTypeDictionaryKeyCallBacks).cast(),
-                (&raw const kCFTypeDictionaryValueCallBacks).cast(),
-            )
-        };
-        CfOwned::wrap(ptr)
-    }
-
-    /// Keychain secret store backed directly by `Security.framework` C FFI.
+    /// Keychain secret store backed directly by `Security.framework` C FFI,
+    /// through the shared [`crate::secitem`] client.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct KeychainHotspotSecrets;
 
@@ -524,116 +411,23 @@ mod imp {
             if password.is_empty() {
                 return Err("Hotspot password cannot be empty.".into());
             }
-            let service = cf_str(KEYCHAIN_SERVICE)?;
-            let account = cf_str(ssid)?;
-            let data = cf_data(password.as_bytes())?;
-
-            // SAFETY: External Security.framework constants are static CFStringRefs.
-            let query = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
-                ])?
-            };
-            // SAFETY: External Security.framework constants are static CFStringRefs.
-            let attrs = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
-                    (kSecValueData, data.0),
-                    (
-                        kSecAttrAccessible,
-                        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-                    ),
-                ])?
-            };
-
-            // SAFETY: `attrs` is a valid CFDictionaryRef.
-            let rc = unsafe { SecItemAdd(attrs.0, std::ptr::null_mut()) };
-            if rc == ERR_SEC_SUCCESS {
-                return Ok(());
-            }
-            if rc == ERR_SEC_DUPLICATE_ITEM {
-                // SAFETY: `kSecValueData` is a static CFStringRef.
-                let update_attrs = unsafe { cf_dict(&[(kSecValueData, data.0)])? };
-                // SAFETY: `query` and `update_attrs` are valid CFDictionaryRefs.
-                let upd = unsafe { SecItemUpdate(query.0, update_attrs.0) };
-                if upd == ERR_SEC_SUCCESS {
-                    return Ok(());
-                }
-                return Err(format!("SecItemUpdate failed with OSStatus {upd}"));
-            }
-            Err(format!("SecItemAdd failed with OSStatus {rc}"))
+            SecItems.upsert(KEYCHAIN_SERVICE, ssid, password.as_bytes())
         }
 
         fn read_secret(&self, ssid: &str) -> Result<Option<String>, String> {
             let ssid = validate_ssid(ssid)?;
-            let service = cf_str(KEYCHAIN_SERVICE)?;
-            let account = cf_str(ssid)?;
-
-            // SAFETY: External Security/CF constants are valid static CFTypeRefs.
-            let query = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
-                    (kSecReturnData, kCFBooleanTrue),
-                    (kSecMatchLimit, kSecMatchLimitOne),
-                ])?
-            };
-
-            let mut out: CFTypeRef = std::ptr::null();
-            // SAFETY: `query` is a valid CFDictionaryRef and `out` receives a retained CFDataRef.
-            let rc = unsafe { SecItemCopyMatching(query.0, &mut out) };
-            if rc == ERR_SEC_ITEM_NOT_FOUND {
-                return Ok(None);
-            }
-            if rc != ERR_SEC_SUCCESS {
-                return Err(format!("SecItemCopyMatching failed with OSStatus {rc}"));
-            }
-            let owned = CfOwned::wrap(out)?;
-            // SAFETY: `owned.0` is non-null CFTypeRef.
-            if unsafe { CFGetTypeID(owned.0) != CFDataGetTypeID() } {
-                return Err("Keychain item did not return CFData".into());
-            }
-            // SAFETY: verified CFData type ID above.
-            let len = unsafe { CFDataGetLength(owned.0) }.max(0) as usize;
-            // SAFETY: verified CFData type ID above.
-            let ptr = unsafe { CFDataGetBytePtr(owned.0) };
-            let slice = if len == 0 || ptr.is_null() {
-                &[]
-            } else {
-                // SAFETY: `ptr` points to `len` valid bytes owned by `owned`.
-                unsafe { std::slice::from_raw_parts(ptr, len) }
-            };
-            String::from_utf8(slice.to_vec())
-                .map(Some)
-                .map_err(|_| "Keychain hotspot secret is not valid UTF-8".to_string())
+            SecItems
+                .read(KEYCHAIN_SERVICE, ssid)?
+                .map(|bytes| {
+                    String::from_utf8(bytes)
+                        .map_err(|_| "Keychain hotspot secret is not valid UTF-8".to_string())
+                })
+                .transpose()
         }
 
         fn delete_secret(&self, ssid: &str) -> Result<(), String> {
             let ssid = validate_ssid(ssid)?;
-            let service = cf_str(KEYCHAIN_SERVICE)?;
-            let account = cf_str(ssid)?;
-
-            // SAFETY: External Security constants are valid static CFStringRefs.
-            let query = unsafe {
-                cf_dict(&[
-                    (kSecClass, kSecClassGenericPassword),
-                    (kSecAttrService, service.0),
-                    (kSecAttrAccount, account.0),
-                ])?
-            };
-
-            // SAFETY: `query` is a valid CFDictionaryRef.
-            let rc = unsafe { SecItemDelete(query.0) };
-            if rc == ERR_SEC_SUCCESS || rc == ERR_SEC_ITEM_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(format!("SecItemDelete failed with OSStatus {rc}"))
-            }
+            SecItems.delete(KEYCHAIN_SERVICE, ssid)
         }
     }
 

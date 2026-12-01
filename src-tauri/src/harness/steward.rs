@@ -6501,21 +6501,15 @@ mod tests {
         fs::create_dir_all(&bin).unwrap();
         fs::create_dir_all(&sec_dir).unwrap();
 
-        // Items are kept per service, as the real Keychain keeps them: `item`
-        // is the current service and `item-legacy` the pre-rename one. A fake
-        // that ignored the service would let `save`'s cleanup of the old item
-        // delete the key it had just written.
-        let sec_item = sec_dir.join("item");
-        let sec_legacy = sec_dir.join("item-legacy");
-        let sec_script = format!(
-            "#!/bin/sh\npick() {{\n  case \"$1\" in\n    dev.vbcr.gitpulse*|com.gitpulse.desktop*) item='{legacy}' ;;\n    *) item='{item}' ;;\n  esac\n}}\ncase \"$1\" in\n  -i)\n    read -r line\n    key=${{line##* -w }}\n    svc=${{line#* -s }}; svc=${{svc%% *}}\n    pick \"$svc\"\n    printf '%s' \"$key\" > \"$item\"\n    exit 0 ;;\n  find-generic-password)\n    pick \"$3\"\n    [ -f \"$item\" ] || exit 44\n    cat \"$item\"; echo; exit 0 ;;\n  delete-generic-password)\n    pick \"$3\"\n    rm -f \"$item\"; exit 0 ;;\nesac\nexit 2\n",
-            item = sec_item.display(),
-            legacy = sec_legacy.display(),
-        );
+        // The app-owned item lives in an in-memory store (what the in-process
+        // Keychain client would hold); only the pre-in-process items go through
+        // `security`, and this stand-in has none of them.
+        let sec_script = "#!/bin/sh\ncase \"$1\" in\n  find-generic-password) exit 44 ;;\n  delete-generic-password) exit 44 ;;\nesac\nexit 2\n";
         let sec_bin = sec_dir.join("security");
         fs::write(&sec_bin, sec_script).unwrap();
         fs::set_permissions(&sec_bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let keychain = crate::harness::claude_key::Keychain::at(sec_bin);
+        let mem = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
+        let keychain = crate::harness::claude_key::Keychain::at(sec_bin, mem.clone());
 
         let probe_cred = || {
             detect_steward_claude_credential_with(
@@ -6566,7 +6560,11 @@ mod tests {
 
         // 3b. Corrupted Keychain item (when ~/.anthropic-accounts is absent) also reports `failed`.
         fs::remove_file(home.join(".anthropic-accounts")).unwrap();
-        fs::write(&sec_item, "not-a-valid-key").unwrap();
+        mem.put(
+            crate::harness::claude_key::SERVICE,
+            crate::harness::claude_key::ACCOUNT,
+            "not-a-valid-key",
+        );
         let bad_kc = resolve_steward_manvi_status(raw_unchosen.clone(), probe_cred).unwrap();
         assert_eq!(bad_kc.state, "failed");
         assert!(bad_kc.typed.is_none());

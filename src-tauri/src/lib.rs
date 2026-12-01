@@ -84,6 +84,7 @@ pub mod repository_trust;
 pub(crate) mod rt;
 pub mod secrets;
 pub mod singleflight;
+pub(crate) mod secitem;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;
