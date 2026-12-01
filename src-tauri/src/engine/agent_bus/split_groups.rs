@@ -208,10 +208,7 @@ fn read_file(path: &Path) -> Result<Option<SplitGroupsFile>, String> {
         .read_to_end(&mut buf)
         .map_err(|e| format!("could not read {}: {e}", path.display()))?;
     if buf.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!(
-            "{} is over {MAX_FILE_BYTES} bytes",
-            path.display()
-        ));
+        return Err(format!("{} is over {MAX_FILE_BYTES} bytes", path.display()));
     }
     let value: serde_json::Value = serde_json::from_slice(&buf)
         .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
@@ -249,9 +246,8 @@ pub fn publish(
 ) -> Result<PublishOutcome, CommandError> {
     let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     let pid = std::process::id();
-    let stamp = process_birth::stamp(pid).ok_or_else(|| {
-        CommandError::from("could not read this process's own start".to_string())
-    })?;
+    let stamp = process_birth::stamp(pid)
+        .ok_or_else(|| CommandError::from("could not read this process's own start".to_string()))?;
     publish_in(
         &lanes_dir,
         panel_key,
@@ -316,9 +312,8 @@ pub(crate) fn publish_in(
         file.version = SPLIT_GROUPS_VERSION;
         let bytes = serde_json::to_vec_pretty(&file)
             .map_err(|e| CommandError::from(format!("could not encode split groups: {e}")))?;
-        write_ephemeral_atomic(&path, &bytes).map_err(|e| {
-            CommandError::from(format!("could not write {}: {e}", path.display()))
-        })?;
+        write_ephemeral_atomic(&path, &bytes)
+            .map_err(|e| CommandError::from(format!("could not write {}: {e}", path.display())))?;
         Ok(outcome)
     })
 }
@@ -351,9 +346,7 @@ pub(crate) fn lookup_with(
     let file = match read_file(&lanes_dir.join(SPLIT_GROUPS_FILE)) {
         Ok(Some(file)) => file,
         Ok(None) => {
-            return SplitLookup::Unknown(
-                "no terminal panel has published split groups".to_string(),
-            )
+            return SplitLookup::Unknown("no terminal panel has published split groups".to_string())
         }
         Err(e) => return SplitLookup::Unknown(e),
     };

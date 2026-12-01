@@ -484,6 +484,11 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // recipient / context tray, and work transfer through the A2A handoff.
     expect(source).not.toContain("terminal-pair-handoff-btn");
     expect(source).not.toContain("PairHandoff");
+    // Split peers instead: the panel publishes its split groups so the agents in them reach each
+    // other over the A2A bus, and the group chip (not the header) says how many it links.
+    expect(source).toContain("createSplitPublisher({");
+    expect(source).toContain("splitPublishPayload(splitGroups, backendSessionIdByTabId)");
+    expect(source).toContain('data-testid="terminal-group-agent-link"');
   });
 
   it("offers all four Workspace Split Presets and delegates isolated worktree provisioning to the dock host", () => {

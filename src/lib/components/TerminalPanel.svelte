@@ -25,6 +25,8 @@
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
+  import { createSplitPublisher, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import { fetchAgentPeers } from "../agents/collaboration";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { resolveFileOpen, sidebarNavStore, type ResolvedFileOpen, type SidebarFileOpenTarget } from "../sidebar/layoutStore";
   import { lastSurface } from "../ui/lastSurface";
@@ -1462,6 +1464,58 @@
   const activeChildTabs = $derived(
     childTabsForParent(tabState, activeBackendSessionId, tabStatuses),
   );
+  // Split peers: the backend learns which panes share a split, so the agents in them can find and
+  // message each other (`split:mine`); the group chip shows how many agents a split links.
+  const splitPublish = $derived(splitPublishPayload(splitGroups, backendSessionIdByTabId));
+  const splitPublishKey = $derived(JSON.stringify(splitPublish));
+  let splitPublisher = $state.raw<ReturnType<typeof createSplitPublisher> | null>(null);
+  let splitReach = $state<Record<string, number>>({});
+  $effect(() => {
+    const path = repoPath;
+    if (!path) return;
+    const publisher = createSplitPublisher({
+      repoPath: path,
+      onError: (error) => console.warn("terminal: split groups were not published", error),
+    });
+    splitPublisher = publisher;
+    return () => {
+      if (splitPublisher === publisher) splitPublisher = null;
+      void publisher.dispose();
+    };
+  });
+  $effect(() => {
+    void splitPublishKey;
+    const publisher = splitPublisher;
+    if (publisher) publisher.update(untrack(() => splitPublish));
+  });
+  $effect(() => {
+    void splitPublishKey;
+    const path = repoPath;
+    const groups = untrack(() => splitPublish.groups);
+    if (!path || groups.length === 0) {
+      splitReach = {};
+      return;
+    }
+    let cancelled = false;
+    const load = () =>
+      fetchAgentPeers(path).then(
+        (snapshot) => {
+          if (!cancelled) splitReach = reachableAgentsByGroup(groups, snapshot.peers);
+        },
+        () => {
+          if (!cancelled) splitReach = {};
+        },
+      );
+    // Peers register a moment after their pane starts: look again shortly, then now and then.
+    const soon = setTimeout(load, 1_500);
+    const every = setInterval(load, 30_000);
+    void load();
+    return () => {
+      cancelled = true;
+      clearTimeout(soon);
+      clearInterval(every);
+    };
+  });
   let collisionSummary = $state<CollisionRisk | null>(null);
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */
   let dockMenuOpen = $state(false);
@@ -5499,6 +5553,15 @@
                 class="pointer-events-none absolute -right-[3px] top-0.5 bottom-0.5 w-0.5 rounded-full bg-accent"
                 style:z-index={LAYERS.STICKY}
               ></span>
+            {/if}
+            {#if (splitReach[segment.group.id] ?? 0) >= 2}
+              {@const linked = splitReach[segment.group.id]}
+              <span
+                data-testid="terminal-group-agent-link"
+                class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
+                title={`${linked} agents in this split can message each other (waylode_agent_send to_peer="split:mine")`}
+                aria-label={`${linked} agents in this split can message each other`}
+              >⇄{linked}</span>
             {/if}
             {#if inlineRenameGroupId === segment.group.id}
               <input

@@ -97,7 +97,10 @@ fn a_published_group_is_found_from_every_member() {
             }
         );
     }
-    assert_eq!(lookup_with(dir.path(), "term-3", &alive), SplitLookup::NotInSplit);
+    assert_eq!(
+        lookup_with(dir.path(), "term-3", &alive),
+        SplitLookup::NotInSplit
+    );
     assert!(matches!(
         lookup_with(dir.path(), "term-9", &alive),
         SplitLookup::Unknown(_)
@@ -131,32 +134,110 @@ fn a_dead_writer_makes_its_sessions_unknown() {
 #[test]
 fn two_panels_of_one_app_keep_their_own_entries() {
     let dir = lanes();
-    publish_in(dir.path(), "panel-a", ids(&["term-1", "term-2"]), vec![group("g1", &["term-1", "term-2"])], 42, stamp(), &alive).expect("a");
-    publish_in(dir.path(), "panel-b", ids(&["term-3"]), vec![], 42, stamp(), &alive).expect("b");
-    assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::InSplit { .. }));
-    assert_eq!(lookup_with(dir.path(), "term-3", &alive), SplitLookup::NotInSplit);
+    publish_in(
+        dir.path(),
+        "panel-a",
+        ids(&["term-1", "term-2"]),
+        vec![group("g1", &["term-1", "term-2"])],
+        42,
+        stamp(),
+        &alive,
+    )
+    .expect("a");
+    publish_in(
+        dir.path(),
+        "panel-b",
+        ids(&["term-3"]),
+        vec![],
+        42,
+        stamp(),
+        &alive,
+    )
+    .expect("b");
+    assert!(matches!(
+        lookup_with(dir.path(), "term-1", &alive),
+        SplitLookup::InSplit { .. }
+    ));
+    assert_eq!(
+        lookup_with(dir.path(), "term-3", &alive),
+        SplitLookup::NotInSplit
+    );
     // An empty publish removes only that panel's entry.
     publish_in(dir.path(), "panel-b", vec![], vec![], 42, stamp(), &alive).expect("b clear");
-    assert!(matches!(lookup_with(dir.path(), "term-3", &alive), SplitLookup::Unknown(_)));
-    assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::InSplit { .. }));
+    assert!(matches!(
+        lookup_with(dir.path(), "term-3", &alive),
+        SplitLookup::Unknown(_)
+    ));
+    assert!(matches!(
+        lookup_with(dir.path(), "term-1", &alive),
+        SplitLookup::InSplit { .. }
+    ));
 }
 
 #[test]
 fn a_session_grouped_by_one_panel_wins_over_another_listing_it_alone() {
     let dir = lanes();
-    publish_in(dir.path(), "panel-a", ids(&["term-1"]), vec![], 42, stamp(), &alive).expect("a");
-    publish_in(dir.path(), "panel-b", ids(&["term-1", "term-2"]), vec![group("g", &["term-1", "term-2"])], 42, stamp(), &alive).expect("b");
-    assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::InSplit { .. }));
+    publish_in(
+        dir.path(),
+        "panel-a",
+        ids(&["term-1"]),
+        vec![],
+        42,
+        stamp(),
+        &alive,
+    )
+    .expect("a");
+    publish_in(
+        dir.path(),
+        "panel-b",
+        ids(&["term-1", "term-2"]),
+        vec![group("g", &["term-1", "term-2"])],
+        42,
+        stamp(),
+        &alive,
+    )
+    .expect("b");
+    assert!(matches!(
+        lookup_with(dir.path(), "term-1", &alive),
+        SplitLookup::InSplit { .. }
+    ));
 }
 
 #[test]
 fn a_publish_prunes_panels_whose_process_exited() {
     let dir = lanes();
-    publish_in(dir.path(), "panel-a", ids(&["term-1"]), vec![], 7, stamp(), &alive).expect("old");
-    let only_old_is_gone = |p: &Publisher| if p.pid == 7 { Liveness::Gone } else { Liveness::Alive };
-    let outcome = publish_in(dir.path(), "panel-a", ids(&["term-2"]), vec![], 8, stamp(), &only_old_is_gone).expect("new");
+    publish_in(
+        dir.path(),
+        "panel-a",
+        ids(&["term-1"]),
+        vec![],
+        7,
+        stamp(),
+        &alive,
+    )
+    .expect("old");
+    let only_old_is_gone = |p: &Publisher| {
+        if p.pid == 7 {
+            Liveness::Gone
+        } else {
+            Liveness::Alive
+        }
+    };
+    let outcome = publish_in(
+        dir.path(),
+        "panel-a",
+        ids(&["term-2"]),
+        vec![],
+        8,
+        stamp(),
+        &only_old_is_gone,
+    )
+    .expect("new");
     assert_eq!(outcome.pruned_publishers, 1);
-    assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::Unknown(_)));
+    assert!(matches!(
+        lookup_with(dir.path(), "term-1", &alive),
+        SplitLookup::Unknown(_)
+    ));
 }
 
 #[test]
@@ -180,22 +261,64 @@ fn groups_are_cut_to_listed_sessions_deduplicated_and_need_two_panes() {
     assert_eq!(outcome.groups, 1);
     assert_eq!(
         lookup_with(dir.path(), "term-2", &alive),
-        SplitLookup::InSplit { group_id: "pair".into(), members: ids(&["term-1", "term-2"]) }
+        SplitLookup::InSplit {
+            group_id: "pair".into(),
+            members: ids(&["term-1", "term-2"])
+        }
     );
 }
 
 #[test]
 fn malformed_ids_keys_and_caps_refuse_instead_of_truncating() {
     let dir = lanes();
-    assert!(publish_in(dir.path(), "bad key", ids(&["term-1"]), vec![], 42, stamp(), &alive).is_err());
-    assert!(publish_in(dir.path(), "p", ids(&["term 1"]), vec![], 42, stamp(), &alive).is_err());
-    assert!(publish_in(dir.path(), "p", ids(&["term-1"]), vec![group("g\n1", &["term-1"])], 42, stamp(), &alive).is_err());
+    assert!(publish_in(
+        dir.path(),
+        "bad key",
+        ids(&["term-1"]),
+        vec![],
+        42,
+        stamp(),
+        &alive
+    )
+    .is_err());
+    assert!(publish_in(
+        dir.path(),
+        "p",
+        ids(&["term 1"]),
+        vec![],
+        42,
+        stamp(),
+        &alive
+    )
+    .is_err());
+    assert!(publish_in(
+        dir.path(),
+        "p",
+        ids(&["term-1"]),
+        vec![group("g\n1", &["term-1"])],
+        42,
+        stamp(),
+        &alive
+    )
+    .is_err());
     let many: Vec<String> = (0..=MAX_SESSIONS).map(|i| format!("term-{i}")).collect();
     assert!(publish_in(dir.path(), "p", many, vec![], 42, stamp(), &alive).is_err());
     let wide: Vec<String> = (0..=MAX_MEMBERS).map(|i| format!("term-{i}")).collect();
     let wide_refs: Vec<&str> = wide.iter().map(String::as_str).collect();
-    assert!(publish_in(dir.path(), "p", wide.clone(), vec![group("g", &wide_refs)], 42, stamp(), &alive).is_err());
-    assert!(!dir.path().join(SPLIT_GROUPS_FILE).exists(), "a refused publish writes nothing");
+    assert!(publish_in(
+        dir.path(),
+        "p",
+        wide.clone(),
+        vec![group("g", &wide_refs)],
+        42,
+        stamp(),
+        &alive
+    )
+    .is_err());
+    assert!(
+        !dir.path().join(SPLIT_GROUPS_FILE).exists(),
+        "a refused publish writes nothing"
+    );
 }
 
 #[test]
@@ -203,16 +326,33 @@ fn a_newer_schema_is_unknown_to_readers_and_never_overwritten() {
     let dir = lanes();
     let path = dir.path().join(SPLIT_GROUPS_FILE);
     std::fs::write(&path, br#"{"version":2,"publishers":{}}"#).expect("seed");
-    assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::Unknown(why) if why.contains("newer")));
-    assert!(publish_in(dir.path(), "p", ids(&["term-1"]), vec![], 42, stamp(), &alive).is_err());
-    assert_eq!(std::fs::read(&path).expect("read"), br#"{"version":2,"publishers":{}}"#);
+    assert!(
+        matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::Unknown(why) if why.contains("newer"))
+    );
+    assert!(publish_in(
+        dir.path(),
+        "p",
+        ids(&["term-1"]),
+        vec![],
+        42,
+        stamp(),
+        &alive
+    )
+    .is_err());
+    assert_eq!(
+        std::fs::read(&path).expect("read"),
+        br#"{"version":2,"publishers":{}}"#
+    );
 }
 
 #[test]
 fn a_corrupt_file_is_unknown() {
     let dir = lanes();
     std::fs::write(dir.path().join(SPLIT_GROUPS_FILE), b"{not json").expect("seed");
-    assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::Unknown(_)));
+    assert!(matches!(
+        lookup_with(dir.path(), "term-1", &alive),
+        SplitLookup::Unknown(_)
+    ));
 }
 
 #[test]
@@ -226,14 +366,27 @@ fn the_join_is_one_to_many_live_only_and_drops_unsafe_ids() {
     ];
     let joined = join_members(&ids(&["term-1", "term-2", "term-3"]), "term-1", &peers);
     assert!(joined[0].is_self);
-    assert_eq!(joined[1].peers.iter().map(|p| p.peer_id.as_str()).collect::<Vec<_>>(), vec!["codex:b", "claude:c"]);
-    assert!(joined[2].peers.is_empty(), "an unregistered pane is listed with no peers, not dropped");
+    assert_eq!(
+        joined[1]
+            .peers
+            .iter()
+            .map(|p| p.peer_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["codex:b", "claude:c"]
+    );
+    assert!(
+        joined[2].peers.is_empty(),
+        "an unregistered pane is listed with no peers, not dropped"
+    );
     assert_eq!(joined.len(), 3);
 }
 
 #[test]
 fn split_targets_exclude_the_callers_pane_and_sender_and_fail_closed() {
-    let in_split = SplitLookup::InSplit { group_id: "g".into(), members: ids(&["term-1", "term-2", "term-3"]) };
+    let in_split = SplitLookup::InSplit {
+        group_id: "g".into(),
+        members: ids(&["term-1", "term-2", "term-3"]),
+    };
     let peers = vec![
         peer("claude:me", Some("term-1"), "live", None),
         peer("claude:twin", Some("term-1"), "live", None),
@@ -249,11 +402,21 @@ fn split_targets_exclude_the_callers_pane_and_sender_and_fail_closed() {
     let by_role = resolve_split_targets(&in_split, "term-1", "lead", &peers).expect("targets");
     assert!(by_role.iter().all(|p| p.record.peer_id != "claude:lead"));
 
-    let err = resolve_split_targets(&SplitLookup::NotInSplit, "term-1", "claude:me", &peers).unwrap_err();
+    let err =
+        resolve_split_targets(&SplitLookup::NotInSplit, "term-1", "claude:me", &peers).unwrap_err();
     assert!(err.starts_with("not_in_split"), "{err}");
-    let err = resolve_split_targets(&SplitLookup::Unknown("x".into()), "term-1", "claude:me", &peers).unwrap_err();
+    let err = resolve_split_targets(
+        &SplitLookup::Unknown("x".into()),
+        "term-1",
+        "claude:me",
+        &peers,
+    )
+    .unwrap_err();
     assert!(err.starts_with("split_unknown"), "{err}");
-    let lonely = SplitLookup::InSplit { group_id: "g".into(), members: ids(&["term-1", "term-3"]) };
+    let lonely = SplitLookup::InSplit {
+        group_id: "g".into(),
+        members: ids(&["term-1", "term-3"]),
+    };
     let only_dead = vec![peer("agy:c", Some("term-3"), "exited", None)];
     let err = resolve_split_targets(&lonely, "term-1", "claude:me", &only_dead).unwrap_err();
     assert!(err.starts_with("no_live_split_peers"), "{err}");
@@ -261,7 +424,10 @@ fn split_targets_exclude_the_callers_pane_and_sender_and_fail_closed() {
 
 #[test]
 fn split_targets_respect_the_fanout_cap() {
-    let in_split = SplitLookup::InSplit { group_id: "g".into(), members: ids(&["term-1", "term-2"]) };
+    let in_split = SplitLookup::InSplit {
+        group_id: "g".into(),
+        members: ids(&["term-1", "term-2"]),
+    };
     let peers: Vec<ReconciledPeer> = (0..=crate::engine::agent_bus::MAX_FANOUT_TARGETS)
         .map(|i| peer(&format!("claude:p{i}"), Some("term-2"), "live", None))
         .collect();

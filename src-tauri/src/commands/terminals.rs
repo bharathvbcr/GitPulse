@@ -304,6 +304,79 @@ pub async fn cmd_peer_set_auto_wake(
     crate::desktop::peer_wake::set_auto_wake(&repo_path, &session_id, enabled)
 }
 
+/// One split group as the terminal panel sends it: backend session ids in pane order.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct SplitGroupInput {
+    pub group_id: String,
+    pub members: Vec<String>,
+}
+
+/// Publishes which of this panel's terminal sessions share a split group, so the agents in those
+/// panes can find each other (`waylode_agent_peers split="mine"`, `to_peer: "split:mine"`).
+///
+/// Only sessions this app's terminal host holds, still running, for `repo_path`'s repository are
+/// kept; the rest are dropped and counted, so a page cannot place another app's or another
+/// repository's session in a group. An empty `sessions` withdraws the panel's entry.
+#[tauri::command(async)]
+pub async fn cmd_terminal_publish_split_groups(
+    state: State<'_, crate::terminal::TerminalSessions>,
+    repo_path: String,
+    panel_key: String,
+    sessions: Vec<String>,
+    groups: Vec<SplitGroupInput>,
+) -> Result<serde_json::Value, String> {
+    crate::repository_trust::require(std::path::Path::new(&repo_path))
+        .map_err(CommandError::into_message)?;
+    let listed = crate::terminal::control_async(&state, "terminal_sessions", |state| {
+        crate::terminal::list_sessions(state)
+    })
+    .await?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let want = crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(&repo_path))
+            .map_err(CommandError::into_message)?;
+        let mut common_by_repo: std::collections::HashMap<String, Option<std::path::PathBuf>> =
+            std::collections::HashMap::new();
+        let owned: std::collections::HashSet<String> = listed
+            .iter()
+            .filter(|session| !session.ending)
+            .filter(|session| {
+                common_by_repo
+                    .entry(session.repo.clone())
+                    .or_insert_with(|| {
+                        crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(
+                            &session.repo,
+                        ))
+                        .ok()
+                    })
+                    .as_ref()
+                    == Some(&want)
+            })
+            .map(|session| session.id.clone())
+            .collect();
+        let asked = sessions.len();
+        let kept: Vec<String> = sessions.into_iter().filter(|s| owned.contains(s)).collect();
+        let dropped = asked - kept.len();
+        let groups = groups
+            .into_iter()
+            .map(|g| crate::engine::agent_bus::split_groups::SplitGroup {
+                group_id: g.group_id,
+                members: g.members,
+            })
+            .collect();
+        let outcome =
+            crate::engine::agent_bus::split_groups::publish(&repo_path, &panel_key, kept, groups)
+                .map_err(CommandError::into_message)?;
+        Ok(serde_json::json!({
+            "sessions": outcome.sessions,
+            "groups": outcome.groups,
+            "pruned_publishers": outcome.pruned_publishers,
+            "dropped_sessions": dropped,
+        }))
+    })
+    .await
+    .map_err(|e| format!("publishing split groups did not finish: {e}"))?
+}
+
 /// Resizes a live session's PTY to the frontend grid.
 #[tauri::command(async)]
 pub async fn cmd_terminal_resize(
