@@ -10,6 +10,7 @@
       import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       import { createChecks } from "./checks.ts";
+      import { flushProgress } from "./progress";
       import { hostLoadStatusFixture } from "./hostLoadFixture";
       import "../src/app.css";
 
@@ -1336,13 +1337,29 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // -- The loss budget below is the page's own: a loss while the page is creating
             // contexts in a burst is forgiven (`gpuRenderer.ts`), and the cycles above
             // were such a burst. Let the creation record age out first, and say how long.
+            // The record ages on the wall clock (`Date.now`, read at each call), and the span is
+            // GPU_CHURN_WINDOW_MS (a minute): waiting it out was ~55 s of an idle page, a fifth of
+            // this harness's run. The page moves its own clock past the window instead, which is
+            // what the wait did to the record; the aging itself is `gpuChurn.test.ts`'s (an injected
+            // clock), and the check below still reads the real pool. Nothing else in the page
+            // schedules on the wall clock (timers are monotonic), and the jump is kept, so a later
+            // loss's timestamps and its window stay on one clock.
             {
               const { gpuSlots: pageSlots, GPU_CHURN_FORGIVE_AT, GPU_CHURN_WINDOW_MS } = await import("../src/lib/terminal/gpuRenderer.ts");
               const calmFrom = performance.now();
+              if (pageSlots.recentCreations() >= GPU_CHURN_FORGIVE_AT) {
+                const realNow = Date.now.bind(Date);
+                const jump = GPU_CHURN_WINDOW_MS + 1000;
+                Date.now = () => realNow() + jump;
+                report.calmJumpMs = jump;
+              }
               while (pageSlots.recentCreations() >= GPU_CHURN_FORGIVE_AT && performance.now() - calmFrom < GPU_CHURN_WINDOW_MS + 2000) await wait(500);
               report.calmWaitMs = Math.round(performance.now() - calmFrom);
               check("the page's recent context creations are below the churn threshold before the loss budget is exercised",
                 () => pageSlots.recentCreations() < GPU_CHURN_FORGIVE_AT);
+              // Without the move the record ages out over a minute, and this row is the one that fails.
+              check("moving the page's clock past the churn window clears its creation record without waiting the window out",
+                () => report.calmWaitMs < 2000 && (report.calmJumpMs ?? 0) > GPU_CHURN_WINDOW_MS);
             }
 
             // -- A lost context: the DOM at once, then WebGL again, within the budget.
@@ -2620,8 +2637,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        * after that script has run. The release app told each pane's PTY twice on every grow
        * (observer, then window-resize ~98 ms later) and once on every shrink.
        *
-       * STATUS: opt-in (`?only=winzoom`, about 14 s on its own; the default run ends within ~30 s of
-       * its 300 s deadline, so it is not part of it). The PTY-count checks pass on the old code too:
+       * STATUS: part of the default run, last, through `runWinZoomHosted` (about 10 s; it also runs alone
+       * as `?only=winzoom`, which is the loop for working on it). The PTY-count checks pass on the old code too:
        * the engine delivers the window's `resize` before the ResizeObserver reports, so the window
        * event's hold owns the fit. What does tell the old dock from the CSS-length one is the
        * ResizeObserver count per terminal box: the pixel height derived in script gave each box its
@@ -2764,6 +2781,44 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         }
         diagnostics = `trace ${JSON.stringify(trace)}`;
         return { results, diagnostics };
+      }
+
+      /**
+       * `runWinZoom` in the default run. It needs a window whose size it can change, which a page
+       * cannot give itself, so this page hosts a second copy of itself (`only=winzoom&frame=1`) in an
+       * iframe and reads that copy's rows back from its document (same origin). The copy gets no
+       * `report` parameter: it must not post a verdict of its own, because the runner takes the first
+       * verdict it receives as the whole run's. A copy that never reports is a failing row, not a
+       * missing one.
+       */
+      async function runWinZoomHosted() {
+        const query = new URLSearchParams(params);
+        query.set("only", "winzoom");
+        query.set("frame", "1");
+        query.delete("report");
+        // The copy shares this page's origin, so it would start from the storage this run left behind
+        // (saved settings, a bypass default, session records); standalone it starts empty. This run is over.
+        try { localStorage.clear(); sessionStorage.clear(); } catch { /* a profile without storage starts empty anyway */ }
+        const frameEl = document.createElement("iframe");
+        frameEl.id = "winzoom-frame";
+        frameEl.style.cssText = "border:0;position:absolute;left:0;top:0;width:900px;height:600px;z-index:2147483647";
+        frameEl.src = `${location.pathname}?${query}`;
+        document.body.append(frameEl);
+        /** @type {{ results: { name: string, pass: boolean }[], errors?: string[], diagnostics?: string } | null} */
+        let payload = null;
+        const limit = performance.now() + 90000;
+        while (!payload && performance.now() < limit) {
+          await wait(100);
+          try {
+            const raw = frameEl.contentDocument?.documentElement.dataset.gpResult;
+            if (raw) payload = JSON.parse(decodeURIComponent(raw));
+          } catch { /* not finished writing; the next poll reads it */ }
+        }
+        frameEl.remove();
+        if (!payload || !Array.isArray(payload.results)) return { results: [{ name: "the framed window-zoom page reported within 90 s", pass: false }], errors: [], diagnostics: "" };
+        // The trace is for a person debugging a failure; a passing run's verdict does not carry it.
+        const failed = payload.results.some((row) => !row.pass);
+        return { results: payload.results, errors: payload.errors ?? [], diagnostics: failed ? String(payload.diagnostics ?? "") : "" };
       }
 
       /**
@@ -4728,18 +4783,23 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else {
-        const checks = await runChecks();
-        const stress = checks.every((row) => row.pass) ? await runStress() : [];
-        const fit = stress.length && stress.every((row) => row.pass) ? await runFit() : [];
-        const sync = fit.length && fit.every((row) => row.pass) ? await runSync() : { results: [], numbers: {} };
-        const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await runBypass() : [];
-        const splitUx = bypass.length && bypass.every((row) => row.pass) ? await runSplitUx() : [];
-        const warm = splitUx.length && splitUx.every((row) => row.pass) ? await runWarm() : [];
-        const adopt = warm.length && warm.every((row) => row.pass) ? await runAdopt() : [];
-        const drain = adopt.length && adopt.every((row) => row.pass) ? await runMountDrain() : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain];
-        const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}; widen ${JSON.stringify(report.widen ?? null)}`;
-        document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
+        // Where the run's time goes, per section, in the diagnostics: a deadline is set from a measurement.
+        const stageMs = {};
+        const timed = async (name, run) => { const from = performance.now(); try { return await run(); } finally { stageMs[name] = Math.round(performance.now() - from); } };
+        const checks = await timed("checks", runChecks);
+        const stress = checks.every((row) => row.pass) ? await timed("stress", runStress) : [];
+        const fit = stress.length && stress.every((row) => row.pass) ? await timed("fit", runFit) : [];
+        const sync = fit.length && fit.every((row) => row.pass) ? await timed("sync", runSync) : { results: [], numbers: {} };
+        const bypass = sync.results.length && sync.results.every((row) => row.pass) ? await timed("bypass", runBypass) : [];
+        const splitUx = bypass.length && bypass.every((row) => row.pass) ? await timed("splitUx", runSplitUx) : [];
+        const warm = splitUx.length && splitUx.every((row) => row.pass) ? await timed("warm", runWarm) : [];
+        const adopt = warm.length && warm.every((row) => row.pass) ? await timed("adopt", runAdopt) : [];
+        const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
+        const zoom = drain.length && drain.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...zoom.results];
+        const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
+        document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
+        await flushProgress();
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         }
       }
