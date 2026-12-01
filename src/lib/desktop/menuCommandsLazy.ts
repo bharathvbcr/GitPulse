@@ -1,0 +1,80 @@
+import { diagnostics } from "../diagnostics/diagnostics";
+import { toastStore } from "../stores/toastStore";
+import { formatError } from "../ui/formatError";
+import type { checkUpdatesFromMenu, createMenuCommands } from "./menuCommands";
+
+/**
+ * The native menu's commands, with their implementation kept out of the entry
+ * chunk.
+ *
+ * A menu command runs only after someone picks a menu item, so `menuCommands`
+ * (prompts, clipboard, Git actions, the update check) is fetched on the first
+ * pick rather than at startup. The handlers returned here have the same names
+ * and arguments as the real ones; each loads the module once, builds ONE
+ * command set from it (its in-flight guard is per set, so a second set would
+ * let a repeated pick start the same action twice) and forwards the call.
+ *
+ * A chunk that will not load is shown to the person and written to Diagnostics,
+ * and the next pick tries again. It never turns into a silent no-op.
+ */
+type MenuCommands = ReturnType<typeof createMenuCommands>;
+type MenuModule = { createMenuCommands: typeof createMenuCommands; checkUpdatesFromMenu: typeof checkUpdatesFromMenu };
+
+/** Every command `createMenuCommands` returns. Typed as a full record so adding a command there fails the build until it is listed here. */
+const COMMAND_NAMES: Record<keyof MenuCommands, true> = {
+  fetch: true,
+  pull: true,
+  push: true,
+  stash: true,
+  stashPop: true,
+  stageAll: true,
+  unstageAll: true,
+  quickCommit: true,
+  createBranch: true,
+  renameBranch: true,
+  operationContinue: true,
+  operationAbort: true,
+  operationSkip: true,
+  copyRepoPath: true,
+  copyBranch: true,
+  copyCommit: true,
+  revealRepo: true,
+  openRemote: true,
+  clearRecents: true,
+  activateRepo: true,
+};
+
+export type LazyMenuCommands = { [K in keyof MenuCommands]: (...args: Parameters<MenuCommands[K]>) => void } & {
+  checkUpdates: () => void;
+};
+
+export function createLazyMenuCommands(
+  load: () => Promise<MenuModule> = () => import("./menuCommands"),
+): LazyMenuCommands {
+  let loaded: Promise<{ module: MenuModule; commands: MenuCommands }> | null = null;
+  const ready = async () => {
+    try {
+      loaded ??= load().then((module) => ({ module, commands: module.createMenuCommands() }));
+      return await loaded;
+    } catch (error) {
+      loaded = null;
+      diagnostics.error("desktop:menu-commands", error);
+      toastStore.error(
+        `That menu command couldn't be loaded. It ships as its own chunk, so this means the install is incomplete: ${formatError(error)}`,
+      );
+      return null;
+    }
+  };
+  const handlers: Record<string, (...args: never[]) => void> = {};
+  for (const name of Object.keys(COMMAND_NAMES) as (keyof MenuCommands)[]) {
+    handlers[name] = (...args: never[]) => {
+      void ready().then((set) => {
+        if (set) return (set.commands[name] as (...inner: never[]) => unknown)(...args);
+      });
+    };
+  }
+  handlers.checkUpdates = () => {
+    void ready().then((set) => set?.module.checkUpdatesFromMenu());
+  };
+  return handlers as LazyMenuCommands;
+}

@@ -54,6 +54,7 @@ const DEFERRED = [
   "DiagnosticsModal",
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
+  "InterruptedAgentsNotice",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -71,6 +72,18 @@ describe("entry-chunk budget: components kept out of the startup bundle", () => 
       expect(files.some((file) => dynamic.test(file.text))).toBe(true);
     });
   }
+});
+
+describe("entry-chunk budget: quit and menu code load when asked for", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  it("App.svelte reaches the quit questions and menu commands only through dynamic imports", () => {
+    for (const module of ["terminal/quitChoice", "terminal/quitGuard", "mavi/quit", "desktop/menuCommands"]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*/${module}["']`, "m");
+      expect(app, `${module} is statically imported`).not.toMatch(staticImport);
+    }
+    expect(app).toContain('import("./lib/terminal/quitChoice")');
+    expect(app).toContain("createLazyMenuCommands()");
+  });
 });
 
 describe("entry-chunk budget: the mods store stays off the startup path", () => {

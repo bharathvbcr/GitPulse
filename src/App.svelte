@@ -45,7 +45,7 @@
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
   import { blockedWhilePrompting, canDispatchMenuEvent } from "./lib/desktop/menuState";
   import { createMenuSync } from "./lib/desktop/menuSync";
-  import { createMenuCommands, checkUpdatesFromMenu } from "./lib/desktop/menuCommands";
+  import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
   import Logo from "./lib/components/Logo.svelte";
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
@@ -69,7 +69,6 @@
   import { VIEW_PANE_ID } from "./lib/views/viewRegistry";
   import Tooltip from "./lib/components/Tooltip.svelte";
   import ToastContainer from "./lib/components/ToastContainer.svelte";
-  import InterruptedAgentsNotice from "./lib/components/InterruptedAgentsNotice.svelte";
   import NativeNotificationBridge from "./lib/components/NativeNotificationBridge.svelte";
   import SessionNotificationBridge from "./lib/components/SessionNotificationBridge.svelte";
   import MaviBridge from "./lib/components/mavi/MaviBridge.svelte";
@@ -99,7 +98,7 @@
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
-  import { loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
+  import { loadInterruptedAgentsNotice, loadSlotHost, loadWorkspacePresetPicker, warmLazyChunks } from "./lib/components/lazyLoaders";
   import TerminalDock from "./lib/components/TerminalDock.svelte";
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
@@ -199,10 +198,8 @@
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
-  import { quitRisks } from "./lib/terminal/quitGuard";
-  import { maviQuitRisks } from "./lib/mavi/quit";
   import { maviStore } from "./lib/mavi/store.svelte";
-  import { decideQuitManagedRuns, decideQuitTerminals, readTerminalBackend, type QuitTerminals } from "./lib/terminal/quitChoice";
+  import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {
     hasUnsavedEditorDrafts,
@@ -498,6 +495,16 @@
     focusPageSearch();
   }
 
+  const loadQuitCode = () =>
+    Promise.all([import("./lib/terminal/quitChoice"), import("./lib/terminal/quitGuard"), import("./lib/mavi/quit")]).then(
+      ([choice, guard, mavi]) => ({
+        decideQuitManagedRuns: choice.decideQuitManagedRuns,
+        decideQuitTerminals: choice.decideQuitTerminals,
+        readTerminalBackend: choice.readTerminalBackend,
+        quitRisks: guard.quitRisks,
+        maviQuitRisks: mavi.maviQuitRisks,
+      }),
+    );
   let exitRequestPending = false;
   let exitApproved = false;
 
@@ -517,15 +524,28 @@
     // request, so this answers nothing and must not cancel the first.
     if (exitRequestPending) return;
     exitRequestPending = true;
+    // The quit questions are only needed once a quit is asked for, so their code
+    // is its own chunk rather than part of startup. A chunk that will not load
+    // cancels the quit and says why: a quit that skipped its questions could end
+    // a running agent unasked.
+    let quitCode: Awaited<ReturnType<typeof loadQuitCode>>;
+    try {
+      quitCode = await loadQuitCode();
+    } catch (error) {
+      diagnostics.error("desktop:quit-guard", error);
+      toastStore.error(`Couldn't check what quitting would end, so Waylode stays open. ${formatErrorRaw(error)}`);
+      cancelNativeExitRequest();
+      return;
+    }
     // A managed Codex or Claude run does not outlive this app with either
     // terminal backend unless a hosted Manvi holds it (Settings → Agents, and
     // an installed Manvi that can): otherwise the exit closes the sidecar and
     // the sidecar cancels its runs. So that question is asked before the
     // terminals', unconditionally; with a hosted Manvi it is the leave/stop one.
-    const managedRuns = await decideQuitManagedRuns({
+    const managedRuns = await quitCode.decideQuitManagedRuns({
       ask: askConfirm,
       askHosted: askChoice,
-      hosted: async () => (await readTerminalBackend()).managed?.hosted === true,
+      hosted: async () => (await quitCode.readTerminalBackend()).managed?.hosted === true,
       listRuns: listAllLiveRuns,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
@@ -535,18 +555,18 @@
     // running asks whether to leave them or stop them. In-process, quitting
     // ends every PTY, and an agent's work in progress with it; every other way
     // an agent's tab goes away leaves it running, so that quit asks too.
-    const decision = await decideQuitTerminals({
+    const decision = await quitCode.decideQuitTerminals({
       ask: askChoice,
       displayName,
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
     if ("cancelled" in decision) { cancelNativeExitRequest(); return; }
     const terminals: QuitTerminals | undefined = decision.backend === "host" ? decision.terminals : undefined;
-    const terminalAgents = decision.backend === "host" ? [] : await quitRisks(get(terminalSessions), {
+    const terminalAgents = decision.backend === "host" ? [] : await quitCode.quitRisks(get(terminalSessions), {
       onError: (what, error) => diagnostics.warn("desktop:quit-guard", `Couldn't check ${what}. ${formatErrorRaw(error)}`),
     });
     // Mavi agents end with the app whatever the terminal backend keeps.
-    const maviAgents = maviQuitRisks(
+    const maviAgents = quitCode.maviQuitRisks(
       maviStore.records,
       (record) => maviStore.summaryOf(record),
       (record) => maviStore.queues[record.key]?.length ?? 0,
@@ -1001,8 +1021,7 @@
     }
 
     const shellHandlers: NativeShellHandlers = {
-      ...createMenuCommands(),
-      checkUpdates: () => void checkUpdatesFromMenu(),
+      ...createLazyMenuCommands(),
       canDispatch: (event) =>
         !exitRequestPending &&
         !(isPromptOpen() && blockedWhilePrompting(event.id)) &&
@@ -1573,7 +1592,7 @@
 
   <!-- Global Toast Notification Queue -->
   <ToastContainer />
-  <InterruptedAgentsNotice />
+  <LazyMount load={loadInterruptedAgentsNotice} name="The interrupted-agents notice" />
   <NativeNotificationBridge />
   <SessionNotificationBridge />
   <MaviBridge />
