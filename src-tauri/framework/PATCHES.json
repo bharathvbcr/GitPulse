@@ -916,7 +916,7 @@
         ".cargo_vcs_info.json": "2eb6d78db3efbbb1c498618238bad1377e08f43f12e9ba7e1fb128a8aedfe2c5",
         "CHANGELOG.md": "bdcb483931833f9e6a9ec584655212aa4e502b11541f330a186a284aae80647d",
         "Cargo.toml": "5fd957472563fe9ec93d2c369b64e9a9767c988bd910e4fead6c6b6474665d26",
-        "src/lib.rs": "8148639b630324c68d2ef6784f6b174c0ccb4b24079d776d3bea4453462c79a4"
+        "src/lib.rs": "d151a63954ca92d751cd79ed1ff203db3388a4ae69b0103a475d8bbcbebd2a27"
       },
       "changes": {
         "Cargo.toml": {
@@ -925,7 +925,7 @@
         },
         "src/lib.rs": {
           "upstream": "742a25cd2a4c09762f57c3dfaa8958e6c62c771e28916a58b45a85fae84aea6d",
-          "patched": "8148639b630324c68d2ef6784f6b174c0ccb4b24079d776d3bea4453462c79a4"
+          "patched": "d151a63954ca92d751cd79ed1ff203db3388a4ae69b0103a475d8bbcbebd2a27"
         }
       }
     },

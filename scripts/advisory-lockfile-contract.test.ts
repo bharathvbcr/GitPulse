@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -116,6 +117,28 @@ describe("advisory-sensitive lockfiles stay on the fixed parents", () => {
     const config = readFileSync(join(REPO, ".github", "codeql", "codeql-config.yml"), "utf8");
     expect(config).toMatch(/^paths-ignore:\s*$/m);
     expect(config).toMatch(/^[ \t]+- src-tauri\/framework\/\*\*\s*$/m);
+  });
+
+  it("measures libappindicator-sys layout with offset_of!, never a null dereference", () => {
+    // CodeQL rust/access-invalid-pointer flagged 40 bindgen probes of the form
+    // `&(*ptr::null::<T>()).field as *const _ as usize`: a reference built from a
+    // null pointer is undefined behaviour in current Rust. `offset_of!` computes
+    // the same offset without a pointer, so the tests keep their meaning.
+    const framework = join(REPO, "src-tauri", "framework");
+    const source = readFileSync(join(framework, "libappindicator-sys", "src", "lib.rs"), "utf8");
+    expect(source).not.toMatch(/ptr::null(_mut)?::</);
+    expect(source).not.toMatch(/\(\*\(?::?:?(std|core)::ptr::null/);
+    expect(source.match(/::std::mem::offset_of!\(/g)?.length).toBe(40);
+
+    // The recorded patched hash must be the file's actual hash, or the next
+    // vendor check reports the port as locally tampered.
+    const patches = JSON.parse(readFileSync(join(framework, "PATCHES.json"), "utf8")) as {
+      crates: { name: string; changes?: Record<string, { patched: string }> }[];
+    };
+    const entry = patches.crates.find((crate) => crate.name === "libappindicator-sys");
+    const actual = createHash("sha256").update(readFileSync(join(framework, "libappindicator-sys", "src", "lib.rs"))).digest("hex");
+    expect(entry?.changes?.["src/lib.rs"]?.patched).toBe(actual);
+    expect(readFileSync(join(framework, "changes.patch"), "utf8")).toContain("+    ::std::mem::offset_of!(_GSList, data),");
   });
 
   it("keeps Linux GTK ports free of the rustc lints Linux clippy -D warnings surfaces", () => {
