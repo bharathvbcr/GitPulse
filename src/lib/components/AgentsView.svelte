@@ -44,7 +44,7 @@
     X,
   } from "@lucide/svelte";
   import { agentRowActions, type AgentRowAction } from "../agents/rowActions";
-  import { fetchAgentPeers } from "../agents/collaboration";
+  import { fetchAgentPeers, partitionPeersByLiveness } from "../agents/collaboration";
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import type { SessionKind, TabKind } from "../terminal/tabs";
   import AgentInbox from "./AgentInbox.svelte";
@@ -147,7 +147,8 @@
     void fetchAgentPeers(repo)
       .then((snap) => {
         if (!cancelled) {
-          peerBusCounts = { peers: snap.peers.length, handoffs: snap.handoffs.length };
+          // Only peers that can take a turn now: the registry also holds resumable and exited sessions.
+          peerBusCounts = { peers: partitionPeersByLiveness(snap.peers).live.length, handoffs: snap.handoffs.length };
         }
       })
       .catch(() => {});

@@ -339,6 +339,78 @@ describe("AgentInbox", () => {
     expect(withoutHandler).not.toContain("Open task");
   });
 
+  it("shows only live peers in the strip and counts the rest as not live", () => {
+    const now = Date.now();
+    const peer = (peer_id: string, liveness: string) => ({
+      peer_id,
+      provider: "claude",
+      surface: "cli",
+      worktree_path: "/repo",
+      turn_state: "idle",
+      auto_wake: false,
+      updated_at_ms: now,
+      liveness,
+    });
+    const html = render(AgentInbox, {
+      props: {
+        initialThreads: mockThreads,
+        initialPeers: [
+          peer("claude:live-one", "live"),
+          peer("claude:live-two", "live"),
+          peer("claude:gone-one", "exited"),
+          peer("claude:old-one", "resumable"),
+          peer("agy:idle-one", "dormant"),
+        ],
+      },
+    }).body;
+    const strip = html.slice(html.indexOf('data-testid="active-lanes-strip"'));
+    const stripEnd = strip.indexOf("</div>");
+    const stripHtml = strip.slice(0, stripEnd);
+    expect(stripHtml).toContain("Live peers (2):");
+    expect(stripHtml).toContain("claude:live-one");
+    expect(stripHtml).not.toContain("claude:gone-one");
+    expect(stripHtml).not.toContain("claude:old-one");
+    expect(stripHtml).toContain('data-testid="peers-not-live-btn"');
+    expect(stripHtml).toContain("3 not live");
+  });
+
+  it("counts the peers the backend listing left out as not live and names them in the panel", () => {
+    const html = render(AgentInbox, {
+      props: {
+        initialThreads: mockThreads,
+        initialPeers: [
+          {
+            peer_id: "claude:live-one",
+            provider: "claude",
+            surface: "cli",
+            worktree_path: "/repo",
+            turn_state: "idle",
+            auto_wake: false,
+            updated_at_ms: Date.now(),
+            liveness: "live",
+          },
+        ],
+        initialPeersHidden: { exited: 43, dormant: 2, stale_resumable: 152 },
+      },
+    }).body;
+    expect(html).toContain("Live peers (1):");
+    expect(html).toContain("197 not live");
+  });
+
+  it("selects threads with checkboxes, not switches", () => {
+    const html = render(AgentInbox, {
+      props: { initialThreads: mockThreads, initialSelectedKeys: ["thread-decide-1"] },
+    }).body;
+    const row = html.slice(html.indexOf('data-testid="thread-select-thread-decide-1"'));
+    const rowControl = row.slice(0, row.indexOf("</span>"));
+    expect(rowControl).toContain('type="checkbox"');
+    expect(rowControl).not.toContain('role="switch"');
+    expect(html).toContain('data-testid="thread-select-all"');
+    // One of the visible threads is selected: the select-all box is mixed.
+    const all = html.slice(html.indexOf('data-testid="thread-select-all"') - 200);
+    expect(all.slice(0, 400)).toMatch(/indeterminate/);
+  });
+
   it("renders Vespin-inspired thread selection checkboxes, select-visible action, and Kick Off Agent bar", () => {
     const html = render(AgentInbox, {
       props: {
@@ -348,7 +420,7 @@ describe("AgentInbox", () => {
     }).body;
     expect(html).toContain('data-testid="thread-select-thread-decide-1"');
     expect(html).toContain('data-testid="inbox-batch-toolbar"');
-    expect(html).toContain('data-testid="batch-select-visible-btn"');
+    expect(html).toContain('data-testid="thread-select-all"');
     expect(html).toContain('data-testid="batch-clear-btn"');
     expect(html).toContain('data-testid="batch-withdraw-btn"');
     expect(html).toContain('data-testid="batch-resolve-btn"');

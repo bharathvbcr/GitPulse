@@ -154,15 +154,25 @@ export interface InboxSnapshot {
   repo_path: string;
   threads: AgentInboxThread[];
   lanes: AgentLaneClaim[];
+  /** The default listing: exited, dormant and day-old resumable sessions are counted in `peers_hidden`. */
   peers?: ReconciledPeer[];
+  peers_hidden?: HiddenPeerCounts;
   handoffs?: AgentWorkHandoff[];
   total: number;
+}
+
+/** How many peers the default listing left out, by why (Rust `HiddenPeerCounts`). */
+export interface HiddenPeerCounts {
+  exited: number;
+  dormant: number;
+  stale_resumable: number;
 }
 
 export interface AgentPeersSnapshot {
   ok: boolean;
   repo_path: string;
   peers: ReconciledPeer[];
+  peers_hidden?: HiddenPeerCounts;
   handoffs: AgentWorkHandoff[];
 }
 
