@@ -4,6 +4,7 @@
 
 mod common;
 
+use alacritty_terminal::grid::Dimensions;
 use common::{core, screen, wrapped};
 use waylode_vt::Switches;
 
@@ -157,4 +158,119 @@ fn narrow_grids_two_and_three_columns() {
             "cols={cols}: only the flag may differ"
         );
     }
+}
+
+/// Property-test finding (seed 2): the row below the cursor is flagged, the
+/// cursor has a pending wrap, and INSERT mode is on. The wrap lands on the
+/// flagged row and the INSERT-mode shift rotates its flagged last cell away.
+#[test]
+fn insert_mode_wrap_onto_a_flagged_row_below() {
+    let script = "\x1b[2;1Habcdef\x1b[1;1Habcde\x1b[4h\u{4e16}";
+    let r = run(3, 5, raw(), script);
+    assert!(
+        wrapped(r.term(), 0),
+        "the engine flags the row it wrapped from"
+    );
+    assert!(
+        !wrapped(r.term(), 1),
+        "raw engine loses the flag on the row it wrapped onto"
+    );
+    let f = run(3, 5, fixed(), script);
+    assert!(wrapped(f.term(), 0));
+    assert!(wrapped(f.term(), 1));
+    assert_eq!(screen(f.term())[1], "\u{4e16}abc");
+}
+
+/// Property-test finding (seed 173): a wide glyph already sits in column 0 of a
+/// 3-column row (its spacer erased with ECH); the cursor addresses column 1
+/// and types the same glyph in INSERT mode. Judging "did it wrap" by the glyph in column 0 alone would take
+/// this plain write for a wrap and skip the restore.
+#[test]
+fn identical_wide_glyph_already_in_column_zero_is_not_mistaken_for_a_wrap() {
+    // The flagged row is row 2 and the region ends there, so a misjudged "wrap"
+    // would be taken for a scroll and the restore skipped.
+    let script = "\x1b[2;1H\u{3042}ab\x1b[1;2r\x1b[2;2H\x1b[X\x1b[4h\u{3042}";
+    let r = run(3, 3, raw(), script);
+    assert!(!wrapped(r.term(), 1), "raw engine loses the flag");
+    let f = run(3, 3, fixed(), script);
+    assert!(wrapped(f.term(), 1), "wrapper restores it");
+}
+
+/// With no scrollback (as on the alternate screen) a wrap that scrolls leaves
+/// history unchanged, so only the cursor signals say it wrapped.
+#[test]
+fn wrap_and_scroll_without_scrollback_does_not_flag_the_fresh_row() {
+    for glyph in ["zw", "\u{4e16}"] {
+        let mut c = core(2, 4, 0, fixed());
+        c.feed([FLAGGED_BOTTOM, "\x1b[2;4H", glyph].concat().as_bytes());
+        assert_eq!(c.term().history_size(), 0);
+        assert!(
+            wrapped(c.term(), 0),
+            "{glyph:?}: the wrapped row is flagged"
+        );
+        assert!(
+            !wrapped(c.term(), 1),
+            "{glyph:?}: the fresh bottom row is clean"
+        );
+    }
+}
+
+/// Cursor on the last screen row, below the scrolling region: the wrap has
+/// nowhere to move, so the write lands on the same, flagged, row. INSERT mode
+/// then rotates that row's flagged last cell away.
+#[test]
+fn wrap_with_nowhere_to_go_below_the_scroll_region_keeps_the_flag() {
+    let script = "\x1b[1;2r\x1b[3;1Habcdefg\x1b[3;4Hz\x1b[4hy";
+    let r = run(3, 4, raw(), script);
+    assert!(!wrapped(r.term(), 2), "raw engine loses the flag");
+    let f = run(3, 4, fixed(), script);
+    assert!(wrapped(f.term(), 2));
+    assert_eq!(f.term().history_size(), 0);
+    assert_eq!(screen(f.term())[2], "yefg");
+}
+
+/// After the region is narrowed, the wrapper's idea of it must follow the
+/// engine's reset (ESC c) and resize, or a wrap that scrolls would be taken for
+/// one with nowhere to go and flag the fresh row.
+const FLAGGED_BOTTOM_4X4: &str = "abcdefghijklmnopqr\x1b[1;1H\x1bM\x1b[4;4H\u{4e16}";
+
+fn assert_scrolled_cleanly(c: &waylode_vt::VtCore) {
+    assert!(
+        wrapped(c.term(), 2),
+        "the wrapped row moved up and kept its flag"
+    );
+    assert!(
+        !wrapped(c.term(), 3),
+        "the fresh bottom row must not be flagged"
+    );
+    assert_eq!(screen(c.term())[3], "\u{4e16}");
+}
+
+#[test]
+fn region_tracking_follows_a_reset() {
+    let mut c = core(4, 4, 100, fixed());
+    c.feed(b"\x1b[1;2r\x1bc");
+    c.feed(FLAGGED_BOTTOM_4X4.as_bytes());
+    assert_scrolled_cleanly(&c);
+}
+
+#[test]
+fn region_tracking_follows_a_resize() {
+    let mut c = core(3, 4, 100, fixed());
+    c.feed(b"\x1b[1;2r");
+    c.resize(4, 4);
+    c.feed(FLAGGED_BOTTOM_4X4.as_bytes());
+    assert_scrolled_cleanly(&c);
+    // A resize to the same size leaves the engine's region alone; so must the wrapper.
+    let mut d = core(4, 4, 100, fixed());
+    d.feed(b"\x1b[1;2r");
+    d.resize(4, 4);
+    d.feed(b"\x1b[3;1H\x1b[4;1Habcdefg\x1b[4;4Hz\x1b[4hy");
+    let e = run(
+        4,
+        4,
+        raw(),
+        "\x1b[1;2r\x1b[3;1H\x1b[4;1Habcdefg\x1b[4;4Hz\x1b[4hy",
+    );
+    assert_eq!(screen(d.term()), screen(e.term()));
 }

@@ -10,7 +10,7 @@ use alacritty_terminal::term::{Config, Term};
 use alacritty_terminal::vte::ansi::Processor;
 
 use crate::sync::FlagSync;
-use crate::wrapper::Guard;
+use crate::wrapper::{Guard, Shadow};
 
 /// Fewest columns the engine is ever given. One column made `Term::resize`
 /// allocate without bound under fuzzing (bake-off REPORT, fuzz section).
@@ -128,6 +128,7 @@ pub struct VtCore {
     processor: Processor<FlagSync>,
     listener: Listener,
     switches: Switches,
+    shadow: Shadow,
     fed: u64,
 }
 
@@ -154,6 +155,7 @@ impl VtCore {
             processor: Processor::new(),
             listener,
             switches,
+            shadow: Shadow::new(size.rows),
             fed: 0,
         }
     }
@@ -162,17 +164,23 @@ impl VtCore {
     /// its ESU or `stop_sync`, so they count in [`fed`](Self::fed) but not in
     /// [`applied`](Self::applied).
     pub fn feed(&mut self, bytes: &[u8]) {
-        let mut guard = Guard::new(&mut self.term, self.switches);
+        let mut guard = Guard::new(&mut self.term, self.switches, &mut self.shadow);
         self.processor.advance(&mut guard, bytes);
         self.fed += bytes.len() as u64;
     }
 
     /// Resize, clamped to at least [`MIN_ROWS`] x [`MIN_COLUMNS`].
     pub fn resize(&mut self, rows: usize, cols: usize) {
-        self.term.resize(Size {
+        let size = Size {
             rows: rows.max(MIN_ROWS),
             cols: cols.max(MIN_COLUMNS),
-        });
+        };
+        let unchanged = size.rows == self.term.screen_lines() && size.cols == self.term.columns();
+        self.term.resize(size);
+        if !unchanged {
+            // The engine puts the scrolling region back to the whole screen on a real resize.
+            self.shadow.reset(self.term.screen_lines());
+        }
     }
 
     /// Bytes handed to [`feed`](Self::feed) so far.
@@ -196,7 +204,7 @@ impl VtCore {
         if self.sync_deadline().is_none() {
             return;
         }
-        let mut guard = Guard::new(&mut self.term, self.switches);
+        let mut guard = Guard::new(&mut self.term, self.switches, &mut self.shadow);
         self.processor.stop_sync(&mut guard);
     }
 

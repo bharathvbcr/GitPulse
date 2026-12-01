@@ -169,14 +169,20 @@ fn forward_macro_delegates_by_name() {
 }
 
 #[test]
-fn every_switch_has_a_hand_written_method() {
+fn hand_written_methods_are_exactly_the_known_set() {
     let (manual, _) = wrapper_methods();
-    let expected: BTreeSet<String> = ["input", "clear_screen", "terminal_attribute"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let expected: BTreeSet<String> = [
+        "input",
+        "clear_screen",
+        "terminal_attribute",
+        "set_scrolling_region",
+        "reset_state",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     assert_eq!(
         manual, expected,
-        "a new hand-written method needs its own test and switch"
+        "a new hand-written method needs its own test (and a switch if it changes behaviour)"
     );
 }

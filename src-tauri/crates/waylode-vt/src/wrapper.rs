@@ -18,15 +18,49 @@ use alacritty_terminal::vte::ansi::{
 
 use crate::core::Switches;
 
+/// The one piece of engine state the wrapper needs and the engine keeps
+/// private: where the scrolling region ends. It decides whether a wrap at the
+/// cursor row scrolls, moves down, or has nowhere to go. Mirrors the engine's
+/// handling of DECSTBM, reset and resize.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shadow {
+    region_end: usize,
+}
+
+impl Shadow {
+    pub fn new(screen_lines: usize) -> Self {
+        Self {
+            region_end: screen_lines,
+        }
+    }
+
+    /// Region back to the whole screen (reset, or a resize that changed the size).
+    pub fn reset(&mut self, screen_lines: usize) {
+        self.region_end = screen_lines;
+    }
+
+    fn set_region(&mut self, top: usize, bottom: Option<usize>, screen_lines: usize) {
+        let bottom = bottom.unwrap_or(screen_lines);
+        if top < bottom {
+            self.region_end = bottom.min(screen_lines);
+        }
+    }
+}
+
 /// Borrows the engine for one parse call and forwards the parser's actions to it.
 pub struct Guard<'a, L: EventListener> {
     term: &'a mut Term<L>,
     switches: Switches,
+    shadow: &'a mut Shadow,
 }
 
 impl<'a, L: EventListener> Guard<'a, L> {
-    pub fn new(term: &'a mut Term<L>, switches: Switches) -> Self {
-        Self { term, switches }
+    pub fn new(term: &'a mut Term<L>, switches: Switches, shadow: &'a mut Shadow) -> Self {
+        Self {
+            term,
+            switches,
+            shadow,
+        }
     }
 
     pub fn term(&self) -> &Term<L> {
@@ -103,14 +137,22 @@ macro_rules! forward {
 }
 
 impl<L: EventListener> Handler for Guard<'_, L> {
-    /// Writing into the last cell of a soft-wrapped row (a cursor-addressed
+    /// Writing into a soft-wrapped row's last cell (a cursor-addressed
     /// overwrite, a wide glyph's spacer, or an INSERT-mode shift) replaces the
-    /// cell's flags and drops WRAPLINE. Put it back on the row's last cell
-    /// unless this call wrapped, in which case the engine set it itself.
+    /// cell's flags and drops WRAPLINE. Put it back, on whichever row it was
+    /// lost from:
+    ///
+    /// * no wrap: the cursor row;
+    /// * the wrap moved down a row: the row below, whose flag an INSERT-mode
+    ///   shift can rotate away after the move;
+    /// * the wrap had nowhere to go (cursor on the last screen row, below the
+    ///   scrolling region): the same row, if it was flagged before;
+    /// * the wrap scrolled: nothing, the row the write lands on is fresh.
     fn input(&mut self, c: char) {
         if !self.switches.keep_wrap_flag {
             return Handler::input(&mut *self.term, c);
         }
+        let screen_lines = self.term.screen_lines();
         let cursor = &self.term.grid().cursor;
         let (line, column, needs_wrap) = (
             cursor.point.line,
@@ -124,7 +166,7 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             needs_wrap,
             history: self.term.history_size(),
             own_flag: self.last_cell_flag(line),
-            below_flag: (below.0 as usize) < self.term.screen_lines() && self.last_cell_flag(below),
+            below_flag: (below.0 as usize) < screen_lines && self.last_cell_flag(below),
         };
         if !before.own_flag && !before.below_flag {
             return Handler::input(&mut *self.term, c);
@@ -134,10 +176,16 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             if before.own_flag {
                 self.set_last_cell_flag(line);
             }
-        } else if before.below_flag && self.term.grid().cursor.point.line == below {
-            // The wrap landed on the row below without scrolling, and an
-            // INSERT-mode shift there can rotate its flagged last cell away.
-            self.set_last_cell_flag(below);
+            return;
+        }
+        let now = self.term.grid().cursor.point.line;
+        if now == below {
+            if before.below_flag {
+                self.set_last_cell_flag(below);
+            }
+        } else if now == line && below.0 as usize != self.shadow.region_end && before.own_flag {
+            // Nowhere to move to: the write lands on the row that was flagged.
+            self.set_last_cell_flag(line);
         }
     }
 
@@ -153,6 +201,17 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             return;
         }
         Handler::clear_screen(&mut *self.term, mode)
+    }
+
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        self.shadow
+            .set_region(top, bottom, self.term.screen_lines());
+        Handler::set_scrolling_region(&mut *self.term, top, bottom)
+    }
+
+    fn reset_state(&mut self) {
+        self.shadow.reset(self.term.screen_lines());
+        Handler::reset_state(&mut *self.term)
     }
 
     /// SGR 21 is double underline in ECMA-48 and xterm; the engine cancels bold.
@@ -201,7 +260,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn clear_line(&mut self, mode: LineClearMode);
         fn clear_tabs(&mut self, mode: TabulationClearMode);
         fn set_tabs(&mut self, interval: u16);
-        fn reset_state(&mut self);
         fn reverse_index(&mut self);
         fn set_mode(&mut self, mode: Mode);
         fn unset_mode(&mut self, mode: Mode);
@@ -209,7 +267,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn set_private_mode(&mut self, mode: PrivateMode);
         fn unset_private_mode(&mut self, mode: PrivateMode);
         fn report_private_mode(&mut self, mode: PrivateMode);
-        fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>);
         fn set_keypad_application_mode(&mut self);
         fn unset_keypad_application_mode(&mut self);
         fn set_active_charset(&mut self, arg0: CharsetIndex);
@@ -238,11 +295,14 @@ impl<L: EventListener> Handler for Guard<'_, L> {
 
 #[cfg(test)]
 mod tests {
-    //! Property check of the wrap-flag fix against an oracle that needs no
-    //! knowledge of glyph widths: after every input call, a row's flag must be
-    //! what it was before OR what the raw engine newly set. Random walks on
-    //! 2 to 5 columns with wide, narrow and zero-width glyphs, INSERT mode,
-    //! autowrap on and off, cursor addressing and reverse index.
+    //! Property check of the wrap-flag fix against an oracle that does not use
+    //! the code under test's detection: after every input call a row's flag must
+    //! be what it was before OR what the raw engine newly set, once both are
+    //! carried through the scroll the call caused. The oracle knows the seven
+    //! glyph widths and tracks the scrolling region itself (production code has
+    //! neither). Random walks on 2 to 5 columns and 2 to 4 rows, with scrollback
+    //! of 0, 3 (reaches its cap) and 10 000, scrolling regions, cursor addressing
+    //! (including below the region), INSERT mode and autowrap on and off.
 
     use alacritty_terminal::event::VoidListener;
     use alacritty_terminal::term::cell::Cell;
@@ -267,8 +327,7 @@ mod tests {
         }
     }
 
-    /// Flag of every row, oldest history row first. A scroll grows history by
-    /// one and moves the screen up, so a row keeps its index from the top.
+    /// Flag of every row, oldest history row first.
     fn flags(term: &Term<VoidListener>) -> Vec<bool> {
         let top = -(term.history_size() as i32);
         (top..term.screen_lines() as i32)
@@ -304,75 +363,175 @@ mod tests {
         }
     }
 
-    const GLYPHS: [char; 7] = ['a', 'b', '\u{4e16}', '\u{754c}', '\u{301}', 'e', '\u{3042}'];
+    const GLYPHS: [(char, usize); 7] = [
+        ('a', 1),
+        ('b', 1),
+        ('\u{4e16}', 2),
+        ('\u{754c}', 2),
+        ('\u{301}', 0),
+        ('e', 1),
+        ('\u{3042}', 2),
+    ];
 
-    /// Apply one handler call to the raw engine and to the wrapped engine.
-    fn both(
-        raw: &mut Term<VoidListener>,
-        fixed: &mut Term<VoidListener>,
-        f: impl Fn(&mut dyn Handler),
-    ) {
-        f(raw);
-        f(&mut Guard::new(fixed, Switches::default()));
+    /// Both engines plus the oracle's own view of the region and the history cap.
+    struct Pair {
+        raw: Term<VoidListener>,
+        fixed: Term<VoidListener>,
+        shadow: Shadow,
+        rows: usize,
+        cols: usize,
+        cap: usize,
+        region: (usize, usize),
+        insert: bool,
+        autowrap: bool,
+    }
+
+    impl Pair {
+        fn new(rows: usize, cols: usize, cap: usize) -> Self {
+            let cfg = || Config {
+                scrolling_history: cap,
+                ..Config::default()
+            };
+            Self {
+                raw: Term::new(cfg(), &Dim(rows, cols), VoidListener),
+                fixed: Term::new(cfg(), &Dim(rows, cols), VoidListener),
+                shadow: Shadow::new(rows),
+                rows,
+                cols,
+                cap,
+                region: (0, rows),
+                insert: false,
+                autowrap: true,
+            }
+        }
+
+        fn both(&mut self, f: impl Fn(&mut dyn Handler)) {
+            f(&mut self.raw);
+            f(&mut Guard::new(
+                &mut self.fixed,
+                Switches::default(),
+                &mut self.shadow,
+            ));
+        }
+
+        /// Carry a flag vector (history then screen) through one scroll-up of the region.
+        fn scrolled(&self, v: &[bool], history: usize) -> Vec<bool> {
+            let (top, end) = self.region;
+            let mut out = v.to_vec();
+            if top == 0 && self.cap > 0 {
+                out.insert(history + end, false);
+                if history + 1 > self.cap {
+                    out.remove(0);
+                }
+            } else {
+                out.remove(history + top);
+                out.insert(history + end - 1, false);
+            }
+            out
+        }
+
+        fn input(&mut self, c: char, width: usize, seed: u64) {
+            let history = self.raw.history_size();
+            assert_eq!(history, self.fixed.history_size(), "seed {seed}");
+            let (raw_pre, fixed_pre) = (flags(&self.raw), flags(&self.fixed));
+            let cur = &self.raw.grid().cursor;
+            let (line, col, pending) = (
+                cur.point.line.0 as usize,
+                cur.point.column.0,
+                cur.input_needs_wrap,
+            );
+            let wraps =
+                self.autowrap && width > 0 && (pending || (width == 2 && col + 1 == self.cols));
+            let scrolls = wraps && line + 1 == self.region.1;
+            let (raw_base, fixed_base) = if scrolls {
+                (
+                    self.scrolled(&raw_pre, history),
+                    self.scrolled(&fixed_pre, history),
+                )
+            } else {
+                (raw_pre, fixed_pre)
+            };
+            self.both(|h| h.input(c));
+            let (raw_post, fixed_post) = (flags(&self.raw), flags(&self.fixed));
+            assert_eq!(
+                raw_post.len(),
+                raw_base.len(),
+                "seed {seed}: oracle lost track of history"
+            );
+            let expect: Vec<bool> = (0..raw_post.len())
+                .map(|i| fixed_base[i] || (raw_post[i] && !raw_base[i]))
+                .collect();
+            assert_eq!(
+                fixed_post, expect,
+                "seed {seed} {}x{} cap {} region {:?} glyph {c:?} at ({line},{col}) pending {pending} insert {} autowrap {}",
+                self.rows, self.cols, self.cap, self.region, self.insert, self.autowrap
+            );
+            assert_eq!(
+                masked_cells(&self.raw),
+                masked_cells(&self.fixed),
+                "seed {seed}: cells diverged"
+            );
+        }
+    }
+
+    fn walk(seed: u64, steps: usize) -> u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let (cols, rows) = (2 + rng.below(4), 2 + rng.below(3));
+        let cap = [0, 3, 10_000][rng.below(3)];
+        let mut p = Pair::new(rows, cols, cap);
+        let wrap = PrivateMode::Named(NamedPrivateMode::LineWrap);
+        let insert = Mode::Named(NamedMode::Insert);
+        let mut checked = 0;
+        for _ in 0..steps {
+            match rng.below(14) {
+                0 => {
+                    let (l, c) = (rng.below(rows) as i32, rng.below(cols));
+                    p.both(|h| h.goto(l, c));
+                }
+                1 => {
+                    p.insert = true;
+                    p.both(|h| h.set_mode(insert));
+                }
+                2 => {
+                    p.insert = false;
+                    p.both(|h| h.unset_mode(insert));
+                }
+                3 => {
+                    p.autowrap = false;
+                    p.both(|h| h.unset_private_mode(wrap));
+                }
+                4 => {
+                    p.autowrap = true;
+                    p.both(|h| h.set_private_mode(wrap));
+                }
+                5 => p.both(|h| h.reverse_index()),
+                6 => p.both(|h| h.carriage_return()),
+                7 => {
+                    let top = 1 + rng.below(rows);
+                    let bottom = if rng.below(4) == 0 {
+                        None
+                    } else {
+                        Some(1 + rng.below(rows))
+                    };
+                    let end = bottom.unwrap_or(rows);
+                    if top < end {
+                        p.region = (top - 1, end);
+                    }
+                    p.both(|h| h.set_scrolling_region(top, bottom));
+                }
+                _ => {
+                    let (c, w) = GLYPHS[rng.below(GLYPHS.len())];
+                    p.input(c, w, seed);
+                    checked += 1;
+                }
+            }
+        }
+        checked
     }
 
     #[test]
     fn wrap_flag_is_kept_unless_the_engine_set_it_itself() {
-        let mut checked = 0u64;
-        for seed in 1..=1500u64 {
-            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-            let cols = 2 + rng.below(4);
-            let rows = 2 + rng.below(3);
-            let cfg = || Config {
-                scrolling_history: 10_000,
-                ..Config::default()
-            };
-            let mut raw = Term::new(cfg(), &Dim(rows, cols), VoidListener);
-            let mut fixed = Term::new(cfg(), &Dim(rows, cols), VoidListener);
-            let wrap = PrivateMode::Named(NamedPrivateMode::LineWrap);
-            let insert = Mode::Named(NamedMode::Insert);
-            for _ in 0..400 {
-                match rng.below(12) {
-                    0 => {
-                        let (l, c) = (rng.below(rows) as i32, rng.below(cols));
-                        both(&mut raw, &mut fixed, |h| h.goto(l, c));
-                    }
-                    1 => both(&mut raw, &mut fixed, |h| h.set_mode(insert)),
-                    2 => both(&mut raw, &mut fixed, |h| h.unset_mode(insert)),
-                    3 => both(&mut raw, &mut fixed, |h| h.unset_private_mode(wrap)),
-                    4 => both(&mut raw, &mut fixed, |h| h.set_private_mode(wrap)),
-                    5 => both(&mut raw, &mut fixed, |h| h.reverse_index()),
-                    6 => both(&mut raw, &mut fixed, |h| h.carriage_return()),
-                    _ => {
-                        let c = GLYPHS[rng.below(GLYPHS.len())];
-                        let (raw_pre, fixed_pre) = (flags(&raw), flags(&fixed));
-                        let cur = (
-                            fixed.grid().cursor.point,
-                            fixed.grid().cursor.input_needs_wrap,
-                            fixed.mode().contains(TermMode::LINE_WRAP),
-                            fixed.mode().contains(TermMode::INSERT),
-                        );
-                        both(&mut raw, &mut fixed, |h| h.input(c));
-                        let (raw_post, fixed_post) = (flags(&raw), flags(&fixed));
-                        let expect: Vec<bool> = (0..raw_post.len())
-                            .map(|i| {
-                                let kept = fixed_pre.get(i).copied().unwrap_or(false);
-                                let raw_set =
-                                    raw_post[i] && !raw_pre.get(i).copied().unwrap_or(false);
-                                kept || raw_set
-                            })
-                            .collect();
-                        assert_eq!(fixed_post, expect, "seed {seed} cols {cols} rows {rows} glyph {c:?} raw_pre {raw_pre:?} raw_post {raw_post:?} fixed_pre {fixed_pre:?} cursor {cur:?}");
-                        assert_eq!(
-                            masked_cells(&raw),
-                            masked_cells(&fixed),
-                            "seed {seed}: cells diverged"
-                        );
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert!(checked > 100_000, "only {checked} inputs checked");
+        let checked: u64 = (1..=2500u64).map(|seed| walk(seed, 400)).sum();
+        assert!(checked > 200_000, "only {checked} inputs checked");
     }
 }

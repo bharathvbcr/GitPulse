@@ -3,6 +3,11 @@
 //! and the wrapper's WRAPLINE set must contain the raw engine's. With every
 //! correction off the two must be identical, WRAPLINE included. No resizes:
 //! reflow reads WRAPLINE, so cells would legitimately diverge after one.
+//! Resize is not the only reader: `Cell::is_empty` counts WRAPLINE as content,
+//! and the raw engine's primary-screen ED 2 (`clear_viewport`) scrolls by the
+//! number of non-empty rows, so a stream with ED 2 could in principle diverge
+//! in cells through the flag. The streams include ED 2 and stay equal; a
+//! divergence there would be a finding to report, not to mask.
 //!
 //! Set WAYLODE_VT_CORPUS to a directory of real transcripts to run the same
 //! comparison over them (they are private and never committed); without it

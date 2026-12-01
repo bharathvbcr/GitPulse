@@ -150,3 +150,86 @@ fn sgr21_does_not_disturb_neighbouring_attributes() {
     let gc = cell(g.term(), 0, 0);
     assert!(gc.flags.contains(Flags::BOLD | Flags::DOUBLE_UNDERLINE));
 }
+
+/// The five ED 2 probes and three SGR 21 probes of the bake-off REPORT, check 2
+/// (xt/misc.mjs: name, columns, rows, bytes), run unchanged. xterm.js and
+/// ghostty keep nothing of the screen in scrollback on ED 2; the raw engine does.
+const ED2_PROBES: [(&str, usize, &str); 5] = [
+    (
+        "ed2-empty-screen-styled",
+        3,
+        "\x1b[3;48;5;99m\x1b[2J\x1b[0mz",
+    ),
+    ("ed2-empty-screen-plain", 3, "\x1b[2Jz"),
+    ("ed2-after-two-lines", 4, "line1\r\nline2\r\n\x1b[2Jx"),
+    (
+        "ed2-after-full-screen-scrolled",
+        4,
+        "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n\x1b[2Jx",
+    ),
+    ("ed2-home-then-ed2", 4, "a\r\nb\x1b[H\x1b[2Jx"),
+];
+
+#[test]
+fn report_ed2_probes() {
+    for (name, rows, script) in ED2_PROBES {
+        let mut raw = core(rows, 20, 100, ed2_off());
+        raw.feed(script.as_bytes());
+        let mut fixed = core(rows, 20, 100, Switches::default());
+        fixed.feed(script.as_bytes());
+        let before_ed2 = {
+            let cut = script.rfind("\x1b[2J").expect("probe has ED 2");
+            let mut c = core(rows, 20, 100, Switches::default());
+            c.feed(&script.as_bytes()[..cut]);
+            c.term().history_size()
+        };
+        assert_eq!(
+            fixed.term().history_size(),
+            before_ed2,
+            "{name}: ED 2 must add nothing to scrollback"
+        );
+        assert!(
+            raw.term().history_size() > before_ed2,
+            "{name}: the raw engine pushes rows (the reason for the intercept): {} vs {before_ed2}",
+            raw.term().history_size()
+        );
+        assert_eq!(
+            screen(fixed.term()),
+            screen(raw.term()),
+            "{name}: visible screen is identical"
+        );
+        assert_eq!(
+            fixed.term().grid().cursor.point,
+            raw.term().grid().cursor.point,
+            "{name}: cursor"
+        );
+    }
+}
+
+#[test]
+fn report_sgr21_probes() {
+    let f = |bytes: &str| with(Switches::default(), 3, bytes);
+    let dbl = |c: &VtCore, col: usize| {
+        cell(c.term(), 0, col)
+            .flags
+            .contains(Flags::DOUBLE_UNDERLINE)
+    };
+    let single = |c: &VtCore, col: usize| cell(c.term(), 0, col).flags.contains(Flags::UNDERLINE);
+    // sgr21-then-text: x is double underlined, y (after SGR 24) is not.
+    let a = f("\x1b[21mx\x1b[24my");
+    assert!(dbl(&a, 0) && !dbl(&a, 1));
+    // sgr4-then-sgr21-then-24: single, then double (replacing it), then none.
+    let b = f("\x1b[4ma\x1b[21mb\x1b[24mc");
+    assert!(single(&b, 0) && !dbl(&b, 0));
+    assert!(dbl(&b, 1) && !single(&b, 1));
+    assert!(!dbl(&b, 2) && !single(&b, 2));
+    // sgr21-then-22: bold and double underline, then 22 cancels bold only.
+    let c = f("\x1b[1m\x1b[21ma\x1b[22mb");
+    assert!(cell(c.term(), 0, 0).flags.contains(Flags::BOLD) && dbl(&c, 0));
+    assert!(!cell(c.term(), 0, 1).flags.contains(Flags::BOLD) && dbl(&c, 1));
+    // And the raw engine fails each of them, which is why the intercept exists.
+    let raw = with(sgr21_off(), 3, "\x1b[21mx");
+    assert!(!cell(raw.term(), 0, 0)
+        .flags
+        .contains(Flags::DOUBLE_UNDERLINE));
+}
