@@ -40,7 +40,7 @@ describe("forwarding to the app log", () => {
       await vi.advanceTimersByTimeAsync(FORWARD_FLUSH_MS + 1);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send).toHaveBeenCalledWith([
-        { level: "info", source: RESIZE_LOG_SOURCE, message: "term resize s9 cause=font - -> 100x30 renderer=webgl", at_ms: 42 },
+        { level: "info", source: RESIZE_LOG_SOURCE, message: expect.stringMatching(/^term@\d+ resize s9 cause=font - -> 100x30 renderer=webgl$/), at_ms: 42 },
       ]);
       stop();
       terminalResizeLog.resize({ sessionId: "s10", cause: "font", from: null, to: { cols: 100, rows: 30 }, renderer: "webgl" });

@@ -14,13 +14,20 @@
   import Checkbox from "../Checkbox.svelte";
   import SettingSegment from "../SettingSegment.svelte";
 
+  /**
+   * Which card to draw. Settings stamps each card as its own catalog row, so a
+   * search lands on the card it matched and each card gets its own pill; the
+   * three share one lazily loaded chunk.
+   */
+  let { part }: { part: "dock" | "type" | "input" } = $props();
+
   const DOCK_POSITIONS: readonly { value: TerminalDockPosition; label: string; title: string }[] = [
     { value: "bottom", label: "Bottom", title: "Dock beneath the active workspace pane" },
     { value: "right", label: "Right", title: "Dock beside the active workspace pane" },
   ];
 </script>
 
-<div class="flex flex-col gap-4">
+{#if part === "dock"}
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Dock &amp; Default Launcher</h3>
     <div class="flex items-center justify-between gap-4">
@@ -51,7 +58,7 @@
       </select>
     </div>
   </section>
-
+{:else if part === "type"}
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Typography &amp; Buffer</h3>
     <div class="flex items-center justify-between gap-4">
@@ -98,7 +105,7 @@
       />
     </div>
   </section>
-
+{:else}
   <section class="gp-card p-4 flex flex-col gap-2">
     <h3 class="gp-label">Input &amp; Rendering</h3>
     <Checkbox
@@ -127,4 +134,4 @@
       onchange={(next) => interfaceStore.setTerminalScreenReader(next)}
     />
   </section>
-</div>
+{/if}

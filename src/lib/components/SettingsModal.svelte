@@ -79,6 +79,12 @@
     SECTION_RESET_FIELDS,
     isSectionModified,
   } from "../ui/settingsCatalog";
+  import {
+    groupTooltip,
+    sectionTooltip,
+    visibleGroups,
+    type VisibleGroup,
+  } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
   import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
   import {
@@ -311,6 +317,17 @@
    */
   const any = (ids: readonly string[]): boolean => ids.some(shown);
 
+  /**
+   * What each page holds, by group, after the filter and host support: the
+   * pills across the top of a page and the lines of its rail tooltip. A long
+   * page told the reader what was on it only by being scrolled through.
+   */
+  const groupsBySection = $derived(
+    new Map(SETTINGS_SECTIONS.map((entry) => [entry.id, visibleGroups(entry.id, shown)])),
+  );
+  /** The open page's groups, for the pill bar; none while nothing matches. */
+  const activeGroups = $derived(noMatches ? [] : (groupsBySection.get(activeSection) ?? []));
+
   // A filter that leaves the open panel behind would show an empty pane and
   // read as "no results" while results sit one category away.
   $effect(() => {
@@ -363,6 +380,22 @@
     }
   }
 
+  /**
+   * Brings a card to the top of the panel, holds it there while the panel
+   * settles, moves focus onto it and flashes it. The one path for every jump
+   * inside Settings: Manvi deep links and the page's group pills.
+   */
+  function revealCard(card: HTMLElement) {
+    card.scrollIntoView({ block: "start" });
+    keepAligned(card);
+    // Keyboard users land where the scroll did.
+    card.focus({ preventScroll: true });
+    clearFlash();
+    card.classList.add("gp-focus-flash");
+    flashed = card;
+    flashTimer = window.setTimeout(clearFlash, 1600);
+  }
+
   async function revealManviFocus(id: ManviFocusId) {
     const destination = MANVI_FOCUS_TARGETS[id].destination;
     if (destination.kind !== "settings") return;
@@ -370,17 +403,110 @@
     query = "";
     activeSection = destination.section;
     await tick();
+    // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
-    if (!card) return;
-    card.scrollIntoView({ block: "start" });
-    keepAligned(card);
-    // The card carries tabindex="-1": keyboard users land where the scroll did.
-    card.focus({ preventScroll: true });
-    clearFlash();
-    card.classList.add("gp-focus-flash");
-    flashed = card;
-    flashTimer = window.setTimeout(clearFlash, 1600);
+    if (card) revealCard(card);
   }
+
+  /**
+   * The card holding a group's first visible setting: what its pill jumps to,
+   * and what the scroll position is measured against.
+   *
+   * The card rather than the row, so the group's heading is in view too. The
+   * row is looked up by its dataset rather than by an attribute selector, and
+   * the card search stops at the panel: the dialog itself is a `gp-card`.
+   */
+  function groupTarget(section: SettingsSectionId, group: VisibleGroup): HTMLElement | null {
+    const panelEl = document.getElementById(`settings-panel-${section}`);
+    const first = group.settings[0]?.id;
+    if (!panelEl || !first) return null;
+    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+      (el) => el.dataset.setting === first,
+    );
+    if (!row) return null;
+    const card = row.closest<HTMLElement>(".gp-card");
+    return card && card !== panelEl && panelEl.contains(card) ? card : row;
+  }
+
+  /** A group pill: bring its card to the top, and mark the pill current. */
+  function jumpToGroup(section: SettingsSectionId, group: VisibleGroup) {
+    const target = groupTarget(section, group);
+    if (!target) return;
+    // A programmatic focus target only, never a tab stop.
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    // The reader picked this group: it stays current until they scroll by
+    // hand, even where the page cannot scroll it all the way to the top.
+    currentGroup = group.label;
+    spyHeld = true;
+    revealCard(target);
+  }
+
+  // --- where the reader is -------------------------------------------------
+  let bodyEl = $state<HTMLElement>();
+  /** Label of the group under the top of the view; its pill reads as current. */
+  let currentGroup = $state<string | null>(null);
+  /** Set by a pill click, cleared by the reader's own scroll gesture. */
+  let spyHeld = false;
+  /** How far below the scroller's top edge a card may start and still be "here". */
+  const SPY_OFFSET_PX = 48;
+  const SPY_RELEASE_EVENTS = ["wheel", "touchstart", "keydown", "pointerdown"] as const;
+
+  /**
+   * Marks the last group whose card starts at or above the top of the view,
+   * or the last group of all once the page is scrolled to its end (a short
+   * final card can never reach the top).
+   */
+  function syncCurrentGroup() {
+    if (spyHeld) return;
+    const body = bodyEl;
+    const groups = activeGroups;
+    if (!body || groups.length < 2) {
+      currentGroup = null;
+      return;
+    }
+    const top = body.getBoundingClientRect().top + SPY_OFFSET_PX;
+    const atEnd = body.scrollTop > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2;
+    let next = groups[0].label;
+    for (const group of groups) {
+      const target = groupTarget(activeSection, group);
+      if (!target) continue;
+      if (atEnd || target.getBoundingClientRect().top <= top) next = group.label;
+    }
+    currentGroup = next;
+  }
+
+  $effect(() => {
+    const body = bodyEl;
+    if (!body) return;
+    let frame = 0;
+    const onScroll = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        syncCurrentGroup();
+      });
+    };
+    const release = () => {
+      spyHeld = false;
+    };
+    body.addEventListener("scroll", onScroll, { passive: true });
+    for (const event of SPY_RELEASE_EVENTS) body.addEventListener(event, release, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      body.removeEventListener("scroll", onScroll);
+      for (const event of SPY_RELEASE_EVENTS) body.removeEventListener(event, release);
+    };
+  });
+
+  // A new page, or a search that changes the page's groups, re-reads the
+  // position once the panel has rendered.
+  $effect(() => {
+    void activeSection;
+    void activeGroups;
+    if (!isOpen) return;
+    spyHeld = false;
+    void tick().then(syncCurrentGroup);
+  });
 
   $effect(() => {
     // Reading the store is what re-runs this for a request that arrives later.
@@ -866,6 +992,7 @@
               tabindex={active ? 0 : -1}
               onclick={() => (activeSection = entry.id)}
               onkeydown={onRailKeydown}
+              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
               class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
                 ? 'bg-surface text-accent font-semibold shadow-xs'
                 : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
@@ -884,7 +1011,34 @@
           {/if}
         </div>
 
-        <div class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8" data-dialog-body use:scrollEdgeFade>
+        <div class="flex min-h-0 min-w-0 flex-1 flex-col">
+        <!-- What the open page holds, outside the scroller so it stays in view
+             (a sticky bar would sit under the scroller's edge fade). The pill
+             for the group under the top of the view is marked current. One
+             group alone is the whole page, so it gets no bar. -->
+        {#if activeGroups.length > 1}
+          <nav
+            aria-label="On this page"
+            class="shrink-0 px-8 pt-4 pb-1 flex flex-wrap items-center gap-1.5"
+            data-settings-groups={activeSection}
+          >
+            {#each activeGroups as group (group.label)}
+              {@const current = currentGroup === group.label}
+              <button
+                type="button"
+                class="gp-chip cursor-pointer {current ? '' : 'text-textMuted hover:bg-surfaceHover hover:text-textPrimary'}"
+                data-kind="label"
+                data-tone={current ? "accent" : undefined}
+                aria-current={current ? "true" : undefined}
+                title={groupTooltip(group)}
+                onclick={() => jumpToGroup(activeSection, group)}
+              >
+                <span class="truncate">{group.label}</span>
+              </button>
+            {/each}
+          </nav>
+        {/if}
+        <div bind:this={bodyEl} class="min-h-0 flex-1 overflow-y-auto min-w-0 px-8 pt-6 pb-8 scroll-py-8" data-dialog-body use:scrollEdgeFade>
           {#if noMatches}
             <p class="text-textMuted text-meta" role="status">
               Nothing on this page matches <span class="text-textPrimary">“{query}”</span>.
@@ -1277,16 +1431,37 @@
                   {/if}
                 </div>
               {:else if entry.id === "terminal"}
-                <div data-setting="terminal-settings" hidden={!shown("terminal-settings")}>
-                  {#if isOpen && activeSection === "terminal"}
-                    <LazyMount load={loadTerminalSection} name="Terminal settings" />
-                  {/if}
+                <!-- One row per card, all from one lazily loaded chunk, so a
+                     search and a pill each land on the card they name. -->
+                <div class="flex flex-col gap-4">
+                  <div data-setting="terminal-dock" hidden={!shown("terminal-dock")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "dock" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-type" hidden={!shown("terminal-type")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "type" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="terminal-input" hidden={!shown("terminal-input")}>
+                    {#if isOpen && activeSection === "terminal"}
+                      <LazyMount load={loadTerminalSection} name="Terminal settings" props={{ part: "input" }} />
+                    {/if}
+                  </div>
                 </div>
               {:else if entry.id === "profiles"}
-                <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
-                  {#if isOpen && activeSection === "profiles"}
-                    <LazyMount load={loadProfilesSection} name="Profiles & sync" />
-                  {/if}
+                <div class="flex flex-col gap-4">
+                  <div data-setting="profiles-presets" hidden={!shown("profiles-presets")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "presets" }} />
+                    {/if}
+                  </div>
+                  <div data-setting="profiles-portable" hidden={!shown("profiles-portable")}>
+                    {#if isOpen && activeSection === "profiles"}
+                      <LazyMount load={loadProfilesSection} name="Profiles & sync" props={{ part: "portable" }} />
+                    {/if}
+                  </div>
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
@@ -1976,6 +2151,7 @@
               {/if}
             </div>
           {/each}
+        </div>
         </div>
       </div>
 
