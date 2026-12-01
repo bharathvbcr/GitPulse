@@ -228,6 +228,8 @@ describe("agent copy", () => {
       // both generations because an older session still lists the old ones.
       expect(packet).toContain("waylode-insights");
       expect(packet).toContain("waylode-tasks");
+      expect(packet).toContain("waylode:insights");
+      expect(packet).toContain("waylode:tasks");
       expect(packet).toContain("gitpulse:insights");
       expect(packet).toContain("gitpulse:tasks");
       expect(packet).toContain("devmap-impact");

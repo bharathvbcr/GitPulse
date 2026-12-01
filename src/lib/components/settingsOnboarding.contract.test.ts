@@ -111,10 +111,15 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
   it("the Agents plugin copy names the integrations, uses <code> not backticks, and has a pending state", () => {
     const settings = read("SettingsModal.svelte");
     expect(settings).not.toContain("native Codex plugin package");
-    // The unified plugin ships a manifest per host; the copy lists every one, so a
-    // host added or dropped there has to be added or dropped here too.
+    // The host list is hard-coded in SettingsModal.svelte, not derived from the
+    // plugin's manifests, so a host added or dropped in plugins/waylode has to be
+    // added or dropped there by hand; this pin makes that edit visible.
     expect(settings).toMatch(/Claude Code, Codex, Cursor, Antigravity, and OpenCode/);
-    expect(settings).not.toMatch(/`gitpulse-(mcp|hook)`/);
+    // Binary names are shown in <code>, never in markdown backticks (they render
+    // literally in Svelte markup). Both the current and the retired names count.
+    expect(settings).not.toMatch(/`(gitpulse|waylode)-(mcp|hook)`/);
+    expect(settings).toContain('<code class="font-mono">waylode-mcp</code>');
+    expect(settings).toContain('<code class="font-mono">waylode-hook</code>');
     expect(settings).toContain("Reading plugin info…");
   });
 

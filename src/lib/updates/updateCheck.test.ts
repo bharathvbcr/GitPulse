@@ -474,6 +474,15 @@ describe("createRecheckGate (the hourly gate on the App update timer)", () => {
     expect(due()).toBe(true);
   });
 
+  it("a clock set back restarts the period instead of stalling rechecks", () => {
+    let t = 10 * UPDATE_RECHECK_MS;
+    const due = createRecheckGate(() => t);
+    t = UPDATE_RECHECK_MS; // moved back nine hours
+    expect(due()).toBe(false);
+    t += UPDATE_RECHECK_MS;
+    expect(due()).toBe(true);
+  });
+
   it("is wired into App.svelte's update timer", async () => {
     const { readFileSync } = await import("node:fs");
     const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");

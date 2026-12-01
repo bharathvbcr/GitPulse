@@ -1365,8 +1365,8 @@
       }),
     );
 
-    // The adaptive timer stops while the window is hidden and ticks once on
-    // return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
+    // The adaptive timer stops while the window is in the background (hidden or
+    // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
     // period is kept here: a tick runs the check only once an hour has passed
     // since the last one (a failed check does not burn the 24 h throttle, so
     // without this an offline machine would retry every tick).

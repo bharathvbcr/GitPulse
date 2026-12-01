@@ -67,6 +67,9 @@ export function createRecheckGate(now: () => number, minMs: number = UPDATE_RECH
   let last = now();
   return () => {
     const t = now();
+    // A clock moved backwards is not evidence of recency: restart the period
+    // from here rather than wait out the old one (as shouldAutoCheck does).
+    if (t < last) last = t;
     if (t - last < minMs) return false;
     last = t;
     return true;
