@@ -51,12 +51,14 @@ export type LazyMenuCommands = { [K in keyof MenuCommands]: (...args: Parameters
 /**
  * What a pick was allowed against when it was made. The guard runs at the pick,
  * right after the dispatcher's own checks, and returns the test to run once the
- * chunk has arrived: false means the workspace moved on (another tab, a quit
- * asked for) during the load, so the pick is dropped with a message rather than
- * run against whatever is current by then. An eager command reads its context
+ * chunk has arrived: false means the context moved on (another tab, a quit
+ * asked for, a prompt opened for a command that starts its own) during the
+ * load, so the pick is dropped with a message rather than run against whatever
+ * is current by then. It is given the handler's name so it can hold the same
+ * rules the dispatcher applied per item. An eager command reads its context
  * at the pick; this keeps a first, lazily loaded one from reading it later.
  */
-export type MenuPickGuard = () => () => boolean;
+export type MenuPickGuard = (name: string) => () => boolean;
 
 export function createLazyMenuCommands(
   load: () => Promise<MenuModule> = () => import("./menuCommands"),
@@ -98,13 +100,13 @@ export function createLazyMenuCommands(
   };
   const allowed = (valid: (() => boolean) | undefined): boolean => {
     if (!valid || valid()) return true;
-    toastStore.error("The workspace changed while that menu command was loading. Run it again.");
+    toastStore.error("The workspace or an open prompt changed while that menu command was loading. Run it again.");
     return false;
   };
   const handlers: Record<string, (...args: never[]) => void> = {};
   for (const name of Object.keys(COMMAND_NAMES) as (keyof MenuCommands)[]) {
     handlers[name] = (...args: never[]) => {
-      const valid = guard?.();
+      const valid = guard?.(name);
       void ready().then((set) => {
         if (!set || !allowed(valid)) return;
         return (set.commands[name] as (...inner: never[]) => unknown)(...args);
@@ -112,7 +114,7 @@ export function createLazyMenuCommands(
     };
   }
   handlers.checkUpdates = () => {
-    const valid = guard?.();
+    const valid = guard?.("checkUpdates");
     void ready().then((set) => {
       if (set && allowed(valid)) return set.module.checkUpdatesFromMenu();
     });

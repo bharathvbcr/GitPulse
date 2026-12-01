@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { createRepoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { blockedWhilePrompting, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
+import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
 import { MENU_LIMITS } from "./menuContract";
 import { projectMenuAgentState } from "./menuState";
 import { parseAttention, type AttentionKind, type SessionActivity } from "../terminal/sessionActivity";
@@ -660,4 +660,15 @@ describe("blockedWhilePrompting", () => {
     "leaves %s alone",
     (id) => expect(blockedWhilePrompting(id)).toBe(false),
   );
+});
+
+describe("blockedWhilePromptingCommand", () => {
+  it("holds the commands whose menu item the dispatcher holds while a prompt is open, and no others", () => {
+    for (const name of ["createBranch", "renameBranch", "quickCommit", "stash", "stashPop", "operationContinue", "operationAbort", "operationSkip", "activateRepo"]) {
+      expect(blockedWhilePromptingCommand(name), name).toBe(true);
+    }
+    for (const name of ["fetch", "pull", "push", "copyBranch", "revealRepo", "checkUpdates", "clearRecents"]) {
+      expect(blockedWhilePromptingCommand(name), name).toBe(false);
+    }
+  });
 });

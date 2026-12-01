@@ -900,6 +900,15 @@ export function blockedWhilePrompting(eventId: string): boolean {
   return HELD_WHILE_PROMPTING.has(eventId);
 }
 
+/**
+ * `blockedWhilePrompting` for a menu command by its handler name
+ * (`createBranch` is the `create-branch` item), for a pick that waited on a
+ * lazily loaded chunk and must be held by the same rule when it lands.
+ */
+export function blockedWhilePromptingCommand(name: string): boolean {
+  return blockedWhilePrompting(name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`));
+}
+
 /** Prompts capture an identity and revalidate it after every await before invoking Git. */
 export function sameMenuContext(before: RepoState, after: RepoState): boolean {
   return before.currentPath === after.currentPath && before.generation === after.generation

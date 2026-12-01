@@ -12,9 +12,11 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 function fakeModule() {
   const fetchCmd = vi.fn();
   const activateRepo = vi.fn();
+  const pushCmd = vi.fn();
+  const createBranchCmd = vi.fn();
   const checkUpdatesFromMenu = vi.fn(async () => undefined);
-  const createMenuCommands = vi.fn(() => ({ fetch: fetchCmd, activateRepo }));
-  return { fetchCmd, activateRepo, checkUpdatesFromMenu, createMenuCommands };
+  const createMenuCommands = vi.fn(() => ({ fetch: fetchCmd, activateRepo, push: pushCmd, createBranch: createBranchCmd }));
+  return { fetchCmd, activateRepo, pushCmd, createBranchCmd, checkUpdatesFromMenu, createMenuCommands };
 }
 
 beforeEach(() => {
@@ -109,9 +111,52 @@ describe("createLazyMenuCommands", () => {
     release();
     await flush();
     expect(mod.createMenuCommands).toHaveBeenCalledTimes(1);
+    // The command that was picked is the one that must not run.
+    expect(mod.pushCmd).not.toHaveBeenCalled();
     expect(mod.fetchCmd).not.toHaveBeenCalled();
     expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError.mock.calls[0][0]).toContain("workspace changed");
+    expect(toastError.mock.calls[0][0]).toContain("changed while that menu command was loading");
+  });
+
+  it("drops a dropped update check too, instead of running it against the new context", async () => {
+    const mod = fakeModule();
+    createLazyMenuCommands(async () => mod as never, () => () => false).checkUpdates();
+    await flush();
+    expect(mod.checkUpdatesFromMenu).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  it("hands the guard the name of the command that was picked", async () => {
+    const mod = fakeModule();
+    const guard = vi.fn((_name: string) => () => true);
+    const commands = createLazyMenuCommands(async () => mod as never, guard);
+    commands.createBranch();
+    commands.fetch();
+    await flush();
+    expect(guard.mock.calls.map((call) => call[0])).toEqual(["createBranch", "fetch"]);
+  });
+
+  it("drops a command that starts a prompt when a prompt opened while its chunk was loading", async () => {
+    const mod = fakeModule();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let promptOpen = false;
+    const startsPrompt = (name: string) => name === "createBranch";
+    const commands = createLazyMenuCommands(
+      async () => {
+        await gate;
+        return mod as never;
+      },
+      (name) => () => !(promptOpen && startsPrompt(name)),
+    );
+    commands.createBranch();
+    commands.fetch();
+    promptOpen = true;
+    release();
+    await flush();
+    expect(mod.createBranchCmd).not.toHaveBeenCalled();
+    expect(mod.fetchCmd).toHaveBeenCalledTimes(1);
+    expect(toastError).toHaveBeenCalledTimes(1);
   });
 
   it("runs a pick whose context is unchanged when the chunk lands", async () => {
