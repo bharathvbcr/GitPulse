@@ -163,7 +163,7 @@
       check("reopen resumes", () => text().includes("Turn an idea into a task"));
 
       await next();
-      check("agents-setup step", () => text().includes("Connect agents and tools") && text().includes("waylode-mcp (77 tools)"));
+      check("agents-setup step", () => text().includes("Connect agents and tools") && text().includes("waylode-mcp (85 tools)"));
       await click("Open Agent Settings");
       check("Open Agent Settings callback fires", () => agentSettings === 1 && get(workspace).settings);
       await click("Close Settings");
