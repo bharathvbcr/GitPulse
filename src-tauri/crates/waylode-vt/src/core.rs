@@ -1,0 +1,245 @@
+//! `VtCore`: the engine, its parser and the counters the attach cut needs.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::vte::ansi::Processor;
+
+use crate::sync::FlagSync;
+use crate::wrapper::Guard;
+
+/// Fewest columns the engine is ever given. One column made `Term::resize`
+/// allocate without bound under fuzzing (bake-off REPORT, fuzz section).
+pub const MIN_COLUMNS: usize = 2;
+/// Fewest rows the engine is ever given.
+pub const MIN_ROWS: usize = 1;
+
+/// Which of the wrapper's corrections are active. All on by default; the
+/// differential test turns them off to compare against the raw engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Switches {
+    /// Keep the continuation flag of a soft-wrapped row when its last cell is overwritten.
+    pub keep_wrap_flag: bool,
+    /// `ESC[2J` on the primary screen clears in place instead of pushing rows into scrollback.
+    pub ed2_in_place: bool,
+    /// SGR 21 selects double underline (ECMA-48, xterm) instead of cancelling bold.
+    pub sgr21_double_underline: bool,
+}
+
+impl Default for Switches {
+    fn default() -> Self {
+        Self {
+            keep_wrap_flag: true,
+            ed2_in_place: true,
+            sgr21_double_underline: true,
+        }
+    }
+}
+
+impl Switches {
+    /// Every correction off: the wrapper then behaves as the raw engine.
+    pub fn none() -> Self {
+        Self {
+            keep_wrap_flag: false,
+            ed2_in_place: false,
+            sgr21_double_underline: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ListenerState {
+    title: Mutex<Option<String>>,
+    dropped: AtomicU64,
+}
+
+/// Records the window title and drops everything that would write to, or ask
+/// something of, the PTY (DESIGN 4b, replies rule for M2-M4: the attached
+/// xterm.js is the one answerer).
+#[derive(Clone, Default)]
+pub struct Listener {
+    state: Arc<ListenerState>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl Listener {
+    /// The last title set, or `None` after a title reset.
+    pub fn title(&self) -> Option<String> {
+        lock(&self.state.title).clone()
+    }
+
+    /// How many reply-producing events (PtyWrite, colour/size/clipboard requests) were dropped.
+    pub fn dropped_requests(&self) -> u64 {
+        self.state.dropped.load(Ordering::Relaxed)
+    }
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::Title(title) => *lock(&self.state.title) = Some(title),
+            Event::ResetTitle => *lock(&self.state.title) = None,
+            Event::PtyWrite(_)
+            | Event::ColorRequest(..)
+            | Event::TextAreaSizeRequest(..)
+            | Event::ClipboardLoad(..) => {
+                self.state.dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            Event::MouseCursorDirty
+            | Event::ClipboardStore(..)
+            | Event::CursorBlinkingChange
+            | Event::Wakeup
+            | Event::Bell
+            | Event::Exit
+            | Event::ChildExit(_) => {}
+        }
+    }
+}
+
+struct Size {
+    rows: usize,
+    cols: usize,
+}
+
+impl Dimensions for Size {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+/// An engine instance: grid, parser and byte counters.
+pub struct VtCore {
+    term: Term<Listener>,
+    processor: Processor<FlagSync>,
+    listener: Listener,
+    switches: Switches,
+    fed: u64,
+}
+
+impl VtCore {
+    /// A core with every wrapper correction on.
+    pub fn new(rows: usize, cols: usize, scrollback: usize) -> Self {
+        Self::with_switches(rows, cols, scrollback, Switches::default())
+    }
+
+    /// A core with an explicit set of corrections. Rows and columns are clamped
+    /// to [`MIN_ROWS`] and [`MIN_COLUMNS`].
+    pub fn with_switches(rows: usize, cols: usize, scrollback: usize, switches: Switches) -> Self {
+        let listener = Listener::default();
+        let config = Config {
+            scrolling_history: scrollback,
+            ..Config::default()
+        };
+        let size = Size {
+            rows: rows.max(MIN_ROWS),
+            cols: cols.max(MIN_COLUMNS),
+        };
+        Self {
+            term: Term::new(config, &size, listener.clone()),
+            processor: Processor::new(),
+            listener,
+            switches,
+            fed: 0,
+        }
+    }
+
+    /// Parse `bytes`. Bytes inside an open synchronized update are held until
+    /// its ESU or `stop_sync`, so they count in [`fed`](Self::fed) but not in
+    /// [`applied`](Self::applied).
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut guard = Guard::new(&mut self.term, self.switches);
+        self.processor.advance(&mut guard, bytes);
+        self.fed += bytes.len() as u64;
+    }
+
+    /// Resize, clamped to at least [`MIN_ROWS`] x [`MIN_COLUMNS`].
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        self.term.resize(Size {
+            rows: rows.max(MIN_ROWS),
+            cols: cols.max(MIN_COLUMNS),
+        });
+    }
+
+    /// Bytes handed to [`feed`](Self::feed) so far.
+    pub fn fed(&self) -> u64 {
+        self.fed
+    }
+
+    /// Bytes reflected in the grid: `fed` minus the held synchronized-update bytes.
+    pub fn applied(&self) -> u64 {
+        self.fed - self.processor.sync_bytes_count() as u64
+    }
+
+    /// When the open synchronized update must be closed, if one is open.
+    pub fn sync_deadline(&self) -> Option<Instant> {
+        self.processor.sync_timeout().deadline()
+    }
+
+    /// Apply the held synchronized-update bytes now and close the update.
+    /// Does nothing when none is open.
+    pub fn stop_sync(&mut self) {
+        if self.sync_deadline().is_none() {
+            return;
+        }
+        let mut guard = Guard::new(&mut self.term, self.switches);
+        self.processor.stop_sync(&mut guard);
+    }
+
+    /// Close the open synchronized update if its deadline is at or before `now`.
+    /// Returns whether it did. The caller's timer supplies `now`.
+    pub fn expire_sync(&mut self, now: Instant) -> bool {
+        match self.sync_deadline() {
+            Some(deadline) if deadline <= now => {
+                self.stop_sync();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The engine, for readers.
+    pub fn term(&self) -> &Term<Listener> {
+        &self.term
+    }
+
+    /// The last window title, or `None` before one is set or after a reset.
+    pub fn title(&self) -> Option<String> {
+        self.listener.title()
+    }
+
+    /// Reply-producing requests dropped so far.
+    pub fn dropped_requests(&self) -> u64 {
+        self.listener.dropped_requests()
+    }
+
+    /// The active switches.
+    pub fn switches(&self) -> Switches {
+        self.switches
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<VtCore>();
+    }
+}
