@@ -440,15 +440,20 @@ impl HostNoiseManager {
             self.sessions.remove(&frame.from_device);
             return Err(ProtocolError::Revoked(frame.from_device.clone()));
         }
-        if let Some((_, epoch_str)) = frame.stream_id.rsplit_once(':') {
-            if let Ok(epoch) = epoch_str.parse::<u64>() {
-                if epoch != self.host_epoch {
-                    return Err(ProtocolError::BindingMismatch(format!(
-                        "host_epoch mismatch: expected {}, got {epoch}",
-                        self.host_epoch
-                    )));
-                }
-            }
+        // A stream_id that carries no parseable epoch is refused, not skipped:
+        // skipping would let a frame bypass the epoch binding by being malformed.
+        let epoch = frame
+            .stream_id
+            .rsplit_once(':')
+            .and_then(|(_, epoch)| epoch.parse::<u64>().ok())
+            .ok_or_else(|| {
+                ProtocolError::BindingMismatch("stream_id carries no host_epoch".to_string())
+            })?;
+        if epoch != self.host_epoch {
+            return Err(ProtocolError::BindingMismatch(format!(
+                "host_epoch mismatch: expected {}, got {epoch}",
+                self.host_epoch
+            )));
         }
         let session = self.sessions.get_mut(&frame.from_device).ok_or_else(|| {
             ProtocolError::Noise(format!("no Noise session for '{}'", frame.from_device))

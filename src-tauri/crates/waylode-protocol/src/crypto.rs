@@ -1003,6 +1003,14 @@ impl EpochHandshakeReplayGuard {
     /// [`ProtocolError::ReplayDetected`] before running DH; records fresh hashes
     /// with bounded FIFO eviction.
     pub fn check_and_record(&mut self, host_epoch: u64, msg1: &[u8]) -> Result<()> {
+        self.check(host_epoch, msg1)?;
+        self.record(msg1);
+        Ok(())
+    }
+
+    /// The refusal half of [`Self::check_and_record`]: fails on an epoch mismatch
+    /// or a digest already recorded, and records nothing.
+    pub fn check(&self, host_epoch: u64, msg1: &[u8]) -> Result<()> {
         if host_epoch != self.host_epoch {
             return Err(ProtocolError::InvalidInput(format!(
                 "handshake replay guard epoch mismatch: expected {}, got {host_epoch}",
@@ -1016,6 +1024,17 @@ impl EpochHandshakeReplayGuard {
                 high_water: 0,
             });
         }
+        Ok(())
+    }
+
+    /// Records `msg1` with bounded FIFO eviction. Call it only for a msg1 that
+    /// authenticated: a frame that fails the Noise read must not be recorded, or
+    /// junk frames could evict genuine digests and let a captured msg1 replay.
+    pub fn record(&mut self, msg1: &[u8]) {
+        let digest: [u8; 32] = Sha256::digest(msg1).into();
+        if self.seen.contains(&digest) {
+            return;
+        }
         if self.order.len() >= self.capacity {
             if let Some(evicted) = self.order.pop_front() {
                 self.seen.remove(&evicted);
@@ -1023,7 +1042,6 @@ impl EpochHandshakeReplayGuard {
         }
         self.seen.insert(digest);
         self.order.push_back(digest);
-        Ok(())
     }
 }
 
@@ -1292,8 +1310,10 @@ impl NoiseHandshake {
         message: &[u8],
         guard: &mut EpochHandshakeReplayGuard,
     ) -> Result<Vec<u8>> {
-        guard.check_and_record(self.host_epoch, message)?;
-        self.read_message(message)
+        guard.check(self.host_epoch, message)?;
+        let payload = self.read_message(message)?;
+        guard.record(message);
+        Ok(payload)
     }
 
     /// True once both Noise `IK` messages have been exchanged.

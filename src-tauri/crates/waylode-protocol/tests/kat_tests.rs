@@ -489,6 +489,61 @@ fn kat_device_certificate_enforces_30_day_ttl_and_revocation_list_monotonicity()
     .expect("mobile cert valid");
 }
 
+/// Junk msg1 frames fail the Noise read, so they must not be recorded: recording
+/// them would let an attacker flush a genuine digest out of the bounded FIFO and
+/// then replay the captured genuine msg1.
+#[test]
+fn kat_msg1_replay_guard_is_not_flushed_by_junk_frames() {
+    let (identity_pub, host_cert, mobile_cert) = fixture_certs();
+    let stream_id = "dev_host_01:42";
+    let host_epoch = 42u64;
+    let responder = || {
+        NoiseHandshake::new_responder(
+            &HOST_X_SECRET,
+            &mobile_cert,
+            &identity_pub,
+            RevocationPolicy::NeverIssued { min_version: 0 },
+            NOW,
+            stream_id,
+            host_epoch,
+        )
+        .expect("responder")
+    };
+    let mut initiator = NoiseHandshake::new_initiator(
+        &MOBILE_X_SECRET,
+        &host_cert,
+        &identity_pub,
+        RevocationPolicy::NeverIssued { min_version: 0 },
+        NOW,
+        stream_id,
+        host_epoch,
+    )
+    .expect("initiator");
+    let m1 = initiator.write_message(&[]).expect("m1");
+
+    let capacity = 4;
+    let mut guard = EpochHandshakeReplayGuard::new(host_epoch, capacity);
+    responder()
+        .read_message_guarded(&m1, &mut guard)
+        .expect("genuine msg1");
+
+    for i in 0..(capacity as u8 * 2) {
+        let mut junk = m1.clone();
+        junk[0] ^= 0x80;
+        let last = junk.len() - 1;
+        junk[last] ^= i.wrapping_add(1);
+        assert!(
+            responder().read_message_guarded(&junk, &mut guard).is_err(),
+            "a junk msg1 must fail"
+        );
+    }
+
+    assert!(matches!(
+        responder().read_message_guarded(&m1, &mut guard),
+        Err(ProtocolError::ReplayDetected { .. })
+    ));
+}
+
 #[test]
 fn kat_noise_ik_sliding_replay_window_accepts_in_window_reorder_and_rejects_duplicates_and_below_window(
 ) {
