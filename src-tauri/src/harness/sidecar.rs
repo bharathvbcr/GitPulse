@@ -1935,6 +1935,20 @@ fn sidecar_command(
     command
 }
 
+/// The `manvi serve` command with its credential attached: the one owner of
+/// "build it, then give it the key on a descriptor", shared by the stdio child
+/// and the hosted server so neither can carry the key another way.
+fn serve_command(
+    binary: &str,
+    dir: &Path,
+    selection: Option<&ModelSelection>,
+    claude: Option<&ClaudeCredential>,
+) -> Result<Command, HarnessError> {
+    let mut command = sidecar_command(binary, dir, selection, claude);
+    attach_claude_key(&mut command, claude)?;
+    Ok(command)
+}
+
 /// Point `manvi serve` at the profile workbench.
 ///
 /// Manvi opens the profile through whichever `dcstore` it resolves:
@@ -1972,11 +1986,13 @@ fn spawn_with_profile(
     sweep_stale_scratch_once();
     let dir = scratch_dir()?;
     let scratch = ScratchDir::new(dir.clone());
-    let mut command = sidecar_command(&binary, &dir, selection, claude.as_ref());
-    if let Err(e) = attach_claude_key(&mut command, claude.as_ref()) {
-        scratch.remove();
-        return Err(e);
-    }
+    let mut command = match serve_command(&binary, &dir, selection, claude.as_ref()) {
+        Ok(command) => command,
+        Err(e) => {
+            scratch.remove();
+            return Err(e);
+        }
+    };
     if let Some(profile) = profile {
         let store = crate::tool_install::components::verified_store_binary();
         attach_workbench(&mut command, &dir, profile, store.as_deref());
@@ -2307,9 +2323,8 @@ fn spawn_hosted(
                 };
                 let store = crate::tool_install::components::verified_store_binary();
                 let mut command =
-                    sidecar_command(&binary, &plan.paths.dir, selection, claude.as_ref());
-                attach_claude_key(&mut command, claude.as_ref())
-                    .map_err(|e| HostedFailure::Fallback(e.message()))?;
+                    serve_command(&binary, &plan.paths.dir, selection, claude.as_ref())
+                        .map_err(|e| HostedFailure::Fallback(e.message()))?;
                 attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
                 command
                     .arg("--listen")
@@ -5153,6 +5168,122 @@ done
             leaks.is_empty(),
             "descriptor 3 leaked into {leaks:?} of {started} unrelated children"
         );
+    }
+
+    /// The hosted server is started by `hosted::launch_detached` (its own
+    /// session, no `procguard`), a different spawn path from the stdio child's.
+    /// The key must still arrive on the descriptor there and be in no variable.
+    #[cfg(unix)]
+    #[test]
+    fn the_hosted_launch_delivers_the_key_on_the_descriptor_and_not_in_the_environment() {
+        use std::os::unix::fs::PermissionsExt;
+        const KEY: &str = "sk-ant-api03-hosted-fixture-0123456789";
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let binary = dir.path().join("manvi");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\n/usr/bin/env > '{out}/env'\n/bin/cat <&\"$MANVI_CREDENTIAL_FD\" > '{out}/payload'\n: > '{out}/done'\n",
+                out = out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let selection = ModelSelection::Claude {
+            model: "claude-sonnet-5-5".into(),
+        };
+        let credential = ClaudeCredential::Key(KEY.into());
+        let host = dir.path().join("h");
+        std::fs::create_dir_all(&host).unwrap();
+        let plan = hosted::HostPlan::detached(hosted::HostPaths::under(&host));
+        // The same builder `spawn_hosted` uses, handed to the real launcher.
+        let command = serve_command(
+            binary.to_str().unwrap(),
+            &plan.paths.dir,
+            Some(&selection),
+            Some(&credential),
+        )
+        .unwrap();
+        let launched = (plan.launch)(command, &plan.paths).unwrap();
+        assert!(
+            crate::test_support::wait_until(Duration::from_secs(20), || {
+                launched.exited.load(Ordering::Acquire) && out.join("done").exists()
+            }),
+            "the hosted fake did not finish"
+        );
+        let payload = std::fs::read_to_string(out.join("payload")).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&payload).unwrap(),
+            serde_json::json!({ "ANTHROPIC_API_KEY": KEY })
+        );
+        let env = std::fs::read_to_string(out.join("env")).unwrap();
+        assert!(env.lines().any(|l| l == "MANVI_CREDENTIAL_FD=3"), "{env}");
+        assert!(
+            !env.contains(KEY),
+            "the key is in the hosted server's environment"
+        );
+        assert!(
+            !env.lines().any(|l| l.starts_with("ANTHROPIC_API_KEY")),
+            "{env}"
+        );
+    }
+
+    /// Ignored by default: points the version probe and fd delivery at a REAL
+    /// `manvi` binary (`WAYLODE_TEST_REAL_MANVI=/path/to/manvi`) with a fake key.
+    /// The probe must accept it; a valid payload on the descriptor must let
+    /// `manvi version --json` start (it reads the descriptor before anything
+    /// else), and an unknown provider name must make it exit non-zero without
+    /// echoing the payload, which proves it read the descriptor we gave it.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "needs WAYLODE_TEST_REAL_MANVI=/path/to/a manvi that accepts_credential_fd"]
+    fn a_real_manvi_accepts_the_probe_and_reads_the_key_from_the_descriptor() {
+        use crate::harness::anthropic_account::Detection;
+        const KEY: &str = "sk-ant-api03-real-manvi-fixture-0123456789";
+        let binary = std::env::var("WAYLODE_TEST_REAL_MANVI").expect("WAYLODE_TEST_REAL_MANVI");
+        let dir = tempfile::TempDir::new().unwrap();
+        let mem = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
+        mem.put(
+            crate::harness::claude_key::SERVICE,
+            crate::harness::claude_key::ACCOUNT,
+            KEY,
+        );
+        let program = dir.path().join("security");
+        let credential = claude_credential_with(
+            &binary,
+            || Detection::Absent,
+            || {
+                Ok(crate::harness::claude_key::Keychain::at(
+                    program.clone(),
+                    mem.clone(),
+                ))
+            },
+        )
+        .unwrap_or_else(|e| panic!("the real manvi was refused: {}", e.message()));
+        assert_eq!(credential, ClaudeCredential::Key(KEY.into()));
+
+        let run = |payload: &str| {
+            let mut command = manvi_probe_command(&binary, &["version", "--json"]);
+            let read = crate::procguard::pipe_holding(payload.as_bytes()).unwrap();
+            crate::procguard::inherit_fd_at(&mut command, read, CREDENTIAL_FD);
+            command.env(CREDENTIAL_FD_ENV, CREDENTIAL_FD.to_string());
+            crate::engine::process::run_bounded_capped(
+                command,
+                "manvi version",
+                Duration::from_secs(20),
+                None,
+                64 * 1024,
+            )
+            .unwrap()
+        };
+        let good = run(&serde_json::json!({ CLAUDE_KEY_ENV: KEY }).to_string());
+        assert!(good.success, "{}", String::from_utf8_lossy(&good.stdout));
+        let bad = run(r#"{"NOT_A_PROVIDER_CREDENTIAL":"sk-ant-never-echoed"}"#);
+        assert!(!bad.success, "an unknown credential name must fail closed");
+        let shown = String::from_utf8_lossy(&bad.stdout);
+        assert!(!shown.contains("sk-ant-never-echoed"), "{shown}");
     }
 
     #[cfg(unix)]
