@@ -2930,6 +2930,126 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       }
 
       /**
+       * The prompt box under an agent tab (AgentComposer), in the real dock:
+       * focus stays in it, its keys and pastes never reach the PTY, and Send
+       * writes the body and then Return as a separate, later write. Runs after every
+       * section but window zoom: the box changes the Claude tab's height, which earlier
+       * sections' resize counts would otherwise see (window zoom runs in a page of its
+       * own, which shares none of them).
+       */
+      async function runComposer() {
+        const { results, check, stopped } = createChecks();
+        try {
+          const claudeTab = () => visible("[data-terminal-tab]").find((tab) => tab.querySelector('[data-launcher-icon="claude"]'));
+          if (!claudeTab()) {
+            bypassDefaults = true;
+            button("New session type").click(); await wait();
+            visible('[aria-label="Session types"] [role="option"]').find((el) => el.textContent.trim() === "Claude")?.click(); await wait();
+            button("New Claude session").click();
+            const ack = await waitFor(() => visible('[data-testid="bypass-acknowledge"]')[0], 3000);
+            ack?.click();
+            await waitFor(() => claudeTab(), 3000);
+            bypassDefaults = false;
+          }
+          (claudeTab()?.querySelector('[role="tab"]') ?? claudeTab())?.click();
+          await wait(200);
+          check("with the preference off, no agent tab shows a prompt box", () => visible('[data-testid="agent-composer"]').length === 0);
+          interfaceStore.setTerminalAgentComposer(true);
+          const box = await waitFor(() => visible('[data-testid="agent-composer"]')[0], 3000);
+          check("turning it on shows one prompt box, under the visible Claude session", () => {
+            if (!box) throw new Error("no prompt box rendered");
+            const panel = box.closest('[role="tabpanel"]') ?? box.parentElement;
+            const host = panel?.querySelector("[data-terminal-session]");
+            if (!host) throw new Error("the box is not beside a terminal session");
+            if (host.contains(box)) throw new Error("the box is inside the xterm container");
+            return visible('[data-testid="agent-composer"]').length === 1 && host.getBoundingClientRect().bottom <= box.getBoundingClientRect().top + 1;
+          });
+          const field = box.querySelector('[data-testid="agent-composer-input"]');
+          const send = box.querySelector('[data-testid="agent-composer-send"]');
+          const host = (box.closest('[role="tabpanel"]') ?? box.parentElement).querySelector("[data-terminal-session]");
+          check("the field is named for Claude, with no terminal word in its name", () => field.getAttribute("aria-label") === "Prompt for Claude");
+
+          for (const type of ["pointerdown", "mousedown"]) field.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true }));
+          field.focus();
+          field.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+          await wait(300);
+          check("clicking into the box keeps focus there (the pane does not hand it back to xterm)", () => document.activeElement === field, () => document.activeElement?.className);
+
+          const typed = (value) => { field.value = value; field.dispatchEvent(new Event("input", { bubbles: true })); };
+          const key = (init) => { const event = new KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }); field.dispatchEvent(event); return event; };
+          let from = written.length;
+          typed("draft");
+          key({ key: "a" });
+          key({ key: "Backspace" });
+          if (typeof DataTransfer === "function") {
+            const data = new DataTransfer();
+            data.setData("text/plain", "pasted words");
+            field.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data }));
+          }
+          await wait(150);
+          check("typing, erasing and pasting in the box write nothing to the session", () => written.length === from, () => JSON.stringify(written.slice(from)));
+
+          from = written.length;
+          typed("fix the flaky test");
+          await wait(50);
+          const enter = key({ key: "Enter" });
+          await waitFor(() => written.slice(from).includes("\r"), 2000, 10);
+          await wait(100);
+          const single = written.slice(from);
+          check("Return sends: the text, then Return as its own later write", () => {
+            const at = single.indexOf("\r");
+            const body = single.slice(0, at).join("");
+            if (!enter.defaultPrevented) throw new Error("Return reached something other than the box");
+            if (body !== "fix the flaky test") throw new Error(`writes ${JSON.stringify(single)}`);
+            return at > 0 && single.length === at + 1;
+          });
+          check("the box empties and keeps focus after a send", () => field.value === "" && document.activeElement === field);
+          const claudeId = lastWriteId;
+
+          from = written.length;
+          typed("line one\nline two");
+          key({ key: "Enter" });
+          await wait(250);
+          check("a block of lines is refused while the agent has no bracketed paste, and nothing is written", () =>
+            written.length === from && /bracketed-paste/.test(box.querySelector('[data-testid="agent-composer-note"]')?.textContent ?? "") && field.value === "line one\nline two",
+            () => `${JSON.stringify(written.slice(from))} | ${box.querySelector('[data-testid="agent-composer-note"]')?.textContent}`);
+
+          await output(claudeId, "\u001b[?2004h");
+          await wait(100);
+          from = written.length;
+          key({ key: "Enter", metaKey: true });
+          await waitFor(() => written.slice(from).includes("\r"), 2000, 10);
+          await wait(100);
+          const block = written.slice(from);
+          check("with bracketed paste on, the block goes as one paste, then Return", () => {
+            const at = block.indexOf("\r");
+            return at === 1 && block[0] === "\u001b[200~line one\rline two\u001b[201~" && block.length === 2;
+          }, () => JSON.stringify(block));
+
+          from = written.length;
+          typed("x".repeat(20));
+          const escape = key({ key: "Escape" });
+          await wait(150);
+          check("Escape hands focus to this session's terminal input and writes nothing", () =>
+            escape.defaultPrevented && document.activeElement?.classList.contains("xterm-helper-textarea") && host.contains(document.activeElement) && written.length === from);
+          check("the draft survives leaving the box", () => field.value === "x".repeat(20));
+
+          interfaceStore.setTerminalAgentComposer(false);
+          await wait(200);
+          check("turning it off removes the box", () => visible('[data-testid="agent-composer"]').length === 0);
+          check("no runtime errors", () => report.errors.length === 0, () => report.errors.join(" | "));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          bypassDefaults = false;
+          interfaceStore.setTerminalAgentComposer(false);
+        }
+        report.composer = results;
+        showReport();
+        return results;
+      }
+
+      /**
        * Wait until a DOM/store predicate turns truthy so Chromium and WebKit
        * timing differences on layout, DragEvent, and OSC frames stay deterministic.
        */
@@ -4778,6 +4898,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const zoomOnly = await runWinZoom();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: zoomOnly.results, errors: report.errors, diagnostics: `only=winzoom; ${zoomOnly.diagnostics}` }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "composer") {
+          const composerOnly = await runComposer();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -4795,8 +4919,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const warm = splitUx.length && splitUx.every((row) => row.pass) ? await timed("warm", runWarm) : [];
         const adopt = warm.length && warm.every((row) => row.pass) ? await timed("adopt", runAdopt) : [];
         const drain = adopt.length && adopt.every((row) => row.pass) ? await timed("drain", runMountDrain) : [];
-        const zoom = drain.length && drain.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...zoom.results];
+        const composer = drain.length && drain.every((row) => row.pass) ? await timed("composer", runComposer) : [];
+        const zoom = composer.length && composer.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" }; && drain.every((row) => row.pass) ? await timed("winzoom", runWinZoomHosted) : { results: [], errors: [], diagnostics: "" };
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain, ...composer, ...zoom.results];
         const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null} (clock moved ${report.calmJumpMs ?? 0} ms); widen ${JSON.stringify(report.widen ?? null)}; section ms ${JSON.stringify(stageMs)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: [...report.errors, ...zoom.errors], diagnostics: `${diagnostics}${zoom.diagnostics ? `; winzoom ${zoom.diagnostics}` : ""}` }));
         await flushProgress();

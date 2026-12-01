@@ -721,6 +721,7 @@
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",
+      "terminal-agent-composer",
       "terminal-scrollback",
     ])}
     data-group="terminal"
@@ -795,6 +796,21 @@
       <p class="text-micro text-textMuted">
         On by default. Applies to open terminals at once. You can also toggle it per pane from the terminal context
         menu or tab options.
+      </p>
+    </div>
+
+    <div data-setting="terminal-agent-composer" hidden={!shown("terminal-agent-composer")}>
+      <SettingToggle
+        label="Prompt box under agent terminals"
+        description="Adds a text field under Claude, Codex and other agent sessions. Return sends what you wrote to the agent, as if you had typed it."
+        ariaLabel="Prompt box under agent terminals"
+        checked={prefs.terminalAgentComposer}
+        onchange={(next) => interfaceStore.setTerminalAgentComposer(next)}
+      />
+      <p class="text-micro text-textMuted">
+        Off by default. A terminal's input line is not a text field, so dictation, proofreading and other tools that
+        edit the focused field cannot work inside it; they work in this box. Applies to open sessions at once, and
+        can be toggled from the tab options of an agent tab.
       </p>
     </div>
 

@@ -93,6 +93,7 @@
     FolderGit2,
     FolderTree,
     GitBranch,
+    GitGraph,
     Minus,
     PanelLeftClose,
     PanelLeftOpen,
@@ -236,6 +237,7 @@
   /* --- Persisted shell + section state ------------------------------------ */
 
   const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte");
+  const loadSidebarGraph = () => import("./SidebarGraphPane.svelte");
   let sidebarView = $derived<SidebarView>($sidebarNavStore.view);
   let explorerMounted = $state($sidebarNavStore.view === "files");
 
@@ -946,6 +948,23 @@
           />
         {/if}
       </div>
+
+      <!-- Mounted only while shown: the graph pages history in and reads
+           provenance for the rows in view, work nobody asked for while the
+           tab is hidden. Its rows come from the graph store, so showing it
+           again draws at once. -->
+      <div
+        class="flex-1 min-h-0 flex flex-col"
+        class:hidden={sidebarView !== "graph"}
+        role="tabpanel"
+        id={panelId("sidebar-view", "graph")}
+        aria-labelledby={tabId("sidebar-view", "graph")}
+        data-testid="sidebar-graph-container"
+      >
+        {#if sidebarView === "graph"}
+          <LazyView load={loadSidebarGraph} name="the commit graph" />
+        {/if}
+      </div>
     {/if}
 {/snippet}
 
@@ -974,6 +993,17 @@
         <FolderGit2 size={15} />
       </button>
       {#if $repoStore.currentPath}
+        <button
+          type="button"
+          onclick={() => selectRailView("graph")}
+          title="Show the commit graph in sidebar"
+          aria-label="Show the commit graph in sidebar"
+          aria-pressed={sidebarView === "graph"}
+          data-testid="sidebar-rail-graph"
+          class="gp-icon-btn {sidebarView === 'graph' ? 'text-accent bg-accent/15' : 'hover:text-accent'}"
+        >
+          <GitGraph size={15} />
+        </button>
         <button
           type="button"
           onclick={() => selectRailView("files")}

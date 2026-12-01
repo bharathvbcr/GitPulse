@@ -181,6 +181,8 @@
   import { foregroundName, isProvablyIdle, parseTerminalContext, readSessionContext, type ContextRead } from "../terminal/sessionContext";
   import { isEditingElsewhere } from "../keyboard/terminalFocus";
   import { planInsert, planPaste } from "../terminal/pasteGuard";
+  import { composerHold, submitComposedPrompt, type ComposerOutcome } from "../terminal/agentComposer";
+  import AgentComposer from "./AgentComposer.svelte";
   import { askConfirm } from "../stores/modalStore";
   import { createAckCoalescer, createOutputCredit, planTerminalOutput, type PaintToken } from "../terminal/outputCredit";
   import { createPortRadarGate } from "../terminal/portRadarGate";
@@ -216,7 +218,7 @@
   } from "../terminal/agentDefaults";
   import { agentDefaults, loadAgentDefaults } from "../stores/agentDefaultsStore";
   import { reportAttentionAnswered, terminalAttendance } from "../stores/sessionAlertsStore";
-  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
+  import { PEER_QUIESCENCE_MS, canAutoWakePeerInbox, isBlockingAttention, isTerminalReplyOnly, sessionActivity } from "../terminal/sessionActivity";
   import {
     fetchPeerInboxPending,
     newestWakeFor,
@@ -2172,6 +2174,38 @@
     return "That session is not ready for input yet.";
   }
 
+  /**
+   * The prompt box's Send: the text goes in as the person's own input
+   * (`insertChecked`), then Return after the paste settles
+   * (`terminal/agentComposer.ts`).
+   */
+  export function submitPrompt(text: string): Promise<ComposerOutcome> {
+    // Return belongs to the session that took the text: a restart during the
+    // settle replaces `term` and `lifecycle`, and the new session never saw it.
+    let target: { term: XTerm | null; lifecycle: typeof lifecycle } = { term: null, lifecycle: null };
+    return submitComposedPrompt(text, {
+      hold: () => composerHoldReason,
+      insert: (body) => {
+        target = { term, lifecycle };
+        return insertChecked(body, { focus: false });
+      },
+      submit: () => {
+        if (disposed || exited) return "That session has ended.";
+        if (term !== target.term || lifecycle !== target.lifecycle) return "The session restarted before the prompt was submitted.";
+        if (term) {
+          term.input("\r", true);
+          return null;
+        }
+        if (lifecycle) {
+          lifecycle.write("\r");
+          return null;
+        }
+        return "That session is not ready for input yet.";
+      },
+      wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    });
+  }
+
   export function isLive(): boolean {
     return !disposed && !exited;
   }
@@ -3121,6 +3155,15 @@
   });
 
   const liveActivity = $derived(activePtyId ? $sessionActivity.get(activePtyId) : undefined);
+  /** The prompt box waits while the agent is asking something (`composerHold`). */
+  const composerHoldReason = $derived(
+    launcher === "shell"
+      ? null
+      : composerHold(launcherLabel(launcher), {
+          blocking: isBlockingAttention(liveActivity?.attention),
+          oscBlocked: attentionLabel?.startsWith("Needs input") ?? false,
+        }),
+  );
   const effectiveProviderSessionId = $derived(
     liveActivity?.providerSessionId ?? (hostedId && hostedId !== AGY_CONTINUE_SENTINEL ? hostedId : null),
   );
@@ -3480,6 +3523,17 @@
       </div>
     {/if}
   </div>
+  {#if launcher !== "shell" && $interfaceStore.terminalAgentComposer}
+    <!-- Outside `container`: the session's paste and key capture listen there,
+         and this field's own typing and pasting must stay in the field. -->
+    <AgentComposer
+      agentLabel={launcherLabel(launcher)}
+      disabled={exited}
+      hold={composerHoldReason}
+      submit={submitPrompt}
+      onLeave={() => term?.focus()}
+    />
+  {/if}
   {#if error || exited || spawning || shellPath || hoveredLink || renderer === "reset" || renderer === "lost"}
     <!-- One fixed-height status row: spawn/error/exited/info content swaps
          inside it, so the terminal's box never resizes (and the

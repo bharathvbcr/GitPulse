@@ -370,6 +370,13 @@ describe("DiffHistoryGraph", () => {
     expect(body).toContain('role="listbox"');
     expect(body).toContain('role="option"');
   });
+
+  it("scopes its row ids, so the sidebar's copy and the Diff view's never share an id", () => {
+    expect(render(DiffHistoryGraph, { props: historyProps() }).body).toContain('id="diff-history-a1b2c3d4e5f6"');
+    const scoped = render(DiffHistoryGraph, { props: historyProps({ idPrefix: "sidebar-graph" }) }).body;
+    expect(scoped).toContain('id="sidebar-graph-a1b2c3d4e5f6"');
+    expect(scoped).not.toContain('id="diff-history-');
+  });
 });
 
 describe("DiffFileRail resize handle", () => {
