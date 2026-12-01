@@ -1462,6 +1462,57 @@ mod tests {
     use std::cell::RefCell;
 
     #[test]
+    fn the_inbox_and_peers_commands_list_peers_by_the_default_listing() {
+        let anchor_dir = crate::codeintel::tests::repo_with_one_generation();
+        let anchor = anchor_dir.path().to_str().unwrap();
+        crate::test_support::trust_repo(anchor_dir.path());
+        let lanes = anchor_dir.path().join(".git/gitpulse/lanes");
+        std::fs::create_dir_all(&lanes).unwrap();
+        let now = crate::engine::agent_bus::now_epoch_ms();
+        // A process that is gone and left no transcript is exited and left out; this test
+        // process is alive, so a record naming it is listed.
+        let me = std::process::id();
+        let my_start =
+            crate::workbench::process_birth::started_unix_nanos(me).expect("own start time");
+        let state = serde_json::json!({ "peers": [
+            { "peer_id": "claude:gone", "provider": "claude", "surface": "external_cli",
+              "worktree_path": anchor, "turn_state": "idle", "updated_at_ms": now,
+              "pid": 2_000_000_000u32, "proc_start_ns": 1u64 },
+            { "peer_id": "claude:alive", "provider": "claude", "surface": "external_cli",
+              "worktree_path": anchor, "turn_state": "idle", "updated_at_ms": now,
+              "pid": me, "proc_start_ns": my_start },
+        ]});
+        std::fs::write(
+            lanes.join("peers.json"),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let all = crate::engine::agent_bus::list_reconciled_peers(anchor).unwrap();
+        let gone = all
+            .iter()
+            .find(|p| p.record.peer_id == "claude:gone")
+            .expect("the stored exited record is reconciled");
+        assert_eq!(gone.liveness, "exited", "{all:?}");
+
+        let (listed, hidden) = default_listed_peers(anchor).unwrap();
+        assert_eq!(hidden.exited, 1, "{hidden:?}");
+        assert!(
+            !listed.iter().any(|p| p.record.peer_id == "claude:gone"),
+            "{listed:?}"
+        );
+        assert!(
+            listed.iter().any(|p| p.record.peer_id == "claude:alive"),
+            "{listed:?}"
+        );
+        assert_eq!(
+            listed.len() + hidden.total(),
+            all.len(),
+            "every reconciled peer is either listed or counted"
+        );
+    }
+
+    #[test]
     fn add_worktree_guarded_supports_zero_copy_devmap_and_sparse_cone() {
         let sandbox = tempfile::tempdir().expect("tempdir");
         let raw_anchor = sandbox.path().join("anchor");
