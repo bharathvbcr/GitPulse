@@ -124,7 +124,7 @@ export const DEVCOUNCIL_NEXT_STEPS: QuickCheckCommand[] = [
   {
     label: "Index a repository",
     command: "devmap build --manifest",
-    detail: "Builds the SQLite symbol graph and repo_map.json overview.",
+    detail: "Builds the SQLite code map and its overview file.",
   },
   {
     label: "Preview agent MCP wiring",
@@ -137,7 +137,7 @@ export const MANVI_NEXT_STEPS: QuickCheckCommand[] = [
   {
     label: "Inspect configuration & gates",
     command: "manvi doctor",
-    detail: "Verifies dcstore, dcverify, dcgrep, devmap, and provider readiness.",
+    detail: "Verifies dcstore, dcverify, dcgrep, DevMap, and provider readiness.",
   },
   {
     label: "Switch all apps to local models",

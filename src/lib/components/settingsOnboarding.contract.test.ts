@@ -111,7 +111,9 @@ describe("No native window.confirm in Settings panels (SO-12)", () => {
   it("the Agents plugin copy names the integrations, uses <code> not backticks, and has a pending state", () => {
     const settings = read("SettingsModal.svelte");
     expect(settings).not.toContain("native Codex plugin package");
-    expect(settings).toMatch(/Claude Code, Codex and Cursor/);
+    // The unified plugin ships a manifest per host; the copy lists every one, so a
+    // host added or dropped there has to be added or dropped here too.
+    expect(settings).toMatch(/Claude Code, Codex, Cursor, Antigravity, and OpenCode/);
     expect(settings).not.toMatch(/`gitpulse-(mcp|hook)`/);
     expect(settings).toContain("Reading plugin info…");
   });

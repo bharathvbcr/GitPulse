@@ -11,6 +11,7 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
+  import Checkbox from "./Checkbox.svelte";
   import {
     Bot,
     Check,
@@ -1292,10 +1293,11 @@
             <input type="text" class="gp-field" placeholder="Symbols (comma-separated)" bind:value={handoffSymbolsText} />
           </div>
           <div class="flex items-center justify-between gap-2">
-            <label class="inline-flex items-center gap-1.5 text-micro">
-              <input type="checkbox" bind:checked={handoffTransferClaims} />
-              Transfer claims with handoff
-            </label>
+            <Checkbox
+              label="Transfer claims with handoff"
+              checked={handoffTransferClaims}
+              onchange={(next) => (handoffTransferClaims = next)}
+            />
             <button type="button" class="gp-btn" data-size="sm" data-variant="primary" disabled={busy || !repoPath} onclick={() => void handleOfferHandoff()}>
               Offer handoff
             </button>

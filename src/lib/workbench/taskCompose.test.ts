@@ -224,11 +224,16 @@ describe("agent copy", () => {
       // Exactly once: a copy that added its own would hand over two.
       expect(packet.split(AGENT_GUIDANCE_SECTION).length - 1).toBe(1);
       expect(packet).toContain("Preserve the author's intent and message");
-      expect(packet).toContain("gitpulse-insights");
-      expect(packet).toContain("gitpulse-tasks");
+      // The skills were renamed on purpose (phased rename); the guidance names
+      // both generations because an older session still lists the old ones.
+      expect(packet).toContain("waylode-insights");
+      expect(packet).toContain("waylode-tasks");
+      expect(packet).toContain("gitpulse:insights");
+      expect(packet).toContain("gitpulse:tasks");
       expect(packet).toContain("devmap-impact");
       expect(packet).toContain("devmap_* MCP tools");
-      expect(packet).toContain("gitpulse_* MCP tools");
+      expect(packet).toContain("waylode_* MCP tools");
+      expect(packet).toContain("gitpulse_* tools");
       expect(packet).toContain("absolute repo_path");
     }
   });
