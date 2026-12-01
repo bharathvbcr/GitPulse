@@ -1,9 +1,9 @@
 # Quickstart: 003 - Waylode Primary (Free) & Waylode Labs Editions
 
-All commands run from `/Users/bharath/Code/devtools/GitPulse`.
+All commands run from the repository root.
 
 1. Validate this spec:
-   `devcouncil spec validate 003 --strict --json --project-root /Users/bharath/Code/devtools/GitPulse`
+   `devcouncil spec validate 003 --strict --json --project-root "$PWD"`
 2. Run the edition gate tests (Rust build required):
    - `cargo test --manifest-path src-tauri/Cargo.toml free_tier_and_disabled_opt_in_refuse_with_exit_4`
    - `cargo test --manifest-path src-tauri/Cargo.toml primary_offline_and_tier_crypto_gates_enforce_zero_calls`

@@ -1,6 +1,6 @@
 # Feature: 003 - Waylode Primary (Free) & Waylode Labs Editions
 
-> **Status (2026-11-28)**: The edition boundary is implemented in the Waylode host (`src-tauri/src/remote/config.rs`, `src-tauri/src/commands/labs.rs`) and pinned by `contracts/edition-boundary.schema.json`. The hosted side (`gitpulse-relay`, `GitPulse-labs`) lives in private repositories that this checkout does not contain, so claims about it are recorded as unverified in `research.md`. Canonical owner: **Waylode** (`/Users/bharath/Code/devtools/GitPulse`).
+> **Status (2026-11-28)**: The edition boundary is implemented in the Waylode host (`src-tauri/src/remote/config.rs`, `src-tauri/src/commands/labs.rs`) and pinned by `contracts/edition-boundary.schema.json`. The hosted side (`gitpulse-relay`, `GitPulse-labs`) lives in private repositories that this checkout does not contain, so claims about it are recorded as unverified in `research.md`. Canonical owner: **Waylode** (this repository).
 
 ## 1. Problem Statement & Motivation
 
@@ -12,7 +12,7 @@ Without an enforced boundary, three failures are likely: a local feature quietly
 
 | Boundary | Surfaces & Responsibilities | Source of Truth |
 | --- | --- | --- |
-| **Owns** | The edition contract (`specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`); host-side tier and capability gating (`Tier`, `RelayCapability`, `evaluate_capability_gate`, `is_primary_offline` in `src-tauri/src/remote/config.rs`); the `wayloded --relay` refusal path (`src-tauri/src/remote/mod.rs`); the `cmd_labs_*` / `cmd_space_*` / `cmd_team_*` commands (`src-tauri/src/commands/labs.rs`); the `waylode_team_*` MCP surface (`src-tauri/src/mcp/team.rs`); the user-facing disclosures `PRIVACY.md` and `TELEMETRY.md`. | `/Users/bharath/Code/devtools/GitPulse` |
+| **Owns** | The edition contract (`specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`); host-side tier and capability gating (`Tier`, `RelayCapability`, `evaluate_capability_gate`, `is_primary_offline` in `src-tauri/src/remote/config.rs`); the `wayloded --relay` refusal path (`src-tauri/src/remote/mod.rs`); the `cmd_labs_*` / `cmd_space_*` / `cmd_team_*` commands (`src-tauri/src/commands/labs.rs`); the `waylode_team_*` MCP surface (`src-tauri/src/mcp/team.rs`); the user-facing disclosures `PRIVACY.md` and `TELEMETRY.md`. | this repository |
 | **Delegates To** | Server-side entitlement resolution, billing, R2 storage and the relay routes → private `gitpulse-relay` (`internal/entitlements`). Labs feature registry and the `labs/**` modules → private `GitPulse-labs`. Policy evaluation inside an org-signed bundle → **Manvi**. | `gitpulse-relay`, `GitPulse-labs`, `Manvi` |
 | **Non-Goals / Forbidden Overlaps** | Never add `requires_sign_in` or a paywall to a local or bring-your-own-key (BYOK) feature; never open a socket or touch the Keychain while Primary is offline; never ship `labs/**` code or links into the public build; never store or proxy the user's SSH, cloud or provider credentials; never carry billing logic into DevCouncil or Manvi. | `plan.md`, `src-tauri/src/remote/config.rs`, `docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md` |
 
@@ -87,7 +87,7 @@ So that renaming a capability or flipping a tier's `requires_sign_in` fails a ga
 - **SC-002**: `cargo test --manifest-path src-tauri/Cargo.toml primary_offline_and_tier_crypto_gates_enforce_zero_calls` passes, asserting `request_count() == 0` in Primary offline mode and the free, pro and team capability matrix.
 - **SC-003**: `cargo test --manifest-path src-tauri/Cargo.toml pro_team_and_enterprise_byoc_bundle_validation` passes, covering organization bundle validation.
 - **SC-004**: `bun run vitest run scripts/update-privacy-contract.test.ts` passes, covering the disclosed network paths in `PRIVACY.md` and `TELEMETRY.md`.
-- **SC-005**: `devcouncil spec validate 003 --strict --project-root /Users/bharath/Code/devtools/GitPulse` returns `"valid": true` with no blocking findings.
+- **SC-005**: `devcouncil spec validate 003 --strict --project-root "$PWD"` returns `"valid": true` with no blocking findings.
 - **SC-006**: After `[T-07]` lands, the edition-contract parity test fails when a capability string, its minimum tier or its edition differs between the schema and `src-tauri/src/remote/config.rs`.
 
 ## 5. Edge Cases, Exclusions & Open Questions

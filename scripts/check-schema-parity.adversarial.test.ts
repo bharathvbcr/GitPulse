@@ -8,8 +8,11 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { SCHEMAS, devmapReading, judge, rustConstant, schemasAt, summarize } from "./check-schema-parity.mjs";
 import { readCliSchema } from "./check-vendor-schema.mjs";
+import { findSibling } from "./vendor-crates.mjs";
 import { wallClockBudget } from "../src/lib/testing/wallClock";
 
+/** The DevCouncil checkout the parity script itself would read. */
+const DEVCOUNCIL = process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil");
 const C = "EXTRACTION_SCHEMA_VERSION";
 const owner = { store: 27, dcStore: 9, workbench: 13, extract: 94, lease: 2 };
 
@@ -61,7 +64,7 @@ describe("rustConstant, extraction constant lookalikes", () => {
 
 describe("rustConstant against the real trees", () => {
   const roots = [
-    { name: "DevCouncil", root: "/Users/bharath/Code/devtools/DevCouncil/rust" },
+    { name: "DevCouncil", root: path.join(DEVCOUNCIL, "rust") },
     { name: "vendored", root: path.join(import.meta.dirname, "..", "src-tauri", "vendored") },
   ];
   for (const { name, root } of roots) {
@@ -101,7 +104,7 @@ describe("judge and summarize", () => {
 
 describe("schemasAt on a commit that predates the constant", () => {
   it("returns the constants it can read and leaves the rest out, without throwing", () => {
-    const devcouncil = "/Users/bharath/Code/devtools/DevCouncil";
+    const devcouncil = DEVCOUNCIL;
     if (!existsSync(devcouncil)) return;
     const failed = { status: 128, stdout: "", stderr: "fatal: path does not exist", error: undefined };
     // The double returns only the fields schemasAt reads, not a full spawnSync

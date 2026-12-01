@@ -78,9 +78,9 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
     expect(body).not.toContain("refitIfResized()");
   });
 
-  it("measures again when the display's pixel ratio changes, then clears the glyph atlas", () => {
+  it("measures again when the display's pixel ratio changes, then clears the glyph atlas and reports the new cell size", () => {
     expect(source).toContain("watchDevicePixelRatio(");
-    expect(source).toMatch(/fits\.settle\(\(\) => \{ if \(hasRenderedBox\(container\)\) term\?\.clearTextureAtlas\(\); \}, "dpr"\)/);
+    expect(source).toMatch(/fits\.settle\(\(\) => \{ if \(hasRenderedBox\(container\)\) term\?\.clearTextureAtlas\(\); cellSizeWatch\(\); \}, "dpr"\)/);
   });
 });
 

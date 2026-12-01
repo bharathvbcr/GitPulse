@@ -771,9 +771,11 @@ thread of their own at launch, so a slow probe never holds startup.
 
 A leased build gets `WAYLODE_LEASE_HELD=<slot>` (plus legacy `GITPULSE_LEASE_HELD`), `CARGO_SLOT_HELD=gitpulse-lease`
 (so the owner's shim does not queue it a second time), and, unless the caller
-set one, `CARGO_BUILD_JOBS=max(2, cpus / slots)`. Incremental compilation stays
-on. `host_load_leases.incremental_off` (default false) sets `CARGO_INCREMENTAL=0`
-for leased builds; nothing is deleted.
+set one, `CARGO_BUILD_JOBS=max(2, cpus / slots)`. Incremental compilation is
+turned off by default: `host_load_leases.incremental_off` (default true) sets
+`CARGO_INCREMENTAL=0` for leased builds, and a person who sets it to false keeps
+incremental compilation on (the stored `false` is written and read back as
+`false`); nothing is deleted.
 
 **A build the wrapper cannot lease still runs, and says so.** A lease directory
 it cannot use, or a verdict it cannot read, prints "did NOT lease this build:

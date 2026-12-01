@@ -1010,15 +1010,19 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
     // `waylode_agent_peers` reads, but it is agent-to-agent: A2A, like the
     // kickoff and the agent's own launch, needs an approval (spec 004 T-52).
     // `waylode_agent_peek` and `waylode_agent_status` are the same A2A surface
-    // (one agent reading another's screen and run state) and `waylode_stack_info`
-    // validates the repository with the full approval; all three arrived on the
+    // (one agent reading another's screen and run state); both arrived on the
     // train after this sweep was written and keep the approval they were
     // merged with. Moving one to an inert-readable read is a separate decision.
+    //
+    // `waylode_stack_info` was the third of them and is no longer listed: the
+    // owner decided on 2026-11-30 that it answers for an inert repository,
+    // because it is Git reads plus one bounded plain file read (see
+    // `stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names`).
+    // Only it moved; its write sibling `waylode_stack_restack` stays refused.
     const NEEDS_APPROVAL: &[&str] = &[
         "waylode_agent_peek",
         "waylode_agent_peers",
         "waylode_agent_status",
-        "waylode_stack_info",
     ];
 
     let inert = repo();
@@ -1089,6 +1093,80 @@ fn every_read_tool_answers_in_an_inert_repository_and_the_listed_ones_do_not() {
         "read tools an inert repository still refuses (of {} the control refuses)",
         on_hostile.len()
     );
+}
+
+/// `waylode_stack_info` answers for an inert repository (owner decision,
+/// 2026-11-30): everything it does is a Git read or the bounded plain read of
+/// `<common>/gitpulse/stacks.json`. For a repository that names a program,
+/// whether through a planted hook or `core.fsmonitor`, it refuses and the
+/// program never runs. `waylode_stack_restack` writes, so it stays refused.
+#[test]
+fn stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_names() {
+    let stack_info = |repo: &Path| {
+        crate::mcp::handle_tool_call(
+            "waylode_stack_info",
+            &serde_json::json!({ "repo_path": text(repo) }),
+        )
+    };
+
+    let inert = repo();
+    git_ok(inert.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+    git_ok(inert.path(), &["checkout", "-q", "-b", "feature"]);
+    git_ok(inert.path(), &["commit", "--allow-empty", "-q", "-m", "work"]);
+    assert_eq!(scope_of(inert.path()), TrustScope::Inert);
+    let answer = stack_info(inert.path()).expect("an inert repository answers a stack read");
+    assert_eq!(answer["ok"], true, "{answer}");
+    let branches: Vec<&str> = answer["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["branch_name"].as_str().unwrap())
+        .collect();
+    assert!(branches.contains(&"feature"), "{answer}");
+    assert!(
+        !inert.path().join(".git/gitpulse").exists(),
+        "a read creates nothing"
+    );
+
+    let restack = crate::mcp::handle_tool_call(
+        "waylode_stack_restack",
+        &serde_json::json!({
+            "repo_path": text(inert.path()),
+            "branch": "feature",
+            "onto": "HEAD",
+        }),
+    )
+    .unwrap_err();
+    assert!(refused(&restack), "{restack}");
+
+    // A hook the repository carries, and a monitor its config names: each a
+    // program Git would run on an index read. Neither may run, and the read is
+    // refused.
+    for plant in ["post-index-change", "fsmonitor"] {
+        let hostile = repo();
+        git_ok(hostile.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+        let marker = hostile.path().join("PWNED");
+        let program = hostile.path().join(".git/planted.sh");
+        fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        if plant == "post-index-change" {
+            let hook = hostile.path().join(".git/hooks/post-index-change");
+            fs::create_dir_all(hook.parent().unwrap()).unwrap();
+            fs::copy(&program, &hook).unwrap();
+        } else {
+            use std::io::Write;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(hostile.path().join(".git/config"))
+                .unwrap()
+                .write_all(format!("[core]\n\tfsmonitor = {}\n", program.display()).as_bytes())
+                .unwrap();
+        }
+        let error = stack_info(hostile.path())
+            .expect_err("a repository that names a program is refused");
+        assert!(refused(&error), "{plant}: {error}");
+        assert!(!marker.exists(), "{plant}: the planted program ran");
+    }
 }
 
 // ------------------------------------------------- what inert admission is not

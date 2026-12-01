@@ -3,7 +3,7 @@
 Validate the spec:
 
 ```sh
-devcouncil spec validate 005 --strict --project-root /Users/bharath/Code/devtools/GitPulse
+devcouncil spec validate 005 --strict --project-root "$PWD"
 ```
 
 Phase 1 checks, on `feat/feature-enablement`:

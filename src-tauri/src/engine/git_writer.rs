@@ -2244,50 +2244,72 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ))
     }
 
+    /// Read `<common>/gitpulse/stacks.json`. `waylode_stack_info` reaches this
+    /// for an inert repository, one nobody approved, so the repository's own
+    /// files decide nothing about where the read lands: the `gitpulse`
+    /// directory must be a real directory, not a symlink to somewhere else,
+    /// and the file is opened once, without following a symlink, and
+    /// classified from its own descriptor (no stat-then-open gap).
     fn read_stacks_file(path: &Path) -> Result<StacksFile, CommandError> {
-        use std::io::Read;
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_file() {
+        use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+        if let Some(dir) = path.parent() {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                    return Err(format!(
+                        "Refusing stack metadata directory {} that is not a real directory",
+                        dir.display()
+                    )
+                    .into());
+                }
+                Ok(_) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(StacksFile::default());
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "Failed to stat stack metadata directory {}: {err}",
+                        dir.display()
+                    )
+                    .into());
+                }
+            }
+        }
+        let buf = match read_bounded_nofollow(path, Self::STACKS_FILE_CAP) {
+            Ok(buf) => buf,
+            Err(BoundedRead::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(StacksFile::default());
+            }
+            Err(BoundedRead::NotRegular) => {
+                return Err(format!(
+                    "Refusing non-regular stack metadata file {}",
+                    path.display()
+                )
+                .into());
+            }
+            Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
+                return Err(format!(
+                    "Stack metadata {} exceeds {} byte cap",
+                    path.display(),
+                    Self::STACKS_FILE_CAP
+                )
+                .into());
+            }
+            Err(BoundedRead::Io(err)) => {
+                // On Unix a symlink in the final component fails the
+                // no-follow open (ELOOP); say so rather than "failed to open".
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
                     return Err(format!(
                         "Refusing non-regular stack metadata file {}",
                         path.display()
                     )
                     .into());
                 }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(StacksFile::default());
-            }
-            Err(err) => {
                 return Err(
-                    format!("Failed to stat stack metadata {}: {err}", path.display()).into(),
+                    format!("Failed to read stack metadata {}: {err}", path.display()).into(),
                 );
             }
-        }
-        let file = std::fs::File::open(path).map_err(|e| {
-            CommandError::from(format!(
-                "Failed to open stack metadata {}: {e}",
-                path.display()
-            ))
-        })?;
-        let mut buf = Vec::new();
-        file.take((Self::STACKS_FILE_CAP as u64) + 1)
-            .read_to_end(&mut buf)
-            .map_err(|e| {
-                CommandError::from(format!(
-                    "Failed to read stack metadata {}: {e}",
-                    path.display()
-                ))
-            })?;
-        if buf.len() > Self::STACKS_FILE_CAP {
-            return Err(format!(
-                "Stack metadata {} exceeds {} byte cap",
-                path.display(),
-                Self::STACKS_FILE_CAP
-            )
-            .into());
-        }
+        };
         if buf.iter().all(|b| b.is_ascii_whitespace()) {
             return Ok(StacksFile::default());
         }
@@ -12611,6 +12633,46 @@ mod move_path_leftovers {
         let dir = repo();
         mv(&dir, "a/b/t.txt", |_| Ok(())).expect("move");
         assert!(dir.path().join("a/b/t.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stacks_file_behind_a_symlinked_directory_or_a_symlink_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(
+            elsewhere.join("stacks.json"),
+            r#"{"branches":{"feat/a":{"parent":"main","base_oid":null}}}"#,
+        )
+        .unwrap();
+        // `<common>/gitpulse` pointing somewhere else: an inert repository
+        // must not steer the read out of its own Git directory.
+        let linked_dir = dir.path().join("gitpulse");
+        std::os::unix::fs::symlink(&elsewhere, &linked_dir).unwrap();
+        let err = GitWriter::read_stacks_file(&linked_dir.join("stacks.json"))
+            .expect_err("a symlinked stacks directory is refused");
+        assert!(err.message().contains("not a real directory"), "{err:?}");
+
+        // The file itself as a symlink stays refused, now by the no-follow open.
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(elsewhere.join("stacks.json"), real.join("stacks.json"))
+            .unwrap();
+        let err = GitWriter::read_stacks_file(&real.join("stacks.json"))
+            .expect_err("a symlinked stacks file is refused");
+        assert!(err.message().contains("non-regular"), "{err:?}");
+
+        // A missing directory or file is still "no stacks", not an error.
+        let missing = dir.path().join("absent").join("stacks.json");
+        assert!(GitWriter::read_stacks_file(&missing)
+            .unwrap()
+            .branches
+            .is_empty());
+        assert!(GitWriter::read_stacks_file(&real.join("other.json"))
+            .unwrap()
+            .branches
+            .is_empty());
     }
 
     #[test]

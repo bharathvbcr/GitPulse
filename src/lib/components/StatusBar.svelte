@@ -14,7 +14,6 @@
     FileDiff,
     ArrowUp,
     ArrowDown,
-    Keyboard,
     CheckCircle2,
     GitMerge,
     HelpCircle,
@@ -331,17 +330,23 @@
        the minimal bar too: a failing policy gate is not an ambient readout.
        Its menu opens upward, since below is off the bottom of the window. -->
   <div class="flex items-center gap-3" data-waylode-slot="statusbar:right">
+    <!-- Chips, like the Manvi pill beside them. data-waylode-protected paints
+         an opaque surface fill and text colour on the button itself (app.css),
+         so the chip outline is what makes that fill read as designed rather
+         than as a box behind a link. Colour sits on the spans: the protected
+         rule's colour outranks a utility on the button, and a mod's selectors
+         never reach these children. -->
     {#if detail === "full" && $interfaceStore.statusBarWidgets.palette}
     <button
       type="button"
       data-tour="palette"
       data-waylode-protected="true"
       onclick={openCommandPalette}
-      class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors text-micro"
+      class="gp-chip group cursor-pointer gap-1.5 text-micro"
       title="Open command palette"
     >
-      <span class="gp-keycap">{shortcutTextLabel("⌘K", $hostPlatform.os)}</span>
-      <span class="hidden md:inline">Palette</span>
+      <span class="font-mono text-textMuted">{shortcutTextLabel("⌘K", $hostPlatform.os)}</span>
+      <span class="hidden md:inline text-textMuted group-hover:text-textPrimary transition-colors">Palette</span>
     </button>
     {/if}
 
@@ -350,12 +355,11 @@
       type="button"
       data-waylode-protected="true"
       onclick={openShortcuts}
-      class="inline-flex items-center gap-1 text-textMuted hover:text-textPrimary transition-colors text-micro"
+      class="gp-chip group cursor-pointer gap-1.5 text-micro"
       title="Open keyboard shortcuts"
     >
-      <Keyboard size={11} class="shrink-0" />
-      <span class="gp-keycap">?</span>
-      <span class="hidden md:inline">Shortcuts</span>
+      <span class="font-mono text-textMuted">?</span>
+      <span class="hidden md:inline text-textMuted group-hover:text-textPrimary transition-colors">Shortcuts</span>
     </button>
     {/if}
     <!-- Only on the repository surface: under Fleet, Agents and Tasks this bar

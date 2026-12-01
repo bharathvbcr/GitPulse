@@ -25,6 +25,8 @@ export interface TerminalChildSpawnedPayload {
   name?: string;
   labels?: Record<string, string>;
   split: boolean;
+  /** Which of its parent's split-grid entries this child took; the view sends the highest it has laid out with its next grid report. */
+  split_grid_seq?: number;
 }
 
 /** Emitted when a live agent session requests opening a repository file in a split pane. */
@@ -112,6 +114,9 @@ function validChildSpawned(raw: unknown): TerminalChildSpawnedPayload | null {
     ...(typeof r.name === "string" && r.name ? { name: r.name } : {}),
     ...(labels ? { labels } : {}),
     split: Boolean(r.split),
+    ...(typeof r.split_grid_seq === "number" && Number.isSafeInteger(r.split_grid_seq) && r.split_grid_seq > 0
+      ? { split_grid_seq: r.split_grid_seq }
+      : {}),
   };
 }
 

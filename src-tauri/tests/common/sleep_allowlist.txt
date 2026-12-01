@@ -359,6 +359,12 @@ site | src/terminal/mod.rs | wait_until | 0 | bounded-poll
 # src/terminal/port_probe.rs
 site | src/terminal/port_probe.rs | start_listener_named | 0 | bounded-poll
 
+# src/terminal/tests/ack_cost.rs
+# The pause between a measurement's sets (ACKCOST_GAP_MS, 3000 ms unless set, 0 to skip it): it spaces
+# independent sets over host load and nothing asserts on its length.
+site | src/terminal/tests/ack_cost.rs | what_an_output_acknowledgement_costs | 0 | spacing
+site | src/terminal/tests/ack_cost.rs | what_an_output_acknowledgement_costs | 1 | spacing
+
 # src/test_support.rs
 site | src/test_support.rs | wait_gone | 0 | bounded-poll
 

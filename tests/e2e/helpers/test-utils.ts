@@ -3,9 +3,12 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { findSibling } from "../../../scripts/vendor-crates.mjs";
 
 export const PROJECT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
-export const DEVCOUNCIL_ROOT = "/Users/bharath/Code/devtools/DevCouncil";
+/** The DevCouncil checkout beside this one, or the one the environment names. */
+export const DEVCOUNCIL_ROOT =
+  process.env.WAYLODE_DEVCOUNCIL_ROOT ?? process.env.GITPULSE_DEVCOUNCIL_ROOT ?? findSibling("DevCouncil", PROJECT_ROOT);
 
 export interface TempDirManager {
   create: (prefix?: string) => string;

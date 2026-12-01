@@ -612,7 +612,7 @@ describe("formatFailedCoverageDiagnostics", () => {
             "# ./...\npattern ./...: directory prefix . does not contain main module or its selected dependencies",
         },
       ],
-      { repoPath: "/Users/bharath/Code/scholarlm" },
+      { repoPath: "/Users/someone/Code/scholarlm" },
     );
     expect(text).toContain("Hint:");
     expect(text).toContain("go -C <module-dir> test ./... -coverprofile=coverage.out");

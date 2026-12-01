@@ -3,7 +3,7 @@
 > vitest run src/lib/provenance/badge.test.ts
 
 
- RUN  v5.1.0 /Users/bharath/Code/devtools/GitPulse/.claude/worktrees/build1116-b5393529-ci-local
+ RUN  v5.1.0 /Users/someone/Code/devtools/GitPulse/.claude/worktrees/build1116-b5393529-ci-local
 
 
  Test Files  1 passed (1)

@@ -202,6 +202,29 @@ describe("dispatchTouchedFile", () => {
 });
 
 describe("pendingChildSpawns boot listener", () => {
+  it("carries the split-grid sequence of a child and drops one that is not a positive integer", async () => {
+    resetPendingChildSpawnsForTests();
+    const harness = makeHarness();
+    const stop = await installChildSpawnListener(harness.listenFn);
+    const base = { parent_session_id: "p1", repo_path: "/repo/s", cwd: "/repo/s", shell: "/bin/zsh", launcher: "shell", split: true };
+    harness.emit("terminal-child-spawned", { ...base, id: "s1", split_grid_seq: 3 });
+    harness.emit("terminal-child-spawned", { ...base, id: "s2", split_grid_seq: -1 });
+    harness.emit("terminal-child-spawned", { ...base, id: "s3", split_grid_seq: "4" });
+    harness.emit("terminal-child-spawned", { ...base, id: "s4" });
+    harness.emit("terminal-child-spawned", { ...base, id: "s5", split_grid_seq: 1.5 });
+    harness.emit("terminal-child-spawned", { ...base, id: "s6", split_grid_seq: 0 });
+    const spawned = consumePendingChildSpawns("/repo/s", { caseInsensitive: false });
+    expect(spawned.map((item) => [item.id, item.split_grid_seq])).toEqual([
+      ["s1", 3],
+      ["s2", undefined],
+      ["s3", undefined],
+      ["s4", undefined],
+      ["s5", undefined],
+      ["s6", undefined],
+    ]);
+    stop();
+  });
+
   it("buffers pre-mount child spawns per repo, deduplicates, prunes closes, and drains once", async () => {
     resetPendingChildSpawnsForTests();
     const harness = makeHarness();

@@ -7479,7 +7479,7 @@ pub(crate) mod tests {
             60582,
             60567,
             "/",
-            &["/Users/bharath/.cargo/bin/gitpulse-mcp"],
+            &["/Users/someone/.cargo/bin/gitpulse-mcp"],
         );
         fx.add(
             &mut table,

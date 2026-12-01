@@ -83,7 +83,7 @@ flowchart TB
   3. Ignored dependency caches (`node_modules`, `.venv`, nested package caches) are cloned selectively inside materialized cone directories using `clonefile(2)` on macOS APFS or `FICLONE` on Linux Btrfs/XFS, running in parallel (`std::thread::scope`) with zero-copy DevMap provisioning.
 
 ### Pillar 3: Stacked Zero-Copy DevMap Leases (`StackedStore`) & Tree-Sitter `delta.sqlite` Overlays
-- **Owner**: [`worktree_overlay.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/codeintel/worktree_overlay.rs#L1-L180) (`provision_worktree_devmap_stacked` / `provision_worktree_devmap_zero_copy`, `sync_worktree_overlay`, `open_verified_stacked_store`, `load_worktree_overlay`, `refuse_legacy_base_store_ref`).
+- **Owner**: [`worktree_overlay.rs`](../src-tauri/src/codeintel/worktree_overlay.rs#L1-L180) (`provision_worktree_devmap_stacked` / `provision_worktree_devmap_zero_copy`, `sync_worktree_overlay`, `open_verified_stacked_store`, `load_worktree_overlay`, `refuse_legacy_base_store_ref`).
 - **Data Sharing Architecture Across Parallel Worktrees**:
 
 ```mermaid
@@ -109,9 +109,9 @@ flowchart LR
 - **Mechanism**:
   - Instead of copying `devmap.sqlite` into every worktree (which violates SQLite inode locks and `pending_state.repo_root` ownership), `provision_worktree_devmap_stacked` (aliased by `provision_worktree_devmap_zero_copy`) delegates to DevMap's canonical **`StackedStore`**: it writes `stack_lease.json` pointing to a sealed (`0444`) `base.sqlite` snapshot and mmap `base.sqlite.csr` under `<common_git_dir>/devmap/bases/gen-<G>-<head12>-<src8>/`, pinned to `generation_id`, `head_sha`, and `source_repo_root`.
   - When an agent modifies, adds, or deletes files in its worktree, `sync_worktree_overlay` diffs the lane against the lease's base `HEAD` (including untracked files, bounded by `MAX_OVERLAY_FILE_BYTES = 8 MiB` and `MAX_OVERLAY_DIRTY_FILES = 10_000`), extracts Tree-sitter declarations and call edges with Blake3 content hashes and tombstones into a lazy per-worktree `delta.sqlite`, and preserves a strict zero write-on-read invariant (read paths never create or mutate `delta.sqlite`, `stack_lease.json`, or `base.sqlite`). Unchanged files consume zero per-worktree graph storage.
-  - Dependency build caches are cloned using filesystem Copy-on-Write ([`cow_clone.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/cow_clone.rs#L1-L60)), sharing physical disk blocks across worktrees with bounds enforced by `CowCaps` (`MAX_COW_DEPTH = 64`, `MAX_COW_ENTRIES = 1,000,000`, `MAX_COW_BYTES = 8 GiB`).
+  - Dependency build caches are cloned using filesystem Copy-on-Write ([`cow_clone.rs`](../src-tauri/src/engine/cow_clone.rs#L1-L60)), sharing physical disk blocks across worktrees with bounds enforced by `CowCaps` (`MAX_COW_DEPTH = 64`, `MAX_COW_ENTRIES = 1,000,000`, `MAX_COW_BYTES = 8 GiB`).
   - **Retirement of legacy pointers (post-2026-11-06):** The earlier `<512 B` `base_store_ref.json` pointer, `overlay.json`, and `CasAstStore` sidecars (measured in [§7](#7-measured-what-a-new-agent-lane-gets-from-devmap) when the `devmap` CLI could not read `base_store_ref.json`) are retired and actively refused by `refuse_legacy_base_store_ref`, which directs callers to `devmap seed --stacked --from <main>`. Canonical `StackedStore` is shared by both Waylode's in-process `devmap-query` reader and DevMap itself, while CoW-cloned stores (`provision_worktree_devmap`, `DevmapMode::Copy`) remain available for standalone worktree isolation.
-  - Active agent processes (Claude Code, Codex, Antigravity) are tracked via host load process scanning ([`live_sessions.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/insights/live_sessions.rs#L1-L50)), and overlapping file edits are classified by joining uncommitted diff intervals against DevMap symbol spans ([`entity_collision.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/insights/entity_collision.rs#L1-L40)).
+  - Active agent processes (Claude Code, Codex, Antigravity) are tracked via host load process scanning ([`live_sessions.rs`](../src-tauri/src/insights/live_sessions.rs#L1-L50)), and overlapping file edits are classified by joining uncommitted diff intervals against DevMap symbol spans ([`entity_collision.rs`](../src-tauri/src/insights/entity_collision.rs#L1-L40)).
 
 ### Pillar 4: Two-Stage Zero-Copy Compiler Wrapper (`waylode-rustc` & `waylode-worktree build`)
 - **Owners**: [`../crates/waylode-worktree/src/build_cache.rs`](../crates/waylode-worktree/src/build_cache.rs), [`../crates/waylode-worktree/src/bin/waylode-rustc.rs`](../crates/waylode-worktree/src/bin/waylode-rustc.rs), [`../crates/waylode-worktree/src/main.rs`](../crates/waylode-worktree/src/main.rs).
@@ -122,7 +122,7 @@ flowchart LR
   3. **Zero-Copy Materialization & Pipelined Stderr Rewriting**: Verified hits clone cached artifacts from `<git-common-dir>/gitpulse/build-cache/blobs/<2-hex>/<blake3>` into a process-unique sibling path via `reflink_copy_file` (`clonefile` / `FICLONE`) and atomically `rename(2)` into Cargo's `--out-dir`. Both the emitted `.d` dep-info file and `rustc`'s JSON `"$message_type": "artifact"` lines on stderr are path-rewritten across canonical and symlinked checkout paths so Cargo's pipelined compilation remains coherent.
 
 ### Pillar 5: Multi-Agent Coordination Bus & 3-Layer Collision Radar (CLI + MCP)
-- **Owners**: [`agent_bus.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L1-L142), [`mod.rs`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/mcp/mod.rs), [`main.rs`](file:///Users/bharath/Code/devtools/GitPulse/crates/waylode-worktree/src/main.rs#L1-L135).
+- **Owners**: [`agent_bus.rs`](../src-tauri/src/engine/agent_bus.rs#L1-L142), [`mod.rs`](../src-tauri/src/mcp/mod.rs), [`main.rs`](../crates/waylode-worktree/src/main.rs#L1-L135).
 - **Decoupled Common State**: Coordination state lives exclusively under `<git-common-dir>/gitpulse/lanes/` and never inside working trees or Git references, ensuring parallel agent actions do not taint working directories or Git status.
 - **Concurrency & File Locking Model**:
   - Inter-process synchronization uses advisory `libc::flock` on `.bus.lock` with exponential backoff (1–25 ms) and a 10-second timeout (`BUS_LOCK_TIMEOUT`).
@@ -157,13 +157,13 @@ sequenceDiagram
 ```
 
 - **Pre-Edit Intent Claim Registry (`claims.json`)**:
-  - Tracks active agent lanes via [`AgentLaneClaim`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L46-L56) (`agent_id`, `branch`, `worktree_path`, `sparse_cone`, `claimed_files`, `claimed_symbols`, and `updated_at_ms`).
+  - Tracks active agent lanes via [`AgentLaneClaim`](../src-tauri/src/engine/agent_bus.rs#L46-L56) (`agent_id`, `branch`, `worktree_path`, `sparse_cone`, `claimed_files`, `claimed_symbols`, and `updated_at_ms`).
   - Bounded to `MAX_ACTIVE_LANES = 64` lanes and `MAX_CLAIMED_ITEMS = 128` files/symbols per lane.
   - Lanes are registered via `register_or_update_lane` (CLI `waylode-worktree claim`) and released via `release_lane` or during worktree merge/prune teardown so lane slots never leak.
 - **Monotonic Coordination Message Ring (`messages.json`)**:
-  - Implements a bounded ring buffer via [`AgentBusMessage`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L63-L80) (`seq`, `from_agent`, `to_agent`, `kind`, `body`, `branch`, `created_at_ms`).
+  - Implements a bounded ring buffer via [`AgentBusMessage`](../src-tauri/src/engine/agent_bus.rs#L63-L80) (`seq`, `from_agent`, `to_agent`, `kind`, `body`, `branch`, `created_at_ms`).
   - Capped at `MAX_BUS_MESSAGES = 256` messages with a maximum body length of `MAX_MESSAGE_BODY_BYTES = 16 KiB`.
-  - Supports targeted point-to-point delivery as well as broadcast messages (`to_agent: None`). Agents poll via cursor pagination (`since_seq`), receiving an [`AgentInboxPage`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L82-L89) with `latest_seq` and `dropped_before_seq`.
+  - Supports targeted point-to-point delivery as well as broadcast messages (`to_agent: None`). Agents poll via cursor pagination (`since_seq`), receiving an [`AgentInboxPage`](../src-tauri/src/engine/agent_bus.rs#L82-L89) with `latest_seq` and `dropped_before_seq`.
 - **Three-Layer Collision Radar (`scan_parallel_agent_radar`)**:
 
 ```mermaid
@@ -193,8 +193,8 @@ flowchart TD
     end
 ```
 
-  - **Layer 1 — Pre-Edit Intent Claims**: Scans `claims.json` for path-prefix overlaps and shared symbol names before edits occur ([`compute_claim_conflicts`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L600-L636)).
-  - **Layer 2 — 1-Hop CSR Semantic Call-Graph Collisions**: Collects dirty node IDs into a `RoaringBitmap` from each worktree's `StackedStore` (`delta.sqlite` + uncommitted edits, opened read-only without mutating disk) and evaluates them against the zero-copy mmap [`CsrGraphReader`](file:///Users/bharath/Code/devtools/DevCouncil/rust/devmap-store/src/csr/graph.rs#L126-L140) ([`compute_semantic_conflicts`](file:///Users/bharath/Code/devtools/GitPulse/src-tauri/src/engine/agent_bus.rs#L638-L693)). Flags both direct symbol mutations (`same_csr_node`) and caller/callee cross-file editing hazards (`caller_callee_1hop`).
+  - **Layer 1 — Pre-Edit Intent Claims**: Scans `claims.json` for path-prefix overlaps and shared symbol names before edits occur ([`compute_claim_conflicts`](../src-tauri/src/engine/agent_bus.rs#L600-L636)).
+  - **Layer 2 — 1-Hop CSR Semantic Call-Graph Collisions**: Collects dirty node IDs into a `RoaringBitmap` from each worktree's `StackedStore` (`delta.sqlite` + uncommitted edits, opened read-only without mutating disk) and evaluates them against the zero-copy mmap [`CsrGraphReader`](https://github.com/bharathvbcr/DevCouncil/blob/main/rust/devmap-store/src/csr/graph.rs#L126-L140) ([`compute_semantic_conflicts`](../src-tauri/src/engine/agent_bus.rs#L638-L693)). Flags both direct symbol mutations (`same_csr_node`) and caller/callee cross-file editing hazards (`caller_callee_1hop`).
   - **Layer 3 — ODB-Quarantined Pairwise Merge-Tree**: Runs non-destructive `git merge-tree --write-tree` in an isolated scratch object quarantine directory across active worktree branches to detect committed textual merge conflicts before merging.
 
 ---

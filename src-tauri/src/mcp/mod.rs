@@ -85,6 +85,22 @@ pub use a2a::{
 };
 use validate::{tool_args, Spec, ToolArgs};
 
+/// Runs `read`, which resolves the calling session from the process environment, so that no
+/// other test is binding that environment while it does.
+///
+/// A handler learns who is calling from `WAYLODE_SESSION_ID` and its siblings, after the policy
+/// guard in front of it has run. In tests the guard takes the environment lock and releases it
+/// again before the handler reads, so a test that binds a foreign session for a moment could land
+/// in that gap and be read as the caller. Every caller-identity read goes through here, which in
+/// tests holds the same (reentrant) lock for the read: a test that binds the caller itself is
+/// unaffected, and every other test's handler waits out a binding instead of seeing it. A build
+/// outside tests has no such lock and reads the environment once, as before.
+pub(crate) fn read_caller_env<T>(read: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    let _serial = crate::test_support::env::env_serial();
+    read()
+}
+
 /// MCP 2.0 / 2026-07-28. The only modern version this build speaks.
 pub const PROTOCOL_VERSION: &str = "2026-07-28";
 pub const SERVER_NAME: &str = "waylode-mcp";
@@ -5472,42 +5488,52 @@ fn resolve_orchestrate_context_by(
     let root = crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path))
         .ok_or_else(|| format!("{repo_path} is not inside a git repository"))?;
     let repo = root.to_string_lossy().into_owned();
-    let sid = caller_session_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            crate::env_compat::var_compat(
-                crate::terminal::TERMINAL_SESSION_ENV,
-                crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-            )
+    let (sid, tok, standalone) = read_caller_env(|| {
+        let sid = caller_session_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            crate::env_compat::var_compat(
-                crate::alerts::bridge::SESSION_ENV,
-                crate::alerts::bridge::LEGACY_SESSION_ENV,
-            )
+            .or_else(|| {
+                crate::env_compat::var_compat(
+                    crate::terminal::TERMINAL_SESSION_ENV,
+                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+                )
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            })
+            .or_else(|| {
+                crate::env_compat::var_compat(
+                    crate::alerts::bridge::SESSION_ENV,
+                    crate::alerts::bridge::LEGACY_SESSION_ENV,
+                )
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            });
+        let tok = caller_token
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
+            .or_else(|| {
+                crate::env_compat::var_compat(
+                    crate::terminal::orchestrate::SESSION_TOKEN_ENV,
+                    crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
+                )
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            });
+        // The standalone key is an environment read too: resolving it here
+        // keeps every identity variable inside the one locked read.
+        let standalone = (sid.is_none() && tok.is_none()).then(|| {
+            crate::terminal::orchestrate::standalone_caller_id(|| {
+                format!("mcp-{}", std::process::id())
+            })
         });
-    let tok = caller_token
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            crate::env_compat::var_compat(
-                crate::terminal::orchestrate::SESSION_TOKEN_ENV,
-                crate::terminal::orchestrate::LEGACY_SESSION_TOKEN_ENV,
-            )
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-        });
+        (sid, tok, standalone)
+    });
 
     match (sid, tok) {
         (Some(sid), Some(tok)) => Ok((repo, Some(sid), Some(tok), None)),
         (None, None) => {
-            let external = crate::terminal::orchestrate::standalone_caller_id(|| {
-                format!("mcp-{}", std::process::id())
+            let external = standalone.unwrap_or_else(|| {
+                Err("standalone caller was not resolved with the caller environment".to_string())
             })?;
             Ok((repo, None, None, Some(external)))
         }
@@ -7645,20 +7671,21 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
     let dry_run = a.dry_run.unwrap_or(false);
     let force_busy = a.force_busy.unwrap_or(false);
     let _ = &a.caller_token;
-    let caller_sid = a
-        .caller_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            crate::env_compat::var_compat(
-                crate::terminal::TERMINAL_SESSION_ENV,
-                crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
-            )
-            .map(|s| s.trim().to_string())
+    let caller_sid = read_caller_env(|| {
+        a.caller_session_id
+            .as_deref()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-        });
+            .map(str::to_string)
+            .or_else(|| {
+                crate::env_compat::var_compat(
+                    crate::terminal::TERMINAL_SESSION_ENV,
+                    crate::terminal::LEGACY_TERMINAL_SESSION_ENV,
+                )
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            })
+    });
 
     if mode == "single"
         && a.terminal_session_id.is_none()
@@ -8287,8 +8314,14 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
 }
 
 fn handle_stack_info(a: StackInfoArgs) -> Result<Value, String> {
-    let repo =
-        crate::engine::git_cli::validate_repo(&a.repo_path).map_err(CommandError::into_message)?;
+    // Owner decision (2026-11-30): a stack read answers for an inert
+    // repository. Everything below is a Git read (`list_branches`, the commit
+    // history, the config list: each admits `require_git_safe`) or the bounded
+    // plain read of `<common>/gitpulse/stacks.json`, which refuses a symlink or
+    // non-regular file and creates nothing. `waylode_stack_restack` writes and
+    // stays on `validate_repo`.
+    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+        .map_err(CommandError::into_message)?;
     let branches = crate::engine::GitReader::list_branches(&a.repo_path)
         .map_err(CommandError::into_message)?;
     let locals: Vec<_> = branches.iter().filter(|b| !b.is_remote).collect();

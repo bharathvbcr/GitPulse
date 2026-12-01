@@ -713,7 +713,7 @@ export const DEFAULT_LEASES: HostLoadLeases = {
   slots: 4,
   wait_max_s: 1800,
   wait_hard_s: 14400,
-  incremental_off: false,
+  incremental_off: true,
 };
 
 /** Mirrors `HostLoadIdle::default` in Rust. */

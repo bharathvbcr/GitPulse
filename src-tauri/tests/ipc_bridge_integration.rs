@@ -1036,7 +1036,8 @@ fn an_optional_numeric_argument_is_honoured_and_bounded() {
 #[test]
 fn global_cleaner_state_crosses_ipc_without_an_open_repository() {
     let state = invoke("cmd_cleaner_state", json!({})).unwrap();
-    assert_eq!(state["config"]["version"], 1);
+    // Cleaner policy version 2: the default reclaim scopes changed.
+    assert_eq!(state["config"]["version"], 2);
     assert!(state["config"]["roots"].is_array());
     assert!(state["history"].is_array());
     assert!(state["background_supported"].is_boolean());

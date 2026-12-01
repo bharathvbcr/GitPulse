@@ -11,8 +11,17 @@ mod common;
 
 use waylode_lib::codeintel;
 
-/// DevCouncil's own repository, which carries a built map.
-const REAL_REPO: &str = "/Users/bharath/Code/devtools/DevCouncil";
+/// DevCouncil's own repository, which carries a built map: the checkout beside
+/// this one, found by walking up from this crate so a worktree under
+/// `.claude/worktrees/` finds it as well as a plain checkout does.
+fn real_repo() -> Option<String> {
+    let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    waylode_lib::tool_install::find_sibling(&["DevCouncil"], crate_dir).map(|path| {
+        path.to_str()
+            .expect("DevCouncil path must be UTF-8")
+            .to_owned()
+    })
+}
 
 fn have_real_store(repo: &str) -> bool {
     codeintel::devmap_db_path(repo).exists()
@@ -32,10 +41,18 @@ fn answers_impact_from_the_real_map_in_process() {
     // A candidate schema can be tested against an isolated source checkout
     // without migrating the developer's live store and its installed readers.
     let selected_repo = std::env::var_os("GITPULSE_CODEINTEL_TEST_REPO");
-    let repo = selected_repo
-        .as_deref()
-        .map(|path| path.to_str().expect("test repository path must be UTF-8"))
-        .unwrap_or(REAL_REPO);
+    let sibling = real_repo();
+    let repo = match (selected_repo.as_deref(), sibling.as_deref()) {
+        (Some(path), _) => path.to_str().expect("test repository path must be UTF-8"),
+        (None, Some(sibling)) => sibling,
+        (None, None) => {
+            eprintln!(
+                "SKIPPED: no DevCouncil checkout beside this repository \
+                 (set GITPULSE_CODEINTEL_TEST_REPO to a repository with a map)"
+            );
+            return;
+        }
+    };
     if !have_real_store(repo) {
         assert!(
             selected_repo.is_none(),
