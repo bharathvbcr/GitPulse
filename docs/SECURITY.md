@@ -427,7 +427,7 @@ flowchart TD
 - Loopback keeps the prompt on the machine; it does not keep it within the
   user. When the model server is not running, any other local account can bind
   its port, so before sending, Waylode verifies the listener's owner
-  (`ai::http::connect_verified`, using `terminal::port_probe::listener_owner`).
+  (`ai::http::connect_verified`, using `listeners::listener_owner`).
   It connects, then asks about the connected peer address, and writes nothing
   unless the listener on that port is one of the user's own processes. Every
   request through the loopback client is covered, the model listing and the

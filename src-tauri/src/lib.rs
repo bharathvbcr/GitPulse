@@ -78,6 +78,7 @@ mod pools;
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]
 mod private_group_live_tests;
+pub mod listeners;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
