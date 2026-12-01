@@ -127,10 +127,13 @@ describe("fitCell", () => {
   });
 
   it("cuts one grid from a whole-pixel box under both renderers, at ratios where the DOM rounding moves it (125% and 250% displays)", () => {
-    // FitAddon floors the box to whole pixels, so at ratios 1, 1.5, 2 and 3 the DOM renderer's whole-canvas rounding
-    // cannot change a grid (the terminal harness, which runs at 1 and 2, has no box that could tell). At 1.25 and 2.5 it
-    // can: a 11 device pixel cell in a 343 px box holds 38 columns by the device cell and 39 by the DOM renderer's CSS
-    // cell. The grid is fitted from the grid held, as a fit after a renderer swap does.
+    // FitAddon floors the box to whole pixels, so a renderer swap under an unchanged box cannot tell the cells apart at
+    // every ratio, but WIDENING a held DOM grid can: at ratio 2 and a 19 device pixel cell, 139 held columns give a CSS
+    // cell of 9.5036, and a 1330 px box holds 139 by that cell and 140 by the device cell. The terminal harness reaches
+    // that in WebKit (ratio 2, "a DOM terminal holding a grid and widened 1 px at a time"); at ratio 1 (Chrome) the two
+    // cells are equal and it cannot. This test covers the fractional ratios: a 11 device pixel cell in a 343 px box holds
+    // 38 columns by the device cell and 39 by the DOM renderer's CSS cell at 1.25 and 2.5. The grid is fitted from the grid
+    // held, as a fit after a renderer swap or a widening does.
     const fitted = (renderer: "webgl" | "dom", cell: number, dpr: number, box: number, held: number, cssCell: boolean) => {
       const d = dims(renderer, cell, 33, dpr, held, 13);
       return Math.floor(box / (cssCell ? d.css.cell.width : fitCell(d, dpr).width));
