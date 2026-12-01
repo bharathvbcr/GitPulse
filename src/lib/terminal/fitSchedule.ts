@@ -46,9 +46,13 @@ export const FIT_WINDOW_SETTLE_MS = 100;
  *
  * The gap is not measured, so the bound is a budget, not a fact: 100 ms is the interval a
  * person starts to read as delay, and what a hold already waits after the event
- * (`FIT_WINDOW_SETTLE_MS`). A window event that comes later than this still fits twice.
- * The wait only applies when the viewport changed, so a layout change inside an unchanged
- * window (a sidebar, a split opening) is fitted at once.
+ * (`FIT_WINDOW_SETTLE_MS`). The event's `hold` keeps the deferred fit's deadline, so the
+ * whole wait is at most this long after the first report, however late the event comes (a
+ * hold that is already running is extended by further events, as for any live resize). The
+ * PTY still hears two sizes if the box changes again more than this long after the first
+ * report: the double fit needs a second box change that late (the height after the width,
+ * say), not a late window event. The wait only applies when the viewport changed, so a
+ * layout change inside an unchanged window (a sidebar, a split opening) is fitted at once.
  */
 export const FIT_OBSERVER_DEFER_MS = 100;
 /** The same for a font-size slider: each step changes the cell size, only the last one the PTY. */
@@ -173,6 +177,8 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
 
   /** The cause of the fit that is pending; the newest one that names itself wins. */
   let pendingCause: ResizeCause | null = null;
+  /** When the pending observer defer (`timer`) fires; the window event's hold may not wait past it. */
+  let deferUntil: number | null = null;
   const runNow = (fallback: ResizeCause) => {
     const cause = pendingCause ?? fallback;
     pendingCause = null;
@@ -184,6 +190,7 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
     if (timer === null) return;
     clearTimer(timer);
     timer = null;
+    deferUntil = null;
   };
   const dropHold = () => {
     if (holdTimer !== null) clearTimer(holdTimer);
@@ -250,6 +257,12 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       }
     },
     hold(cause, quietMs = FIT_WINDOW_SETTLE_MS) {
+      // The window's own event claims a pending observer defer, but the fit still lands by the
+      // defer's deadline: the report came with the final box as often as not (a tile, a Zoom that
+      // keeps the height), and restarting a whole quiet window would double the wait. Events that
+      // keep coming (a live resize) extend the hold as before.
+      const bound = cause === "window-resize" && deferUntil !== null ? Math.max(0, deferUntil - now()) : null;
+      if (bound !== null) quietMs = Math.min(quietMs, bound);
       holdCause = cause;
       pendingCause = cause;
       held = true;
@@ -288,8 +301,10 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
         // Leave room for a window event that follows this report; its `hold` drops the wait.
         pendingCause = "observer";
         const wait = Math.max(observedDefer, lastRun + minInterval - at);
+        deferUntil = at + wait;
         timer = setTimer(() => {
           timer = null;
+          deferUntil = null;
           runNow("observer");
         }, wait);
       } else scheduler.request("observer");

@@ -75,6 +75,9 @@ describe("resize causes name what moved the box", () => {
     const toggle = panel.slice(panel.indexOf("function toggleExplorerSidebar()"), panel.indexOf("function setExplorerOpenTarget"));
     expect(toggle).toContain('revealTab(activeId, "observer")');
     expect(toggle).not.toMatch(/revealTab\(activeId\)/);
+    // revealTab hands the cause on to the session untouched (a remap or a dropped argument re-tags the resize a reveal).
+    const revealTab = panel.slice(panel.indexOf("function revealTab("), panel.indexOf("function revealTab(") + 260);
+    expect(revealTab).toContain("session.reveal(cause)");
     const resize = panel.slice(panel.indexOf("const finish = () => {", panel.indexOf("explorerResizing = true")), panel.indexOf('window.addEventListener("pointermove", onMove);', panel.indexOf("explorerResizing = true")));
     expect(resize).toContain('revealTab(activeId, "drag-settle")');
   });

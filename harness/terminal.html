@@ -3154,8 +3154,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[role="tabpanel"]').length === 2);
           const explorerToggle = visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0];
           if (!explorerToggle) throw new Error("Missing terminal-explorer-sidebar-toggle");
+          // The toggle narrows panes that stay on screen: their resize is a layout change ("observer"), never a reveal.
+          const { terminalResizeLog: explorerResizeLog } = await import("../src/lib/terminal/resizeLog.ts");
+          const explorerCausesSince = (index) => explorerResizeLog.entries().slice(index).filter((entry) => entry.kind === "resize").map((entry) => entry.cause);
+          let explorerLogMark = explorerResizeLog.entries().length;
           explorerToggle.click();
           const explorerAside = await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]')[0]);
+          await waitFor(() => explorerCausesSince(explorerLogMark).length > 0);
+          await wait(150);
+          const explorerOpenCauses = explorerCausesSince(explorerLogMark);
+          check(`G1: opening the explorer logs its resize as observer, not reveal and not dropped (${JSON.stringify(explorerOpenCauses)})`, () => explorerOpenCauses.length > 0 && explorerOpenCauses.every((cause) => cause === "observer"));
           check("G1: toggling File Explorer sidebar docks beside a 2-pane split without forcing a 3rd split pane", () => {
             const panes = visible('[role="tabpanel"]');
             // The open target is the app-wide setting, "auto" by default.
@@ -3168,8 +3176,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               Boolean(splitTarget)
             );
           });
+          explorerLogMark = explorerResizeLog.entries().length;
           explorerToggle.click();
           await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
+          await waitFor(() => explorerCausesSince(explorerLogMark).length > 0);
+          await wait(150);
+          const explorerCloseCauses = explorerCausesSince(explorerLogMark);
+          check(`G1: closing the explorer logs its resize as observer, not reveal and not dropped (${JSON.stringify(explorerCloseCauses)})`, () => explorerCloseCauses.length > 0 && explorerCloseCauses.every((cause) => cause === "observer"));
 
           // Session Typer: brand icon on trigger + File Explorer option
           const typerBtn = visible('[aria-label="New session type"]')[0];

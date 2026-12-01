@@ -159,6 +159,40 @@ describe("fit scheduler: a discrete window size change is one fit", () => {
     }
   });
 
+  it("fits a width-only change no later than the defer bound after the first report, however late the window's event comes", () => {
+    // The first report already carries the final box (a tile, or a Zoom that keeps the height): the
+    // window event's hold must not restart a full quiet window and double the wait.
+    for (const gap of [0, 20, 50, 95, FIT_OBSERVER_DEFER_MS - 1]) {
+      const r = rig();
+      r.setBox(98, 38);
+      r.setViewport("1400x900");
+      r.scheduler.observed();
+      r.advance(gap);
+      r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+      r.advance(1000);
+      expect(r.fits, `gap ${gap}`).toHaveLength(1);
+      expect(r.fits[0]!.cols).toBe(98);
+      expect(r.fits[0]!.cause).toBe("window-resize");
+      expect(r.fits[0]!.at - 1000, `gap ${gap}`).toBeLessThanOrEqual(FIT_OBSERVER_DEFER_MS);
+    }
+  });
+
+  it("keeps extending a window live-resize's hold after the first event claimed the wait", () => {
+    const r = rig();
+    r.setBox(98, 38);
+    r.setViewport("1400x900");
+    r.scheduler.observed();
+    r.advance(95);
+    // The first event lands near the end of the wait; the gesture goes on, so no fit may land mid-gesture.
+    for (let frame = 0; frame < 10; frame++) {
+      r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+      r.advance(16);
+    }
+    expect(r.fits.length).toBeLessThanOrEqual(1);
+    r.advance(1000);
+    expect(r.fits.length).toBeLessThanOrEqual(2);
+  });
+
   it("fits a layout change inside an unchanged window at once, as before the defer existed", () => {
     // A sidebar or explorer toggle, a split opening: no window event follows, so nothing waits for one.
     const r = rig();

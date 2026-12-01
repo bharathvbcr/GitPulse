@@ -70,7 +70,9 @@ function size(value: GridSize | null): string {
 }
 
 export function formatEntry(entry: ResizeLogEntry, origin: number | null): string {
-  const t = origin === null ? "term" : `+${((entry.at - origin) / 1000).toFixed(3)}s`;
+  // The app log stamps whole seconds, so a sink line carries its own wall-clock millisecond:
+  // the gap between two resizes (width, then height) is read from the difference.
+  const t = origin === null ? `term@${Math.round(entry.at)}` : `+${((entry.at - origin) / 1000).toFixed(3)}s`;
   switch (entry.kind) {
     case "resize":
       return `${t} resize ${entry.sessionId} cause=${entry.cause} ${size(entry.from)} -> ${size(entry.to)} renderer=${entry.renderer}`;

@@ -59,13 +59,26 @@ describe("the resize log", () => {
     expect(log.entries().at(-1)).toMatchObject({ kind: "flicker" });
   });
 
+  it("stamps each sink line with its own millisecond, so the gap between two resizes can be read from the app log", () => {
+    // The app log stamps whole seconds, which cannot bound a width -> height gap under a second.
+    const sink = vi.fn();
+    const c = clock();
+    const log = createResizeLog({ now: c.now, sink });
+    log.resize({ sessionId: "s1", cause: "observer", from: grid(71, 38), to: grid(98, 38), renderer: "dom" });
+    c.advance(137);
+    log.resize({ sessionId: "s1", cause: "window-resize", from: grid(98, 38), to: grid(98, 47), renderer: "dom" });
+    const stamps = sink.mock.calls.map(([line]) => Number(/^term@(\d+) /.exec(line as string)![1]));
+    expect(stamps).toHaveLength(2);
+    expect(stamps[1]! - stamps[0]!).toBe(137);
+  });
+
   it("sends a one-line summary of each event but not the marker to the sink, and survives a throwing sink", () => {
     const sink = vi.fn();
-    const log = createResizeLog({ now: () => 1, sink });
+    const log = createResizeLog({ now: () => 1_700_000_000_123, sink });
     log.resize({ sessionId: "s1", cause: "dpr", from: grid(1, 1), to: grid(2, 2), renderer: "dom" });
     log.markFlicker();
     expect(sink).toHaveBeenCalledTimes(1);
-    expect(sink.mock.calls[0]![0]).toBe("term resize s1 cause=dpr 1x1 -> 2x2 renderer=dom");
+    expect(sink.mock.calls[0]![0]).toBe("term@1700000000123 resize s1 cause=dpr 1x1 -> 2x2 renderer=dom");
     const bad = createResizeLog({ now: () => 1, sink: () => { throw new Error("backend down"); } });
     expect(() => bad.resize({ sessionId: "s", cause: "unknown", from: null, to: grid(1, 1), renderer: "dom" })).not.toThrow();
     expect(bad.entries()).toHaveLength(1);
