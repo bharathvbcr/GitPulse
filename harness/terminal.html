@@ -2620,11 +2620,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        * after that script has run. The release app told each pane's PTY twice on every grow
        * (observer, then window-resize ~98 ms later) and once on every shrink.
        *
-       * STATUS: this check PASSES on current code, in Chrome and in WebKit (also with a real NSWindow
-       * resized and zoomed natively, driven by a scratch runner): the engine delivers the window's
-       * `resize` event before the ResizeObserver reports, so the window event's hold owns the fit. The
-       * release app's order is different (observer first), and nothing here forces that order; until an
-       * instrumented release run shows it, this is a characterization of the layout, not the repro.
+       * STATUS: opt-in (`?only=winzoom`, about 14 s on its own; the default run ends within ~30 s of
+       * its 300 s deadline, so it is not part of it). The PTY-count checks pass on the old code too:
+       * the engine delivers the window's `resize` before the ResizeObserver reports, so the window
+       * event's hold owns the fit. What does tell the old dock from the CSS-length one is the
+       * ResizeObserver count per terminal box: the pixel height derived in script gave each box its
+       * new width and, a render later, its new height (two reports, ~8.6 ms apart in Chrome), and
+       * the CSS height gives one. Checked against 3ef0bdd3e's TerminalDock.svelte and dockMetrics.ts:
+       * "each terminal box reports one size change" fails there in Chrome and WebKit.
+       *
+       * It then un-maximizes the dock and drives its handle with pointer events and the keyboard,
+       * reading `getComputedStyle(dock).height` from the engine: mid-drag it follows the pointer
+       * while the store keeps its value, release commits it, ArrowUp/ArrowDown move it by
+       * TERMINAL_DOCK_RESIZE_STEP. (Making the rendered height ignore the drag fails the mid-drag check.)
        *
        * The page is hosted in a frame (`?only=winzoom`, see the top of this script) and the frame's
        * width and height change in one statement, which is what Zoom does to a window: the frame's
