@@ -625,7 +625,7 @@
             const text = clipboardWrites.at(-1) ?? "";
             return text.includes("/Applications/GitPulse.app/Contents/MacOS/gitpulse-mcp") && text.includes("claude plugin list --json");
           }));
-          check("copying the prompt confirms in the panel", await until(() => connectText().includes("Copied. Paste it into Claude Code or Codex.")));
+          check("copying the prompt confirms in the panel", await until(() => connectText().includes("Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity.")));
 
           // Scan and pick.
           const scanButton = [...document.querySelectorAll("#manvi-section-model button")].find((b) => b.textContent.includes("Scan local servers"));
