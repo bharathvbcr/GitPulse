@@ -195,12 +195,21 @@ function renameGroupColors(
   return [...kept, { group: newGroup, color: source.color }];
 }
 
+/**
+ * Collapsed groups once `tab` is shown: its group opens so the tab is on
+ * screen, unless the tab is pinned, because a collapse never hides a pinned tab
+ * (`computeTabLayout`), and opening the group would undo the collapse for nothing.
+ */
+function revealTab(collapsed: string[], tab: Pick<TabRecord, "group" | "pinned"> | undefined): string[] {
+  const group = tab?.group;
+  if (!group || tab.pinned || !collapsed.includes(group)) return collapsed;
+  return collapsed.filter((g) => g !== group);
+}
+
 function expandGroupForTab(ws: WorkspaceTabs, tabId: string | null): string[] {
   const collapsed = ws.collapsedGroups ?? [];
   if (!tabId || collapsed.length === 0) return collapsed;
-  const tab = ws.tabs.find((t) => t.id === tabId);
-  if (!tab?.group || !collapsed.includes(tab.group)) return collapsed;
-  return collapsed.filter((g) => g !== tab.group);
+  return revealTab(collapsed, ws.tabs.find((t) => t.id === tabId));
 }
 
 export function openTab(
@@ -232,10 +241,8 @@ export function openTab(
           }
         : tab,
     );
-    let collapsedGroups = cleanCollapsedGroups(tabs, ws.collapsedGroups ?? []);
-    if (shouldActivate && tabGroup && collapsedGroups.includes(tabGroup)) {
-      collapsedGroups = collapsedGroups.filter((g) => g !== tabGroup);
-    }
+    const cleaned = cleanCollapsedGroups(tabs, ws.collapsedGroups ?? []);
+    const collapsedGroups = shouldActivate ? revealTab(cleaned, tabs.find((tab) => tab.id === id)) : cleaned;
     return {
       ok: true,
       created: false,
@@ -264,10 +271,8 @@ export function openTab(
     color: resolveColor(null, extras.color, extras.color !== undefined),
   };
   const tabs = [...ws.tabs, tab];
-  let collapsedGroups = cleanCollapsedGroups(tabs, ws.collapsedGroups ?? []);
-  if (shouldActivate && tabGroup && collapsedGroups.includes(tabGroup)) {
-    collapsedGroups = collapsedGroups.filter((g) => g !== tabGroup);
-  }
+  const cleaned = cleanCollapsedGroups(tabs, ws.collapsedGroups ?? []);
+  const collapsedGroups = shouldActivate ? revealTab(cleaned, tab) : cleaned;
   return {
     ok: true,
     created: true,

@@ -464,6 +464,35 @@ describe("RepoTabBar", () => {
       }
     });
 
+    it("keeps a pinned repository on the strip when its group is collapsed", async () => {
+      await repoStore.openRepo("/projects/kit/anchor", { allowBroken: true, activate: false });
+      await repoStore.openRepo("/projects/kit/drifter", { allowBroken: true, activate: false });
+      await repoStore.openRepo("/projects/solo/app", { allowBroken: true, activate: true });
+      const [anchor, drifter] = get(repoStore).openTabs;
+      try {
+        repoStore.setTabGroup(anchor.id, "kit");
+        repoStore.setTabGroup(drifter.id, "kit");
+        repoStore.pinTab(anchor.id, true);
+        repoStore.setGroupCollapsed("kit", true);
+
+        const { body } = render(RepoTabBar);
+        expect(body).toContain('data-group-head="kit"');
+        expect(body).toContain(">anchor</span>");
+        expect(body).not.toContain(">drifter</span>");
+        expect(body).toContain("Group kit, 2 repositories, collapsed, 1 pinned shown");
+
+        // Opening the pinned tab leaves the group collapsed: it is already on screen.
+        await repoStore.activateTab(anchor.id);
+        expect(get(repoStore).collapsedGroups).toContain("kit");
+        expect(render(RepoTabBar).body).not.toContain(">drifter</span>");
+      } finally {
+        repoStore.ungroupTabs();
+        while (get(repoStore).openTabs.length > 0) {
+          await repoStore.closeActiveTab();
+        }
+      }
+    });
+
     it("collapses inactive tabs running active shells and indicates shells on the group header", async () => {
       await repoStore.openRepo("/projects/tools/lint", { allowBroken: true, activate: true });
       await repoStore.openRepo("/projects/tools/format", { allowBroken: true, activate: false });

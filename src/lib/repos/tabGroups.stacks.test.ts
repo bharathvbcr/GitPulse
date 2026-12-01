@@ -151,3 +151,21 @@ describe("worktree stacks in the strip layout", () => {
     expect(labels).toEqual(["work/api", "home/api"]);
   });
 });
+
+describe("pinned checkouts in collapsed groups", () => {
+  it("keeps a stack on screen when one of its checkouts is pinned", () => {
+    const tabs = [
+      checkout(ROOT, ROOT, { group: "core" }),
+      checkout(ROOT, wt("lane"), { group: "core", pinned: true }),
+      repoTab("/code/Solo", { group: "core" }),
+      repoTab("/code/Other", { isActive: true }),
+    ];
+    const collapsed = computeTabLayout(tabs, ["core"], undefined, [], ON);
+    expect(drawn(collapsed.visibleItems)).toEqual(["[core]", "{GitPulse:2}", "Other"]);
+    expect(collapsed.stacks[0].isInsideCollapsedGroup).toBe(false);
+
+    const inactive = computeTabLayout(tabs, [], undefined, [], ON, { collapseInactive: true });
+    expect(drawn(inactive.visibleItems)).toEqual(["[core]", "{GitPulse:2}", "Other"]);
+    expect(inactive.groups[0].collapsedInactiveCount).toBe(1);
+  });
+});
