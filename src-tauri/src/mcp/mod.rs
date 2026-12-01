@@ -68,6 +68,19 @@ mod tool_alias_tests;
 // Unix-only: its fixtures are `git init`s and it runs the tools in-process.
 #[cfg(all(test, unix))]
 mod trust_sweep_tests;
+
+/// Write tools that act on the host and never on a repository, so there is no
+/// repository for a trust check to refuse. Each is a decision, and each must sit
+/// behind a tool family the person turns on (checked in `trust_sweep_tests`):
+/// without that gate an agent in an untrusted repository could drive the host
+/// with nothing at all standing in the way. It lives here, not in that Unix-only
+/// sweep, because the write-coverage test in `tests` reads it on every platform.
+#[cfg(test)]
+const REPOSITORY_INDEPENDENT_WRITES: &[(&str, &str)] = &[(
+    "waylode_awake_session",
+    "holds or releases this Mac's Keep Awake session; repo_path is documented as ignored, and the call is \
+     refused until the person enables the `awake` family in tools.json",
+)];
 #[cfg(test)]
 mod turn_checkpoints_tool_tests;
 pub mod uri;
@@ -14384,7 +14397,7 @@ mod tests {
                 "waylode_merge_tasks",
             ])
             .chain(
-                super::trust_sweep_tests::REPOSITORY_INDEPENDENT_WRITES
+                super::REPOSITORY_INDEPENDENT_WRITES
                     .iter()
                     .map(|(name, _)| *name),
             )

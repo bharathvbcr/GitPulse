@@ -2623,6 +2623,8 @@ fn a_build_from_another_worktree_takes_over_the_marker_and_the_target_is_no_long
     assert!(!evidence.contains("owner_worktree_gone"), "{evidence}");
 }
 
+// Plants a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn the_owner_marker_never_writes_through_a_symlink_planted_at_its_temporary_name() {
     let (_temp, root) = temp_root();
