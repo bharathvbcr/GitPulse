@@ -92,6 +92,7 @@ pub enum AgentKind {
     DevCouncil,
     Manvi,
     Cursor,
+    Grok,
 }
 
 impl AgentKind {
@@ -110,6 +111,7 @@ impl AgentKind {
             Self::DevCouncil => "devcouncil",
             Self::Manvi => "manvi",
             Self::Cursor => "cursor",
+            Self::Grok => "grok",
         }
     }
 }
@@ -146,6 +148,10 @@ fn classify_as(exec: &str, arg1: Option<&str>, windows: bool) -> Option<AgentKin
     }
     if base == "codex" {
         return Some(AgentKind::Codex);
+    }
+    // The Grok CLI installs a native binary named `grok`.
+    if base == "grok" {
+        return Some(AgentKind::Grok);
     }
     // The app bundle's binary is `Antigravity` (capitalised); the CLI is `agy`
     // (or `antigravity`). Helpers (`Antigravity Helper`) are neither.
@@ -256,6 +262,7 @@ fn is_cursor_agent_launch(exec: &str, argv: &[String]) -> bool {
 pub(crate) fn name_selects_procargs(name: &str) -> bool {
     name == "claude"
         || name == "codex"
+        || name == "grok"
         || name == "agy"
         || name.eq_ignore_ascii_case("antigravity")
         || name == "language_server"
@@ -1630,7 +1637,8 @@ impl Scanner {
                 AgentKind::Antigravity
                 | AgentKind::DevCouncil
                 | AgentKind::Manvi
-                | AgentKind::Cursor => &mut other,
+                | AgentKind::Cursor
+                | AgentKind::Grok => &mut other,
             };
             if tree.is_some() {
                 count.launched += 1;
@@ -7237,6 +7245,10 @@ pub(crate) mod tests {
                 None,
             ),
             ("/usr/local/bin/manvi", None, Some(AgentKind::Manvi)),
+            ("/Users/me/.grok/bin/grok", None, Some(AgentKind::Grok)),
+            // Only the CLI's own binary name: a helper or a path under a grok directory is not it.
+            ("/Users/me/.grok/bin/grok-helper", None, None),
+            ("/usr/local/bin/groks", None, None),
             (
                 "/opt/homebrew/bin/node",
                 Some("/Users/me/Code/DevCouncil/bin/devcouncil.js"),
@@ -7888,6 +7900,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_grok_ancestor_is_identity_evidence_like_any_other_agent() {
+        // grok (pid 20) -> zsh (21) -> the caller (22).
+        let tree: HashMap<i32, (ProcLink, Option<(AgentKind, bool)>)> = HashMap::from([
+            (
+                20,
+                (
+                    ProcLink {
+                        ppid: 1,
+                        start_us: 100,
+                    },
+                    Some((AgentKind::Grok, false)),
+                ),
+            ),
+            (
+                21,
+                (
+                    ProcLink {
+                        ppid: 20,
+                        start_us: 200,
+                    },
+                    None,
+                ),
+            ),
+            (
+                22,
+                (
+                    ProcLink {
+                        ppid: 21,
+                        start_us: 300,
+                    },
+                    None,
+                ),
+            ),
+        ]);
+        assert_eq!(
+            ancestor_agent_identity_from(
+                22,
+                |pid| tree.get(&pid).cloned(),
+                |pid| Some(u64::from(pid))
+            ),
+            Some((20, Some(20), AgentKind::Grok))
+        );
+        assert_eq!(AgentKind::Grok.name(), "grok");
+        assert!(!AgentKind::Grok.is_ide_hosted());
+    }
+
+    #[test]
     fn a_descendant_whose_arguments_could_not_be_read_is_no_evidence() {
         let tmp = tempfile::tempdir().unwrap();
         let (mut table, mut fx, repo, _other) = real_antigravity_table(tmp.path());
@@ -7907,6 +7966,7 @@ pub(crate) mod tests {
             AgentKind::Codex,
             AgentKind::DevCouncil,
             AgentKind::Manvi,
+            AgentKind::Grok,
         ] {
             let mut table = SessionTable::from(vec![agent_row(10, 1, 1, kind)]);
             let mut fx = ProcFixture::default();
@@ -8255,6 +8315,8 @@ pub(crate) mod tests {
     fn argument_reads_are_limited_to_names_and_paths_that_could_be_agents() {
         assert!(name_selects_procargs("claude"));
         assert!(name_selects_procargs("codex"));
+        assert!(name_selects_procargs("grok"));
+        assert!(!name_selects_procargs("grok-helper"));
         assert!(name_selects_procargs("node"));
         assert!(name_selects_procargs("node20"));
         assert!(name_selects_procargs("bun"));
