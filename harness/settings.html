@@ -528,7 +528,14 @@
           await until(() => document.querySelector('[role="dialog"]'));
           await harnessStore.refresh();
           check("the settings dialog opens", document.querySelector('[role="dialog"]'));
-          check("the rail lists ten categories", document.querySelectorAll('[id^="settings-tab-"]').length === 10);
+          // The rail's categories in order, as SETTINGS_SECTIONS ships them: Features
+          // (3f54652a2), Mods, Terminal and Profiles (790f95a51) and Keep Awake
+          // (af3d49ea2) joined the ten this page was written against.
+          const railIds = [...document.querySelectorAll('[id^="settings-tab-"]')].map((node) => node.id.slice("settings-tab-".length));
+          check("the rail lists the fifteen categories in catalog order", railIds.join(",") === [
+            "appearance", "layout", "views", "features", "mods", "terminal", "profiles", "graph",
+            "diff", "analysis", "agents", "permissions", "hygiene", "awake", "updates",
+          ].join(","));
           check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
 
