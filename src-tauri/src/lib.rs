@@ -13,11 +13,11 @@ mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
 mod agent_connect;
+pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
-pub mod agent_env;
 pub mod browser;
 pub mod ci_local;
 pub mod codeintel;

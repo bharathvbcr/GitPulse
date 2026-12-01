@@ -1990,7 +1990,10 @@ fn load_entries(path: &Path) -> Result<(Vec<Entry>, Vec<Entry>), String> {
                 entries.push(Entry::Corrupt {
                     row_id,
                     raw_line: sanitize_raw_line(trimmed),
-                    detail: format!("unsupported or malformed ledger row on line {}: {detail}", idx + 1),
+                    detail: format!(
+                        "unsupported or malformed ledger row on line {}: {detail}",
+                        idx + 1
+                    ),
                 });
                 continue;
             }

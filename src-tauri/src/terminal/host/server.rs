@@ -490,9 +490,10 @@ impl Host {
             Request::StopAll => json(engine::shutdown_sessions(&self.engine)?),
             Request::List => json(engine::list_sessions(&self.engine)?),
             Request::Context { session } => json(engine::session_context(&self.engine, &session)?),
-            Request::Foreground { session } => {
-                json(crate::terminal::engine_foreground_fast(&self.engine, &session)?)
-            }
+            Request::Foreground { session } => json(crate::terminal::engine_foreground_fast(
+                &self.engine,
+                &session,
+            )?),
             Request::ListeningPorts { session } => {
                 json(engine::session_listening_ports(&self.engine, &session)?)
             }
@@ -958,7 +959,11 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             break exit_code::IDLE;
         }
         let idle = host.link.is_idle() && host.session_count() == 0;
-        let idle_for = clock.look(host.link.visits.load(Ordering::Acquire), idle, Instant::now());
+        let idle_for = clock.look(
+            host.link.visits.load(Ordering::Acquire),
+            idle,
+            Instant::now(),
+        );
         if idle_for.is_some_and(|idle_for| idle_for >= config.idle_exit) {
             log::info!(target: "terminal_host", "no app and no sessions for {:?}; exiting", config.idle_exit);
             break exit_code::IDLE;
@@ -1147,14 +1152,20 @@ mod tests {
             wakeups: None,
         };
         let (done, exited) = mpsc::channel();
-        crate::supervisor::spawn_one_of_many("unit-visit-ptyd", "unit test visited host", move || {
-            let _ = done.send(super::serve_for_unit_test(
-                config,
-                crate::terminal::Engine::default(),
-            ));
-        })
+        crate::supervisor::spawn_one_of_many(
+            "unit-visit-ptyd",
+            "unit test visited host",
+            move || {
+                let _ = done.send(super::serve_for_unit_test(
+                    config,
+                    crate::terminal::Engine::default(),
+                ));
+            },
+        )
         .unwrap();
-        let socket = dir.path().join(crate::terminal::host::socket_name(super::PROTOCOL));
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
         let bound_by = Instant::now() + Duration::from_secs(10);
         while !socket.exists() && Instant::now() < bound_by {
             std::thread::sleep(Duration::from_millis(100));
@@ -1173,7 +1184,10 @@ mod tests {
             };
             write_frame(&mut stream, &hello, &[]).unwrap();
             let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
-            assert!(decode::<serde_json::Value>(&reply).unwrap().get("ok").is_some());
+            assert!(decode::<serde_json::Value>(&reply)
+                .unwrap()
+                .get("ok")
+                .is_some());
             // Short enough that the original deadline (500 ms away) is still
             // ahead when the app leaves.
             std::thread::sleep(Duration::from_millis(150));
@@ -1289,20 +1303,34 @@ mod tests {
             wakeups: None,
         };
         let (done, exited) = mpsc::channel();
-        crate::supervisor::spawn_one_of_many("unit-retire-ptyd", "unit test retired host", move || {
-            let _ = done.send(super::serve_for_unit_test(
-                config,
-                crate::terminal::Engine::default(),
-            ));
-        })
+        crate::supervisor::spawn_one_of_many(
+            "unit-retire-ptyd",
+            "unit test retired host",
+            move || {
+                let _ = done.send(super::serve_for_unit_test(
+                    config,
+                    crate::terminal::Engine::default(),
+                ));
+            },
+        )
         .unwrap();
-        let socket = dir.path().join(crate::terminal::host::socket_name(super::PROTOCOL));
+        let socket = dir
+            .path()
+            .join(crate::terminal::host::socket_name(super::PROTOCOL));
         assert!(
             wait_until(Duration::from_secs(10), || socket.exists()),
             "the host never bound its socket"
         );
         let mut stream = UnixStream::connect(&socket).unwrap();
-        write_frame(&mut stream, &Envelope { id: 1, request: Request::Retire }, &[]).unwrap();
+        write_frame(
+            &mut stream,
+            &Envelope {
+                id: 1,
+                request: Request::Retire,
+            },
+            &[],
+        )
+        .unwrap();
         let (reply, _) = read_frame(&mut stream).unwrap().unwrap();
         let reply = decode::<serde_json::Value>(&reply).unwrap();
         assert_eq!(

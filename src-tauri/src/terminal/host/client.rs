@@ -704,14 +704,10 @@ impl HostClient {
         let after: Vec<_> = before
             .into_iter()
             .filter_map(|report| {
-                let dir = report
-                    .socket
-                    .parent()
-                    .unwrap_or(&self.inner.config.dir);
-                let status = report.status.after_rescan(super::legacy::inspect(
-                    dir,
-                    report.protocol,
-                ))?;
+                let dir = report.socket.parent().unwrap_or(&self.inner.config.dir);
+                let status = report
+                    .status
+                    .after_rescan(super::legacy::inspect(dir, report.protocol))?;
                 Some(super::legacy::LegacyHostReport { status, ..report })
             })
             .collect();
@@ -943,7 +939,11 @@ impl HostClient {
     /// `HostClient::ack` sent without waiting for the host's answer: the
     /// price of the one-way form, for `terminal/tests/ack_cost.rs` to read.
     #[cfg(test)]
-    pub(in crate::terminal) fn ack_one_way(&self, session: &str, bytes: usize) -> Result<(), String> {
+    pub(in crate::terminal) fn ack_one_way(
+        &self,
+        session: &str,
+        bytes: usize,
+    ) -> Result<(), String> {
         let Some(conn) = self.inner.current() else {
             return Ok(());
         };
@@ -1503,7 +1503,8 @@ impl Inner {
                         Err(error)
                             if matches!(
                                 error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::ConnectionRefused
                             ) =>
                         {
                             self.start_host()
@@ -2679,7 +2680,10 @@ mod sweep_tests {
         std::thread::sleep(Duration::from_millis(1200));
         let laps = conn.sweeps.load(Ordering::Relaxed);
         conn.close();
-        assert!(laps <= 2, "the sweeper looked {laps} times in 1.2 s of idling");
+        assert!(
+            laps <= 2,
+            "the sweeper looked {laps} times in 1.2 s of idling"
+        );
     }
 
     /// What the quiet must not cost: a call still fails when it is due, though
@@ -2689,11 +2693,24 @@ mod sweep_tests {
         let (conn, _peer) = silent_connection();
         std::thread::sleep(Duration::from_millis(100));
         let started = Instant::now();
-        let outcome = conn.call(Request::Hello { protocol: PROTOCOL, build: String::new() }, &[], Duration::from_millis(300));
+        let outcome = conn.call(
+            Request::Hello {
+                protocol: PROTOCOL,
+                build: String::new(),
+            },
+            &[],
+            Duration::from_millis(300),
+        );
         let waited = started.elapsed();
         conn.close();
-        assert_eq!(outcome, Err("The terminal host did not answer in time.".to_string()));
-        assert!(waited >= Duration::from_millis(300), "failed early: {waited:?}");
+        assert_eq!(
+            outcome,
+            Err("The terminal host did not answer in time.".to_string())
+        );
+        assert!(
+            waited >= Duration::from_millis(300),
+            "failed early: {waited:?}"
+        );
         assert!(
             waited < crate::test_support::coverage_relaxed(Duration::from_millis(550)),
             "failed late: {waited:?}"

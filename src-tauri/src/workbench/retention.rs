@@ -100,15 +100,14 @@ fn verify_workbench_schema_compatible(conn: &rusqlite::Connection) -> Result<(),
     if !has_work_meta {
         return Ok(());
     }
-    let version: Option<i64> = match conn.query_row(
-        "SELECT version FROM work_meta WHERE id = 1",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(v) => Some(v),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(format!("cannot read work_meta version: {e}")),
-    };
+    let version: Option<i64> =
+        match conn.query_row("SELECT version FROM work_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(format!("cannot read work_meta version: {e}")),
+        };
     let Some(version) = version else {
         return Ok(());
     };

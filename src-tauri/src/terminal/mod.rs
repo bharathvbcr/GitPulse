@@ -54,9 +54,9 @@ pub use session_ledger::{
     SessionEndState, SessionLedger, SessionLedgerOffer, SessionLedgerView, SessionReopenCheck,
     TerminalResume, SESSION_LEDGER_EVENT,
 };
-use sink::OutputSlot;
 #[cfg(feature = "gui")]
 pub use sink::OutputChannel;
+use sink::OutputSlot;
 pub use sink::{OutputSink, END_OF_OUTPUT};
 use std::collections::HashMap;
 use std::io::{Read, Write};
