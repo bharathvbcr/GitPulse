@@ -5231,18 +5231,18 @@ done
     }
 
     /// Ignored by default: points the version probe and fd delivery at a REAL
-    /// `manvi` binary (`WAYLODE_REAL_MANVI=/path/to/manvi`) with a fake key.
+    /// `manvi` binary (`WAYLODE_TEST_REAL_MANVI=/path/to/manvi`) with a fake key.
     /// The probe must accept it; a valid payload on the descriptor must let
     /// `manvi version --json` start (it reads the descriptor before anything
     /// else), and an unknown provider name must make it exit non-zero without
     /// echoing the payload, which proves it read the descriptor we gave it.
     #[cfg(unix)]
     #[test]
-    #[ignore = "needs WAYLODE_REAL_MANVI=/path/to/a manvi that accepts_credential_fd"]
+    #[ignore = "needs WAYLODE_TEST_REAL_MANVI=/path/to/a manvi that accepts_credential_fd"]
     fn a_real_manvi_accepts_the_probe_and_reads_the_key_from_the_descriptor() {
         use crate::harness::anthropic_account::Detection;
         const KEY: &str = "sk-ant-api03-real-manvi-fixture-0123456789";
-        let binary = std::env::var("WAYLODE_REAL_MANVI").expect("WAYLODE_REAL_MANVI");
+        let binary = std::env::var("WAYLODE_TEST_REAL_MANVI").expect("WAYLODE_TEST_REAL_MANVI");
         let dir = tempfile::TempDir::new().unwrap();
         let mem = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
         mem.put(
@@ -5255,11 +5255,10 @@ done
             &binary,
             || Detection::Absent,
             || {
-                crate::harness::claude_key::Keychain::system_with(
-                    true,
+                Ok(crate::harness::claude_key::Keychain::at(
                     program.clone(),
                     mem.clone(),
-                )
+                ))
             },
         )
         .unwrap_or_else(|e| panic!("the real manvi was refused: {}", e.message()));
