@@ -1038,7 +1038,11 @@ release builds use the stable toolchain and set no AVX-512 cfg or target
 feature, so that backend is not compiled, and the 4.1.3 copy under `snow` uses
 only x-only X25519, which the advisory exempts (see `src-tauri/deny.toml`).
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
-`overrides` pin `zod` to `^4.6.7` and `minimatch@^10` dependents to `11.0.9`;
+`overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.9`,
+`cross-spawn@^7` to `7.1.0` (GHSA-ghv9-86vm-4v8m, first patched release) and
+`glob@^13` to `14.0.6` (GHSA-qxr8-q827-836c; no 13.x release is patched, and the
+Expo tooling only calls `glob`, `globSync` and `glob.sync`, which 14.x keeps;
+`glob@7` stays below the affected range);
 `decode-uri-component` (GHSA-qr28-fpjm-wq7f, GHSA-vcc3-ghjq-m6fr) stays at 0.2.2
 because its only patched release (0.5.1) is ESM-only and breaks the `require` in
 `query-string@7` that `expo-router` bundles. A bun patch

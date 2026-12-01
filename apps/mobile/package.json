@@ -34,7 +34,9 @@
   },
   "overrides": {
     "zod": "^4.6.7",
-    "minimatch@^10": "11.0.9"
+    "minimatch@^10": "11.0.9",
+    "cross-spawn@^7": "7.1.0",
+    "glob@^13": "14.0.6"
   },
   "devDependencies": {
     "@expo/config-plugins": "~55.0.0",

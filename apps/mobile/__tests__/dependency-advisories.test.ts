@@ -53,6 +53,50 @@ describe("production advisory floors (bun audit --prod)", () => {
       expect(affected, `minimatch@${v}`).toBe(false);
     }
   });
+
+  it("has no cross-spawn in the affected 7.0.0 to 7.1.0 range (GHSA-ghv9-86vm-4v8m)", () => {
+    // First patched release is 7.1.0; the advisory also covers everything below 6.0.7.
+    const versions = locked.get("cross-spawn") ?? [];
+    expect(versions.length).toBeGreaterThan(0);
+    for (const v of versions) {
+      const major = Number(v.split(".")[0]);
+      const affected = major === 7 ? !atLeast(v, "7.1.0") : !atLeast(v, "6.0.7");
+      expect(affected, `cross-spawn@${v}`).toBe(false);
+    }
+  });
+
+  it("has no glob in the affected 13.0.5 to 14.0.5 range (GHSA-qxr8-q827-836c)", () => {
+    // The only patched release is 14.0.6 (no 13.x fix). glob 7.x sits below the
+    // affected range and must stay there: it is what rimraf@3 and test-exclude pin.
+    const versions = locked.get("glob") ?? [];
+    expect(versions.length).toBeGreaterThan(0);
+    for (const v of versions) {
+      const affected = atLeast(v, "13.0.5") && !atLeast(v, "14.0.6");
+      expect(affected, `glob@${v}`).toBe(false);
+    }
+  });
+
+  it("keeps the glob entry points that the Expo config tooling calls", () => {
+    // @expo/config-plugins and @expo/config call globSync, @expo/config calls
+    // glob.sync, and expo-updates / @expo/fingerprint call the async glob.
+    const mobileRoot = path.resolve(__dirname, "..");
+    const requireFromPlugins = createRequire(
+      require.resolve("@expo/config-plugins/package.json", { paths: [mobileRoot] }),
+    );
+    const globModule = requireFromPlugins("glob") as {
+      globSync: (pattern: string, opts: { cwd: string }) => string[];
+      glob: (pattern: string, opts: { cwd: string }) => Promise<string[]>;
+      sync: (pattern: string, opts: { cwd: string }) => string[];
+    };
+    const cwd = path.join(mobileRoot, "__tests__");
+    expect(globModule.globSync("dependency-advisories.test.@(ts|js)", { cwd })).toEqual([
+      "dependency-advisories.test.ts",
+    ]);
+    expect(globModule.sync("dependency-advisories.test.ts", { cwd })).toHaveLength(1);
+    return globModule.glob("dependency-advisories.test.ts", { cwd }).then((found) => {
+      expect(found).toEqual(["dependency-advisories.test.ts"]);
+    });
+  });
 });
 
 // GHSA-qr28-fpjm-wq7f (and GHSA-vcc3-ghjq-m6fr): decode-uri-component's fallback
