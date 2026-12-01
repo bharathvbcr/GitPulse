@@ -2047,7 +2047,7 @@ html.macos
 /*
  * The same arithmetic one rung down, where the author picked the alpha.
  *
- * `bg-background/50` and `/60` are recesses: the base colour thinned against
+ * `bg-background/30` to `/60` are recesses: the base colour thinned against
  * the `--c-surface` panel around them, which opaque is a nine-unit colour step
  * and translucent is half a layer of coverage on top of three others. Measured
  * over a white desktop, the commit-details preview landed at rgb(22, 26, 36)
@@ -2060,7 +2060,12 @@ html.macos
  * fields, where covering what is behind is the entire point.
  */
 html.macos
-  :where([class~="bg-background/50"], [class~="bg-background/60"]):not(
+  :where(
+    [class~="bg-background/30"],
+    [class~="bg-background/40"],
+    [class~="bg-background/50"],
+    [class~="bg-background/60"]
+  ):not(
     [class~="sticky"],
     [class~="absolute"],
     [class~="fixed"]
@@ -2653,7 +2658,7 @@ html[data-fullscreen] .gp-traffic-inset {
     animation: none !important;
   }
 
-  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+  html :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
     transition: none !important;
   }
 
@@ -2666,7 +2671,7 @@ html[data-motion="reduced"] :is(.gp-view, .gp-overlay, .gp-pop, .gp-dock-motion,
   animation: none !important;
 }
 
-html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
+html[data-motion="reduced"] :is(.transition-colors, .transition-all, .transition, [class*="transition-["], .gp-btn, .gp-btn-primary, .gp-btn-danger, .gp-icon-btn, .gp-chip, .gp-row, .gp-menu-item, .gp-seg-btn, .gp-field, .gp-field-multi, .gp-check, .gp-view-flyout-item, .gp-focus-flash, .gp-block-chip__actions, .anchor, .gp-md-copy, .gp-scroll-cue-btn) {
   transition: none !important;
 }
 
@@ -3324,12 +3329,12 @@ html.dark {
   height: calc(100% - 2px);
   max-height: 20px;
   padding: 0 6px;
-  border: 1px solid rgb(var(--gp-chip-tone) / 0.4);
-  border-radius: 4px;
+  border: 1px solid rgb(var(--gp-chip-tone) / 0.35);
+  border-radius: var(--gp-r-xs);
   background: color-mix(in srgb, rgb(var(--gp-chip-tone)) 12%, rgb(var(--c-surface)) 88%);
   color: rgb(var(--gp-chip-tone));
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: var(--text-micro);
   line-height: 1;
   white-space: nowrap;
   opacity: 0.85;
@@ -3369,7 +3374,7 @@ html.dark {
   flex: none;
   padding: 1px 5px;
   border: 0;
-  border-radius: 3px;
+  border-radius: var(--gp-r-xs);
   background: rgb(var(--c-text-muted) / 0.16);
   color: rgb(var(--c-text));
   font: inherit;
@@ -3392,7 +3397,7 @@ html.dark {
 
 @media (prefers-reduced-motion: no-preference) {
   .gp-block-chip__actions {
-    transition: max-width 120ms ease-out, margin-right 120ms ease-out, opacity 100ms ease-out;
+    transition: opacity var(--gp-dur-fast) ease-out;
   }
 }
 

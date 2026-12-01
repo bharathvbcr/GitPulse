@@ -42,8 +42,22 @@
     type PickerCaptureMode,
   } from "../browser/elementPicker";
   import { copyImageBlob, createCopyFlash } from "../desktop/clipboard";
+  import { isMacOS } from "../platform";
+  import { liquidSelection } from "../ui/transitions";
+  import { crossfade } from "svelte/transition";
 
   type InspectorTab = "info" | "styles" | "box" | "html";
+
+  const INSPECTOR_TABS: { id: InspectorTab; label: string }[] = [
+    { id: "info", label: "Info" },
+    { id: "styles", label: "Styles" },
+    { id: "box", label: "Box" },
+    { id: "html", label: "HTML" },
+  ];
+
+  /** The tab strip wears the header's glass pill on macOS, like every other tablist. */
+  const macos = isMacOS();
+  const [sendSelection, receiveSelection] = crossfade(liquidSelection());
   type CopyKind = "selector" | "styles" | "html" | "image";
 
   interface SurfacePoint {
@@ -1096,6 +1110,8 @@
   });
 </script>
 
+<!-- Justified: a pointer-only picking canvas over a screenshot of the remote page;
+     the keyboard path is the search field, the parent/child/sibling buttons and Escape. -->
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
@@ -1673,51 +1689,34 @@
 
       <!-- Tabs + Quick Copy bar -->
       <div class="flex flex-wrap items-center justify-between gap-1.5">
-        <div class="gp-segmented" data-size="sm" role="tablist" aria-label="Inspector details">
-          <button
-            type="button"
-            role="tab"
-            class="gp-seg-btn"
-            aria-selected={activeTab === "info"}
-            data-active={activeTab === "info"}
-            data-testid="browser-pick-tab-info"
-            onclick={() => (activeTab = "info")}
-          >
-            Info
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="gp-seg-btn"
-            aria-selected={activeTab === "styles"}
-            data-active={activeTab === "styles"}
-            data-testid="browser-pick-tab-styles"
-            onclick={() => (activeTab = "styles")}
-          >
-            Styles
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="gp-seg-btn"
-            aria-selected={activeTab === "box"}
-            data-active={activeTab === "box"}
-            data-testid="browser-pick-tab-box"
-            onclick={() => (activeTab = "box")}
-          >
-            Box
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="gp-seg-btn"
-            aria-selected={activeTab === "html"}
-            data-active={activeTab === "html"}
-            data-testid="browser-pick-tab-html"
-            onclick={() => (activeTab = "html")}
-          >
-            HTML
-          </button>
+        <div
+          class="gp-segmented"
+          class:gp-liquid-tabs={macos}
+          data-size="sm"
+          role="tablist"
+          aria-label="Inspector details"
+        >
+          {#each INSPECTOR_TABS as tab (tab.id)}
+            <button
+              type="button"
+              role="tab"
+              class="gp-seg-btn"
+              aria-selected={activeTab === tab.id}
+              data-active={activeTab === tab.id}
+              data-testid="browser-pick-tab-{tab.id}"
+              onclick={() => (activeTab = tab.id)}
+            >
+              {#if macos && activeTab === tab.id}
+                <span
+                  class="gp-liquid-selection gp-gpu"
+                  aria-hidden="true"
+                  in:receiveSelection={{ key: "inspector-tab" }}
+                  out:sendSelection={{ key: "inspector-tab" }}
+                ></span>
+              {/if}
+              <span>{tab.label}</span>
+            </button>
+          {/each}
         </div>
 
         <div class="flex flex-wrap items-center gap-1">
