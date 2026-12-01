@@ -337,13 +337,18 @@ pub async fn cmd_terminal_set_split_child_grid(
     session_id: String,
     grids: Option<Vec<SplitChildGrid>>,
     seen_seq: Option<u64>,
+    seen_seqs: Option<Vec<u64>>,
 ) -> Result<bool, String> {
     let grids: Vec<(u16, u16)> = grids
         .unwrap_or_default()
         .into_iter()
         .map(|g| (g.rows, g.cols))
         .collect();
-    Ok(state.orchestration().set_split_child_grids(&session_id, &grids, seen_seq.unwrap_or(0)))
+    // Bounded like the unseen list it is matched against: more cannot name a child the backend still holds.
+    let seen_seqs: Vec<u64> = seen_seqs.unwrap_or_default().into_iter().take(crate::terminal::orchestrate::MAX_SPLIT_GRID_UNSEEN).collect();
+    Ok(state
+        .orchestration()
+        .set_split_child_grids_seen(&session_id, &grids, seen_seq.unwrap_or(0), &seen_seqs))
 }
 
 /// Leaves a session running with no view, for a tab that went away without

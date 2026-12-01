@@ -110,7 +110,13 @@
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
-  import { nextSplitChildGrids } from "../terminal/splitChildGrid";
+  import {
+    nextSplitChildGrids,
+    noteSplitSeq,
+    pruneSplitSeq,
+    splitSeqReport,
+    type SplitSeqSeen,
+  } from "../terminal/splitChildGrid";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
     buildRestoredStrip,
@@ -3166,7 +3172,7 @@
     reportedSplitGrids.delete(payload.parent_session_id);
     refusedSplitGrids.delete(payload.parent_session_id);
     if (payload.split_grid_seq !== undefined) {
-      seenSplitSeq.set(payload.parent_session_id, Math.max(seenSplitSeq.get(payload.parent_session_id) ?? 0, payload.split_grid_seq));
+      noteSplitSeq(seenSplitSeq, payload.parent_session_id, payload.split_grid_seq);
     }
     scheduleSplitGridReport();
     const startDir = relativeToRepo(payload.cwd, repoPath);
@@ -3227,8 +3233,8 @@
   }
   /** What each session was last told, as a key. An entry is the backend's answer "known": a refused or failed report leaves none. */
   const reportedSplitGrids = new Map<string, string>();
-  /** The highest `split_grid_seq` a child event has told this view for each parent: how far its layout is ahead of the backend's list. */
-  const seenSplitSeq = new Map<string, number>();
+  /** The `split_grid_seq`s the child events have told this view for each parent: which of the backend's unseen children its layout holds. */
+  const seenSplitSeq = new Map<string, SplitSeqSeen>();
   /** The key the backend refused as unknown, per session: the same key is not sent again until the retry, a child event or a changed layout. */
   const refusedSplitGrids = new Map<string, string>();
   /** Sessions whose refused report has had its one timed retry. */
@@ -3241,11 +3247,17 @@
     splitGridTimer = null;
     const canvas = panesContainerEl;
     const live = new Set<string>();
+    let pendingParent = false;
     for (const tab of tabState.tabs) {
       const instance = sessions[tab.id];
       const backendId = instance?.backendSessionId?.();
       // An exited tab keeps its strip slot but the registry drops its record, so it would only ever be refused.
-      if (!instance || !backendId || tabStatuses[tab.id] === "exited") continue;
+      if (tabStatuses[tab.id] === "exited") continue;
+      // A tab whose attach has not reached started has no backend id yet: seqs drained at mount belong to it.
+      if (!instance || !backendId) {
+        pendingParent = true;
+        continue;
+      }
       live.add(backendId);
       const shown = canvas !== null && hasRenderedBox(canvas) && visibleIds.includes(tab.id);
       const grids = shown
@@ -3262,7 +3274,7 @@
       const key = grids.map((grid) => `${grid.rows}x${grid.cols}`).join(",");
       if ((reportedSplitGrids.get(backendId) ?? "") === key) continue;
       if (refusedSplitGrids.get(backendId) === key) continue;
-      const seenSeq = seenSplitSeq.get(backendId) ?? 0;
+      const { seenSeq, seenSeqs } = splitSeqReport(seenSplitSeq.get(backendId));
       reportedSplitGrids.set(backendId, key);
       refusedSplitGrids.delete(backendId);
       // A report counts as delivered only once the backend says it knows the session, and only while it is still the latest.
@@ -3270,7 +3282,7 @@
         if (reportedSplitGrids.get(backendId) === key) reportedSplitGrids.delete(backendId);
       };
       try {
-        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids, seenSeq })).then(
+        void Promise.resolve(invoke("cmd_terminal_set_split_child_grid", { sessionId: backendId, grids, seenSeq, seenSeqs })).then(
           (known) => {
             if (known !== false) {
               retriedSplitGrids.delete(backendId);
@@ -3293,7 +3305,7 @@
       for (const id of [...map.keys()]) if (!live.has(id)) map.delete(id);
     }
     for (const id of [...retriedSplitGrids]) if (!live.has(id)) retriedSplitGrids.delete(id);
-    for (const id of [...seenSplitSeq.keys()]) if (!live.has(id)) seenSplitSeq.delete(id);
+    pruneSplitSeq(seenSplitSeq, live, pendingParent);
   }
   function scheduleSplitGridReport() {
     if (splitGridTimer !== null) return;

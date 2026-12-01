@@ -8,6 +8,11 @@ import {
   SPLIT_PANE_HEADER_PX,
   type FitMetrics,
   type Grid,
+  type SplitSeqSeen,
+  noteSplitSeq,
+  splitSeqReport,
+  pruneSplitSeq,
+  MAX_SPLIT_SEQ_ABOVE,
 } from "./splitChildGrid";
 import {
   computeSplitLayout,
@@ -260,5 +265,39 @@ describe("readFitMetrics", () => {
 
   it("answers null until the terminal has a cell size", () => {
     expect(readFitMetrics(source({ dimensions: undefined }))).toBeNull();
+  });
+});
+
+describe("split seq tracking", () => {
+  it("keeps a gap open instead of reporting a high-water mark past it", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    noteSplitSeq(seen, "p", 2);
+    expect(splitSeqReport(seen.get("p"))).toEqual({ seenSeq: 0, seenSeqs: [2] });
+    noteSplitSeq(seen, "p", 1);
+    expect(splitSeqReport(seen.get("p"))).toEqual({ seenSeq: 2, seenSeqs: [] });
+    noteSplitSeq(seen, "p", 1);
+    expect(splitSeqReport(seen.get("p"))).toEqual({ seenSeq: 2, seenSeqs: [] });
+  });
+
+  it("is bounded when a gap never fills", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    for (let seq = 2; seq < 200; seq += 1) noteSplitSeq(seen, "p", seq);
+    const report = splitSeqReport(seen.get("p"));
+    expect(report.seenSeqs.length).toBeLessThanOrEqual(MAX_SPLIT_SEQ_ABOVE);
+    expect(report.seenSeq + report.seenSeqs.length).toBe(199);
+  });
+
+  it("an unknown parent reports nothing seen", () => {
+    expect(splitSeqReport(undefined)).toEqual({ seenSeq: 0, seenSeqs: [] });
+  });
+
+  it("does not prune a parent while a tab has not started, and prunes once the strip settles", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    noteSplitSeq(seen, "not-yet-known", 1);
+    noteSplitSeq(seen, "gone", 1);
+    pruneSplitSeq(seen, new Set(["other"]), true);
+    expect([...seen.keys()].sort()).toEqual(["gone", "not-yet-known"]);
+    pruneSplitSeq(seen, new Set(["not-yet-known"]), false);
+    expect([...seen.keys()]).toEqual(["not-yet-known"]);
   });
 });

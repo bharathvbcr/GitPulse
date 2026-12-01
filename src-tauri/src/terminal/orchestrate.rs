@@ -1502,24 +1502,41 @@ impl OrchestrationRegistry {
     /// is gone, or one the registry has not adopted yet, and the view must send
     /// it again.
     ///
-    /// `seen_seq` is the highest `split_grid_seq` the view has laid out for
-    /// this session (0: none). The report was computed from a layout holding
-    /// the children up to it, so a split child after it, whose event the view
-    /// has not handled yet, is a pane the report counts as free: the next child
-    /// takes the entry after that many (`child_spawn_grid`). One announced
-    /// longer ago than `SPLIT_GRID_UNSEEN_TTL` is not counted (its event is
-    /// lost, or the view reloaded and starts counting again).
+    /// `seen_seq` is the highest `split_grid_seq` below which the view has laid
+    /// out every child of this session (0: none), and `seen_seqs` the ones it
+    /// has laid out above it: two spawns can be announced out of order, so one
+    /// high-water mark cannot describe a gap. The report was computed from a
+    /// layout holding exactly those children, so a split child outside them,
+    /// whose event the view has not handled yet, is a pane the report counts
+    /// as free: the next child takes the entry after that many
+    /// (`child_spawn_grid`). One announced longer ago than
+    /// `SPLIT_GRID_UNSEEN_TTL` is not counted (its event is lost, or the view
+    /// reloaded and starts counting again).
+    #[cfg(test)]
     pub(crate) fn set_split_child_grids(
         &self,
         session_id: &str,
         grids: &[(u16, u16)],
         seen_seq: u64,
     ) -> bool {
+        self.set_split_child_grids_seen(session_id, grids, seen_seq, &[])
+    }
+
+    /// `set_split_child_grids` with the seqs the view has laid out above `seen_seq`.
+    pub(crate) fn set_split_child_grids_seen(
+        &self,
+        session_id: &str,
+        grids: &[(u16, u16)],
+        seen_seq: u64,
+        seen_seqs: &[u64],
+    ) -> bool {
         let mut inner = self.lock();
         let Some(record) = inner.sessions.get_mut(session_id) else {
             return false;
         };
-        record.split_grid_unseen.retain(|unseen| unseen.seq > seen_seq);
+        record
+            .split_grid_unseen
+            .retain(|unseen| unseen.seq > seen_seq && !seen_seqs.contains(&unseen.seq));
         record.expire_split_grid_unseen();
         record.split_child_grids = grids
             .iter()
@@ -3633,7 +3650,7 @@ const SPLIT_GRID_UNSEEN_TTL: Duration = Duration::from_secs(5);
 
 /// How many split children a session counts as not laid out at once; the
 /// oldest are forgotten past it.
-const MAX_SPLIT_GRID_UNSEEN: usize = 64;
+pub(crate) const MAX_SPLIT_GRID_UNSEEN: usize = 64;
 
 /// A split child the latest report does not count (`SessionRecord::split_grid_unseen`).
 struct SplitGridUnseen {
@@ -6059,6 +6076,31 @@ pub(crate) mod tests {
         // Everything taken is acknowledged by now, so a report drops nothing.
         assert!(state.orchestration.set_split_child_grids(parent, &[(10, 10)], 4));
         assert_eq!(take().0, (10, 10));
+    }
+
+    /// Two split spawns from one parent run concurrently, and the later one is
+    /// announced first: the view has laid out B (seq 2) but not A (seq 1). A
+    /// single high-water mark cannot say that, so the report must say which
+    /// seqs the view has laid out, and A stays counted as a pane not yet laid
+    /// out: the third child starts at its own pane, not at A's.
+    #[test]
+    fn a_gap_in_the_announced_order_keeps_the_unseen_child_counted() {
+        let state = TerminalSessions::default();
+        let parent = "term-93020-1";
+        let (caller, _dir) = split_parent(&state, parent);
+        let (_, claim_a) = child_spawn_grid(&state, &caller, true, None, None);
+        let mut claim_a = claim_a.expect("a claim");
+        let (_, b_seq) = take_split(&state, &caller);
+        assert_eq!((claim_a.seq, b_seq), (1, 2));
+        assert!(state
+            .orchestration
+            .set_split_child_grids_seen(parent, &[(30, 30), (31, 31)], 0, &[b_seq]));
+        claim_a.spend();
+        assert_eq!(
+            take_split(&state, &caller).0,
+            (31, 31),
+            "A is not laid out: its pane is the report's first, so C starts at the second"
+        );
     }
 
     /// A split-child take as a successful spawn sees it: the grid and the
