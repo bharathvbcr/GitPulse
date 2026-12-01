@@ -1007,10 +1007,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // (font 16 at ratio 2: a 19 px device cell, 9.5 px; holding 139 columns the CSS cell is 9.5036, and a
             // 1330 px box then fits 139 where WebGL's 9.5 fits 140). `fitCell` cuts the box by the device cell, so the
             // two agree. A box is reached 1 px at a time because the box that tells them apart is one pixel wide (a
-            // multiple of 9.5 from an odd held grid); the widest box this sweep may use is derived from the live
-            // window, not assumed. It needs a pixel ratio where the CSS cell is not the device cell over the ratio:
-            // WebKit's (2). At ratio 1 (Chrome) the CSS cell equals the device cell and nothing here can tell them
-            // apart; the check passes there and says so in its message.
+            // multiple of 9.5 from an odd held grid). The sweep is a fixed 22 px window that starts 40 px under the
+            // live window width: only its start is derived from the page, so nothing guarantees it crosses the step
+            // that matters (a column count going from odd to even). The check therefore ASSERTS that the WebGL column
+            // list holds such a step, and fails loudly ("cannot discriminate") when it does not, instead of passing
+            // on a sweep that could not have told the two renderers apart. It needs a pixel ratio where the CSS cell
+            // is not the device cell over the ratio: WebKit's (2). At ratio 1 (Chrome) the CSS cell equals the device
+            // cell and nothing here can tell them apart; the check passes there and says so in its message.
             {
               const rootEl = document.querySelector(".h-screen");
               const savedMax = rootEl.style.maxWidth, savedWidth = rootEl.style.width;
@@ -1037,9 +1040,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               interfaceStore.setTerminalFontSize(12); await wait(700);
               const dpr = window.devicePixelRatio || 1;
               const moved = gl.cols[gl.cols.length - 1] - gl.cols[0];
-              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols };
+              // A held-odd -> even step: WebGL goes from an odd count n to n + 1 (even). From the odd grid the DOM
+              // renderer holds, its CSS cell is wider than the device cell over the ratio, so it is the pair of
+              // boxes where a DOM cell taken as the CSS cell would stop one column short of WebGL.
+              const oddToEven = gl.cols.some((c, i) => i > 0 && gl.cols[i - 1] % 2 === 1 && c === gl.cols[i - 1] + 1);
+              const mustDiscriminate = dpr === 2;
+              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven };
               check(`a DOM terminal holding a grid and widened 1 px at a time (${steps} px from ${base}) fits the columns WebGL does, at font 16 and pixel ratio ${dpr}${dpr === 1 ? " (ratio 1: the CSS cell is the device cell, nothing to tell apart)" : ""} (webgl ${gl.renderer} ${JSON.stringify(gl.cols)}, dom ${dom.renderer} ${JSON.stringify(dom.cols)})`,
                 () => gl.renderer === "webgl" && dom.renderer === "dom" && moved >= 1 && gl.cols.every((c) => c > 0) && JSON.stringify(gl.cols) === JSON.stringify(dom.cols));
+              check(`the widening sweep can discriminate: at pixel ratio 2 (WebKit) its WebGL column list holds an odd -> even step, else cannot discriminate (ratio ${dpr}${mustDiscriminate ? "" : ", not required here"}; webgl ${JSON.stringify(gl.cols)})`,
+                () => !mustDiscriminate || oddToEven);
             }
             const firstCanvas = glCanvas(target);
             const firstGl = firstCanvas?.getContext("webgl2");
