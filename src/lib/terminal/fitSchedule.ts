@@ -31,6 +31,21 @@ export const FIT_DRAG_SETTLE_MS = 96;
  * size once, this long after the last event, not at the throttle's rate.
  */
 export const FIT_WINDOW_SETTLE_MS = 100;
+/**
+ * How long (ms) the first observer-reported change after a quiet period waits before it
+ * fits, so that a native window event right behind it can claim the fit.
+ *
+ * A discrete window size change (Zoom, macOS tiling, Stage Manager, a display change) is
+ * not announced first: the box changes width, the observer reports, and the window's own
+ * `resize` event follows with the height. A fit at the first report tells the PTY a size
+ * that is already out of date, and the event's hold then tells it the real one: two
+ * SIGWINCHes, two full repaints of every program (measured in the release app: 71x38 ->
+ * 98x38 -> 98x47). The event's `hold` drops this wait, so the PTY hears the final size
+ * once. 48 ms is three 60 Hz frames: longer than the gap between the two reports, which is
+ * within one frame, and under the ~100 ms a person reads as delay; it is above
+ * `FIT_MIN_INTERVAL_MS`, so the throttle never adds to it.
+ */
+export const FIT_OBSERVER_DEFER_MS = 48;
 /** The same for a font-size slider: each step changes the cell size, only the last one the PTY. */
 export const FIT_FONT_SETTLE_MS = 120;
 /**
@@ -59,6 +74,8 @@ export const FIT_UNZOOM_SETTLE_MS = 100;
 export interface FitSchedulerOptions {
   minIntervalMs?: number;
   dragSettleMs?: number;
+  /** See `FIT_OBSERVER_DEFER_MS`. Zero (the default) fits the observer's first change at once. */
+  observedDeferMs?: number;
   now?: () => number;
   setTimer?: (run: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -116,6 +133,7 @@ export interface FitScheduler {
 export function createFitScheduler(run: (cause: ResizeCause) => void, options: FitSchedulerOptions = {}): FitScheduler {
   const minInterval = options.minIntervalMs ?? FIT_MIN_INTERVAL_MS;
   const dragSettle = options.dragSettleMs ?? FIT_DRAG_SETTLE_MS;
+  const observedDefer = options.observedDeferMs ?? 0;
   const now = options.now ?? (() => performance.now());
   const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
@@ -250,6 +268,14 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
           return;
         }
         scheduler.hold("observer", FIT_BURST_QUIET_MS);
+      } else if (observedDefer > 0 && !held && !dragging && timer === null) {
+        // Leave room for a window event that follows this report; its `hold` drops the wait.
+        pendingCause = "observer";
+        const wait = Math.max(observedDefer, lastRun + minInterval - at);
+        timer = setTimer(() => {
+          timer = null;
+          runNow("observer");
+        }, wait);
       } else scheduler.request("observer");
     },
     settle,

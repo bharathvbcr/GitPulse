@@ -2400,6 +2400,40 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         });
 
         await section(async (check) => {
+          // A native window Zoom (maximise, restore, tiling): not a gesture, so there is no
+          // live-resize to hold. The release app reported the new width through the resize
+          // observer first and the window's own event, with the height, a moment later; each
+          // report used to tell the PTY (71x38 -> 98x38 -> 98x47), two repaints of every program.
+          tabs()[0].click(); await wait(250);
+          root.style.maxWidth = "700px"; await wait(500);
+          const zoom = async (width, height) => {
+            const mark = resizeLog.length;
+            // The session's own observer was registered before this one, so it has already
+            // been told of the width when this callback runs: the order the app showed.
+            const box = boxOf(shownPanels()[0]);
+            await new Promise((resolve) => {
+              const probe = new ResizeObserver(() => { probe.disconnect(); resolve(); });
+              probe.observe(box);
+              root.style.maxWidth = `${width}px`;
+            });
+            await wait(4);
+            await setDockHeightNoWait(height);
+            window.dispatchEvent(new Event("resize"));
+            await wait(500);
+            return since(mark);
+          };
+          const setDockHeightNoWait = async (px) => { interfaceStore.setTerminalDockHeight(px); };
+          const out = await zoom(1300, 480);
+          const perPane = (rows) => Math.max(0, ...[...new Set(rows.map((row) => row.id))].map((id) => rows.filter((row) => row.id === id).length));
+          check(`a window zoom (width, then height and the window event) tells each visible pane once (${JSON.stringify(out)})`, () => out.length === 1 && perPane(out) === 1);
+          check("and tells it the final grid: wider and taller", () => out.length === 1 && out[0].cols > 100);
+          const back = await zoom(700, 400);
+          check(`and so does the restore (${JSON.stringify(back)})`, () => back.length === 1 && perPane(back) === 1);
+          interfaceStore.setTerminalDockHeight(400);
+          restoreRoot(); await wait(500);
+        });
+
+        await section(async (check) => {
           // Unzoom brings every pane back at once: each is told once, after the layout settles.
           tabs()[0].click(); await wait(250);
           button("Split terminal right").click(); await wait(300);

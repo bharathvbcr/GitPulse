@@ -244,7 +244,7 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { observeResize } from "../dom/observeResize";
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
-  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
+  import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_OBSERVER_DEFER_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
   import { createCellSizeWatch, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
@@ -1369,7 +1369,7 @@
     }
   }
 
-  const fits = createFitScheduler(fitNow);
+  const fits = createFitScheduler(fitNow, { observedDeferMs: FIT_OBSERVER_DEFER_MS });
   /** A cell size that moved under an unchanged grid still changes what a pane beside this one holds: say so (`onGridChange`). */
   const cellSizeWatch = createCellSizeWatch(() => term?.dimensions?.css.cell ?? null, () => onGridChange());
 
@@ -2212,7 +2212,7 @@
   /** `reveal` is deciding the renderer and fits right after; a swap inside it must not fit first. */
   let revealingGpu = false;
 
-  export function reveal() {
+  export function reveal(cause: ResizeCause = "reveal") {
     // Decide the renderer first, then measure: a pane shown after its GPU hold
     // ran out would otherwise be fitted at DOM metrics and again, a frame later,
     // at WebGL's, which is two PTY resizes and two repaints of a full-screen
@@ -2225,11 +2225,13 @@
     // Measure immediately if the pane already has a layout box so the first
     // visible frame paints the real grid rather than a 1-frame stale size;
     // `fits.settle()` then confirms on the next animation frame.
-    fitNow("reveal");
+    // `cause` names why the pane is being refitted: a pane that was just shown is a
+    // reveal, but a zoom or a panel toggle beside a pane that stayed on screen is not.
+    fitNow(cause);
     // After the layout that shows this pane (next frame, before it paints),
     // once: the box has its real size by then, and the observer's own fit for
     // the same change finds the grid already right.
-    fits.settle(undefined, "reveal");
+    fits.settle(undefined, cause);
     // The grid has no PTY behind it while the bypass prompt waits, so every
     // way back to this tab (Escape out of a menu, "View agent session", a
     // notification) lands on the prompt's safer answer instead.

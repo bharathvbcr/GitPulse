@@ -20,12 +20,13 @@ export type ResizeCause =
   | "drag-settle"
   | "window-resize"
   | "spawn"
+  | "zoom"
   | "unzoom"
   | "notice"
   | "unknown";
 
 export const RESIZE_CAUSES: readonly ResizeCause[] = [
-  "reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "unzoom", "notice", "unknown",
+  "reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "zoom", "unzoom", "notice", "unknown",
 ];
 
 /** Entries kept; the oldest is dropped first and counted. */

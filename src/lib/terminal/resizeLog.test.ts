@@ -21,7 +21,7 @@ describe("the resize log", () => {
   });
 
   it("names every cause the owner asked for", () => {
-    for (const cause of ["reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "unzoom", "notice", "unknown"]) {
+    for (const cause of ["reveal", "observer", "font", "dpr", "swap", "drag-settle", "window-resize", "spawn", "zoom", "unzoom", "notice", "unknown"]) {
       expect(RESIZE_CAUSES).toContain(cause);
     }
   });
