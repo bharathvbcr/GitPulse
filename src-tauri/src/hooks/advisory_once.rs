@@ -45,19 +45,27 @@ pub const PRUNE_SCAN: usize = 256;
 /// Longest `tool_use_id` accepted as a marker name.
 const MAX_ID: usize = 128;
 
-/// The marker directory: private to this user, in the per-user temporary
-/// directory on macOS and named for the uid elsewhere, where it is shared.
-pub fn marker_dir() -> PathBuf {
+/// A directory under the system temporary directory that belongs to this user:
+/// named for the uid on Unix, because `/tmp` is shared on Linux and a bare
+/// name lets another local user pre-create it. Callers still pass the result
+/// through [`private_dir`], which is what refuses a planted one.
+pub(crate) fn per_user_temp_dir(name: &str) -> PathBuf {
     #[cfg(unix)]
     {
         // SAFETY: getuid has no preconditions and cannot fail.
         let uid = unsafe { libc::getuid() };
-        std::env::temp_dir().join(format!("gitpulse-hook-advisories-{uid}"))
+        std::env::temp_dir().join(format!("{name}-{uid}"))
     }
     #[cfg(not(unix))]
     {
-        std::env::temp_dir().join("gitpulse-hook-advisories")
+        std::env::temp_dir().join(name)
     }
+}
+
+/// The marker directory: private to this user, in the per-user temporary
+/// directory on macOS and named for the uid elsewhere, where it is shared.
+pub fn marker_dir() -> PathBuf {
+    per_user_temp_dir("gitpulse-hook-advisories")
 }
 
 /// `output` with an exact repeat of an advisory for this call removed.
@@ -236,6 +244,38 @@ mod tests {
             )),
             system_message: Some("GitPulse refused this".into()),
         }
+    }
+
+    /// A notice directory another local user pre-created (open mode, or a link
+    /// to somewhere of theirs) is never written into; the answer stays "tell
+    /// again", which is the safe direction.
+    #[cfg(unix)]
+    #[test]
+    fn a_notice_directory_that_is_not_private_is_not_written_into() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let parent = tempfile::tempdir().expect("temp dir");
+
+        let open = parent.path().join("open");
+        std::fs::create_dir(&open).expect("mk");
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        assert!(super::super::first_notice_in(&open, "k"));
+        assert!(super::super::first_notice_in(&open, "k"));
+        assert_eq!(std::fs::read_dir(&open).expect("read").count(), 0);
+
+        let target = parent.path().join("target");
+        std::fs::create_dir(&target).expect("mk");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        let link = parent.path().join("link");
+        symlink(&target, &link).expect("link");
+        assert!(super::super::first_notice_in(&link, "k"));
+        assert_eq!(std::fs::read_dir(&target).expect("read").count(), 0);
+
+        let own = parent.path().join("own");
+        assert!(super::super::first_notice_in(&own, "k"));
+        assert!(
+            !super::super::first_notice_in(&own, "k"),
+            "a repeat is quiet"
+        );
     }
 
     #[test]

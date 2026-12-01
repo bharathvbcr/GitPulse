@@ -472,6 +472,71 @@ fn mobile_seal_outer(
     }
 }
 
+/// A frame whose stream_id carries no parseable host_epoch used to skip the
+/// epoch-binding check; it is refused before any decrypt.
+#[test]
+fn a_frame_without_a_parseable_host_epoch_is_refused() {
+    let now = now_secs();
+    let (_, _, _, mob_x_secret, mob_cert, rev_cache) = build_verified_mobile_fixture(now, vec![]);
+    let host_x_secret = [0x99u8; 32];
+    let mut host_mgr = HostNoiseManager::new("host-mac-1", 42);
+    let stream_id = host_mgr.stream_id();
+    let host_x_pub = x25519_public_from_secret(&host_x_secret);
+    let mut init_hs =
+        NoiseHandshake::new_initiator_pinned(&mob_x_secret, &host_x_pub, &stream_id, 42).unwrap();
+    let msg1 = init_hs.write_message(&[]).unwrap();
+    let msg2 = host_mgr
+        .accept_mobile(&host_x_secret, &mob_cert, &rev_cache, &msg1, now)
+        .unwrap();
+    let _ = init_hs.read_message(&msg2).unwrap();
+    let mut mob_session = init_hs.into_transport().unwrap();
+
+    let event = ControlPlaneEvent::Ping { ts_ms: 1 };
+    for bad in ["no-colon-at-all", "host-mac-1:not-a-number", "host-mac-1:"] {
+        let mut frame =
+            mobile_seal_outer(&mut mob_session, &stream_id, FrameClass::Control, &event);
+        frame.stream_id = bad.to_string();
+        assert!(
+            matches!(
+                host_mgr.open_from_mobile(&frame, &rev_cache),
+                Err(ProtocolError::BindingMismatch(_))
+            ),
+            "{bad} must be refused"
+        );
+    }
+    let good = mobile_seal_outer(&mut mob_session, &stream_id, FrameClass::Control, &event);
+    assert_eq!(host_mgr.open_from_mobile(&good, &rev_cache).unwrap(), event);
+}
+
+/// The org policy signature is checked strictly: a small-order pinned key with
+/// the all-zero signature passes non-strict Ed25519 for every message.
+#[test]
+fn an_org_policy_bundle_signed_by_a_weak_key_is_refused() {
+    let now = now_secs();
+    let org_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let mut bundle = OrgPolicyBundle::sign(
+        &org_sk,
+        "acme-corp",
+        Some("wss://relay.acme.internal".into()),
+        RemoteApprovalPolicy::StepUp,
+        false,
+        now - 60,
+        now + 86_400,
+        "org-key-2026",
+    );
+    // R = the identity point, S = 0.
+    let mut sig = [0u8; 64];
+    sig[0] = 1;
+    bundle.sig_ed25519_b64 = base64::engine::general_purpose::STANDARD.encode(sig);
+    let mut identity = [0u8; 32];
+    identity[0] = 1;
+    let weak = ed25519_dalek::VerifyingKey::from_bytes(&identity).expect("identity point");
+    assert!(
+        bundle.verify(&weak, now).is_err(),
+        "a small-order key must not verify a bundle"
+    );
+}
+
 #[test]
 fn noise_ik_roundtrip_sliding_window_replay_rejection_and_backoff_bounds() {
     let now = now_secs();

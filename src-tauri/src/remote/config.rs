@@ -12,7 +12,7 @@ use crate::daemon_lock::{self, Acquire, Owner};
 use crate::repository_trust;
 use crate::workspace_registry;
 use base64::Engine as _;
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -196,7 +196,7 @@ impl OrgPolicyBundle {
         })?;
         let signature = Signature::from_bytes(&sig_arr);
         pinned_org_key
-            .verify(&self.signing_bytes(), &signature)
+            .verify_strict(&self.signing_bytes(), &signature)
             .map_err(|_| "enterprise policy bundle signature verification failed".to_string())?;
         Ok(())
     }
