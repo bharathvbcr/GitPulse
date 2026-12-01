@@ -920,6 +920,41 @@
           check("a request arriving while open lands on the policy card", !panel("agents").hidden && document.activeElement === harnessCard && inView(harnessCard));
           check("only one card flashes at a time", document.querySelectorAll(".gp-focus-flash").length === 1);
 
+          // Group pills: what a page holds, before any scrolling.
+          tab("agents").click();
+          await wait(60);
+          const pillBar = () => panel("agents").querySelector("[data-settings-groups]");
+          const pills = () => [...(pillBar()?.querySelectorAll("button") ?? [])];
+          const pill = (label) => pills().find((b) => b.textContent.includes(label));
+          check("a long page puts a bar of group pills above its first card", pills().length >= 5
+            && Boolean(pillBar().compareDocumentPosition(panel("agents").querySelector(".gp-card")) & Node.DOCUMENT_POSITION_FOLLOWING));
+          check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
+          check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
+          check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
+          panel("agents").closest("[data-dialog-body]").scrollTop = 0;
+          pill("Host load").click();
+          await wait(400);
+          const hostRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "host-load");
+          const hostGroupCard = hostRow?.closest(".gp-card");
+          check("a pill lands on its group's card, not on the dialog", Boolean(hostGroupCard) && panel("agents").contains(hostGroupCard));
+          check("a pill scrolls its group's card into view and focuses it", inView(hostGroupCard) && document.activeElement === hostGroupCard);
+          check("a pill flashes the card it lands on, and only that one", hostGroupCard.classList.contains("gp-focus-flash") && document.querySelectorAll(".gp-focus-flash").length === 1);
+          check("a pill's focus target is not a tab stop", hostGroupCard.tabIndex === -1);
+          await wait(1700);
+          pill("Manvi").click();
+          await wait(400);
+          const manviRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "manvi-policy");
+          const manviTarget = document.activeElement;
+          check("the Manvi pill focuses its first card, inside the Agents panel", panel("agents").contains(manviTarget)
+            && (manviTarget.contains(manviRow) || manviRow.contains(manviTarget)));
+          check("the Manvi pill's target is in view and flashing", inView(manviTarget) && manviTarget.classList.contains("gp-focus-flash"));
+          await typeSearch("swap");
+          check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
+          await typeSearch("");
+          check("clearing the search brings the bar back", pills().length >= 5);
+          check("a page that is one group has no bar", !panel("updates").querySelector("[data-settings-groups]"));
+          await wait(1500);
+
           // A request made before the dialog is open waits for it.
           await open(false);
           requestManviFocus("model");

@@ -79,6 +79,12 @@
     SECTION_RESET_FIELDS,
     isSectionModified,
   } from "../ui/settingsCatalog";
+  import {
+    groupTooltip,
+    sectionTooltip,
+    visibleGroups,
+    type VisibleGroup,
+  } from "../ui/settingsGroups";
   import { hostPlatform } from "../stores/platformStore";
   import { escapeClearsSearch, isDialogEscape } from "../keyboard/dialogEscape";
   import {
@@ -311,6 +317,15 @@
    */
   const any = (ids: readonly string[]): boolean => ids.some(shown);
 
+  /**
+   * What each page holds, by group, after the filter and host support: the
+   * pills across the top of a page and the lines of its rail tooltip. A long
+   * page told the reader what was on it only by being scrolled through.
+   */
+  const groupsBySection = $derived(
+    new Map(SETTINGS_SECTIONS.map((entry) => [entry.id, visibleGroups(entry.id, shown)])),
+  );
+
   // A filter that leaves the open panel behind would show an empty pane and
   // read as "no results" while results sit one category away.
   $effect(() => {
@@ -363,6 +378,22 @@
     }
   }
 
+  /**
+   * Brings a card to the top of the panel, holds it there while the panel
+   * settles, moves focus onto it and flashes it. The one path for every jump
+   * inside Settings: Manvi deep links and the page's group pills.
+   */
+  function revealCard(card: HTMLElement) {
+    card.scrollIntoView({ block: "start" });
+    keepAligned(card);
+    // Keyboard users land where the scroll did.
+    card.focus({ preventScroll: true });
+    clearFlash();
+    card.classList.add("gp-focus-flash");
+    flashed = card;
+    flashTimer = window.setTimeout(clearFlash, 1600);
+  }
+
   async function revealManviFocus(id: ManviFocusId) {
     const destination = MANVI_FOCUS_TARGETS[id].destination;
     if (destination.kind !== "settings") return;
@@ -370,16 +401,31 @@
     query = "";
     activeSection = destination.section;
     await tick();
+    // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
-    if (!card) return;
-    card.scrollIntoView({ block: "start" });
-    keepAligned(card);
-    // The card carries tabindex="-1": keyboard users land where the scroll did.
-    card.focus({ preventScroll: true });
-    clearFlash();
-    card.classList.add("gp-focus-flash");
-    flashed = card;
-    flashTimer = window.setTimeout(clearFlash, 1600);
+    if (card) revealCard(card);
+  }
+
+  /**
+   * A group pill: jump to the card holding the group's first visible setting.
+   *
+   * The card rather than the row, so the group's heading is in view too. The
+   * row is looked up by its dataset rather than by an attribute selector, and
+   * the card search stops at the panel: the dialog itself is a `gp-card`.
+   */
+  function jumpToGroup(section: SettingsSectionId, group: VisibleGroup) {
+    const panelEl = document.getElementById(`settings-panel-${section}`);
+    const first = group.settings[0]?.id;
+    if (!panelEl || !first) return;
+    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+      (el) => el.dataset.setting === first,
+    );
+    if (!row) return;
+    const card = row.closest<HTMLElement>(".gp-card");
+    const target = card && card !== panelEl && panelEl.contains(card) ? card : row;
+    // A programmatic focus target only, never a tab stop.
+    if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
+    revealCard(target);
   }
 
   $effect(() => {
@@ -866,6 +912,7 @@
               tabindex={active ? 0 : -1}
               onclick={() => (activeSection = entry.id)}
               onkeydown={onRailKeydown}
+              title={sectionTooltip(entry.label, groupsBySection.get(entry.id) ?? [])}
               class="w-full flex items-center gap-2.5 rounded-lg px-3 py-2 text-left text-xs transition-colors {active
                 ? 'bg-surface text-accent font-semibold shadow-xs'
                 : 'text-textMuted hover:text-textPrimary hover:bg-surface/60'}"
@@ -892,6 +939,7 @@
             </p>
           {/if}
           {#each SETTINGS_SECTIONS as entry (entry.id)}
+            {@const groups = groupsBySection.get(entry.id) ?? []}
             <div
               id="settings-panel-{entry.id}"
               role="tabpanel"
@@ -915,6 +963,24 @@
                   </button>
                 {/if}
               </div>
+
+              <!-- What this page holds, before any scrolling. One group alone
+                   is the whole page, so it gets no bar. -->
+              {#if groups.length > 1}
+                <nav aria-label="On this page" class="-mt-3 mb-6 flex flex-wrap gap-1.5" data-settings-groups={entry.id}>
+                  {#each groups as group (group.label)}
+                    <button
+                      type="button"
+                      class="gp-chip cursor-pointer text-textMuted hover:bg-surfaceHover hover:text-textPrimary"
+                      data-kind="label"
+                      title={groupTooltip(group)}
+                      onclick={() => jumpToGroup(entry.id, group)}
+                    >
+                      <span class="truncate">{group.label}</span>
+                    </button>
+                  {/each}
+                </nav>
+              {/if}
 
               {#if entry.id === "appearance"}
                 <AppearanceSettings
