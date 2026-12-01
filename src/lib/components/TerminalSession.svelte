@@ -1369,7 +1369,11 @@
     }
   }
 
-  const fits = createFitScheduler(fitNow, { observedDeferMs: FIT_OBSERVER_DEFER_MS });
+  const fits = createFitScheduler(fitNow, {
+    observedDeferMs: FIT_OBSERVER_DEFER_MS,
+    // A window size change is what a window event can follow; an in-window layout change fits at once.
+    viewport: () => (typeof window === "undefined" ? "" : `${window.innerWidth}x${window.innerHeight}`),
+  });
   /** A cell size that moved under an unchanged grid still changes what a pane beside this one holds: say so (`onGridChange`). */
   const cellSizeWatch = createCellSizeWatch(() => term?.dimensions?.css.cell ?? null, () => onGridChange());
 

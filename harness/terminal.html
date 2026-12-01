@@ -2406,29 +2406,38 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // report used to tell the PTY (71x38 -> 98x38 -> 98x47), two repaints of every program.
           tabs()[0].click(); await wait(250);
           root.style.maxWidth = "700px"; await wait(500);
+          const rowsBefore = { ...(resizeLog.filter((row) => !row.attach).at(-1) ?? { cols: 0, rows: 0 }) };
           const zoom = async (width, height) => {
             const mark = resizeLog.length;
-            // The session's own observer was registered before this one, so it has already
-            // been told of the width when this callback runs: the order the app showed.
+            // The release app reported the new width through the resize observer first. A
+            // ResizeObserver callback is delivered a frame before the session's own `observed()`
+            // runs (observeResize.ts), so the probe resolving does not mean the session has been
+            // told: wait two frames, then send the window's event. Chrome and WebKit then replay
+            // the observer-first order every time; at a fixed few ms they raced.
             const box = boxOf(shownPanels()[0]);
             await new Promise((resolve) => {
               const probe = new ResizeObserver(() => { probe.disconnect(); resolve(); });
               probe.observe(box);
+              // A window Zoom changes the window's size, which the session reads to know a
+              // window event can follow; the page cannot resize its own window, so it says so.
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: height + 400 });
               root.style.maxWidth = `${width}px`;
             });
-            await wait(4);
-            await setDockHeightNoWait(height);
+            await frame(); await frame();
+            interfaceStore.setTerminalDockHeight(height);
             window.dispatchEvent(new Event("resize"));
             await wait(500);
             return since(mark);
           };
-          const setDockHeightNoWait = async (px) => { interfaceStore.setTerminalDockHeight(px); };
           const out = await zoom(1300, 480);
           const perPane = (rows) => Math.max(0, ...[...new Set(rows.map((row) => row.id))].map((id) => rows.filter((row) => row.id === id).length));
           check(`a window zoom (width, then height and the window event) tells each visible pane once (${JSON.stringify(out)})`, () => out.length === 1 && perPane(out) === 1);
-          check("and tells it the final grid: wider and taller", () => out.length === 1 && out[0].cols > 100);
+          const before = rowsBefore;
+          check(`and tells it the final grid: wider and taller (${before.cols}x${before.rows} -> ${out[0]?.cols}x${out[0]?.rows})`, () => out.length === 1 && out[0].cols > before.cols && out[0].rows > before.rows);
           const back = await zoom(700, 400);
-          check(`and so does the restore (${JSON.stringify(back)})`, () => back.length === 1 && perPane(back) === 1);
+          check(`and so does the restore (${JSON.stringify(back)})`, () => back.length === 1 && perPane(back) === 1 && back[0].rows < out[0].rows && back[0].cols < out[0].cols);
+          delete window.innerWidth; delete window.innerHeight;
           interfaceStore.setTerminalDockHeight(400);
           restoreRoot(); await wait(500);
         });
@@ -2439,10 +2448,18 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           button("Split terminal right").click(); await wait(300);
           await wait(250);
           check("split view shows two panes before the zoom", () => shownPanels().length === 2);
+          const { terminalResizeLog } = await import("../src/lib/terminal/resizeLog.ts");
+          const causesSince = (index) => terminalResizeLog.entries().slice(index).filter((entry) => entry.kind === "resize").map((entry) => entry.cause);
+          let logMark = terminalResizeLog.entries().length;
           button("Zoom active pane").click(); await wait(420);
           check("zoom shows one pane", () => shownPanels().length === 1);
+          const zoomCauses = causesSince(logMark);
+          check(`a pane zoom is logged as zoom, not reveal (${JSON.stringify(zoomCauses)})`, () => zoomCauses.length > 0 && zoomCauses.every((cause) => cause === "zoom"));
+          logMark = terminalResizeLog.entries().length;
           const mark = resizeLog.length;
           button("Restore split panes").click(); await wait(480);
+          const unzoomCauses = causesSince(logMark);
+          check(`an unzoom is logged as unzoom, not reveal (${JSON.stringify(unzoomCauses)})`, () => unzoomCauses.length > 0 && unzoomCauses.every((cause) => cause === "unzoom"));
           const told = since(mark);
           const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
           check(`unzoom shows both panes again`, () => shownPanels().length === 2);

@@ -80,6 +80,7 @@ describe("resize causes name what moved the box", () => {
   });
 
   it("gives the window's observer-first size change one fit: the session defers the observer's first report", () => {
-    expect(session).toContain("createFitScheduler(fitNow, { observedDeferMs: FIT_OBSERVER_DEFER_MS })");
+    expect(session).toContain("observedDeferMs: FIT_OBSERVER_DEFER_MS,");
+    expect(session).toContain("`${window.innerWidth}x${window.innerHeight}`");
   });
 });
