@@ -638,7 +638,29 @@ flowchart TD
   reader's). A caller bound to another session or process gets a peek from
   `waylode_agent_wait` (whose default is to acknowledge) and a
   `reader_spoof_refused` error from an explicit `ack: true`. A caller with no
-  identity evidence at all (the CLI, the desktop app) is treated as for a send.
+  identity evidence at all (a person's shell, a script) is treated as for a send.
+- **What counts as identity evidence.** Only the caller's own agent ancestor
+  process: the walk up the process table from the MCP server finds the agent
+  (Claude, Codex, Cursor, Grok, Antigravity, Manvi) that launched it, and that
+  process is evidence for a peer only when a *live* peer is registered under
+  the same pid and, where both sides recorded one, the same process start
+  stamp (a reused pid has another). The caller's environment is a claim, not
+  evidence: `WAYLODE_SESSION_ID` / `GITPULSE_SESSION_ID` and
+  `WAYLODE_TERMINAL_SESSION` / `GITPULSE_TERMINAL_SESSION` name ids that
+  `waylode_agent_peers` lists to every caller, and a process writes its own
+  environment, so a plain shell could present any live peer's ids. They no
+  longer prove a session for a send, handoff, update, result, acknowledgement,
+  registration update or deregistration. A caller that proves it is another
+  session is refused as that peer whatever its liveness; one that proves
+  nothing is refused as a *live* peer bound to a provider session (a
+  `sender_spoof_refused` for a send, a peek for a read), and keeps access to a
+  peer that is exited, has no bound session, or is owned by the serving process
+  itself. A session capability token (`WAYLODE_SESSION_TOKEN`) is verified
+  inside the desktop app and is not consulted by this check. Not covered: a
+  same-uid process can still spawn under, or ptrace, an agent process and so
+  acquire that agent's ancestry, and an agent registered without a pid has no
+  process to prove (it is treated as having no evidence, so it can be peeked
+  but not acknowledged as itself until it registers with its pid).
 
 ### Local Dependency Scans Read, They Do Not Build
 - Health's local dependency scan runs whichever audit CLIs are already on

@@ -1,5 +1,8 @@
 //! End-to-end tests of `waylode_agent_handoff` and `waylode_agent_result` through the tool dispatcher.
 
+#[cfg(unix)]
+use super::a2a::StandInProcess;
+use super::a2a::TestAncestor;
 use super::handle_tool_call;
 use crate::engine::agent_bus::{post_thread_message, MessageOrigin};
 use crate::engine::git_cli::git_text;
@@ -805,21 +808,46 @@ fn the_handoff_tool_requires_only_a_repo_and_names_its_actions() {
     assert!(no_id.contains("handoff_id"), "{no_id}");
 }
 
+#[cfg(unix)]
 #[test]
 fn a_caller_bound_to_one_session_cannot_offer_or_move_a_handoff_as_another_peer() {
     let fx = fixture();
-    // A handoff already offered to WORKER (bound to session 1111...), made before the env is bound.
+    // Each session is its own process: WORKER (session 1111...) and an unrelated agent (9999...).
+    let worker_process = StandInProcess::spawn();
+    let other_process = StandInProcess::spawn();
+    for (provider, sid, role, pid) in [
+        (
+            "agy",
+            "11111111-2222-4333-8444-666666666666",
+            "handoff-worker",
+            worker_process.pid(),
+        ),
+        (
+            "claude",
+            "99999999-9999-4999-8999-999999999999",
+            "handoff-other",
+            other_process.pid(),
+        ),
+    ] {
+        handle_tool_call(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": fx.repo, "provider": provider, "surface": "terminal",
+                "provider_session_id": sid, "role": role, "pid": pid,
+            }),
+        )
+        .expect("register a session's process");
+    }
+    // A handoff already offered to WORKER, made before any caller is bound.
     handoff(&fx, json!({"handoff_id": "ho-spoof-1"})).expect("offer");
     {
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
-            .set("WAYLODE_SESSION_ID", "99999999-9999-4999-8999-999999999999")
-            .set(
-                "GITPULSE_SESSION_ID",
-                "99999999-9999-4999-8999-999999999999",
-            )
+            .remove("WAYLODE_SESSION_ID")
+            .remove("GITPULSE_SESSION_ID")
             .remove("WAYLODE_TERMINAL_SESSION")
             .remove("GITPULSE_TERMINAL_SESSION");
+        let _ancestor = TestAncestor::bind(other_process.pid());
         // The caller is session 9999...: it is not WORKER, so it cannot accept as WORKER ...
         let accept = act(&fx, "accept", "ho-spoof-1", WORKER, json!({})).unwrap_err();
         assert!(accept.contains("sender_spoof_refused"), "{accept}");
@@ -848,7 +876,14 @@ fn a_caller_bound_to_one_session_cannot_offer_or_move_a_handoff_as_another_peer(
         "offered",
         "refusals change nothing"
     );
-    // The owner itself (no foreign session in the environment) is not refused.
+    // The owner itself, whose process is WORKER's, is not refused.
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
+    let _ancestor = TestAncestor::bind(worker_process.pid());
     act(&fx, "accept", "ho-spoof-1", WORKER, json!({})).expect("the owner accepts");
     assert_eq!(record(&fx, "ho-spoof-1")["status"], "accepted");
 }
