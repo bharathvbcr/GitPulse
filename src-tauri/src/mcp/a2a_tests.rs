@@ -1,9 +1,9 @@
-#[cfg(unix)]
-use super::a2a::StandInProcess;
 use super::a2a::{
     clamp_wait_timeout_ms, deposit_outcome_for_liveness, handle_agent_wait_with_counter,
-    TestAncestor, WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
+    WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
+#[cfg(unix)]
+use super::a2a::{StandInProcess, TestAncestor};
 use super::{handle_tool_call, AgentWaitArgs};
 use crate::agent_mailbox::{Delivery, Mailbox};
 use serde_json::json;

@@ -1,8 +1,7 @@
 //! End-to-end tests of `waylode_agent_handoff` and `waylode_agent_result` through the tool dispatcher.
 
 #[cfg(unix)]
-use super::a2a::StandInProcess;
-use super::a2a::TestAncestor;
+use super::a2a::{StandInProcess, TestAncestor};
 use super::handle_tool_call;
 use crate::engine::agent_bus::{post_thread_message, MessageOrigin};
 use crate::engine::git_cli::git_text;
