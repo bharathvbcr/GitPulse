@@ -16,11 +16,27 @@ use std::path::{Path, PathBuf};
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
 
-/// Environment variables carrying host socket paths that MUST be stripped in OS sandboxes.
-pub const SANDBOX_STRIPPED_ENV_VARS: &[&str] = &["SSH_AUTH_SOCK", "DOCKER_HOST"];
+/// Environment variables that MUST be stripped in OS sandboxes: the ones that
+/// point at a host socket or credential broker (ssh-agent, Docker, the D-Bus
+/// session and system buses that front Secret Service / gnome-keyring / KWallet,
+/// the gnome-keyring and gpg-agent control channels, the Kerberos ticket cache,
+/// the desktop session manager) and `XDG_RUNTIME_DIR`, which names where those
+/// sockets live. Stripping them on macOS is harmless: none is set there by
+/// default, and a launcher that sets one explicitly loses only a Linux-only hint.
+pub const SANDBOX_STRIPPED_ENV_VARS: &[&str] = &[
+    "SSH_AUTH_SOCK",
+    "DOCKER_HOST",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "XDG_RUNTIME_DIR",
+    "GNOME_KEYRING_CONTROL",
+    "GPG_AGENT_INFO",
+    "KRB5CCNAME",
+    "SESSION_MANAGER",
+];
 
-/// Strips ambient socket environment variables (`SSH_AUTH_SOCK`, `DOCKER_HOST`)
-/// for OS-sandboxed launches regardless of egress mode (`Open`, `Allowlist`, `DenyAll`).
+/// Strips the ambient socket and credential-broker variables
+/// ([`SANDBOX_STRIPPED_ENV_VARS`]) for OS-sandboxed launches regardless of egress mode (`Open`, `Allowlist`, `DenyAll`).
 pub fn sanitized_os_sandbox_env(
     env: &[(String, String)],
     _egress_mode: EgressMode,
@@ -246,6 +262,55 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
     Ok(sbpl)
 }
 
+/// Real uid of this process, for `/run/user/<uid>`.
+#[cfg(unix)]
+fn host_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and cannot fail.
+    unsafe { libc::getuid() }
+}
+
+#[cfg(not(unix))]
+fn host_uid() -> u32 {
+    0
+}
+
+/// bwrap arguments hiding the host's credential-broker sockets under `root`
+/// (`/` in production; a fixture tree in tests).
+///
+/// `--ro-bind / /` makes the mount read-only, but connecting to an AF_UNIX
+/// socket needs only write permission on the socket inode, so the session bus
+/// (`/run/user/<uid>/bus`, the way to Secret Service, gnome-keyring and KWallet),
+/// `gcr/ssh`, the keyring and gpg sockets, `/run/dbus` and the Docker socket all
+/// stay connectable. So: an empty tmpfs over `/run/user/<uid>` and `/run/dbus`
+/// (`/run/user` itself stays), and `/dev/null` over each Docker socket path,
+/// resolved through symlinks first (`/var/run` is `../run`) so one socket is
+/// masked once. A path that does not exist is skipped: bwrap cannot create a
+/// mount point under the read-only root and would abort the launch.
+fn host_broker_mask_args(root: &Path, uid: u32) -> Vec<String> {
+    let at = |rel: &str| root.join(rel.trim_start_matches('/'));
+    let dirs = [at(&format!("run/user/{uid}")), at("run/dbus")];
+    let sockets = [at("var/run/docker.sock"), at("run/docker.sock")];
+    let mut seen = BTreeSet::new();
+    let mut args = Vec::new();
+    for dir in dirs {
+        let canon = canonicalize_for_sandbox(&dir);
+        if canon.is_dir() && seen.insert(canon.clone()) {
+            args.extend(["--tmpfs".to_owned(), canon.to_string_lossy().into_owned()]);
+        }
+    }
+    for socket in sockets {
+        let canon = canonicalize_for_sandbox(&socket);
+        if canon.exists() && !canon.is_dir() && seen.insert(canon.clone()) {
+            args.extend([
+                "--ro-bind".to_owned(),
+                "/dev/null".to_owned(),
+                canon.to_string_lossy().into_owned(),
+            ]);
+        }
+    }
+    args
+}
+
 /// Builds `/usr/bin/bwrap` argv for Linux Contained mode (`--unshare-pid --unshare-ipc`).
 pub fn build_linux_bwrap_args(
     program: &str,
@@ -291,6 +356,8 @@ pub fn build_linux_bwrap_args(
             bwrap.extend(["--ro-bind".to_owned(), s.clone(), s]);
         }
     }
+
+    bwrap.extend(host_broker_mask_args(Path::new("/"), host_uid()));
 
     // Mask protected home directories (`~/.ssh`, `~/.aws`, ...) and regular secret files,
     // skipping nonexistent paths so bwrap never aborts on absent optional dotfiles.
@@ -537,7 +604,20 @@ mod tests {
         spec.egress.mode = EgressMode::Allowlist;
         spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
         let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
-        assert_eq!(wrapped.env_remove, vec!["SSH_AUTH_SOCK", "DOCKER_HOST"]);
+        assert_eq!(
+            wrapped.env_remove,
+            [
+                "SSH_AUTH_SOCK",
+                "DOCKER_HOST",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                "XDG_RUNTIME_DIR",
+                "GNOME_KEYRING_CONTROL",
+                "GPG_AGENT_INFO",
+                "KRB5CCNAME",
+                "SESSION_MANAGER",
+            ]
+        );
         assert!(wrapped
             .env
             .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
@@ -759,6 +839,73 @@ mod tests {
             !out_net.status.success(),
             "DenyAll `(deny network*)` must block Unix domain sockets"
         );
+    }
+
+    /// Every broker variable is stripped from the environment a sandbox
+    /// inherits, whatever the egress mode (the host-side bus and keyring
+    /// sockets are masked in the mount namespace, but a client library finds
+    /// them through these names first).
+    #[test]
+    fn os_sandbox_strips_broker_env_vars_but_keeps_ordinary_ones() {
+        let broker = [
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "XDG_RUNTIME_DIR",
+            "GNOME_KEYRING_CONTROL",
+            "GPG_AGENT_INFO",
+            "KRB5CCNAME",
+            "SESSION_MANAGER",
+        ];
+        let mut env: Vec<(String, String)> = broker
+            .iter()
+            .map(|k| ((*k).to_owned(), "x".to_owned()))
+            .collect();
+        env.push(("XDG_CONFIG_HOME".to_owned(), "/h/.config".to_owned()));
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            assert_eq!(
+                sanitized_os_sandbox_env(&env, mode),
+                vec![("XDG_CONFIG_HOME".to_owned(), "/h/.config".to_owned())]
+            );
+        }
+    }
+
+    /// A `--ro-bind / /` root leaves host sockets connectable, so the session
+    /// bus directory, `/run/dbus` and the Docker socket are masked; `/run/user`
+    /// itself and other users' directories are not, and an absent path adds
+    /// nothing (bwrap cannot make a mount point under the read-only root).
+    #[cfg(unix)]
+    #[test]
+    fn host_broker_masks_cover_session_bus_dbus_and_docker_socket_through_var_run() {
+        use std::os::unix::net::UnixListener;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("run/user/1234")).unwrap();
+        std::fs::create_dir_all(root.join("run/user/4321")).unwrap();
+        std::fs::create_dir_all(root.join("run/dbus")).unwrap();
+        let _bus = UnixListener::bind(root.join("run/user/1234/bus")).unwrap();
+        let _docker = UnixListener::bind(root.join("run/docker.sock")).unwrap();
+        std::fs::create_dir_all(root.join("var")).unwrap();
+        std::os::unix::fs::symlink("../run", root.join("var/run")).unwrap();
+
+        let args = host_broker_mask_args(&root, 1234);
+        let run_user = root.join("run/user/1234").to_string_lossy().into_owned();
+        let dbus = root.join("run/dbus").to_string_lossy().into_owned();
+        let docker = root.join("run/docker.sock").to_string_lossy().into_owned();
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", run_user.as_str()]));
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", dbus.as_str()]));
+        assert_eq!(
+            args.windows(3)
+                .filter(|w| *w == ["--ro-bind", "/dev/null", docker.as_str()])
+                .count(),
+            1,
+            "/var/run/docker.sock and /run/docker.sock are one socket, masked once: {args:?}"
+        );
+        assert!(!args
+            .iter()
+            .any(|a| a.ends_with("/run/user") || a.ends_with("/4321")));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(host_broker_mask_args(empty.path(), 1234).is_empty());
     }
 
     #[test]

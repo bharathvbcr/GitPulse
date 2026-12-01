@@ -737,6 +737,10 @@ pub fn default_protected_home_rel_paths() -> &'static [&'static str] {
         ".pypirc",
         ".codex/auth.json",
         ".config/gcloud",
+        ".config/git/credentials",
+        ".claude/.credentials.json",
+        ".local/share/keyrings",
+        ".local/share/kwalletd",
         "Library/Application Support/Waylode",
         "Library/Application Support/GitPulse",
         ".config/waylode",
@@ -1546,6 +1550,20 @@ mod tests {
         assert!(paths.contains(&".aws"));
         assert!(paths.contains(&"Library/Application Support/Waylode"));
         assert!(!paths.iter().any(|p| p.contains("Keychain")));
+    }
+
+    #[test]
+    fn protected_home_paths_cover_linux_keyrings_and_stored_credentials() {
+        let paths = default_protected_home_rel_paths();
+        for rel in [
+            ".local/share/keyrings",
+            ".local/share/kwalletd",
+            ".git-credentials",
+            ".config/git/credentials",
+            ".claude/.credentials.json",
+        ] {
+            assert!(paths.contains(&rel), "{rel} must be protected");
+        }
     }
 
     #[test]

@@ -88,6 +88,50 @@ fn explicit_home_beats_inherited_home() {
 /// relocate where bun and npm look for user config. They come from the parent,
 /// not the repository, so this only documents the surface.
 #[test]
+fn credential_shaped_names_are_classified_and_toolchain_names_are_not() {
+    for secret in [
+        "GH_TOKEN",
+        "GITHUB_TOKEN",
+        "gh_token",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SESSION_TOKEN",
+        "NPM_TOKEN",
+        "FIREBASE_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "SLACK_WEBHOOK_SECRET",
+        "DEPLOY_PRIVATE_KEY",
+        "S3_SECRET_KEY",
+        "DB_PASS",
+    ] {
+        assert!(is_credential_env_name(secret), "{secret} is a credential");
+    }
+    for ordinary in [
+        "PATH",
+        "HOME",
+        "TERM",
+        "SHELL",
+        "USER",
+        "LANG",
+        "LC_ALL",
+        "EDITOR",
+        "COLORTERM",
+        "TERM_PROGRAM",
+        "CARGO_HOME",
+        "RUSTUP_HOME",
+        "GOPATH",
+        "SSH_AUTH_SOCK",
+        "PUBLIC_KEY",
+        "CACHE_KEY",
+        "TOKENIZERS_PARALLELISM",
+    ] {
+        assert!(!is_credential_env_name(ordinary), "{ordinary} is not one");
+    }
+}
+
+#[test]
 fn user_config_relocators_are_parent_controlled_only() {
     let kept = surviving(&[("XDG_CONFIG_HOME", "/x"), ("BUN_INSTALL", "/b")]);
     assert!(kept.contains(&"XDG_CONFIG_HOME".to_string()));
