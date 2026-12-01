@@ -306,6 +306,7 @@ export type Reason =
   | "elevated"
   | "pressure"
   | "launch_gate_off"
+  | "session_cap"
   | "sensor_unavailable"
   | "switched_off"
   | "not_governed";

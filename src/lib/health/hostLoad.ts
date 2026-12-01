@@ -189,6 +189,8 @@ export function governorLine(report: GovernorReport): string {
       return `Not governing: ${verdict.message}.`;
     case "sensor_unavailable":
       return `Ungoverned: ${verdict.message}.`;
+    case "session_cap":
+      return `Agent launches are limited by the session cap: ${verdict.message}.`;
     case "healthy":
       return `Nothing is shed. ${capitalise(verdict.message)}.`;
     default: {
