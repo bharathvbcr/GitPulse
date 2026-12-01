@@ -50,7 +50,15 @@ export interface GroupHeaderItem {
   terminalCount: number;
   tabIds: string[];
   color: TabColor | null;
+  /** Tabs a collapse-inactive hides: never the active ones or the pinned ones. */
   collapsedInactiveCount: number;
+  /** Pinned members. A collapse never hides them, so they stay drawn after the header. */
+  pinnedCount: number;
+  /**
+   * The group holds the active tab and nothing else on screen shows it, so
+   * the header is the way to it (and the strip's tab stop).
+   */
+  hidesActiveTab: boolean;
 }
 
 /**
@@ -194,6 +202,23 @@ export function computeTabLayout(
     return globalCollapseInactive || collapsedInactiveSet.has(group);
   };
 
+  const hasLiveShell = (tab: OpenRepoTab): boolean =>
+    keepActiveShells && (terminalCounts?.get(tab.path) ?? 0) > 0;
+
+  /**
+   * Whether a collapse hides a unit (one tab, or every checkout of a stack).
+   * The one rule every visibility answer below asks: a pinned member keeps the
+   * unit on screen through any collapse, and an active one (or one with a live
+   * shell, when those are kept) keeps it through a collapse of inactive tabs.
+   */
+  const collapseHides = (group: string | null, members: readonly OpenRepoTab[]): boolean => {
+    if (group === null) return false;
+    if (members.some((tab) => tab.pinned)) return false;
+    if (collapsedSet.has(group)) return true;
+    if (!shouldCollapseInactiveForGroup(group)) return false;
+    return !members.some((tab) => tab.isActive || hasLiveShell(tab));
+  };
+
   const expandedStacks = new Set(stacking.expanded ?? []);
   const identity = stacking.identity ?? ((path: string) => normalizeRepoPath(path) ?? path);
 
@@ -237,24 +262,9 @@ export function computeTabLayout(
     }
 
     const collapseInactive = shouldCollapseInactiveForGroup(group);
-    let isCollapsed = isFullyCollapsed;
-    let collapsedInactiveCount = 0;
     const hasLiveShells = terminalCount > 0;
     const isGroupActive = hasActiveTab || (keepActiveShells && hasLiveShells);
-    if (isFullyCollapsed) {
-      isCollapsed = true;
-      collapsedInactiveCount = 0;
-    } else if (collapseInactive) {
-      if (isGroupActive) {
-        isCollapsed = false;
-        collapsedInactiveCount = groupTabs.filter(
-          (t) => !t.isActive && !(keepActiveShells && (terminalCounts?.get(t.path) ?? 0) > 0),
-        ).length;
-      } else {
-        isCollapsed = true;
-        collapsedInactiveCount = groupTabs.length;
-      }
-    }
+    const isCollapsed = isFullyCollapsed || (collapseInactive && !isGroupActive);
 
     groupHeaders.set(group, {
       kind: "group-header",
@@ -269,7 +279,10 @@ export function computeTabLayout(
       terminalCount,
       tabIds,
       color: lookupGroupColor(groupColors, group),
-      collapsedInactiveCount,
+      // Both counted from the drawn units once the tree exists, below.
+      collapsedInactiveCount: 0,
+      pinnedCount: groupTabs.filter((t) => t.pinned).length,
+      hidesActiveTab: false,
     });
   }
 
@@ -331,31 +344,27 @@ export function computeTabLayout(
 
   const labels = familyLabels(Array.from(pendingStacks.values(), (stack) => stack.root));
 
+  /** `unit`: the members of the unit the tab is drawn in (itself, or its stack). */
   const tabItem = (
     tab: OpenRepoTab,
     index: number,
     group: string | null,
     stack: string | null,
-  ): TabItem => {
-    const tabHasShell = keepActiveShells && (terminalCounts?.get(tab.path) ?? 0) > 0;
-    const isTabActive = tab.isActive || tabHasShell;
-    return {
-      kind: "tab",
-      id: tab.id,
-      tab,
-      group,
-      index,
-      isInsideCollapsedGroup:
-        group !== null &&
-        (collapsedSet.has(group) || (shouldCollapseInactiveForGroup(group) && !isTabActive)),
-      stack,
-    };
-  };
+    unit: readonly OpenRepoTab[],
+  ): TabItem => ({
+    kind: "tab",
+    id: tab.id,
+    tab,
+    group,
+    index,
+    isInsideCollapsedGroup: collapseHides(group, unit),
+    stack,
+  });
 
   const stackHeaders: StackHeaderItem[] = [];
   const toNode = (pending: PendingNode): StripNode => {
     if (pending.kind === "tab") {
-      return { kind: "tab", item: tabItem(pending.tab, pending.index, pending.group, null) };
+      return { kind: "tab", item: tabItem(pending.tab, pending.index, pending.group, null, [pending.tab]) };
     }
     if (pending.kind === "group") {
       return {
@@ -382,9 +391,7 @@ export function computeTabLayout(
       terminalCount += terminalCounts?.get(tab.path) || 0;
     }
     const stackHasActive = members.some((m) => m.tab.isActive);
-    const stackHasShell =
-      keepActiveShells && members.some((m) => (terminalCounts?.get(m.tab.path) ?? 0) > 0);
-    const stackEffectiveActive = stackHasActive || stackHasShell;
+    const memberTabs = members.map((m) => m.tab);
     const header: StackHeaderItem = {
       kind: "stack-header",
       id: `stack:${key}`,
@@ -396,17 +403,14 @@ export function computeTabLayout(
       tabCount: members.length,
       current: current.tab,
       isExpanded,
-      isInsideCollapsedGroup:
-        pending.group !== null &&
-        (collapsedSet.has(pending.group) ||
-          (shouldCollapseInactiveForGroup(pending.group) && !stackEffectiveActive)),
+      isInsideCollapsedGroup: collapseHides(pending.group, memberTabs),
       hasActiveTab: stackHasActive,
       isDirty,
       conflictedCount,
       terminalCount,
     };
     stackHeaders.push(header);
-    const memberItems = members.map((m) => tabItem(m.tab, m.index, pending.group, key));
+    const memberItems = members.map((m) => tabItem(m.tab, m.index, pending.group, key, memberTabs));
     return {
       kind: "stack",
       header,
@@ -440,27 +444,22 @@ export function computeTabLayout(
       }
       return;
     }
-    allItems.push(node.header);
-    visibleItems.push(node.header);
-    const collapseInactive = shouldCollapseInactiveForGroup(node.header.group);
+    const header = node.header;
+    allItems.push(header);
+    visibleItems.push(header);
+    let hiddenTabs = 0;
+    let activeShown = false;
     for (const child of node.children) {
-      const childHasShell =
-        keepActiveShells &&
-        (child.kind === "tab"
-          ? (terminalCounts?.get(child.item.tab.path) ?? 0) > 0
-          : child.kind === "stack"
-            ? child.members.some((m) => (terminalCounts?.get(m.tab.path) ?? 0) > 0)
-            : false);
-      const childActive =
-        child.kind === "tab"
-          ? child.item.tab.isActive || childHasShell
-          : child.kind === "stack"
-            ? child.header.hasActiveTab || childHasShell
-            : false;
-      const childHidden =
-        node.header.isCollapsed || (collapseInactive && !childActive);
+      // Groups do not nest, so a child is a tab or a stack.
+      const unit = child.kind === "tab" ? [child.item.tab] : child.kind === "stack" ? child.members.map((m) => m.tab) : [];
+      const childHidden = collapseHides(header.group, unit);
+      if (childHidden) hiddenTabs += unit.length;
+      // A folded stack shows its active checkout on its header.
+      else if (unit.some((tab) => tab.isActive)) activeShown = true;
       emit(child, childHidden);
     }
+    header.collapsedInactiveCount = header.isCollapsed && collapsedSet.has(header.group) ? 0 : hiddenTabs;
+    header.hidesActiveTab = header.hasActiveTab && !activeShown;
   };
   for (const node of tree) emit(node, false);
 

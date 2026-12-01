@@ -33,7 +33,7 @@ describe("gitpulseManualChunk", () => {
   });
 
   it("is cross-platform and leaves application modules in the entry graph", () => {
-    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\addon-fit\\lib.js")).toBe(
+    expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\addon-webgl\\lib.js")).toBe(
       "vendor-xterm-addons",
     );
     expect(gitpulseManualChunk("C:\\repo\\node_modules\\@xterm\\xterm\\lib\\xterm.js")).toBe(

@@ -1,5 +1,5 @@
 import { DEFAULT_TERMINAL_SESSIONS, setTerminalSessionLimit } from "./sessionLimit";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   activateTab,
   canOpenTab,
@@ -1004,5 +1004,21 @@ describe("kept file tabs (a double-click keeps the file)", () => {
     expect(next.id).toBe(bId);
     expect(next.opened).toBe(false);
     expect(next.state.tabs.find((t) => t.id === aId)?.filePath).toBe("src/a.ts");
+  });
+});
+
+describe("createTitleCoalescer's default clock", () => {
+  afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+  it("reads the page's wall clock when a title arrives, not the one it was built with", async () => {
+    vi.useFakeTimers();
+    const { createTitleCoalescer } = await import("./tabs");
+    const delivered: string[] = [];
+    const coalescer = createTitleCoalescer((title) => delivered.push(title), 150);
+    coalescer.push("First");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10_000);
+    coalescer.push("Second");
+    expect(delivered).toEqual(["First", "Second"]);
+    coalescer.dispose();
   });
 });

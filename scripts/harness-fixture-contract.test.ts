@@ -169,7 +169,10 @@ const harnessFixtureFiles = readdirSync(harnessDir).filter((name) => /\.(html|js
 describe("harness fixtures speak the CodeintelResponse wire shape", () => {
   it("derives both the command list and the files to scan", () => {
     // A rename on either side would otherwise empty this check silently.
-    expect(parsedResponseCommands.length).toBeGreaterThan(3);
+    // af5b42313 stripped the Labs graph commands from the client, leaving three
+    // `asResponse` readers (search, impact_at_rung, dead_symbols); the floor is
+    // the number that exist, so losing one more is still noticed.
+    expect(parsedResponseCommands.length).toBeGreaterThanOrEqual(3);
     expect(harnessFixtureFiles.length).toBeGreaterThan(5);
   });
 

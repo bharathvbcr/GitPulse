@@ -370,3 +370,58 @@ describe("computeTabLayout", () => {
     });
   });
 });
+
+describe("pinned tabs and collapsed groups", () => {
+  const grouped = (overrides: Partial<Record<string, Partial<OpenRepoTab>>> = {}) => [
+    makeTab({ id: "t1", path: "/code/devtools/repo1", group: "devtools", ...overrides.t1 }),
+    makeTab({ id: "t2", path: "/code/devtools/repo2", group: "devtools", pinned: true, ...overrides.t2 }),
+    makeTab({ id: "t3", path: "/code/devtools/repo3", group: "devtools", ...overrides.t3 }),
+    makeTab({ id: "t4", path: "/code/other/repo4", group: null, isActive: true, ...overrides.t4 }),
+  ];
+
+  it("keeps a pinned tab on screen when its group is collapsed", () => {
+    const layout = computeTabLayout(grouped(), ["devtools"]);
+    const header = layout.groups[0];
+    expect(header.isCollapsed).toBe(true);
+    expect(header.pinnedCount).toBe(1);
+    expect(layout.visibleItems.map((item) => item.id)).toEqual(["group:devtools", "t2", "t4"]);
+    expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t2", "t4"]);
+    const items = layout.allItems.filter((item): item is TabItem => item.kind === "tab");
+    expect(items.find((item) => item.id === "t2")?.isInsideCollapsedGroup).toBe(false);
+    expect(items.find((item) => item.id === "t1")?.isInsideCollapsedGroup).toBe(true);
+  });
+
+  it("keeps a pinned tab on screen when inactive tabs are collapsed, and does not count it as hidden", () => {
+    const active = grouped({ t1: { isActive: true }, t4: { isActive: false } });
+    const layout = computeTabLayout(active, [], undefined, [], { enabled: false }, { collapseInactive: true });
+    expect(layout.visibleTabs.map((t) => t.id)).toEqual(["t1", "t2", "t4"]);
+    expect(layout.groups[0].collapsedInactiveCount).toBe(1);
+
+    // A group with no active tab collapses whole, and the pinned tab still shows.
+    const idle = computeTabLayout(grouped(), [], undefined, [], { enabled: false }, { collapseInactive: true });
+    expect(idle.groups[0].isCollapsed).toBe(true);
+    expect(idle.groups[0].collapsedInactiveCount).toBe(2);
+    expect(idle.visibleTabs.map((t) => t.id)).toEqual(["t2", "t4"]);
+  });
+
+  it("says whether the collapsed header is the only way to the active tab", () => {
+    const pinnedActive = grouped({ t2: { isActive: true }, t4: { isActive: false } });
+    const shown = computeTabLayout(pinnedActive, ["devtools"]).groups[0];
+    expect(shown.hasActiveTab).toBe(true);
+    expect(shown.hidesActiveTab).toBe(false);
+
+    const hiddenActive = grouped({ t1: { isActive: true }, t4: { isActive: false } });
+    const hidden = computeTabLayout(hiddenActive, ["devtools"]).groups[0];
+    expect(hidden.hidesActiveTab).toBe(true);
+
+    const open = computeTabLayout(hiddenActive, []).groups[0];
+    expect(open.hidesActiveTab).toBe(false);
+  });
+
+  it("changes nothing for a group with no pinned tab", () => {
+    const plain = grouped({ t2: { pinned: false } });
+    const layout = computeTabLayout(plain, ["devtools"]);
+    expect(layout.groups[0].pinnedCount).toBe(0);
+    expect(layout.visibleItems.map((item) => item.id)).toEqual(["group:devtools", "t4"]);
+  });
+});

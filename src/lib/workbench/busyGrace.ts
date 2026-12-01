@@ -41,7 +41,7 @@ export interface BusyGrace {
   held(): number | null;
 }
 
-export function createBusyGrace(clock: () => number = Date.now): BusyGrace {
+export function createBusyGrace(clock: () => number = () => Date.now()): BusyGrace {
   let goodAt: number | null = null;
   let failures = 0;
   let streakAt = 0;

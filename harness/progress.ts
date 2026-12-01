@@ -25,21 +25,28 @@ function progressUrl(): string | null {
   return report.replace("/__gp_result/", "/__gp_progress/");
 }
 
-function flush(): void {
+function flush(): Promise<void> {
   timer = undefined;
   const beat = pending;
   const url = progressUrl();
   pending = null;
-  if (!beat || !url) return;
+  if (!beat || !url) return Promise.resolve();
   try {
-    void fetch(url, { method: "POST", body: JSON.stringify(beat), keepalive: true }).catch(() => {});
+    return fetch(url, { method: "POST", body: JSON.stringify(beat), keepalive: true }).then(() => undefined, () => undefined);
   } catch {
     // Progress is advisory; the verdict is what counts.
+    return Promise.resolve();
   }
+}
+
+/** Sends the newest beat now, so the last beat a runner holds is the page's last check, not one up to `BEAT_MS` earlier. */
+export function flushProgress(): Promise<void> {
+  if (timer !== undefined) clearTimeout(timer);
+  return flush();
 }
 
 /** Records that the page has now recorded `count` checks, the last named `name`. */
 export function reportProgress(count: number, name: string): void {
   pending = { count, name: name.slice(0, 200) };
-  if (timer === undefined) timer = setTimeout(flush, BEAT_MS);
+  if (timer === undefined) timer = setTimeout(() => void flush(), BEAT_MS);
 }
