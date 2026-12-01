@@ -489,6 +489,8 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     expect(source).toContain("createSplitPublisher({");
     expect(source).toContain("splitPublishPayload(splitGroups, backendSessionIdByTabId)");
     expect(source).toContain('data-testid="terminal-group-agent-link"');
+    expect(source).toContain('data-testid="terminal-tab-ctx-message-agent"');
+    expect(source).toContain("messageSplitAgent({ repoPath: path, peerId, body: body.trim() })");
   });
 
   it("offers all four Workspace Split Presets and delegates isolated worktree provisioning to the dock host", () => {

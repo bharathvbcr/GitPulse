@@ -175,7 +175,7 @@ fn two_panels_of_one_app_keep_their_own_entries() {
 }
 
 #[test]
-fn a_session_grouped_by_one_panel_wins_over_another_listing_it_alone() {
+fn a_later_grouping_claim_takes_the_session_from_a_panel_listing_it_alone() {
     let dir = lanes();
     publish_in(
         dir.path(),
@@ -346,7 +346,7 @@ fn a_newer_schema_is_unknown_to_readers_and_never_overwritten() {
 }
 
 #[test]
-fn a_corrupt_file_is_unknown() {
+fn a_corrupt_file_is_unknown_to_readers() {
     let dir = lanes();
     std::fs::write(dir.path().join(SPLIT_GROUPS_FILE), b"{not json").expect("seed");
     assert!(matches!(
@@ -441,4 +441,58 @@ fn signatures_are_stable_order_sensitive_and_never_zero() {
     assert_ne!(signature(&["g", "term-1"]), signature(&["g", "term-2"]));
     assert_ne!(signature(&["ab", "c"]), signature(&["a", "bc"]));
     assert_ne!(signature(&[]), 0);
+}
+
+#[test]
+fn the_latest_claim_on_a_session_wins_and_an_emptied_panel_is_dropped() {
+    let dir = lanes();
+    publish_in(dir.path(), "panel-old", ids(&["term-1", "term-2"]), vec![group("g-old", &["term-1", "term-2"])], 42, stamp(), &alive).expect("old");
+    // A reloaded page (new panel key, same app) shows the same sessions, no longer split.
+    publish_in(dir.path(), "panel-new", ids(&["term-1", "term-2"]), vec![], 42, stamp(), &alive).expect("new");
+    assert_eq!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::NotInSplit);
+    let raw = std::fs::read_to_string(dir.path().join(SPLIT_GROUPS_FILE)).expect("read");
+    assert!(!raw.contains("panel-old"), "{raw}");
+    // Taking one pane of a group away dissolves a group left with one pane.
+    publish_in(dir.path(), "panel-a", ids(&["term-5", "term-6"]), vec![group("g", &["term-5", "term-6"])], 42, stamp(), &alive).expect("a");
+    publish_in(dir.path(), "panel-b", ids(&["term-6"]), vec![], 42, stamp(), &alive).expect("b");
+    assert_eq!(lookup_with(dir.path(), "term-5", &alive), SplitLookup::NotInSplit);
+}
+
+#[test]
+fn a_corrupt_or_versionless_file_is_replaced_by_the_next_publish() {
+    for seed in [&b"{not json"[..], &br#"{"publishers":{}}"#[..]] {
+        let dir = lanes();
+        std::fs::write(dir.path().join(SPLIT_GROUPS_FILE), seed).expect("seed");
+        assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::Unknown(_)));
+        publish_in(dir.path(), "p", ids(&["term-1", "term-2"]), vec![group("g", &["term-1", "term-2"])], 42, stamp(), &alive).expect("publish over it");
+        assert!(matches!(lookup_with(dir.path(), "term-1", &alive), SplitLookup::InSplit { .. }));
+    }
+}
+
+#[test]
+fn owned_sessions_keep_only_running_sessions_of_the_same_repository() {
+    let want = std::path::PathBuf::from("/repo/.git");
+    let mut asked = Vec::new();
+    let mut common_of = |repo: &str| {
+        asked.push(repo.to_string());
+        match repo {
+            "/repo" | "/repo-wt" => Some(std::path::PathBuf::from("/repo/.git")),
+            "/other" => Some(std::path::PathBuf::from("/other/.git")),
+            _ => None,
+        }
+    };
+    let owned = owned_sessions(
+        [
+            ("term-1", "/repo", false),
+            ("term-2", "/repo-wt", false),
+            ("term-3", "/other", false),
+            ("term-4", "/repo", true),
+            ("term-5", "/gone", false),
+            ("term-6", "/repo", false),
+        ],
+        &want,
+        &mut common_of,
+    );
+    assert_eq!(owned.into_iter().collect::<Vec<_>>(), vec!["term-1", "term-2", "term-6"]);
+    assert_eq!(asked, vec!["/repo", "/repo-wt", "/other", "/gone"], "one lookup per repository");
 }

@@ -125,6 +125,7 @@ fn split_scope_lists_and_reaches_only_the_callers_split_peers() {
         .expect("send")
     });
     assert_eq!(sent["delivered_count"], 1, "{sent}");
+    assert_eq!(sent["split_unreachable_panes"], json!(["term-d"]), "{sent}");
     let reached: Vec<&str> = sent["deliveries"]
         .as_array()
         .expect("deliveries")

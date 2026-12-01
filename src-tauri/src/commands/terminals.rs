@@ -334,25 +334,15 @@ pub async fn cmd_terminal_publish_split_groups(
     tauri::async_runtime::spawn_blocking(move || {
         let want = crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(&repo_path))
             .map_err(CommandError::into_message)?;
-        let mut common_by_repo: std::collections::HashMap<String, Option<std::path::PathBuf>> =
-            std::collections::HashMap::new();
-        let owned: std::collections::HashSet<String> = listed
-            .iter()
-            .filter(|session| !session.ending)
-            .filter(|session| {
-                common_by_repo
-                    .entry(session.repo.clone())
-                    .or_insert_with(|| {
-                        crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(
-                            &session.repo,
-                        ))
-                        .ok()
-                    })
-                    .as_ref()
-                    == Some(&want)
-            })
-            .map(|session| session.id.clone())
-            .collect();
+        let owned = crate::engine::agent_bus::split_groups::owned_sessions(
+            listed
+                .iter()
+                .map(|s| (s.id.as_str(), s.repo.as_str(), s.ending)),
+            &want,
+            &mut |repo| {
+                crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(repo)).ok()
+            },
+        );
         let asked = sessions.len();
         let kept: Vec<String> = sessions.into_iter().filter(|s| owned.contains(s)).collect();
         let dropped = asked - kept.len();

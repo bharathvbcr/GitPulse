@@ -121,3 +121,102 @@ fn only_turn_starting_events_carry_it() {
     input.hook_event_name = "SessionStart".into();
     assert!(wants_notice(&input));
 }
+
+fn trusted_repo() -> (tempfile::TempDir, String) {
+    use crate::procguard::LockedSpawn;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().to_string_lossy().into_owned();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git").args(args).output_locked().expect("git");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    run(&["init", "-q", "-b", "main", &path]);
+    run(&["-C", &path, "config", "user.name", "Split Notice"]);
+    run(&["-C", &path, "config", "user.email", "notice@example.com"]);
+    run(&["-C", &path, "commit", "-q", "--allow-empty", "-m", "initial"]);
+    crate::test_support::trust_repo(dir.path());
+    (dir, path)
+}
+
+/// Writes `peers.json` with live peers (this process) on the given panes.
+fn write_live_peers(repo: &str, peers: &[(&str, &str, &str)]) {
+    let stamp = crate::workbench::process_birth::stamp(std::process::id()).expect("own stamp");
+    let common = crate::engine::git_cli::resolve_git_common_dir(std::path::Path::new(repo)).expect("common");
+    let lanes = common.join("gitpulse").join("lanes");
+    std::fs::create_dir_all(&lanes).expect("lanes");
+    let records: Vec<serde_json::Value> = peers
+        .iter()
+        .map(|(peer_id, terminal, session)| {
+            serde_json::json!({
+                "peer_id": peer_id,
+                "provider": peer_id.split(':').next().unwrap_or("claude"),
+                "surface": "terminal",
+                "provider_session_id": session,
+                "terminal_session_id": terminal,
+                "worktree_path": repo,
+                "turn_state": "working",
+                "pid": std::process::id(),
+                "proc_start_ns": stamp.start_ns,
+                "proc_identity": stamp.identity,
+                "updated_at_ms": 1,
+            })
+        })
+        .collect();
+    std::fs::write(lanes.join("peers.json"), serde_json::to_vec(&serde_json::json!({ "version": 1, "peers": records })).unwrap())
+        .expect("peers.json");
+}
+
+#[test]
+fn attach_says_it_once_then_again_only_when_the_split_changes() {
+    let (_repo_dir, repo) = trusted_repo();
+    let mailbox_dir = tempfile::tempdir().expect("mailbox");
+    let mailbox = Mailbox::new(mailbox_dir.path().to_path_buf());
+    write_live_peers(&repo, &[("claude:me", "term-a", ME), ("codex:b", "term-b", "22222222-2222-4333-8444-000000000002")]);
+    let input = HookInput {
+        hook_event_name: "UserPromptSubmit".into(),
+        session_id: ME.into(),
+        cwd: repo.clone(),
+        ..HookInput::default()
+    };
+
+    // Nothing published yet: unknown says nothing.
+    let silent = attach_with(HookOutput::silent(), &input, mailbox.clone(), "term-a".into());
+    assert_eq!(silent, HookOutput::silent());
+
+    crate::engine::agent_bus::split_groups::publish(
+        &repo,
+        "panel-test",
+        vec!["term-a".into(), "term-b".into()],
+        vec![crate::engine::agent_bus::split_groups::SplitGroup { group_id: "g1".into(), members: vec!["term-a".into(), "term-b".into()] }],
+    )
+    .expect("publish");
+    let first = attach_with(HookOutput::silent(), &input, mailbox.clone(), "term-a".into());
+    let text = first
+        .hook_specific_output
+        .and_then(|s| s.additional_context)
+        .expect("a notice");
+    assert!(text.contains("codex:b (codex)"), "{text}");
+    assert!(text.contains("Your peer id is claude:me."), "{text}");
+
+    let again = attach_with(HookOutput::silent(), &input, mailbox.clone(), "term-a".into());
+    assert_eq!(again, HookOutput::silent(), "the same split is not said twice");
+
+    crate::engine::agent_bus::split_groups::publish(&repo, "panel-test", vec!["term-a".into(), "term-b".into()], vec![]).expect("unsplit");
+    let left = attach_with(HookOutput::silent(), &input, mailbox.clone(), "term-a".into());
+    let left_text = left.hook_specific_output.and_then(|s| s.additional_context).expect("left notice");
+    assert!(left_text.contains("no longer in a split"), "{left_text}");
+    let quiet = attach_with(HookOutput::silent(), &input, mailbox, "term-a".into());
+    assert_eq!(quiet, HookOutput::silent());
+}
+
+#[test]
+fn attach_never_speaks_on_a_tool_event() {
+    let mailbox_dir = tempfile::tempdir().expect("mailbox");
+    let input = HookInput {
+        hook_event_name: "PostToolUse".into(),
+        session_id: ME.into(),
+        ..HookInput::default()
+    };
+    let out = attach_with(HookOutput::silent(), &input, Mailbox::new(mailbox_dir.path().to_path_buf()), "term-a".into());
+    assert_eq!(out, HookOutput::silent());
+}

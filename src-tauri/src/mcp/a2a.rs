@@ -1614,18 +1614,27 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
     let mut failed_count = 0usize;
     let mut first_success: Option<Value> = None;
 
+    // The other panes of the caller's split that run no reachable agent, named in the answer.
+    let mut split_unreachable: Option<Vec<String>> = None;
     if is_broadcast || provider_class.is_some() || split_class {
         let chosen: Vec<ReconciledPeer> = match to_peer_opt
             .filter(|_| provider_class.is_some() || split_class)
         {
             Some(_) if split_class => {
                 let (tid, lookup) = caller_split(&a.repo_path, &reconciled);
-                split_groups::resolve_split_targets(
-                    &lookup,
-                    tid.as_deref().unwrap_or(""),
-                    from_clean,
-                    &reconciled,
-                )?
+                let tid = tid.unwrap_or_default();
+                let chosen =
+                    split_groups::resolve_split_targets(&lookup, &tid, from_clean, &reconciled)?;
+                if let SplitLookup::InSplit { members, .. } = &lookup {
+                    split_unreachable = Some(
+                        split_groups::join_members(members, &tid, &reconciled)
+                            .into_iter()
+                            .filter(|m| !m.is_self && m.peers.is_empty())
+                            .map(|m| m.terminal_session_id)
+                            .collect(),
+                    );
+                }
+                chosen
             }
             Some(selector) => agent_bus::resolve_provider_class(&reconciled, selector, from_clean)
                 .map_err(|e| e.into_command_error().into_message())?,
@@ -1956,6 +1965,7 @@ pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String
         "delivered_count": delivered_count,
         "failed_count": failed_count,
         "deliveries": deliveries,
+        "split_unreachable_panes": split_unreachable,
     }))
 }
 

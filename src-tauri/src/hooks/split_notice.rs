@@ -174,12 +174,11 @@ fn bounded(mut text: String) -> String {
 }
 
 /// Reads where this session's pane stands and builds the notice. Reads only.
-fn prepare(input: &HookInput, mailbox: &Mailbox) -> Option<Notice> {
-    let own_terminal = session_env().filter(|t| split_groups::is_plain_id(t))?;
+fn prepare(input: &HookInput, mailbox: &Mailbox, own_terminal: &str) -> Option<Notice> {
     let root = resolve_active_trusted_root(input)?;
     let common = crate::engine::git_cli::resolve_git_common_dir(&root).ok()?;
     let lanes = common.join("gitpulse").join("lanes");
-    let lookup = split_groups::lookup_in_lanes_dir(&lanes, &own_terminal);
+    let lookup = split_groups::lookup_in_lanes_dir(&lanes, own_terminal);
     if matches!(lookup, SplitLookup::Unknown(_)) {
         return None;
     }
@@ -189,7 +188,7 @@ fn prepare(input: &HookInput, mailbox: &Mailbox) -> Option<Notice> {
         .iter()
         .map(notice_peer)
         .collect();
-    compose(&lookup, &own_terminal, &input.session_id, &peers, previous)
+    compose(&lookup, own_terminal, &input.session_id, &peers, previous)
 }
 
 /// Adds the notice to `output` when this event may carry one and there is something new to say.
@@ -197,15 +196,32 @@ pub(super) fn attach(output: HookOutput, input: &HookInput) -> HookOutput {
     if !wants_notice(input) {
         return output;
     }
+    // Only a session hosted in a Waylode terminal pane has a split; anything else returns here,
+    // before a mailbox is opened or a worker started.
+    let Some(own_terminal) = session_env().filter(|t| split_groups::is_plain_id(t)) else {
+        return output;
+    };
     let Ok(mailbox) = Mailbox::at_default() else {
         return output;
     };
-    if crate::agent_mailbox::session_key(&input.session_id).is_err() {
+    attach_with(output, input, mailbox, own_terminal)
+}
+
+/// [`attach`] with the mailbox and the pane given, so a test can run it end to end.
+pub(super) fn attach_with(
+    output: HookOutput,
+    input: &HookInput,
+    mailbox: Mailbox,
+    own_terminal: String,
+) -> HookOutput {
+    if !wants_notice(input) || crate::agent_mailbox::session_key(&input.session_id).is_err() {
         return output;
     }
     let owned = input.clone();
     let reader = mailbox.clone();
-    let notice = match within_budget_typed(SPLIT_NOTICE_BUDGET, move || prepare(&owned, &reader)) {
+    let notice = match within_budget_typed(SPLIT_NOTICE_BUDGET, move || {
+        prepare(&owned, &reader, &own_terminal)
+    }) {
         Ok(Some(notice)) => notice,
         _ => return output,
     };

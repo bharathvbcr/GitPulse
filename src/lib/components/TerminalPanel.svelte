@@ -25,7 +25,7 @@
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
-  import { createSplitPublisher, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { resolveFileOpen, sidebarNavStore, type ResolvedFileOpen, type SidebarFileOpenTarget } from "../sidebar/layoutStore";
@@ -1470,6 +1470,8 @@
   const splitPublishKey = $derived(JSON.stringify(splitPublish));
   let splitPublisher = $state.raw<ReturnType<typeof createSplitPublisher> | null>(null);
   let splitReach = $state<Record<string, number>>({});
+  /** Live registered peer ids on each split pane's backend session, for "Message agent…". */
+  let splitPeerIds = $state<Record<string, string[]>>({});
   $effect(() => {
     const path = repoPath;
     if (!path) return;
@@ -1492,16 +1494,22 @@
     const groups = untrack(() => splitPublish.groups);
     if (!path || groups.length === 0) {
       splitReach = {};
+      splitPeerIds = {};
       return;
     }
     let cancelled = false;
     const load = () =>
       fetchAgentPeers(path).then(
         (snapshot) => {
-          if (!cancelled) splitReach = reachableAgentsByGroup(groups, snapshot.peers);
+          if (cancelled) return;
+          const byTerminal = livePeerIdsByTerminal(snapshot.peers);
+          splitPeerIds = byTerminal;
+          splitReach = reachableAgentsByGroup(groups, byTerminal);
         },
         () => {
-          if (!cancelled) splitReach = {};
+          if (cancelled) return;
+          splitReach = {};
+          splitPeerIds = {};
         },
       );
     // Peers register a moment after their pane starts: look again shortly, then now and then.
@@ -3416,6 +3424,23 @@
       if (tabState.tabs.some((candidate) => candidate.id === child.id)) {
         dropTab(child.id);
       }
+    }
+  }
+
+  /** Asks for a message and sends it to the agent in a split pane over the A2A bus. */
+  async function messagePaneAgent(path: string, peerId: string, paneName: string) {
+    const body = await askText({
+      title: `Message ${paneName}`,
+      message: `Sent to ${peerId} over the agent bus. It reaches the agent at its next turn or tool call; nothing is typed into its pane.`,
+      placeholder: "What should this agent know or do?",
+      confirmLabel: "Send",
+      validate: (value) => (value.trim() ? null : "Write a message first."),
+    });
+    if (!body?.trim()) return;
+    try {
+      await messageSplitAgent({ repoPath: path, peerId, body: body.trim() });
+    } catch (error: unknown) {
+      sessionError = describeError(error, "terminal");
     }
   }
 
@@ -5557,8 +5582,8 @@
               <span
                 data-testid="terminal-group-agent-link"
                 class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
-                title={`${linked} agents in this split can message each other (waylode_agent_send to_peer="split:mine")`}
-                aria-label={`${linked} agents in this split can message each other`}
+                title={`${linked} panes in this split run agents that can message each other (waylode_agent_send to_peer="split:mine")`}
+                aria-label={`${linked} panes in this split run agents that can message each other`}
               >⇄{linked}</span>
             {/if}
             {#if inlineRenameGroupId === segment.group.id}
@@ -6183,6 +6208,7 @@
         {@const closableOtherIds = orderedStripTabs.filter((candidate) => candidate.id !== ctxTab.id && !candidate.pinned).map((candidate) => candidate.id)}
         {@const closableRightIds = ctxStripIdx >= 0 ? orderedStripTabs.slice(ctxStripIdx + 1).filter((candidate) => !candidate.pinned).map((candidate) => candidate.id) : []}
         {@const endedTabIds = orderedStripTabs.filter((candidate) => tabStatuses[candidate.id] === "exited").map((candidate) => candidate.id)}
+        {@const ctxPeerId = ctxGroup ? (splitPeerIds[backendSessionIdByTabId[ctxTab.id] ?? ""]?.[0] ?? null) : null}
         <div
           {@attach focusFirstContextMenuItem}
           use:portal={"body"}
@@ -6206,6 +6232,26 @@
             {/if}
           </div>
           <div class="gp-menu-sep my-0.5" role="separator"></div>
+          {#if ctxPeerId && repoPath}
+            <button
+              type="button"
+              role="menuitem"
+              class="gp-menu-item text-textMuted"
+              data-testid="terminal-tab-ctx-message-agent"
+              title={`Send a message to ${ctxPeerId} over the agent bus; it arrives through the agent's hooks`}
+              onclick={() => {
+                const peerId = ctxPeerId;
+                const path = repoPath;
+                const name = tabLabel(ctxTab);
+                closeChrome();
+                void messagePaneAgent(path, peerId, name);
+              }}
+            >
+              <Send size={13} class="shrink-0" />
+              <span>Message Agent…</span>
+            </button>
+            <div class="gp-menu-sep my-0.5" role="separator"></div>
+          {/if}
           {#if ctxCanPairWithActive}
             <button
               type="button"

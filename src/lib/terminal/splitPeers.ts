@@ -22,6 +22,8 @@ export interface SplitPublish {
   groups: SplitPublishGroup[];
 }
 
+type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+
 /** The ids the backend accepts (`split_groups::is_plain_id`). */
 const PLAIN_ID = /^[A-Za-z0-9._:@-]{1,128}$/;
 
@@ -58,46 +60,77 @@ export function splitPublishPayload(
   return { sessions, groups: out };
 }
 
-/** A stable key for one repository's panel (FNV-1a of its path), so a reload replaces its entry. */
-export function panelKeyFor(repoPath: string): string {
-  let hash = 0x811c9dc5;
-  for (let i = 0; i < repoPath.length; i += 1) {
-    hash ^= repoPath.charCodeAt(i);
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return `panel-${hash.toString(16).padStart(8, "0")}`;
+/**
+ * A key for one mounted panel. Two panels on one repository each get their own entry; a reloaded
+ * page gets a new key, and its first publish takes over the sessions it shows (the backend gives
+ * each session to the panel that named it last).
+ */
+export function newPanelKey(
+  random: (bytes: Uint8Array<ArrayBuffer>) => Uint8Array = (b) => crypto.getRandomValues(b),
+): string {
+  const bytes = random(new Uint8Array(new ArrayBuffer(6)));
+  return `panel-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 /** A peer as the chip counts it. */
 export type CountedPeer = Pick<ReconciledPeer, "terminal_session_id"> & { liveness?: string };
 
-/** How many live registered agents each published group's panes hold, by group id. */
+/** The live registered peer ids on each terminal session, for the ids that can be addressed. */
+export function livePeerIdsByTerminal(
+  peers: readonly (CountedPeer & Pick<ReconciledPeer, "peer_id">)[],
+): Record<string, string[]> {
+  const out: Record<string, string[]> = {};
+  for (const peer of peers) {
+    const terminal = peer.terminal_session_id;
+    if (peer.liveness !== "live" || !isPlainId(terminal) || !isPlainId(peer.peer_id)) continue;
+    (out[terminal] ??= []).push(peer.peer_id);
+  }
+  return out;
+}
+
+/** How many panes of each published group run at least one live registered agent, by group id. */
 export function reachableAgentsByGroup(
   groups: readonly SplitPublishGroup[],
-  peers: readonly CountedPeer[],
+  peerIdsByTerminal: Readonly<Record<string, readonly string[] | undefined>>,
 ): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const group of groups) {
-    const members = new Set(group.members);
-    counts[group.groupId] = peers.filter(
-      (peer) => peer.liveness === "live" && !!peer.terminal_session_id && members.has(peer.terminal_session_id),
-    ).length;
+    counts[group.groupId] = group.members.filter((member) => (peerIdsByTerminal[member]?.length ?? 0) > 0).length;
   }
   return counts;
 }
 
-type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+/**
+ * Sends the person's message to one agent over the A2A bus (`cmd_worktree_send_message`, a
+ * person's message): it reaches the agent through its hooks, never by typing into its pane.
+ */
+export function messageSplitAgent(params: {
+  repoPath: string;
+  peerId: string;
+  body: string;
+  invoke?: Invoke;
+}): Promise<unknown> {
+  const invoke: Invoke = params.invoke ?? (defaultInvoke as Invoke);
+  return invoke("cmd_worktree_send_message", {
+    repoPath: params.repoPath,
+    fromAgent: "developer",
+    toAgent: params.peerId,
+    kind: "note",
+    body: params.body,
+  });
+}
 
 /** Paces publishes: the latest payload wins, identical ones are not resent, a failure is retried on the next change. */
 export function createSplitPublisher(opts: {
   repoPath: string;
   invoke?: Invoke;
+  panelKey?: string;
   delayMs?: number;
   onError?: (error: unknown) => void;
 }) {
   const invoke: Invoke = opts.invoke ?? (defaultInvoke as Invoke);
   const delay = opts.delayMs ?? 250;
-  const panelKey = panelKeyFor(opts.repoPath);
+  const panelKey = opts.panelKey ?? newPanelKey();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let pending: SplitPublish | null = null;
   let lastSent: string | null = null;
@@ -134,14 +167,15 @@ export function createSplitPublisher(opts: {
         if (next) void send(next);
       }, delay);
     },
-    /** Withdraws the panel's entry: its panes no longer vouch for any group. */
+    /**
+     * Stops publishing. The entry stays: the panel's sessions keep running when it unmounts, and
+     * whichever panel shows them next claims them.
+     */
     dispose() {
-      if (disposed) return Promise.resolve();
       disposed = true;
       if (timer) clearTimeout(timer);
       timer = null;
       pending = null;
-      return send({ sessions: [], groups: [] });
     },
   };
 }

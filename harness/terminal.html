@@ -1575,6 +1575,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // side-by-side split is gone with the split tree).
           button("Split terminal down").click(); await wait();
           check("split view shows two existing sessions", () => visible('[role="tabpanel"]').length === 2 && report.spawned === beforeOptions);
+          // The panel tells the backend which sessions share the split (debounced), so the agents in them can reach each other.
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          check("a split publishes one group naming both panes' backend sessions", () => {
+            const last = splitPublishCalls.at(-1);
+            return Boolean(last) && last.groups.length === 1 && last.groups[0].members.length === 2 && last.groups[0].members.every((id) => last.sessions.includes(id));
+          }, () => JSON.stringify(splitPublishCalls.slice(-3)));
           const panes = visible('[role="tabpanel"]').map((el) => el.getBoundingClientRect());
           check("narrow split stacks panes without overlap", () => Math.min(panes[0].bottom, panes[1].bottom) <= Math.max(panes[0].top, panes[1].top) + 1);
           interfaceStore.setTerminalDockHeight(200);

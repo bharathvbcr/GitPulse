@@ -197,34 +197,60 @@ fn normalize(
     Ok((kept_sessions, kept_groups))
 }
 
-fn read_file(path: &Path) -> Result<Option<SplitGroupsFile>, String> {
+/// Why the file could not be used. Only a newer schema stops a write: anything else unreadable
+/// is replaced by the next publish, so one corrupt file cannot silence every panel for good.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReadError {
+    Newer(String),
+    Unreadable(String),
+}
+
+impl ReadError {
+    fn into_message(self) -> String {
+        match self {
+            ReadError::Newer(m) | ReadError::Unreadable(m) => m,
+        }
+    }
+}
+
+fn read_file(path: &Path) -> Result<Option<SplitGroupsFile>, ReadError> {
+    read_file_inner(path).map_err(|(newer, message)| {
+        if newer {
+            ReadError::Newer(message)
+        } else {
+            ReadError::Unreadable(message)
+        }
+    })
+}
+
+fn read_file_inner(path: &Path) -> Result<Option<SplitGroupsFile>, (bool, String)> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("could not open {}: {e}", path.display())),
+        Err(e) => return Err((false, format!("could not open {}: {e}", path.display()))),
     };
     let mut buf = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
+        .map_err(|e| (false, format!("could not read {}: {e}", path.display())))?;
     if buf.len() as u64 > MAX_FILE_BYTES {
-        return Err(format!("{} is over {MAX_FILE_BYTES} bytes", path.display()));
+        return Err((false, format!("{} is over {MAX_FILE_BYTES} bytes", path.display())));
     }
     let value: serde_json::Value = serde_json::from_slice(&buf)
-        .map_err(|e| format!("{} is not valid JSON: {e}", path.display()))?;
+        .map_err(|e| (false, format!("{} is not valid JSON: {e}", path.display())))?;
     let version = value
         .get("version")
         .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| format!("{} has no schema version", path.display()))?;
+        .ok_or_else(|| (false, format!("{} has no schema version", path.display())))?;
     if version > u64::from(SPLIT_GROUPS_VERSION) {
-        return Err(format!(
+        return Err((true, format!(
             "{} uses schema version {version}, newer than this build reads ({SPLIT_GROUPS_VERSION}); update Waylode",
             path.display()
-        ));
+        )));
     }
     serde_json::from_value(value)
         .map(Some)
-        .map_err(|e| format!("{} does not match schema {version}: {e}", path.display()))
+        .map_err(|e| (false, format!("{} does not match schema {version}: {e}", path.display())))
 }
 
 fn publisher_liveness(publisher: &Publisher) -> Liveness {
@@ -277,13 +303,35 @@ pub(crate) fn publish_in(
     let key = format!("{pid}:{panel_key}");
     let path = lanes_dir.join(SPLIT_GROUPS_FILE);
     with_bus_lock(lanes_dir, true, || {
-        let mut file = read_file(&path)
-            .map_err(|e| CommandError::from(format!("{e}; not overwriting it")))?
-            .unwrap_or_default();
+        let mut file = match read_file(&path) {
+            Ok(file) => file.unwrap_or_default(),
+            Err(ReadError::Newer(why)) => {
+                return Err(CommandError::from(format!("{why}; not overwriting it")))
+            }
+            Err(ReadError::Unreadable(why)) => {
+                log::warn!(target: "agent_bus", "split groups: replacing an unreadable file: {why}");
+                SplitGroupsFile::default()
+            }
+        };
         let before = file.publishers.len();
         file.publishers
             .retain(|k, p| k == &key || !matches!(liveness(p), Liveness::Gone));
         let pruned_publishers = before - file.publishers.len();
+        // A session belongs to the panel that showed it last (a reloaded page, a session moved to
+        // another window): the latest claim wins, and a panel left with nothing is dropped.
+        let claimed: BTreeSet<&String> = sessions.iter().collect();
+        for (other_key, other) in file.publishers.iter_mut() {
+            if other_key == &key {
+                continue;
+            }
+            other.sessions.retain(|s| !claimed.contains(s));
+            for group in &mut other.groups {
+                group.members.retain(|m| !claimed.contains(m));
+            }
+            other.groups.retain(|g| g.members.len() >= 2);
+        }
+        file.publishers
+            .retain(|k, p| k == &key || !p.sessions.is_empty());
         let outcome = PublishOutcome {
             sessions: sessions.len(),
             groups: groups.len(),
@@ -348,7 +396,7 @@ pub(crate) fn lookup_with(
         Ok(None) => {
             return SplitLookup::Unknown("no terminal panel has published split groups".to_string())
         }
-        Err(e) => return SplitLookup::Unknown(e),
+        Err(e) => return SplitLookup::Unknown(e.into_message()),
     };
     let mut alone = false;
     let mut undecided: Option<String> = None;
@@ -383,6 +431,31 @@ pub(crate) fn lookup_with(
         Some(why) => format!("the panel that lists this session could not be checked: {why}"),
         None => "no running terminal panel lists this session".to_string(),
     })
+}
+
+/// The sessions a publish may name: those the app's terminal host lists as running (not ending)
+/// for the same repository as `want` (compared by git common directory, so every worktree of it
+/// counts). `listed` is `(id, repo, ending)`; `common_of` resolves a repository's common directory
+/// and is asked once per distinct repository.
+pub fn owned_sessions<'a>(
+    listed: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+    want: &Path,
+    common_of: &mut dyn FnMut(&str) -> Option<std::path::PathBuf>,
+) -> BTreeSet<String> {
+    let mut by_repo: BTreeMap<String, Option<std::path::PathBuf>> = BTreeMap::new();
+    let mut owned = BTreeSet::new();
+    for (id, repo, ending) in listed {
+        if ending {
+            continue;
+        }
+        let common = by_repo
+            .entry(repo.to_string())
+            .or_insert_with(|| common_of(repo));
+        if common.as_deref() == Some(want) {
+            owned.insert(id.to_string());
+        }
+    }
+    owned
 }
 
 /// One pane of the caller's split and the live peers registered from it (several records can name

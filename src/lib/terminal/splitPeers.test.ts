@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createSplitPublisher, isPlainId, panelKeyFor, reachableAgentsByGroup, splitPublishPayload } from "./splitPeers";
+import { createSplitPublisher, isPlainId, livePeerIdsByTerminal, messageSplitAgent, newPanelKey, reachableAgentsByGroup, splitPublishPayload } from "./splitPeers";
 import type { SplitBranch, SplitGroup, SplitNode } from "./splitTree";
 
 /** A right-leaning chain of branches over `panes`, in order. */
@@ -39,32 +39,45 @@ describe("isPlainId", () => {
   });
 });
 
-describe("panelKeyFor", () => {
-  it("is stable per repository and differs between them", () => {
-    expect(panelKeyFor("/r/a")).toBe(panelKeyFor("/r/a"));
-    expect(panelKeyFor("/r/a")).not.toBe(panelKeyFor("/r/b"));
-    expect(panelKeyFor("/r/a")).toMatch(/^panel-[0-9a-f]{8}$/);
+describe("newPanelKey", () => {
+  it("is a fresh, well-formed key per panel", () => {
+    expect(newPanelKey()).toMatch(/^panel-[0-9a-f]{12}$/);
+    expect(newPanelKey()).not.toBe(newPanelKey());
+    expect(newPanelKey((b) => b.fill(0xab))).toBe("panel-abababababab");
   });
 });
 
-describe("reachableAgentsByGroup", () => {
-  it("counts live peers registered from a group's panes", () => {
-    const counts = reachableAgentsByGroup(
-      [{ groupId: "g1", members: ["term-1", "term-2"] }],
-      [
-        { terminal_session_id: "term-1", liveness: "live" },
-        { terminal_session_id: "term-2", liveness: "live" },
-        { terminal_session_id: "term-2", liveness: "exited" },
-        { terminal_session_id: "term-9", liveness: "live" },
-        { liveness: "live" },
-      ],
-    );
-    expect(counts).toEqual({ g1: 2 });
+describe("reachableAgentsByGroup and livePeerIdsByTerminal", () => {
+  it("counts panes with a live agent, not peer records", () => {
+    const byTerminal = livePeerIdsByTerminal([
+      { peer_id: "claude:a", terminal_session_id: "term-1", liveness: "live" },
+      { peer_id: "claude:b", terminal_session_id: "term-1", liveness: "live" },
+      { peer_id: "codex:c", terminal_session_id: "term-2", liveness: "live" },
+      { peer_id: "agy:d", terminal_session_id: "term-3", liveness: "exited" },
+      { peer_id: "bad id", terminal_session_id: "term-3", liveness: "live" },
+      { peer_id: "claude:e", liveness: "live" },
+    ]);
+    expect(byTerminal).toEqual({ "term-1": ["claude:a", "claude:b"], "term-2": ["codex:c"] });
+    expect(reachableAgentsByGroup([{ groupId: "g1", members: ["term-1", "term-2", "term-3"] }], byTerminal)).toEqual({ g1: 2 });
+  });
+});
+
+describe("messageSplitAgent", () => {
+  it("sends a person's note to the peer over the bus", async () => {
+    const invoke = vi.fn().mockResolvedValue({ ok: true });
+    await messageSplitAgent({ repoPath: "/r", peerId: "codex:c", body: "please rebase", invoke });
+    expect(invoke).toHaveBeenCalledWith("cmd_worktree_send_message", {
+      repoPath: "/r",
+      fromAgent: "developer",
+      toAgent: "codex:c",
+      kind: "note",
+      body: "please rebase",
+    });
   });
 });
 
 describe("createSplitPublisher", () => {
-  it("sends the latest payload once, skips repeats, retries after a failure, and withdraws on dispose", async () => {
+  it("sends the latest payload once, skips repeats, retries after a failure, and stops on dispose without withdrawing", async () => {
     vi.useFakeTimers();
     try {
       const invoke = vi.fn().mockRejectedValueOnce(new Error("busy")).mockResolvedValue({});
@@ -88,11 +101,10 @@ describe("createSplitPublisher", () => {
       publisher.update(one);
       await vi.advanceTimersByTimeAsync(20);
       expect(invoke).toHaveBeenCalledTimes(2);
-      await publisher.dispose();
-      expect(invoke).toHaveBeenLastCalledWith("cmd_terminal_publish_split_groups", expect.objectContaining({ sessions: [], groups: [] }));
-      publisher.update(one);
+      publisher.update({ sessions: ["term-2"], groups: [] });
+      publisher.dispose();
       await vi.advanceTimersByTimeAsync(20);
-      expect(invoke).toHaveBeenCalledTimes(3);
+      expect(invoke).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
