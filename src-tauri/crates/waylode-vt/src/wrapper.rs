@@ -99,7 +99,7 @@ impl<L: EventListener> Guard<'_, L> {
     /// A vertical move ends the pending wrap: xterm resets it in its cursor-movement
     /// functions and xterm.js clamps the cursor column (a pending wrap is x == cols there).
     fn end_pending_wrap(&mut self) {
-        if self.switches.index_clears_pending_wrap {
+        if self.switches.end_pending_wrap {
             self.term.grid_mut().cursor.input_needs_wrap = false;
         }
     }
@@ -257,6 +257,8 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         self.end_pending_wrap();
     }
 
+    /// Defensive: vte 0.15.0 never calls `newline` (only the trait default, ansi.rs:565, does),
+    /// but a forwarded call would otherwise skip the intercept.
     fn newline(&mut self) {
         Handler::newline(&mut *self.term);
         self.end_pending_wrap();
@@ -267,6 +269,44 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     fn reverse_index(&mut self) {
         Handler::reverse_index(&mut *self.term);
         self.end_pending_wrap();
+    }
+
+    /// IL, DL, ICH, DCH and ECH: xterm.js clamps the cursor column first (`_restrictCursor`,
+    /// InputHandler.ts insertLines 1348, deleteLines 1381, insertChars 1418, deleteChars 1444,
+    /// eraseChars 1616), which ends a pending wrap. The engine ends it only in `wrapline`,
+    /// `goto`, CUF, CUB, BS and CR, so an edit at a pending wrap would act on a stale state.
+    fn insert_blank(&mut self, count: usize) {
+        self.end_pending_wrap();
+        Handler::insert_blank(&mut *self.term, count)
+    }
+
+    fn insert_blank_lines(&mut self, count: usize) {
+        self.end_pending_wrap();
+        Handler::insert_blank_lines(&mut *self.term, count)
+    }
+
+    fn delete_lines(&mut self, count: usize) {
+        self.end_pending_wrap();
+        Handler::delete_lines(&mut *self.term, count)
+    }
+
+    fn erase_chars(&mut self, count: usize) {
+        self.end_pending_wrap();
+        Handler::erase_chars(&mut *self.term, count)
+    }
+
+    /// DCH also needs its count bounded by the columns left of the cursor: the engine bounds it
+    /// by the row width (term/mod.rs:1544) and then clears that many cells at the row's end
+    /// (:1559-1563), so a count past the margin erases cells to the left of the cursor.
+    fn delete_chars(&mut self, count: usize) {
+        self.end_pending_wrap();
+        let count = if self.switches.dch_clamp_count {
+            let left = self.term.columns() - self.term.grid().cursor.point.column.0;
+            count.min(left)
+        } else {
+            count
+        };
+        Handler::delete_chars(&mut *self.term, count)
     }
 
     /// SGR 21 is double underline in ECMA-48 and xterm; the engine cancels bold.
@@ -285,7 +325,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn goto(&mut self, line: i32, col: usize);
         fn goto_line(&mut self, line: i32);
         fn goto_col(&mut self, col: usize);
-        fn insert_blank(&mut self, arg0: usize);
         fn move_up(&mut self, arg0: usize);
         fn move_down(&mut self, arg0: usize);
         fn identify_terminal(&mut self, intermediate: Option<char>);
@@ -302,10 +341,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn set_horizontal_tabstop(&mut self);
         fn scroll_up(&mut self, arg0: usize);
         fn scroll_down(&mut self, arg0: usize);
-        fn insert_blank_lines(&mut self, arg0: usize);
-        fn delete_lines(&mut self, arg0: usize);
-        fn erase_chars(&mut self, arg0: usize);
-        fn delete_chars(&mut self, arg0: usize);
         fn move_backward_tabs(&mut self, count: u16);
         fn move_forward_tabs(&mut self, count: u16);
         fn save_cursor_position(&mut self);
@@ -423,10 +458,21 @@ mod tests {
         ('\u{3042}', 2),
     ];
 
-    /// Both engines plus the oracle's own view of the region and the history cap.
+    /// The switch set the reference arm runs: the shipping configuration with only the
+    /// continuation-flag correction off, so the two arms differ by that one switch.
+    fn reference_switches() -> Switches {
+        Switches {
+            keep_wrap_flag: false,
+            ..Switches::default()
+        }
+    }
+
+    /// Both arms plus the oracle's own view of the region and the history cap. The arms are
+    /// the same wrapper in the same shipping configuration; only `keep_wrap_flag` differs.
     struct Pair {
         raw: Term<VoidListener>,
         fixed: Term<VoidListener>,
+        raw_shadow: Shadow,
         shadow: Shadow,
         rows: usize,
         cols: usize,
@@ -446,6 +492,7 @@ mod tests {
             Self {
                 raw: Term::new(cfg(), &Dim(rows, cols), VoidListener),
                 fixed: Term::new(cfg(), &Dim(rows, cols), VoidListener),
+                raw_shadow: Shadow::new(rows),
                 shadow: Shadow::new(rows),
                 rows,
                 cols,
@@ -478,16 +525,14 @@ mod tests {
         }
 
         fn both(&mut self, f: impl Fn(&mut dyn Handler)) {
-            f(&mut self.raw);
+            f(&mut Guard::new(
+                &mut self.raw,
+                reference_switches(),
+                &mut self.raw_shadow,
+            ));
             f(&mut Guard::new(
                 &mut self.fixed,
-                // This property is about the continuation flag alone; the two vertical-move
-                // and ED 1 corrections change cells by design (tests/ed1_and_pending_wrap.rs).
-                Switches {
-                    ed1_first_row: false,
-                    index_clears_pending_wrap: false,
-                    ..Switches::default()
-                },
+                Switches::default(),
                 &mut self.shadow,
             ));
         }
@@ -588,7 +633,7 @@ mod tests {
         let insert = Mode::Named(NamedMode::Insert);
         let mut checked = 0;
         for _ in 0..steps {
-            match rng.below(22) {
+            match rng.below(23) {
                 0 => {
                     let (l, c) = (rng.below(rows) as i32, rng.below(cols));
                     p.both(|h| h.goto(l, c));
@@ -668,6 +713,7 @@ mod tests {
                     let n = 1 + rng.below(2);
                     p.both(|h| h.delete_lines(n));
                 }
+                17 => p.both(|h| h.clear_screen(ClearMode::Above)),
                 _ => {
                     let (c, w) = GLYPHS[rng.below(GLYPHS.len())];
                     p.input(c, w, seed);

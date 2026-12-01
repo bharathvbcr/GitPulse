@@ -81,8 +81,141 @@ pub fn run_ours(rows: usize, cols: usize, bytes: &[u8]) -> Vec<String> {
     run_ours_steps(rows, cols, &[Step::Bytes(bytes)], true)
 }
 
+/// Trailing spaces only, as the extractor trims them (not all whitespace).
 pub fn trimmed(lines: &[String]) -> Vec<String> {
-    lines.iter().map(|l| l.trim_end().to_string()).collect()
+    lines
+        .iter()
+        .map(|l| l.trim_end_matches(' ').to_string())
+        .collect()
+}
+
+/// vt100's physical rows (history then screen) as (text without trailing spaces, wrapped).
+pub fn oracle_rows(rows: usize, cols: usize, bytes: &[u8]) -> Vec<(String, bool)> {
+    let mut p = super::oracle::parser(rows, cols, super::oracle::PARSER_SCROLLBACK_ROWS);
+    for piece in bytes.chunks(CHUNK) {
+        p.process(piece);
+    }
+    let mut screen = p.screen().clone();
+    let (rows_nz, cols_nz) = screen.size();
+    let viewport = usize::from(rows_nz.get());
+    let width = cols_nz.get();
+    let history = screen.scrollback_len();
+    let mut out = Vec::new();
+    // Walk one viewport-sized window at a time from the oldest row.
+    let mut next = 0usize;
+    while next < history + viewport {
+        let (offset, skip) = if next <= history {
+            (history - next, 0)
+        } else {
+            (0, next - history)
+        };
+        screen.set_scrollback(offset);
+        let window: Vec<(String, bool)> = screen
+            .rows(0, width)
+            .enumerate()
+            .map(|(r, t)| {
+                (
+                    t.trim_end_matches(' ').to_string(),
+                    screen.row_wrapped(r as u16),
+                )
+            })
+            .collect();
+        let take = window.len().saturating_sub(skip);
+        if take == 0 {
+            break;
+        }
+        out.extend(window.into_iter().skip(skip));
+        next += take;
+    }
+    out
+}
+
+/// Whether the grid holds half a wide glyph anywhere in history or on screen.
+pub fn has_wide_glyph_half(core: &VtCore) -> bool {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::cell::Flags;
+    let term = core.term();
+    let cols = term.columns();
+    for line in -(term.history_size() as i32)..term.screen_lines() as i32 {
+        for col in 0..cols {
+            let flags = term.grid()[Line(line)][Column(col)].flags;
+            let next_is_spacer = col + 1 < cols
+                && term.grid()[Line(line)][Column(col + 1)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR_SPACER);
+            let prev_is_wide = col > 0
+                && term.grid()[Line(line)][Column(col - 1)]
+                    .flags
+                    .contains(Flags::WIDE_CHAR);
+            if (flags.contains(Flags::WIDE_CHAR) && !next_is_spacer)
+                || (flags.contains(Flags::WIDE_CHAR_SPACER) && !prev_is_wide)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Every physical row that differs from vt100 differs only in the continuation flag, which the
+/// engine sets and vt100 does not, and the engine's row ends in the blank a wrapping wide
+/// glyph leaves.
+pub fn only_wide_wrap_flags(rows: usize, cols: usize, bytes: &[u8]) -> bool {
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+    use alacritty_terminal::term::cell::Flags;
+    let theirs = oracle_rows(rows, cols, bytes);
+    let core = run_ours_core(rows, cols, bytes);
+    let ours = super::independent_rows(core.term());
+    if theirs.len() != ours.len() {
+        return false;
+    }
+    let top = -(core.term().history_size() as i32);
+    let mut differing = 0;
+    for (i, ((t_text, t_wrap), (o_text, o_wrap))) in theirs.iter().zip(&ours).enumerate() {
+        let o_text = o_text.trim_end_matches(' ');
+        if t_text == o_text && t_wrap == o_wrap {
+            continue;
+        }
+        let last =
+            core.term().grid()[Line(top + i as i32)][Column(core.term().columns() - 1)].flags;
+        if t_text != o_text
+            || *t_wrap
+            || !*o_wrap
+            || !last.contains(Flags::LEADING_WIDE_CHAR_SPACER)
+        {
+            return false;
+        }
+        differing += 1;
+    }
+    differing > 0
+}
+
+pub fn run_ours_core(rows: usize, cols: usize, bytes: &[u8]) -> VtCore {
+    let mut c = VtCore::new(rows, cols, super::oracle::PARSER_SCROLLBACK_ROWS);
+    for piece in bytes.chunks(CHUNK) {
+        c.feed(piece);
+    }
+    c.stop_sync();
+    c
+}
+
+/// The engine's physical rows read independently of the extractor, same shape as
+/// `oracle_rows`.
+pub fn ours_rows(rows: usize, cols: usize, bytes: &[u8]) -> Vec<(String, bool)> {
+    let core = run_ours_core(rows, cols, bytes);
+    super::independent_rows(core.term())
+        .into_iter()
+        .map(|(t, w)| (t.trim_end_matches(' ').to_string(), w))
+        .collect()
+}
+
+/// Some physical row, as (text, continued), differs from vt100 at this width. A difference
+/// between logical lines with no such row behind it is an extractor bug, not an engine
+/// behaviour, and must never be filed under a class.
+pub fn physical_witness(rows: usize, cols: usize, bytes: &[u8]) -> bool {
+    oracle_rows(rows, cols, bytes) != ours_rows(rows, cols, bytes)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -95,8 +228,18 @@ pub enum Class {
     /// Identical once the named construct groups are removed from the stream.
     Constructs(Vec<&'static str>),
     /// Different at this width, identical at 4000 columns, and no construct group
-    /// explains it: a right-margin behaviour (pending wrap, wide glyph at the margin).
+    /// explains it: a right-margin behaviour (pending wrap, wide glyph at the margin). Always
+    /// backed by a physical row that differs from vt100.
     Margin,
+    /// The only physical differences are wide glyphs that wrapped at the margin: the engine
+    /// continues the row (its last cell is the blank before the glyph), vt100 does not.
+    WideWrapFlag,
+    /// The engine's final grid, at this width or at 4000 columns, holds half a wide glyph (its
+    /// first cell without a spacer, or a spacer without its first cell): an erase, delete or
+    /// insert that began or ended inside a wide glyph. vt100 repairs the pair (xterm.js does
+    /// too); the engine does not. The half also explains why the 4000-column re-run still
+    /// differs, so a margin difference alongside it is filed here.
+    WideGlyphHalf,
     /// Margin behaviour on a stream that also holds constructs from the named groups.
     MarginAndConstructs(Vec<&'static str>),
     /// Nothing above explains it.
@@ -254,6 +397,14 @@ pub fn classify(rows: usize, cols: usize, bytes: &[u8]) -> Class {
     if trimmed(&a) == trimmed(&b) {
         return Class::TrailingSpace;
     }
+    // Every class below names an engine behaviour, and an engine behaviour shows in the rows.
+    // Identical rows and continuation flags under different lines is the extractor's fault.
+    if !physical_witness(rows, cols, bytes) {
+        return Class::Unexplained;
+    }
+    if only_wide_wrap_flags(rows, cols, bytes) {
+        return Class::WideWrapFlag;
+    }
     // DECAWM exists only at the margin, so the wide re-run cannot see it: test it first.
     if bytes_have(bytes, 0) && agree(rows, cols, &strip(bytes, &[0])) {
         return Class::Constructs(vec![GROUPS[0].0]);
@@ -273,6 +424,11 @@ pub fn classify(rows: usize, cols: usize, bytes: &[u8]) -> Class {
                 return Class::Constructs(groups.iter().map(|g| GROUPS[*g].0).collect());
             }
         }
+    }
+    if has_wide_glyph_half(&run_ours_core(rows, cols, bytes))
+        || has_wide_glyph_half(&run_ours_core(rows, MARGIN_FREE_COLS, bytes))
+    {
+        return Class::WideGlyphHalf;
     }
     let all: Vec<usize> = present.clone();
     if agree(rows, MARGIN_FREE_COLS, &strip(bytes, &all)) {

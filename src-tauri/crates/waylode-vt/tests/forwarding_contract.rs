@@ -182,6 +182,11 @@ fn hand_written_methods_are_exactly_the_known_set() {
         "linefeed",
         "newline",
         "reverse_index",
+        "insert_blank",
+        "insert_blank_lines",
+        "delete_lines",
+        "erase_chars",
+        "delete_chars",
     ]
     .into_iter()
     .map(String::from)

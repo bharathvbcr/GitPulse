@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use common::oracle::{MAX_READ_LINES, PARSER_SCROLLBACK_ROWS};
 use common::parity::{
-    classify, run_oracle, run_oracle_steps, run_ours, run_ours_steps, run_ours_with, Class, Step,
+    classify, run_oracle, run_oracle_steps, run_ours, run_ours_core, run_ours_steps, run_ours_with,
+    Class, Step,
 };
 use common::Rng;
 use waylode_vt::Switches;
@@ -232,7 +233,7 @@ fn pinned() -> Vec<Pinned> {
             6,
             20,
             format!("{fill19}\u{4e16}z").as_bytes(),
-            Class::Margin,
+            Class::WideWrapFlag,
             &["xxxxxxxxxxxxxxxxxxx", "\u{4e16}z"],
             &["xxxxxxxxxxxxxxxxxxx\u{4e16}z"],
         ),
@@ -312,13 +313,22 @@ fn pinned() -> Vec<Pinned> {
             &["aaaaaaaaaa", "         b"],
         ),
         diff(
-            "dch-at-a-pending-wrap",
+            "erase-inside-a-wide-glyph-leaves-half-of-it-in-the-engine",
+            4,
+            8,
+            "\u{4e16}\x1b[D\x1b[2P".as_bytes(),
+            Class::WideGlyphHalf,
+            &[],
+            &["\u{4e16}"],
+        ),
+        diff(
+            "dch-at-a-pending-wrap-deletes-the-last-cell",
             6,
             10,
             b"aaaaaaaaaa\x1b[2P",
             Class::Margin,
             &["aaaaaaaaaa"],
-            &["aaaaaaaa"],
+            &["aaaaaaaaa"],
         ),
     ]
 }
@@ -494,6 +504,26 @@ const ALPHABETS: &[(&str, &[&str])] = &[
         ],
     ),
     ("sync", &["\x1b[?2026h", "\x1b[?2026l"]),
+    (
+        "wide-and-erase",
+        &[
+            "\u{4e16}",
+            "\u{ff7a}",
+            "\u{1f600}",
+            "\x1b[X",
+            "\x1b[2X",
+            "\x1b[1;1H",
+            "\x1b[1;2H",
+            "\x1b[1;3H",
+            "\x1b[K",
+            "\x1b[P",
+            "\x1b[2P",
+            "\x1b[@",
+            "\x08",
+            "\x1b[D",
+            "\x1b[2C",
+        ],
+    ),
 ];
 
 fn stream(rng: &mut Rng, alphabet: &[&str], tokens: usize) -> String {
@@ -517,6 +547,14 @@ fn synthetic_streams_have_no_unexplained_difference() {
             let (rows, cols) = [(6usize, 12usize), (8, 20), (28, 120), (4, 8)][rng.below(4)];
             let tokens = 40 + rng.below(80);
             let s = stream(&mut rng, alphabet, tokens);
+            // (a) The extractor against an independent reader of the same grid, exactly, so a
+            // bucket such as Margin can never hide an extractor mistake.
+            let core = run_ours_core(rows, cols, s.as_bytes());
+            assert_eq!(
+                core.logical_lines(),
+                common::independent_lines(core.term()),
+                "[{name}] {rows}x{cols} {s:?}"
+            );
             let class = classify(rows, cols, s.as_bytes());
             *tally.entry(format!("{class:?}")).or_default() += 1;
             if class == Class::Unexplained {
@@ -533,9 +571,75 @@ fn synthetic_streams_have_no_unexplained_difference() {
         unexplained.len(),
         &unexplained[..unexplained.len().min(5)]
     );
+    // (c) The whole tally is pinned: the seeds are fixed, so any engine, wrapper or extractor
+    // change that moves a stream between classes shows here and has to be read.
+    let got: Vec<(String, usize)> = tally.into_iter().collect();
+    let want: Vec<(String, usize)> = EXPECTED_TALLY
+        .iter()
+        .map(|(k, n)| (k.to_string(), *n))
+        .collect();
+    assert_eq!(got, want, "class tally moved");
+}
+
+/// 11 alphabets x 150 seeds = 1,650 streams. Margin is a location bucket: every Margin stream
+/// has a physical row that differs from vt100 (`physical_witness`), and the pinned cases above
+/// name its mechanisms.
+const EXPECTED_TALLY: &[(&str, usize)] = &[
+    ("Constructs([\"alt-screen\"])", 112),
+    ("Constructs([\"charset\"])", 121),
+    ("Constructs([\"decawm\"])", 89),
+    ("Constructs([\"emoji-width\", \"zero-width\"])", 7),
+    ("Constructs([\"emoji-width\"])", 42),
+    ("Constructs([\"il/dl/su/sd\"])", 14),
+    ("Constructs([\"scroll-region/index\", \"il/dl/su/sd\"])", 73),
+    ("Constructs([\"scroll-region/index\"])", 37),
+    ("Constructs([\"zero-width\"])", 1),
+    ("Equal", 137),
+    ("Margin", 186),
+    ("MarginAndConstructs([\"alt-screen\"])", 23),
+    ("MarginAndConstructs([\"charset\"])", 29),
+    ("MarginAndConstructs([\"emoji-width\", \"zero-width\"])", 66),
+    ("MarginAndConstructs([\"emoji-width\"])", 3),
+    (
+        "MarginAndConstructs([\"scroll-region/index\", \"il/dl/su/sd\"])",
+        16,
+    ),
+    ("TrailingSpace", 679),
+    ("WideGlyphHalf", 6),
+    ("WideWrapFlag", 9),
+];
+
+/// `tests/common/oracle.rs` is a copy of the app's `extract_parser_logical_lines`; if the app's
+/// function changes, the parity numbers describe a function nobody runs. Read both sources now
+/// and compare their bodies with whitespace normalised. A missing file or function fails the
+/// test: there is no skip.
+#[test]
+fn the_oracle_is_the_apps_extractor() {
+    fn body(path: &str) -> String {
+        let src = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| panic!("cannot read {path}: {e} (the oracle pin does not skip)"));
+        let start = src
+            .find("fn extract_parser_logical_lines(parser: &vt100::Parser) -> Vec<String> {")
+            .unwrap_or_else(|| panic!("{path}: extract_parser_logical_lines not found"));
+        let rest = &src[start..];
+        let end = rest
+            .find("\n}\n")
+            .unwrap_or_else(|| panic!("{path}: end of extract_parser_logical_lines not found"));
+        rest[..end + 2]
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let app = body(&format!("{manifest}/../../src/terminal/orchestrate.rs"));
+    let oracle = body(&format!("{manifest}/tests/common/oracle.rs"));
     assert!(
-        tally.get("Equal").copied().unwrap_or(0) > 0,
-        "the streams never agree exactly: the comparison is not exercising the extractor"
+        app.len() > 400,
+        "the extracted body is implausibly short: {app}"
+    );
+    assert_eq!(
+        oracle, app,
+        "tests/common/oracle.rs drifted from orchestrate.rs"
     );
 }
 
@@ -545,7 +649,7 @@ fn synthetic_streams_have_no_unexplained_difference() {
 /// differing (raw engine) into agreeing (wrapper); SGR 21 has no text effect.
 #[test]
 fn wrapper_corrections_never_cause_a_difference_with_vt100() {
-    let off: [(&str, Switches); 6] = [
+    let off: [(&str, Switches); 7] = [
         ("all corrections off", Switches::none()),
         (
             "keep_wrap_flag off",
@@ -576,17 +680,24 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
             },
         ),
         (
-            "index_clears_pending_wrap off",
+            "end_pending_wrap off",
             Switches {
-                index_clears_pending_wrap: false,
+                end_pending_wrap: false,
+                ..Switches::default()
+            },
+        ),
+        (
+            "dch_clamp_count off",
+            Switches {
+                dch_clamp_count: false,
                 ..Switches::default()
             },
         ),
     ];
-    let trim =
-        |v: &[String]| -> Vec<String> { v.iter().map(|l| l.trim_end().to_string()).collect() };
-    let mut caused = [0usize; 6]; // differs from vt100 with the correction on, agrees with it off
-    let mut fixed = [0usize; 6]; // agrees with vt100 with the correction on, differs with it off
+    let trim = common::parity::trimmed;
+    let mut parted_not_at_margin: Vec<String> = Vec::new();
+    let mut caused = [0usize; 7]; // differs from vt100 with the correction on, agrees with it off
+    let mut fixed = [0usize; 7]; // agrees with vt100 with the correction on, differs with it off
     for (_, alphabet) in ALPHABETS {
         for seed in 1..=150u64 {
             let mut rng = Rng(seed * 7919 + 13);
@@ -598,6 +709,12 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
             for (i, (_, sw)) in off.iter().enumerate() {
                 let agrees = trim(&run_ours_with(*sw, rows, cols, s.as_bytes())) == vt;
                 caused[i] += usize::from(!on && agrees);
+                if i == 5 && !on && agrees {
+                    let class = classify(rows, cols, s.as_bytes());
+                    if !matches!(class, Class::Margin | Class::MarginAndConstructs(_)) {
+                        parted_not_at_margin.push(format!("{class:?} {rows}x{cols} {s:?}"));
+                    }
+                }
                 fixed[i] += usize::from(on && !agrees);
             }
         }
@@ -608,9 +725,21 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
             caused[i], fixed[i]
         );
     }
+    // vt100 keeps a pending wrap across ICH/DCH/ECH/IL/DL, as the engine does; ending it
+    // (xterm.js clamps the column first) is the one correction allowed to part from vt100, and
+    // every stream where it does must be a margin difference.
     assert_eq!(
-        caused, [0; 6],
-        "a correction made a stream differ from vt100"
+        [caused[1], caused[2], caused[3], caused[4], caused[6]],
+        [0; 5],
+        "a correction other than end_pending_wrap made a stream differ from vt100"
+    );
+    assert!(
+        caused[5] > 0 && caused[5] <= caused[0],
+        "end_pending_wrap should be the one that parts from vt100 ({caused:?})"
+    );
+    assert!(
+        parted_not_at_margin.is_empty(),
+        "end_pending_wrap parted from vt100 away from the margin: {parted_not_at_margin:?}"
     );
     assert!(
         fixed[2] > 0,
@@ -624,6 +753,16 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
     assert!(
         fixed[4] > 0,
         "ED 1 on row 1 never mattered: the alphabet does not exercise it"
+    );
+    // Not vacuous: ending the pending wrap makes some streams agree with vt100 that the
+    // engine's kept pending wrap makes differ.
+    assert!(
+        fixed[5] > 0,
+        "ending a pending wrap never mattered: the alphabet does not exercise it"
+    );
+    assert!(
+        fixed[6] > 0,
+        "DCH clamping never mattered: the alphabet does not exercise it"
     );
     // A bare LF at a pending wrap: the raw engine joins B onto a blank continued row; the
     // wrapper puts B in the last column of the next row (xterm, xterm.js).

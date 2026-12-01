@@ -15,6 +15,7 @@
 
 mod common;
 
+use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::cell::Cell;
 use common::{cells_without_wrapline, screen, wrap_flags, Raw, Rng};
 use waylode_vt::{Switches, VtCore};
@@ -222,7 +223,8 @@ fn intercepts_off() -> Switches {
         ed2_in_place: false,
         sgr21_double_underline: false,
         ed1_first_row: false,
-        index_clears_pending_wrap: false,
+        end_pending_wrap: false,
+        dch_clamp_count: false,
     }
 }
 
@@ -246,6 +248,51 @@ fn wrapper_with_intercepts_off_matches_raw_except_wrapline() {
     assert!(
         only * 10 <= rows_seen,
         "{only} of {rows_seen} row observations carry a wrapper-only flag"
+    );
+}
+
+/// The shipping configuration against itself with only the continuation-flag correction off:
+/// the arms differ by one switch, every other intercept is on in both. Cells match exactly
+/// except WRAPLINE, and the shipping arm's flags contain the other's.
+#[test]
+fn shipping_config_differs_from_keep_wrap_flag_off_only_in_wrapline() {
+    let off = Switches {
+        keep_wrap_flag: false,
+        ..Switches::default()
+    };
+    let (mut extra, mut rows_seen) = (0usize, 0usize);
+    for seed in 1..=120u64 {
+        for (rows, cols) in [(5, 7), (6, 12), (8, 20), (4, 3), (10, 40)] {
+            let bytes = stream(seed, 300);
+            let mut a = VtCore::new(rows, cols, 500);
+            let mut b = VtCore::with_switches(rows, cols, 500, off);
+            for piece in chunks(&bytes, seed) {
+                a.feed(piece);
+                b.feed(piece);
+                let label = format!("seed {seed} {rows}x{cols}");
+                assert_eq!(a.term().history_size(), b.term().history_size(), "{label}");
+                assert_eq!(screen(a.term()), screen(b.term()), "{label}");
+                assert_eq!(
+                    cells_without_wrapline(a.term()),
+                    cells_without_wrapline(b.term()),
+                    "{label}: cells diverged"
+                );
+                let (fa, fb) = (wrap_flags(a.term()), wrap_flags(b.term()));
+                for (i, (x, y)) in fa.iter().zip(&fb).enumerate() {
+                    assert!(
+                        *x || !*y,
+                        "{label}: row {i} flagged only without the correction"
+                    );
+                    extra += usize::from(*x && !*y);
+                }
+                rows_seen += fa.len();
+            }
+        }
+    }
+    eprintln!("shipping-only flags {extra} of {rows_seen} row observations");
+    assert!(
+        extra >= 50,
+        "only {extra} shipping-only flags: the streams barely exercise the fix"
     );
 }
 

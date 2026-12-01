@@ -138,3 +138,59 @@ impl Rng {
         (self.next() % n as u64) as usize
     }
 }
+
+/// An independent reader of the engine grid, written without the extractor: physical rows as
+/// (text, continued) pairs, oldest first, then the logical lines built from them with the
+/// trailing-space rule applied to a line's last row only. Used to check `logical_lines()` on
+/// every synthetic stream without involving vt100.
+pub fn independent_rows<L: alacritty_terminal::event::EventListener>(
+    term: &Term<L>,
+) -> Vec<(String, bool)> {
+    let cols = term.columns();
+    let flags = wrap_flags(term);
+    let top = -(term.history_size() as i32);
+    let mut out = Vec::new();
+    for (i, line) in (top..term.screen_lines() as i32).enumerate() {
+        let mut text = String::new();
+        let mut previous_wide = false;
+        for col in 0..cols {
+            let cell = &term.grid()[Line(line)][Column(col)];
+            let is_second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER) && previous_wide;
+            let is_margin_blank =
+                cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col == cols - 1;
+            previous_wide = cell.flags.contains(Flags::WIDE_CHAR);
+            if is_second_half || is_margin_blank {
+                continue;
+            }
+            text.push(if cell.c == '\t' { ' ' } else { cell.c });
+            if let Some(extra) = cell.zerowidth() {
+                text.extend(extra.iter());
+            }
+        }
+        out.push((text, flags[i]));
+    }
+    out
+}
+
+pub fn independent_lines<L: alacritty_terminal::event::EventListener>(
+    term: &Term<L>,
+) -> Vec<String> {
+    let rows = independent_rows(term);
+    let mut lines = Vec::new();
+    let mut run: Vec<String> = Vec::new();
+    for (text, continued) in rows {
+        run.push(text);
+        if !continued {
+            let mut last = run.pop().unwrap();
+            last.truncate(last.trim_end_matches(' ').len());
+            run.push(last);
+            lines.push(run.concat());
+            run.clear();
+        }
+    }
+    let rest = run.concat();
+    if !rest.is_empty() {
+        lines.push(rest);
+    }
+    lines
+}

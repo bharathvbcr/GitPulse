@@ -29,8 +29,11 @@ pub struct Switches {
     pub sgr21_double_underline: bool,
     /// `ESC[1J` with the cursor on row 1 also clears row 0 (the engine's off-by-one skips it).
     pub ed1_first_row: bool,
-    /// LF, VT, FF, IND, NEL and RI end a pending wrap, as in xterm and xterm.js.
-    pub index_clears_pending_wrap: bool,
+    /// LF, VT, FF, IND, NEL, RI, IL, DL, ICH, DCH and ECH end a pending wrap, as in xterm and
+    /// xterm.js.
+    pub end_pending_wrap: bool,
+    /// DCH never deletes more cells than lie at or right of the cursor.
+    pub dch_clamp_count: bool,
 }
 
 impl Default for Switches {
@@ -40,7 +43,8 @@ impl Default for Switches {
             ed2_in_place: true,
             sgr21_double_underline: true,
             ed1_first_row: true,
-            index_clears_pending_wrap: true,
+            end_pending_wrap: true,
+            dch_clamp_count: true,
         }
     }
 }
@@ -53,7 +57,8 @@ impl Switches {
             ed2_in_place: false,
             sgr21_double_underline: false,
             ed1_first_row: false,
-            index_clears_pending_wrap: false,
+            end_pending_wrap: false,
+            dch_clamp_count: false,
         }
     }
 }

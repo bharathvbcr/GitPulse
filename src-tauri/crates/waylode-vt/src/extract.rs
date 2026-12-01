@@ -4,7 +4,7 @@
 //!
 //! The contract matches the vt100 extractor except in one place, which callers can see (the
 //! last bullet): a swap is therefore not caller-neutral. Plan for M2: Wait's pattern check
-//! (orchestrate.rs:4296, 4314) and Read's `grep` (:5519, :5524) test `contains(pat)` on lines
+//! (orchestrate.rs:4297, 4315) and Read's `grep` (:3515, reached from :5519 and :5524) test `contains(pat)` on lines
 //! that used to keep written trailing spaces. They get a matcher that tries the literal
 //! pattern first and, when the pattern ends in spaces, also the pattern with those spaces
 //! trimmed anchored at the end of a line. A prompt such as `"$ "` then still matches the
@@ -21,8 +21,9 @@
 //!   (`MAX_READ_LINES` = 1000, orchestrate.rs:64) is applied after redaction.
 //! * A trailing joined run that never saw a row without the flag is still emitted, if it is
 //!   not empty.
-//! * Row text has the second cell of a wide glyph skipped, including the blank cell the
-//!   engine leaves at a margin when a wide glyph wraps. A tab the engine stored in a cell
+//! * Row text has the second cell of a wide glyph skipped, and the blank cell the engine
+//!   leaves in the last column when a wide glyph wraps. A spacer flag left behind by an erase
+//!   (no wide glyph before it) is an ordinary blank column. A tab the engine stored in a cell
 //!   reads as a space, as vt100's unwritten cells do.
 //! * A row that ends a line has its trailing spaces removed. vt100 keeps spaces that were
 //!   written and drops only cells never written; the engine cannot tell the two apart, so
@@ -39,10 +40,16 @@ fn push_row_text(row: &Row<Cell>, columns: usize, continues: bool, out: &mut Str
     let start = out.len();
     for col in 0..columns {
         let cell = &row[Column(col)];
-        if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-        {
+        // A spacer is the second half of the wide glyph just before it, or the blank the
+        // engine leaves in the last column when a wide glyph wraps. Erases do not repair wide
+        // pairs (ECH on a glyph's first half leaves its spacer flagged), so a spacer with no
+        // wide glyph before it is an ordinary blank column and is kept.
+        let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+            && col > 0
+            && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+        let margin_blank =
+            cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == columns;
+        if second_half || margin_blank {
             continue;
         }
         out.push(if cell.c == '\t' { ' ' } else { cell.c });
