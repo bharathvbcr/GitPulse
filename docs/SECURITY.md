@@ -793,19 +793,34 @@ flowchart TD
   is a separate, explicitly requested install/update workflow.
 
 ### Stored Keys, Archives, Opened Files and Temporary Directories
-- **Claude API key.** The key is a login-Keychain item written and read
-  through `/usr/bin/security` (`src-tauri/src/harness/claude_key.rs`), so its
-  access list trusts that tool: any process of the same user that can run it
-  can read the key without a prompt. Seatbelt-wrapped Contained lanes (grok
-  and raw shells on macOS) cannot, because their profile denies the Keychain
-  daemon (see *Terminal & Process Isolation*). Lanes contained by their own
-  provider sandbox, `Native` lanes, and other same-user processes still can.
-  `manvi serve` also receives the key as `ANTHROPIC_API_KEY` in its
-  environment, which other processes of the same user can read while it runs.
-  An app-owned item is the planned fix; it waits on how the separately signed
-  headless binaries that start the Manvi sidecar (`waylode-mcp`,
-  `waylode-hook`) would read it without a Keychain prompt.
-- **Mod archives.** `.wmod` entry names and a mod's `css_file` go through
+- **Claude API key.** The key is an app-owned login-Keychain item
+  (`src-tauri/src/harness/claude_key.rs`, service
+  `dev.vbcr.waylode.anthropic-api-key.app`), created and read in-process
+  through `Security.framework` (`src-tauri/src/secitem.rs`), never through
+  `/usr/bin/security`. Its access list therefore trusts only the signed
+  Waylode app: another process asking for it meets the Keychain's own prompt,
+  where an item made by `security` would trust that tool and let any process
+  of the same user read the key silently. Items an older build wrote with
+  `security` are read once, copied into the app-owned item, and deleted only
+  after the copy reads back.
+  Only the app may use the key. `Keychain::system()` is the one constructor,
+  and it refuses, before any Keychain or `security` call, a process that has
+  not declared itself the app (`declare_key_owner()`, called from `run()` and
+  held there by a contract test). The headless binaries (`waylode-mcp`,
+  `wayloded`, `waylode-hook`, `waylode-ptyd`) never declare it, so they never
+  read the key: a Claude selection started from them uses the
+  `~/.anthropic-accounts` registry, or fails with a message saying so, and a
+  status probe there reports an error rather than "no key saved".
+  Seatbelt-wrapped Contained lanes (grok and raw shells on macOS) also cannot
+  reach the Keychain daemon, because their profile denies it (see *Terminal &
+  Process Isolation*).
+  Residuals: while a Claude-selected `manvi serve` runs it holds the key as
+  `ANTHROPIC_API_KEY` in its environment, which other processes of the same
+  user can read; Waylode starts it only after Manvi promises (`manvi version
+  --json`) to withhold that variable from the programs it starts, but the
+  promise is Manvi's, not enforced here. Ad-hoc development builds (`tauri
+  dev`, a cargo-installed binary) are signed differently on every rebuild, so
+  the Keychain prompts again, or the key must be saved again, after each one.
   `is_safe_relative_path`, which refuses `:` (drive prefixes such as `C:/x` and
   `C:x`, for which Windows `Path::join` discards the base, and alternate data
   streams), backslashes, NUL, empty, `.` and `..` segments, and any
