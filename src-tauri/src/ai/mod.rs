@@ -417,6 +417,9 @@ fn fetch_probe(base_url: &str, model: &str) -> Result<ProbeResult, String> {
     if let Some(outcome) = test_probe_override(base_url, model) {
         return outcome;
     }
+    // The harness connects to `base_url` itself, out of reach of the transport's
+    // own check, so the listener's owner is confirmed first.
+    http::verify_listener(&http::parse_base_url(base_url)?, Duration::from_secs(2))?;
     let params = serde_json::json!({
         "base_url": base_url,
         "model": model,

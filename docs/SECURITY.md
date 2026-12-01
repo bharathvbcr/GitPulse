@@ -171,8 +171,10 @@ flowchart TD
   worktree's cache, `.worktreeinclude` or DevMap-seed copy, or anything else
   on `require`, which an inert repository does not satisfy; those prompt as
   before. At the process seam the only program covered is `git`, and only as an
-  absolute path that resolves outside the repository, because a bare `git` is
-  resolved by the child against its own `PATH`, relative entries included.
+  absolute path named `git` that resolves to a file named `git` outside the
+  repository (a link named `git` that points at another program is refused),
+  because a bare `git` is resolved by the child against its own `PATH`,
+  relative entries included.
   Security impact: this widens who can run Git in a repository without
   asking, but only against a configuration that names no program, and a
   same-user process could already write the trust store, so it is not a
@@ -424,9 +426,28 @@ flowchart TD
   (`127.0.0.1`, `localhost`, `[::1]`); remote base URLs are rejected on that path.
 - Loopback keeps the prompt on the machine; it does not keep it within the
   user. When the model server is not running, any other local account can bind
-  its port and receive the commit diff or prompt Waylode sends. This is an
-  accepted trade-off on a single-user Mac; on a shared host, keep the server
-  running or use the Manvi route.
+  its port, so before sending, Waylode verifies the listener's owner
+  (`ai::http::connect_verified`, using `listeners::listener_owner`).
+  It connects, then asks about the connected peer address, and writes nothing
+  unless the listener on that port is one of the user's own processes. Every
+  request through the loopback client is covered, the model listing and the
+  completion alike, and so is the pre-flight before the harness's capability
+  probe (`verify_listener`). On macOS an unprivileged process can read only
+  its own uid's sockets, so a port that accepts and is not a listening socket
+  of one of our processes is another account's (or root's). On Linux the uid
+  column of `/proc/net/tcp{,6}` decides, and the refusal names the uid and
+  user. A listener of another user is refused and the message says to run the
+  model server as your own user; there is no per-port allow list yet, so a
+  system service such as `ollama.service` must be started by hand
+  (`ollama serve`) or served on the Manvi route. An unreadable socket table
+  also refuses. Remaining limits: Windows does not inspect socket owners and
+  behaves as before; the harness's own connection (the capability probe, and
+  the Manvi route's local mode) is a separate process that connects after the
+  pre-flight, so a listener swapped in between is not caught; a connection
+  that has not been accepted yet is held by no process, so the check names the
+  listener on the port, not the connection, leaving a window of microseconds
+  between the check and the first write; and a listener of the same uid is
+  trusted, because the user's own processes are not a boundary here.
 - Manvi's own config (`manvi use --json`) owns the local/cloud switch. In both modes
   the same features go through Manvi's `work.assist.complete`; that route never
   sweeps, probes or falls back to loopback after a failed call. In cloud mode the
@@ -452,12 +473,17 @@ flowchart TD
   and the selected run settings. The local-completion transport restriction does
   not establish containment for an explicitly launched agent.
 - When `~/.anthropic-accounts` is present (Manvi's `anthropic-account` registry),
-  Waylode launches `manvi serve` via `anthropic-account exec --no-fallback --repo $HOME -- manvi`
-  (`src-tauri/src/harness/anthropic_account.rs`). Waylode never reads or stores
+  Waylode launches `manvi serve` via `anthropic-account exec --no-fallback --credential-fd --repo $HOME -- manvi`
+  (`src-tauri/src/harness/anthropic_account.rs`), which passes the key on an
+  inherited pipe descriptor named by `MANVI_CREDENTIAL_FD` and never sets
+  `ANTHROPIC_API_KEY` in Manvi's environment. Waylode never reads or stores
   that Anthropic API key; if the registry exists but cannot be read, Waylode
   fails closed rather than falling back to a saved in-app key that may belong to
   another organisation. Manvi's promise to withhold `ANTHROPIC_API_KEY` from its
-  child processes is verified before spawn and at the handshake.
+  child processes and its `accepts_credential_fd` (credential fd v1) in
+  `manvi version --json` are verified before spawn, and the withholding
+  promise again at the handshake; a Manvi without `accepts_credential_fd` gets
+  neither route ("Update Manvi").
 
 ### Terminal & Process Isolation
 - The embedded interactive terminal (`src-tauri/src/terminal/`) runs user shell processes directly via `portable-pty`.
@@ -473,7 +499,7 @@ flowchart TD
   - `Contained`: provider-first containment — delegates to each provider's native controls without outer OS double-sandboxing where supported, and wraps sandbox-less launchers (`grok` and raw shells) in `/usr/bin/sandbox-exec` (macOS SBPL) or `/usr/bin/bwrap` (Linux), failing closed if unavailable:
     - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read(//...)` / `Edit(//...)` / `WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens.
     - **Codex & Antigravity (`agy`):** pass native `--sandbox` flags. Codex enforces its CLI sandbox (`workspace-write`/`read-only`); Antigravity's `--sandbox` enforces terminal command restrictions only (not filesystem/network isolation), and Waylode reports only what each CLI actually enforces rather than claiming full `deny_read` or egress allowlisting for Codex or Agy.
-    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes.
+    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config, shell and REPL histories (`~/.zsh_history`, `~/.zsh_sessions`, `~/.bash_history`, fish, Python, Node, psql and MySQL histories, which routinely hold pasted secrets — so a contained shell starts without history recall), the `pass` store `~/.password-store`, and on Linux the keyring stores `~/.local/share/keyrings` and `~/.local/share/kwalletd`), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On Linux the root is bind-mounted read-only, which does not stop `connect(2)` to a socket, so the profile also overlays an empty tmpfs on `/run/user/<uid>` (the D-Bus session bus that fronts Secret Service, gnome-keyring and KWallet, `gcr/ssh`, the gpg and keyring sockets) and on `/run/dbus`, and masks `/run/docker.sock` (also reached as `/var/run/docker.sock`) with `/dev/null`. The wrapped shell's environment loses the variables that name those channels (`SSH_AUTH_SOCK`, `DOCKER_HOST`, `DBUS_SESSION_BUS_ADDRESS`, `DBUS_SYSTEM_BUS_ADDRESS`, `XDG_RUNTIME_DIR`, `GNOME_KEYRING_CONTROL`, `GPG_AGENT_INFO`, `KRB5CCNAME`, `SESSION_MANAGER`) and, on macOS and Linux alike, every inherited variable whose name says it is a credential (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `*_API_KEY`, `*_TOKEN`, `*_SECRET`, ...), classified by `is_credential_env_name`. A variable the launcher passes explicitly (a provider key for the CLI being run) is kept, and a key bound to the egress proxy arrives as its placeholder. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes.
   - `Container`: runs lanes inside ephemeral OCI containers or Apple microVMs against an Option A 1-commit isolated shallow clone (never RW-mounting host `<git-common-dir>`), with hardened `.devcontainer.json` auditing, cgroup/microVM resource limits, orphan lane reconciliation (`waylode.managed=true` + `boot_id`), and a host loopback HTTP/`CONNECT` egress proxy. Note two explicit v1 limits: on default OCI bridge networks, proxy env vars (`HTTP_PROXY`/`ALL_PROXY`) are advisory only (`curl --noproxy '*'` bypasses them unless `--network=none` / `DenyAll` is selected, so effective egress under default-bridge `Allowlist` degrades to `Open` with `degraded_reason`); and host proxy credential injection covers `http://` (and local reverse-proxy) origins only—HTTPS `CONNECT` tunnels pass through end-to-end encrypted without MITM header injection. Provider CLIs in `Container` posture require an admitted `.devcontainer/devcontainer.json` image containing that CLI.
   - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. A caller that presents no session token has no sandbox of its own to report and is held to the effective configured posture, never assumed `Native`. An agent prompt is data: it reaches a launcher only through `terminal_command::prompt_args`, behind `--` for Claude Code and Grok, as the value of `--prompt-interactive` for Antigravity, and refused when it starts with `-` for a CLI not confirmed to end options at `--` (Codex, Manvi). Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active, and Mavi conversations (`src-tauri/src/mavi/`) use a separate stream-json adapter not confined by terminal isolation posture. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
 - Model-assisted remediation actions (`cmd_manvi_run_action`) are restricted to a strict command allowlist and require explicit user confirmation.
@@ -791,19 +817,47 @@ flowchart TD
   is a separate, explicitly requested install/update workflow.
 
 ### Stored Keys, Archives, Opened Files and Temporary Directories
-- **Claude API key.** The key is a login-Keychain item written and read
-  through `/usr/bin/security` (`src-tauri/src/harness/claude_key.rs`), so its
-  access list trusts that tool: any process of the same user that can run it
-  can read the key without a prompt. Seatbelt-wrapped Contained lanes (grok
-  and raw shells on macOS) cannot, because their profile denies the Keychain
-  daemon (see *Terminal & Process Isolation*). Lanes contained by their own
-  provider sandbox, `Native` lanes, and other same-user processes still can.
-  `manvi serve` also receives the key as `ANTHROPIC_API_KEY` in its
-  environment, which other processes of the same user can read while it runs.
-  An app-owned item is the planned fix; it waits on how the separately signed
-  headless binaries that start the Manvi sidecar (`waylode-mcp`,
-  `waylode-hook`) would read it without a Keychain prompt.
-- **Mod archives.** `.wmod` entry names and a mod's `css_file` go through
+- **Claude API key.** The key is an app-owned login-Keychain item
+  (`src-tauri/src/harness/claude_key.rs`, service
+  `dev.vbcr.waylode.anthropic-api-key.app`), created and read in-process
+  through `Security.framework` (`src-tauri/src/secitem.rs`), never through
+  `/usr/bin/security`. Its access list therefore trusts only the signed
+  Waylode app: another process asking for it meets the Keychain's own prompt,
+  where an item made by `security` would trust that tool and let any process
+  of the same user read the key silently. Items an older build wrote with
+  `security` are read once, copied into the app-owned item, and deleted only
+  after the copy reads back.
+  Only the app may use the key. `Keychain::system()` is the one constructor,
+  and it refuses, before any Keychain or `security` call, a process that has
+  not declared itself the app (`declare_key_owner()`, called from `run()` and
+  held there by a contract test). The headless binaries (`waylode-mcp`,
+  `wayloded`, `waylode-hook`, `waylode-ptyd`) never declare it, so they never
+  read the key: a Claude selection started from them uses the
+  `~/.anthropic-accounts` registry, or fails with a message saying so, and a
+  status probe there reports an error rather than "no key saved".
+  Seatbelt-wrapped Contained lanes (grok and raw shells on macOS) also cannot
+  reach the Keychain daemon, because their profile denies it (see *Terminal &
+  Process Isolation*).
+  The key does not travel in Manvi's environment. Waylode writes one JSON
+  object (`{"ANTHROPIC_API_KEY": ...}`, at most 16 KiB) into a pipe, closes the
+  write end, and gives `manvi serve` the read end as descriptor 3, named by the
+  non-secret `MANVI_CREDENTIAL_FD` (credential fd v1, `harness/sidecar.rs`
+  `attach_claude_key`, `procguard::pipe_holding` / `inherit_fd_at`). Both ends
+  are close-on-exec, made so under the inheritance lock every spawn takes, so no
+  other child Waylode starts inherits it; the parent's copy is closed once the
+  spawn returns. A Manvi that does not report `accepts_credential_fd` is
+  refused the key, and on Windows the saved key is refused outright. Reason: on
+  macOS a Contained lane can read other same-user processes' environment
+  through `sysctl KERN_PROCARGS2` (verified 2026-12-01; Seatbelt
+  `sysctl-read` / `process-info` denies do not stop it), so a key in the
+  environment of `manvi serve` was readable from inside a lane. Linux bwrap
+  lanes have their own PID namespace.
+  Residuals: while a Claude-selected `manvi serve` runs it holds the key in
+  memory; Waylode starts it only after Manvi promises (`manvi version
+  --json`) to withhold that variable from the programs it starts, but the
+  promise is Manvi's, not enforced here. Ad-hoc development builds (`tauri
+  dev`, a cargo-installed binary) are signed differently on every rebuild, so
+  the Keychain prompts again, or the key must be saved again, after each one.
   `is_safe_relative_path`, which refuses `:` (drive prefixes such as `C:/x` and
   `C:x`, for which Windows `Path::join` discards the base, and alternate data
   streams), backslashes, NUL, empty, `.` and `..` segments, and any
@@ -825,8 +879,19 @@ flowchart TD
 - **Temporary directories.** State kept under the system temporary directory
   (Firebase CLI debug logs, hook notice markers) lives in a directory named
   for the uid, created `0700`, and refused if it is a symlink, owned by another
-  user or open to group or other. If the Firebase log root is refused, the CLI
-  runs without `FIREBASE_DEBUG_PATH` and the refusal is logged.
+  user or open to group or other. If the Firebase log root is refused, the
+  refusal is logged and the CLI's debug log goes to a fresh directory made with
+  a random name and mode `0700` under the temporary directory, removed after
+  the run; only if that cannot be made does the CLI run without
+  `FIREBASE_DEBUG_PATH`, writing `firebase-debug.log` into its working
+  directory.
+- **Child agent prompts** are data, so the argv that carries one ends option
+  parsing first: `--` before the prompt for Claude Code, Grok and Codex (for
+  Codex it also keeps a prompt such as `resume` from being read as a
+  subcommand), and the value of `--prompt-interactive` for Antigravity. Manvi's
+  CLI reads its first argument as a subcommand and takes no opening prompt, so
+  a prompt for a `manvi` launch is refused. Any other launcher refuses a
+  prompt that starts with `-`.
 - **Forwarded frontend logs** are redacted before they are length-bounded, so
   a token cannot be split across the truncation marker into halves no
   detector matches.
@@ -866,9 +931,11 @@ MarkDev's renderer escapes raw HTML and refuses active URL schemes; Waylode
 then namespaces every rendered id, replaces any picture that would resolve
 against the app's own origin, and handles every link itself — the webview
 never follows one (`src/lib/files/markdownLinks.ts`, guarded by
-`harness/markdown.html`). Markdown parsing uses `pulldown-cmark` 0.13.5 (`RUSTSEC-2026-0414`)
-to prevent exponential event duplication attacks from malformed wikilinks (`[[a|]]`)
-under `ENABLE_WIKILINKS`. Pictures beside a note are read only from inside its
+`harness/markdown.html`). Markdown parsing enables `ENABLE_WIKILINKS`, so the lockfile pins `pulldown-cmark`
+0.13.6, which carries the fixes for `RUSTSEC-2026-0414` (exponential event
+duplication from malformed wikilinks such as `[[a|]]`) and `RUSTSEC-2026-0433`
+(quadratic parsing of nested `![[`); `cargo deny check advisories` fails if the
+lockfile ever resolves an older 0.13 release. Pictures beside a note are read only from inside its
 repository, through the same containment check as `cmd_get_file_blob`.
 
 ### Browser Sessions: Pages With No Route to Waylode
@@ -971,10 +1038,27 @@ release builds use the stable toolchain and set no AVX-512 cfg or target
 feature, so that backend is not compiled, and the 4.1.3 copy under `snow` uses
 only x-only X25519, which the advisory exempts (see `src-tauri/deny.toml`).
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
-`overrides` pin `zod` to `^4.6.7` and `minimatch@^10` dependents to `11.0.9`;
-`decode-uri-component` (GHSA-qr28-fpjm-wq7f) remains, because its only patched
-release is ESM-only and breaks the `require` in `query-string@7` that
-`expo-router` bundles.
+`overrides` pin `zod` to `^4.6.7`, `minimatch@^10` dependents to `11.0.9`,
+`cross-spawn@^7` to `7.1.0` (GHSA-ghv9-86vm-4v8m, first patched release) and
+`glob@^13` to `14.0.6` (GHSA-qxr8-q827-836c; no 13.x release is patched, and the
+Expo tooling only calls `glob`, `globSync` and `glob.sync`, which 14.x keeps;
+`glob@7` stays below the affected range);
+`decode-uri-component` (GHSA-qr28-fpjm-wq7f, GHSA-vcc3-ghjq-m6fr) stays at 0.2.2
+because its only patched release (0.5.1) is ESM-only and breaks the `require` in
+`query-string@7` that `expo-router` bundles. A bun patch
+(`apps/mobile/patches/decode-uri-component@0.2.2.patch`, listed under
+`patchedDependencies`) ports the 0.5.1 single-pass decoder to CommonJS.
+`bun audit --prod` still lists the package, because it matches on the version
+number and cannot see the patch; `apps/mobile/__tests__/dependency-advisories.test.ts`
+is the check that the patched decoder is the one resolved and is linear on the
+advisory's payload.
+
+On 2026-12-01, the nine `heapless` 0.8.0 soundness advisories that `cargo audit`
+reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` under `gix-hash`)
+were checked for reachability: `faster-hex` uses `heapless` only under
+`cfg(not(feature = "alloc"))`, and `gix` enables `alloc` through `std`, so none of
+that code is compiled into Waylode. The crate is still linked because Cargo does
+not evaluate feature cfgs in target-dependency tables.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no

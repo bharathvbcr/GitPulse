@@ -909,6 +909,29 @@ fn collect_proxy_secrets(
     secrets
 }
 
+/// Drops credential-shaped variables (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`,
+/// `NPM_TOKEN`, `OPENAI_API_KEY`, ...) the sandboxed child inherited from this
+/// process, so an ambient token never reaches an agent whose filesystem and
+/// network the sandbox is there to confine. A variable the caller named in
+/// `caller_env` is the launcher's deliberate grant (a provider key for the
+/// CLI being run) and stays. Classification is
+/// [`crate::engine::process::is_credential_env_name`], the env-scrubbing owner's.
+fn scrub_inherited_credential_env(
+    cmd: &mut CommandBuilder,
+    caller_env: Option<&HashMap<String, String>>,
+) {
+    let inherited: Vec<String> = cmd
+        .iter_full_env_as_str()
+        .map(|(key, _)| key)
+        .filter(|key| crate::engine::process::is_credential_env_name(key))
+        .filter(|key| !caller_env.is_some_and(|granted| granted.contains_key(*key)))
+        .map(str::to_owned)
+        .collect();
+    for key in inherited {
+        cmd.env_remove(key);
+    }
+}
+
 fn prepare_os_sandbox_pty_command(
     resolved_program: &str,
     is_default_shell: bool,
@@ -944,6 +967,9 @@ fn prepare_os_sandbox_pty_command(
     {
         cmd.env_remove(key);
     }
+    // Before the proxy placeholders below: a credential bound to the egress
+    // proxy is re-set to its placeholder, never inherited as the real value.
+    scrub_inherited_credential_env(&mut cmd, env);
     for (key, value) in &wrapped.env {
         cmd.env(key, value);
     }
@@ -14133,6 +14159,110 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A Contained terminal inherits the host environment, but not its ambient
+    /// tokens: `GH_TOKEN` and `AWS_SECRET_ACCESS_KEY` in this process never
+    /// reach the child, the launcher's own grant does, a key bound to the egress
+    /// proxy arrives as its placeholder, and what a terminal needs survives.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn os_sandbox_pty_command_drops_ambient_credentials_and_keeps_grants_and_placeholders() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, CredentialBinding, EgressMode, EgressPolicy, IsolationPosture,
+            IsolationSpawnSpec, ResourceLimits, SandboxOwner,
+        };
+
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("GH_TOKEN", "ghp-ambient")
+            .set("AWS_SECRET_ACCESS_KEY", "aws-ambient")
+            .set("NPM_TOKEN", "npm-ambient")
+            .set("OPENAI_API_KEY", "sk-ambient-openai")
+            .set("TERM", "xterm-256color")
+            .set("EDITOR", "vi");
+        let dir = tempfile::tempdir().unwrap();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("XAI_API_KEY".to_owned(), "xai-granted".to_owned());
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::WaylodeSeatbelt,
+            runtime: ContainerRuntimeKind::Auto,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.openai.com".into()],
+                deny_raw_ips: true,
+                inject_credential_origins: vec![],
+                credential_bindings: vec![CredentialBinding {
+                    env_var: "OPENAI_API_KEY".into(),
+                    allowed_origins: vec!["http://api.openai.com".into()],
+                    header_name: "authorization".into(),
+                    header_prefix: Some("Bearer ".into()),
+                }],
+            },
+            limits: ResourceLimits::default(),
+            repo_root: Some(dir.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![dir.path().to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("grok".into()),
+            egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            degraded_reason: None,
+        };
+        let cmd = super::prepare_os_sandbox_pty_command(
+            "/bin/sh",
+            false,
+            None,
+            Some(&caller_env),
+            dir.path(),
+            &spec,
+            None,
+        )
+        .unwrap();
+        let get = |key: &str| cmd.get_env(key).and_then(|v| v.to_str());
+        assert_eq!(get("GH_TOKEN"), None);
+        assert_eq!(get("AWS_SECRET_ACCESS_KEY"), None);
+        assert_eq!(get("NPM_TOKEN"), None);
+        assert_eq!(get("XAI_API_KEY"), Some("xai-granted"));
+        assert_eq!(
+            get("OPENAI_API_KEY"),
+            Some("waylode-proxy-placeholder:OPENAI_API_KEY")
+        );
+        assert_eq!(get("TERM"), Some("xterm-256color"));
+        assert_eq!(get("EDITOR"), Some("vi"));
+        assert!(get("PATH").is_some_and(|p| !p.is_empty()));
+    }
+
+    /// The scrub is name-shaped and spares what the caller handed over.
+    #[test]
+    fn scrub_inherited_credential_env_removes_only_ungranted_credential_names() {
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        for (key, value) in [
+            ("GH_TOKEN", "a"),
+            ("GRANTED_API_KEY", "b"),
+            ("AWS_SECRET_ACCESS_KEY", "c"),
+            ("PATH", "/usr/bin"),
+            ("TERM", "xterm"),
+        ] {
+            cmd.env(key, value);
+        }
+        let granted = HashMap::from([("GRANTED_API_KEY".to_owned(), "b".to_owned())]);
+        scrub_inherited_credential_env(&mut cmd, Some(&granted));
+        assert!(cmd.get_env("GH_TOKEN").is_none());
+        assert!(cmd.get_env("AWS_SECRET_ACCESS_KEY").is_none());
+        assert_eq!(
+            cmd.get_env("GRANTED_API_KEY").and_then(|v| v.to_str()),
+            Some("b")
+        );
+        assert_eq!(
+            cmd.get_env("PATH").and_then(|v| v.to_str()),
+            Some("/usr/bin")
+        );
+        assert_eq!(cmd.get_env("TERM").and_then(|v| v.to_str()), Some("xterm"));
     }
 
     #[test]

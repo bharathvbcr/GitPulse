@@ -294,6 +294,7 @@ const AGENT_LABEL: Record<AgentKind, string> = {
   cursor: "Cursor",
   dev_council: "DevCouncil",
   manvi: "Manvi",
+  grok: "Grok",
 };
 
 export interface FastestWriter {

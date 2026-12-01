@@ -66,6 +66,7 @@
     refsByCommit,
     closeTargets,
     authorCounts,
+    idPrefix = "diff-history",
     headId = null,
     mainlineName = null,
     hasMore = false,
@@ -90,6 +91,8 @@
     refsByCommit: ReadonlyMap<string, RefItem[]>;
     closeTargets: ReadonlyMap<string, VisualCommitRow>;
     authorCounts: ReadonlyMap<string, number>;
+    /** Prefix of the row element ids, which `aria-activedescendant` names; unique per mounted list. */
+    idPrefix?: string;
     headId?: string | null;
     mainlineName?: string | null;
     /** Older history exists past the loaded rows. */
@@ -519,7 +522,7 @@
     <!-- The lanes furthest from the mainline are cut, and the reader is told
          where the rest is, rather than lanes silently ending at an edge. -->
     <p class="shrink-0 px-2.5 py-0.5 text-micro text-textMuted" data-graph-clipped>
-      Some branches are cut off — widen the rail or open Graph to see them all.
+      Some branches are cut off — widen this column or open Graph to see them all.
     </p>
   {/if}
 
@@ -540,7 +543,7 @@
       role="listbox"
       tabindex="0"
       aria-label="Commit history — Enter opens a commit, Shift+Enter starts a comparison"
-      aria-activedescendant={cursor >= 0 && rows[cursor] ? `diff-history-${rows[cursor].id}` : undefined}
+      aria-activedescendant={cursor >= 0 && rows[cursor] ? `${idPrefix}-${rows[cursor].id}` : undefined}
       onscroll={onScroll}
       onkeydown={onKeydown}
       onfocus={onFocus}
@@ -562,7 +565,7 @@
                  handler on it would never run. -->
 
             <div
-              id="diff-history-{row.id}"
+              id="{idPrefix}-{row.id}"
               role="option"
               tabindex="-1"
               aria-selected={active}

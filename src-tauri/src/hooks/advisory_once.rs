@@ -170,6 +170,46 @@ pub(crate) fn private_dir(dir: &Path) -> Result<(), String> {
     }
 }
 
+/// Makes a new directory under `parent` with a random name and mode 0700,
+/// and returns it. The name is unguessable and the directory is made with
+/// `mkdir` semantics, so one that already exists (or a link planted at the
+/// name) is a collision and retried under another name, never reused. It is
+/// then checked with [`private_dir`]. The caller removes it.
+pub(crate) fn fresh_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    const ATTEMPTS: usize = 8;
+    for _ in 0..ATTEMPTS {
+        let mut raw = [0u8; 16];
+        getrandom::fill(&mut raw).map_err(|e| format!("system randomness unavailable: {e}"))?;
+        let dir = parent.join(format!(
+            "{prefix}-{}",
+            waylode_protocol::canonical::hex_encode(&raw)
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                return match private_dir(&dir) {
+                    Ok(()) => Ok(dir),
+                    Err(error) => {
+                        let _ = std::fs::remove_dir(&dir);
+                        Err(error)
+                    }
+                };
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err(format!(
+        "no unused name under {} after {ATTEMPTS} tries",
+        parent.display()
+    ))
+}
+
 /// Writes `dir/name` atomically: a temporary file made `O_EXCL | O_NOFOLLOW`
 /// with mode 0600, synced, then renamed over the target. `dir` must exist (see
 /// [`private_dir`]); a reader sees the old file or the whole new one, never a

@@ -835,6 +835,32 @@ const SCRUBBED_ENV_ALLOWLIST: &[&str] = &[
     "HOMEPATH",
 ];
 
+/// Name endings that mark a compound variable as a secret on top of the
+/// credential-name table the ledger's redactor owns
+/// ([`crate::ledger::redact::is_secret_field_name`]). Those are the shapes the
+/// table's own suffix list leaves out on purpose for diagnostics (a bare `key`
+/// would swallow `public_key`), spelled here with the qualifier that makes
+/// them secret in an environment variable: `SIGNING_SECRET_KEY`,
+/// `DEPLOY_PRIVATE_KEY`, `S3_ACCESS_KEY`, `DB_PASS`.
+const CREDENTIAL_ENV_NAME_SUFFIXES: &[&str] =
+    &["_secret_key", "_private_key", "_access_key", "_pass"];
+
+/// Whether an environment variable's *name* says its value is a credential
+/// (`GH_TOKEN`, `AWS_SECRET_ACCESS_KEY`, `NPM_TOKEN`, `OPENAI_API_KEY`).
+/// A name-shape classifier for a denylist: the inverse of
+/// [`SCRUBBED_ENV_ALLOWLIST`], used where a terminal must keep most of its
+/// inherited environment (`TERM`, `SHELL`, `EDITOR`, toolchain homes) but not
+/// the ambient tokens.
+pub(crate) fn is_credential_env_name(name: &str) -> bool {
+    if crate::ledger::redact::is_secret_field_name(name) {
+        return true;
+    }
+    let normalized = crate::ledger::redact::normalize_field_name(name);
+    CREDENTIAL_ENV_NAME_SUFFIXES
+        .iter()
+        .any(|suffix| normalized.ends_with(suffix))
+}
+
 fn scrubbed_env_allows(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
     upper == "PATH" || upper.starts_with("LC_") || SCRUBBED_ENV_ALLOWLIST.contains(&upper.as_str())

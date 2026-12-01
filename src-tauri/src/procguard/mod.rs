@@ -760,6 +760,88 @@ impl LockedSpawn for Command {
     }
 }
 
+/// The most a secret handed to a child through [`pipe_holding`] may be. The
+/// payload is written before the child exists, so it must fit in the pipe's
+/// buffer (16 KiB is the smallest either platform gives a new pipe).
+#[cfg(unix)]
+pub const PIPED_SECRET_MAX: usize = 16 * 1024;
+
+/// A pipe already holding `payload`, its write end closed, returned as the read
+/// end: a child that reads it gets exactly `payload` and then end-of-file.
+///
+/// This is how a secret reaches a child without entering its environment,
+/// which other processes of the same user can read (`ps eww`, and a sandboxed
+/// lane's `sysctl KERN_PROCARGS2` on macOS). The read end is close-on-exec, so
+/// no child inherits it by accident; [`inherit_fd_at`] is the one way to hand
+/// it to a chosen child. Both ends are made close-on-exec under
+/// [`with_inheritance_lock`], so a process created on another thread cannot
+/// keep the write end open and stop the reader seeing end-of-file. Fails
+/// without writing anything when `payload` exceeds [`PIPED_SECRET_MAX`].
+#[cfg(unix)]
+pub fn pipe_holding(payload: &[u8]) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    if payload.len() > PIPED_SECRET_MAX {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the secret is larger than a pipe is guaranteed to hold",
+        ));
+    }
+    let mut ends: [libc::c_int; 2] = [-1; 2];
+    if !sys::cloexec_pipe(&mut ends) {
+        let why = io::Error::last_os_error();
+        for fd in ends.into_iter().filter(|fd| *fd >= 0) {
+            // SAFETY: a descriptor `pipe` just made, handed to no one.
+            unsafe { libc::close(fd) };
+        }
+        return Err(why);
+    }
+    // SAFETY: `cloexec_pipe` succeeded, so both are fresh descriptors that
+    // nothing else owns.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+    // Out of the 0..=2 range a closed stdio would leave free, and so never the
+    // number a child's own stdio or [`inherit_fd_at`] target is about to take.
+    // `F_DUPFD_CLOEXEC` is atomic, so the copy has no unprotected window.
+    // SAFETY: plain fcntl on a descriptor we own.
+    let high = unsafe {
+        libc::fcntl(
+            std::os::fd::AsRawFd::as_raw_fd(&read),
+            libc::F_DUPFD_CLOEXEC,
+            10,
+        )
+    };
+    if high < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `high` is a fresh descriptor from `F_DUPFD_CLOEXEC`.
+    let read = unsafe { OwnedFd::from_raw_fd(high) };
+    sys::write_all_nonblocking(&write, payload)?;
+    drop(write);
+    Ok(read)
+}
+
+/// Makes `fd` the child's descriptor number `target` (clearing close-on-exec
+/// on that one number) and nothing else of the parent's. The `Command` owns
+/// `fd`: dropping the command closes the parent's copy, which a caller should
+/// do as soon as `spawn` has returned.
+#[cfg(unix)]
+pub fn inherit_fd_at(cmd: &mut Command, fd: std::os::fd::OwnedFd, target: std::os::fd::RawFd) {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let source = fd.as_raw_fd();
+    // SAFETY: the closure makes one async-signal-safe `dup2` and builds an
+    // `io::Error` from an errno, allocating nothing and taking no lock. It
+    // holds `fd` only so the descriptor outlives the command.
+    unsafe {
+        cmd.pre_exec(move || {
+            let _owned = &fd;
+            if libc::dup2(source, target) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Spawns `cmd` as a killable process group and registers the result.
 ///
 /// This is the only supported way to start a child that must not outlive us;
@@ -1668,6 +1750,35 @@ mod sys {
     pub(super) fn cloexec_pipe(fds: &mut [libc::c_int; 2]) -> bool {
         // SAFETY: `pipe` fills `fds` on success, and `fcntl` on those is defined.
         super::with_inheritance_lock(|| unsafe { libc::pipe(fds.as_mut_ptr()) == 0 && fds.iter().all(|&fd| libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0) })
+    }
+
+    /// Writes all of `bytes` to `fd` without ever blocking: a pipe that cannot
+    /// take them (nobody reads yet, so a full buffer never drains) is an error,
+    /// not a hang.
+    pub(super) fn write_all_nonblocking(
+        fd: &std::os::fd::OwnedFd,
+        mut bytes: &[u8],
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let raw = fd.as_raw_fd();
+        // SAFETY: plain fcntl on a descriptor `fd` keeps open.
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        while !bytes.is_empty() {
+            // SAFETY: `bytes` is a live slice and `raw` is open.
+            let wrote = unsafe { libc::write(raw, bytes.as_ptr().cast(), bytes.len()) };
+            if wrote < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            bytes = &bytes[wrote as usize..];
+        }
+        Ok(())
     }
 
     pub(super) fn install_signal_handlers() -> SignalGuard {

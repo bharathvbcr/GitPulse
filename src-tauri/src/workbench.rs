@@ -343,8 +343,17 @@ impl WorkbenchState {
         let parent = path
             .parent()
             .ok_or_else(|| WorkbenchError::new("store_error", "Invalid profile database path."))?;
-        std::fs::create_dir_all(parent)
-            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        // The default profile lives in the Waylode config root: that directory
+        // is made (and kept) private, so the database and its -wal/-shm files
+        // are unreachable to other users whatever the umask. An explicit
+        // override names a directory the caller owns, which is only created.
+        if self.0.path.is_none() {
+            crate::fs_entry::ensure_private_dir(parent)
+                .map_err(|e| WorkbenchError::new("store_error", e))?;
+        } else {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        }
         Ok(path)
     }
 
@@ -1732,6 +1741,32 @@ mod profile_owner_tests;
 mod tests {
     use super::{generation_input, worker_error, Inner, WorkbenchState, MAX_IN_FLIGHT, MAX_QUEUED};
 
+    /// The default profile's directory is the Waylode config root; resolving
+    /// the path makes it `0700` even when it already exists with the umask's
+    /// mode, so the database inside is unreachable to other users.
+    #[cfg(unix)]
+    #[test]
+    fn the_default_profile_directory_is_private() {
+        use crate::test_support::env::{bind_env, env_serial};
+        use std::os::unix::fs::PermissionsExt;
+        let serial = env_serial();
+        let home = tempfile::tempdir().unwrap();
+        let _env = bind_env(&serial)
+            .set("HOME", home.path())
+            .remove("XDG_CONFIG_HOME")
+            .remove("XDG_CACHE_HOME");
+        let config = crate::tool_config::default_config_dir().expect("config dir");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let state = WorkbenchState(std::sync::Arc::new(Inner::default()));
+        let path = state.profile_path().expect("profile path");
+        assert_eq!(path.parent(), Some(config.as_path()));
+        assert_eq!(
+            std::fs::metadata(&config).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
     #[test]
     fn record_ids_are_plain_tokens_within_their_length_cap() {
         use super::{is_record_id, is_record_id_within, MAX_RECORD_ID_BYTES};
@@ -1799,7 +1834,7 @@ esac
             &manvi,
             &format!(
                 r#"#!/bin/sh
-promise='"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"]'
+promise='"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":1'
 if [ "$1" = version ]; then printf '{{%s}}\n' "$promise"; exit 0; fi
 echo spawn >> '{spawns}'
 while IFS= read -r line; do

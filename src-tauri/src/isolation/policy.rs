@@ -737,6 +737,21 @@ pub fn default_protected_home_rel_paths() -> &'static [&'static str] {
         ".pypirc",
         ".codex/auth.json",
         ".config/gcloud",
+        ".config/git/credentials",
+        ".claude/.credentials.json",
+        ".local/share/keyrings",
+        ".local/share/kwalletd",
+        // Shell and REPL histories routinely hold pasted tokens and passwords;
+        // pass(1)'s store is only as safe as the gpg-agent next to it.
+        ".zsh_history",
+        ".zsh_sessions",
+        ".bash_history",
+        ".local/share/fish/fish_history",
+        ".python_history",
+        ".node_repl_history",
+        ".psql_history",
+        ".mysql_history",
+        ".password-store",
         "Library/Application Support/Waylode",
         "Library/Application Support/GitPulse",
         ".config/waylode",
@@ -1546,6 +1561,38 @@ mod tests {
         assert!(paths.contains(&".aws"));
         assert!(paths.contains(&"Library/Application Support/Waylode"));
         assert!(!paths.iter().any(|p| p.contains("Keychain")));
+    }
+
+    #[test]
+    fn protected_home_paths_cover_linux_keyrings_and_stored_credentials() {
+        let paths = default_protected_home_rel_paths();
+        for rel in [
+            ".local/share/keyrings",
+            ".local/share/kwalletd",
+            ".git-credentials",
+            ".config/git/credentials",
+            ".claude/.credentials.json",
+        ] {
+            assert!(paths.contains(&rel), "{rel} must be protected");
+        }
+    }
+
+    #[test]
+    fn protected_home_paths_cover_shell_histories_and_the_password_store() {
+        let paths = default_protected_home_rel_paths();
+        for rel in [
+            ".zsh_history",
+            ".zsh_sessions",
+            ".bash_history",
+            ".local/share/fish/fish_history",
+            ".python_history",
+            ".node_repl_history",
+            ".psql_history",
+            ".mysql_history",
+            ".password-store",
+        ] {
+            assert!(paths.contains(&rel), "{rel} must be protected");
+        }
     }
 
     #[test]

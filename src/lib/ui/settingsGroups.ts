@@ -50,6 +50,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
       "terminal-option-as-meta",
       "terminal-smooth-wheel",
       "terminal-copy-on-select",
+      "terminal-agent-composer",
       "terminal-scrollback",
     ],
   },

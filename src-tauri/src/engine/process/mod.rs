@@ -46,8 +46,8 @@ pub(crate) use env::simplified_windows_path;
 pub(crate) use env::XCRUN_GIT_SHIM;
 pub(crate) use env::{
     build_capture_command, extended_child_path, external_tool_fallback_dirs, find_external_tool,
-    find_in_dirs, pin_git_environment, plain_path_text, resolve_spawn_program_in,
-    resolve_spawn_program_with, PathSource,
+    find_in_dirs, is_credential_env_name, pin_git_environment, plain_path_text,
+    resolve_spawn_program_in, resolve_spawn_program_with, PathSource,
 };
 #[cfg(test)]
 pub(crate) use env::{

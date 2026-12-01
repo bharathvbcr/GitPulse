@@ -178,9 +178,9 @@ describe("Markdown and agent formatting", () => {
 
 describe("osc52WriteDecision", () => {
   it("allows a write from a known local launcher without asking or remembering anything", () => {
-    // Not grok: the backend's classifier does not know it, so its notices are
-    // labelled not local and its clipboard writes ask (spec 004 T-41 review).
-    for (const fg of ["claude", "codex", "agy", "manvi", "/opt/homebrew/bin/Claude"]) {
+    // Every kind the backend's classifier names, grok included since it classifies
+    // `grok` (spec 004 T-41 review: an agent it cannot name asks).
+    for (const fg of ["claude", "codex", "agy", "manvi", "grok", "/opt/homebrew/bin/Claude"]) {
       const out = osc52WriteDecision(newOsc52TabState(), fg);
       expect(out.decision).toBe("allow");
       expect(out.state).toEqual(newOsc52TabState());
@@ -224,14 +224,14 @@ describe("osc52WriteDecision", () => {
 
 describe("isLocalLauncher", () => {
   it("knows the local launchers by name or path, case-insensitively", () => {
-    for (const fg of ["claude", "codex", "agy", "antigravity", "manvi", "cursor", "devcouncil", "/usr/local/bin/claude", "Claude"]) {
+    for (const fg of ["claude", "codex", "agy", "antigravity", "manvi", "cursor", "devcouncil", "grok", "/usr/local/bin/claude", "Claude"]) {
       expect(isLocalLauncher(fg)).toBe(true);
     }
   });
 
   it("is false for shells, ssh, a version number and an unknown foreground", () => {
     // Claude Code's own process name is its version; the backend's `agent` says it is Claude.
-    for (const fg of ["zsh", "ssh", "2.1.332", "node", "grok", "", "   ", null, undefined]) {
+    for (const fg of ["zsh", "ssh", "2.1.332", "node", "gemini", "", "   ", null, undefined]) {
       expect(isLocalLauncher(fg)).toBe(false);
     }
   });

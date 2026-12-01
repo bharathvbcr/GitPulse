@@ -249,21 +249,42 @@ pub fn write_remote_approval_state(
     state_dir: &Path,
     state: &RemoteApprovalState,
 ) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(state_dir)
-        .map_err(|e| format!("create {}: {e}", state_dir.display()))?;
+    crate::fs_entry::ensure_private_dir(state_dir)?;
     let target = state_dir.join(REMOTE_APPROVAL_STATE_FILE);
     let tmp = state_dir.join(format!(
         "{REMOTE_APPROVAL_STATE_FILE}.tmp.{}",
         std::process::id()
     ));
     let bytes = serde_json::to_vec_pretty(state).map_err(|e| format!("serialize state: {e}"))?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    // A leftover or planted entry at the temp name is unlinked (never
+    // followed), then the file is created exclusively with mode 0600 and
+    // `O_NOFOLLOW`: nothing already there can redirect the write, and the
+    // content is never readable by another user, not even briefly.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("clear {}: {e}", tmp.display())),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    std::fs::rename(&tmp, &target).map_err(|e| format!("rename to {}: {e}", target.display()))?;
+    let write = options.open(&tmp).and_then(|mut file| {
+        use std::io::Write;
+        file.write_all(&bytes)?;
+        file.sync_all()
+    });
+    if let Err(e) = write {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {}: {e}", tmp.display()));
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename to {}: {e}", target.display())
+    })?;
     Ok(target)
 }
 
