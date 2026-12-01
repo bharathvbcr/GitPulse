@@ -256,15 +256,15 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
         settleFit(undefined, "drag-settle");
       }
     },
-    hold(cause, quietMs = FIT_WINDOW_SETTLE_MS) {
+    hold(resizeCause, quietMs = FIT_WINDOW_SETTLE_MS) {
       // The window's own event claims a pending observer defer, but the fit still lands by the
       // defer's deadline: the report came with the final box as often as not (a tile, a Zoom that
       // keeps the height), and restarting a whole quiet window would double the wait. Events that
       // keep coming (a live resize) extend the hold as before.
-      const bound = cause === "window-resize" && deferUntil !== null ? Math.max(0, deferUntil - now()) : null;
+      const bound = resizeCause === "window-resize" && deferUntil !== null ? Math.max(0, deferUntil - now()) : null;
       if (bound !== null) quietMs = Math.min(quietMs, bound);
-      holdCause = cause;
-      pendingCause = cause;
+      holdCause = resizeCause;
+      pendingCause = resizeCause;
       held = true;
       dropTimer();
       if (holdTimer !== null) clearTimer(holdTimer);
