@@ -773,3 +773,17 @@ describe("isCellInTerminalRange", () => {
     expect(isCellInTerminalRange(null, 1, 1)).toBe(false);
   });
 });
+
+describe("decodeBasicEntities decodes exactly once (CodeQL js/double-escaping)", () => {
+  const titleOf = (title: string): string | null =>
+    analyzeHtmlDocument(`<!DOCTYPE html><html><head><title>${title}</title></head><body></body></html>`).title;
+
+  it("does not turn an escaped entity into markup", () => {
+    expect(titleOf("a &amp;lt;b&amp;gt; &amp;amp;quot; &amp;#39;")).toBe("a &lt;b&gt; &amp;quot; &#39;");
+    expect(titleOf("&amp;amp;")).toBe("&amp;");
+  });
+
+  it("still decodes single-level entities case-insensitively", () => {
+    expect(titleOf("&LT;b&GT; &Quot;x&QUOT; &#39;y&apos; z&nbsp;w &AMP;")).toBe("<b> \"x\" 'y' z w &");
+  });
+});

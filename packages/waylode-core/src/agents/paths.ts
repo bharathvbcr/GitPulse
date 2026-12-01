@@ -30,20 +30,32 @@ function collapseDotSegments(value: string): string {
   return joined ? `${lead}${joined}` : lead || ".";
 }
 
+/** Collapses every run of `/` to one, in a single linear pass (no regex backtracking). */
+function collapseSlashRuns(value: string): string {
+  let out = "";
+  let previousSlash = false;
+  for (const ch of value) {
+    const slash = ch === "/";
+    if (!(slash && previousSlash)) out += ch;
+    previousSlash = slash;
+  }
+  return out;
+}
+
+/** Drops trailing `/` characters, always keeping the first character, in one linear scan. */
+function trimTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 1 && value.charCodeAt(end - 1) === 47) end -= 1;
+  return value.slice(0, end);
+}
+
 export function normalizeRepoPath(raw: string): string | null {
   if (typeof raw !== "string") return null;
   let value = raw.normalize("NFC").trim();
   if (!value || CONTROL.test(value)) return null;
   value = value.replace(/\\/g, "/");
-  if (value.startsWith("//")) {
-    const rest = value.slice(2).replace(/\/{2,}/g, "/");
-    value = `//${rest}`;
-  } else {
-    value = value.replace(/\/{2,}/g, "/");
-  }
-  if (value.length > 1 && value.endsWith("/")) {
-    value = value.replace(/\/+$/, "");
-  }
+  value = value.startsWith("//") ? `//${collapseSlashRuns(value.slice(2))}` : collapseSlashRuns(value);
+  value = trimTrailingSlashes(value);
   if (!value || value === "/" || value === "//") return null;
   return collapseDotSegments(value);
 }

@@ -35,7 +35,7 @@ half, `check:vendor-edits`, runs in `ci.yml` on every push.
 | Alert | Resolution |
 | --- | --- |
 | [js/incomplete-sanitization](https://github.com/bharathvbcr/GitPulse/security/code-scanning/26) in `ignoreRule` | The gitignore sanitizer now escapes `\` as well as `!*?[]# ` (CodeQL: "This does not escape backslash characters in the input."). Copy-ignore still refuses paths that contain `\` as an ambiguous shape. |
-| 40× [rust/access-invalid-pointer](https://github.com/bharathvbcr/GitPulse/security/code-scanning/27) in `libappindicator-sys` | Bindgen `#[test]` offsetof probes (`&(*null).field`). Excluded with the local framework ports. |
+| 40× [rust/access-invalid-pointer](https://github.com/bharathvbcr/GitPulse/security/code-scanning/27) in `libappindicator-sys` | Bindgen `#[test]` offsetof probes (`&(*null).field`) built a reference from a null pointer. Fixed in the port: the layout tests use `::std::mem::offset_of!` (recorded in `changes.patch` and `PATCHES.json`), so the alerts no longer depend on the unattached CodeQL config. |
 | 3× [rust/insecure-cookie](https://github.com/bharathvbcr/GitPulse/security/code-scanning/67) in WRY | Cookie builders copy `is_secure()` / `IsSecure` / `isSecure()` from the webview. Forcing `Secure=true` would break HTTP localhost cookies. Excluded with the local framework ports. |
 
 `src-tauri/src` and `src-tauri/vendored` stay in the scan.

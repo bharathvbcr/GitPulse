@@ -81,6 +81,59 @@ fn provider_for_agent_kind(kind: crate::sysload::procscan::AgentKind) -> &'stati
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_ANCESTOR: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes the calling thread's handlers see `pid` as their agent ancestor process (a test has no
+/// agent process above it), until dropped. The caller's environment cannot do this.
+#[cfg(test)]
+pub(crate) struct TestAncestor(Option<u32>);
+
+#[cfg(test)]
+impl TestAncestor {
+    pub(crate) fn bind(pid: u32) -> Self {
+        Self(TEST_ANCESTOR.with(|cell| cell.replace(Some(pid))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestAncestor {
+    fn drop(&mut self) {
+        TEST_ANCESTOR.with(|cell| cell.set(self.0));
+    }
+}
+
+/// A live process that is not the test's own, for a peer record another agent's process owns.
+#[cfg(all(test, unix))]
+pub(crate) struct StandInProcess(std::process::Child);
+
+#[cfg(all(test, unix))]
+impl StandInProcess {
+    pub(crate) fn spawn() -> Self {
+        use crate::procguard::LockedSpawn;
+        Self(
+            std::process::Command::new("sleep")
+                .arg("300")
+                .spawn_locked()
+                .expect("spawn a stand-in process"),
+        )
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for StandInProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn resolve_caller_identity() -> CallerIdentity {
     let (env_session_id, env_terminal_id) = super::read_caller_env(|| {
         let env_session_id =
@@ -94,6 +147,16 @@ fn resolve_caller_identity() -> CallerIdentity {
                 .filter(|s| !s.is_empty());
         (env_session_id, env_terminal_id)
     });
+    #[cfg(test)]
+    if let Some(pid) = TEST_ANCESTOR.with(std::cell::Cell::get) {
+        return CallerIdentity {
+            env_session_id,
+            env_terminal_id,
+            anc_pid: Some(pid),
+            anc_start_ns: None,
+            anc_provider: Some("claude"),
+        };
+    }
     let (anc_pid, anc_start_ns, anc_provider) =
         match crate::sysload::procscan::ancestor_agent_process_identity() {
             Some((pid, start_ns, kind)) => {
@@ -159,37 +222,39 @@ fn caller_split(
     }
 }
 
+/// Whether the caller's own agent ancestor process is the process `peer` is registered under: the
+/// same pid and, where both sides recorded one, the same start stamp (a reused pid has another).
+fn caller_is_peer_process(caller: &CallerIdentity, peer: &agent_bus::ReconciledPeer) -> bool {
+    caller.anc_pid.is_some_and(|apid| {
+        peer.record.pid == Some(apid)
+            && match (peer.record.proc_start_ns, caller.anc_start_ns) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    })
+}
+
+/// The provider session the caller provably holds, or `None`.
+///
+/// The only evidence is the caller's own agent ancestor process, found by walking the process
+/// table and matched against the pid (and start stamp) a live peer is registered under. The
+/// caller's environment (`WAYLODE_SESSION_ID`, `WAYLODE_TERMINAL_SESSION`) is a claim, not
+/// evidence: every live peer's session and terminal ids are listed to any caller by
+/// `waylode_agent_peers`, and a process writes its own environment, so a plain shell could
+/// present any of them. A session token is not consulted here either: it is verified inside the
+/// desktop app, which this resolution does not reach.
 fn proven_caller_session(
     caller: &CallerIdentity,
     reconciled: &[agent_bus::ReconciledPeer],
 ) -> Option<String> {
-    if let Some(ref sid) = caller.env_session_id {
-        return Some(sid.clone());
-    }
-    if let Some(ref tid) = caller.env_terminal_id {
-        if let Some(p) = reconciled.iter().find(|p| {
-            p.liveness == "live" && p.record.terminal_session_id.as_deref() == Some(tid.as_str())
-        }) {
-            if let Some(ref sid) = p.record.provider_session_id {
-                return Some(sid.clone());
-            }
-        }
-    }
-    if let Some(apid) = caller.anc_pid {
-        if let Some(p) = reconciled.iter().find(|p| {
+    reconciled
+        .iter()
+        .find(|p| {
             p.liveness == "live"
-                && p.record.pid == Some(apid)
-                && match (p.record.proc_start_ns, caller.anc_start_ns) {
-                    (Some(a), Some(b)) => a == b,
-                    _ => true,
-                }
-        }) {
-            if let Some(ref sid) = p.record.provider_session_id {
-                return Some(sid.clone());
-            }
-        }
-    }
-    None
+                && p.record.provider_session_id.is_some()
+                && caller_is_peer_process(caller, p)
+        })
+        .and_then(|p| p.record.provider_session_id.clone())
 }
 
 fn parse_capabilities_tags(
@@ -1446,9 +1511,13 @@ pub(crate) fn deliver_bus_message_to_selector_if_live(
     }
 }
 
-/// D3: a caller may not act as a peer that is bound to another session or process. The refusal
-/// is checked against the caller's own environment session, else its live ancestor process, and
-/// it is the same one for a send, a handoff offer, an update and a result.
+/// D3: a caller may not act as a peer that is bound to a session unless it can prove it is that
+/// session: its agent ancestor process is the one the peer is registered under (see
+/// [`proven_caller_session`]; the caller's environment is not evidence). A caller that proves
+/// it is a different session is refused whatever the peer's liveness. One that proves nothing is
+/// refused as a *live* bound peer, and keeps access to a peer that is exited, unbound or owned by
+/// this very process (the desktop app acting for its own peers). It is the same check for a send,
+/// a handoff offer, an update and a result.
 fn refuse_spoofed_sender(
     caller: &CallerIdentity,
     reconciled: &[agent_bus::ReconciledPeer],
@@ -1463,22 +1532,25 @@ fn refuse_spoofed_sender(
     let Some(ref bound_sid) = claimed_sender.record.provider_session_id else {
         return Ok(());
     };
-    if let Some(ref caller_sid) = caller.env_session_id {
-        if !caller_sid.eq_ignore_ascii_case(bound_sid) {
-            return Err(format!(
-                "sender_spoof_refused: caller session '{caller_sid}' cannot send as peer '{}' bound to session '{bound_sid}'",
+    let live = claimed_sender.liveness == "live";
+    if live && caller_is_peer_process(caller, claimed_sender) {
+        return Ok(());
+    }
+    if let Some(proven_sid) = proven_caller_session(caller, reconciled) {
+        return if proven_sid.eq_ignore_ascii_case(bound_sid) {
+            Ok(())
+        } else {
+            Err(format!(
+                "sender_spoof_refused: caller session '{proven_sid}' cannot send as peer '{}' bound to session '{bound_sid}'",
                 claimed_sender.record.peer_id
-            ));
-        }
-    } else if claimed_sender.liveness == "live" {
-        if let (Some(cpid), Some(owner_pid)) = (caller.anc_pid, claimed_sender.record.pid) {
-            if owner_pid != cpid && owner_pid != std::process::id() {
-                return Err(format!(
-                    "sender_spoof_refused: caller ancestor pid {cpid} cannot send as peer '{}' owned by live pid {owner_pid}",
-                    claimed_sender.record.peer_id
-                ));
-            }
-        }
+            ))
+        };
+    }
+    if live && claimed_sender.record.pid != Some(std::process::id()) {
+        return Err(format!(
+            "sender_spoof_refused: the caller presents no process identity matching peer '{}', a live session bound to '{bound_sid}' (an environment session or terminal id is not identity evidence)",
+            claimed_sender.record.peer_id
+        ));
     }
     Ok(())
 }
@@ -2018,9 +2090,8 @@ fn caller_may_acknowledge_reader(
             "reader_spoof_refused: the caller is not peer '{canonical_reader}' and may only peek at its inbox ({detail})"
         ))
     };
-    if let (Some(caller_sid), Some(reader_sid)) =
-        (caller.env_session_id.as_deref(), reader_session_id)
-    {
+    let proven_sid = proven_caller_session(caller, reconciled);
+    if let (Some(caller_sid), Some(reader_sid)) = (proven_sid.as_deref(), reader_session_id) {
         if !caller_sid.eq_ignore_ascii_case(reader_sid) {
             return refuse(format!(
                 "caller session '{caller_sid}' is not session '{reader_sid}'"
@@ -2033,10 +2104,7 @@ fn caller_may_acknowledge_reader(
     // anonymity must not let it consume the session's messages: it may only peek. A reader with
     // no bound session or one that is not live (a person draining a dead session from a shell)
     // and a reader owned by this very process keep acknowledging.
-    let has_evidence = caller.env_session_id.is_some()
-        || caller.anc_pid.is_some()
-        || proven_caller_session(caller, reconciled).is_some();
-    if has_evidence {
+    if proven_sid.is_some() {
         return Ok(());
     }
     let live_bound_reader = reconciled.iter().find(|p| {
@@ -3363,20 +3431,118 @@ mod unit_tests {
             Some(OTHER_PID),
             "live",
         )];
-        let mut session = anonymous_caller();
-        session.env_session_id = Some(READER_SID.to_string());
-        caller_may_acknowledge_reader(&session, &peers, "claude:owner", Some(READER_SID))
-            .expect("the owning session acknowledges");
         let mut ancestor = anonymous_caller();
         ancestor.anc_pid = Some(OTHER_PID);
         caller_may_acknowledge_reader(&ancestor, &peers, "claude:owner", None)
             .expect("the owning process acknowledges");
+        // An environment claim is not evidence: the other session's id earns nothing.
         let mut other = anonymous_caller();
         other.env_session_id = Some("99999999-9999-4999-8999-999999999902".into());
         assert!(
             caller_may_acknowledge_reader(&other, &peers, "claude:owner", Some(READER_SID))
                 .is_err()
         );
+    }
+
+    const FORGED_PID: u32 = 4_000_000_001;
+
+    /// A live peer bound to `READER_SID` and to the Waylode terminal `term-victim-1`, owned by
+    /// another process (`OTHER_PID`, start stamp 7).
+    fn victim_peers() -> [agent_bus::ReconciledPeer; 1] {
+        let mut peer = live_peer("claude:owner", Some(READER_SID), Some(OTHER_PID), "live");
+        peer.record.terminal_session_id = Some("term-victim-1".into());
+        peer.record.proc_start_ns = Some(7);
+        [peer]
+    }
+
+    /// The session id of every live peer is listed to any caller by `waylode_agent_peers`, and the
+    /// caller's own environment is the caller's to write, so a canonical session id in
+    /// `WAYLODE_SESSION_ID` is a claim, not evidence. A process with no agent ancestor that
+    /// presents the victim's id must be judged as an anonymous caller, never as the victim.
+    #[test]
+    fn a_forged_environment_session_id_is_not_identity_evidence() {
+        let peers = victim_peers();
+        let mut forger = anonymous_caller();
+        forger.env_session_id = Some(READER_SID.to_string());
+
+        assert_eq!(proven_caller_session(&forger, &peers), None);
+        let sent = refuse_spoofed_sender(&forger, &peers, "claude:owner")
+            .expect_err("a forged session id must not send as the victim");
+        assert!(sent.contains("sender_spoof_refused"), "{sent}");
+        for (reader, session) in [("claude:owner", None), ("somebody", Some(READER_SID))] {
+            let acked = caller_may_acknowledge_reader(&forger, &peers, reader, session)
+                .expect_err("a forged session id must not consume the victim's inbox");
+            assert!(acked.contains("reader_spoof_refused"), "{acked}");
+        }
+    }
+
+    /// Terminal ids are listed to every caller too, so `WAYLODE_TERMINAL_SESSION` proves nothing
+    /// either, whether or not a live peer is registered under it.
+    #[test]
+    fn a_forged_environment_terminal_id_is_not_identity_evidence() {
+        let peers = victim_peers();
+        let mut forger = anonymous_caller();
+        forger.env_terminal_id = Some("term-victim-1".to_string());
+
+        assert_eq!(proven_caller_session(&forger, &peers), None);
+        assert!(refuse_spoofed_sender(&forger, &peers, "claude:owner").is_err());
+        assert!(caller_may_acknowledge_reader(&forger, &peers, "claude:owner", None).is_err());
+    }
+
+    /// An environment claim cannot add to a corroborating ancestor or contradict one: the ancestor
+    /// process is what is judged.
+    #[test]
+    fn the_ancestor_process_decides_and_an_environment_claim_does_not_override_it() {
+        let peers = victim_peers();
+        let mut owner = anonymous_caller();
+        owner.anc_pid = Some(OTHER_PID);
+        owner.anc_start_ns = Some(7);
+        assert_eq!(
+            proven_caller_session(&owner, &peers).as_deref(),
+            Some(READER_SID)
+        );
+        refuse_spoofed_sender(&owner, &peers, "claude:owner").expect("the owning process sends");
+        caller_may_acknowledge_reader(&owner, &peers, "claude:owner", Some(READER_SID))
+            .expect("the owning process acknowledges");
+
+        // The same pid started at another time is a reused pid, not the owner.
+        let mut reused = anonymous_caller();
+        reused.anc_pid = Some(OTHER_PID);
+        reused.anc_start_ns = Some(8);
+        assert_eq!(proven_caller_session(&reused, &peers), None);
+        assert!(refuse_spoofed_sender(&reused, &peers, "claude:owner").is_err());
+
+        // Some other agent's process, whatever its environment says, is not the owner.
+        let mut other = anonymous_caller();
+        other.anc_pid = Some(FORGED_PID);
+        other.env_session_id = Some(READER_SID.to_string());
+        other.env_terminal_id = Some("term-victim-1".to_string());
+        assert_eq!(proven_caller_session(&other, &peers), None);
+        assert!(refuse_spoofed_sender(&other, &peers, "claude:owner").is_err());
+        assert!(caller_may_acknowledge_reader(&other, &peers, "claude:owner", None).is_err());
+    }
+
+    /// A caller with no evidence at all (a person's shell, a script) cannot act as a live peer
+    /// bound to a session; a dead or unbound peer, and one this very process owns, stay open to it.
+    #[test]
+    fn an_anonymous_caller_cannot_send_as_a_live_bound_peer() {
+        let caller = anonymous_caller();
+        let err = refuse_spoofed_sender(&caller, &victim_peers(), "claude:owner")
+            .expect_err("anonymous send as a live bound peer");
+        assert!(err.contains("sender_spoof_refused"), "{err}");
+        for peer in [
+            live_peer("claude:owner", Some(READER_SID), Some(OTHER_PID), "exited"),
+            live_peer("claude:owner", None, Some(OTHER_PID), "live"),
+            live_peer(
+                "claude:owner",
+                Some(READER_SID),
+                Some(std::process::id()),
+                "live",
+            ),
+        ] {
+            refuse_spoofed_sender(&caller, &[peer], "claude:owner").expect("still open");
+        }
+        refuse_spoofed_sender(&caller, &[], "claude:nobody").expect("an unregistered sender");
     }
 
     #[test]

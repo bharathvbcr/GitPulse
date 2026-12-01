@@ -44,6 +44,14 @@ ignore = [
   # snow's 4.1.3. Revisit by 2026-12-06: `cargo update -p curve25519-dalek@5.0.0`
   # and drop this entry once snow moves off 4.x.
   { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled (stable toolchain, no avx512 cfg or target features); fix 5.1.0 is in the publish cooldown and 4.1.3 under snow has no fix" },
+  # snow's HandshakeState rolls back its symmetric state on a bad message but
+  # not the cipher key. waylode-protocol's NoiseHandshake marks itself failed on
+  # the first read or write error and refuses every later message, so no
+  # handshake state ever processes a message after a failure (test:
+  # kat_a_failed_handshake_state_refuses_every_later_message). The fix, snow
+  # 0.10.2, was published 2026-12-01 and is inside the 3-day publish cooldown.
+  # Revisit by 2026-12-04: `cargo update -p snow --precise 0.10.2` and drop this.
+  { id = "RUSTSEC-2026-0626", reason = "a failed NoiseHandshake is never reused (it refuses after the first error); fix 0.10.2 is in the publish cooldown" },
 ]
 
 [licenses]

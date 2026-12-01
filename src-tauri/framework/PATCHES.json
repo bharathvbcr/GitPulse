@@ -333,9 +333,8 @@
         "examples/async_custom_protocol.rs": "7fcc3cb22197f41da43b18550a705690cac5fa4f07942f4cb36dcd279a7903b8",
         "examples/cookies.rs": "ef2f4464f9fa5c536e17f3f9ff46f557e99ad6e3aa5e46e37d53ae96f50a412f",
         "examples/custom_protocol/index.html": "86a935667a25d8cc7d4ccbff68b6067c702efc6bc435dc62ce46a498a87678e7",
-        "examples/custom_protocol/script.js": "6e08b96e8e1e0a3acb924a4ea63d45f45544ed82b253b8b9e33aace1e323656e",
+        "examples/custom_protocol/script.js": "6a3a30e57d94014cf53ce30be189b5c78c22b7830268275b11125fcc8ef6a6af",
         "examples/custom_protocol/subpage.html": "39a21e00664d114f7d6a0c841be473deb0c5e142712decb711377e86c48afd51",
-        "examples/custom_protocol/wasm.wasm": "2cb1a33779de77d7cc016d934f91262b0984ec695e1f8dda9ba3c33725f5ef1b",
         "examples/custom_protocol.rs": "a36b0a6f50f23a09e3a452f21688ea6372f525f2bcf90a4228aea369a429613d",
         "examples/custom_titlebar.rs": "40b62be794d0e2fd2d5ae548a1dfdc94f48290260c8f6d4fdab8920420614107",
         "examples/gtk_multiwebview.rs": "38f818480c5710420d3a0f83ba575d2c3ac9b71255aa8475337c04696ab4a813",
@@ -403,6 +402,14 @@
         "Cargo.toml": {
           "upstream": "e67fe2036ffcbe811b4c682181efc8a8005ee51ab5b5f254d51639d00a8ee4fb",
           "patched": "12e2c5f3b96c90f02e86a2afd429d2a709db9845a0076def20a80d04d69234bc"
+        },
+        "examples/custom_protocol/script.js": {
+          "upstream": "6e08b96e8e1e0a3acb924a4ea63d45f45544ed82b253b8b9e33aace1e323656e",
+          "patched": "6a3a30e57d94014cf53ce30be189b5c78c22b7830268275b11125fcc8ef6a6af"
+        },
+        "examples/custom_protocol/wasm.wasm": {
+          "upstream": "2cb1a33779de77d7cc016d934f91262b0984ec695e1f8dda9ba3c33725f5ef1b",
+          "patched": null
         },
         "src/webkitgtk/mod.rs": {
           "upstream": "20a4064b352747b46d7e15ae6962922dfa85017660e109e87e255219c6ee2017",
@@ -916,7 +923,7 @@
         ".cargo_vcs_info.json": "2eb6d78db3efbbb1c498618238bad1377e08f43f12e9ba7e1fb128a8aedfe2c5",
         "CHANGELOG.md": "bdcb483931833f9e6a9ec584655212aa4e502b11541f330a186a284aae80647d",
         "Cargo.toml": "5fd957472563fe9ec93d2c369b64e9a9767c988bd910e4fead6c6b6474665d26",
-        "src/lib.rs": "8148639b630324c68d2ef6784f6b174c0ccb4b24079d776d3bea4453462c79a4"
+        "src/lib.rs": "d151a63954ca92d751cd79ed1ff203db3388a4ae69b0103a475d8bbcbebd2a27"
       },
       "changes": {
         "Cargo.toml": {
@@ -925,7 +932,7 @@
         },
         "src/lib.rs": {
           "upstream": "742a25cd2a4c09762f57c3dfaa8958e6c62c771e28916a58b45a85fae84aea6d",
-          "patched": "8148639b630324c68d2ef6784f6b174c0ccb4b24079d776d3bea4453462c79a4"
+          "patched": "d151a63954ca92d751cd79ed1ff203db3388a4ae69b0103a475d8bbcbebd2a27"
         }
       }
     },
