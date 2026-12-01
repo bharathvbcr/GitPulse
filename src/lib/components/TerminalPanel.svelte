@@ -5769,7 +5769,8 @@
             >Stop children ({activeChildTabs.length})</button>
             {#if childrenPopoverOpen}
               <div
-                class="absolute right-0 top-full mt-1 z-30 min-w-52 max-w-72 rounded-lg border border-border bg-surface p-1 shadow-lg flex flex-col gap-0.5"
+                class="absolute right-0 top-full mt-1 min-w-52 max-w-72 rounded-lg border border-border bg-surface p-1 shadow-lg flex flex-col gap-0.5"
+                style:z-index={LAYERS.MENU}
                 data-testid="terminal-children-popover"
               >
                 {#each activeChildTabs as child (child.id)}

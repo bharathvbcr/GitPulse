@@ -184,6 +184,8 @@ pub(crate) fn fresh_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf, 
             "{prefix}-{}",
             waylode_protocol::canonical::hex_encode(&raw)
         ));
+        // Mode 0700 is set only where the platform has modes.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

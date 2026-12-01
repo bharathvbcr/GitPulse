@@ -7,6 +7,8 @@ import {
   AUTO_CHECK_INTERVAL_MS,
   RELEASES_URL,
   checkForAppUpdate,
+  UPDATE_RECHECK_MS,
+  createRecheckGate,
   describeInstallGuidance,
   describeUpdateCheck,
   formatChecksumsCommand,
@@ -451,5 +453,40 @@ describe("maybeNotifyUpdate", () => {
     });
     await expect(maybeNotifyUpdate(d)).resolves.toBe("current");
     expect(d.notify).not.toHaveBeenCalled();
+  });
+});
+
+describe("createRecheckGate (the hourly gate on the App update timer)", () => {
+  it("passes only once the period has elapsed, then restarts the period", () => {
+    let t = 1_000;
+    const due = createRecheckGate(() => t);
+    // The adaptive timer ticks every minute; none of the first 59 may check.
+    for (let i = 0; i < 59; i += 1) {
+      t += 60_000;
+      expect(due(), `tick ${i + 1}`).toBe(false);
+    }
+    t += 60_000;
+    expect(due()).toBe(true);
+    // Passing restarts the period rather than letting every later tick through.
+    t += 60_000;
+    expect(due()).toBe(false);
+    t += UPDATE_RECHECK_MS - 60_000;
+    expect(due()).toBe(true);
+  });
+
+  it("a clock set back restarts the period instead of stalling rechecks", () => {
+    let t = 10 * UPDATE_RECHECK_MS;
+    const due = createRecheckGate(() => t);
+    t = UPDATE_RECHECK_MS; // moved back nine hours
+    expect(due()).toBe(false);
+    t += UPDATE_RECHECK_MS;
+    expect(due()).toBe(true);
+  });
+
+  it("is wired into App.svelte's update timer", async () => {
+    const { readFileSync } = await import("node:fs");
+    const app = readFileSync(new URL("../../App.svelte", import.meta.url), "utf8");
+    expect(app).toMatch(/createRecheckGate\(Date\.now\)/);
+    expect(app).toMatch(/!updateRecheckDue\(\)\) return;\s+runBackgroundUpdateCheck\(\)/);
   });
 });

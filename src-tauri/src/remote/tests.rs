@@ -34,12 +34,11 @@ use super::revocations::{
 };
 use super::tunnel::{
     build_host_tunnel_url, read_remote_approval_state, run_host_tunnel_once, sign_relay_request,
-    write_remote_approval_state, ApprovalChannel, ApprovalDecisionKind, ApprovalTicket,
-    ControlPlaneEvent, FrameClass, HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame,
-    ReconnectBackoff, RemoteApprovalState, SignedApprovalDecision, SignedSteeringConfirm,
-    StaticInboxSnapshotProvider, SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd,
-    RECONNECT_BACKOFF_MAX, RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY,
-    WS_CLOSE_REVOKED_OR_DOWNGRADED,
+    ApprovalChannel, ApprovalDecisionKind, ApprovalTicket, ControlPlaneEvent, FrameClass,
+    HostNoiseManager, HostTunnelParams, NoiseHandshake, OuterFrame, ReconnectBackoff,
+    SignedApprovalDecision, SignedSteeringConfirm, StaticInboxSnapshotProvider,
+    SteeringIngressGate, SteeringIngressVerdict, TunnelSessionEnd, RECONNECT_BACKOFF_MAX,
+    RECONNECT_BACKOFF_MIN, WS_CLOSE_GOING_AWAY, WS_CLOSE_REVOKED_OR_DOWNGRADED,
 };
 use super::{run_relay_mode, run_relay_with_trust_anchor};
 use crate::daemon_lock;
@@ -1793,11 +1792,11 @@ fn approval_state_write_does_not_follow_a_planted_temp_symlink_and_is_private() 
     std::os::unix::fs::symlink(&victim, &tmp).unwrap();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let state = RemoteApprovalState::ReleasedToNative {
+    let state = super::tunnel::RemoteApprovalState::ReleasedToNative {
         reason: "test".into(),
         updated_at_ms: 1,
     };
-    let target = write_remote_approval_state(dir.path(), &state).expect("write");
+    let target = super::tunnel::write_remote_approval_state(dir.path(), &state).expect("write");
 
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
     assert_eq!(read_remote_approval_state(dir.path()).unwrap(), state);

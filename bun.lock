@@ -9,7 +9,6 @@
         "@tauri-apps/api": "^2.12.5",
         "@tauri-apps/plugin-autostart": "^2.7.0",
         "@tauri-apps/plugin-opener": "^2.7.3",
-        "@xterm/addon-fit": "0.12.0-beta.335",
         "@xterm/addon-search": "0.17.0-beta.333",
         "@xterm/addon-serialize": "0.15.0-beta.333",
         "@xterm/addon-unicode11": "0.10.0-beta.333",
@@ -228,8 +227,6 @@
     "@vitest/mocker": ["@vitest/mocker@5.1.1", "", { "dependencies": { "@jridgewell/trace-mapping": "0.3.31", "@vitest/spy": "5.1.1", "estree-walker": "^3.0.3", "magic-string": "^1.4.5" }, "peerDependencies": { "msw": "^2.4.9 || ^3.0.0", "vite": "^6.0.0 || ^7.0.0 || ^8.0.0" }, "optionalPeers": ["msw", "vite"] }, "sha512-b2OgTB4+3ImWIVafXKazJXwLKwQxUNnix6b3xUvUTMh7RyXlrtzoxfZr8aEz9zkHOMAS4K5lu3TvFWoiVeVTQg=="],
 
     "@vitest/spy": ["@vitest/spy@5.1.1", "", {}, "sha512-6K8C6alQG1/Yc8/ZI22iJS7JEsxPdVzqtqDq+/xM4Z0mGVykemMVjLhqMy/q6/IHYG3kKD8hKSwRen/ZdyI9vQ=="],
-
-    "@xterm/addon-fit": ["@xterm/addon-fit@0.12.0-beta.335", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.339" } }, "sha512-9Vq68k+fqqybegkIx9CTojoEbf7DmsflWGd58wt5Po1gWEt6KgxCR64LsNK+b3rDJTYzfMb5qspa2cGJd455VQ=="],
 
     "@xterm/addon-search": ["@xterm/addon-search@0.17.0-beta.333", "", { "peerDependencies": { "@xterm/xterm": "^6.1.0-beta.339" } }, "sha512-EW+S89LLjnHHl0K22F1GwHjTfGgmdwn3Q7nxsq6zJKIPgQPo7h2JUGMjUYV6w1jx7W0bPlb94/msy98mqJwwAg=="],
 
