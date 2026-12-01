@@ -94,7 +94,7 @@ fn bindgen_test_layout__GSList() {
     concat!("Alignment of ", stringify!(_GSList))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GSList>())).data as *const _ as usize },
+    ::std::mem::offset_of!(_GSList, data),
     0usize,
     concat!(
       "Offset of field: ",
@@ -104,7 +104,7 @@ fn bindgen_test_layout__GSList() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GSList>())).next as *const _ as usize },
+    ::std::mem::offset_of!(_GSList, next),
     8usize,
     concat!(
       "Offset of field: ",
@@ -139,7 +139,7 @@ fn bindgen_test_layout__GTypeClass() {
     concat!("Alignment of ", stringify!(_GTypeClass))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GTypeClass>())).g_type as *const _ as usize },
+    ::std::mem::offset_of!(_GTypeClass, g_type),
     0usize,
     concat!(
       "Offset of field: ",
@@ -170,7 +170,7 @@ fn bindgen_test_layout__GTypeInstance() {
     concat!("Alignment of ", stringify!(_GTypeInstance))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GTypeInstance>())).g_class as *const _ as usize },
+    ::std::mem::offset_of!(_GTypeInstance, g_class),
     0usize,
     concat!(
       "Offset of field: ",
@@ -223,7 +223,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     concat!("Alignment of ", stringify!(_GValue__bindgen_ty_1))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_int as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_int),
     0usize,
     concat!(
       "Offset of field: ",
@@ -233,7 +233,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_uint as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_uint),
     0usize,
     concat!(
       "Offset of field: ",
@@ -243,7 +243,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_long as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_long),
     0usize,
     concat!(
       "Offset of field: ",
@@ -253,7 +253,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_ulong as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_ulong),
     0usize,
     concat!(
       "Offset of field: ",
@@ -263,7 +263,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_int64 as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_int64),
     0usize,
     concat!(
       "Offset of field: ",
@@ -273,7 +273,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_uint64 as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_uint64),
     0usize,
     concat!(
       "Offset of field: ",
@@ -283,7 +283,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_float as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_float),
     0usize,
     concat!(
       "Offset of field: ",
@@ -293,7 +293,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_double as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_double),
     0usize,
     concat!(
       "Offset of field: ",
@@ -303,7 +303,7 @@ fn bindgen_test_layout__GValue__bindgen_ty_1() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue__bindgen_ty_1>())).v_pointer as *const _ as usize },
+    ::std::mem::offset_of!(_GValue__bindgen_ty_1, v_pointer),
     0usize,
     concat!(
       "Offset of field: ",
@@ -326,7 +326,7 @@ fn bindgen_test_layout__GValue() {
     concat!("Alignment of ", stringify!(_GValue))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue>())).g_type as *const _ as usize },
+    ::std::mem::offset_of!(_GValue, g_type),
     0usize,
     concat!(
       "Offset of field: ",
@@ -336,7 +336,7 @@ fn bindgen_test_layout__GValue() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GValue>())).data as *const _ as usize },
+    ::std::mem::offset_of!(_GValue, data),
     8usize,
     concat!(
       "Offset of field: ",
@@ -428,7 +428,7 @@ fn bindgen_test_layout__GParamSpec() {
     concat!("Alignment of ", stringify!(_GParamSpec))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).g_type_instance as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, g_type_instance),
     0usize,
     concat!(
       "Offset of field: ",
@@ -438,7 +438,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).name as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, name),
     8usize,
     concat!(
       "Offset of field: ",
@@ -448,7 +448,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).flags as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, flags),
     16usize,
     concat!(
       "Offset of field: ",
@@ -458,7 +458,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).value_type as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, value_type),
     24usize,
     concat!(
       "Offset of field: ",
@@ -468,7 +468,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).owner_type as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, owner_type),
     32usize,
     concat!(
       "Offset of field: ",
@@ -478,7 +478,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>()))._nick as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, _nick),
     40usize,
     concat!(
       "Offset of field: ",
@@ -488,7 +488,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>()))._blurb as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, _blurb),
     48usize,
     concat!(
       "Offset of field: ",
@@ -498,7 +498,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).qdata as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, qdata),
     56usize,
     concat!(
       "Offset of field: ",
@@ -508,7 +508,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).ref_count as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, ref_count),
     64usize,
     concat!(
       "Offset of field: ",
@@ -518,7 +518,7 @@ fn bindgen_test_layout__GParamSpec() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GParamSpec>())).param_id as *const _ as usize },
+    ::std::mem::offset_of!(_GParamSpec, param_id),
     68usize,
     concat!(
       "Offset of field: ",
@@ -554,7 +554,7 @@ fn bindgen_test_layout__GObject() {
     concat!("Alignment of ", stringify!(_GObject))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GObject>())).g_type_instance as *const _ as usize },
+    ::std::mem::offset_of!(_GObject, g_type_instance),
     0usize,
     concat!(
       "Offset of field: ",
@@ -564,7 +564,7 @@ fn bindgen_test_layout__GObject() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GObject>())).ref_count as *const _ as usize },
+    ::std::mem::offset_of!(_GObject, ref_count),
     8usize,
     concat!(
       "Offset of field: ",
@@ -574,7 +574,7 @@ fn bindgen_test_layout__GObject() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GObject>())).qdata as *const _ as usize },
+    ::std::mem::offset_of!(_GObject, qdata),
     16usize,
     concat!(
       "Offset of field: ",
@@ -623,7 +623,7 @@ fn bindgen_test_layout__GtkWidget() {
     concat!("Alignment of ", stringify!(_GtkWidget))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkWidget>())).parent_instance as *const _ as usize },
+    ::std::mem::offset_of!(_GtkWidget, parent_instance),
     0usize,
     concat!(
       "Offset of field: ",
@@ -633,7 +633,7 @@ fn bindgen_test_layout__GtkWidget() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkWidget>())).priv_ as *const _ as usize },
+    ::std::mem::offset_of!(_GtkWidget, priv_),
     24usize,
     concat!(
       "Offset of field: ",
@@ -666,7 +666,7 @@ fn bindgen_test_layout__GtkContainer() {
     concat!("Alignment of ", stringify!(_GtkContainer))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkContainer>())).widget as *const _ as usize },
+    ::std::mem::offset_of!(_GtkContainer, widget),
     0usize,
     concat!(
       "Offset of field: ",
@@ -676,7 +676,7 @@ fn bindgen_test_layout__GtkContainer() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkContainer>())).priv_ as *const _ as usize },
+    ::std::mem::offset_of!(_GtkContainer, priv_),
     32usize,
     concat!(
       "Offset of field: ",
@@ -709,7 +709,7 @@ fn bindgen_test_layout__GtkMenuShell() {
     concat!("Alignment of ", stringify!(_GtkMenuShell))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkMenuShell>())).container as *const _ as usize },
+    ::std::mem::offset_of!(_GtkMenuShell, container),
     0usize,
     concat!(
       "Offset of field: ",
@@ -719,7 +719,7 @@ fn bindgen_test_layout__GtkMenuShell() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkMenuShell>())).priv_ as *const _ as usize },
+    ::std::mem::offset_of!(_GtkMenuShell, priv_),
     40usize,
     concat!(
       "Offset of field: ",
@@ -752,7 +752,7 @@ fn bindgen_test_layout__GtkMenu() {
     concat!("Alignment of ", stringify!(_GtkMenu))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkMenu>())).menu_shell as *const _ as usize },
+    ::std::mem::offset_of!(_GtkMenu, menu_shell),
     0usize,
     concat!(
       "Offset of field: ",
@@ -762,7 +762,7 @@ fn bindgen_test_layout__GtkMenu() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkMenu>())).priv_ as *const _ as usize },
+    ::std::mem::offset_of!(_GtkMenu, priv_),
     48usize,
     concat!(
       "Offset of field: ",
@@ -796,7 +796,7 @@ fn bindgen_test_layout__GtkStatusIcon() {
     concat!("Alignment of ", stringify!(_GtkStatusIcon))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkStatusIcon>())).parent_instance as *const _ as usize },
+    ::std::mem::offset_of!(_GtkStatusIcon, parent_instance),
     0usize,
     concat!(
       "Offset of field: ",
@@ -806,7 +806,7 @@ fn bindgen_test_layout__GtkStatusIcon() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_GtkStatusIcon>())).priv_ as *const _ as usize },
+    ::std::mem::offset_of!(_GtkStatusIcon, priv_),
     24usize,
     concat!(
       "Offset of field: ",
@@ -880,7 +880,7 @@ fn bindgen_test_layout__AppIndicator() {
     concat!("Alignment of ", stringify!(_AppIndicator))
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_AppIndicator>())).parent as *const _ as usize },
+    ::std::mem::offset_of!(_AppIndicator, parent),
     0usize,
     concat!(
       "Offset of field: ",
@@ -890,7 +890,7 @@ fn bindgen_test_layout__AppIndicator() {
     )
   );
   assert_eq!(
-    unsafe { &(*(::std::ptr::null::<_AppIndicator>())).priv_ as *const _ as usize },
+    ::std::mem::offset_of!(_AppIndicator, priv_),
     24usize,
     concat!(
       "Offset of field: ",
