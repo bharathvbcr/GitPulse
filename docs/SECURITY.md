@@ -931,9 +931,11 @@ MarkDev's renderer escapes raw HTML and refuses active URL schemes; Waylode
 then namespaces every rendered id, replaces any picture that would resolve
 against the app's own origin, and handles every link itself — the webview
 never follows one (`src/lib/files/markdownLinks.ts`, guarded by
-`harness/markdown.html`). Markdown parsing uses `pulldown-cmark` 0.13.5 (`RUSTSEC-2026-0414`)
-to prevent exponential event duplication attacks from malformed wikilinks (`[[a|]]`)
-under `ENABLE_WIKILINKS`. Pictures beside a note are read only from inside its
+`harness/markdown.html`). Markdown parsing enables `ENABLE_WIKILINKS`, so the lockfile pins `pulldown-cmark`
+0.13.6, which carries the fixes for `RUSTSEC-2026-0414` (exponential event
+duplication from malformed wikilinks such as `[[a|]]`) and `RUSTSEC-2026-0433`
+(quadratic parsing of nested `![[`); `cargo deny check advisories` fails if the
+lockfile ever resolves an older 0.13 release. Pictures beside a note are read only from inside its
 repository, through the same containment check as `cmd_get_file_blob`.
 
 ### Browser Sessions: Pages With No Route to Waylode
@@ -1046,6 +1048,13 @@ because its only patched release (0.5.1) is ESM-only and breaks the `require` in
 number and cannot see the patch; `apps/mobile/__tests__/dependency-advisories.test.ts`
 is the check that the patched decoder is the one resolved and is linear on the
 advisory's payload.
+
+On 2026-12-01, the nine `heapless` 0.8.0 soundness advisories that `cargo audit`
+reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` under `gix-hash`)
+were checked for reachability: `faster-hex` uses `heapless` only under
+`cfg(not(feature = "alloc"))`, and `gix` enables `alloc` through `std`, so none of
+that code is compiled into Waylode. The crate is still linked because Cargo does
+not evaluate feature cfgs in target-dependency tables.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no
