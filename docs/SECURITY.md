@@ -1019,9 +1019,15 @@ feature, so that backend is not compiled, and the 4.1.3 copy under `snow` uses
 only x-only X25519, which the advisory exempts (see `src-tauri/deny.toml`).
 `cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
 `overrides` pin `zod` to `^4.6.7` and `minimatch@^10` dependents to `11.0.9`;
-`decode-uri-component` (GHSA-qr28-fpjm-wq7f) remains, because its only patched
-release is ESM-only and breaks the `require` in `query-string@7` that
-`expo-router` bundles.
+`decode-uri-component` (GHSA-qr28-fpjm-wq7f, GHSA-vcc3-ghjq-m6fr) stays at 0.2.2
+because its only patched release (0.5.1) is ESM-only and breaks the `require` in
+`query-string@7` that `expo-router` bundles. A bun patch
+(`apps/mobile/patches/decode-uri-component@0.2.2.patch`, listed under
+`patchedDependencies`) ports the 0.5.1 single-pass decoder to CommonJS.
+`bun audit --prod` still lists the package, because it matches on the version
+number and cannot see the patch; `apps/mobile/__tests__/dependency-advisories.test.ts`
+is the check that the patched decoder is the one resolved and is linear on the
+advisory's payload.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no
