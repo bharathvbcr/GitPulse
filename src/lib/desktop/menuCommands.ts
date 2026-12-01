@@ -11,7 +11,7 @@ import { openExternal } from "./openExternal";
 import { revealRepository } from "./openInShell";
 import { remoteWebsite } from "./remoteWebsite";
 import { menuActivity, nativeMenuState } from "./menuStateStore";
-import { menuActionEnabled } from "./menuState";
+import { menuActionEnabled, sameMenuContext } from "./menuState";
 import { formatError } from "../ui/formatError";
 import { promptQuickCommit } from "../commit/quickCommit";
 import { buildMenuState } from "./menuState";
@@ -56,12 +56,6 @@ export function defaultMenuCommandDeps(): MenuCommandDeps {
       return next;
     }),
   };
-}
-
-/** Prompts capture an identity and revalidate it after every await before invoking Git. */
-export function sameMenuContext(before: RepoState, after: RepoState): boolean {
-  return before.currentPath === after.currentPath && before.generation === after.generation
-    && before.currentBranch === after.currentBranch && before.activeTabId === after.activeTabId;
 }
 
 export function createMenuCommands(deps: MenuCommandDeps = defaultMenuCommandDeps()) {

@@ -54,6 +54,7 @@ const DEFERRED = [
   "DiagnosticsModal",
   "onboarding/SetupWizard",
   "NativeNotificationBridgeView",
+  "InterruptedAgentsNotice",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -71,6 +72,41 @@ describe("entry-chunk budget: components kept out of the startup bundle", () => 
       expect(files.some((file) => dynamic.test(file.text))).toBe(true);
     });
   }
+});
+
+describe("entry-chunk budget: quit and menu code load when asked for", () => {
+  const app = readFileSync(join(src, "App.svelte"), "utf8");
+  it("App.svelte reaches the quit questions and menu commands only through dynamic imports", () => {
+    for (const module of ["terminal/quitChoice", "terminal/quitGuard", "mavi/quit", "desktop/menuCommands"]) {
+      const staticImport = new RegExp(`^\\s*import\\s+(?!type\\b)[^;]*from\\s+["'][^"']*/${module}["']`, "m");
+      expect(app, `${module} is statically imported`).not.toMatch(staticImport);
+    }
+    expect(app).toContain('import("./lib/terminal/quitChoice")');
+    expect(app).toContain("createLazyMenuCommands(undefined,");
+    // The first pick waits for a chunk, so it must be re-checked when it lands.
+    expect(app).toMatch(/createLazyMenuCommands\(undefined,[\s\S]{0,200}!exitRequestPending && sameMenuContext\(picked, get\(repoStore\)\)/);
+  });
+
+  it("no other eager module statically imports them either", () => {
+    // Only modules behind a deferred component may: CommandPalette (palette/catalog)
+    // and SettingsModal (KeepTerminalsSetting). A new static importer elsewhere
+    // would put the code back in the entry chunk without App.svelte changing.
+    const allowed = new Set(["lib/palette/catalog.ts", "lib/components/KeepTerminalsSetting.svelte"]);
+    const staticImport =
+      /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*(?:\/quitChoice|\/quitGuard|mavi\/quit|\/menuCommands)["']/m;
+    const importers = files
+      .map((file) => file.path.slice(src.length + 1))
+      .filter((path, index) => staticImport.test(files[index].text) && !allowed.has(path));
+    expect(importers).toEqual([]);
+  });
+
+  it("a quit whose chunk will not load is cancelled and reported, never left pending", () => {
+    const start = app.indexOf("async function answerNativeExitRequest()");
+    const body = app.slice(start, app.indexOf("\n  }\n", start));
+    expect(body).toMatch(
+      /await loadQuitCode\(\);\s*\} catch \(error\) \{\s*diagnostics\.error\("desktop:quit-guard", error\);\s*toastStore\.error\([^\n]*\);\s*cancelNativeExitRequest\(\);\s*return;/,
+    );
+  });
 });
 
 describe("entry-chunk budget: the mods store stays off the startup path", () => {
