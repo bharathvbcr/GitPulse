@@ -111,6 +111,9 @@
       }
 
       let t5InboxHandler = null;
+      // What cmd_inbox_read and cmd_agent_peers report as the default peer listing.
+      const NO_HIDDEN_PEERS = { exited: 0, dormant: 0, stale_resumable: 0 };
+      let peerListing = { peers: [], hidden: NO_HIDDEN_PEERS };
       const fixtures = {
         cmd_resolve_repo: (args) => ({
           path: args.repoPath,
@@ -181,6 +184,10 @@
         cmd_worktree_send_message: (args) => t5InboxHandler ? t5InboxHandler.send(args) : null,
         cmd_inbox_withdraw: (args) => t5InboxHandler ? t5InboxHandler.withdraw(args) : null,
         cmd_inbox_post: (args) => t5InboxHandler ? t5InboxHandler.post(args) : null,
+        cmd_inbox_answer: (args) => t5InboxHandler ? t5InboxHandler.answer(args) : null,
+        // A terminal kickoff asks whether the checkout is approved before it launches (taskTerminal).
+        cmd_repository_trust: (args) => ({ path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture", scope: "repository", worktrees: 1 }),
+        cmd_agent_peers: (args) => ({ ok: true, repo_path: args.repoPath, peers: peerListing.peers, peers_hidden: peerListing.hidden, handoffs: [] }),
         cmd_inbox_decompose_task: (args) => t5InboxHandler ? t5InboxHandler.decompose(args) : null,
         cmd_terminal_context: (args) => (
           args.sessionId === "pty-alpha"
@@ -729,11 +736,11 @@
             }
             const list = (repoThreads.get(rp) ?? []).map((t) => ({ ...t, messages: [...t.messages] }));
             const filtered = args.status ? list.filter((t) => t.status === args.status) : list;
-            return { ok: true, repo_path: rp, threads: filtered, lanes: [], total: filtered.length };
+            return { ok: true, repo_path: rp, threads: filtered, lanes: [], peers: peerListing.peers, peers_hidden: peerListing.hidden, total: filtered.length };
           },
-          send: async (args) => {
-            if (sendInterceptor) await sendInterceptor(args);
-            sendCalls.push({ repoPath: args.repoPath, threadKey: args.threadKey, body: args.body });
+          // The reply both a thread message and an answered ask append (cmd_inbox_answer is
+          // agent_bus::answer_ask: a reply that marks the ask answered).
+          reply: (args) => {
             const list = repoThreads.get(args.repoPath) ?? [];
             const target = list.find((t) => t.thread_key === args.threadKey);
             const msg = {
@@ -754,6 +761,12 @@
             }
             return { ok: true, thread_key: args.threadKey, message: msg };
           },
+          send: async (args) => {
+            if (sendInterceptor) await sendInterceptor(args);
+            sendCalls.push({ repoPath: args.repoPath, threadKey: args.threadKey, body: args.body });
+            return t5InboxHandler.reply(args);
+          },
+          answer: async (args) => t5InboxHandler.reply({ ...args, kind: "reply" }),
           withdraw: (args) => {
             const list = repoThreads.get(args.repoPath) ?? [];
             const target = list.find((t) => t.thread_key === args.threadKey);
@@ -932,6 +945,60 @@
           await settle();
           root().querySelector("[data-testid=batch-withdraw-btn]").click();
           await until(() => inboxChangedEvents > beforeBatchWithdraw, "handleBatchWithdraw did not dispatch gitpulse:inbox-changed");
+
+          // 3b) Live peers strip and select-all checkbox, in a real layout.
+          const threadsBeforePeers = repoThreads.get(REPO_A);
+          const peerAt = Date.now();
+          const stripPeer = (id, liveness) => ({ peer_id: id, provider: "claude", surface: "cli", worktree_path: REPO_A, turn_state: "idle", auto_wake: false, updated_at_ms: peerAt, liveness, liveness_reason: liveness === "live" ? undefined : "last active 2h 0m ago" });
+          peerListing = {
+            peers: [stripPeer("claude:live-strip-1", "live"), stripPeer("claude:resumable-strip-1", "resumable")],
+            hidden: { exited: 3, dormant: 1, stale_resumable: 5 },
+          };
+          repoThreads.set(REPO_A, [
+            makeAskThread("sel-1", "Select One", "answer"),
+            makeAskThread("sel-2", "Select Two", "answer"),
+          ]);
+          root().querySelector("[aria-label='Refresh inbox']").click();
+          await until(() => text().includes("Select One") && text().includes("Live peers (1):"), "the live peers strip did not render");
+          const peerStrip = root().querySelector("[data-testid=active-lanes-strip]");
+          const liveChip = [...peerStrip.querySelectorAll(".gp-chip")].find((c) => c.textContent.includes("claude:live-strip-1"));
+          check("the live peers strip chips only live peers", () =>
+            Boolean(liveChip) && !peerStrip.textContent.includes("claude:resumable-strip-1"));
+          check("a live peer chip keeps its id readable instead of shrinking to an empty pill", () =>
+            liveChip.getBoundingClientRect().width > 80);
+          const notLiveChip = root().querySelector("[data-testid=peers-not-live-btn]");
+          check("the not-live chip counts listed and hidden peers and sits right after its label", () =>
+            notLiveChip?.textContent.trim() === "10 not live" && notLiveChip.previousElementSibling?.textContent.startsWith("Live peers (1)"));
+          notLiveChip.click();
+          await until(() => root().querySelector("[data-testid=peers-handoffs-drawer] [data-testid=peers-hidden-note]"), "the not-live chip did not open the peers panel");
+          const peersDrawer = root().querySelector("[data-testid=peers-handoffs-drawer]");
+          check("the peers panel lists live peers, then the not-live group, then what the listing left out", () =>
+            peersDrawer.querySelector("[data-testid=peers-live-list]")?.textContent.includes("claude:live-strip-1")
+            && peersDrawer.querySelector("[data-testid=peers-not-live-group]")?.textContent.includes("Not live (1)")
+            && peersDrawer.querySelector("[data-testid=peers-not-live-group]")?.textContent.includes("last active 2h 0m ago")
+            && peersDrawer.querySelector("[data-testid=peers-hidden-note]")?.textContent.replace(/\s+/g, " ").includes("9 older session(s) not listed: 3 exited, 1 dormant IDE, 5 resumable but idle over a day."));
+          peersDrawer.querySelector("[aria-label='Close peers panel']").click();
+          await settle();
+          const rowBox = (key) => root().querySelector(`[data-testid=thread-select-${key}] input[type=checkbox]`);
+          const allBox = () => root().querySelector("[data-testid=thread-select-all]");
+          check("thread rows select with checkboxes, not switches", () =>
+            Boolean(rowBox("sel-1")) && !root().querySelector("[data-testid=thread-select-sel-1] [role=switch]"));
+          rowBox("sel-1").click();
+          await settle();
+          check("one of two visible threads selected draws select-all as mixed", () =>
+            allBox().indeterminate === true && allBox().checked === false && text().includes("1 selected"));
+          allBox().click();
+          await settle();
+          check("ticking a mixed select-all selects every visible thread", () =>
+            allBox().checked && !allBox().indeterminate && rowBox("sel-2").checked && text().includes("2 selected"));
+          allBox().click();
+          await settle();
+          check("unticking select-all clears the selection", () =>
+            !allBox().checked && !rowBox("sel-1").checked && !root().querySelector("[data-testid=inbox-batch-toolbar]"));
+          peerListing = { peers: [], hidden: NO_HIDDEN_PEERS };
+          repoThreads.set(REPO_A, threadsBeforePeers);
+          root().querySelector("[aria-label='Refresh inbox']").click();
+          await until(() => !text().includes("Select One"), "the inbox did not return to its threads after the peers checks");
 
           // 4) handleDecomposeTask
           const beforeDecompose = inboxChangedEvents;
