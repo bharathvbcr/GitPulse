@@ -88,11 +88,11 @@ thread_local! {
 /// Makes the calling thread's handlers see `pid` as their agent ancestor process (a test has no
 /// agent process above it), until dropped. The caller's environment cannot do this.
 #[cfg(test)]
-pub(super) struct TestAncestor(Option<u32>);
+pub(crate) struct TestAncestor(Option<u32>);
 
 #[cfg(test)]
 impl TestAncestor {
-    pub(super) fn bind(pid: u32) -> Self {
+    pub(crate) fn bind(pid: u32) -> Self {
         Self(TEST_ANCESTOR.with(|cell| cell.replace(Some(pid))))
     }
 }
@@ -106,11 +106,11 @@ impl Drop for TestAncestor {
 
 /// A live process that is not the test's own, for a peer record another agent's process owns.
 #[cfg(all(test, unix))]
-pub(super) struct StandInProcess(std::process::Child);
+pub(crate) struct StandInProcess(std::process::Child);
 
 #[cfg(all(test, unix))]
 impl StandInProcess {
-    pub(super) fn spawn() -> Self {
+    pub(crate) fn spawn() -> Self {
         use crate::procguard::LockedSpawn;
         Self(
             std::process::Command::new("sleep")
@@ -120,7 +120,7 @@ impl StandInProcess {
         )
     }
 
-    pub(super) fn pid(&self) -> u32 {
+    pub(crate) fn pid(&self) -> u32 {
         self.0.id()
     }
 }
