@@ -2489,13 +2489,20 @@ fn expire_pending(session: &str) {
 fn a_sender_blocked_in_wait_wakes_with_a_notice_when_its_message_expires_unread() {
     let (_dir, repo) = trusted_git_repo();
     let (sender, target_sid, msg_id) = send_one_unread(&repo, "waking");
+    // The wait is scaled like every test limit, but it is also a tool argument
+    // the schema caps: under coverage the scaling (x8, 80 s) took it past that
+    // cap and the call was refused before it waited. The handler never waits
+    // longer than MAX_WAIT_TIMEOUT_MS anyway, so asking for more buys nothing.
+    let wait_ms = (crate::test_support::coverage_relaxed(Duration::from_secs(10)).as_millis()
+        as u64)
+        .min(MAX_WAIT_TIMEOUT_MS);
     let waiter = {
         let (repo, sender) = (repo.clone(), sender.clone());
         std::thread::spawn(move || {
             handle_tool_call(
                 "waylode_agent_wait",
                 &json!({ "repo_path": repo, "for_peer": sender, "thread_key": "waking-thread",
-                         "timeout_ms": crate::test_support::coverage_relaxed(Duration::from_secs(10)).as_millis() as u64 }),
+                         "timeout_ms": wait_ms }),
             )
         })
     };
