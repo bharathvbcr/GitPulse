@@ -954,7 +954,7 @@ impl Mailbox {
             } else {
                 log::warn!(
                     target: "mailbox",
-                    "downgrading unverified HumanConfirmed envelope (session={session_uuid}, request_id={request_id}) to untrusted PeerAgent framing"
+                    "downgrading unverified HumanConfirmed envelope (request_id={request_id}) to untrusted PeerAgent framing"
                 );
                 (downgraded_peer_provenance(request_id), false)
             }
