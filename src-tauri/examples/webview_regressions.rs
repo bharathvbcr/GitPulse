@@ -29,6 +29,7 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/conflicts.html",
     "/harness/uncommitted.html",
     "/harness/diff-history.html",
+    "/harness/sidebar-graph.html",
     "/harness/reflog.html",
     "/harness/coverage.html",
     "/harness/health.html",

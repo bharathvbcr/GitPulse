@@ -1,24 +1,25 @@
 <script lang="ts">
   /**
-   * The sidebar's Git | Explorer switch.
+   * The sidebar's Git | Graph | Explorer switch.
    *
    * Real tabs (`dom/tablist.ts`), as the header's section tabs are: each points
    * at the panel Sidebar renders for it, only the active one is in the Tab
    * order, and the arrow keys, Home and End move between them with selection
-   * following focus — both panels are mounted or cached, so there is nothing
-   * to wait for.
+   * following focus — Git and Explorer stay mounted once shown and Graph
+   * draws from rows the graph store already holds, so there is nothing to
+   * wait for.
    *
    * It wears the header switcher's track. On the Mac that is the liquid track
-   * with one selection pill gliding between the two tabs; elsewhere the
+   * with one selection pill gliding between the tabs; elsewhere the
    * segmented control's raised bubble. Either way the active tab also carries
    * the accent and the semibold weight, so it reads in both themes and under
    * Increase Contrast, where the primitive outlines it.
    *
-   * Each tab is a 28px row that fills its half of the track. `gp-seg-btn` is
+   * Each tab is a 28px row that fills its share of the track. `gp-seg-btn` is
    * not a flex box on its own: before this the icon sat on its own baseline
    * at the left edge and the label floated centred beside it.
    */
-  import { FolderTree, GitBranch } from "@lucide/svelte";
+  import { FolderTree, GitBranch, GitGraph } from "@lucide/svelte";
   import { crossfade } from "svelte/transition";
   import { focusTabAt, tabProps } from "../dom/tablist";
   import { isMacOS } from "../platform";
@@ -36,6 +37,7 @@
   const GROUP = "sidebar-view";
   const TABS = {
     git: { label: "Git", title: "Show Git branches, worktrees, and changes", icon: GitBranch },
+    graph: { label: "Graph", title: "Browse the commit graph — open or compare commits", icon: GitGraph },
     files: { label: "Explorer", title: "Browse and search repository files", icon: FolderTree },
   } as const;
 
