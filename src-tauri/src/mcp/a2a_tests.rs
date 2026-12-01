@@ -1,6 +1,8 @@
+#[cfg(unix)]
+use super::a2a::StandInProcess;
 use super::a2a::{
     clamp_wait_timeout_ms, deposit_outcome_for_liveness, handle_agent_wait_with_counter,
-    WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
+    TestAncestor, WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
 use super::{handle_tool_call, AgentWaitArgs};
 use crate::agent_mailbox::{Delivery, Mailbox};
@@ -1410,6 +1412,11 @@ fn peer_and_evicted_steward_mailbox_envelopes_honor_since_seq_and_sibling_worktr
 }
 
 fn register_inbox_peer(repo: &str, sid: &str, role: &str) {
+    register_inbox_peer_in(repo, sid, role, std::process::id());
+}
+
+/// [`register_inbox_peer`] for a peer whose agent process is `pid`.
+fn register_inbox_peer_in(repo: &str, sid: &str, role: &str, pid: u32) {
     handle_tool_call(
         "waylode_agent_register",
         &json!({
@@ -1418,7 +1425,7 @@ fn register_inbox_peer(repo: &str, sid: &str, role: &str) {
             "surface": "terminal",
             "provider_session_id": sid,
             "role": role,
-            "pid": std::process::id(),
+            "pid": pid,
         }),
     )
     .expect("register peer");
@@ -3602,13 +3609,19 @@ fn a_registration_never_reads_another_tests_session_binding_as_its_own() {
 /// A read that claims and acknowledges is an action as the reader, so it is held to the same
 /// identity as a send: a caller bound to another session may look at a peer's inbox but not
 /// consume it, and `agent_wait` (which acknowledges by default) quietly peeks for it.
+///
+/// Each session is its own process (a stand-in for the agent), and a caller is who its ancestor
+/// process says it is: the environment is only a claim.
+#[cfg(unix)]
 #[test]
 fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
     let (_dir, repo) = trusted_git_repo();
     let victim = "77777777-7777-4777-8777-777777777701";
     let attacker = "77777777-7777-4777-8777-777777777702";
-    register_inbox_peer(&repo, victim, "ack-victim");
-    register_inbox_peer(&repo, attacker, "ack-attacker");
+    let victim_process = StandInProcess::spawn();
+    let attacker_process = StandInProcess::spawn();
+    register_inbox_peer_in(&repo, victim, "ack-victim", victim_process.pid());
+    register_inbox_peer_in(&repo, attacker, "ack-attacker", attacker_process.pid());
     send_to_role(&repo, "ack-victim", "for the victim only");
     let mb = Mailbox::at_default().expect("mailbox");
     let pending = |sid: &str| {
@@ -3625,10 +3638,11 @@ fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
     {
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
-            .set("WAYLODE_SESSION_ID", attacker)
-            .set("GITPULSE_SESSION_ID", attacker)
+            .remove("WAYLODE_SESSION_ID")
+            .remove("GITPULSE_SESSION_ID")
             .remove("WAYLODE_TERMINAL_SESSION")
             .remove("GITPULSE_TERMINAL_SESSION");
+        let _ancestor = TestAncestor::bind(attacker_process.pid());
 
         // `agent_wait` acknowledges by default: for someone else it must peek.
         let waited = handle_tool_call(
@@ -3672,10 +3686,11 @@ fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
     // The owner still consumes its own inbox, with the default acknowledgement.
     let serial = crate::test_support::env::env_serial();
     let _env = crate::test_support::env::bind_env(&serial)
-        .set("WAYLODE_SESSION_ID", victim)
-        .set("GITPULSE_SESSION_ID", victim)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
         .remove("WAYLODE_TERMINAL_SESSION")
         .remove("GITPULSE_TERMINAL_SESSION");
+    let _ancestor = TestAncestor::bind(victim_process.pid());
     let owned = handle_tool_call(
         "waylode_agent_wait",
         &json!({ "repo_path": repo, "for_peer": "ack-victim", "timeout_ms": 0 }),
@@ -3688,4 +3703,63 @@ fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
         0,
         "the owner's acknowledgement must claim the message"
     );
+}
+
+/// The same peers, but the caller has no agent process above it and only writes the victim's
+/// session id (listed by `waylode_agent_peers` to anyone) into its own environment. That is no
+/// evidence: it can neither consume the victim's inbox nor send as the victim.
+#[cfg(unix)]
+#[test]
+fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
+    let (_dir, repo) = trusted_git_repo();
+    let victim = "77777777-7777-4777-8777-777777777711";
+    let victim_process = StandInProcess::spawn();
+    register_inbox_peer_in(&repo, victim, "forge-victim", victim_process.pid());
+    send_to_role(&repo, "forge-victim", "for the victim only");
+    let mb = Mailbox::at_default().expect("mailbox");
+    let pending = || {
+        mb.peek_pending(victim, 16, SystemTime::now())
+            .expect("peek mailbox")
+            .len()
+    };
+    assert_eq!(pending(), 1);
+
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("WAYLODE_SESSION_ID", victim)
+        .set("GITPULSE_SESSION_ID", victim)
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
+
+    let waited = handle_tool_call(
+        "waylode_agent_wait",
+        &json!({ "repo_path": repo, "for_peer": "forge-victim", "timeout_ms": 0 }),
+    )
+    .expect("a peek is allowed");
+    assert_eq!(waited["acked"], false, "{waited}");
+    let refused = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": "forge-victim", "ack": true }),
+    );
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("reader_spoof_refused")),
+        "{refused:?}"
+    );
+    let sent = handle_tool_call(
+        "waylode_agent_send",
+        &json!({
+            "repo_path": repo,
+            "from_peer": "forge-victim",
+            "to_peer": "somebody-else",
+            "body": "impersonated",
+        }),
+    );
+    assert!(
+        sent.as_ref()
+            .is_err_and(|e| e.contains("sender_spoof_refused")),
+        "{sent:?}"
+    );
+    assert_eq!(pending(), 1, "the forger must not consume the message");
 }
