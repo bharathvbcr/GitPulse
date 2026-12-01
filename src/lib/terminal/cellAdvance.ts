@@ -28,6 +28,12 @@ import type { Terminal } from "@xterm/xterm";
  * device cell over the pixel ratio for both, which does not depend on the grid
  * held, so the same box gives the same grid under either renderer and the same
  * answer on every fit.
+ *
+ * The price, which is the point: the DOM renderer's grid now follows the pixel
+ * ratio as WebGL's always did (a whole device cell over the ratio), so a window
+ * moved between displays of different ratios refits a DOM-renderer terminal
+ * once, where stock xterm kept its grid. One cell width for both renderers
+ * and a ratio-independent DOM grid cannot both hold.
  */
 
 interface MeasureResult { width: number; height: number }
@@ -72,7 +78,33 @@ export function pinCellAdvance(term: Terminal): boolean {
   return true;
 }
 
-interface CellDims { device?: { cell: { width: number; height: number } }; css: { cell: { width: number; height: number } } }
+interface Size { width: number; height: number }
+export interface CellDims {
+  device?: { cell: Size; canvas?: Size };
+  css: { cell: Size; canvas?: Size };
+}
+
+/** How far the pixel ratio the renderer's canvas implies may be from the live one: the DOM renderer rounds its CSS canvas to whole pixels. */
+const DPR_TOLERANCE = 0.05;
+
+/**
+ * Whether the renderer's dimensions were cut at the live pixel ratio `dpr`.
+ * A window that moves to another display changes `devicePixelRatio` at once,
+ * while xterm re-measures a frame later; a fit in that gap would divide the
+ * box by a device cell from the old display and propose a grid at about half
+ * or double size. The ratio the canvas implies (device over CSS pixels) names
+ * the one the dimensions belong to. Dimensions that carry no canvas cannot be
+ * judged and count as current.
+ */
+export function dimensionsAreCurrent(dims: CellDims, dpr: number): boolean {
+  const device = dims.device?.canvas;
+  const css = dims.css.canvas;
+  if (!device || !css || !(dpr > 0)) return true;
+  // The larger side carries the smaller relative rounding error.
+  const [d, c] = css.width >= css.height ? [device.width, css.width] : [device.height, css.height];
+  if (!(d > 0) || !(c > 0)) return true;
+  return Math.abs(d / c / dpr - 1) <= DPR_TOLERANCE;
+}
 
 /**
  * The cell a fit divides the box by: the device cell over the pixel ratio, the

@@ -20,7 +20,7 @@ import {
   planChildSplit,
   type SplitNode,
 } from "./splitTree";
-import { fitCell } from "./cellAdvance";
+import { dimensionsAreCurrent, fitCell, type CellDims } from "./cellAdvance";
 
 /** Height of the header a pane has only inside a split (the template's `h-7`). */
 export const SPLIT_PANE_HEADER_PX = 28;
@@ -162,7 +162,7 @@ const DEFAULT_SCROLLBAR_WIDTH = 14;
 export interface FitSource {
   element?: HTMLElement | null;
   options: { scrollback?: number; scrollbar?: { showScrollbar?: boolean; width?: number } };
-  dimensions?: { css: { cell: { width: number; height: number } }; device?: { cell: { width: number; height: number } } };
+  dimensions?: CellDims;
   rows: number;
   cols: number;
 }
@@ -170,13 +170,15 @@ export interface FitSource {
 /**
  * Reads the box and the cell size the fit (`proposeGrid`, FitAddon's arithmetic
  * over `fitCell`) computes the terminal's grid from, with the same reads, so
- * `ownGrid` of the answer is the grid the fit produced. `null` while the terminal has no cell size or box.
+ * `ownGrid` of the answer is the grid the fit produced. `null` while the terminal has no cell size or box, or its cell size is from another pixel ratio.
  */
 export function readFitMetrics(term: FitSource): FitMetrics | null {
   const element = term.element;
   const host = element?.parentElement;
   if (!element || !host || !term.dimensions) return null;
   const view = host.ownerDocument.defaultView ?? window;
+  // Dimensions from before a pixel-ratio change are not a cell to cut the box by: answer nothing, and the settle fit that follows the change measures again.
+  if (!dimensionsAreCurrent(term.dimensions, view.devicePixelRatio)) return null;
   const cell = fitCell(term.dimensions, view.devicePixelRatio);
   if (!(cell.width > 0) || !(cell.height > 0)) return null;
   const hostStyle = view.getComputedStyle(host);

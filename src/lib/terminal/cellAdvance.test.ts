@@ -1,6 +1,6 @@
 import type { Terminal } from "@xterm/xterm";
 import { describe, expect, it } from "vitest";
-import { fitCell, pinCellAdvance, snapAdvance } from "./cellAdvance";
+import { dimensionsAreCurrent, fitCell, pinCellAdvance, snapAdvance } from "./cellAdvance";
 
 /** The shape of xterm's measuring service that the pin relies on. */
 function fakeTerm(advance: number, dpr: number) {
@@ -83,8 +83,34 @@ function dims(renderer: "webgl" | "dom", deviceWidth: number, deviceHeight: numb
   const guard = renderer === "dom" ? 1e-3 : 0;
   const width = renderer === "dom" ? Math.round(((deviceWidth + guard) * cols) / dpr) / cols : deviceWidth / dpr;
   const height = renderer === "dom" ? Math.round((deviceHeight * rows) / dpr) / rows : deviceHeight / dpr;
-  return { device: { cell: { width: deviceWidth + guard, height: deviceHeight } }, css: { cell: { width, height } } };
+  const device = { width: (deviceWidth + guard) * cols, height: deviceHeight * rows };
+  const cssCanvas = { width: width * cols, height: height * rows };
+  return {
+    device: { cell: { width: deviceWidth + guard, height: deviceHeight }, canvas: device },
+    css: { cell: { width, height }, canvas: cssCanvas },
+  };
 }
+
+describe("dimensionsAreCurrent", () => {
+  it("accepts dimensions cut at the live ratio, under either renderer and any grid", () => {
+    for (const renderer of ["webgl", "dom"] as const) {
+      for (const [cols, rows] of [[2, 1], [61, 13], [200, 60]]) {
+        expect(dimensionsAreCurrent(dims(renderer, 19, 33, 2, cols, rows), 2), `${renderer} ${cols}x${rows}`).toBe(true);
+        expect(dimensionsAreCurrent(dims(renderer, 14, 30, 1, cols, rows), 1), `${renderer} ${cols}x${rows}`).toBe(true);
+      }
+    }
+  });
+
+  it("refuses dimensions from the old display after the ratio moved", () => {
+    expect(dimensionsAreCurrent(dims("webgl", 15, 34, 2, 144, 35), 1)).toBe(false);
+    expect(dimensionsAreCurrent(dims("dom", 7, 17, 1, 144, 35), 2)).toBe(false);
+    expect(dimensionsAreCurrent(dims("webgl", 14, 30, 1, 80, 24), 1.25)).toBe(false);
+  });
+
+  it("cannot judge dimensions without a canvas, and takes them as current", () => {
+    expect(dimensionsAreCurrent({ css: { cell: { width: 7, height: 15 } } }, 2)).toBe(true);
+  });
+});
 
 describe("fitCell", () => {
   it("is the device cell over the pixel ratio, whatever grid the renderer holds", () => {
