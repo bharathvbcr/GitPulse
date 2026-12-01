@@ -4738,7 +4738,7 @@ pub(crate) fn reworded_message(original: &str, new_subject: &str) -> String {
 
 /// Rejects clone URLs whose transport could execute local commands.
 ///
-/// Allowlist: `http(s)://`, `ssh://`, `git://`, `ftp(s)://`, `file://`, plus
+/// Allowlist (`repository_trust::url_shape`): `http(s)://`, `ssh://`, `git://`, `ftp(s)://`, `file://`, plus
 /// bare local paths (absolute or relative) and scp-like `user@host:path`
 /// shorthand. Everything else is refused — notably git's pseudo-transports,
 /// where `<scheme>::<args>` hands the argument string to an arbitrary helper
@@ -4751,27 +4751,21 @@ pub fn validate_clone_url(url: &str) -> Result<(), CommandError> {
     if url.starts_with('-') {
         return Err("Clone URL must not start with '-'".into());
     }
-    const ALLOWED_SCHEMES: [&str; 7] = [
-        "http://", "https://", "ssh://", "git://", "ftps://", "ftp://", "file://",
-    ];
-    let lower = url.to_ascii_lowercase();
-    if ALLOWED_SCHEMES
-        .iter()
-        .any(|scheme| lower.starts_with(scheme))
-    {
-        return Ok(());
+    // The shape comes from the inert-admission allowlist, so a URL this accepts
+    // is one that check would also vouch for: a `scheme://` git has no handler
+    // of its own for runs `git-remote-<scheme>` from PATH, as a `<scheme>::`
+    // pseudo-transport does. Local paths and scp-like syntax are plain.
+    match crate::repository_trust::url_shape(url) {
+        crate::repository_trust::UrlShape::Plain => Ok(()),
+        crate::repository_trust::UrlShape::Helper | crate::repository_trust::UrlShape::Unknown => {
+            let scheme = url.split(':').next().unwrap_or("");
+            Err(format!(
+                "Clone URL uses unsupported transport '{scheme}': use http(s), ssh, git, ftp(s), \
+                 file, or a local path"
+            )
+            .into())
+        }
     }
-    // Any remaining `<scheme>::` pseudo-transport form is rejected wholesale;
-    // plain local paths and scp-like syntax carry no `::` and fall through.
-    if url.contains("::") {
-        let scheme = url.split(':').next().unwrap_or("");
-        return Err(format!(
-            "Clone URL uses unsupported transport '{scheme}': use http(s), ssh, git, ftp(s), \
-             file, or a local path"
-        )
-        .into());
-    }
-    Ok(())
 }
 
 /// Condenses raw git stderr for user-facing mutation errors: drops the
@@ -7852,6 +7846,29 @@ mod tests {
                 validate_clone_url(evil).is_err(),
                 "{evil:?} must be rejected"
             );
+        }
+    }
+
+    /// `scheme://` for a scheme git has no handler of its own for makes git run
+    /// `git-remote-<scheme>` from PATH. The check is the inert validator's
+    /// allowlist, so a remote this refuses is one that one would also refuse.
+    #[test]
+    fn clone_url_refuses_a_scheme_git_has_no_built_in_handler_for() {
+        for helper in [
+            "gopher://host/repo",
+            "myhelper://anything",
+            "persist://x",
+            "rsync://host/repo.git",
+            "HTTPX://host/repo.git",
+            " -oProxyCommand=evil",
+        ] {
+            assert!(
+                validate_clone_url(helper).is_err(),
+                "{helper:?} must be rejected"
+            );
+        }
+        for plain in ["git+ssh://host/repo.git", "ssh+git://host/repo.git"] {
+            assert!(validate_clone_url(plain).is_ok(), "{plain} must be allowed");
         }
     }
 

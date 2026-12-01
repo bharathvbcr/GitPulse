@@ -5674,6 +5674,11 @@ pub(crate) fn merge_and_teardown_configured(
         );
     }
 
+    // The lane's branch comes back from HEAD, so it is checked like the target:
+    // it goes into `merge --ff-only` and `branch -d` as an argument, and a
+    // checkout whose HEAD names `-evil` would otherwise be parsed as an option.
+    validate_ref_name(&branch)?;
+
     // No target means the repository's default branch. This action destroys
     // the lane, so the default is read uncached: a memoized answer from before
     // the read started failing, or before the default moved, must not decide
@@ -11946,6 +11951,34 @@ some-future-field whatever
                 "{control} was left in the primary checkout"
             );
         }
+    }
+
+    /// The target was always validated; the lane's own branch was read back
+    /// from `HEAD` and went into `merge` and `branch -d` unchecked. A
+    /// checkout whose HEAD names `-evil` (no porcelain creates one, but
+    /// `symbolic-ref` does) would have had it parsed as an option.
+    #[test]
+    fn a_lane_branch_shaped_like_an_option_is_refused_before_any_git_runs_on_it() {
+        let (dir, wt) = teardown_fixture(None);
+        let repo = dir.path();
+        crate::test_support::git_in(wt.path(), &["update-ref", "refs/heads/-evil", "HEAD"]);
+        crate::test_support::git_in(wt.path(), &["symbolic-ref", "HEAD", "refs/heads/-evil"]);
+        let before = git_text(repo, &["rev-parse", "main"]).unwrap();
+        let refused = merge_and_teardown_worktree(
+            repo.to_str().unwrap(),
+            wt.path().to_str().unwrap(),
+            Some("main"),
+            false,
+            None,
+            &mut allow_all,
+        )
+        .unwrap_err();
+        assert!(
+            refused.to_string().contains("Invalid ref name"),
+            "the option-shaped branch was not refused as a ref name: {refused:?}"
+        );
+        assert_eq!(git_text(repo, &["rev-parse", "main"]).unwrap(), before);
+        assert!(wt.path().exists());
     }
 
     #[test]

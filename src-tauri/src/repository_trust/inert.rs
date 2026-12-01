@@ -519,7 +519,6 @@ pub(crate) fn unquote(raw: &str) -> Option<String> {
 }
 
 /// How a remote URL reads to Git.
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UrlShape {
     /// A scheme Git speaks itself, an scp-like `host:path`, or a path.
@@ -534,7 +533,7 @@ pub(crate) enum UrlShape {
 }
 
 /// The shape of a URL, as an allowlist rather than a list of known-bad schemes.
-#[cfg(unix)]
+/// Not unix-only: `validate_clone_url` asks it on every platform.
 pub(crate) fn url_shape(raw: &str) -> UrlShape {
     let v = raw.trim();
     if v.is_empty() || v.starts_with('-') || v.chars().any(char::is_control) {
