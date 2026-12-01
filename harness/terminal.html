@@ -1341,13 +1341,15 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // GPU_CHURN_WINDOW_MS (a minute): waiting it out was ~55 s of an idle page, a fifth of
             // this harness's run. The page moves its own clock past the window instead, which is
             // what the wait did to the record; the aging itself is `gpuChurn.test.ts`'s (an injected
-            // clock), and the check below still reads the real pool. Nothing else in the page
-            // schedules on the wall clock (timers are monotonic), and the jump is kept, so a later
-            // loss's timestamps and its window stay on one clock.
+            // clock), and the check below still reads the real pool. Every wall-clock reader in the
+            // page reads it at call time (the defaults that used to be bound at construction are
+            // late-bound), and timers are monotonic, so the jump moves one clock and is kept: a later
+            // loss's timestamps and its window stay on it.
             {
               const { gpuSlots: pageSlots, GPU_CHURN_FORGIVE_AT, GPU_CHURN_WINDOW_MS } = await import("../src/lib/terminal/gpuRenderer.ts");
               const calmFrom = performance.now();
-              if (pageSlots.recentCreations() >= GPU_CHURN_FORGIVE_AT) {
+              const needsCalm = pageSlots.recentCreations() >= GPU_CHURN_FORGIVE_AT;
+              if (needsCalm) {
                 const realNow = Date.now.bind(Date);
                 const jump = GPU_CHURN_WINDOW_MS + 1000;
                 Date.now = () => realNow() + jump;
@@ -1359,7 +1361,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 () => pageSlots.recentCreations() < GPU_CHURN_FORGIVE_AT);
               // Without the move the record ages out over a minute, and this row is the one that fails.
               check("moving the page's clock past the churn window clears its creation record without waiting the window out",
-                () => report.calmWaitMs < 2000 && (report.calmJumpMs ?? 0) > GPU_CHURN_WINDOW_MS);
+                () => report.calmWaitMs < 2000 && (!needsCalm || (report.calmJumpMs ?? 0) > GPU_CHURN_WINDOW_MS));
             }
 
             // -- A lost context: the DOM at once, then WebGL again, within the budget.
@@ -2785,20 +2787,36 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
 
       /**
        * `runWinZoom` in the default run. It needs a window whose size it can change, which a page
-       * cannot give itself, so this page hosts a second copy of itself (`only=winzoom&frame=1`) in an
-       * iframe and reads that copy's rows back from its document (same origin). The copy gets no
-       * `report` parameter: it must not post a verdict of its own, because the runner takes the first
-       * verdict it receives as the whole run's. A copy that never reports is a failing row, not a
-       * missing one.
+       * cannot give itself, so this page hosts a second copy of itself (`only=winzoom&embedded=1&frame=1`)
+       * in an iframe and reads that copy's rows back from its document (same origin). The copy keeps the
+       * `report` parameter, so its progress beats reach the runner and a hang names the copy's last
+       * check, but `embedded` stops it posting a verdict of its own: the runner takes the first verdict
+       * it receives as the whole run's. A copy that does not report in time is a failing row, not a
+       * missing one, and it has well under the headroom the run is given to do it (it takes about 10 s).
        */
       async function runWinZoomHosted() {
+        const { INTERFACE_PERSIST_DELAY_MS } = await import("../src/lib/stores/interfaceStore");
+        /** The copy takes about 10 s; a hang must end in a row of ours, inside the headroom the run is given. */
+        const WINZOOM_FRAME_LIMIT_MS = 40_000;
         const query = new URLSearchParams(params);
         query.set("only", "winzoom");
         query.set("frame", "1");
-        query.delete("report");
+        query.set("embedded", "1");
         // The copy shares this page's origin, so it would start from the storage this run left behind
-        // (saved settings, a bypass default, session records); standalone it starts empty. This run is over.
-        try { localStorage.clear(); sessionStorage.clear(); } catch { /* a profile without storage starts empty anyway */ }
+        // (saved settings, a bypass default, session records); standalone it starts empty. This run is
+        // over: its pending saves are flushed (the page-hide signal every deferred write listens to),
+        // the storage is cleared, and a wait longer than the longest deferred save shows that nothing
+        // refills it. A page that cannot start the copy empty fails a row instead of passing on leftovers.
+        let storageKeys = [];
+        try {
+          window.dispatchEvent(new Event("pagehide"));
+          localStorage.clear();
+          sessionStorage.clear();
+          await wait(INTERFACE_PERSIST_DELAY_MS + 150);
+          storageKeys = [...Object.keys(localStorage), ...Object.keys(sessionStorage)];
+        } catch { /* a profile without storage starts empty anyway */ }
+        const emptyRow = { name: "the page's storage is empty when the framed window-zoom copy starts", pass: storageKeys.length === 0 };
+        if (!emptyRow.pass) return { results: [emptyRow], errors: [], diagnostics: `storage refilled with ${JSON.stringify(storageKeys)}` };
         const frameEl = document.createElement("iframe");
         frameEl.id = "winzoom-frame";
         frameEl.style.cssText = "border:0;position:absolute;left:0;top:0;width:900px;height:600px;z-index:2147483647";
@@ -2806,7 +2824,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         document.body.append(frameEl);
         /** @type {{ results: { name: string, pass: boolean }[], errors?: string[], diagnostics?: string } | null} */
         let payload = null;
-        const limit = performance.now() + 90000;
+        const limit = performance.now() + WINZOOM_FRAME_LIMIT_MS;
         while (!payload && performance.now() < limit) {
           await wait(100);
           try {
@@ -2815,10 +2833,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           } catch { /* not finished writing; the next poll reads it */ }
         }
         frameEl.remove();
-        if (!payload || !Array.isArray(payload.results)) return { results: [{ name: "the framed window-zoom page reported within 90 s", pass: false }], errors: [], diagnostics: "" };
+        if (!payload || !Array.isArray(payload.results) || payload.results.length === 0) {
+          return { results: [emptyRow, { name: `the framed window-zoom page reported rows within ${WINZOOM_FRAME_LIMIT_MS / 1000} s`, pass: false }], errors: [], diagnostics: "" };
+        }
         // The trace is for a person debugging a failure; a passing run's verdict does not carry it.
         const failed = payload.results.some((row) => !row.pass);
-        return { results: payload.results, errors: payload.errors ?? [], diagnostics: failed ? String(payload.diagnostics ?? "") : "" };
+        return { results: [emptyRow, ...payload.results], errors: payload.errors ?? [], diagnostics: failed ? String(payload.diagnostics ?? "") : "" };
       }
 
       /**
@@ -4897,7 +4917,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         } else if (params.get("only") === "winzoom") {
           const zoomOnly = await runWinZoom();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: zoomOnly.results, errors: report.errors, diagnostics: `only=winzoom; ${zoomOnly.diagnostics}` }));
-          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+          if (params.has("report") && !params.has("embedded")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "composer") {
           const composerOnly = await runComposer();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: composerOnly, errors: report.errors, diagnostics: "only=composer" }));
