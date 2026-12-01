@@ -54,6 +54,17 @@ describe("createLazyMenuCommands", () => {
     expect(mod.activateRepo).toHaveBeenCalledWith("/repo");
   });
 
+  it("passes each pick its own arguments, before and after the chunk lands", async () => {
+    const mod = fakeModule();
+    const commands = createLazyMenuCommands(async () => mod as never, () => () => true);
+    commands.activateRepo("/repo/a");
+    commands.activateRepo("/repo/b");
+    await flush();
+    commands.activateRepo("/repo/c");
+    await flush();
+    expect(mod.activateRepo.mock.calls).toEqual([["/repo/a"], ["/repo/b"], ["/repo/c"]]);
+  });
+
   it("forwards the update check to the loaded module", async () => {
     const mod = fakeModule();
     createLazyMenuCommands(async () => mod as never).checkUpdates();
