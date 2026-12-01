@@ -64,4 +64,28 @@ describe("createLazyMenuCommands", () => {
     expect(load).toHaveBeenCalledTimes(2);
     expect(mod.fetchCmd).toHaveBeenCalledTimes(1);
   });
+
+  it("reports one failed load once, however many picks were waiting on it", async () => {
+    const load = vi.fn().mockRejectedValue(new Error("chunk 404"));
+    const commands = createLazyMenuCommands(load);
+    commands.fetch();
+    commands.pull();
+    commands.checkUpdates();
+    await flush();
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(diagnosticsError).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not call a command-set failure a missing chunk", async () => {
+    const mod = fakeModule();
+    mod.createMenuCommands.mockImplementation(() => {
+      throw new Error("boom in factory");
+    });
+    createLazyMenuCommands(async () => mod as never).fetch();
+    await flush();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastError.mock.calls[0][0]).toContain("boom in factory");
+    expect(toastError.mock.calls[0][0]).not.toContain("install is incomplete");
+  });
 });

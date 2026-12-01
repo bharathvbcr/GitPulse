@@ -84,6 +84,27 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     expect(app).toContain('import("./lib/terminal/quitChoice")');
     expect(app).toContain("createLazyMenuCommands()");
   });
+
+  it("no other eager module statically imports them either", () => {
+    // Only modules behind a deferred component may: CommandPalette (palette/catalog)
+    // and SettingsModal (KeepTerminalsSetting). A new static importer elsewhere
+    // would put the code back in the entry chunk without App.svelte changing.
+    const allowed = new Set(["lib/palette/catalog.ts", "lib/components/KeepTerminalsSetting.svelte"]);
+    const staticImport =
+      /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*(?:\/quitChoice|\/quitGuard|mavi\/quit|\/menuCommands)["']/m;
+    const importers = files
+      .map((file) => file.path.slice(src.length + 1))
+      .filter((path, index) => staticImport.test(files[index].text) && !allowed.has(path));
+    expect(importers).toEqual([]);
+  });
+
+  it("a quit whose chunk will not load is cancelled and reported, never left pending", () => {
+    const start = app.indexOf("async function answerNativeExitRequest()");
+    const body = app.slice(start, app.indexOf("\n  }\n", start));
+    expect(body).toMatch(
+      /await loadQuitCode\(\);\s*\} catch \(error\) \{\s*diagnostics\.error\("desktop:quit-guard", error\);\s*toastStore\.error\([^\n]*\);\s*cancelNativeExitRequest\(\);\s*return;/,
+    );
+  });
 });
 
 describe("entry-chunk budget: the mods store stays off the startup path", () => {

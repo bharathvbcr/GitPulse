@@ -51,19 +51,39 @@ export type LazyMenuCommands = { [K in keyof MenuCommands]: (...args: Parameters
 export function createLazyMenuCommands(
   load: () => Promise<MenuModule> = () => import("./menuCommands"),
 ): LazyMenuCommands {
-  let loaded: Promise<{ module: MenuModule; commands: MenuCommands }> | null = null;
-  const ready = async () => {
+  type Ready = { module: MenuModule; commands: MenuCommands };
+  // One attempt is shared by every pick that arrives while it runs, and it is
+  // reported once, here, so several waiting picks give one toast, not one each.
+  let loaded: Promise<Ready | null> | null = null;
+  const attempt = async (): Promise<Ready | null> => {
+    let module: MenuModule;
     try {
-      loaded ??= load().then((module) => ({ module, commands: module.createMenuCommands() }));
-      return await loaded;
+      module = await load();
     } catch (error) {
-      loaded = null;
       diagnostics.error("desktop:menu-commands", error);
       toastStore.error(
         `That menu command couldn't be loaded. It ships as its own chunk, so this means the install is incomplete: ${formatError(error)}`,
       );
       return null;
     }
+    try {
+      return { module, commands: module.createMenuCommands() };
+    } catch (error) {
+      // The chunk loaded; building the command set is what failed.
+      diagnostics.error("desktop:menu-commands", error);
+      toastStore.error(`That menu command couldn't be started: ${formatError(error)}`);
+      return null;
+    }
+  };
+  const ready = (): Promise<Ready | null> => {
+    if (loaded) return loaded;
+    const current: Promise<Ready | null> = attempt().then((result) => {
+      // A failed attempt is forgotten so the next pick tries again.
+      if (!result && loaded === current) loaded = null;
+      return result;
+    });
+    loaded = current;
+    return current;
   };
   const handlers: Record<string, (...args: never[]) => void> = {};
   for (const name of Object.keys(COMMAND_NAMES) as (keyof MenuCommands)[]) {
