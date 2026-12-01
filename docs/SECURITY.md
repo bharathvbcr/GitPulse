@@ -1061,11 +1061,17 @@ fixed `snow` 0.10.2 is inside the publish cooldown, so `deny.toml` carries a
 reasoned exception to revisit by 2026-12-04.
 
 On 2026-12-01, the nine `heapless` 0.8.0 soundness advisories that `cargo audit`
-reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` under `gix-hash`)
-were checked for reachability: `faster-hex` uses `heapless` only under
-`cfg(not(feature = "alloc"))`, and `gix` enables `alloc` through `std`, so none of
-that code is compiled into Waylode. The crate is still linked because Cargo does
-not evaluate feature cfgs in target-dependency tables.
+reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` 0.10 under
+`gix-hash` 0.28) were first checked for reachability: `faster-hex` used `heapless`
+only under `cfg(not(feature = "alloc"))`, and `gix` enables `alloc` through `std`,
+so none of that code was compiled into Waylode. The crate was still in the lockfile
+because Cargo does not evaluate feature cfgs in target-dependency tables, so
+Scorecard's OSV check kept reporting it. `gix` 0.91 moves `gix-hash` to `faster-hex`
+2.x, which depends on the patched `heapless` 0.9.4, and both `src-tauri/Cargo.lock`
+and `crates/waylode-worktree/Cargo.lock` now carry that line; `scripts/advisory-lockfile-contract.test.ts`
+fails if either returns to `heapless` 0.8. The same change moves `crates/waylode-worktree`
+`rustix` to 1.1.6 (RUSTSEC-2026-0486). `chrono` (RUSTSEC-2026-0543, unmaintained)
+has no replacement release and stays.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no
