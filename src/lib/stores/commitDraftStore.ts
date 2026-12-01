@@ -20,7 +20,8 @@ import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 export const STORAGE_KEY_COMMIT_DRAFTS = "gitpulse.commit-drafts.v1";
 const MAX_PERSISTED_DRAFTS = 64;
 const MAX_PERSISTED_BYTES = 64 * 1024;
-const DEFAULT_FLUSH_DELAY_MS = 400;
+/** The deferred draft write's delay; exported so a harness can wait out the longest real save. */
+export const DEFAULT_FLUSH_DELAY_MS = 400;
 
 export interface CommitDraftStorage {
   getItem(key: string): string | null;
