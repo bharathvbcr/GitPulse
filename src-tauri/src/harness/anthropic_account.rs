@@ -226,14 +226,21 @@ fn selector_args(home: &Path) -> [OsString; 2] {
 }
 
 /// Turns `command` (a fresh `Command::new(program)`) into
-/// `anthropic-account exec --no-fallback --repo <home> -- <binary>`.
+/// `anthropic-account exec --no-fallback --credential-fd --repo <home> -- <binary>`.
+///
+/// `--credential-fd` (which requires `--no-fallback`): the launcher passes the
+/// key to `<binary>` on an inherited pipe named by `MANVI_CREDENTIAL_FD` and
+/// never sets `ANTHROPIC_API_KEY` in its environment, which other local
+/// processes can read. Only a Manvi that reports `accepts_credential_fd` may be
+/// launched this way, and the sidecar refuses any other (see
+/// `claude_credential_with`).
 ///
 /// `--no-fallback`: the child gets exactly one organisation's key and its
 /// workspace, not a second organisation's key for when the first runs out of
 /// credit. That keeps the one-credential promise the sidecar makes.
 pub(crate) fn exec_prefix(command: &mut Command, home: &Path, binary: &str) {
     command
-        .args(["exec", "--no-fallback"])
+        .args(["exec", "--no-fallback", "--credential-fd"])
         .args(selector_args(home))
         .arg("--")
         .arg(binary)
@@ -379,6 +386,7 @@ mod tests {
             [
                 "exec",
                 "--no-fallback",
+                "--credential-fd",
                 "--repo",
                 "/Users/u",
                 "--",

@@ -1571,14 +1571,16 @@ pub(crate) enum ModelSelection {
 /// How a Claude-selected `manvi serve` gets its one credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClaudeCredential {
-    /// The key saved in GitPulse's own Keychain entry, set as
-    /// [`CLAUDE_KEY_ENV`]. Used only when the machine has no
-    /// `~/.anthropic-accounts` registry.
+    /// The key saved in GitPulse's own Keychain entry. Handed to Manvi over a
+    /// pipe descriptor ([`attach_claude_key`]), never through its
+    /// environment. Used only when the machine has no `~/.anthropic-accounts`
+    /// registry.
     Key(String),
     /// The registry's chosen account. `manvi` is launched through
-    /// `anthropic-account exec`, which reads that account's key and sets it
-    /// with the workspace id of the same organisation, then execs `manvi`.
-    /// GitPulse never sees the key.
+    /// `anthropic-account exec --credential-fd`, which reads that account's key
+    /// and hands it to `manvi` on an inherited pipe (the workspace id of the
+    /// same organisation stays in the environment, it is not secret), then
+    /// execs `manvi`. GitPulse never sees the key.
     Account { program: PathBuf, home: PathBuf },
 }
 
@@ -1588,6 +1590,67 @@ pub(crate) enum ClaudeCredential {
 fn withholds_claude_key(withholds: Option<bool>, withheld: Option<&[String]>) -> bool {
     withholds == Some(true)
         && withheld.is_some_and(|names| names.iter().any(|name| name == CLAUDE_KEY_ENV))
+}
+
+/// Whether a `manvi version --json` answer says this Manvi reads its provider
+/// credential from the descriptor named by `MANVI_CREDENTIAL_FD` ("credential fd
+/// v1"). Absent is not a promise: an older Manvi reads only its environment.
+fn accepts_credential_fd(version: &Value) -> bool {
+    version
+        .get("accepts_credential_fd")
+        .and_then(Value::as_u64)
+        .is_some_and(|protocol| protocol >= 1)
+}
+
+/// The variable naming the descriptor Manvi reads its credentials from.
+const CREDENTIAL_FD_ENV: &str = "MANVI_CREDENTIAL_FD";
+/// The descriptor number the pipe has in Manvi (the first after stdio).
+#[cfg(unix)]
+const CREDENTIAL_FD: std::os::fd::RawFd = 3;
+
+/// Gives `command` the saved Claude key without putting it in its environment.
+///
+/// The key travels as one JSON object on a pipe that is already written and
+/// closed, inherited by the child as descriptor 3 and named by the
+/// non-secret `MANVI_CREDENTIAL_FD`. The environment of a process is readable
+/// by other processes of the same user, and by a sandboxed lane on macOS through
+/// `sysctl KERN_PROCARGS2`; a descriptor is not. Only `ClaudeCredential::Key`
+/// travels this way: a registry account is launched through `anthropic-account
+/// exec` and carries no key from here. The command owns the parent's copy of the
+/// read end, so dropping it after `spawn` closes it.
+#[cfg(unix)]
+fn attach_claude_key(
+    command: &mut Command,
+    claude: Option<&ClaudeCredential>,
+) -> Result<(), HarnessError> {
+    let Some(ClaudeCredential::Key(key)) = claude else {
+        return Ok(());
+    };
+    let payload = serde_json::to_vec(&serde_json::json!({ CLAUDE_KEY_ENV: key }))
+        .map_err(|e| HarnessError::Unavailable(format!("could not encode the Claude key: {e}")))?;
+    let read = crate::procguard::pipe_holding(&payload).map_err(|e| {
+        HarnessError::Unavailable(format!("could not hand Manvi your Claude key: {e}"))
+    })?;
+    crate::procguard::inherit_fd_at(command, read, CREDENTIAL_FD);
+    command.env(CREDENTIAL_FD_ENV, CREDENTIAL_FD.to_string());
+    Ok(())
+}
+
+/// There is no descriptor to inherit that a Windows child reads the same way, so
+/// the saved key is refused rather than put in the environment.
+#[cfg(not(unix))]
+fn attach_claude_key(
+    _command: &mut Command,
+    claude: Option<&ClaudeCredential>,
+) -> Result<(), HarnessError> {
+    match claude {
+        Some(ClaudeCredential::Key(_)) => Err(HarnessError::Unavailable(
+            "Waylode cannot hand Manvi your saved Claude key on this platform without \
+             putting it in Manvi's environment, which other local processes can read"
+                .into(),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A one-shot `manvi <args>` the host asks a question with: the environment
@@ -1666,6 +1729,16 @@ fn claude_credential_with(
             "`{binary}` does not promise to keep {CLAUDE_KEY_ENV} from the programs it starts, \
              so GitPulse will not give it your Claude API key. Update Manvi."
         )));
+    }
+    // Both routes hand the key over a descriptor (the saved key from here, a
+    // registry account through `anthropic-account exec --credential-fd`), so
+    // only a Manvi that reads one may have either; no key is read until then.
+    if !accepts_credential_fd(&version) {
+        return Err(HarnessError::Unavailable(
+            "Update Manvi: this version can only receive your Claude key through its \
+             environment, which other local processes can read"
+                .into(),
+        ));
     }
     match detect() {
         super::anthropic_account::Detection::Found { program, home, .. } => {
@@ -1767,6 +1840,9 @@ fn sidecar_ambient_env(
             || upper.starts_with("LC_")
             || upper.starts_with("XDG_")
             || (upper.starts_with("MANVI_")
+                // Only this app names the descriptor; an inherited one would
+                // point Manvi at whatever that number happens to be here.
+                && upper != CREDENTIAL_FD_ENV
                 && !SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)))
     })
     .collect()
@@ -1838,17 +1914,15 @@ fn sidecar_command(
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
         }
         Some(ModelSelection::Claude { model }) => {
+            // No credential is set here: a saved key is attached after, over a
+            // descriptor ([`attach_claude_key`]), and a registry account's key
+            // is set by `anthropic-account exec`. Without one Manvi answers
+            // "no credential for anthropic", the honest failure.
             command
                 .env("MANVI_LLM_PROVIDER_DEFAULT", "anthropic")
                 .env("MANVI_MODEL", model)
                 .env_remove("MANVI_LLM_LOCAL_BASE_URL")
                 .env_remove("MANVI_LLM_LOCAL_MODEL");
-            // Without it Manvi answers "no credential for anthropic", which is
-            // the honest failure; the caller never gets here without one. A
-            // registry account's key is set by `anthropic-account exec`.
-            if let Some(ClaudeCredential::Key(key)) = claude {
-                command.env(CLAUDE_KEY_ENV, key);
-            }
         }
         None => {
             command
@@ -1899,13 +1973,20 @@ fn spawn_with_profile(
     let dir = scratch_dir()?;
     let scratch = ScratchDir::new(dir.clone());
     let mut command = sidecar_command(&binary, &dir, selection, claude.as_ref());
+    if let Err(e) = attach_claude_key(&mut command, claude.as_ref()) {
+        scratch.remove();
+        return Err(e);
+    }
     if let Some(profile) = profile {
         let store = crate::tool_install::components::verified_store_binary();
         attach_workbench(&mut command, &dir, profile, store.as_deref());
     }
     // Its own process group, and registered, so this long-lived child dies
     // with us rather than outliving the app that started it.
-    let (mut child, guard) = match crate::procguard::spawn(&mut command, "manvi serve") {
+    let started = crate::procguard::spawn(&mut command, "manvi serve");
+    // The parent's copy of the key's pipe closes here, the child having its own.
+    drop(command);
+    let (mut child, guard) = match started {
         Ok(started) => started,
         Err(e) => {
             // Nothing was started, so nothing can be using the directory.
@@ -2227,6 +2308,8 @@ fn spawn_hosted(
                 let store = crate::tool_install::components::verified_store_binary();
                 let mut command =
                     sidecar_command(&binary, &plan.paths.dir, selection, claude.as_ref());
+                attach_claude_key(&mut command, claude.as_ref())
+                    .map_err(|e| HostedFailure::Fallback(e.message()))?;
                 attach_workbench(&mut command, &plan.paths.dir, profile, store.as_deref());
                 command
                     .arg("--listen")
@@ -4478,6 +4561,9 @@ done
             ("SSH_AUTH_SOCK", "/s"),
             ("HTTPS_PROXY", "http://p"),
             ("MANVI_LOG", "debug"),
+            // Only the app names the credential descriptor; an inherited one
+            // would point Manvi at whatever that number is here.
+            ("MANVI_CREDENTIAL_FD", "9"),
             ("MANVI_LLM_ANTHROPIC_API_KEY", "k"),
             ("GITHUB_TOKEN", "t"),
             ("AWS_SECRET_ACCESS_KEY", "a"),
@@ -4598,16 +4684,34 @@ done
             Some("anthropic".into())
         );
         assert_eq!(value("MANVI_MODEL"), Some("claude-sonnet-5-5".into()));
-        assert_eq!(value(CLAUDE_KEY_ENV), Some("sk-ant-api03-fixture".into()));
         assert_eq!(value("MANVI_LLM_LOCAL_BASE_URL"), None);
-        // The workspace and bearer forms are never handed over: the env is an
-        // allowlist, and this key is the one credential added to it.
-        for name in envs.keys() {
+        // The key is not in the environment at all: it travels on a pipe
+        // descriptor attached after, named by a variable that holds no secret.
+        assert_eq!(value(CLAUDE_KEY_ENV), None);
+        let mut command = command;
+        attach_claude_key(&mut command, Some(&key)).unwrap();
+        let envs: std::collections::HashMap<String, Option<String>> = command
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            envs.get(CREDENTIAL_FD_ENV).cloned().flatten(),
+            Some("3".into())
+        );
+        for (name, value) in &envs {
             let upper = name.to_ascii_uppercase();
             assert!(
-                upper == CLAUDE_KEY_ENV
-                    || !(upper.starts_with("ANTHROPIC_") || upper.ends_with("_KEY")),
+                !(upper.starts_with("ANTHROPIC_") || upper.ends_with("_KEY")),
                 "unexpected credential-shaped variable {name}"
+            );
+            assert!(
+                !value.as_deref().unwrap_or_default().contains("sk-ant"),
+                "the key is in the environment under {name}"
             );
         }
     }
@@ -4640,10 +4744,11 @@ done
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
-            &args[..8],
+            &args[..9],
             [
                 "exec",
                 "--no-fallback",
+                "--credential-fd",
                 "--repo",
                 "/Users/someone",
                 "--",
@@ -4740,16 +4845,21 @@ done
         }
     }
 
-    /// A `manvi` that makes the promise `claude_credential_with` checks first.
+    /// A `manvi` that makes the promises `claude_credential_with` checks: it
+    /// withholds the key from its children and reads one from a descriptor.
     #[cfg(unix)]
     fn promising_manvi(dir: &std::path::Path) -> String {
+        manvi_version_script(
+            dir,
+            r#"{"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":1}"#,
+        )
+    }
+
+    #[cfg(unix)]
+    fn manvi_version_script(dir: &std::path::Path, json: &str) -> String {
         use std::os::unix::fs::PermissionsExt;
         let binary = dir.join("manvi");
-        std::fs::write(
-            &binary,
-            "#!/bin/sh\necho '{\"withholds_provider_credentials\":true,\"withheld_provider_env\":[\"ANTHROPIC_API_KEY\"]}'\n",
-        )
-        .unwrap();
+        std::fs::write(&binary, format!("#!/bin/sh\necho '{json}'\n")).unwrap();
         std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         binary.to_str().unwrap().to_string()
     }
@@ -4845,6 +4955,213 @@ done
             "{:?}",
             credential.err().map(|e| e.message().to_string())
         );
+    }
+
+    /// A Manvi that withholds the key from its children but cannot read one from
+    /// a descriptor would have to be given it through its environment, which other
+    /// local processes can read: the saved key is refused, and the Keychain is
+    /// not asked.
+    #[cfg(unix)]
+    #[test]
+    fn saved_key_is_refused_to_a_manvi_that_cannot_read_a_credential_descriptor() {
+        use crate::harness::anthropic_account::Detection;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        // A registry account is launched with `--credential-fd` too, so an old
+        // Manvi is refused that route as well, before any launcher runs.
+        {
+            let home = dir.path().join("home");
+            let bin = home.join(".local/bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(home.join(".anthropic-accounts"), "main wrkspc_01\n").unwrap();
+            let launcher = bin.join("anthropic-account");
+            std::fs::write(&launcher, "#!/bin/sh\nprintf '{\"account\":\"main\",\"source\":\"default\",\"workspace\":\"wrkspc_01\"}'\n").unwrap();
+            std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let old = manvi_version_script(
+                dir.path(),
+                r#"{"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"]}"#,
+            );
+            let error = claude_credential_with(
+                &old,
+                || {
+                    crate::harness::anthropic_account::detect_with(
+                        Some(&home),
+                        Some(bin.as_os_str()),
+                    )
+                },
+                || -> Result<crate::harness::claude_key::Keychain, String> {
+                    panic!("the Keychain must not be built when a registry answers")
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.message().contains("Update Manvi"),
+                "{}",
+                error.message()
+            );
+        }
+        for (name, json) in [
+            (
+                "absent",
+                r#"{"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"]}"#,
+            ),
+            (
+                "zero",
+                r#"{"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":0}"#,
+            ),
+            (
+                "wrong type",
+                r#"{"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":true}"#,
+            ),
+        ] {
+            let binary = manvi_version_script(dir.path(), json);
+            let mem = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
+            mem.put(
+                crate::harness::claude_key::SERVICE,
+                crate::harness::claude_key::ACCOUNT,
+                "sk-ant-api03-Test_key-0123456789abcdef",
+            );
+            let program = dir.path().join("security");
+            let error = claude_credential_with(
+                &binary,
+                || Detection::Absent,
+                || {
+                    crate::harness::claude_key::Keychain::system_with(
+                        true,
+                        program.clone(),
+                        mem.clone(),
+                    )
+                },
+            )
+            .unwrap_err();
+            assert!(
+                error.message().contains("Update Manvi: this version can only receive your Claude key through its environment"),
+                "{name}: {}",
+                error.message()
+            );
+            assert!(
+                mem.ops().is_empty(),
+                "{name}: the item store was asked: {:?}",
+                mem.ops()
+            );
+        }
+    }
+
+    /// Waits for `child` for at most `secs`, killing only that child on timeout.
+    #[cfg(unix)]
+    fn wait_bounded(child: &mut Child, secs: u64) -> std::process::ExitStatus {
+        let mut status = None;
+        crate::test_support::wait_until(Duration::from_secs(secs), || {
+            status = child.try_wait().unwrap();
+            status.is_some()
+        });
+        match status {
+            Some(status) => status,
+            None => {
+                let _ = child.kill();
+                panic!("the child did not finish within {secs}s (a leaked write end holds the pipe open)");
+            }
+        }
+    }
+
+    /// The saved key reaches a Manvi that accepts it on the descriptor named by
+    /// `MANVI_CREDENTIAL_FD`, as one JSON object read to end-of-file, and is in
+    /// no variable of its environment. An unrelated child started at the same
+    /// time, from another thread, inherits no descriptor 3.
+    #[cfg(unix)]
+    #[test]
+    fn saved_key_reaches_manvi_on_a_descriptor_and_not_in_its_environment() {
+        use crate::procguard::LockedSpawn;
+        use std::os::unix::fs::PermissionsExt;
+        const KEY: &str = "sk-ant-api03-fd-fixture-0123456789";
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let binary = dir.path().join("manvi");
+        std::fs::write(
+            &binary,
+            format!(
+                "#!/bin/sh\n/usr/bin/env > '{out}/env'\n/bin/cat <&\"$MANVI_CREDENTIAL_FD\" > '{out}/payload'\nexit 0\n",
+                out = out.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let selection = ModelSelection::Claude {
+            model: "claude-sonnet-5-5".into(),
+        };
+        let credential = ClaudeCredential::Key(KEY.into());
+
+        // Another thread starts plain children for the whole of the run; none
+        // may ever see descriptor 3 open.
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut leaks = Vec::new();
+                let mut started = 0usize;
+                while !stop.load(Ordering::Acquire) && started < 400 {
+                    let mut plain = Command::new("/bin/sh");
+                    plain.args(["-c", "{ : <&3; } 2>/dev/null && echo open || echo closed"]);
+                    let output = plain.output_locked().unwrap();
+                    started += 1;
+                    if String::from_utf8_lossy(&output.stdout).trim() != "closed" {
+                        leaks.push(started);
+                    }
+                }
+                (started, leaks)
+            })
+        };
+        for round in 0..12 {
+            let mut command = sidecar_command(
+                binary.to_str().unwrap(),
+                dir.path(),
+                Some(&selection),
+                Some(&credential),
+            );
+            attach_claude_key(&mut command, Some(&credential)).unwrap();
+            let started = crate::procguard::spawn(&mut command, "fake manvi");
+            drop(command);
+            let (mut child, _guard) = started.unwrap();
+            let status = wait_bounded(&mut child, 20);
+            assert!(status.success(), "round {round}: {status}");
+            let payload = std::fs::read_to_string(out.join("payload")).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&payload).unwrap(),
+                serde_json::json!({ "ANTHROPIC_API_KEY": KEY }),
+                "round {round}"
+            );
+            let env = std::fs::read_to_string(out.join("env")).unwrap();
+            assert!(
+                env.lines().any(|line| line == "MANVI_CREDENTIAL_FD=3"),
+                "round {round}: {env}"
+            );
+            assert!(
+                !env.lines()
+                    .any(|line| line.starts_with("ANTHROPIC_API_KEY")),
+                "round {round}: the key is in the environment"
+            );
+            assert!(
+                !env.contains(KEY),
+                "round {round}: the key is in the environment"
+            );
+        }
+        stop.store(true, Ordering::Release);
+        let (started, leaks) = watcher.join().unwrap();
+        assert!(started > 0, "the concurrent children never ran");
+        assert!(
+            leaks.is_empty(),
+            "descriptor 3 leaked into {leaks:?} of {started} unrelated children"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_larger_than_a_pipe_holds_is_refused_before_anything_is_written() {
+        let big = vec![b'x'; crate::procguard::PIPED_SECRET_MAX + 1];
+        assert!(crate::procguard::pipe_holding(&big).is_err());
+        let exact = vec![b'x'; crate::procguard::PIPED_SECRET_MAX];
+        assert!(crate::procguard::pipe_holding(&exact).is_ok());
     }
 
     #[cfg(unix)]

@@ -1834,7 +1834,7 @@ esac
             &manvi,
             &format!(
                 r#"#!/bin/sh
-promise='"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"]'
+promise='"withholds_provider_credentials":true,"withheld_provider_env":["ANTHROPIC_API_KEY"],"accepts_credential_fd":1'
 if [ "$1" = version ]; then printf '{{%s}}\n' "$promise"; exit 0; fi
 echo spawn >> '{spawns}'
 while IFS= read -r line; do

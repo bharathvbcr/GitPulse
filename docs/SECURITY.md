@@ -473,12 +473,17 @@ flowchart TD
   and the selected run settings. The local-completion transport restriction does
   not establish containment for an explicitly launched agent.
 - When `~/.anthropic-accounts` is present (Manvi's `anthropic-account` registry),
-  Waylode launches `manvi serve` via `anthropic-account exec --no-fallback --repo $HOME -- manvi`
-  (`src-tauri/src/harness/anthropic_account.rs`). Waylode never reads or stores
+  Waylode launches `manvi serve` via `anthropic-account exec --no-fallback --credential-fd --repo $HOME -- manvi`
+  (`src-tauri/src/harness/anthropic_account.rs`), which passes the key on an
+  inherited pipe descriptor named by `MANVI_CREDENTIAL_FD` and never sets
+  `ANTHROPIC_API_KEY` in Manvi's environment. Waylode never reads or stores
   that Anthropic API key; if the registry exists but cannot be read, Waylode
   fails closed rather than falling back to a saved in-app key that may belong to
   another organisation. Manvi's promise to withhold `ANTHROPIC_API_KEY` from its
-  child processes is verified before spawn and at the handshake.
+  child processes and its `accepts_credential_fd` (credential fd v1) in
+  `manvi version --json` are verified before spawn, and the withholding
+  promise again at the handshake; a Manvi without `accepts_credential_fd` gets
+  neither route ("Update Manvi").
 
 ### Terminal & Process Isolation
 - The embedded interactive terminal (`src-tauri/src/terminal/`) runs user shell processes directly via `portable-pty`.
@@ -833,9 +838,22 @@ flowchart TD
   Seatbelt-wrapped Contained lanes (grok and raw shells on macOS) also cannot
   reach the Keychain daemon, because their profile denies it (see *Terminal &
   Process Isolation*).
-  Residuals: while a Claude-selected `manvi serve` runs it holds the key as
-  `ANTHROPIC_API_KEY` in its environment, which other processes of the same
-  user can read; Waylode starts it only after Manvi promises (`manvi version
+  The key does not travel in Manvi's environment. Waylode writes one JSON
+  object (`{"ANTHROPIC_API_KEY": ...}`, at most 16 KiB) into a pipe, closes the
+  write end, and gives `manvi serve` the read end as descriptor 3, named by the
+  non-secret `MANVI_CREDENTIAL_FD` (credential fd v1, `harness/sidecar.rs`
+  `attach_claude_key`, `procguard::pipe_holding` / `inherit_fd_at`). Both ends
+  are close-on-exec, made so under the inheritance lock every spawn takes, so no
+  other child Waylode starts inherits it; the parent's copy is closed once the
+  spawn returns. A Manvi that does not report `accepts_credential_fd` is
+  refused the key, and on Windows the saved key is refused outright. Reason: on
+  macOS a Contained lane can read other same-user processes' environment
+  through `sysctl KERN_PROCARGS2` (verified 2026-12-01; Seatbelt
+  `sysctl-read` / `process-info` denies do not stop it), so a key in the
+  environment of `manvi serve` was readable from inside a lane. Linux bwrap
+  lanes have their own PID namespace.
+  Residuals: while a Claude-selected `manvi serve` runs it holds the key in
+  memory; Waylode starts it only after Manvi promises (`manvi version
   --json`) to withhold that variable from the programs it starts, but the
   promise is Manvi's, not enforced here. Ad-hoc development builds (`tauri
   dev`, a cargo-installed binary) are signed differently on every rebuild, so
