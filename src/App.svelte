@@ -103,6 +103,7 @@
   import Splash from "./lib/components/Splash.svelte";
   import Skeleton from "./lib/components/Skeleton.svelte";
   import { clearWakeSkeletonHint, idleStage } from "./lib/runtime/idleShedder";
+  import { createAdaptiveTimer } from "./lib/runtime/adaptiveTimer";
   import {
     startIdleShedder,
     stopIdleShedder,
@@ -178,6 +179,7 @@
   import {
     REPOSITORY_URL,
     checkForAppUpdate,
+    createRecheckGate,
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
@@ -1364,10 +1366,18 @@
       }),
     );
 
-    const updateCheckTimer = setInterval(() => {
-      if (!listeners.disposed) runBackgroundUpdateCheck();
-    }, 60 * 60 * 1000);
-    track(() => clearInterval(updateCheckTimer));
+    // The adaptive timer stops while the window is in the background (hidden or
+    // merely unfocused, see isBackgroundDocument) and ticks once on return, but its cadence is capped at CADENCE_CEILING_MS, so an hourly
+    // period is kept here: a tick runs the check only once an hour has passed
+    // since the last one (a failed check does not burn the 24 h throttle, so
+    // without this an offline machine would retry every tick).
+    const updateRecheckDue = createRecheckGate(Date.now);
+    track(
+      createAdaptiveTimer(() => {
+        if (listeners.disposed || !updateRecheckDue()) return;
+        runBackgroundUpdateCheck();
+      }, 60_000),
+    );
 
     return () => {
       listeners.dispose();

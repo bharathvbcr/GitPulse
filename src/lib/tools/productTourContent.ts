@@ -150,7 +150,7 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
     id: "devmap",
     name: "DevCouncil (DevMap + Analysis)",
     badge: "Optional CLI",
-    summary: "Structural code map (devmap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
+    summary: "Structural code map (DevMap) for Code → Map plus dcstore, dcverify, and dcgrep for Manvi.",
   },
   {
     id: "manvi",
