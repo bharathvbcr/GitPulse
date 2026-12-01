@@ -168,6 +168,7 @@
       lanes = [];
       peers = [];
       peersHidden = undefined;
+      showHiddenPeers = false;
       handoffs = [];
       selectedKeys = new Set();
       error = "";
@@ -231,6 +232,8 @@
   );
   /** What the backend's default listing left out (exited, dormant, resumable idle over a day). */
   let peersHidden = $state<HiddenPeerCounts | undefined>(untrack(() => initialPeersHidden));
+  /** The person asked for every peer, hidden ones included (claim transfer from an exited peer). */
+  let showHiddenPeers = $state(false);
   /** Live peers lead; resumable, dormant and exited sessions are counted, not chipped. */
   const peerGroups = $derived(partitionPeersByLiveness(peers));
   const hiddenPeers = $derived(hiddenPeerTotal(peersHidden));
@@ -310,8 +313,13 @@
       if (res?.lanes) {
         lanes = res.lanes;
       }
-      peers = res?.peers ?? [];
-      peersHidden = res?.peers_hidden;
+      if (showHiddenPeers) {
+        // The inbox read carries the default listing; keep the full one the person asked for.
+        void refreshPeersPanel();
+      } else {
+        peers = res?.peers ?? [];
+        peersHidden = res?.peers_hidden;
+      }
       handoffs = res?.handoffs ?? [];
     } catch (err: unknown) {
       if (epoch !== refreshEpoch || requestedRepo !== repoPath) {
@@ -997,14 +1005,22 @@
 
   async function refreshPeersPanel() {
     if (!repoPath) return;
+    const targetRepo = repoPath;
     try {
-      const snap = await fetchAgentPeers(repoPath);
+      const snap = await fetchAgentPeers(targetRepo, { includeHidden: showHiddenPeers });
+      if (targetRepo !== repoPath) return;
       peers = snap.peers;
       peersHidden = snap.peers_hidden;
       handoffs = snap.handoffs;
     } catch (err: unknown) {
       error = failure("load", "live peers", err);
     }
+  }
+
+  /** Lists every peer, or goes back to the default listing, and re-reads. */
+  function setShowHiddenPeers(next: boolean) {
+    showHiddenPeers = next;
+    void refreshPeersPanel();
   }
 
   async function handleOfferHandoff() {
@@ -1297,10 +1313,20 @@
               </ul>
             </details>
           {/if}
-          {#if hiddenPeers > 0 && peersHidden}
-            <p class="text-micro text-textMuted" data-testid="peers-hidden-note">
+          {#if showHiddenPeers}
+            <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
+              Listing every peer, including exited, dormant and day-old sessions.
+              <button type="button" class="gp-btn" data-size="sm" data-testid="peers-hide-hidden-btn" onclick={() => setShowHiddenPeers(false)}>
+                Hide them
+              </button>
+            </p>
+          {:else if hiddenPeers > 0 && peersHidden}
+            <p class="text-micro text-textMuted flex items-center gap-1.5 flex-wrap" data-testid="peers-hidden-note">
               {hiddenPeers} older session(s) not listed: {peersHidden.exited} exited, {peersHidden.dormant} dormant IDE,
               {peersHidden.stale_resumable} resumable but idle over a day.
+              <button type="button" class="gp-btn" data-size="sm" data-testid="peers-show-hidden-btn" onclick={() => setShowHiddenPeers(true)}>
+                Show them
+              </button>
             </p>
           {/if}
 

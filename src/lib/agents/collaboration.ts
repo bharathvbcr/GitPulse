@@ -932,8 +932,18 @@ export async function answerInboxAsk(params: {
   });
 }
 
-export async function fetchAgentPeers(repoPath: string): Promise<AgentPeersSnapshot> {
-  return invoke<AgentPeersSnapshot>("cmd_agent_peers", { repoPath });
+/**
+ * Reads the peer listing. By default it is the backend's default listing (exited, dormant and
+ * day-old resumable sessions are counted in `peers_hidden`); `includeHidden` lists every peer.
+ */
+export async function fetchAgentPeers(
+  repoPath: string,
+  opts: { includeHidden?: boolean } = {}
+): Promise<AgentPeersSnapshot> {
+  return invoke<AgentPeersSnapshot>("cmd_agent_peers", {
+    repoPath,
+    includeHidden: opts.includeHidden === true,
+  });
 }
 
 export async function handoffWork(params: {

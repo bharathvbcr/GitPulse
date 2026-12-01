@@ -1096,7 +1096,7 @@ pub async fn cmd_inbox_read(
             threads.truncate(cap);
         }
         let lanes = crate::engine::agent_bus::list_lanes(&repo_path)?;
-        let (peers, peers_hidden) = default_listed_peers(&repo_path)?;
+        let (peers, peers_hidden) = listed_peers(&repo_path, false)?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(InboxSnapshot {
             ok: true,
@@ -1261,9 +1261,12 @@ pub async fn cmd_inbox_answer(
     .await
 }
 
-/// The reconciled peers the app lists by default, and what that listing left out.
-fn default_listed_peers(
+/// The reconciled peers the app lists, and what that listing left out. By default that is the
+/// MCP default listing; `include_hidden` lists every peer (as `include_exited` does there), with
+/// nothing counted as hidden, so a person can still find an exited peer that holds claims.
+fn listed_peers(
     repo_path: &str,
+    include_hidden: bool,
 ) -> Result<
     (
         Vec<crate::engine::agent_bus::ReconciledPeer>,
@@ -1272,6 +1275,9 @@ fn default_listed_peers(
     CommandError,
 > {
     let mut peers = crate::engine::agent_bus::list_reconciled_peers(repo_path)?;
+    if include_hidden {
+        return Ok((peers, crate::mcp::a2a::HiddenPeerCounts::default()));
+    }
     let hidden = crate::mcp::a2a::retain_default_visible_peers(
         &mut peers,
         crate::engine::agent_bus::now_epoch_ms(),
@@ -1279,12 +1285,15 @@ fn default_listed_peers(
     Ok((peers, hidden))
 }
 
-/// Lists live reconciled peers (`peers.json` + OS/lock/transcript truth) and
-/// durable structured work handoffs (`handoffs.json`).
+/// Lists reconciled peers (`peers.json` + OS/lock/transcript truth) by the default listing,
+/// or every peer with `include_hidden`, and durable structured work handoffs (`handoffs.json`).
 #[tauri::command(async)]
-pub async fn cmd_agent_peers(repo_path: String) -> Result<AgentPeersSnapshot, IpcError> {
+pub async fn cmd_agent_peers(
+    repo_path: String,
+    include_hidden: Option<bool>,
+) -> Result<AgentPeersSnapshot, IpcError> {
     off_thread(move || {
-        let (peers, peers_hidden) = default_listed_peers(&repo_path)?;
+        let (peers, peers_hidden) = listed_peers(&repo_path, include_hidden.unwrap_or(false))?;
         let handoffs = crate::engine::agent_bus::list_work_handoffs(&repo_path, None, None)?;
         Ok(AgentPeersSnapshot {
             ok: true,
@@ -1495,7 +1504,7 @@ mod tests {
             .expect("the stored exited record is reconciled");
         assert_eq!(gone.liveness, "exited", "{all:?}");
 
-        let (listed, hidden) = default_listed_peers(anchor).unwrap();
+        let (listed, hidden) = listed_peers(anchor, false).unwrap();
         assert_eq!(hidden.exited, 1, "{hidden:?}");
         assert!(
             !listed.iter().any(|p| p.record.peer_id == "claude:gone"),
@@ -1510,6 +1519,15 @@ mod tests {
             all.len(),
             "every reconciled peer is either listed or counted"
         );
+
+        // Asked for everything, the exited peer is listed and nothing is counted as hidden.
+        let (everything, none_hidden) = listed_peers(anchor, true).unwrap();
+        assert_eq!(none_hidden.total(), 0);
+        assert!(
+            everything.iter().any(|p| p.record.peer_id == "claude:gone"),
+            "{everything:?}"
+        );
+        assert_eq!(everything.len(), all.len());
     }
 
     #[test]

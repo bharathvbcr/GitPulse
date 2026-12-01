@@ -169,7 +169,8 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   registry held (239 on a busy repository, 26 of them live). The app's inbox
   and peers reads now apply the same default listing as `waylode_agent_peers`
   (exited, dormant and resumable-but-idle-over-a-day sessions are left out and
-  counted), the strip chips only live peers with a "N not live" count that opens
+  counted; **Show them** in the Peers panel lists every peer, so an exited one
+  that still holds claims can be named), the strip chips only live peers with a "N not live" count that opens
   the panel, and the panel lists live peers first, then the rest. Thread
   selection, "Select visible" (now a select-all box that shows a partial
   selection), checklist steps and "Transfer claims with handoff" are checkboxes
