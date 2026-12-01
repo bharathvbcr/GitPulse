@@ -198,7 +198,15 @@ pub fn parse_sudo_list_output(stdout: &str) -> bool {
 
 /// Probes `/usr/bin/sudo -n -l` with a strict 3 s timeout (never prompts).
 pub fn probe_sudoers_status() -> SudoersProbe {
-    probe_sudoers_status_with(&run_sudo_list_live)
+    #[cfg(target_os = "macos")]
+    {
+        probe_sudoers_status_with(&run_sudo_list_live)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // The sudoers rule is a macOS setup step; elsewhere nothing is run.
+        probe_sudoers_status_with(&|| Err("the sudoers probe runs on macOS only".to_string()))
+    }
 }
 
 pub fn probe_sudoers_status_with(runner: &dyn Fn() -> Result<String, String>) -> SudoersProbe {
