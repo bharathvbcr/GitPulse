@@ -123,6 +123,36 @@ fn kat_canonical_json_and_input_sha256_are_deterministic_and_key_order_independe
     assert_ne!(hash_a, diff_cwd);
 }
 
+/// Found by the `canonical` fuzz target: `serde_json` without `float_roundtrip` parses
+/// `2e-60` one ulp high, so the canonical bytes (and the `input_sha256` a user signs)
+/// read `2.0000000000000002e-60`: a different number than the literal that was
+/// validated. A float the validator accepts must come back out as the same token.
+#[test]
+fn kat_canonical_float_is_exactly_the_validated_literal() {
+    for token in [
+        "2e-60",
+        "1e-7",
+        "0.5",
+        "-1.5e-300",
+        "1.7976931348623157e308",
+    ] {
+        let doc = format!("[{token}]");
+        let got = canonical_json_from_str(&doc);
+        // A token the validator refuses is refused, never rewritten.
+        if let Ok(bytes) = got {
+            assert_eq!(
+                String::from_utf8(bytes).unwrap(),
+                doc,
+                "canonical bytes must carry the accepted literal unchanged"
+            );
+        }
+    }
+    assert_eq!(
+        canonical_json_from_str("2e-60").expect("2e-60 is a canonical float"),
+        b"2e-60"
+    );
+}
+
 #[test]
 fn kat_canonical_rejects_non_canonical_numbers_fail_closed() {
     // Integers outside u64/i64 range fail closed with NonCanonicalNumber (approve at desk only).

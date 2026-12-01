@@ -209,6 +209,7 @@ While iterating you will usually want the narrower commands instead:
 | `bun run coverage` | Vitest with V8 coverage into `coverage/` | ~1 min |
 | `cargo test --manifest-path src-tauri/Cargo.toml` | Rust unit + integration suites (850+ tests) | ~1 min |
 | `cargo test --manifest-path src-tauri/Cargo.toml updates::` | One Rust module | seconds |
+| `cd src-tauri/crates/waylode-protocol && cargo +nightly fuzz run <target> -- -max_total_time=60` | One cargo-fuzz target of the protocol crate (nightly + `cargo install cargo-fuzz --locked`; targets listed in `docs/SECURITY.md`, Fuzzing) | 1 min |
 | `cargo test --manifest-path src-tauri/Cargo.toml --test ipc_bridge_integration` | Commands driven through the real IPC bridge on Tauri's MockRuntime | seconds |
 | `bun run check:coverage` | Validate both LCOV reports and enforce floors (needs a prior `bun run coverage` and `cargo llvm-cov` run) | seconds |
 
