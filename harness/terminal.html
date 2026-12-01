@@ -14,6 +14,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       import "../src/app.css";
 
       const params = new URLSearchParams(location.search);
+      // `?only=winzoom` hosts the whole page in a frame whose size the page can change: a frame's
+      // viewport is a real window size (innerWidth, innerHeight and a native `resize` event), which
+      // the page cannot give itself. This top page only holds the frame; the framed copy of the
+      // page (`frame=1`) runs the check and posts the verdict.
+      if (params.get("only") === "winzoom" && !params.has("frame")) {
+        document.body.replaceChildren();
+        const frameEl = document.createElement("iframe");
+        frameEl.id = "winzoom-frame";
+        frameEl.style.cssText = "border:0;position:absolute;left:0;top:0;width:900px;height:600px";
+        frameEl.src = `${location.pathname}?${params}&frame=1`;
+        document.body.append(frameEl);
+        await new Promise(() => {});
+      }
       const sessions = new Map();
       /** Every `cmd_terminal_ack` the view sent, so a painted chunk that never released its credit fails a check. */
       const acks = [];
@@ -2600,6 +2613,95 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       }
 
       /**
+       * A window Zoom that GROWS the window, in the layout the release app has: the dock maximized
+       * with two split panes. The dock's pixel height is derived in JS (TerminalDock: a
+       * ResizeObserver on its parent sets `containerHeight`, Svelte then renders the new height), so
+       * a grown window gives the terminal box its new width from CSS first and its new height only
+       * after that script has run. The release app told each pane's PTY twice on every grow
+       * (observer, then window-resize ~98 ms later) and once on every shrink.
+       *
+       * STATUS: this check PASSES on current code, in Chrome and in WebKit (also with a real NSWindow
+       * resized and zoomed natively, driven by a scratch runner): the engine delivers the window's
+       * `resize` event before the ResizeObserver reports, so the window event's hold owns the fit. The
+       * release app's order is different (observer first), and nothing here forces that order; until an
+       * instrumented release run shows it, this is a characterization of the layout, not the repro.
+       *
+       * The page is hosted in a frame (`?only=winzoom`, see the top of this script) and the frame's
+       * width and height change in one statement, which is what Zoom does to a window: the frame's
+       * `innerWidth`/`innerHeight` are real, and its `resize` event is the engine's own.
+       */
+      async function runWinZoom() {
+        const { results, check, stopped } = createChecks();
+        const trace = [];
+        const note = (entry) => trace.push({ t: Math.round(performance.now() * 10) / 10, ...entry });
+        let diagnostics = "";
+        try {
+          const frameEl = window.frameElement;
+          check("the page runs in a frame whose size it can change", () => Boolean(frameEl) && frameEl.style.width !== "");
+          const setWindow = (width, height) => { frameEl.style.width = `${width}px`; frameEl.style.height = `${height}px`; };
+          setWindow(900, 600);
+          await wait(400);
+          const { get } = await import("svelte/store");
+          const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
+          if (get(promptState)) { completePrompt(false); await wait(200); }
+          interfaceStore.setTerminalFontSize(12);
+          interfaceStore.setTerminalDockHeight(300);
+          if (label("Close split view")) { button("Close split view").click(); await wait(); }
+          button("Repository GitPulse").click(); await wait();
+          if (!visible("[data-terminal-dock]").length) { button("Show terminal").click(); await wait(); }
+          const tabs = () => visible('[role="tab"]');
+          tabs()[0].click(); await wait(300);
+          button("Split terminal right").click(); await wait(500);
+          if (label("Expand the dock")) { button("Expand the dock").click(); await wait(600); }
+          const dockHost = () => visible("[data-terminal-host]")[0];
+          const panels = () => [...dockHost().querySelectorAll('[role="tabpanel"]')].filter((panel) => panel.getClientRects().length);
+          const boxOf = (panel) => panel.querySelector("[data-terminal-session]");
+          const rowsOf = (panel) => panel.querySelectorAll(".xterm-rows > div").length;
+          const rowHeight = (panel) => parseFloat(panel.querySelector(".xterm-rows > div")?.style.height) || 0;
+          const fitsHeight = (panel) => {
+            const box = boxOf(panel).clientHeight, rows = rowsOf(panel), height = rowHeight(panel);
+            return rows > 0 && rows * height <= box + 1 && box - rows * height < height + 1;
+          };
+          check(`setup: two panes in the maximized dock (${panels().length} panes, dock ${document.querySelector("[data-terminal-dock]")?.getBoundingClientRect().height}px of ${innerHeight}px)`, () => panels().length === 2 && label("Restore dock size"));
+          // The size of everything that takes part, as the engine delivers it (an unthrottled observer).
+          const watch = new ResizeObserver((entries) => {
+            for (const entry of entries) note({ ev: "ro-raw", el: entry.target.dataset.rawName, w: Math.round(entry.contentRect.width), h: Math.round(entry.contentRect.height) });
+          });
+          const dockEl = document.querySelector("[data-terminal-dock]");
+          dockEl.dataset.rawName = "dock"; watch.observe(dockEl);
+          dockEl.parentElement.dataset.rawName = "dock-parent"; watch.observe(dockEl.parentElement);
+          panels().forEach((panel, i) => { boxOf(panel).dataset.rawName = `box${i}`; watch.observe(boxOf(panel)); });
+          window.addEventListener("resize", () => note({ ev: "win-resize-raw", iw: innerWidth, ih: innerHeight }));
+          const original = resizeLog.push.bind(resizeLog);
+          resizeLog.push = (...rows) => { for (const row of rows) note({ ev: "pty", id: row.id, grid: `${row.cols}x${row.rows}` }); return original(...rows); };
+          const cycle = async (width, height) => {
+            const mark = resizeLog.length;
+            note({ ev: "set-window", width, height });
+            setWindow(width, height);
+            await wait(900);
+            const told = resizeLog.slice(mark);
+            const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
+            return { told, perPane };
+          };
+          const describe = ({ told }) => told.map((row) => `${row.id}:${row.cols}x${row.rows}`).join(" ");
+          for (let i = 0; i < 3; i++) {
+            const grow = await cycle(1200, 800);
+            check(`window grow ${i + 1}: each pane's PTY is told once (${describe(grow)})`, () => Object.keys(grow.perPane).length === 2 && Object.values(grow.perPane).every((count) => count === 1));
+            check(`window grow ${i + 1}: and it is told the final grid, where the box is filled (rows ${panels().map(rowsOf).join(",")})`, () => panels().every(fitsHeight));
+            const shrink = await cycle(900, 600);
+            check(`window shrink ${i + 1}: each pane's PTY is told once (${describe(shrink)})`, () => Object.keys(shrink.perPane).length === 2 && Object.values(shrink.perPane).every((count) => count === 1));
+            check(`window shrink ${i + 1}: and the box is filled (rows ${panels().map(rowsOf).join(",")})`, () => panels().every(fitsHeight));
+          }
+          watch.disconnect();
+          check("no runtime errors", () => report.errors.length === 0);
+        } catch (error) {
+          stopped(error);
+        }
+        diagnostics = `trace ${JSON.stringify(trace)}`;
+        return { results, diagnostics };
+      }
+
+      /**
        * A saved "Skip permissions" default for Claude, through the real dock
        * and on the renderer the app uses. The agreement is an overlay laid on
        * the grid; WebGL adds a full-size link-layer canvas with its own
@@ -4551,6 +4653,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         } else if (params.get("only") === "drain") {
           const drainOnly = await runMountDrain();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: drainOnly, errors: report.errors, diagnostics: "only=drain" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "winzoom") {
+          const zoomOnly = await runWinZoom();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: zoomOnly.results, errors: report.errors, diagnostics: `only=winzoom; ${zoomOnly.diagnostics}` }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
