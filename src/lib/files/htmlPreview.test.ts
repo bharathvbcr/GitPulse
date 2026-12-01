@@ -273,6 +273,19 @@ describe("analyzeHtmlDocument & prepareHtmlPreviewDocument", () => {
     expect(prepared.srcdoc).toContain("<h1>Hello</h1>");
   });
 
+  it("makes no network request by default: the injected CSP allows no remote image source", () => {
+    // Remote <img>, srcset, <picture>, poster, CSS url() and SVG <image> all
+    // resolve through img-src/media-src, so the CSP is the single control.
+    const imgSrc = /img-src ([^;]*);/.exec(HTML_PREVIEW_SANDBOX_CSP)?.[1] ?? "";
+    expect(imgSrc.split(" ").sort()).toEqual(["blob:", "data:"]);
+    expect(HTML_PREVIEW_SANDBOX_CSP).not.toMatch(/https?:|\*/);
+    const prepared = prepareHtmlPreviewDocument(
+      '<html><head></head><body><img src="https://tracker.example/p.gif"></body></html>',
+    );
+    expect(prepared.srcdoc).toContain("img-src data: blob:;");
+    expect(prepared.srcdoc).not.toContain("img-src data: blob: https:");
+  });
+
   it("wraps bare HTML fragments with head and CSP", () => {
     const prepared = prepareHtmlPreviewDocument("<div class='card'>Hi</div>", { canvas: "dark" });
     expect(prepared.srcdoc).toContain("<!DOCTYPE html>");
