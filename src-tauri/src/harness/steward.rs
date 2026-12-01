@@ -528,19 +528,90 @@ fn detect_steward_claude_credential(
     detect_steward_claude_credential_cached(
         already_verified,
         crate::harness::anthropic_account::try_detect,
-        || {
-            let Ok(keychain) = crate::harness::claude_key::Keychain::system() else {
-                return Ok(false);
-            };
-            keychain.item_exists()
+        || match steward_keychain()? {
+            Some(keychain) => keychain.item_exists(),
+            None => Ok(false),
         },
-        || {
-            let Ok(keychain) = crate::harness::claude_key::Keychain::system() else {
-                return Ok(false);
-            };
-            keychain.present()
+        || match steward_keychain()? {
+            Some(keychain) => keychain.present(),
+            None => Ok(false),
         },
     )
+}
+
+/// The Keychain a status probe may ask about Waylode's Claude key.
+///
+/// `None` means no key can exist here (not macOS, or a `HOME` with no login
+/// Keychain), which the probes read as "no key saved". A process that is not
+/// the Waylode app is an `Err` instead: it cannot see the key, which is not the
+/// same as there being none, and answering "none" would tell the person to
+/// save a key that is already there.
+fn steward_keychain(
+) -> Result<Option<crate::harness::claude_key::Keychain>, crate::ipc_error::CommandError> {
+    probe_keychain(
+        crate::harness::claude_key::is_key_owner(),
+        crate::harness::claude_key::Keychain::system(),
+    )
+}
+
+fn probe_keychain(
+    owner: bool,
+    keychain: Result<crate::harness::claude_key::Keychain, String>,
+) -> Result<Option<crate::harness::claude_key::Keychain>, crate::ipc_error::CommandError> {
+    match keychain {
+        Ok(keychain) => Ok(Some(keychain)),
+        Err(_) if owner => Ok(None),
+        Err(why) => Err(why.into()),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod key_owner_tests {
+    use super::*;
+    use crate::harness::anthropic_account::Detection;
+
+    /// A probe in a process that is not the app reports a failed Keychain with
+    /// the reason, not an absent key: `key_saved = false` there would be a lie.
+    #[test]
+    fn a_probe_outside_the_app_is_an_error_not_an_absent_key() {
+        assert!(
+            probe_keychain(false, Err("not the app".into())).is_err(),
+            "a non-owner probe must fail, not report no key"
+        );
+        assert!(
+            probe_keychain(true, Err("no login Keychain".into()))
+                .unwrap()
+                .is_none(),
+            "an owner with no Keychain here has no key"
+        );
+
+        // The test binary never declares itself the app, so the real probe fails.
+        let why = match steward_keychain() {
+            Err(error) => error.into_message(),
+            Ok(_) => panic!("a process that is not the app must not get a probe Keychain"),
+        };
+        assert!(why.contains("available only to the Waylode app"), "{why}");
+
+        let mut verified = true;
+        let credential = detect_steward_claude_credential_cached(
+            &mut verified,
+            || Ok(Detection::Absent),
+            || match steward_keychain()? {
+                Some(keychain) => keychain.item_exists(),
+                None => Ok(false),
+            },
+            || panic!("the secret must not be read after a failed existence check"),
+        )
+        .unwrap();
+        assert!(
+            matches!(&credential, StewardClaudeCredential::InvalidKeychain(why) if why.contains("only to the Waylode app")),
+            "{credential:?}"
+        );
+        assert!(
+            !verified,
+            "a failed probe must not leave the key marked verified"
+        );
+    }
 }
 
 /// Resolves Manvi's configuration for the system steward: explicit `manvi use

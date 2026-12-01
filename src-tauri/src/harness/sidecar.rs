@@ -1620,6 +1620,21 @@ pub(crate) fn manvi_probe_command(binary: &str, args: &[&str]) -> Command {
 /// never a quiet fall back to GitPulse's own key, which may belong to another
 /// organisation.
 fn claude_credential_for(binary: &str) -> Result<ClaudeCredential, HarnessError> {
+    claude_credential_with(
+        binary,
+        super::anthropic_account::detect,
+        super::claude_key::Keychain::system,
+    )
+}
+
+/// [`claude_credential_for`] with the registry lookup and the Keychain passed
+/// in. The Keychain is asked for only after the registry says there is none, and
+/// only through `keychain`, which refuses a process that is not the app.
+fn claude_credential_with(
+    binary: &str,
+    detect: impl FnOnce() -> super::anthropic_account::Detection,
+    keychain: impl FnOnce() -> Result<super::claude_key::Keychain, String>,
+) -> Result<ClaudeCredential, HarnessError> {
     let probe = manvi_probe_command(binary, &["version", "--json"]);
     let run = crate::engine::process::run_bounded_capped(
         probe,
@@ -1652,7 +1667,7 @@ fn claude_credential_for(binary: &str) -> Result<ClaudeCredential, HarnessError>
              so GitPulse will not give it your Claude API key. Update Manvi."
         )));
     }
-    match super::anthropic_account::detect() {
+    match detect() {
         super::anthropic_account::Detection::Found { program, home, .. } => {
             return Ok(ClaudeCredential::Account { program, home })
         }
@@ -1664,7 +1679,7 @@ fn claude_credential_for(binary: &str) -> Result<ClaudeCredential, HarnessError>
         }
         super::anthropic_account::Detection::Absent => {}
     }
-    let keychain = super::claude_key::Keychain::system().map_err(HarnessError::Unavailable)?;
+    let keychain = keychain().map_err(HarnessError::Unavailable)?;
     keychain
         .load()
         .map_err(|e| HarnessError::Unavailable(e.into_message()))?
@@ -4723,6 +4738,113 @@ done
                 error.message()
             );
         }
+    }
+
+    /// A `manvi` that makes the promise `claude_credential_with` checks first.
+    #[cfg(unix)]
+    fn promising_manvi(dir: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let binary = dir.join("manvi");
+        std::fs::write(
+            &binary,
+            "#!/bin/sh\necho '{\"withholds_provider_credentials\":true,\"withheld_provider_env\":[\"ANTHROPIC_API_KEY\"]}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        binary.to_str().unwrap().to_string()
+    }
+
+    /// A headless process (any process that is not the app) with a Claude
+    /// selection and no account registry gets no key, even though one is saved:
+    /// `Unavailable`, and neither the item store nor `security` is asked.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_owner_gets_no_saved_claude_key() {
+        use crate::harness::anthropic_account::Detection;
+        let dir = tempfile::TempDir::new().unwrap();
+        let binary = promising_manvi(dir.path());
+        let mem = std::sync::Arc::new(crate::secitem::MemGenericPasswords::default());
+        mem.put(
+            crate::harness::claude_key::SERVICE,
+            crate::harness::claude_key::ACCOUNT,
+            "sk-ant-api03-Test_key-0123456789abcdef",
+        );
+        let program = dir.path().join("security");
+        let error = claude_credential_with(
+            &binary,
+            || Detection::Absent,
+            || {
+                crate::harness::claude_key::Keychain::system_with(
+                    false,
+                    program.clone(),
+                    mem.clone(),
+                )
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, HarnessError::Unavailable(_))
+                && error
+                    .message()
+                    .contains("available only to the Waylode app"),
+            "{}",
+            error.message()
+        );
+        assert!(
+            mem.ops().is_empty(),
+            "the item store was asked: {:?}",
+            mem.ops()
+        );
+        assert!(!program.exists(), "security was never created or run");
+
+        // The production constructor refuses the test binary the same way.
+        let error = claude_credential_with(
+            &binary,
+            || Detection::Absent,
+            crate::harness::claude_key::Keychain::system,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .message()
+                .contains("available only to the Waylode app"),
+            "{}",
+            error.message()
+        );
+    }
+
+    /// The account registry needs no Keychain item of ours, so a headless
+    /// process keeps using it: the registry branch returns before the Keychain
+    /// is constructed.
+    #[cfg(unix)]
+    #[test]
+    fn a_non_owner_still_gets_its_anthropic_accounts_registry() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let binary = promising_manvi(dir.path());
+        let home = dir.path().join("home");
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(home.join(".anthropic-accounts"), "main wrkspc_01\n").unwrap();
+        let launcher = bin.join("anthropic-account");
+        std::fs::write(
+            &launcher,
+            "#!/bin/sh\nprintf '{\"account\":\"main\",\"source\":\"default\",\"workspace\":\"wrkspc_01\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let credential = claude_credential_with(
+            &binary,
+            || crate::harness::anthropic_account::detect_with(Some(&home), Some(bin.as_os_str())),
+            || -> Result<crate::harness::claude_key::Keychain, String> {
+                panic!("the Keychain must not be built when a registry answers")
+            },
+        );
+        assert!(
+            matches!(credential, Ok(ClaudeCredential::Account { .. })),
+            "{:?}",
+            credential.err().map(|e| e.message().to_string())
+        );
     }
 
     #[cfg(unix)]

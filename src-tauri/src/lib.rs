@@ -82,9 +82,9 @@ pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
 pub(crate) mod rt;
+pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
-pub(crate) mod secitem;
 pub mod stack;
 pub mod storage;
 pub mod supervisor;
@@ -223,6 +223,9 @@ pub fn run() {
     // Only the app keeps branch churn on disk; agent servers, hooks and test
     // processes, which never reach `run()`, keep it in memory.
     engine::churn_store::persist_in_this_process();
+    // The app alone owns the saved Claude API key: the headless binaries and
+    // test processes never reach `run()`, so `Keychain::system()` refuses them.
+    harness::claude_key::declare_key_owner();
     logging::init();
     // The app is one of the two processes that prune the log directory.
     #[cfg(not(test))]

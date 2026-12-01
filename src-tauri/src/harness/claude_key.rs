@@ -19,6 +19,7 @@ use crate::ipc_error::CommandError;
 use crate::secitem::GenericPasswords;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,6 +51,29 @@ const OUTPUT_CAP: usize = 16 * 1024;
 const MIN_KEY_LEN: usize = 20;
 const MAX_KEY_LEN: usize = 256;
 
+/// Whether this process has declared itself the Waylode app. Only the app's
+/// signed binary may read or write the key: the headless binaries
+/// (`waylode-mcp`, `wayloded`, `waylode-hook`, `waylode-ptyd`) are unsigned
+/// or differently signed, run inside agent lanes, and have no business with it.
+static KEY_OWNER: AtomicBool = AtomicBool::new(false);
+
+/// Why a process that is not the app is refused the key. Names the way out for
+/// a headless caller: the account registry, which needs no Keychain item.
+const NOT_OWNER: &str = "The Claude key saved in Waylode is available only to the Waylode app. \
+Set up ~/.anthropic-accounts, or run this from the app.";
+
+/// Declares this process the Waylode app, the one owner of the Claude key.
+/// Called once, by the app's entry point, and by nothing else (a contract test
+/// holds that), so a process that never reaches it cannot obtain a [`Keychain`].
+pub(crate) fn declare_key_owner() {
+    KEY_OWNER.store(true, Ordering::SeqCst);
+}
+
+/// Whether [`declare_key_owner`] ran in this process.
+pub(crate) fn is_key_owner() -> bool {
+    KEY_OWNER.load(Ordering::SeqCst)
+}
+
 /// Checks that `raw` looks like an Anthropic API key and returns it trimmed.
 ///
 /// Strict on purpose. Only characters that cannot split or quote a command
@@ -75,6 +99,21 @@ pub(crate) fn validate(raw: &str) -> Result<&str, String> {
     Ok(key)
 }
 
+/// The program and item store of the login Keychain, or `None` off macOS.
+fn system_backend() -> Option<(PathBuf, Arc<dyn GenericPasswords>)> {
+    #[cfg(target_os = "macos")]
+    {
+        Some((
+            PathBuf::from("/usr/bin/security"),
+            Arc::new(crate::secitem::SecItems),
+        ))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// The login Keychain: the app-owned item through an in-process store, and the
 /// legacy items through one `security` program.
 pub(crate) struct Keychain {
@@ -83,26 +122,47 @@ pub(crate) struct Keychain {
 }
 
 impl Keychain {
-    /// The system's Keychain. Keychain storage exists only on macOS; on any
-    /// other platform every operation is refused rather than silently storing
-    /// nothing.
+    /// The system's Keychain, for the Waylode app only: a process that has not
+    /// called [`declare_key_owner`] is refused before anything touches the
+    /// Keychain or spawns `security`. This is the one constructor of a system
+    /// [`Keychain`], so every caller (the spawn path, the status probes, the
+    /// settings commands) is gated here and nowhere else.
     pub(crate) fn system() -> Result<Self, String> {
-        #[cfg(not(target_os = "macos"))]
-        {
-            Err("Saving a Claude API key needs the macOS Keychain.".into())
+        Self::system_as(is_key_owner(), system_backend)
+    }
+
+    /// [`Self::system`] with the owner decision and the backend passed in, so a
+    /// test can ask as a non-owner or as the owner without the process-wide
+    /// flag. `backend` is not called for a refusal.
+    fn system_as(
+        owner: bool,
+        backend: impl FnOnce() -> Option<(PathBuf, Arc<dyn GenericPasswords>)>,
+    ) -> Result<Self, String> {
+        if !owner {
+            return Err(NOT_OWNER.into());
         }
         #[cfg(target_os = "macos")]
-        {
-            if let Some(why) = super::login_keychain::refusal() {
-                return Err(format!(
-                    "The Claude API key cannot use the login Keychain: {why}"
-                ));
-            }
-            Ok(Self {
-                program: PathBuf::from("/usr/bin/security"),
-                items: Arc::new(crate::secitem::SecItems),
-            })
+        if let Some(why) = super::login_keychain::refusal() {
+            return Err(format!(
+                "The Claude API key cannot use the login Keychain: {why}"
+            ));
         }
+        // Keychain storage exists only on macOS; on any other platform every
+        // operation is refused rather than silently storing nothing.
+        let (program, items) =
+            backend().ok_or("Saving a Claude API key needs the macOS Keychain.")?;
+        Ok(Self { program, items })
+    }
+
+    /// [`Self::system`] as `owner` would see it, over a fake program and item
+    /// store, so a test never touches the process-wide owner flag.
+    #[cfg(all(test, unix))]
+    pub(crate) fn system_with(
+        owner: bool,
+        program: PathBuf,
+        items: Arc<dyn GenericPasswords>,
+    ) -> Result<Self, String> {
+        Self::system_as(owner, || Some((program, items)))
     }
 
     #[cfg(all(test, unix))]
@@ -525,7 +585,7 @@ exit 2
     #[cfg(target_os = "macos")]
     #[test]
     fn the_system_keychain_is_refused_under_a_home_that_is_not_the_accounts() {
-        let error = Keychain::system()
+        let error = Keychain::system_as(true, || panic!("the backend must not be built"))
             .err()
             .expect("the login Keychain must not be asked under a foreign HOME");
         assert!(error.contains("not the account's home"), "{error}");
@@ -725,5 +785,119 @@ exit 2
             );
             no_secret_flags(&argv(dir.path()));
         }
+    }
+
+    /// A process that has not declared itself the Waylode app (every test
+    /// binary, and the headless binaries) is never given the Keychain.
+    #[test]
+    fn a_process_that_is_not_the_app_is_refused_the_system_keychain() {
+        let error = Keychain::system()
+            .err()
+            .expect("a process that never declared itself the app must not get the Keychain");
+        assert!(
+            error.contains("available only to the Waylode app"),
+            "{error}"
+        );
+        assert!(error.contains("~/.anthropic-accounts"), "{error}");
+    }
+
+    fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_sources(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// The owner declaration is made by the app entry point and by nothing
+    /// else: not a headless binary, not another module that could call it
+    /// first. The call is spelled in pieces so this file does not match itself.
+    #[test]
+    fn only_the_app_entry_declares_the_key_owner() {
+        let call = ["declare_key_", "owner("].concat();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_sources(&src, &mut files);
+        let mut holders: Vec<String> = files
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|n| n != "claude_key.rs"))
+            .filter(|path| std::fs::read_to_string(path).unwrap().contains(&call))
+            .map(|path| path.strip_prefix(&src).unwrap().display().to_string())
+            .collect();
+        holders.sort();
+        assert_eq!(
+            holders,
+            ["lib.rs"],
+            "only lib.rs's run() may declare the owner"
+        );
+
+        let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+        let run = lib.find("pub fn run()").expect("lib.rs defines run()");
+        let end = lib[run..].find("\n}\n").expect("run() ends") + run;
+        let at = lib.find(&call).unwrap();
+        assert!(
+            run < at && at < end,
+            "the declaration must sit inside run()"
+        );
+    }
+
+    /// A non-owner is refused before the item store or `security` is touched,
+    /// whatever is seeded: the key, every legacy item, all of them stay as they
+    /// were and nothing is asked of either backend.
+    #[test]
+    fn a_non_owner_never_touches_either_backend_or_the_legacy_items() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let program = dir.path().join("security");
+        mem.put(SERVICE, ACCOUNT, KEY);
+        for tier in ["item", "item-v2", "item-v1"] {
+            std::fs::write(dir.path().join(tier), KEY).unwrap();
+        }
+        let error = Keychain::system_with(false, program.clone(), mem.clone())
+            .err()
+            .expect("a non-owner must be refused");
+        assert!(
+            error.contains("available only to the Waylode app"),
+            "{error}"
+        );
+        assert!(
+            mem.ops().is_empty(),
+            "the item store was asked: {:?}",
+            mem.ops()
+        );
+        assert!(!dir.path().join("argv").exists(), "security was run");
+        for tier in ["item", "item-v2", "item-v1"] {
+            assert!(
+                dir.path().join(tier).exists(),
+                "legacy item {tier} was touched"
+            );
+        }
+        assert_eq!(mem.get(SERVICE, ACCOUNT).as_deref(), Some(KEY));
+
+        // The owner decision is the only thing that differs: asked as the owner
+        // the refusal is not the owner one (on macOS a hermetic HOME refuses it
+        // for its own reason, elsewhere it succeeds).
+        if let Err(error) = Keychain::system_with(true, program, mem) {
+            assert!(!error.contains("only to the Waylode app"), "{error}");
+        }
+    }
+
+    /// Existence and presence checks have no Keychain to run on for a non-owner:
+    /// they fail, they never answer `false`.
+    #[test]
+    fn a_non_owner_present_and_item_exists_are_errors_not_false() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (_, mem) = fake_security(dir.path());
+        let program = dir.path().join("security");
+        let ask = |check: fn(&Keychain) -> Result<bool, CommandError>| {
+            Keychain::system_with(false, program.clone(), mem.clone())
+                .and_then(|keychain| check(&keychain).map_err(CommandError::into_message))
+        };
+        assert!(ask(Keychain::present).is_err());
+        assert!(ask(Keychain::item_exists).is_err());
+        assert!(mem.ops().is_empty());
     }
 }
