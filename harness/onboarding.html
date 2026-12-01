@@ -153,9 +153,14 @@
       await click("Open Tasks");
       check("Tasks opens without dismissing tour", () => get(workspace).tasks && body());
       check("Tasks success uses host state", () => text().includes("Tasks is open."));
+      // Mid-tour, tool setup opens beside the tour like Open Tasks does, and the
+      // tour refreshes tool status when the wizard closes (af5b42313). Only the
+      // final step's button leaves the tour; that is checked on the final step.
       await click("Set up optional tools");
+      check("tool setup callback keeps the tour open on its step", () => tools === 1 && body() && get(tour).step === 4 && JSON.parse(saved).status !== "deferred");
+      body().querySelector('[aria-label="Close walkthrough and resume later"]').click(); await settle();
       for (let i = 0; i < 20 && body(); i++) await settle(); // the tour fades out (<=70 ms)
-      check("tool setup callback and deferral", () => tools === 1 && !body() && JSON.parse(saved).status === "deferred");
+      check("closing mid-tour defers it", () => !body() && JSON.parse(saved).status === "deferred");
       check("focus restored", () => document.activeElement.id === "replay");
       for (let i = 0; i < 30; i++) { try { if (!spot()) break; } catch {} await settle(); } // exits are <=70 ms transitions
       check("dismiss removes spotlight", () => !spot());
@@ -244,6 +249,12 @@
       check("explicit session exit", () => !body());
       fail = false; await click("Walkthrough");
       for (let i = get(tour).step; i < TOUR_STEPS.length - 1; i++) await next();
+      const toolsBefore = tools;
+      await click("Set up optional tools");
+      for (let i = 0; i < 30 && body(); i++) await settle(); // the tour fades out (<=70 ms)
+      check("the final step's tool setup leaves the tour deferred", () => tools === toolsBefore + 1 && !body() && JSON.parse(saved).status === "deferred");
+      await click("Walkthrough");
+      check("reopening after tool setup resumes on the final step", () => text().includes("Ready when you are"));
       const before = opened;
       await click("Finish and open a repository");
       for (let i = 0; i < 30; i++) { try { if (opened === before + 1 && !body()) break; } catch {} await settle(); } // exits are <=70 ms transitions
