@@ -55,6 +55,7 @@ pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
 pub mod limits;
+pub mod listeners;
 #[cfg(unix)]
 pub mod local_socket;
 pub mod logging;
@@ -78,7 +79,6 @@ mod pools;
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
 #[cfg(all(test, unix))]
 mod private_group_live_tests;
-pub mod listeners;
 pub mod procguard;
 pub mod remote;
 pub mod repository_trust;

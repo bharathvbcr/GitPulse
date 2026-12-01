@@ -2016,7 +2016,7 @@
                     <h3 class="gp-label">Releases</h3>
                     <div class="flex items-center gap-2 text-micro text-textMuted">
                       <span class="font-mono text-textPrimary" data-installed-version>v{APP_VERSION}</span>
-                      <span class="px-1.5 py-0.5 rounded bg-surfaceHover uppercase tracking-wide">{installedBuildChannel}</span>
+                      <span class="px-1.5 py-0.5 rounded bg-surfaceHover capitalize">{installedBuildChannel}</span>
                       <span>Last checked: {lastCheckedLabel}</span>
                     </div>
                   </div>
@@ -2120,7 +2120,7 @@
                       </div>
                       <p class="text-textMuted leading-relaxed">{installGuidance.steps}</p>
                       {#if checksumsCommand}
-                        <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-[11px] text-textPrimary">
+                        <div class="flex items-center justify-between gap-2 rounded border border-edge bg-surface px-2 py-1.5 font-mono text-meta text-textPrimary">
                           <code class="truncate">{checksumsCommand}</code>
                           <button
                             type="button"

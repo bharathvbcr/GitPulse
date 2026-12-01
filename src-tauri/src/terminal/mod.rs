@@ -2531,6 +2531,71 @@ fn cmd_would_reinterpret(arg: &str, inside: &mut bool) -> bool {
 /// reads this list and fails if the frontend's drifts from it.
 pub const AGENT_LAUNCHERS: [&str; 5] = ["claude", "manvi", "codex", "grok", "agy"];
 
+/// Names the home directory the agent CLIs Waylode runs itself (today, the
+/// model listing) use, in place of this process's own `HOME`. Opt-in, read
+/// from this process's environment on each run. It sets `HOME` only, so on
+/// Windows, where CLIs read `USERPROFILE`, it does little.
+///
+/// For a Waylode started with a redirected `HOME` (a test build kept apart
+/// from the installed app's state). Its agent CLIs would otherwise inherit that
+/// scratch home, which has no login keychain and none of the person's sign-ins.
+/// `agy models`, run for the model picker, reads its token from the keychain,
+/// and agy saving one there raised macOS's "A keychain cannot be found" dialog.
+/// Applied by [`configured_agent_home`]'s callers. The app's own state stays
+/// under the redirected home.
+pub(crate) const AGENT_HOME_ENV: &str = "WAYLODE_AGENT_HOME";
+
+/// The `HOME` a run of `program` gets from [`AGENT_HOME_ENV`], or `None` when
+/// it keeps the inherited one.
+///
+/// `None` when the variable is unset or empty, when `program` is not an agent
+/// CLI (see [`launcher_kind`]), and when `caller_env` already sets `HOME`. An
+/// explicit caller value always wins. The key is matched exactly where
+/// environment names are case-sensitive, so a `home` key on Unix neither sets
+/// `HOME` nor cancels the override. A value that is not an absolute path to an
+/// existing directory is an error, never a silent fallback to the redirected
+/// home: that fallback is the dialog this setting exists to stop.
+fn agent_home_for_launch(
+    program: Option<&str>,
+    caller_env: &HashMap<String, String>,
+    configured: Option<&std::ffi::OsStr>,
+) -> Result<Option<String>, String> {
+    let Some(configured) = configured.filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let sets_home = |key: &String| {
+        if cfg!(windows) {
+            key.eq_ignore_ascii_case("HOME")
+        } else {
+            key == "HOME"
+        }
+    };
+    if program.and_then(launcher_kind).is_none() || caller_env.keys().any(sets_home) {
+        return Ok(None);
+    }
+    let path = std::path::Path::new(configured);
+    if !path.is_absolute() || !path.is_dir() {
+        return Err(format!(
+            "{AGENT_HOME_ENV} must name an existing directory by absolute path; it is {}",
+            path.display()
+        ));
+    }
+    configured
+        .to_str()
+        .map(|home| Some(home.to_owned()))
+        .ok_or_else(|| format!("{AGENT_HOME_ENV} is not valid UTF-8: {}", path.display()))
+}
+
+/// [`agent_home_for_launch`] for an agent CLI this process runs itself (a
+/// model listing, say), where there is no caller environment to defer to.
+pub(crate) fn configured_agent_home(program: &str) -> Result<Option<String>, String> {
+    agent_home_for_launch(
+        Some(program),
+        &HashMap::new(),
+        std::env::var_os(AGENT_HOME_ENV).as_deref(),
+    )
+}
+
 /// Which agent CLI a PTY program is, or `None` for a shell.
 ///
 /// Matched on the file *stem*, not on the whole path. `shell.contains("claude")`
@@ -12961,6 +13026,88 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    // -- WAYLODE_AGENT_HOME ---------------------------------------------------
+
+    #[test]
+    fn an_agent_program_gets_the_configured_home() {
+        let home = tempfile::tempdir().unwrap();
+        let want = home.path().to_str().unwrap().to_owned();
+        for program in ["agy", "/opt/bin/agy", "claude", "manvi", "codex", "grok"] {
+            assert_eq!(
+                agent_home_for_launch(
+                    Some(program),
+                    &HashMap::new(),
+                    Some(home.path().as_os_str())
+                ),
+                Ok(Some(want.clone())),
+                "{program}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_or_an_unset_setting_keeps_the_inherited_home() {
+        let home = tempfile::tempdir().unwrap();
+        for program in [
+            None,
+            Some("/bin/zsh"),
+            Some("bash"),
+            Some("/Users/claude/bin/zsh"),
+        ] {
+            assert_eq!(
+                agent_home_for_launch(program, &HashMap::new(), Some(home.path().as_os_str())),
+                Ok(None),
+                "{program:?}"
+            );
+        }
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &HashMap::new(), None),
+            Ok(None)
+        );
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &HashMap::new(), Some(std::ffi::OsStr::new(""))),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_caller_home_wins_and_only_an_exact_home_key_counts_off_windows() {
+        let home = tempfile::tempdir().unwrap();
+        let want = Some(home.path().to_str().unwrap().to_owned());
+        let caller = HashMap::from([("HOME".to_string(), "/caller/home".to_string())]);
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &caller, Some(home.path().as_os_str())),
+            Ok(None)
+        );
+        // `home` is a different variable where names are case-sensitive: it
+        // sets no HOME, so it must not cancel the configured one.
+        let lower = HashMap::from([("home".to_string(), "/caller/home".to_string())]);
+        assert_eq!(
+            agent_home_for_launch(Some("agy"), &lower, Some(home.path().as_os_str())),
+            if cfg!(windows) { Ok(None) } else { Ok(want) }
+        );
+    }
+
+    /// Falling back to the redirected home is what raised the keychain dialog,
+    /// so a setting that cannot be honoured is an error instead.
+    #[test]
+    fn a_configured_home_that_is_not_an_existing_absolute_directory_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let missing = dir.path().join("missing");
+        for bad in [
+            std::path::Path::new("relative/home"),
+            missing.as_path(),
+            file.as_path(),
+        ] {
+            let refusal =
+                agent_home_for_launch(Some("agy"), &HashMap::new(), Some(bad.as_os_str()))
+                    .unwrap_err();
+            assert!(refusal.contains(AGENT_HOME_ENV), "{refusal}");
+        }
     }
 
     /// The defect the user saw first: `clear` reporting "TERM environment

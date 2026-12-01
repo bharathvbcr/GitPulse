@@ -228,7 +228,7 @@
       in:scale={cardScale()}
       out:scale={cardScaleOut()}
     >
-      <div class="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
+      <div class="flex items-center justify-between gap-3 bg-surfaceHover/40 px-5 py-3.5">
         <div class="min-w-0">
           <div class="flex flex-wrap items-center gap-2">
             <h2 class="text-sm font-semibold text-textPrimary">{t("setup.title")}</h2>
@@ -256,7 +256,7 @@
       </div>
 
       <!-- Stepper & Tool Switcher -->
-      <div class="border-b border-border/70 bg-background/40 px-5 py-2.5 space-y-2.5">
+      <div class="bg-background/40 px-5 py-2.5 space-y-2.5">
         <nav aria-label="Setup steps" class="flex items-center gap-1 overflow-x-auto pb-0.5">
           {#each steps as s, idx (s.id)}
             <button
@@ -269,7 +269,7 @@
                   : 'text-textMuted hover:bg-surfaceHover'}"
               onclick={() => setWizardStep(s.id)}
             >
-              <span class="font-mono text-[10px] opacity-70">{idx + 1}.</span>
+              <span class="font-mono text-micro opacity-70">{idx + 1}.</span>
               <span>{s.label}</span>
             </button>
           {/each}
@@ -281,7 +281,7 @@
             <button
               type="button"
               class="inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-meta transition-colors {$wizard.tool === t
-                ? 'border-accent/45 bg-accent/10 text-textPrimary'
+                ? 'border-accent/35 bg-accent/10 text-textPrimary'
                 : 'border-edge bg-surface/50 text-textMuted hover:text-textPrimary'}"
               onclick={() => setWizardTool(t)}
             >
@@ -294,7 +294,7 @@
               </span>
               {#if rowStatus}
                 <span
-                  class="gp-chip text-[10px]"
+                  class="gp-chip text-micro"
                   data-tone={rowStatus.installed ? "ok" : "warn"}
                   data-kind="label"
                 >
@@ -309,13 +309,13 @@
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
         {#if $wizard.tool === "devmap"}
           <div class="space-y-1.5">
-            <p class="text-micro font-medium text-textMuted uppercase tracking-wide">DevCouncil components</p>
+            <p class="gp-label">DevCouncil components</p>
             <div class="grid gap-2 sm:grid-cols-3">
               {#each DEVCOUNCIL_PRESETS as p (p.id)}
                 <button
                   type="button"
                   class="rounded-xl border px-3 py-2 text-left text-meta transition-colors {$wizard.preset === p.id
-                    ? 'border-accent/45 bg-accent/10 text-textPrimary'
+                    ? 'border-accent/35 bg-accent/10 text-textPrimary'
                     : 'border-edge bg-background/40 text-textMuted hover:border-edgeStrong'}"
                   onclick={() => setWizardPreset(p.id)}
                 >
@@ -333,17 +333,17 @@
               <div>
                 <div class="text-meta font-semibold text-textPrimary">Quick install — DevCouncil &amp; Manvi</div>
                 <p class="text-micro text-textMuted">
-                  Install the DevCouncil Analysis suite (devmap, dcstore, dcverify, dcgrep) and Manvi in one click.
+                  Install the DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep) and Manvi in one click.
                 </p>
               </div>
               <div class="flex items-center gap-1.5">
                 {#if $suite}
-                  <span class="gp-chip text-[10px]" data-tone={analysisComplete ? "ok" : "warn"} data-kind="label">
+                  <span class="gp-chip text-micro" data-tone={analysisComplete ? "ok" : "warn"} data-kind="label">
                     Analysis {analysisReadyCount}/4
                   </span>
                 {/if}
                 {#if $status}
-                  <span class="gp-chip text-[10px]" data-tone={$status.manvi.installed ? "ok" : "warn"} data-kind="label">
+                  <span class="gp-chip text-micro" data-tone={$status.manvi.installed ? "ok" : "warn"} data-kind="label">
                     manvi {$status.manvi.installed ? "Ready" : "Missing"}
                   </span>
                 {/if}
@@ -416,9 +416,9 @@
           <div class="grid gap-2.5">
             <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5">
               <div class="flex items-center justify-between gap-2">
-                <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap (<span class="font-mono">devmap</span>)</div>
+                <div class="font-medium text-textPrimary">DevCouncil &amp; DevMap</div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-[10px]" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
+                  <span class="gp-chip text-micro" data-tone={$status?.devmap?.installed ? "ok" : "neutral"} data-kind="label">
                     {$status?.devmap?.installed ? "Installed" : "Code map"}
                   </span>
                   {#if !analysisComplete}
@@ -435,7 +435,7 @@
                 </div>
               </div>
               <p class="text-meta text-textMuted mt-1 leading-relaxed">
-                Symbol-level SQLite code graph for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
+                Symbol-level SQLite code map for <strong>Code → Map</strong>, callers, blast radius, and affected tests.
                 Choose <strong>Analysis suite</strong> to also install <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> for Manvi.
               </p>
             </div>
@@ -446,7 +446,7 @@
                   <span>Manvi (<span class="font-mono">manvi</span>)</span>
                 </div>
                 <div class="flex items-center gap-1.5">
-                  <span class="gp-chip text-[10px]" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
+                  <span class="gp-chip text-micro" data-tone={$status?.manvi?.installed ? "ok" : "neutral"} data-kind="label">
                     {$status?.manvi?.installed ? "Installed" : "Policy & AI"}
                   </span>
                   {#if !$status?.manvi?.installed}
@@ -474,7 +474,7 @@
               </p>
             </div>
           </div>
-          <div class="rounded-xl border border-edge/70 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
+          <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
             <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
             <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
             {#if bundleInstallTip($hostPlatform.os)}
@@ -493,7 +493,7 @@
             {:else}
               <div class="text-meta font-medium text-textPrimary">No sibling checkout detected</div>
               <p class="text-meta text-textMuted leading-relaxed">
-                You do not need a clone for standalone <span class="font-mono">devmap</span>, DevCouncil's Analysis suite, or <span class="font-mono">manvi</span> — Cargo and Go can build from Git directly in the Install step.
+                You do not need a clone for standalone DevMap, DevCouncil's Analysis suite, or <span class="font-mono">manvi</span> — Cargo and Go can build from Git directly in the Install step.
                 Clone below only if you want a local checkout (or the full DevCouncil Go host with Gusset beside it).
               </p>
             {/if}
@@ -582,7 +582,7 @@
                     <div class="flex items-center justify-between gap-2">
                       <span class="font-medium text-textPrimary">{info?.title ?? rung.rung.replaceAll("_", " ")}</span>
                       {#if isActiveRung}
-                        <span class="gp-chip text-[10px]" data-tone="ok" data-kind="label">
+                        <span class="gp-chip text-micro" data-tone="ok" data-kind="label">
                           {rung.rung === bestRung ? "Next action" : "Detected"}
                         </span>
                       {/if}
@@ -660,7 +660,7 @@
           {/if}
 
           {#if $wizard.tool === "manvi"}
-            <div class="rounded-xl border border-edge/70 bg-surfaceHover/30 px-3 py-2 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2">
+            <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3 py-2 text-micro text-textMuted flex flex-wrap items-center justify-between gap-2">
               <span>
                 Manvi's profile workbench and verification gates also use <span class="font-mono">dcstore</span>, <span class="font-mono">dcverify</span>, and <span class="font-mono">dcgrep</span> from DevCouncil's Analysis suite.
               </span>
@@ -776,23 +776,23 @@
                   {/if}
                   <div class="flex flex-wrap gap-1.5 pt-0.5">
                     {#if $verify.store_schema != null}
-                      <span class="gp-chip font-mono text-[10px]" data-tone="neutral" data-kind="label">
+                      <span class="gp-chip font-mono text-micro" data-tone="neutral" data-kind="label">
                         store schema {$verify.store_schema}{#if $verify.expected_store_schema != null} / {$verify.expected_store_schema}{/if}
                       </span>
                     {/if}
                     {#if $verify.code_graph_schema != null}
-                      <span class="gp-chip font-mono text-[10px]" data-tone="neutral" data-kind="label">
+                      <span class="gp-chip font-mono text-micro" data-tone="neutral" data-kind="label">
                         graph schema {$verify.code_graph_schema}{#if $verify.expected_code_graph_schema != null} / {$verify.expected_code_graph_schema}{/if}
                       </span>
                     {/if}
                     {#if $verify.manvi_protocol != null}
-                      <span class="gp-chip font-mono text-[10px]" data-tone="neutral" data-kind="label">
+                      <span class="gp-chip font-mono text-micro" data-tone="neutral" data-kind="label">
                         protocol v{$verify.manvi_protocol}
                       </span>
                     {/if}
                     {#if $verify.manvi_posture}
-                      <span class="gp-chip font-mono text-[10px]" data-tone="neutral" data-kind="label">
-                        posture {$verify.manvi_posture}
+                      <span class="gp-chip font-mono text-micro" data-tone="neutral" data-kind="label">
+                        checks {$verify.manvi_posture}
                       </span>
                     {/if}
                   </div>
@@ -801,7 +801,7 @@
             {/if}
 
             <div class="rounded-xl border border-edge bg-background/50 p-3 space-y-2">
-              <div class="text-micro font-medium text-textMuted uppercase tracking-wide">
+              <div class="gp-label">
                 Recommended terminal checks ({$wizard.tool})
               </div>
               <ul class="space-y-1.5">
@@ -852,7 +852,7 @@
                     <div class="font-mono text-meta text-textPrimary font-medium">{toolId}</div>
                     <div class="text-micro text-textMuted truncate">{st.installed ? (st.version ?? "Installed") : "Not installed"}</div>
                   </div>
-                  <span class="gp-chip text-[10px]" data-tone={st.installed ? "ok" : "warn"} data-kind="label">
+                  <span class="gp-chip text-micro" data-tone={st.installed ? "ok" : "warn"} data-kind="label">
                     {st.installed ? "Ready" : "Missing"}
                   </span>
                 </div>
@@ -887,7 +887,7 @@
 
       <!-- Consistent Bottom Navigation Footer -->
       {#if $wizard.step !== "done"}
-        <div class="flex items-center justify-between gap-2 border-t border-border bg-background/30 px-5 py-2.5">
+        <div class="flex items-center justify-between gap-2 bg-background/30 px-5 py-2.5">
           <button
             type="button"
             class="gp-btn text-meta inline-flex items-center gap-1"

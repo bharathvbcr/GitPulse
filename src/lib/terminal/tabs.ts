@@ -1182,7 +1182,7 @@ export function createTitleCoalescer(
     clearTimeout?: typeof globalThis.clearTimeout;
   } = {},
 ) {
-  const nowFn = timers.now ?? Date.now;
+  const nowFn = timers.now ?? (() => Date.now());
   const setTimer = timers.setTimeout ?? globalThis.setTimeout;
   const clearTimer = timers.clearTimeout ?? globalThis.clearTimeout;
   let lastDelivered: string | null = null;

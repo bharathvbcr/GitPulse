@@ -44,6 +44,15 @@ describe("remote Mavi threads offer only the remote modes (spec 004 T-06)", () =
     expect(read("..", "components", "mavi", "MaviComposer.svelte")).toContain("{remote}");
     const start = read("..", "components", "mavi", "MaviNewThread.svelte");
     expect(start).toContain('remote={where === "ssh"}');
-    expect(start).toContain('if (where === "ssh" && !MAVI_SSH_MODES.includes(mode)) {');
+    // The fallback lives in the one handler that moves a thread to ssh: a mode
+    // the remote policy refuses becomes Ask first and drops the bypass ack.
+    const choose = start.slice(start.indexOf("function chooseSsh()"));
+    expect(choose.slice(0, choose.indexOf("\n  }\n"))).toMatch(
+      /where = "ssh";\s+if \(!MAVI_SSH_MODES\.includes\(mode\)\) \{\s+mode = "ask";\s+acknowledged = false;/,
+    );
+    expect(start).toContain("onclick={chooseSsh}");
+    // chooseSsh is the only place a thread moves to ssh: a second assignment
+    // (a draft restore, say) would skip the Ask-first fallback above.
+    expect(start.match(/where = "ssh"/g)).toHaveLength(1);
   });
 });

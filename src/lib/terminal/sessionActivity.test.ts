@@ -214,6 +214,17 @@ describe("parseAttention", () => {
   });
 });
 
+describe("createSessionActivity's default clock", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it("reads the page's wall clock when it is asked, not the one it was built with", () => {
+    const activity = createSessionActivity();
+    vi.spyOn(Date, "now").mockReturnValue(5_000);
+    activity.announce({ session: "term-1", channel: "hook", event: "agent_completed" });
+    expect(get(activity).get("term-1")?.attention).toMatchObject({ kind: "finished", at: 5_000 });
+  });
+});
+
 describe("createSessionActivity", () => {
   let now = 1_000_000;
   beforeEach(() => { vi.useFakeTimers(); now = 1_000_000; });

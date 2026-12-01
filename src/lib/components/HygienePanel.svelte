@@ -252,7 +252,7 @@
   <details class="text-xs text-textMuted">
     <summary class="cursor-pointer">Efficient maintenance strategies</summary>
     <ul class="list-disc pl-4 mt-2 space-y-1">
-      <li>Cargo: keep automatic global GC enabled; clean stale repository output separately. Give each concurrent lane its own target folder and remove it when the lane ends; do not share one target folder across lanes or add a compiler cache.</li>
+      <li>Cargo: keep automatic global GC enabled; clean stale repository output separately. Give each concurrent worktree its own target folder and remove it when the worktree ends; do not share one target folder across worktrees or add a compiler cache.</li>
       <li>Go: let automatic build-cache expiry work. Module downloads and fuzzing inputs are preserved.</li>
       <li>Gradle: use native cache retention; preserve wrappers, module caches and daemon state.</li>
       <li>Swift / Xcode: use native build cleanup after stopping builds; .build can contain dependency checkouts.</li>
