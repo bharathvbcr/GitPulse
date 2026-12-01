@@ -554,7 +554,7 @@ export function sameApartFromOutput(
   return true;
 }
 
-export function createSessionActivity(clock: () => number = Date.now) {
+export function createSessionActivity(clock: () => number = () => Date.now()) {
   const entries = new Map<string, SessionActivity>();
   /** When the last throttled publish went out, whichever session caused it. */
   let lastThrottled = -Infinity;
