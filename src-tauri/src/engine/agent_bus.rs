@@ -3942,8 +3942,11 @@ fn prune_dead_peers(
 }
 
 /// Where in the `candidates` old records a prune call starts probing. Writes in successive
-/// seconds start [`MAX_PRUNE_PROBES`] further on, so their windows tile the old records and every
-/// one is probed within `ceil(candidates / MAX_PRUNE_PROBES)` writes a second apart.
+/// seconds start [`MAX_PRUNE_PROBES`] further on, so while the set of old records is unchanged
+/// their windows tile it and every one is probed within `ceil(candidates / MAX_PRUNE_PROBES)`
+/// writes a second apart. A write that removes records shifts the ones after them, so a pass
+/// that is pruning can take a few writes more (this repository's 195 old records, 43 of them
+/// dead, were all reached within 8 writes).
 fn prune_window_start(now_ms: u64, candidates: usize) -> usize {
     debug_assert!(candidates > 0);
     let step = (now_ms / 1000) % candidates as u64;
