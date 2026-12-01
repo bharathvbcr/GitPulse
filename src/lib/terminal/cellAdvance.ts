@@ -34,6 +34,12 @@ import type { Terminal } from "@xterm/xterm";
  * moved between displays of different ratios refits a DOM-renderer terminal
  * once, where stock xterm kept its grid. One cell width for both renderers
  * and a ratio-independent DOM grid cannot both hold.
+ *
+ * The other price is the DOM renderer's cell, now the one WebGL always drew: up to
+ * a pixel narrower than the font's advance (font 13 at ratio 1: 7.83 px to 7 px,
+ * 10.6% tighter; font 16 at ratio 1: 9.64 to 9; at ratio 2 at most 5%). Glyphs are
+ * not clipped, but the widest ones (W, M, m, @) touch in a run at ratio 1.
+ * Measured by screenshot, 2026-11-30.
  */
 
 interface MeasureResult { width: number; height: number }

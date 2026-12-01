@@ -976,8 +976,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check(`turning the GPU setting off and on again tells no PTY a new size (renderer ${offRenderer} then ${target.dataset.renderer}; saw ${JSON.stringify(resizeLog.slice(mark))})`,
                 () => offRenderer === "dom" && target.dataset.renderer === "webgl" && resizeLog.length === mark);
             }
-            // The same at every font size: a device cell of odd width (font 16 at pixel ratio 2, font 14 in WebKit)
-            // is where a cell taken from the DOM renderer's whole canvas disagrees with WebGL's.
+            // The same at every font size: a renderer swap (the pin, `data-cell-pin`) tells no PTY a new size. This
+            // does NOT cover `fitCell` (cutting the box by the device cell instead of the DOM renderer's whole-canvas
+            // CSS cell): FitAddon's arithmetic floors the box to whole pixels, and at the ratios this harness runs at
+            // (1 in Chrome, 2 in WebKit) that rounding cannot move a grid, so no box here tells the two cells apart
+            // (a CSS-cell fitCell passes this check). `fitCell` is pinned by cellAdvance.test.ts ("cuts one grid from a
+            // whole-pixel box ... 125% and 250% displays") and splitChildGrid.test.ts ("cuts the box by the device cell").
             {
               const rows = [];
               for (const size of [13, 14, 15, 16, 12]) {

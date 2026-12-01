@@ -126,6 +126,30 @@ describe("fitCell", () => {
     }
   });
 
+  it("cuts one grid from a whole-pixel box under both renderers, at ratios where the DOM rounding moves it (125% and 250% displays)", () => {
+    // FitAddon floors the box to whole pixels, so at ratios 1, 1.5, 2 and 3 the DOM renderer's whole-canvas rounding
+    // cannot change a grid (the terminal harness, which runs at 1 and 2, has no box that could tell). At 1.25 and 2.5 it
+    // can: a 11 device pixel cell in a 343 px box holds 38 columns by the device cell and 39 by the DOM renderer's CSS
+    // cell. The grid is fitted from the grid held, as a fit after a renderer swap does.
+    const fitted = (renderer: "webgl" | "dom", cell: number, dpr: number, box: number, held: number, cssCell: boolean) => {
+      const d = dims(renderer, cell, 33, dpr, held, 13);
+      return Math.floor(box / (cssCell ? d.css.cell.width : fitCell(d, dpr).width));
+    };
+    expect(fitted("dom", 11, 1.25, 343, 38, true), "the CSS cell of the DOM renderer moves the grid").toBe(39);
+    let checked = 0;
+    for (const dpr of [1.25, 2.5]) {
+      for (let cell = 8; cell <= 40; cell++) {
+        for (let box = 300; box <= 1500; box += 7) {
+          const held = Math.floor((box * dpr) / cell);
+          const gl = fitted("webgl", cell, dpr, box, held, false);
+          expect(fitted("dom", cell, dpr, box, held, false), `dpr ${dpr} cell ${cell} box ${box}`).toBe(gl);
+          checked++;
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(1000);
+  });
+
   it("shows why the CSS cell cannot be used: it differs between renderers at an odd device width", () => {
     expect(dims("dom", 19, 33, 2, 61, 13).css.cell.width).not.toBe(dims("webgl", 19, 33, 2, 61, 13).css.cell.width);
   });
