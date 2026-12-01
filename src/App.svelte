@@ -179,6 +179,7 @@
   import {
     REPOSITORY_URL,
     checkForAppUpdate,
+    createRecheckGate,
     describeUpdateCheck,
     maybeNotifyUpdate,
   } from "./lib/updates/updateCheck";
@@ -1369,12 +1370,10 @@
     // period is kept here: a tick runs the check only once an hour has passed
     // since the last one (a failed check does not burn the 24 h throttle, so
     // without this an offline machine would retry every tick).
-    const UPDATE_RECHECK_MS = 60 * 60 * 1000;
-    let lastUpdateTick = Date.now();
+    const updateRecheckDue = createRecheckGate(Date.now);
     track(
       createAdaptiveTimer(() => {
-        if (listeners.disposed || Date.now() - lastUpdateTick < UPDATE_RECHECK_MS) return;
-        lastUpdateTick = Date.now();
+        if (listeners.disposed || !updateRecheckDue()) return;
         runBackgroundUpdateCheck();
       }, 60_000),
     );

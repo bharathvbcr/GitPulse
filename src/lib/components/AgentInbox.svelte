@@ -11,7 +11,6 @@
    * Also provides thread-level messaging, ask withdrawal, and status rollups.
    */
   import { onMount, untrack } from "svelte";
-  import Checkbox from "./Checkbox.svelte";
   import {
     Bot,
     Check,
