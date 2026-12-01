@@ -16,9 +16,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use common::oracle::{MAX_READ_LINES, PARSER_SCROLLBACK_ROWS};
 use common::parity::{
-    classify, run_oracle, run_oracle_steps, run_ours, run_ours_steps, Class, Step,
+    classify, run_oracle, run_oracle_steps, run_ours, run_ours_steps, run_ours_with, Class, Step,
 };
 use common::Rng;
+use waylode_vt::Switches;
 
 /// What the callers do with the extractor's output before using it
 /// (orchestrate.rs:3547-3553, 703-705): drop trailing blank lines.
@@ -401,6 +402,18 @@ fn bytes_in_an_open_synchronized_update_are_not_visible_until_stop_sync() {
     assert_eq!(closed, a);
 }
 
+#[test]
+fn bare_lf_blocks_of_64k_wrap_across_a_28x120_viewport() {
+    // orchestrate.rs:8876-8895 (the straddling-gap test): 64 KiB of 'o' and a bare LF, 48 times,
+    // at 120 columns, so the cursor sits on the margin on some blocks.
+    let mut flood = vec![b'o'; 64 * 1024];
+    flood.extend_from_slice(b"\n");
+    let stream = flood.repeat(48);
+    let class = classify(28, 120, &stream);
+    // A bare LF keeps the engine's pending wrap (see the pinned lf case); vt100 does not.
+    assert_eq!(class, Class::Margin);
+}
+
 const BASE: &[&str] = &[
     "abc ",
     "hello world",
@@ -527,6 +540,84 @@ fn synthetic_streams_have_no_unexplained_difference() {
         tally.get("Equal").copied().unwrap_or(0) > 0,
         "the streams never agree exactly: the comparison is not exercising the extractor"
     );
+}
+
+/// The wrapper's corrections only ever bring the engine toward vt100, never away: with a
+/// correction off, no stream that differs from vt100 starts to agree. The counts show what each
+/// correction is worth: ED 2 in place and the write-path wrap flag turn streams from
+/// differing (raw engine) into agreeing (wrapper); SGR 21 has no text effect.
+#[test]
+fn wrapper_corrections_never_cause_a_difference_with_vt100() {
+    let off: [(&str, Switches); 4] = [
+        ("all corrections off", Switches::none()),
+        (
+            "keep_wrap_flag off",
+            Switches {
+                keep_wrap_flag: false,
+                ..Switches::default()
+            },
+        ),
+        (
+            "ed2_in_place off",
+            Switches {
+                ed2_in_place: false,
+                ..Switches::default()
+            },
+        ),
+        (
+            "sgr21 off",
+            Switches {
+                sgr21_double_underline: false,
+                ..Switches::default()
+            },
+        ),
+    ];
+    let trim =
+        |v: &[String]| -> Vec<String> { v.iter().map(|l| l.trim_end().to_string()).collect() };
+    let mut caused = [0usize; 4]; // differs from vt100 with the correction on, agrees with it off
+    let mut fixed = [0usize; 4]; // agrees with vt100 with the correction on, differs with it off
+    for (_, alphabet) in ALPHABETS {
+        for seed in 1..=150u64 {
+            let mut rng = Rng(seed * 7919 + 13);
+            let (rows, cols) = [(6usize, 12usize), (8, 20), (28, 120), (4, 8)][rng.below(4)];
+            let tokens = 40 + rng.below(80);
+            let s = stream(&mut rng, alphabet, tokens);
+            let vt = trim(&run_oracle(rows, cols, s.as_bytes()));
+            let on = trim(&run_ours(rows, cols, s.as_bytes())) == vt;
+            for (i, (_, sw)) in off.iter().enumerate() {
+                let agrees = trim(&run_ours_with(*sw, rows, cols, s.as_bytes())) == vt;
+                caused[i] += usize::from(!on && agrees);
+                fixed[i] += usize::from(on && !agrees);
+            }
+        }
+    }
+    for (i, (name, _)) in off.iter().enumerate() {
+        eprintln!(
+            "{name}: streams it would bring to agree={} / streams it breaks={}",
+            caused[i], fixed[i]
+        );
+    }
+    assert_eq!(
+        caused,
+        [0, 0, 0, 0],
+        "a correction made a stream differ from vt100"
+    );
+    assert!(
+        fixed[2] > 0,
+        "ED 2 in place never mattered: the alphabet does not exercise it"
+    );
+    assert!(
+        fixed[1] > 0,
+        "the write-path wrap flag never mattered: the alphabet does not exercise it"
+    );
+    assert_eq!(fixed[3], 0, "SGR 21 has no text effect");
+    // The bare-LF-at-a-pending-wrap difference (pinned above) is the raw engine's, not the wrapper's.
+    for sw in [Switches::default(), Switches::none()] {
+        assert_eq!(
+            run_ours_with(sw, 6, 10, b"aaaaaaaaaa\nb")[..2],
+            strs(&["aaaaaaaaaa", "          b"])[..]
+        );
+    }
 }
 
 /// Real transcripts are private and never committed: counts only, no paths, no content.

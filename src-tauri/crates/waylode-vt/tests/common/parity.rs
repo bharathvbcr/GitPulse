@@ -62,6 +62,21 @@ pub fn run_oracle(rows: usize, cols: usize, bytes: &[u8]) -> Vec<String> {
     run_oracle_steps(rows, cols, &[Step::Bytes(bytes)])
 }
 
+/// `run_ours` with an explicit set of wrapper corrections.
+pub fn run_ours_with(
+    switches: waylode_vt::Switches,
+    rows: usize,
+    cols: usize,
+    bytes: &[u8],
+) -> Vec<String> {
+    let mut c = VtCore::with_switches(rows, cols, super::oracle::PARSER_SCROLLBACK_ROWS, switches);
+    for piece in bytes.chunks(CHUNK) {
+        c.feed(piece);
+    }
+    c.stop_sync();
+    c.logical_lines()
+}
+
 pub fn run_ours(rows: usize, cols: usize, bytes: &[u8]) -> Vec<String> {
     run_ours_steps(rows, cols, &[Step::Bytes(bytes)], true)
 }
@@ -135,12 +150,22 @@ fn region_and_index(b: &[u8]) -> Option<usize> {
     (rest.get(n) == Some(&b'r')).then_some(2 + n + 1)
 }
 
-fn tab(b: &[u8]) -> Option<usize> {
-    (b.first() == Some(&b'\t')).then_some(1)
+/// U+FE0F (vt100 widens the cell to two columns, the engine keeps one) and the skin-tone
+/// modifiers U+1F3FB..U+1F3FF (vt100 gives them a cell of their own).
+fn emoji_width(b: &[u8]) -> Option<usize> {
+    match b {
+        [0xef, 0xb8, 0x8f, ..] => Some(3),
+        [0xf0, 0x9f, 0x8f, 0xbb..=0xbf, ..] => Some(4),
+        _ => None,
+    }
 }
 
-fn non_ascii(b: &[u8]) -> Option<usize> {
-    b.first().is_some_and(|c| *c >= 0x80).then_some(1)
+/// U+200B..U+200D, U+2060, U+FEFF: zero-width characters.
+fn zero_width(b: &[u8]) -> Option<usize> {
+    match b {
+        [0xe2, 0x80, 0x8b..=0x8d, ..] | [0xe2, 0x81, 0xa0, ..] | [0xef, 0xbb, 0xbf, ..] => Some(3),
+        _ => None,
+    }
 }
 
 fn colon_sgr(b: &[u8]) -> Option<usize> {
@@ -166,18 +191,22 @@ fn sgr21(b: &[u8]) -> Option<usize> {
     b.starts_with(b"\x1b[21m").then_some(5)
 }
 
+/// Index 0 must stay DECAWM: `classify` tests it before the margin re-run. Every group is a
+/// construct with a known engine difference. There is deliberately no group for tabs or for
+/// non-ASCII text as such: removing those hides a difference without naming its cause, so a
+/// stream they alone would explain stays `Unexplained`.
 const GROUPS: &[(&str, Matcher)] = &[
     ("decawm", decawm),
     ("charset", charset),
     ("alt-screen", alt_screen),
     ("scroll-region/index", region_and_index),
-    ("tab", tab),
-    ("non-ascii", non_ascii),
     ("sync", sync),
     ("colon-sgr", colon_sgr),
     ("sgr21", sgr21),
     ("ed1", ed1),
     ("il/dl/su/sd", line_ops),
+    ("emoji-width", emoji_width),
+    ("zero-width", zero_width),
 ];
 
 fn strip(bytes: &[u8], groups: &[usize]) -> Vec<u8> {
