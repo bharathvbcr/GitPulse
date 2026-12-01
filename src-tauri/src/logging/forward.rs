@@ -163,7 +163,13 @@ pub(super) fn forward_into(
         if level.to_level_filter() > logger.max_level() {
             continue;
         }
-        let message = bound_utf8(&entry.message, MAX_LOG_ENTRY_BYTES);
+        // Redact before bounding: bounding keeps only a head and a tail, so a
+        // token that straddles the cut would be split into two halves that no
+        // detector matches, and both halves would then be written verbatim.
+        let message = bound_utf8(
+            &crate::ledger::redact::text(&entry.message),
+            MAX_LOG_ENTRY_BYTES,
+        );
         logger.write_entry(
             level,
             &format!("frontend:{}", sanitize_source(&entry.source)),
@@ -348,6 +354,57 @@ mod tests {
         let lines = logger.snapshot_tail(10);
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("broken"));
+    }
+
+    #[test]
+    fn a_token_straddling_the_truncation_cuts_is_redacted_before_bounding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut logger = RingLogger::new(LevelFilter::Trace);
+        logger.sink = Some(Arc::new(FileSink::open_in(dir.path(), "waylode")));
+        // Built at runtime so secret scanners do not flag the source.
+        let body = "Qm7xZk2VbN4pL9sT1wR6yH3cD8fG5jA0eUiO";
+        let token = format!("{}_{}", "ghp", body);
+        // A record just over the cap, so the early bound cuts a head and a
+        // tail around a marker. The line prefix then pushes the record over
+        // the cap again, so which cut survives depends on where the token sits:
+        // sweep it across both cuts and require that no placement leaks a
+        // prefix or suffix short enough to slip under the detector's floor.
+        let len = MAX_LOG_ENTRY_BYTES + 64;
+        let budget = MAX_LOG_ENTRY_BYTES - crate::logging::LOG_TRUNCATION_MARKER.len();
+        let head_end = budget * 35 / 100;
+        let tail_start = len - (budget - head_end);
+        for cut in [head_end, tail_start] {
+            for start in cut - token.len() - 4..cut + 4 {
+                // Delimited, as a detector only matches a token at a word boundary.
+                let mut message = "x".repeat(start - 1);
+                message.push(' ');
+                message.push_str(&token);
+                message.push(' ');
+                message.push_str(&"y".repeat(len - message.len()));
+                let mut limit = RateLimit::new();
+                forward_into(
+                    &logger,
+                    &mut limit,
+                    Instant::now(),
+                    vec![entry("error", "ui", &message)],
+                );
+                let ring = logger.snapshot_tail(1).join("\n");
+                for w in body.as_bytes().windows(8) {
+                    let frag = std::str::from_utf8(w).unwrap();
+                    assert!(
+                        !ring.contains(frag),
+                        "token fragment {frag} leaked at {start}"
+                    );
+                }
+            }
+        }
+        let disk = std::fs::read_to_string(dir.path().join("waylode.log")).unwrap();
+        for w in body.as_bytes().windows(8) {
+            assert!(
+                !disk.contains(std::str::from_utf8(w).unwrap()),
+                "token fragment on disk"
+            );
+        }
     }
 
     #[test]
