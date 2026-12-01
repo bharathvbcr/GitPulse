@@ -32,6 +32,10 @@
     "react-native-screens": "~4.16.0",
     "react-native-webview": "13.16.0"
   },
+  "overrides": {
+    "zod": "^4.6.7",
+    "minimatch@^10": "11.0.9"
+  },
   "devDependencies": {
     "@expo/config-plugins": "~55.0.0",
     "@types/node": "^22.0.0",
