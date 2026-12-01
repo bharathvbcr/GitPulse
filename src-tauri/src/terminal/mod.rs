@@ -2505,9 +2505,10 @@ fn cmd_would_reinterpret(arg: &str, inside: &mut bool) -> bool {
 /// reads this list and fails if the frontend's drifts from it.
 pub const AGENT_LAUNCHERS: [&str; 5] = ["claude", "manvi", "codex", "grok", "agy"];
 
-/// Names the home directory that agent CLIs Waylode runs on its own behalf
-/// use, in place of this process's own `HOME`. Opt-in, read from this
-/// process's environment on each run.
+/// Names the home directory the agent CLIs Waylode runs itself (today, the
+/// model listing) use, in place of this process's own `HOME`. Opt-in, read
+/// from this process's environment on each run. It sets `HOME` only, so on
+/// Windows, where CLIs read `USERPROFILE`, it does little.
 ///
 /// For a Waylode started with a redirected `HOME` (a test build kept apart
 /// from the installed app's state). Its agent CLIs would otherwise inherit that

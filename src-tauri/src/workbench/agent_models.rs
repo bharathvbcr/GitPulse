@@ -288,18 +288,25 @@ pub(crate) fn models_for(launcher: &str, refresh: bool) -> Result<AgentModelCata
     // `crate::terminal::AGENT_HOME_ENV` moves an agent CLI Waylode runs
     // itself to the person's real home; Claude's settings are read from that
     // same home, so both catalogs describe one account.
-    let agent_home = crate::terminal::configured_agent_home(launcher)?;
-    let home = agent_home
-        .clone()
-        .map(std::ffi::OsString::from)
-        .or_else(|| std::env::var_os("HOME"))
-        .or_else(|| std::env::var_os("USERPROFILE"));
+    // A setting that cannot be honoured never costs Claude's aliases, which
+    // need no CLI: its settings are read from the inherited home instead. A
+    // listed launcher reports it as the listing's error, beside an empty list.
+    let agent_home = crate::terminal::configured_agent_home(launcher);
     match listing_kind(launcher) {
-        Some("known") => Ok(claude_catalog(
-            read_claude_settings(home.as_deref()).as_deref(),
-        )),
+        Some("known") => {
+            let home = agent_home
+                .ok()
+                .flatten()
+                .map(std::ffi::OsString::from)
+                .or_else(|| std::env::var_os("HOME"))
+                .or_else(|| std::env::var_os("USERPROFILE"));
+            Ok(claude_catalog(
+                read_claude_settings(home.as_deref()).as_deref(),
+            ))
+        }
         Some("listed") => Ok(listed_models(launcher, refresh, || {
-            list_with_cli(launcher, agent_home.as_deref())
+            let home = agent_home.clone().map_err(CommandError::from)?;
+            list_with_cli(launcher, home.as_deref())
         })),
         _ => Err(format!("{launcher} has no model list Waylode can read.").into()),
     }
@@ -571,7 +578,9 @@ mod tests {
         let ids = |catalog: AgentModelCatalog| -> Vec<String> {
             catalog.models.into_iter().map(|m| m.id).collect()
         };
-        let _home = crate::test_support::env::bind_env(&lock).set("HOME", scratch.path());
+        let _home = crate::test_support::env::bind_env(&lock)
+            .set("HOME", scratch.path())
+            .remove(crate::terminal::AGENT_HOME_ENV);
         let without = ids(models_for("claude", false).unwrap());
         assert!(
             without.contains(&"claude-scratch-1".to_string()),
@@ -608,7 +617,8 @@ mod tests {
         let path = format!("{}:/usr/bin:/bin", bin.display());
         let _env = crate::test_support::env::bind_env(&lock)
             .set("PATH", &path)
-            .set("HOME", &scratch);
+            .set("HOME", &scratch)
+            .remove(crate::terminal::AGENT_HOME_ENV);
         let ids = || -> Vec<String> {
             models_for("agy", true)
                 .unwrap()
@@ -621,6 +631,23 @@ mod tests {
         let _agent =
             crate::test_support::env::bind_env(&lock).set(crate::terminal::AGENT_HOME_ENV, &agent);
         assert_eq!(ids(), ["m-agenthome"]);
+    }
+
+    /// A value that cannot be honoured keeps Claude's aliases and turns an
+    /// agy listing into a reported error, never a silent run under the
+    /// redirected home.
+    #[test]
+    fn a_bad_agent_home_keeps_claudes_aliases_and_fails_the_listing_loudly() {
+        let lock = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&lock)
+            .set(crate::terminal::AGENT_HOME_ENV, "relative/home");
+        let claude = models_for("claude", false).unwrap();
+        assert_eq!(claude.error, None);
+        assert!(claude.models.len() >= CLAUDE_ALIASES.len());
+        let agy = models_for("agy", true).unwrap();
+        assert!(agy.models.is_empty());
+        let error = agy.error.unwrap_or_default();
+        assert!(error.contains(crate::terminal::AGENT_HOME_ENV), "{error}");
     }
 
     fn good_listing() -> Result<CapturedOutput, CommandError> {
