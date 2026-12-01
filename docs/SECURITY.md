@@ -1053,6 +1053,13 @@ number and cannot see the patch; `apps/mobile/__tests__/dependency-advisories.te
 is the check that the patched decoder is the one resolved and is linear on the
 advisory's payload.
 
+On 2026-12-01, RUSTSEC-2026-0626 (`snow` restores its symmetric state but not
+its cipher key after a bad handshake message) is handled in Waylode's own code:
+`waylode-protocol`'s `NoiseHandshake` refuses every message after its first
+failure, so no handshake state processes a message after a tampered one. The
+fixed `snow` 0.10.2 is inside the publish cooldown, so `deny.toml` carries a
+reasoned exception to revisit by 2026-12-04.
+
 On 2026-12-01, the nine `heapless` 0.8.0 soundness advisories that `cargo audit`
 reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` under `gix-hash`)
 were checked for reachability: `faster-hex` uses `heapless` only under
