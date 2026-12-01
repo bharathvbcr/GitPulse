@@ -7,6 +7,7 @@ import { chordToTauriAccelerator, resolveKeymap } from "../keyboard/keymap";
 import type { HostOS } from "../platform";
 import { actionLabel, blocksOtherMutations, headline } from "../repos/operation";
 import type { NativeEvent } from "./nativeActions";
+import type { MenuPickGuard } from "./menuCommandsLazy";
 import { jumpTargetIndex } from "../repos/stripNav";
 import { hasUnstagedChanges } from "../files/fileStatus";
 import {
@@ -913,6 +914,27 @@ export function blockedWhilePromptingCommand(name: string): boolean {
 export function sameMenuContext(before: RepoState, after: RepoState): boolean {
   return before.currentPath === after.currentPath && before.generation === after.generation
     && before.currentBranch === after.currentBranch && before.activeTabId === after.activeTabId;
+}
+
+/**
+ * The guard for a menu pick that waits on a lazily loaded chunk. The workspace
+ * is read synchronously, when `guard(name)` is called at the pick; the returned
+ * test, run once the chunk has landed, holds only while no quit has been asked
+ * for, the workspace is the one the pick was made on, and no prompt is open for
+ * a command the dispatcher holds while prompting.
+ */
+export function createMenuPickGuard(deps: {
+  readRepo: () => RepoState;
+  quitRequested: () => boolean;
+  promptOpen: () => boolean;
+}): MenuPickGuard {
+  return (name) => {
+    const picked = deps.readRepo();
+    return () =>
+      !deps.quitRequested() &&
+      sameMenuContext(picked, deps.readRepo()) &&
+      !(deps.promptOpen() && blockedWhilePromptingCommand(name));
+  };
 }
 
 /**

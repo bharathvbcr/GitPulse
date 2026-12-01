@@ -44,6 +44,9 @@ const COMMAND_NAMES: Record<keyof MenuCommands, true> = {
   activateRepo: true,
 };
 
+/** Every menu command the lazy set forwards, `checkUpdates` included. */
+export const LAZY_MENU_COMMAND_NAMES: readonly string[] = [...Object.keys(COMMAND_NAMES), "checkUpdates"];
+
 export type LazyMenuCommands = { [K in keyof MenuCommands]: (...args: Parameters<MenuCommands[K]>) => void } & {
   checkUpdates: () => void;
 };

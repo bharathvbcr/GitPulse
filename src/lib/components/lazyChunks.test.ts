@@ -82,13 +82,16 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
       expect(app, `${module} is statically imported`).not.toMatch(staticImport);
     }
     expect(app).toContain('import("./lib/terminal/quitChoice")');
-    expect(app).toContain("createLazyMenuCommands(undefined,");
     // The first pick waits for a chunk, so it must be re-checked when it lands.
-    // The workspace is captured AT THE PICK (outside the returned closure), and
-    // quit, workspace and the dispatcher's open-prompt rule are all re-checked.
+    // The guard's behaviour (workspace read AT THE PICK, quit, workspace and the
+    // dispatcher's open-prompt rule) is tested on createMenuPickGuard itself; here
+    // the wiring is pinned: exactly one lazy set, built with that factory, fed
+    // App's own quit flag and prompt probe, and no other way to reach the set.
+    expect(app.match(/createLazyMenuCommands\(/g)).toHaveLength(1);
     expect(app).toMatch(
-      /createLazyMenuCommands\(undefined, \(name\) => \{\s*const picked = get\(repoStore\);\s*return \(\) =>\s*!exitRequestPending &&\s*sameMenuContext\(picked, get\(repoStore\)\) &&\s*!\(isPromptOpen\(\) && blockedWhilePromptingCommand\(name\)\);/,
+      /^\s*\.\.\.createLazyMenuCommands\(\s*undefined,\s*createMenuPickGuard\(\{\s*readRepo: \(\) => get\(repoStore\),\s*quitRequested: \(\) => exitRequestPending,\s*promptOpen: isPromptOpen,\s*\}\),\s*\),$/m,
     );
+    expect(app.match(/createMenuPickGuard\(/g)).toHaveLength(1);
   });
 
   it("no other eager module statically imports them either", () => {

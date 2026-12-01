@@ -43,7 +43,7 @@
   } from "./lib/desktop/nativeShell";
   import { gitActionCount, waitForGitIdle } from "./lib/desktop/exitGuard";
   import { nativeMenuState } from "./lib/desktop/menuStateStore";
-  import { blockedWhilePrompting, blockedWhilePromptingCommand, canDispatchMenuEvent, sameMenuContext } from "./lib/desktop/menuState";
+  import { blockedWhilePrompting, canDispatchMenuEvent, createMenuPickGuard } from "./lib/desktop/menuState";
   import { createMenuSync } from "./lib/desktop/menuSync";
   import { createLazyMenuCommands } from "./lib/desktop/menuCommandsLazy";
   import { repoWindowTitle, syncWindowChrome } from "./lib/desktop/windowChrome";
@@ -1023,13 +1023,14 @@
     const shellHandlers: NativeShellHandlers = {
       // A first pick waits for its chunk; the pick is only run if the workspace
       // is still the one it was made on and no quit has been asked for since.
-      ...createLazyMenuCommands(undefined, (name) => {
-        const picked = get(repoStore);
-        return () =>
-          !exitRequestPending &&
-          sameMenuContext(picked, get(repoStore)) &&
-          !(isPromptOpen() && blockedWhilePromptingCommand(name));
-      }),
+      ...createLazyMenuCommands(
+        undefined,
+        createMenuPickGuard({
+          readRepo: () => get(repoStore),
+          quitRequested: () => exitRequestPending,
+          promptOpen: isPromptOpen,
+        }),
+      ),
       canDispatch: (event) =>
         !exitRequestPending &&
         !(isPromptOpen() && blockedWhilePrompting(event.id)) &&

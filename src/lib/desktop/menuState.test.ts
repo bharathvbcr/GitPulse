@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { createRepoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
-import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
+import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, createMenuPickGuard, sameMenuContext, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
 import { MENU_LIMITS } from "./menuContract";
 import { projectMenuAgentState } from "./menuState";
 import { parseAttention, type AttentionKind, type SessionActivity } from "../terminal/sessionActivity";
@@ -670,5 +670,98 @@ describe("blockedWhilePromptingCommand", () => {
     for (const name of ["fetch", "pull", "push", "copyBranch", "revealRepo", "checkUpdates", "clearRecents"]) {
       expect(blockedWhilePromptingCommand(name), name).toBe(false);
     }
+  });
+});
+
+describe("sameMenuContext", () => {
+  const base = (): RepoState => ({ ...loaded(), generation: 3, activeTabId: "tab-1" });
+  it("holds for an identical state, and for a distinct object carrying the same identity", () => {
+    expect(sameMenuContext(base(), base())).toBe(true);
+    expect(sameMenuContext(base(), { ...base(), isLoading: true })).toBe(true);
+  });
+  it.each([
+    ["currentPath", { currentPath: "/r/b" }],
+    ["generation", { generation: 4 }],
+    ["currentBranch", { currentBranch: "other" }],
+    ["activeTabId", { activeTabId: "tab-2" }],
+  ] as const)("fails when %s changes", (_field, change) => {
+    expect(sameMenuContext(base(), { ...base(), ...change })).toBe(false);
+    expect(sameMenuContext({ ...base(), ...change }, base())).toBe(false);
+  });
+});
+
+describe("createMenuPickGuard", () => {
+  function setup() {
+    const state = { repo: { ...loaded(), generation: 1, activeTabId: "t1" } as RepoState, quit: false, prompt: false };
+    const reads: string[] = [];
+    const guard = createMenuPickGuard({
+      readRepo: () => {
+        reads.push("read");
+        return state.repo;
+      },
+      quitRequested: () => state.quit,
+      promptOpen: () => state.prompt,
+    });
+    return { state, reads, guard };
+  }
+  it("holds while nothing changed", () => {
+    const { guard } = setup();
+    expect(guard("fetch")()).toBe(true);
+    expect(guard("createBranch")()).toBe(true);
+  });
+  it("reads the workspace at the pick, not when the test runs", () => {
+    const { reads, guard } = setup();
+    const test = guard("fetch");
+    expect(reads).toHaveLength(1);
+    test();
+    expect(reads).toHaveLength(2);
+  });
+  it("compares against the workspace as it was at the pick", () => {
+    const { state, guard } = setup();
+    const test = guard("fetch");
+    state.repo = { ...state.repo, currentPath: "/r/b" };
+    expect(test()).toBe(false);
+    // A pick made after the move is judged against the new workspace.
+    expect(guard("fetch")()).toBe(true);
+    // Moving back to where the first pick started does not unmoor a later one.
+    const later = guard("fetch");
+    state.repo = { ...state.repo, currentPath: "/r/a" };
+    expect(later()).toBe(false);
+  });
+  it.each([
+    ["currentPath", { currentPath: "/r/b" }],
+    ["generation", { generation: 2 }],
+    ["currentBranch", { currentBranch: "other" }],
+    ["activeTabId", { activeTabId: "t2" }],
+  ] as const)("drops the pick when %s changed during the load", (_field, change) => {
+    const { state, guard } = setup();
+    const test = guard("fetch");
+    state.repo = { ...state.repo, ...change };
+    expect(test()).toBe(false);
+  });
+  it("drops the pick when a quit was asked for after it, but not one asked for and withdrawn before it", () => {
+    const { state, guard } = setup();
+    const test = guard("fetch");
+    state.quit = true;
+    expect(test()).toBe(false);
+    state.quit = false;
+    expect(test()).toBe(true);
+  });
+  it("holds a command the dispatcher holds while a prompt is open, and only that command", () => {
+    const { state, guard } = setup();
+    state.prompt = true;
+    expect(guard("createBranch")()).toBe(false);
+    expect(guard("activateRepo")()).toBe(false);
+    expect(guard("quickCommit")()).toBe(false);
+    expect(guard("fetch")()).toBe(true);
+    expect(guard("checkUpdates")()).toBe(true);
+    state.prompt = false;
+    expect(guard("createBranch")()).toBe(true);
+  });
+  it("tests the prompt when the chunk lands, not at the pick", () => {
+    const { state, guard } = setup();
+    const test = guard("createBranch");
+    state.prompt = true;
+    expect(test()).toBe(false);
   });
 });
