@@ -158,6 +158,44 @@ fn build_scale_farm() -> ScaleFarm {
     }
 }
 
+/// The variable a debug build reads its live-session observation from
+/// (src/insights/live_sessions.rs). Without it every call here would scan this
+/// machine's process table, and one unrelated agent the scan could not place
+/// (an unverified Manvi session, 2026-11-30) made the CLI's collision check
+/// exit 3: the suite measured the host, not the farm.
+const SESSION_FIXTURE_ENV: &str = "WAYLODE_TEST_SESSION_OBSERVATION";
+
+/// Writes a session observation in which every kind was observed and nothing
+/// is running, or, with `unverified_manvi`, one Manvi session the scan could
+/// not place.
+fn session_fixture(dir: &Path, unverified_manvi: bool) -> PathBuf {
+    let kinds: Vec<Value> = [
+        "claude",
+        "codex",
+        "antigravity",
+        "devcouncil",
+        "manvi",
+        "cursor",
+    ]
+    .iter()
+    .map(|kind| {
+        let unverified: Vec<Value> = if unverified_manvi && *kind == "manvi" {
+            vec![Value::Null]
+        } else {
+            Vec::new()
+        };
+        serde_json::json!({ "kind": kind, "ok": true, "unverified": unverified })
+    })
+    .collect();
+    let path = dir.join(if unverified_manvi {
+        "sessions-unverified.json"
+    } else {
+        "sessions-quiet.json"
+    });
+    fs::write(&path, serde_json::to_vec(&kinds).expect("fixture json")).expect("write fixture");
+    path
+}
+
 fn call_mcp_cli(tool: &str, repo: &Path) -> (i32, Value, String) {
     let log_dir = tempfile::tempdir().expect("log dir");
     let output = Command::new(mcp_bin())
@@ -181,6 +219,9 @@ fn call_mcp_cli(tool: &str, repo: &Path) -> (i32, Value, String) {
 #[test]
 fn forty_two_worktrees_scan_completely_without_truncation_and_fail_closed_when_broken() {
     common::unmetered_spawns();
+    let fixtures = tempfile::tempdir().expect("fixture dir");
+    let _sessions = common::env::bind_env_owned(common::env::env_serial())
+        .set(SESSION_FIXTURE_ENV, session_fixture(fixtures.path(), false));
     let farm = build_scale_farm();
     let repo_str = farm.repo.to_string_lossy().into_owned();
 
@@ -292,4 +333,41 @@ fn forty_two_worktrees_scan_completely_without_truncation_and_fail_closed_when_b
     assert_eq!(broken_json["ok"], false);
     assert_eq!(broken_json["failed_worktrees"], 1);
     assert_eq!(broken_json["truncated"], true);
+}
+
+/// The suite above reads its sessions from a fixture, not from this machine.
+/// Each half alone could pass against a host that happened to match it; both
+/// together pass only when the CLI really reads the fixture.
+#[test]
+fn the_cli_reads_live_sessions_from_the_fixture_and_not_from_the_host() {
+    common::unmetered_spawns();
+    let fixtures = tempfile::tempdir().expect("fixture dir");
+    let main = tempfile::tempdir().expect("repo dir");
+    let repo =
+        waylode_lib::engine::process::canonicalize_plain(main.path()).expect("canonical repo");
+    common::run_git(&repo, &["init", "-q", "-b", "main"]);
+    fs::write(repo.join("seed.txt"), "seed\n").expect("seed");
+    common::run_git(&repo, &["add", "seed.txt"]);
+    common::run_git(&repo, &["commit", "-q", "-m", "initial"]);
+    persist_trust(&repo);
+
+    let serial = common::env::env_serial();
+    {
+        let _planted = common::env::bind_env(&serial)
+            .set(SESSION_FIXTURE_ENV, session_fixture(fixtures.path(), true));
+        let (code, json, stderr) = call_mcp_cli("gitpulse_collision_risk", &repo);
+        assert_eq!(
+            (code, json["sessions_ok"].clone(), json["sessions_error"].clone()),
+            (3, Value::Bool(false), Value::from("manvi: 1 session(s) unverified")),
+            "the planted unverified Manvi session is the only one reported\nstderr={stderr}\npayload={json}"
+        );
+    }
+    let _quiet = common::env::bind_env(&serial)
+        .set(SESSION_FIXTURE_ENV, session_fixture(fixtures.path(), false));
+    let (code, json, stderr) = call_mcp_cli("gitpulse_collision_risk", &repo);
+    assert_eq!(
+        (code, json["sessions_ok"].clone(), json["sessions_error"].clone()),
+        (0, Value::Bool(true), Value::from("")),
+        "a quiet fixture is a quiet host, whatever else runs on this machine\nstderr={stderr}\npayload={json}"
+    );
 }
