@@ -5,6 +5,7 @@ import {
   TERMINAL_DOCK_MIN_HEIGHT,
   clampTerminalDockHeight,
   fitTerminalDockHeight,
+  renderedTerminalDockCssHeight,
   terminalDockCssHeight,
 } from "./dockMetrics";
 
@@ -100,5 +101,22 @@ describe("terminalDockCssHeight", () => {
         }
       }
     }
+  });
+});
+
+describe("renderedTerminalDockCssHeight", () => {
+  it("renders the drag value while a drag is in flight, and the stored value once it ends", () => {
+    expect(renderedTerminalDockCssHeight(false, 520, 300)).toBe(terminalDockCssHeight(520));
+    expect(renderedTerminalDockCssHeight(false, 520, 300)).not.toBe(terminalDockCssHeight(300));
+    // Released: the drag is null and the store holds what the drag committed.
+    expect(renderedTerminalDockCssHeight(false, null, 520)).toBe(terminalDockCssHeight(520));
+  });
+
+  it("gives an expanded dock the whole column: the largest request with no reserve", () => {
+    const expanded = renderedTerminalDockCssHeight(true, null, 300);
+    expect(expanded).toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0));
+    expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
+    // A drag started from the expanded state is not what an expanded dock renders.
+    expect(renderedTerminalDockCssHeight(true, 520, 300)).toBe(expanded);
   });
 });

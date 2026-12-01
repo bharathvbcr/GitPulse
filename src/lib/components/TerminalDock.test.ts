@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import TerminalDock from "./TerminalDock.svelte";
+import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "TerminalDock.svelte"), "utf8");
@@ -89,9 +90,38 @@ describe("TerminalDock", () => {
     // a window grow the box got its width in one layout pass and its height a render later:
     // two PTY resizes per pane. The fit scheduler cannot tell that second change from a
     // new gesture; the box must change once.
-    expect(source).toContain("terminalDockCssHeight(");
+    expect(source).toContain("renderedTerminalDockCssHeight(");
     expect(source).toContain("`height: ${cssHeight}`");
     expect(source).not.toContain("height: ${height}px");
+  });
+
+  // The box's style height, as the server render writes it into the element.
+  const renderedHeight = (props: Record<string, unknown>): string | undefined => {
+    const body = render(TerminalDock, { props: { open: true, onClose: () => {}, load: loader, ...props } } as never).body;
+    const tag = body.match(/<div[^>]*data-terminal-dock[^>]*>/)?.[0] ?? "";
+    return tag.match(/style="height: ([^;]*);/)?.[1];
+  };
+
+  it("renders the stored height as the box's CSS length, with the view's reserve", () => {
+    expect(renderedHeight({})).toBe(terminalDockCssHeight(TERMINAL_DOCK_DEFAULT_HEIGHT));
+  });
+
+  it("renders an expanded dock with no reserve for the view", () => {
+    const expanded = renderedHeight({ expanded: true });
+    expect(expanded).toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0));
+    expect(expanded).not.toBe(terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT));
+  });
+
+  it("sizes the box from the pending drag value, then the store, through the one owner", () => {
+    // A pointer drag cannot be driven in this node render (no DOM); the value
+    // that picks between drag, store and expanded is dockMetrics'
+    // renderedTerminalDockCssHeight (its test pins each source). What is left to
+    // pin here is that the box takes exactly that, from these three inputs.
+    expect(source).toContain(
+      "renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight)",
+    );
+    expect(source).toContain("`height: ${cssHeight}`");
+    expect(source).toContain("onHeight: (px) => (dragHeight = px)");
   });
 
   it("commits a drag to the store once on release, not on every pointermove", () => {

@@ -56,8 +56,35 @@ export function fitTerminalDockHeight(
  * room is smaller than it, and the request when the room is unknown), so the box
  * changes once. The percentage resolves against the column, a flex container the
  * dock is a direct child of.
+ *
+ * The dock assumes a definite-height parent (the column is a stretched flex item of
+ * `main`). Against an indefinite parent height a percentage inside `min()` makes the
+ * whole `height` behave as `auto`, not as the request.
+ *
+ * `fitPaneHeight` rounds its ceiling (`Math.round`); this form does not. The box can
+ * differ from the script value by under half a pixel on a fractional column height,
+ * and that is accepted: CSS `round()` would match it, but the build targets Chrome
+ * and Edge 111 (vite.config.ts `build.target`), which lack it (it landed in 125), so
+ * using it would drop the whole declaration there. Layout works in fractional units
+ * and snaps at paint, so the difference is not a visible or a PTY-row change.
  */
 export function terminalDockCssHeight(requested: number, minViewHeight = 160): string {
   const wanted = clampTerminalDockHeight(requested);
   return `max(${TERMINAL_DOCK_MIN_HEIGHT}px, min(${wanted}px, calc(100% - ${minViewHeight}px)))`;
+}
+
+/**
+ * The CSS height the dock's box is given: the one owner of which source wins.
+ *
+ * An expanded dock takes the whole column (reserve 0, the view above it has no
+ * height). Otherwise a drag in flight renders its own value, and the stored
+ * preference renders once there is none; the store is written only on release.
+ */
+export function renderedTerminalDockCssHeight(
+  expanded: boolean,
+  dragHeight: number | null,
+  storedHeight: number,
+): string {
+  if (expanded) return terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0);
+  return terminalDockCssHeight(dragHeight !== null ? dragHeight : storedHeight);
 }

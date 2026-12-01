@@ -17,7 +17,7 @@
     TERMINAL_DOCK_RESIZE_STEP,
     clampTerminalDockHeight,
     fitTerminalDockHeight,
-    terminalDockCssHeight,
+    renderedTerminalDockCssHeight,
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
@@ -336,9 +336,7 @@
   // What the box is given: the same height as CSS, resolved against the column in
   // the layout pass, so a window resize moves its height with its width (one fit).
   let cssHeight = $derived(
-    expanded
-      ? terminalDockCssHeight(TERMINAL_DOCK_MAX_HEIGHT, 0)
-      : terminalDockCssHeight(dragHeight !== null ? dragHeight : $interfaceStore.terminalDockHeight),
+    renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
   );
 
   /*
