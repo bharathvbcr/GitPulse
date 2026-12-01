@@ -33,14 +33,17 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names merged into zbus 6; upstream tauri plugins require zbus 5" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive merged into zbus 6; upstream tauri plugins require zbus 5" },
-  # Repeating nonces for *private* (encrypted) cookies after fork(). cookie
-  # compiles that code only with its `private` feature, and this graph enables
-  # none of cookie's features (Tauri depends on it for the `Cookie` type alone),
-  # so the affected code is not in the binary. The fix, 0.18.3, was published
-  # 2026-11-23 and is held back by the 3-day publish cooldown in
-  # .cargo/config.toml until 2026-11-26. Remove this entry and run
-  # `cargo update -p cookie` then.
-  { id = "RUSTSEC-2026-0594", reason = "private-cookie code not compiled (no cookie features enabled); fixed 0.18.3 is inside the publish cooldown until 2026-11-26" },
+  # Wrong scalar multiplication in curve25519-dalek's AVX-512 backend
+  # (published 2026-11-29). Neither copy in this graph compiles that backend:
+  # 5.0.0 (ed25519-dalek 3, x25519-dalek 3) selects it only under
+  # `--cfg curve25519_dalek_backend="avx512"` or the avx512ifma+avx512vl target
+  # features, and nothing here sets RUSTFLAGS, target-cpu or that cfg; 4.1.3
+  # (under snow 0.10) compiles it only on a nightly compiler, and release builds
+  # use stable. snow also uses only x-only X25519, which the advisory exempts.
+  # The only fix, 5.1.0, is inside the 3-day publish cooldown and does not reach
+  # snow's 4.1.3. Revisit by 2026-12-06: `cargo update -p curve25519-dalek@5.0.0`
+  # and drop this entry once snow moves off 4.x.
+  { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled (stable toolchain, no avx512 cfg or target features); fix 5.1.0 is in the publish cooldown and 4.1.3 under snow has no fix" },
 ]
 
 [licenses]
