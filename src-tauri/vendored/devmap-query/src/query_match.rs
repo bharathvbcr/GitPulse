@@ -377,7 +377,9 @@ pub fn symbol_matches(symbol: &str, query: &str) -> bool {
         return false;
     }
     if let Some((_, method)) = tail.rsplit_once('.') {
-        if method == query && (!is_file_node || !has_source_extension(method)) {
+        let bare = method.trim_start_matches(['-', '+']);
+        let matched = method == query || (!bare.is_empty() && bare == query);
+        if matched && (!is_file_node || !has_source_extension(bare)) {
             return true;
         }
     }
@@ -416,7 +418,11 @@ fn scoped_symbol_tail_matches(tail: &str, query: &str, is_file_node: bool) -> bo
         let Some(t_seg) = next_dot_segment_back(&mut t_rest) else {
             return false;
         };
-        if t_seg != q_seg {
+        let leaf_match = segments == 0 && {
+            let bare = t_seg.trim_start_matches(['-', '+']);
+            !bare.is_empty() && bare == q_seg
+        };
+        if t_seg != q_seg && !leaf_match {
             return false;
         }
         segments += 1;
@@ -796,5 +802,27 @@ mod tests {
                 "expected {bad:?} not to match {method_node:?}"
             );
         }
+    }
+
+    #[test]
+    fn objc_method_sign_prefix_matches_bare_and_scoped_queries() {
+        let inst = "src/App.m::Widget.-render";
+        let cls = "src/App.m::Widget.+render";
+        for sym in [inst, cls] {
+            assert!(symbol_matches(sym, "render"), "{sym}");
+            assert!(symbol_matches(sym, "Widget.render"), "{sym}");
+            assert!(symbol_matches(sym, "Widget::render"), "{sym}");
+            assert!(scoped_symbol_matches(sym, "Widget::render"), "{sym}");
+            assert!(traversal_start_matches("render", sym, "src/App.m"), "{sym}");
+            assert!(
+                traversal_start_matches("App.m::Widget.render", sym, "src/App.m"),
+                "{sym}"
+            );
+        }
+        assert!(symbol_matches(inst, "-render"));
+        assert!(symbol_matches(inst, "Widget.-render"));
+        assert!(!symbol_matches(inst, "+render"));
+        assert!(symbol_matches(cls, "+render"));
+        assert!(!symbol_matches(cls, "-render"));
     }
 }

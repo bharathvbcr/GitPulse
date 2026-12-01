@@ -1253,9 +1253,7 @@ fn go_handler_func_conversion(argument: &str) -> Option<&str> {
     let callee = text[..open].trim();
     let converts = match callee.rsplit_once('.') {
         Some((package, name)) => {
-            name == "HandlerFunc"
-                && !package.is_empty()
-                && package.chars().all(is_binding_char)
+            name == "HandlerFunc" && !package.is_empty() && package.chars().all(is_binding_char)
         }
         None => callee == "HandlerFunc",
     };
@@ -3139,7 +3137,13 @@ func Wire(mux *http.ServeMux) {
         let routes = extract_framework_routes("go", source).expect("matchers compile");
         let shape: Vec<(String, String, bool)> = routes
             .iter()
-            .map(|r| (r.path_pattern.clone(), r.handler_name.clone(), r.handler_inline))
+            .map(|r| {
+                (
+                    r.path_pattern.clone(),
+                    r.handler_name.clone(),
+                    r.handler_inline,
+                )
+            })
             .collect();
         assert_eq!(
             shape,

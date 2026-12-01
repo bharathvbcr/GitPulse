@@ -80,7 +80,7 @@ pub fn traversed_resolution_edges(
 pub(super) const TRAVERSAL_MAX_NODES: usize = 5_000;
 
 /// Token cost the budgeter charges for one graph edge, everywhere.
-pub(super) const EDGE_TOKENS: u32 = 25;
+pub const EDGE_TOKENS: u32 = 25;
 /// Token cost of one dead-symbol row, and so the divisor that turns a budget
 /// into how many rows are worth reading.
 pub(super) const DEAD_SYMBOL_TOKENS: u32 = 30;
@@ -206,11 +206,17 @@ pub(super) enum NamesakeRead {
 }
 
 /// The name a call site would record for a symbol: the last segment of a
-/// qualified name, past `::` and past `.`. `a/job.go::YoloJob.record` and
-/// `YoloJob.record` both call `record`. `None` for an empty tail.
+/// qualified name, past `::` and past `.` (stripping any Objective-C `-`/`+`
+/// polarity prefix). `a/job.go::YoloJob.record`, `YoloJob.record`, and
+/// `o/T.m::T.-record` all call `record`. `None` for an empty tail.
 pub(super) fn bare_callee_name(symbol: &str) -> Option<&str> {
     let tail = symbol.rsplit("::").next().unwrap_or(symbol);
-    let tail = tail.rsplit('.').next().unwrap_or(tail).trim();
+    let tail = tail
+        .rsplit('.')
+        .next()
+        .unwrap_or(tail)
+        .trim()
+        .trim_start_matches(['-', '+']);
     (!tail.is_empty()).then_some(tail)
 }
 

@@ -278,6 +278,30 @@ pub enum AnalysisStatus {
     Timeout { reason: String },
 }
 
+impl AnalysisStatus {
+    /// This status, qualified by `reason`: `Ok` becomes `Partial`, and a
+    /// `Partial` or `Timeout` keeps what it held and gains the new reason (a
+    /// timeout is still a partial answer, and the reader needs every reason).
+    ///
+    /// The one place a caller that knows something the analysis cannot (a
+    /// resolver run under a measurement switch, a store carrying old payloads)
+    /// turns that into the persisted status, so `devmap build` and the daemon's
+    /// resync cannot word or order it differently.
+    #[must_use]
+    pub fn qualified_by(self, reason: &str) -> AnalysisStatus {
+        match self {
+            AnalysisStatus::Ok => AnalysisStatus::Partial {
+                reason: reason.to_string(),
+            },
+            AnalysisStatus::Partial { reason: held } | AnalysisStatus::Timeout { reason: held } => {
+                AnalysisStatus::Partial {
+                    reason: format!("{held}; {reason}"),
+                }
+            }
+        }
+    }
+}
+
 impl Default for AnalysisStatus {
     /// A summary nobody filled in reports `Ok`.
     ///
@@ -372,5 +396,41 @@ mod disclosure_tests {
                 "the disclosure must carry the same status the summary recorded"
             );
         }
+    }
+
+    #[test]
+    fn a_status_qualified_by_a_reason_keeps_every_reason_it_held() {
+        let partial = |reason: &str| {
+            format!(
+                "{:?}",
+                AnalysisStatus::Partial {
+                    reason: reason.to_string()
+                }
+            )
+        };
+        assert_eq!(
+            format!("{:?}", AnalysisStatus::Ok.qualified_by("rung off")),
+            partial("rung off")
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                AnalysisStatus::Partial {
+                    reason: "held".to_string()
+                }
+                .qualified_by("rung off")
+            ),
+            partial("held; rung off")
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                AnalysisStatus::Timeout {
+                    reason: "slow".to_string()
+                }
+                .qualified_by("rung off")
+            ),
+            partial("slow; rung off")
+        );
     }
 }

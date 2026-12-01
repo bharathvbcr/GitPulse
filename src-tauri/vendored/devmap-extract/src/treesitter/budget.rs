@@ -1,12 +1,16 @@
 use super::*;
 
+/// One scope's destructured-call locals: local name to `(member, receiver)`,
+/// `None` when the name is bound there more than once.
+pub(super) type DestructuredCallMembers = HashMap<String, Option<(String, String)>>;
+
 thread_local! {
     pub(super) static SCOPE_LOCALS: RefCell<HashMap<usize, HashSet<String>>> =
         RefCell::new(HashMap::new());
     /// Per scope, the JS/TS locals a `const` object pattern destructures from a
     /// call: local name to `(member, receiver)`, `None` when the name is bound
     /// there more than once. See `js_destructured_call_member`.
-    pub(super) static DESTRUCTURED_CALL_MEMBERS: RefCell<HashMap<usize, HashMap<String, Option<(String, String)>>>> =
+    pub(super) static DESTRUCTURED_CALL_MEMBERS: RefCell<HashMap<usize, DestructuredCallMembers>> =
         RefCell::new(HashMap::new());
     /// The deadline for the current file's extraction, readable by helpers that
     /// the walk calls but does not pass arguments to.

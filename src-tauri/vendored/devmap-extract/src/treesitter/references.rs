@@ -35,6 +35,14 @@ pub(super) fn maybe_push_name_reference(
         | "simple_identifier" => ReferenceKind::Name,
         _ => return,
     };
+    // The package or outer-class segments of a written Java type (`p` and `Outer` of
+    // `p.Outer.Inner`, `AAClass` of `AAClass<String>.BBClass`, `Range` of
+    // `Range.@Nullable Spans`) are the grammar's `type_identifier`s too, but they
+    // qualify the type and are no use of a bare type named by them. Recording them
+    // as `TypeQualifier` keeps the written spelling unambiguous.
+    if ref_kind == ReferenceKind::Type && lang == "java" && java_type_segment_is_qualifier(node) {
+        ref_kind = ReferenceKind::TypeQualifier;
+    }
     // Python annotations and `isinstance`/`issubclass` type arguments are
     // ordinary `identifier` nodes. Promote them to Type so resolve can see the
     // class the same way it sees a Rust/Go type annotation.
@@ -679,6 +687,24 @@ pub(super) fn is_defining_name(node: Node) -> bool {
     if is_argument_label(node) || name_field_holds_a_use(node) {
         return false;
     }
+    // C++ `using ext::trimx;` and `namespace a = b::c;` inside a function block
+    // are not local variable declarations; treating their `qualified_identifier`
+    // `name` child as a local binding causes `scope_locals` / `local_bindings`
+    // to shadow the `using` as `LocalBinding`.
+    {
+        let mut anc = bounded_parent(node);
+        while let Some(parent) = anc {
+            match parent.kind() {
+                "using_declaration" | "namespace_alias_definition" => return false,
+                "compound_statement"
+                | "function_definition"
+                | "declaration_list"
+                | "field_declaration_list"
+                | "translation_unit" => break,
+                _ => anc = bounded_parent(parent),
+            }
+        }
+    }
     // A grammar's `name` field is not necessarily a declaration. Java/Lua
     // invocation nodes use it for the callee; recording that use as a local
     // binding suppresses the very call it names (RA1).
@@ -757,11 +783,12 @@ pub(super) fn is_defining_name(node: Node) -> bool {
         };
         // A path segment is a use, not a declaration. `Self::stamp_rule` as a
         // value (`.map(Self::stamp_rule)`) puts `stamp_rule` on the `name`
-        // field of `scoped_identifier`; treating that as a binding suppressed
-        // the only reference the function had.
+        // field of `scoped_identifier`, and C++ `ns::f(x)` puts `f` on the
+        // `name` field of `qualified_identifier`; treating either as a binding
+        // both suppressed the reference and filed `f` into `scope_locals`.
         if matches!(
             parent.kind(),
-            "scoped_identifier" | "scoped_type_identifier"
+            "scoped_identifier" | "scoped_type_identifier" | "qualified_identifier"
         ) {
             return false;
         }
@@ -883,4 +910,54 @@ pub(super) fn is_binding_wrapper(kind: &str) -> bool {
             | "pattern"
     ) || kind.ends_with("_pattern")
         || kind.ends_with("_target")
+}
+
+/// Whether a Java `type_identifier` is a qualifier segment of a written type: in
+/// `p.Outer.Inner` (`scoped_type_identifier` nested to the left), `AAClass<String>.BBClass`
+/// (a `generic_type` base qualifying an inner type), or `Range.@Nullable Spans`
+/// (an annotated inner type), every segment before the last type segment.
+fn java_type_segment_is_qualifier(node: Node) -> bool {
+    let mut current = node;
+    while let Some(parent) = bounded_parent(current) {
+        match parent.kind() {
+            "scoped_type_identifier" => {
+                let mut cursor = parent.walk();
+                let last_type_child = parent
+                    .named_children(&mut cursor)
+                    .filter(|child| {
+                        !matches!(
+                            child.kind(),
+                            "annotation"
+                                | "marker_annotation"
+                                | "comment"
+                                | "line_comment"
+                                | "block_comment"
+                        )
+                    })
+                    .last();
+                if last_type_child.is_none_or(|last| last.id() != current.id()) {
+                    return true;
+                }
+                current = parent;
+            }
+            "generic_type" => {
+                // Only the base type (first named child) of `AAClass<String>`
+                // can qualify an enclosing `scoped_type_identifier`; a type
+                // argument inside `<...>` is never a qualifier of the outer type.
+                if parent
+                    .named_child(0)
+                    .is_some_and(|first| first.id() == current.id())
+                {
+                    current = parent;
+                } else {
+                    return false;
+                }
+            }
+            "annotated_type" if !matches!(current.kind(), "annotation" | "marker_annotation") => {
+                current = parent;
+            }
+            _ => return false,
+        }
+    }
+    false
 }

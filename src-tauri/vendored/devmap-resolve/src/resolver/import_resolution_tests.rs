@@ -1057,8 +1057,14 @@ fn root_go_package_resolves_root_files_and_excludes_tests() {
     let files = [
         ("handle.go", "package pkg\nfunc Open() {}\n"),
         ("buffer.go", "package pkg\nfunc NewBuffer() {}\n"),
-        ("handle_external_test.go", "package pkg_test\nfunc TestExt() {}\n"),
-        ("handle_internal_test.go", "package pkg\nfunc TestInt() {}\n"),
+        (
+            "handle_external_test.go",
+            "package pkg_test\nfunc TestExt() {}\n",
+        ),
+        (
+            "handle_internal_test.go",
+            "package pkg\nfunc TestInt() {}\n",
+        ),
         ("README.md", "# pkg\n"),
         ("sub/sub.go", "package sub\nfunc Sub() {}\n"),
     ];
@@ -1079,14 +1085,8 @@ fn root_go_package_resolves_root_files_and_excludes_tests() {
         ["buffer.go", "handle.go"],
         "`go_files_in_dir(\"\")` must map root to `.` and exclude `*_test.go`"
     );
-    assert_eq!(
-        resolver.go_files_in_dir("."),
-        ["buffer.go", "handle.go"]
-    );
-    assert_eq!(
-        resolver.go_files_in_dir("/"),
-        ["buffer.go", "handle.go"]
-    );
+    assert_eq!(resolver.go_files_in_dir("."), ["buffer.go", "handle.go"]);
+    assert_eq!(resolver.go_files_in_dir("/"), ["buffer.go", "handle.go"]);
     assert_eq!(
         resolver.resolve_go_import("example.com/pkg"),
         ["buffer.go", "handle.go"],
@@ -1125,6 +1125,8 @@ fn root_go_package_resolves_root_files_and_excludes_tests() {
     test_only_resolver.index_extractions(&test_only);
     test_only_resolver.index_go_modules(&[module("", "example.com/pkg", &[])]);
     assert!(test_only_resolver.go_files_in_dir("").is_empty());
-    assert!(test_only_resolver.resolve_go_import("example.com/pkg").is_empty());
+    assert!(test_only_resolver
+        .resolve_go_import("example.com/pkg")
+        .is_empty());
     assert!(test_only_resolver.go_package_dirs().next().is_none());
 }

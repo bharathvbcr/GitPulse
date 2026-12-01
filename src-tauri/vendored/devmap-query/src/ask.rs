@@ -206,6 +206,64 @@ pub fn personalized_pagerank(
     Ok(rank)
 }
 
+/// What an `ask` walk is answering for. One value per surface, so the two
+/// ways the evidence pack differs from plain `ask` travel together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskShape {
+    /// Plain `ask` (CLI `devmap ask`, MCP `devmap_ask`): hits in blended score
+    /// order, each budgeted at its whole source. Tests keep their score place,
+    /// because this answer has no other channel that names them.
+    Hits,
+    /// `ask --evidence` (MCP `devmap_ask_evidence`): implementation hits ahead
+    /// of test hits ([`implementation_first`]), budgeted as the pack prints them
+    /// ([`crate::evidence::fold_aware_take`]). Tests the order pushes past the
+    /// budget are still named, by the pack's `related_tests`.
+    Evidence,
+}
+
+impl AskShape {
+    pub(crate) fn fold_aware(self) -> bool {
+        self == Self::Evidence
+    }
+}
+
+/// An `ask --evidence` ordering with every implementation hit ahead of every
+/// test hit. Plain `ask` does not use it; see [`AskShape`].
+///
+/// A test is named for the behaviour it checks
+/// (`TestInputsLogNeverContainsValuesEvenWhenStoredValuesOverlap`), so it
+/// shares more of a plain-language question's words than the code it tests.
+/// Ranked on score alone it takes the head of the page, and the budget cuts off
+/// the implementation the question is about. On ten bug reports across four
+/// repositories, test files took list slots ahead of the file the fix went
+/// into on seven: on five that file was pushed down, and on two it was cut
+/// from the page (`benchmarks/agenttokens/PREREG.md`, "Ranking fix",
+/// 2026-11-29).
+///
+/// The answer to "where does this happen" is the code that does it. The tests
+/// that check it follow, so they are what the budget cuts first, and the pack's
+/// `related_tests` still names the test files that reach the implementation
+/// hits. Nothing is dropped and no weight is involved: each group keeps the
+/// blended score order it arrived in, because the partition is stable.
+///
+/// A hit is a test by the per-unit rule the evidence pack labels it with: its
+/// path is a test path, or a test runner invokes it (`test_symbols`, keyed by
+/// qualified name).
+pub(crate) fn implementation_first(
+    symbols: &[devmap_store::StoredSymbol],
+    ordered: Vec<(usize, f32)>,
+    test_symbols: &HashSet<String>,
+) -> Vec<(usize, f32)> {
+    let (mut implementation, tests): (Vec<_>, Vec<_>) =
+        ordered.into_iter().partition(|&(position, _)| {
+            let symbol = &symbols[position];
+            !(crate::engine::is_test_path(&symbol.path)
+                || test_symbols.contains(&symbol.qualified_name))
+        });
+    implementation.extend(tests);
+    implementation
+}
+
 /// How many of the best TF-IDF matches the coverage note judges.
 ///
 /// The first page an agent reads, not the whole tail: a weak head under a

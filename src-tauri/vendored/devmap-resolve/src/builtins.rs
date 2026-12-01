@@ -1132,6 +1132,70 @@ pub fn is_java_lang_type(name: &str) -> bool {
     JAVA_LANG_TYPES.binary_search(&name).is_ok()
 }
 
+/// Canonical FQNs of standard JDK marker/functional/core interfaces (plus
+/// `java.lang.Object`) that declare **zero** nested member types.
+///
+/// Implementing or extending one of these external JDK types can never inject
+/// an inherited member type into a Java subclass, so it must not trigger the
+/// `"external supertype may declare member type"` abstention (JLS 6.5.5.2).
+/// Types that DO declare nested member types (such as `java.lang.Thread`,
+/// which declares `Thread.State`, or `java.util.Map`, which declares
+/// `Map.Entry`) are deliberately omitted so shadowing abstention stays sound.
+///
+/// Sorted for `binary_search`.
+pub const JAVA_MEMBERLESS_JDK_FQNS: &[&str] = &[
+    "java.io.Closeable",
+    "java.io.Externalizable",
+    "java.io.Flushable",
+    "java.io.Serializable",
+    "java.lang.Appendable",
+    "java.lang.AutoCloseable",
+    "java.lang.CharSequence",
+    "java.lang.Cloneable",
+    "java.lang.Comparable",
+    "java.lang.Iterable",
+    "java.lang.Object",
+    "java.lang.Readable",
+    "java.lang.Runnable",
+    "java.util.Comparator",
+    "java.util.Enumeration",
+    "java.util.EventListener",
+    "java.util.Formattable",
+    "java.util.Iterator",
+    "java.util.RandomAccess",
+    "java.util.concurrent.Callable",
+    "java.util.function.BiConsumer",
+    "java.util.function.BiFunction",
+    "java.util.function.BiPredicate",
+    "java.util.function.BinaryOperator",
+    "java.util.function.BooleanSupplier",
+    "java.util.function.Consumer",
+    "java.util.function.DoubleConsumer",
+    "java.util.function.DoubleFunction",
+    "java.util.function.DoublePredicate",
+    "java.util.function.DoubleSupplier",
+    "java.util.function.Function",
+    "java.util.function.IntConsumer",
+    "java.util.function.IntFunction",
+    "java.util.function.IntPredicate",
+    "java.util.function.IntSupplier",
+    "java.util.function.LongConsumer",
+    "java.util.function.LongFunction",
+    "java.util.function.LongPredicate",
+    "java.util.function.LongSupplier",
+    "java.util.function.Predicate",
+    "java.util.function.Supplier",
+    "java.util.function.ToDoubleFunction",
+    "java.util.function.ToIntFunction",
+    "java.util.function.ToLongFunction",
+    "java.util.function.UnaryOperator",
+];
+
+/// Whether `fqn` is a known JDK type that declares zero nested member types.
+pub fn is_java_memberless_jdk_fqn(fqn: &str) -> bool {
+    JAVA_MEMBERLESS_JDK_FQNS.binary_search(&fqn).is_ok()
+}
+
 /// Swift standard-library **free functions**, from the Swift Standard Library
 /// reference. Swift is a primary language for this repository, so a bare call
 /// to one of these is expected-unresolvable rather than a defect.
@@ -1430,6 +1494,280 @@ pub const KOTLIN_BUILTINS: &[&str] = &[
 /// `sleep`, `rand`, `gets`, `lambda`, `proc`, `freeze`. Enumerable methods
 /// (`each`, `map`, `select`) are absent for a structural reason instead: they
 /// are called on a receiver, and the builtin rung only ever sees a bare callee.
+/// Kotlin's default imports, as `(package, names)` rows of declarations the
+/// language makes visible in every file with no import: `kotlin.*`,
+/// `kotlin.annotation.*`, `kotlin.collections.*`, `kotlin.comparisons.*`,
+/// `kotlin.io.*`, `kotlin.ranges.*`, `kotlin.sequences.*`, `kotlin.text.*`,
+/// `kotlin.math.*`, and on the JVM `java.lang.*` and `kotlin.jvm.*`
+/// (<https://kotlinlang.org/docs/packages.html>, "Default imports").
+///
+/// **Incomplete on purpose** (design Q7). Each row lists the commonly written
+/// names of its package, not every declaration; a name missing here is
+/// answered `Unbound`, never assumed external, so an incomplete entry costs
+/// recall and never produces a wrong edge. First match wins, so a name two
+/// packages declare (`Long`, `Iterable`) is listed under the package the
+/// language resolves it to.
+pub const KOTLIN_DEFAULT_TYPES: &[(&str, &[&str])] = &[
+    (
+        "kotlin",
+        &[
+            "Any",
+            "Unit",
+            "Nothing",
+            "String",
+            "Int",
+            "Long",
+            "Short",
+            "Byte",
+            "Double",
+            "Float",
+            "Boolean",
+            "Char",
+            "Number",
+            "Array",
+            "ByteArray",
+            "ShortArray",
+            "IntArray",
+            "LongArray",
+            "FloatArray",
+            "DoubleArray",
+            "BooleanArray",
+            "CharArray",
+            "Comparable",
+            "Enum",
+            "Throwable",
+            "Exception",
+            "Error",
+            "RuntimeException",
+            "IllegalArgumentException",
+            "IllegalStateException",
+            "UnsupportedOperationException",
+            "IndexOutOfBoundsException",
+            "NoSuchElementException",
+            "ArithmeticException",
+            "ClassCastException",
+            "NullPointerException",
+            "NumberFormatException",
+            "Pair",
+            "Triple",
+            "Result",
+            "Lazy",
+            "CharSequence",
+            "Annotation",
+            "Function",
+            "Deprecated",
+            "Suppress",
+            "UInt",
+            "ULong",
+            "UByte",
+            "UShort",
+        ],
+    ),
+    (
+        "kotlin.collections",
+        &[
+            "Iterable",
+            "MutableIterable",
+            "Collection",
+            "MutableCollection",
+            "List",
+            "MutableList",
+            "Set",
+            "MutableSet",
+            "Map",
+            "MutableMap",
+            "Iterator",
+            "MutableIterator",
+            "ListIterator",
+            "MutableListIterator",
+            "ArrayList",
+            "HashMap",
+            "HashSet",
+            "LinkedHashMap",
+            "LinkedHashSet",
+            "Grouping",
+            "IndexedValue",
+        ],
+    ),
+    ("kotlin.sequences", &["Sequence"]),
+    (
+        "kotlin.ranges",
+        &[
+            "IntRange",
+            "LongRange",
+            "CharRange",
+            "ClosedRange",
+            "IntProgression",
+            "LongProgression",
+            "CharProgression",
+            "OpenEndRange",
+        ],
+    ),
+    (
+        "kotlin.text",
+        &[
+            "StringBuilder",
+            "Regex",
+            "Charsets",
+            "MatchResult",
+            "Appendable",
+        ],
+    ),
+    (
+        "kotlin.jvm",
+        &[
+            "JvmStatic",
+            "JvmField",
+            "JvmOverloads",
+            "JvmName",
+            "JvmSuppressWildcards",
+            "JvmWildcard",
+            "Volatile",
+            "Transient",
+            "Synchronized",
+            "Strictfp",
+            "JvmInline",
+        ],
+    ),
+    (
+        "java.lang",
+        &[
+            "Object",
+            "Thread",
+            "Runnable",
+            "Class",
+            "ClassLoader",
+            "Math",
+            "StrictMath",
+            "System",
+            "StringBuffer",
+            "Process",
+            "ProcessBuilder",
+            "Runtime",
+            "Cloneable",
+            "AutoCloseable",
+            "InterruptedException",
+            "StackOverflowError",
+            "OutOfMemoryError",
+            "AssertionError",
+            "SecurityException",
+            "CloneNotSupportedException",
+            "Void",
+            "ThreadLocal",
+            "StackTraceElement",
+        ],
+    ),
+];
+
+/// Kotlin's default-imported top-level functions: the same shape and the same
+/// "incomplete on purpose" contract as [`KOTLIN_DEFAULT_TYPES`].
+pub const KOTLIN_DEFAULT_FUNCTIONS: &[(&str, &[&str])] = &[
+    (
+        "kotlin",
+        &[
+            "require",
+            "requireNotNull",
+            "check",
+            "checkNotNull",
+            "error",
+            "TODO",
+            "repeat",
+            "run",
+            "with",
+            "lazy",
+            "synchronized",
+            "assert",
+            "arrayOf",
+            "arrayOfNulls",
+            "intArrayOf",
+            "longArrayOf",
+            "doubleArrayOf",
+            "booleanArrayOf",
+            "charArrayOf",
+            "byteArrayOf",
+            "shortArrayOf",
+            "floatArrayOf",
+            "emptyArray",
+            "to",
+            "also",
+            "let",
+            "apply",
+            "takeIf",
+            "takeUnless",
+        ],
+    ),
+    (
+        "kotlin.comparisons",
+        &["maxOf", "minOf", "compareBy", "compareValues"],
+    ),
+    (
+        "kotlin.collections",
+        &[
+            "listOf",
+            "mutableListOf",
+            "arrayListOf",
+            "emptyList",
+            "mapOf",
+            "mutableMapOf",
+            "emptyMap",
+            "hashMapOf",
+            "linkedMapOf",
+            "setOf",
+            "mutableSetOf",
+            "emptySet",
+            "hashSetOf",
+            "linkedSetOf",
+            "listOfNotNull",
+            "buildList",
+            "buildMap",
+            "buildSet",
+        ],
+    ),
+    (
+        "kotlin.io",
+        &["println", "print", "readLine", "readln", "readlnOrNull"],
+    ),
+    (
+        "kotlin.sequences",
+        &[
+            "sequenceOf",
+            "sequence",
+            "emptySequence",
+            "generateSequence",
+        ],
+    ),
+    ("kotlin.text", &["buildString", "StringBuilder"]),
+];
+
+/// The fully qualified name a language gives a name with no import, if the
+/// default-import tables know it. `types_only` is the type namespace; the value
+/// namespace also admits the default-imported functions (a type name is a
+/// constructor call there).
+///
+/// `None` means "not known to be default-imported", which a caller must read as
+/// `Unbound`, never as "external": the tables are incomplete by design.
+pub fn default_import(lang: &str, name: &str, types_only: bool) -> Option<String> {
+    match lang {
+        "kotlin" => {
+            let found = |table: &[(&'static str, &[&str])]| {
+                table
+                    .iter()
+                    .find(|(_, names)| names.contains(&name))
+                    .map(|(package, _)| format!("{package}.{name}"))
+            };
+            found(KOTLIN_DEFAULT_TYPES).or_else(|| {
+                if types_only {
+                    None
+                } else {
+                    found(KOTLIN_DEFAULT_FUNCTIONS)
+                }
+            })
+        }
+        "java" => is_java_lang_type(name).then(|| format!("java.lang.{name}")),
+        _ => None,
+    }
+}
+
 pub const RUBY_BUILTINS: &[&str] = &[
     "__method__",
     "at_exit",
@@ -1578,6 +1916,7 @@ mod tests {
             ("php", PHP_BUILTINS),
             ("rust prelude types", RUST_PRELUDE_TYPES),
             ("java.lang types", JAVA_LANG_TYPES),
+            ("java memberless JDK types", JAVA_MEMBERLESS_JDK_FQNS),
             ("shell", SHELL_BUILTINS),
         ] {
             let mut sorted = table.to_vec();

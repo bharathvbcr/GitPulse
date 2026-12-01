@@ -1527,6 +1527,38 @@ mod radius_note_tests {
         );
         assert!(!note.contains("indexed root"), "{note}");
     }
+
+    #[test]
+    fn cstyle_java_csharp_and_generic_do_not_bleed_into_radius_note() {
+        let mk = |path: &str| RadiusSite {
+            source_file: path.into(),
+            callee_name: "shared_op".into(),
+            receiver: Some("x".into()),
+        };
+        let check = |target_fam: LangFamily, site_path: &str| {
+            let keys = vec![("shared_op".to_string(), BTreeSet::from([target_fam]))];
+            let found = BTreeMap::from([("shared_op".to_string(), (vec![mk(site_path)], false))]);
+            radius_note(RadiusSide::Callers, &keys, 0, found)
+        };
+
+        // CStyle admits C/C++ but excludes Java and C#.
+        assert!(check(LangFamily::CStyle, "cpp/use.cpp").is_some());
+        assert!(check(LangFamily::CStyle, "java/Svc.java").is_none());
+        assert!(check(LangFamily::CStyle, "cs/Svc.cs").is_none());
+
+        // Java admits Java only.
+        assert!(check(LangFamily::Java, "java/Svc.java").is_some());
+        assert!(check(LangFamily::Java, "c/use.c").is_none());
+        assert!(check(LangFamily::Java, "cs/Svc.cs").is_none());
+
+        // CSharp admits C# only.
+        assert!(check(LangFamily::CSharp, "cs/Svc.cs").is_some());
+        assert!(check(LangFamily::CSharp, "c/use.c").is_none());
+        assert!(check(LangFamily::CSharp, "java/Svc.java").is_none());
+
+        // Generic is inert: never admits even another Generic file.
+        assert!(check(LangFamily::Generic, "misc/a.unknown_ext").is_none());
+    }
 }
 
 #[cfg(test)]
