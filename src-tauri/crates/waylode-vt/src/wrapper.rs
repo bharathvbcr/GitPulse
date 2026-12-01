@@ -84,6 +84,26 @@ impl<L: EventListener> Guard<'_, L> {
         self.term.grid()[line][last].flags.contains(Flags::WRAPLINE)
     }
 
+    /// ED 1 with the cursor on row 1: the engine only clears the rows above the cursor when
+    /// `cursor.line > 1` (term/mod.rs:1761), so row 0 survives. Clear it here, then let the
+    /// engine do the rest (row 1 up to the cursor column).
+    fn clear_row_zero_for_ed1(&mut self, mode: &ClearMode) {
+        if self.switches.ed1_first_row
+            && matches!(mode, ClearMode::Above)
+            && self.term.grid().cursor.point.line == Line(1)
+        {
+            self.term.grid_mut().reset_region(..Line(1));
+        }
+    }
+
+    /// A vertical move ends the pending wrap: xterm resets it in its cursor-movement
+    /// functions and xterm.js clamps the cursor column (a pending wrap is x == cols there).
+    fn end_pending_wrap(&mut self) {
+        if self.switches.index_clears_pending_wrap {
+            self.term.grid_mut().cursor.input_needs_wrap = false;
+        }
+    }
+
     fn follow_column_mode(&mut self, mode: PrivateMode) {
         if mode == PrivateMode::Named(NamedPrivateMode::ColumnMode) {
             self.shadow.reset(self.term.screen_lines());
@@ -202,6 +222,7 @@ impl<L: EventListener> Handler for Guard<'_, L> {
             self.term.grid_mut().reset_region(..);
             return;
         }
+        self.clear_row_zero_for_ed1(&mode);
         Handler::clear_screen(&mut *self.term, mode)
     }
 
@@ -225,6 +246,27 @@ impl<L: EventListener> Handler for Guard<'_, L> {
     fn reset_state(&mut self) {
         self.shadow.reset(self.term.screen_lines());
         Handler::reset_state(&mut *self.term)
+    }
+
+    /// LF, VT, FF, IND and NEL reach the engine here. The engine keeps a pending wrap across
+    /// them, so text after a bare LF at the last column would wrap onto a blank continued row.
+    /// Its own wrap (`wrapline`, `Term::newline`) calls the engine's linefeed directly and
+    /// does not pass through here, which is right: that wrap ends the pending state itself.
+    fn linefeed(&mut self) {
+        Handler::linefeed(&mut *self.term);
+        self.end_pending_wrap();
+    }
+
+    fn newline(&mut self) {
+        Handler::newline(&mut *self.term);
+        self.end_pending_wrap();
+    }
+
+    /// RI: xterm.js clamps the cursor column on entry (`reverseIndex`, InputHandler.ts:3404-3417),
+    /// which ends a pending wrap, as the engine's does not.
+    fn reverse_index(&mut self) {
+        Handler::reverse_index(&mut *self.term);
+        self.end_pending_wrap();
     }
 
     /// SGR 21 is double underline in ECMA-48 and xterm; the engine cancels bold.
@@ -255,10 +297,8 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn put_tab(&mut self, count: u16);
         fn backspace(&mut self);
         fn carriage_return(&mut self);
-        fn linefeed(&mut self);
         fn bell(&mut self);
         fn substitute(&mut self);
-        fn newline(&mut self);
         fn set_horizontal_tabstop(&mut self);
         fn scroll_up(&mut self, arg0: usize);
         fn scroll_down(&mut self, arg0: usize);
@@ -273,7 +313,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn clear_line(&mut self, mode: LineClearMode);
         fn clear_tabs(&mut self, mode: TabulationClearMode);
         fn set_tabs(&mut self, interval: u16);
-        fn reverse_index(&mut self);
         fn set_mode(&mut self, mode: Mode);
         fn unset_mode(&mut self, mode: Mode);
         fn report_mode(&mut self, mode: Mode);
@@ -442,7 +481,13 @@ mod tests {
             f(&mut self.raw);
             f(&mut Guard::new(
                 &mut self.fixed,
-                Switches::default(),
+                // This property is about the continuation flag alone; the two vertical-move
+                // and ED 1 corrections change cells by design (tests/ed1_and_pending_wrap.rs).
+                Switches {
+                    ed1_first_row: false,
+                    index_clears_pending_wrap: false,
+                    ..Switches::default()
+                },
                 &mut self.shadow,
             ));
         }

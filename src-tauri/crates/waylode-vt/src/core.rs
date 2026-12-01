@@ -27,6 +27,10 @@ pub struct Switches {
     pub ed2_in_place: bool,
     /// SGR 21 selects double underline (ECMA-48, xterm) instead of cancelling bold.
     pub sgr21_double_underline: bool,
+    /// `ESC[1J` with the cursor on row 1 also clears row 0 (the engine's off-by-one skips it).
+    pub ed1_first_row: bool,
+    /// LF, VT, FF, IND, NEL and RI end a pending wrap, as in xterm and xterm.js.
+    pub index_clears_pending_wrap: bool,
 }
 
 impl Default for Switches {
@@ -35,6 +39,8 @@ impl Default for Switches {
             keep_wrap_flag: true,
             ed2_in_place: true,
             sgr21_double_underline: true,
+            ed1_first_row: true,
+            index_clears_pending_wrap: true,
         }
     }
 }
@@ -46,6 +52,8 @@ impl Switches {
             keep_wrap_flag: false,
             ed2_in_place: false,
             sgr21_double_underline: false,
+            ed1_first_row: false,
+            index_clears_pending_wrap: false,
         }
     }
 }

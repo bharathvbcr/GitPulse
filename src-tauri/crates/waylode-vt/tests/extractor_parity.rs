@@ -194,6 +194,12 @@ fn pinned() -> Vec<Pinned> {
             10,
             "\u{2764}\u{fe0f}abcdefghij".as_bytes(),
         ),
+        eq(
+            "ed1-on-row-1-clears-row-0",
+            6,
+            10,
+            b"aaaaaaaaaabbb\x1b[2;2H\x1b[1J",
+        ),
         eq("ed2-in-place", 6, 20, b"a\r\nb\x1b[2J\x1b[Hc"),
         eq("ed3", 6, 20, b"a\r\nb\x1b[3J"),
         eq(
@@ -288,15 +294,6 @@ fn pinned() -> Vec<Pinned> {
             &["", "abc"],
         ),
         diff(
-            "ed1-on-row-1-leaves-row-0-in-the-engine",
-            6,
-            10,
-            b"aaaaaaaaaabbb\x1b[2;2H\x1b[1J",
-            c(&["ed1"]),
-            &["", "  b"],
-            &["aaaaaaaaaa  b"],
-        ),
-        diff(
             "tab-at-a-pending-wrap",
             6,
             10,
@@ -306,13 +303,13 @@ fn pinned() -> Vec<Pinned> {
             &["aaaaaaaaaab"],
         ),
         diff(
-            "lf-keeps-a-pending-wrap-in-the-engine",
+            "lf-ends-the-pending-wrap-as-xterm-does",
             6,
             10,
             b"aaaaaaaaaa\nb",
             Class::Margin,
             &["aaaaaaaaaa", "", "b"],
-            &["aaaaaaaaaa", "          b"],
+            &["aaaaaaaaaa", "         b"],
         ),
         diff(
             "dch-at-a-pending-wrap",
@@ -410,7 +407,7 @@ fn bare_lf_blocks_of_64k_wrap_across_a_28x120_viewport() {
     flood.extend_from_slice(b"\n");
     let stream = flood.repeat(48);
     let class = classify(28, 120, &stream);
-    // A bare LF keeps the engine's pending wrap (see the pinned lf case); vt100 does not.
+    // vt100 and the wrapper still part ways at the margin on a bare LF (see the pinned lf case).
     assert_eq!(class, Class::Margin);
 }
 
@@ -548,7 +545,7 @@ fn synthetic_streams_have_no_unexplained_difference() {
 /// differing (raw engine) into agreeing (wrapper); SGR 21 has no text effect.
 #[test]
 fn wrapper_corrections_never_cause_a_difference_with_vt100() {
-    let off: [(&str, Switches); 4] = [
+    let off: [(&str, Switches); 6] = [
         ("all corrections off", Switches::none()),
         (
             "keep_wrap_flag off",
@@ -571,11 +568,25 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
                 ..Switches::default()
             },
         ),
+        (
+            "ed1_first_row off",
+            Switches {
+                ed1_first_row: false,
+                ..Switches::default()
+            },
+        ),
+        (
+            "index_clears_pending_wrap off",
+            Switches {
+                index_clears_pending_wrap: false,
+                ..Switches::default()
+            },
+        ),
     ];
     let trim =
         |v: &[String]| -> Vec<String> { v.iter().map(|l| l.trim_end().to_string()).collect() };
-    let mut caused = [0usize; 4]; // differs from vt100 with the correction on, agrees with it off
-    let mut fixed = [0usize; 4]; // agrees with vt100 with the correction on, differs with it off
+    let mut caused = [0usize; 6]; // differs from vt100 with the correction on, agrees with it off
+    let mut fixed = [0usize; 6]; // agrees with vt100 with the correction on, differs with it off
     for (_, alphabet) in ALPHABETS {
         for seed in 1..=150u64 {
             let mut rng = Rng(seed * 7919 + 13);
@@ -598,8 +609,7 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
         );
     }
     assert_eq!(
-        caused,
-        [0, 0, 0, 0],
+        caused, [0; 6],
         "a correction made a stream differ from vt100"
     );
     assert!(
@@ -611,13 +621,20 @@ fn wrapper_corrections_never_cause_a_difference_with_vt100() {
         "the write-path wrap flag never mattered: the alphabet does not exercise it"
     );
     assert_eq!(fixed[3], 0, "SGR 21 has no text effect");
-    // The bare-LF-at-a-pending-wrap difference (pinned above) is the raw engine's, not the wrapper's.
-    for sw in [Switches::default(), Switches::none()] {
-        assert_eq!(
-            run_ours_with(sw, 6, 10, b"aaaaaaaaaa\nb")[..2],
-            strs(&["aaaaaaaaaa", "          b"])[..]
-        );
-    }
+    assert!(
+        fixed[4] > 0,
+        "ED 1 on row 1 never mattered: the alphabet does not exercise it"
+    );
+    // A bare LF at a pending wrap: the raw engine joins B onto a blank continued row; the
+    // wrapper puts B in the last column of the next row (xterm, xterm.js).
+    assert_eq!(
+        run_ours_with(Switches::none(), 6, 10, b"aaaaaaaaaa\nb")[..2],
+        strs(&["aaaaaaaaaa", "          b"])[..]
+    );
+    assert_eq!(
+        run_ours_with(Switches::default(), 6, 10, b"aaaaaaaaaa\nb")[..2],
+        strs(&["aaaaaaaaaa", "         b"])[..]
+    );
 }
 
 /// Real transcripts are private and never committed: counts only, no paths, no content.

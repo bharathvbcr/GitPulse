@@ -183,10 +183,6 @@ fn line_ops(b: &[u8]) -> Option<usize> {
     matches!(rest.get(n), Some(b'L' | b'M' | b'S' | b'T')).then_some(2 + n + 1)
 }
 
-fn ed1(b: &[u8]) -> Option<usize> {
-    b.starts_with(b"\x1b[1J").then_some(4)
-}
-
 fn sgr21(b: &[u8]) -> Option<usize> {
     b.starts_with(b"\x1b[21m").then_some(5)
 }
@@ -203,7 +199,6 @@ const GROUPS: &[(&str, Matcher)] = &[
     ("sync", sync),
     ("colon-sgr", colon_sgr),
     ("sgr21", sgr21),
-    ("ed1", ed1),
     ("il/dl/su/sd", line_ops),
     ("emoji-width", emoji_width),
     ("zero-width", zero_width),

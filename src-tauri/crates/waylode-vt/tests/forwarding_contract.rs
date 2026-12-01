@@ -179,6 +179,9 @@ fn hand_written_methods_are_exactly_the_known_set() {
         "set_private_mode",
         "unset_private_mode",
         "reset_state",
+        "linefeed",
+        "newline",
+        "reverse_index",
     ]
     .into_iter()
     .map(String::from)

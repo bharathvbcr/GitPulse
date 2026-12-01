@@ -221,6 +221,8 @@ fn intercepts_off() -> Switches {
         keep_wrap_flag: true,
         ed2_in_place: false,
         sgr21_double_underline: false,
+        ed1_first_row: false,
+        index_clears_pending_wrap: false,
     }
 }
 

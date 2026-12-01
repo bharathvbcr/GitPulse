@@ -2,12 +2,15 @@
 //! wrapper.
 //!
 //! The wrapper forwards every `Handler` method to the engine and corrects
-//! three engine behaviours (each behind a switch in [`Switches`]):
+//! five engine behaviours (each behind a switch in [`Switches`]):
 //!
 //! * a write into the last cell of a soft-wrapped row clears the row's
 //!   continuation flag (`WRAPLINE`);
 //! * `ESC[2J` on the primary screen pushes the screen into scrollback;
-//! * SGR 21 cancels bold instead of selecting double underline.
+//! * SGR 21 cancels bold instead of selecting double underline;
+//! * `ESC[1J` with the cursor on row 1 leaves row 0 (an off-by-one in the engine);
+//! * LF, VT, FF, IND, NEL and RI keep a pending wrap, so the next glyph wraps onto a blank
+//!   continued row (xterm and xterm.js end the pending wrap).
 //!
 //! The synchronized-update (DEC 2026) timeout is vte's own `StdSyncHandler`, which is
 //! already a flag: it answers `pending_timeout` from "a timeout was set and not cleared",

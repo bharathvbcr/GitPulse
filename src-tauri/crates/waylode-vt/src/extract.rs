@@ -2,7 +2,15 @@
 //! `extract_parser_logical_lines` (src-tauri/src/terminal/orchestrate.rs), over the
 //! engine grid instead of a vt100 screen.
 //!
-//! Contract (what M2 relies on to swap this in without touching a caller):
+//! The contract matches the vt100 extractor except in one place, which callers can see (the
+//! last bullet): a swap is therefore not caller-neutral. Plan for M2: Wait's pattern check
+//! (orchestrate.rs:4296, 4314) and Read's `grep` (:5519, :5524) test `contains(pat)` on lines
+//! that used to keep written trailing spaces. They get a matcher that tries the literal
+//! pattern first and, when the pattern ends in spaces, also the pattern with those spaces
+//! trimmed anchored at the end of a line. A prompt such as `"$ "` then still matches the
+//! trimmed line `"user$"`.
+//!
+//! Contract:
 //!
 //! * Rows are read oldest first: the whole history, then the visible screen.
 //! * A row whose last cell carries the continuation flag (`WRAPLINE`) is joined to the next
