@@ -578,4 +578,21 @@ describe("supply-chain pins (OpenSSF Scorecard: PinnedDependencies, BinaryArtifa
     expect(wry?.files["examples/custom_protocol/wasm.wasm"]).toBeUndefined();
     expect(wry?.changes["examples/custom_protocol/wasm.wasm"]?.patched).toBeNull();
   });
+
+  it("no workspace resolves a vitest or @vitest/mocker inside GHSA-82fw-gwwq-j7x9 (>=2.1.0 <4.1.11, 5.0.0-beta.1 up to 5.0.0-rc.2)", () => {
+    const parse = (v: string) => v.split(/[-.]/).slice(0, 3).map(Number);
+    const vulnerable = (version: string) => {
+      const [major, minor, patch] = parse(version);
+      const pre = version.includes("-");
+      if (major === 5) return major === 5 && minor === 0 && patch === 0 && /^5\.0\.0-(beta|alpha|rc\.[01]$)/.test(version) && pre;
+      if (major === 4) return minor < 1 || (minor === 1 && patch < 11);
+      return major >= 2;
+    };
+    for (const lock of ["bun.lock", "packages/waylode-core/bun.lock", "apps/mobile/bun.lock"]) {
+      const text = readFileSync(path.join(root, lock), "utf8");
+      const resolved = [...text.matchAll(/"(vitest|@vitest\/mocker)": \["[^"@]*(?:@vitest\/mocker|vitest)@([^"]+)"/g)];
+      expect(resolved.length, `${lock} resolves vitest`).toBeGreaterThan(0);
+      for (const [, name, version] of resolved) expect(vulnerable(version), `${lock}: ${name}@${version}`).toBe(false);
+    }
+  });
 });
