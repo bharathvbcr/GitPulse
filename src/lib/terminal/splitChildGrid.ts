@@ -250,3 +250,33 @@ export function pruneSplitSeq(seen: Map<string, SplitSeqSeen>, live: ReadonlySet
     if (!live.has(id)) seen.delete(id);
   }
 }
+
+/**
+ * What a panel keeps of the split children it has been told about: the seqs
+ * per parent and the parents a report has named. The panel owns one and goes
+ * through it, so the prune rule (a parent not yet started keeps what a mount
+ * drained for it; one that has left loses it) has a single owner.
+ */
+export class SplitSeqBook {
+  private readonly seen = new Map<string, SplitSeqSeen>();
+  private readonly started = new Set<string>();
+
+  /** Records that the view laid out the child that took `seq` for `parent`. */
+  note(parent: string, seq: number): void {
+    noteSplitSeq(this.seen, parent, seq);
+  }
+
+  /** The `seenSeq` and `seenSeqs` a report for `parent` carries. */
+  report(parent: string): { seenSeq: number; seenSeqs: number[] } {
+    return splitSeqReport(this.seen.get(parent));
+  }
+
+  /** Forgets the parents that have been live and no longer are; `live` is every parent the latest report named. */
+  prune(live: ReadonlySet<string>): void {
+    pruneSplitSeq(this.seen, live, this.started);
+  }
+
+  has(parent: string): boolean {
+    return this.seen.has(parent);
+  }
+}

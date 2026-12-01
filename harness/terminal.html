@@ -4254,6 +4254,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await until(() => parentCalls().length > callsBefore, 6000);
           check("a child announced ahead of an earlier one is reported as a set, not as a mark past the gap", () => { const c = parentCalls().at(-1); return c && c.seenSeq === 5 && JSON.stringify(c.seenSeqs) === "[7]"; }, () => JSON.stringify(parentCalls().slice(-2)));
           check("the earlier child is still counted as unseen by the backend", () => (splitUnseen.get(PARENT) ?? []).includes(late[0].seq) && !(splitUnseen.get(PARENT) ?? []).includes(late[1].seq), () => JSON.stringify(splitUnseen.get(PARENT)));
+          // A child spawned into a linked worktree is announced with that worktree's path: the view opens no tab for it, but the backend has spent an entry on it and the view must count it.
+          const callsBeforeWt = parentCalls().length;
+          emit("terminal-child-spawned", { id: late[0].child, parent_session_id: PARENT, repo_path: `${REPO}-wt`, cwd: `${REPO}-wt`, shell: "/bin/zsh", launcher: "shell", title: "child wt", split: true, split_grid_seq: late[0].seq });
+          await until(() => parentCalls().length > callsBeforeWt, 6000);
+          check("a child announced with a linked worktree's path is still counted as laid out", () => { const c = parentCalls().at(-1); return c && c.seenSeq === 7 && (splitUnseen.get(PARENT) ?? []).length === 0; }, () => JSON.stringify({ calls: parentCalls().slice(-2), unseen: splitUnseen.get(PARENT) }));
         } catch (error) {
           stopped(error);
         } finally {

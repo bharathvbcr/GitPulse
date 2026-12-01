@@ -12,6 +12,7 @@ import {
   noteSplitSeq,
   splitSeqReport,
   pruneSplitSeq,
+  SplitSeqBook,
   MAX_SPLIT_SEQ_ABOVE,
   MAX_SPLIT_SEQ_PARENTS,
 } from "./splitChildGrid";
@@ -328,5 +329,55 @@ describe("split seq tracking", () => {
     for (let n = 0; n < MAX_SPLIT_SEQ_PARENTS + 20; n += 1) noteSplitSeq(seen, `ghost-${n}`, 1);
     pruneSplitSeq(seen, new Set(), everLive);
     expect(seen.size).toBeLessThanOrEqual(MAX_SPLIT_SEQ_PARENTS);
+  });
+
+  it("keeps the record of started parents to the parents still live, however many come and go", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    for (let n = 0; n < 200; n += 1) {
+      noteSplitSeq(seen, `p-${n}`, 1);
+      pruneSplitSeq(seen, new Set([`p-${n}`]), everLive);
+    }
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(everLive.size).toBe(0);
+    expect(seen.size).toBe(0);
+  });
+
+  it("treats a parent that left and is announced for again as not started, so its entry waits for the next start", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    noteSplitSeq(seen, "p", 1);
+    pruneSplitSeq(seen, new Set(["p"]), everLive);
+    pruneSplitSeq(seen, new Set(), everLive);
+    noteSplitSeq(seen, "p", 2);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(seen.has("p")).toBe(true);
+    pruneSplitSeq(seen, new Set(["p"]), everLive);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(seen.has("p")).toBe(false);
+  });
+});
+
+describe("SplitSeqBook, the panel's one owner of the seen seqs", () => {
+  it("carries the seqs a mount drained into the first report of a parent that starts after the drain", () => {
+    const book = new SplitSeqBook();
+    // The mount drains two children of "p" and a first report runs before p's attach reaches started: p is not live yet.
+    book.note("p", 1);
+    book.note("p", 3);
+    book.prune(new Set(["other"]));
+    book.prune(new Set(["other"]));
+    // p starts: its first report names what the drain told the view.
+    expect(book.report("p")).toEqual({ seenSeq: 1, seenSeqs: [3] });
+    book.prune(new Set(["p", "other"]));
+    expect(book.report("p")).toEqual({ seenSeq: 1, seenSeqs: [3] });
+  });
+
+  it("forgets a parent once it has been live and left", () => {
+    const book = new SplitSeqBook();
+    book.note("p", 1);
+    book.prune(new Set(["p"]));
+    book.prune(new Set());
+    expect(book.has("p")).toBe(false);
+    expect(book.report("p")).toEqual({ seenSeq: 0, seenSeqs: [] });
   });
 });

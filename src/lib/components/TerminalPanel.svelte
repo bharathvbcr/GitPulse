@@ -112,10 +112,7 @@
   import { hasRenderedBox } from "../terminal/viewControls";
   import {
     nextSplitChildGrids,
-    noteSplitSeq,
-    pruneSplitSeq,
-    splitSeqReport,
-    type SplitSeqSeen,
+    SplitSeqBook,
   } from "../terminal/splitChildGrid";
   import { detachedAdoptionFailed, detachedAdoptionSettled, isAdoptedSession, parseListing, reclaimAdoptedSession } from "../terminal/detachedSessions";
   import {
@@ -3166,15 +3163,20 @@
   }
 
   function handleChildSpawned(payload: TerminalChildSpawnedPayload) {
-    if (!repoPath || !sameRepo(payload.repo_path, repoPath, pathOpts)) return;
+    if (!repoPath) return;
+    const ownRepo = sameRepo(payload.repo_path, repoPath, pathOpts);
+    // A child spawned into a linked worktree of this repository is announced with that worktree's path, so it
+    // gets no tab here; its parent is still this panel's, and the backend has spent an entry on it all the same.
+    if (!ownRepo && tabIdForBackendSession(payload.parent_session_id) === null) return;
     // The backend has given this child a place in the parent's reported list: whatever the parent's list now says,
     // it is sent again, even when it reads the same as the one before.
     reportedSplitGrids.delete(payload.parent_session_id);
     refusedSplitGrids.delete(payload.parent_session_id);
     if (payload.split_grid_seq !== undefined) {
-      noteSplitSeq(seenSplitSeq, payload.parent_session_id, payload.split_grid_seq);
+      splitSeqBook.note(payload.parent_session_id, payload.split_grid_seq);
     }
     scheduleSplitGridReport();
+    if (!ownRepo) return;
     const startDir = relativeToRepo(payload.cwd, repoPath);
     const checkout = startDir === null && payload.cwd && payload.cwd !== repoPath ? payload.cwd : null;
     const parentTabId = tabIdForBackendSession(payload.parent_session_id) ?? tabState.activeId;
@@ -3234,9 +3236,7 @@
   /** What each session was last told, as a key. An entry is the backend's answer "known": a refused or failed report leaves none. */
   const reportedSplitGrids = new Map<string, string>();
   /** The `split_grid_seq`s the child events have told this view for each parent: which of the backend's unseen children its layout holds. */
-  const seenSplitSeq = new Map<string, SplitSeqSeen>();
-  /** The parents a report has named, so a seq pruned only once its parent has left; one not started yet keeps what was drained at mount. */
-  const startedSplitParents = new Set<string>();
+  const splitSeqBook = new SplitSeqBook();
   /** The key the backend refused as unknown, per session: the same key is not sent again until the retry, a child event or a changed layout. */
   const refusedSplitGrids = new Map<string, string>();
   /** Sessions whose refused report has had its one timed retry. */
@@ -3271,7 +3271,7 @@
       const key = grids.map((grid) => `${grid.rows}x${grid.cols}`).join(",");
       if ((reportedSplitGrids.get(backendId) ?? "") === key) continue;
       if (refusedSplitGrids.get(backendId) === key) continue;
-      const { seenSeq, seenSeqs } = splitSeqReport(seenSplitSeq.get(backendId));
+      const { seenSeq, seenSeqs } = splitSeqBook.report(backendId);
       reportedSplitGrids.set(backendId, key);
       refusedSplitGrids.delete(backendId);
       // A report counts as delivered only once the backend says it knows the session, and only while it is still the latest.
@@ -3302,7 +3302,7 @@
       for (const id of [...map.keys()]) if (!live.has(id)) map.delete(id);
     }
     for (const id of [...retriedSplitGrids]) if (!live.has(id)) retriedSplitGrids.delete(id);
-    pruneSplitSeq(seenSplitSeq, live, startedSplitParents);
+    splitSeqBook.prune(live);
   }
   function scheduleSplitGridReport() {
     if (splitGridTimer !== null) return;
