@@ -900,6 +900,12 @@ export function blockedWhilePrompting(eventId: string): boolean {
   return HELD_WHILE_PROMPTING.has(eventId);
 }
 
+/** Prompts capture an identity and revalidate it after every await before invoking Git. */
+export function sameMenuContext(before: RepoState, after: RepoState): boolean {
+  return before.currentPath === after.currentPath && before.generation === after.generation
+    && before.currentBranch === after.currentBranch && before.activeTabId === after.activeTabId;
+}
+
 /**
  * Whether a native event may be acted on, given what the menu was showing.
  *

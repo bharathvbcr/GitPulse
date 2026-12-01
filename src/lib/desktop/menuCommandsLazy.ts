@@ -48,8 +48,19 @@ export type LazyMenuCommands = { [K in keyof MenuCommands]: (...args: Parameters
   checkUpdates: () => void;
 };
 
+/**
+ * What a pick was allowed against when it was made. The guard runs at the pick,
+ * right after the dispatcher's own checks, and returns the test to run once the
+ * chunk has arrived: false means the workspace moved on (another tab, a quit
+ * asked for) during the load, so the pick is dropped with a message rather than
+ * run against whatever is current by then. An eager command reads its context
+ * at the pick; this keeps a first, lazily loaded one from reading it later.
+ */
+export type MenuPickGuard = () => () => boolean;
+
 export function createLazyMenuCommands(
   load: () => Promise<MenuModule> = () => import("./menuCommands"),
+  guard?: MenuPickGuard,
 ): LazyMenuCommands {
   type Ready = { module: MenuModule; commands: MenuCommands };
   // One attempt is shared by every pick that arrives while it runs, and it is
@@ -85,16 +96,26 @@ export function createLazyMenuCommands(
     loaded = current;
     return current;
   };
+  const allowed = (valid: (() => boolean) | undefined): boolean => {
+    if (!valid || valid()) return true;
+    toastStore.error("The workspace changed while that menu command was loading. Run it again.");
+    return false;
+  };
   const handlers: Record<string, (...args: never[]) => void> = {};
   for (const name of Object.keys(COMMAND_NAMES) as (keyof MenuCommands)[]) {
     handlers[name] = (...args: never[]) => {
+      const valid = guard?.();
       void ready().then((set) => {
-        if (set) return (set.commands[name] as (...inner: never[]) => unknown)(...args);
+        if (!set || !allowed(valid)) return;
+        return (set.commands[name] as (...inner: never[]) => unknown)(...args);
       });
     };
   }
   handlers.checkUpdates = () => {
-    void ready().then((set) => set?.module.checkUpdatesFromMenu());
+    const valid = guard?.();
+    void ready().then((set) => {
+      if (set && allowed(valid)) return set.module.checkUpdatesFromMenu();
+    });
   };
   return handlers as LazyMenuCommands;
 }

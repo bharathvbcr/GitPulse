@@ -88,4 +88,40 @@ describe("createLazyMenuCommands", () => {
     expect(toastError.mock.calls[0][0]).toContain("boom in factory");
     expect(toastError.mock.calls[0][0]).not.toContain("install is incomplete");
   });
+
+  it("drops a pick whose workspace changed while the chunk was loading, and says so", async () => {
+    const mod = fakeModule();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let repo = "/repo/a";
+    const commands = createLazyMenuCommands(
+      async () => {
+        await gate;
+        return mod as never;
+      },
+      () => {
+        const picked = repo;
+        return () => repo === picked;
+      },
+    );
+    commands.push();
+    repo = "/repo/b";
+    release();
+    await flush();
+    expect(mod.createMenuCommands).toHaveBeenCalledTimes(1);
+    expect(mod.fetchCmd).not.toHaveBeenCalled();
+    expect(toastError).toHaveBeenCalledTimes(1);
+    expect(toastError.mock.calls[0][0]).toContain("workspace changed");
+  });
+
+  it("runs a pick whose context is unchanged when the chunk lands", async () => {
+    const mod = fakeModule();
+    const commands = createLazyMenuCommands(async () => mod as never, () => () => true);
+    commands.fetch();
+    commands.checkUpdates();
+    await flush();
+    expect(mod.fetchCmd).toHaveBeenCalledTimes(1);
+    expect(mod.checkUpdatesFromMenu).toHaveBeenCalledTimes(1);
+    expect(toastError).not.toHaveBeenCalled();
+  });
 });
