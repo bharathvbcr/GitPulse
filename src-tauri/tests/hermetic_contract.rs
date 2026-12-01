@@ -202,6 +202,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "set by cargo-llvm-cov; names the profile output, written not read for state",
     ),
     (
+        "CARGO_TARGET_DIR",
+        "cargo's own build-output location: the lease wrapper reads it only to decide whether the build is in a scratch directory and to record its owner, and tests that spawn cargo must see the caller's value to find their artifacts",
+    ),
+    (
         "CARGO_SLOT_HELD",
         "set by the machine-wide cargo slot gate; read-only marker",
     ),
