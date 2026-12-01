@@ -114,6 +114,11 @@
       onchange={(next) => interfaceStore.setTerminalCopyOnSelect(next)}
     />
     <Checkbox
+      label="Prompt box under agent terminals (for dictation and proofreading)"
+      checked={$interfaceStore.terminalAgentComposer}
+      onchange={(next) => interfaceStore.setTerminalAgentComposer(next)}
+    />
+    <Checkbox
       label={`Treat ${$hostPlatform.os === "macos" ? "Option" : "Alt"} as Meta`}
       checked={$interfaceStore.terminalOptionAsMeta}
       onchange={(next) => interfaceStore.setTerminalOptionAsMeta(next)}

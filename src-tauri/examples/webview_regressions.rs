@@ -51,6 +51,7 @@ const ALLOWED_HARNESS_PATHS: &[&str] = &[
     "/harness/html-preview.html",
     "/harness/svg-preview.html",
     "/harness/repo-tabs.html",
+    "/harness/agent-composer.html",
     "/harness/scroll-cue.html",
     "/harness/agents.html",
     "/harness/agent-capacity.html",
