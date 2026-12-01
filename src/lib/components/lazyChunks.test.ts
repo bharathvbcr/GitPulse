@@ -59,6 +59,45 @@ const DEFERRED = [
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
+/**
+ * The top-level entries of the object literal opening at `open`, split at depth-0
+ * commas, with comments dropped and string and template contents kept whole.
+ */
+function topLevelEntries(text: string, open: number): string[] {
+  expect(text[open]).toBe("{");
+  const entries: string[] = [];
+  let current = "";
+  let depth = 0;
+  for (let i = open + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "/" && text[i + 1] === "/") {
+      i = text.indexOf("\n", i) - 1;
+    } else if (ch === "/" && text[i + 1] === "*") {
+      i = text.indexOf("*/", i) + 1;
+    } else if (ch === '"' || ch === "'" || ch === "`") {
+      let j = i + 1;
+      while (text[j] !== ch) j += text[j] === "\\" ? 2 : 1;
+      current += text.slice(i, j + 1);
+      i = j;
+    } else if (ch === "(" || ch === "[" || ch === "{") {
+      depth++;
+      current += ch;
+    } else if (ch === ")" || ch === "]" || (ch === "}" && depth > 0)) {
+      depth--;
+      current += ch;
+    } else if (ch === "}") {
+      break;
+    } else if (ch === "," && depth === 0) {
+      entries.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) entries.push(current.trim());
+  return entries.filter((entry) => entry !== "");
+}
+
 describe("entry-chunk budget: components kept out of the startup bundle", () => {
   for (const component of DEFERRED) {
     const leaf = component.split("/").pop();
@@ -96,27 +135,35 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
   });
 
   it("no handler written beside the lazy set can override one of its commands", () => {
-    // `...createLazyMenuCommands(...)` is spread first, so a later key of the same
-    // name (`checkUpdates: () => ...`, a method, a shorthand) replaces the guarded
-    // handler and the pick runs unguarded. Every top-level key of the handlers
-    // object is checked against the lazy set's names.
-    const app = readFileSync(join(src, "App.svelte"), "utf8");
+    // `...createLazyMenuCommands(...)` is spread first, so a later entry that names
+    // one of its commands (`checkUpdates: () => ...`, a method, a shorthand, a
+    // computed or quoted key, a second spread, an assignment after the literal)
+    // replaces the guarded handler and the pick runs unguarded. The handlers
+    // object is split into its top-level entries (strings and comments aside), and
+    // every entry has to be a plain key that is not a lazy command, or the one
+    // spread of the lazy set.
     const start = app.indexOf("const shellHandlers: NativeShellHandlers = {");
     expect(start).toBeGreaterThan(-1);
-    const end = app.indexOf("\n    };", start);
-    expect(end).toBeGreaterThan(start);
-    const body = app.slice(start, end).split("\n").slice(1);
-    const topLevel = body.filter((line) => /^ {6}[A-Za-z_$."']/.test(line));
-    const keys = topLevel
-      .map((line) => line.match(/^ {6}(?:async\s+)?(?:\.\.\.)?["']?([A-Za-z_$][\w$]*)["']?\s*(?:[:(,?]|$)/)?.[1])
-      .filter((key): key is string => key !== undefined);
-    // The extraction must see the object (the spread's own line, plus real keys).
+    const entries = topLevelEntries(app, app.indexOf("{", app.indexOf("=", start)));
+    const spreads = entries.filter((entry) => entry.startsWith("..."));
+    expect(spreads.map((entry) => entry.slice(0, 26))).toEqual(["...createLazyMenuCommands("]);
+    const keyOf = (entry: string) => entry.match(/^(?:async\s+)?(?:(?:get|set)\s+)?(?:([A-Za-z_$][\w$]*)|"([^"]*)"|'([^']*)')\s*(?:[:(,?]|$)/);
+    const plain = entries.filter((entry) => !entry.startsWith("..."));
+    const unnamed = plain.filter((entry) => !keyOf(entry));
+    expect(unnamed.map((entry) => entry.slice(0, 40)), "a key shape the scan cannot name").toEqual([]);
+    const keys = plain.map((entry) => {
+      const match = keyOf(entry)!;
+      return match[1] ?? match[2] ?? match[3];
+    });
+    // The extraction must see the object, not an empty or truncated slice of it.
     expect(keys).toContain("canDispatch");
-    expect(keys).toContain("createLazyMenuCommands");
-    const unnamed = topLevel.filter((line) => !/^ {6}(?:async\s+)?(?:\.\.\.)?["']?[A-Za-z_$][\w$]*["']?\s*(?:[:(,?]|$)/.test(line));
-    expect(unnamed, "an unrecognised key shape beside the lazy set").toEqual([]);
-    const overrides = keys.filter((key) => LAZY_MENU_COMMAND_NAMES.includes(key));
-    expect(overrides).toEqual([]);
+    expect(keys).toContain("setDropActive");
+    expect(keys.filter((key) => LAZY_MENU_COMMAND_NAMES.includes(key))).toEqual([]);
+    expect(new Set(keys).size).toBe(keys.length);
+    // Nothing reaches into the object after the literal: every other mention of
+    // `shellHandlers` is the declaration or the plain hand-off as an argument.
+    const mentions = [...app.matchAll(/\bshellHandlers\b(\s*[^\s])?/g)].map((match) => match[1]?.trim());
+    expect(mentions, "the declaration and one hand-off, nothing assigned or spread into it").toEqual([":", ","]);
   });
 
   it("no other eager module statically imports them either", () => {

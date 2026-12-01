@@ -4,6 +4,7 @@ import { createRepoStore, type RepoState } from "../stores/repoStore";
 import { interfaceStore } from "../stores/interfaceStore";
 import { blockedWhilePrompting, blockedWhilePromptingCommand, buildMenuState, canDispatchMenuEvent, countAgentsWaiting, createMenuPickGuard, sameMenuContext, menuActionEnabled, statusDetailRows, statusInsights, statusKeepsPopover, statusKeyAction, statusShortcuts } from "./menuState";
 import { MENU_LIMITS } from "./menuContract";
+import { LAZY_MENU_COMMAND_NAMES } from "./menuCommandsLazy";
 import { projectMenuAgentState } from "./menuState";
 import { parseAttention, type AttentionKind, type SessionActivity } from "../terminal/sessionActivity";
 import type { TerminalSessionRecord } from "../terminal/sessionRegistry";
@@ -757,6 +758,28 @@ describe("createMenuPickGuard", () => {
     expect(guard("checkUpdates")()).toBe(true);
     state.prompt = false;
     expect(guard("createBranch")()).toBe(true);
+  });
+  it("applies the prompt rule to every lazy command by exactly the dispatcher's per-name rule", () => {
+    const { state, guard } = setup();
+    const held = LAZY_MENU_COMMAND_NAMES.filter((name) => blockedWhilePromptingCommand(name));
+    // The table must split the names, or the loop below checks nothing.
+    expect(held.length).toBeGreaterThan(0);
+    expect(held.length).toBeLessThan(LAZY_MENU_COMMAND_NAMES.length);
+    for (const name of LAZY_MENU_COMMAND_NAMES) {
+      state.prompt = true;
+      expect(guard(name)(), `${name} with a prompt open`).toBe(!blockedWhilePromptingCommand(name));
+      state.prompt = false;
+      expect(guard(name)(), `${name} with no prompt`).toBe(true);
+    }
+  });
+  it("reads the prompt afresh at every evaluation of a test", () => {
+    const { state, guard } = setup();
+    const test = guard("createBranch");
+    expect(test()).toBe(true);
+    state.prompt = true;
+    expect(test()).toBe(false);
+    state.prompt = false;
+    expect(test()).toBe(true);
   });
   it("tests the prompt when the chunk lands, not at the pick", () => {
     const { state, guard } = setup();

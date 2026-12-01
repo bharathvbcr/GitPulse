@@ -367,6 +367,71 @@ describe("createLazyMenuCommands", () => {
       expect(toastError.mock.calls[0][0]).toContain("did not run");
     });
 
+    const timesRun = (mod: ReturnType<typeof fullModule>, name: string): number =>
+      name === "checkUpdates" ? mod.checkUpdatesFromMenu.mock.calls.length : mod.fns[name].mock.calls.length;
+
+    // The pick reads its context at the pick and is tested only once the chunk has
+    // landed, exactly once, whether its load is still in flight or already settled.
+    it.each(LAZY_MENU_COMMAND_NAMES.flatMap((name) => (["in flight", "settled"] as const).map((when) => [name, when] as const)))(
+      "%s picked while the load is %s is tested once, after the chunk lands, and dropped if a quit came first",
+      async (name, when) => {
+        const mod = fullModule();
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => (release = resolve));
+        let quit = false;
+        const tests: string[] = [];
+        const guard = (picked: string) => {
+          const quitAtPick = quit;
+          return () => {
+            tests.push(picked);
+            return picked !== name || quit === quitAtPick;
+          };
+        };
+        const commands = createLazyMenuCommands(async () => {
+          await gate;
+          return mod as never;
+        }, guard) as unknown as Record<string, () => void>;
+        const anchor = name === "fetch" ? "pull" : "fetch";
+        if (when === "settled") {
+          release();
+          commands[anchor]();
+          await flush();
+          tests.length = 0;
+        } else {
+          commands[anchor]();
+        }
+        commands[name]();
+        // Neither pick has been decided: deciding at the pick would miss what happens during the load.
+        expect(tests).toEqual([]);
+        quit = true;
+        if (when === "in flight") release();
+        await flush();
+        // The anchor was tested once, either now (in flight) or before the pick under test (settled).
+        expect(tests).toEqual(when === "in flight" ? [anchor, name] : [name]);
+        expect(ran(mod)).toEqual([anchor]);
+        expect(toastError).toHaveBeenCalledTimes(1);
+        expect(toastError.mock.calls[0][0]).toContain("did not run");
+      },
+    );
+
+    // Each pick is judged against the context it was made in, not the first pick's.
+    it.each(LAZY_MENU_COMMAND_NAMES)("%s: a later pick is judged by its own context, not the first pick's", async (name) => {
+      const mod = fullModule();
+      let context = "a";
+      const guard = (_picked: string) => {
+        const atPick = context;
+        return () => context === atPick;
+      };
+      const commands = createLazyMenuCommands(async () => mod as never, guard) as unknown as Record<string, () => void>;
+      commands[name]();
+      await flush();
+      context = "b";
+      commands[name]();
+      await flush();
+      expect(timesRun(mod, name)).toBe(2);
+      expect(toastError).not.toHaveBeenCalled();
+    });
+
     it.each(LAZY_MENU_COMMAND_NAMES)("%s runs exactly itself when its guard holds", async (name) => {
       const mod = fullModule();
       const commands = createLazyMenuCommands(async () => mod as never, () => () => true) as unknown as Record<string, () => void>;
