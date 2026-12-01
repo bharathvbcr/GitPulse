@@ -207,6 +207,14 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
         sbpl.push_str(")\n");
     }
 
+    // The Keychain daemon answers a same-user process that asks for an item
+    // whose access list trusts it (anything made by `/usr/bin/security`, which
+    // any lane can run). Without the lookup no keychain call can complete, so a
+    // lane cannot read a stored secret whoever created it. Checked against
+    // `security find-generic-password -w` on a throwaway keychain: denying
+    // `com.apple.securityd.xpc` or `com.apple.secd` alone did not block it.
+    sbpl.push_str("(deny mach-lookup (global-name \"com.apple.SecurityServer\"))\n");
+
     match spec.egress.mode {
         EgressMode::DenyAll => {
             // Blocks both remote IP traffic and Unix domain sockets (`docker.sock`, `SSH_AUTH_SOCK`).
@@ -533,6 +541,33 @@ mod tests {
         assert!(wrapped
             .env
             .contains(&("ALL_PROXY".to_owned(), "http://127.0.0.1:49876".to_owned())));
+    }
+
+    /// K1 defence in depth: a Contained lane must not be able to ask the
+    /// Keychain daemon for anything, whichever program it runs and whoever made
+    /// the item. Verified by hand against a throwaway keychain file:
+    /// `security find-generic-password -w <keychain>` prints the secret
+    /// unsandboxed and exits 44 under `(deny mach-lookup (global-name
+    /// "com.apple.SecurityServer"))`; denying `com.apple.securityd.xpc` or
+    /// `com.apple.secd` alone did not block it. No live test: reaching a
+    /// keychain from a lib test under the hermetic `HOME` raises a modal dialog.
+    #[test]
+    fn macos_profile_denies_the_keychain_daemon_in_every_egress_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+        for mode in [EgressMode::Open, EgressMode::Allowlist, EgressMode::DenyAll] {
+            spec.egress.mode = mode;
+            let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+            assert!(
+                sbpl.contains("(deny mach-lookup (global-name \"com.apple.SecurityServer\"))"),
+                "{mode:?} profile must deny the Keychain daemon:\n{sbpl}"
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
