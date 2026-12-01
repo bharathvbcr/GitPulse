@@ -115,7 +115,8 @@ describe("createLazyMenuCommands", () => {
     expect(mod.pushCmd).not.toHaveBeenCalled();
     expect(mod.fetchCmd).not.toHaveBeenCalled();
     expect(toastError).toHaveBeenCalledTimes(1);
-    expect(toastError.mock.calls[0][0]).toContain("changed while that menu command was loading");
+    expect(toastError.mock.calls[0][0]).toContain("while that menu command was loading, so it did not run");
+    expect(toastError.mock.calls[0][0]).toContain("a quit was asked for");
   });
 
   it("drops a dropped update check too, instead of running it against the new context", async () => {
@@ -125,6 +126,40 @@ describe("createLazyMenuCommands", () => {
     expect(mod.checkUpdatesFromMenu).not.toHaveBeenCalled();
     expect(toastError).toHaveBeenCalledTimes(1);
   });
+
+  it.each(["checkUpdates", "fetch"] as const)(
+    "reads the %s pick's context at the pick and tests it only once the chunk lands",
+    async (name) => {
+      const mod = fakeModule();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      let quitRequested = false;
+      const tests: string[] = [];
+      const guard = vi.fn((picked: string) => {
+        const quitAtPick = quitRequested;
+        return () => {
+          tests.push(picked);
+          return quitRequested === quitAtPick;
+        };
+      });
+      const commands = createLazyMenuCommands(async () => {
+        await gate;
+        return mod as never;
+      }, guard);
+      commands[name]();
+      // The context is captured synchronously at the pick, before the chunk arrives...
+      expect(guard.mock.calls.map((call) => call[0])).toEqual([name]);
+      // ...and its test has not run yet: deciding now would miss a quit asked for during the load.
+      expect(tests).toEqual([]);
+      quitRequested = true;
+      release();
+      await flush();
+      expect(tests).toEqual([name]);
+      expect(mod.checkUpdatesFromMenu).not.toHaveBeenCalled();
+      expect(mod.fetchCmd).not.toHaveBeenCalled();
+      expect(toastError).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("hands the guard the name of the command that was picked", async () => {
     const mod = fakeModule();
