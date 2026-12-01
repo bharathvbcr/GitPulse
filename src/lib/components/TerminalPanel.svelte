@@ -5582,7 +5582,7 @@
               <span
                 data-testid="terminal-group-agent-link"
                 class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
-                title={`${linked} panes in this split run agents that can message each other (waylode_agent_send to_peer="split:mine")`}
+                title={`${linked} panes in this split run agents that can message each other`}
                 aria-label={`${linked} panes in this split run agents that can message each other`}
               >⇄{linked}</span>
             {/if}
