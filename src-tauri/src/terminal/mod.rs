@@ -1464,16 +1464,11 @@ impl TerminalSessions {
             .then(|| self.reconcile_session_ledger())
     }
 
+    /// The hosted session's input lane. Windows runs sessions in process and
+    /// takes its lane from the engine (the `cfg(not(unix))` impl below).
+    #[cfg(unix)]
     pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
-        #[cfg(unix)]
-        {
-            self.host.input_lane(session_id)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = session_id;
-            Err("input lane unavailable".into())
-        }
+        self.host.input_lane(session_id)
     }
 }
 
