@@ -31,6 +31,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "decode-uri-component@0.2.2": "patches/decode-uri-component@0.2.2.patch",
+  },
   "overrides": {
     "minimatch@^10": {
       ".": "11.0.9",
