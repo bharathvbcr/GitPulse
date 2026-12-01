@@ -43,7 +43,7 @@
     "@types/node": "^22.0.0",
     "@types/react": "~19.2.0",
     "typescript": "^5.8.0",
-    "vitest": "^3.2.0"
+    "vitest": "^5.1.1"
   },
   "patchedDependencies": {
     "decode-uri-component@0.2.2": "patches/decode-uri-component@0.2.2.patch"
