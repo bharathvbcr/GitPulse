@@ -262,6 +262,9 @@ site | src/logging/performance.rs | wait_until | 0 | bounded-poll
 # src/mavi/session.rs
 site | src/mavi/session.rs | written_answer | 0 | bounded-poll
 
+# src/mcp/a2a_tests.rs
+site | src/mcp/a2a_tests.rs | a_registration_never_reads_another_tests_session_binding_as_its_own | 0 | hold
+
 # src/mcp/worktree_seed_tests.rs
 site | src/mcp/worktree_seed_tests.rs | assert_build_runs_in | 0 | bounded-poll
 
