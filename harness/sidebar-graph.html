@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Sidebar graph checks</title>
+<style>body{margin:0}#preview{display:flex;height:620px;width:1000px}#result{position:fixed;bottom:8px;right:8px;max-height:30vh;overflow:auto;font:11px monospace;background:#141a29;color:#e9edf8;z-index:100;white-space:pre}</style></head>
+<body><div id="preview"></div><pre id="result"></pre>
+<script type="module">
+/**
+ * The sidebar's Graph view, rendered.
+ *
+ * With the terminal dock (or any other view) filling the workspace, the
+ * branches used to be one view switch away. These checks settle, in a real
+ * page against fixture IPC, that the sidebar's Graph tab draws the graph the
+ * Graph view solved (the Diff view's History graph, not a second one), that a
+ * pick selects the commit and brings History → Diff forward, that a
+ * comparison and uncommitted work go through the same entry points the Diff
+ * view uses, and that the graph is not mounted behind a hidden tab.
+ * Fixtures are the Diff history harness's. Nothing here executes git.
+ */
+import "../src/app.css";
+import { createChecks } from "./checks.ts";
+const crashes=[], unexpected=[], calls=[];
+window.addEventListener("error",event=>crashes.push(event.message));
+window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));
+const root="/workspace/alpha";
+const hex=(n)=>n.toString(16).padStart(4,"0").repeat(10);
+const TOTAL=200, FIRST_PAGE=120;
+/** A main line with one side branch near the top, then a long straight history. */
+function graphRows(count){
+ const rows=[];
+ for(let i=0;i<count;i++){
+  const side=i===1;
+  rows.push({
+   id:hex(i),parent_ids:i+1<TOTAL?[hex(i===0?2:i+1)]:[],
+   summary:i===3?"":`commit number ${i}`,author_name:i%2?"Bob":"Ada",author_email:i%2?"bob@example.com":"ada@example.com",
+   timestamp:1_700_000_000-i*3600,lane:side?1:0,color_index:side?1:0,
+   active_lanes:i<=1?[0,1]:[0],active_lane_colors:i<=1?[0,1]:[0],
+   connections:i+1<count?[{from_lane:side?1:0,to_lane:0,to_row_offset:i===0?2:1,is_merge:false,color_index:side?1:0,is_dangling:false}]:(i+1<TOTAL?[{from_lane:0,to_lane:0,to_row_offset:1,is_merge:false,color_index:0,is_dangling:true}]:[]),
+   is_merge:i===5,is_root:i===TOTAL-1,is_mainline:!side,
+  });
+ }
+ return rows;
+}
+const status=(path,is_staged=false,status_code="M")=>({path,is_staged,status_code,is_conflicted:false,additions:1,deletions:1});
+const files=[status("worktree-only.ts")];
+const patch=(path,text)=>`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1 @@\n-previous value\n+${text}\n`;
+let graphFail=false;
+/** The working-tree file whose diff reads empty, for the empty-state checks. */
+let emptyDiffPath=null;
+const fixtures={
+ cmd_resolve_repo:a=>({path:a.repoPath,name:a.repoPath.split("/").pop(),is_bare:false}),
+ // The diff pane's missing-tool notice: no code index, devmap not installed.
+ cmd_codeintel_status:()=>({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
+ cmd_tool_capability_refresh:()=>null,
+ cmd_external_tools_status:()=>({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
+ cmd_get_head_id:()=>hex(0),
+ cmd_codeintel_symbols_for_file:a=>({available:false,head_matches:false,file_path:a.filePath,requested_head_sha:a.headSha,items:[],reason:"no code index in this fixture"}),
+ cmd_apple_intelligence_status:()=>({compiled:false,state:"unsupported_os",reason:"not_compiled",detail:"Not built into this fixture."}),
+ cmd_get_status:()=>files,cmd_list_branches:()=>[],cmd_list_tags:()=>({tags:[],truncated:false}),
+ cmd_repo_operation:()=>null,cmd_stash_list:()=>({entries:[],truncated:false}),cmd_watch_repo:()=>null,cmd_unwatch_repo:()=>null,
+ cmd_list_remotes:()=>({remotes:[],truncated:false}),cmd_list_submodules:()=>({submodules:[],truncated:false}),
+ cmd_pull_rebase_config:()=>null,cmd_set_recent_menu:()=>null,
+ cmd_branch_stats:()=>({updates:[],capped:false,compute_failures:0,compared_to:"main"}),cmd_workspace_sync:()=>({repos:[]}),
+ cmd_devcouncil_init:()=>({repo:root,state_dir:root+"/.devmap",exclude:{status:"already_ignored",source:"harness"},workspace_registry:null,workspace_reason:null,skipped_untrusted:[],skipped_unavailable:[],devmap_available:false}),
+ cmd_devmap_maybe_refresh:()=>({decision:"skip_unavailable",facts:{available:false,is_fresh:false,schema_ok:false,already_building:false},reason:null}),
+ cmd_get_commit_graph:a=>{
+  calls.push({cmd:"cmd_get_commit_graph",args:a});
+  if(graphFail)throw new Error("walk exploded");
+  const count=a.maxCommits>5000?TOTAL:FIRST_PAGE;
+  return {rows:graphRows(count),head_id:hex(0),refs:[{name:"main",kind:"local",commit_id:hex(0),is_head:true},{name:"feature",kind:"local",commit_id:hex(1),is_head:false}],has_more:count<TOTAL,mainline_id:hex(0),mainline_name:"main"};
+ },
+ cmd_get_file_diff:a=>{calls.push({cmd:"cmd_get_file_diff",args:a});return {text:a.filePath===emptyDiffPath?"":patch(a.filePath,"worktree change"),truncated:false};},
+ cmd_get_commit_diff:a=>{calls.push({cmd:"cmd_get_commit_diff",args:a});return {text:patch("one.ts",`commit ${a.commitId.slice(0,4)}`),truncated:false};},
+ cmd_get_commit_file_diff:a=>{calls.push({cmd:"cmd_get_commit_file_diff",args:a});return {text:patch(a.filePath,`commit file ${a.commitId.slice(0,4)}`),truncated:false};},
+ cmd_get_commit_files:a=>{calls.push({cmd:"cmd_get_commit_files",args:a});return [{path:`file-of-${a.commitId.slice(0,4)}.ts`,status_code:"M",additions:2,deletions:1}];},
+ cmd_get_range_diff:a=>{calls.push({cmd:"cmd_get_range_diff",args:a});return {text:patch("range.ts","range change"),truncated:false};},
+ cmd_get_compare_diff:a=>{calls.push({cmd:"cmd_get_compare_diff",args:a});return {text:patch(a.filePath??"both.ts",`compare ${a.from.slice(0,4)}..${a.to.slice(0,4)}`),truncated:false};},
+ cmd_get_compare_files:a=>{calls.push({cmd:"cmd_get_compare_files",args:a});return {files:[{path:"compared-a.ts",status_code:"M",additions:3,deletions:1},{path:"compared-b.ts",status_code:"R",additions:0,deletions:0}]};},
+ cmd_get_commit_details:a=>{calls.push({cmd:"cmd_get_commit_details",args:a});return {id:a.commitId,parent_ids:[],author_name:"Ada",author_email:"ada@example.com",author_date:"",committer_name:"Ada",committer_email:"ada@example.com",committer_date:"",summary:"s",body:`Body of ${a.commitId.slice(0,4)}: why this change was made.`,co_authors:[],changed_files:[{path:`file-of-${a.commitId.slice(0,4)}.ts`,status_code:"M",additions:2,deletions:1}],total_additions:2,total_deletions:1};},
+ cmd_get_commit_bodies:a=>{calls.push({cmd:"cmd_get_commit_bodies",args:a});return a.commitIds.map(id=>({commit_id:id,body:`Body of ${id.slice(0,4)}: why this change was made.`}));},
+ cmd_get_commit_notes:a=>{calls.push({cmd:"cmd_get_commit_notes",args:a});return a.commitIds.map(id=>({commit_id:id,note:id===hex(2)?"Reviewed by Ana — ship it":null}));},
+ // The card renders the body as Markdown, through the same Rust renderer the
+ // details pane uses; the fixture answers as it would for one plain paragraph.
+ cmd_markdown_render:a=>({html:`<p>${a.text.replace(/[<>&]/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;"}[c]))}</p>`,headings:[],frontmatter:[],omittedBytes:0}),
+ cmd_verify_commit_signature:()=>({state:"unsigned",signer:null,key:null,detail:null}),
+ cmd_provenance_freshness_batch:a=>{calls.push({cmd:"cmd_provenance_freshness_batch",args:a});return a.revisions.map(rev=>({commit_sha:rev,distance:rev===hex(2)?0:null,confidence:rev===hex(2)?1:null,is_fresh:rev===hex(2),unmeasured_reason:"",notes_readable:true,verified:rev===hex(2),verification:rev===hex(2)?{verdict:"pass",verified_at:1_700_000_000,checked_by:"ci",task_id:null,details:null}:null,session:null,landed_on_base:null}));},
+ cmd_get_language_stats:()=>({stats:[],truncated:false}),
+ cmd_last_fetch_at:()=>null,cmd_note_tab_activated:()=>null,
+ cmd_get_file_content:()=>"fixture content",
+ cmd_codeintel_impact_at_rung:()=>({source_freshness:{fresh:null,reason:"this query did not verify whole-tree freshness; ask status for a live check"},available:false,reason:"Not indexed in fixture",items:[],shown:0,total:0,truncated:false}),
+ cmd_codeintel_impact_layered_many:()=>[],cmd_codeintel_cancel:()=>null,
+ cmd_devmap_preview_many:()=>[],
+ cmd_task_view:()=>({available:false,store_path:"",leases:[],error:""}),cmd_list_worktrees:()=>[],
+ cmd_repository_trust:()=>({path:root,git_dir:root+"/.git",common_dir:root+"/.git",identity:"fixture-identity",scope:"repository",worktrees:1}),
+ cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
+ cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
+ cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:1,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),
+ cmd_fleet_snapshot:()=>({repos:[],requested:1,scanned:0,anchor_epoch:0,truncated:true,duration_ms:0}),
+};
+window.__TAURI_INTERNALS__={invoke:async(cmd,args)=>{if(cmd.startsWith("plugin:event|"))return 1;if(fixtures[cmd])return fixtures[cmd](args);unexpected.push(cmd);throw Error(`Unconfigured command: ${cmd}`);},transformCallback:cb=>cb};
+const {mount,tick}=await import("svelte");
+const {get}=await import("svelte/store");
+const {repoStore}=await import("../src/lib/stores/repoStore.ts");
+const {graphStore}=await import("../src/lib/stores/graphStore.ts");
+const {sidebarNavStore,layoutStore}=await import("../src/lib/sidebar/layoutStore.ts");
+const {SIDEBAR_MIN_WIDTH}=await import("../src/lib/sidebar/metrics.ts");
+const {terminalDockExpanded}=await import("../src/lib/terminal/dockExpansion.ts");
+const Sidebar=(await import("../src/lib/components/Sidebar.svelte")).default;
+const {results,check,stopped}=createChecks();
+const preview=document.getElementById("preview");
+const wait=(ms=60)=>new Promise(r=>setTimeout(r,ms));
+const until=async(test,label)=>{const end=Date.now()+8000;while(!test()&&Date.now()<end)await wait();if(!test())throw new Error("Timed out: "+label);};
+const aside=()=>preview.querySelector("aside[data-waylode-region=sidebar]");
+const graphTab=()=>preview.querySelector('[data-testid="sidebar-view-graph"]');
+const gitTab=()=>preview.querySelector('[data-testid="sidebar-view-git"]');
+const panel=()=>preview.querySelector('[data-testid="sidebar-graph-container"]');
+const list=()=>panel()?.querySelector('[role="listbox"][aria-label^="Commit history"]');
+const row=(i)=>panel()?.querySelector(`[data-commit-id="${hex(i)}"]`);
+const card=()=>document.querySelector("[data-diff-history-card]");
+const callsOf=(cmd)=>calls.filter(c=>c.cmd===cmd);
+const state=()=>get(repoStore);
+const key=(el,k,extra={})=>el.dispatchEvent(new KeyboardEvent("keydown",{key:k,bubbles:true,cancelable:true,...extra}));
+const pointerEnter=(el)=>el.dispatchEvent(new PointerEvent("pointerenter",{bubbles:false,pointerType:"mouse"}));
+(async()=>{try{
+ sidebarNavStore.setView("git");
+ await repoStore.openRepo(root);
+ graphStore.showRepo(root);
+ await graphStore.loadGraph(root,"",null);
+ await repoStore.selectFileDiff("worktree-only.ts",false);
+ mount(Sidebar,{target:preview});
+ await until(()=>graphTab(),"sidebar tabs drawn");
+
+ // --- the tab -----------------------------------------------------------------
+ check("the switcher offers Git, Graph and Explorer, in that order",()=>[...preview.querySelectorAll('[data-testid="sidebar-view-switcher"] [role="tab"]')].map(t=>t.textContent.trim()).join("|")==="Git|Graph|Explorer");
+ check("the graph is not mounted behind the Git tab",()=>panel()&&!list());
+ graphTab().click();await until(()=>list(),"graph after the tab");
+ check("the Graph tab shows its panel and says it is selected",()=>graphTab().getAttribute("aria-selected")==="true"&&!panel().classList.contains("hidden"));
+ check("the graph draws the Graph view's own rows, newest first",()=>row(0)?.textContent.includes("commit number 0")&&row(1)?.textContent.includes("commit number 1"));
+ check("a branch tip carries its branch's name",()=>row(1).textContent.includes("feature")&&row(0).textContent.includes("main"));
+ check("its row ids are its own, not the Diff view's",()=>row(0).id===`sidebar-graph-${hex(0)}`&&!document.getElementById(`diff-history-${hex(0)}`));
+ const canvas=panel().querySelector("canvas");
+ check("the lanes are painted beside the rows",()=>canvas&&canvas.getBoundingClientRect().width>=20&&canvas.width>0&&canvas.height>0);
+ check("the column fits the sidebar: no horizontal overflow",()=>panel().scrollWidth<=panel().clientWidth+1);
+ check("uncommitted work is on screen and marked",()=>[...panel().querySelectorAll("button")].some(b=>b.textContent.includes("Uncommitted changes")&&b.getAttribute("aria-current")==="true"));
+
+ // --- hover card ----------------------------------------------------------------
+ pointerEnter(row(2));await until(()=>card(),"card");
+ check("hovering a row shows the commit card beside the sidebar",()=>card().textContent.includes("commit number 2")&&card().getBoundingClientRect().left>=aside().getBoundingClientRect().right-4);
+ panel().querySelector('[role="listbox"]').dispatchEvent(new PointerEvent("pointerleave",{bubbles:false,pointerType:"mouse"}));await tick();
+
+ // --- open --------------------------------------------------------------------
+ const diffsBefore=callsOf("cmd_get_commit_diff").length;
+ row(2).click();
+ await until(()=>state().selectedCommitId===hex(2),"commit selected");
+ check("a click selects the commit everywhere",()=>state().selectedCommitId===hex(2)&&get(graphStore).selectedCommit?.id===hex(2));
+ check("and brings History → Diff forward",()=>state().activeTab==="history"&&state().viewSections.history==="diff");
+ await until(()=>callsOf("cmd_get_commit_diff").length>diffsBefore,"commit diff read");
+ check("and reads that commit's diff",()=>callsOf("cmd_get_commit_diff").at(-1)?.args.commitId===hex(2));
+ await tick();
+ check("the picked row is marked as on screen",()=>row(2).getAttribute("aria-selected")==="true");
+
+ // --- under an expanded terminal dock --------------------------------------------
+ terminalDockExpanded.set(true);
+ row(3).click();
+ await until(()=>state().selectedCommitId===hex(3),"pick under the dock");
+ check("a pick shrinks an expanded terminal dock so the diff it opened is on screen",()=>get(terminalDockExpanded)===false&&state().activeTab==="history");
+
+ // --- compare -------------------------------------------------------------------
+ row(4).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
+ check("Shift+click arms a comparison and says so",()=>panel().querySelector("[data-compare-armed]")?.textContent.includes(hex(4).slice(0,7)));
+ row(1).click();
+ await until(()=>state().selectionKind==="compare","comparison selected");
+ check("the second pick compares older..newer through the store's entry",()=>callsOf("cmd_get_compare_diff").at(-1)?.args.from===hex(4)&&callsOf("cmd_get_compare_diff").at(-1)?.args.to===hex(1)&&state().selectedCompareBase===hex(4));
+ await tick();
+ check("the base is marked on its row",()=>row(4).textContent.includes("base"));
+ list().focus();key(list(),"Escape");
+ await until(()=>state().selectionKind!=="compare","comparison left");
+ check("Escape leaves the comparison for its newer commit",()=>state().selectedCommitId===hex(1)&&state().activeTab==="history");
+
+ // --- uncommitted ---------------------------------------------------------------
+ [...panel().querySelectorAll("button")].find(b=>b.textContent.includes("Uncommitted changes")).click();
+ await until(()=>state().selectedCommitId===null,"working tree");
+ check("Uncommitted changes goes back to the working tree",()=>state().selectedCommitId===null);
+
+ // --- leaving the tab -------------------------------------------------------------
+ gitTab().click();await until(()=>!list(),"graph unmounted");
+ check("the Git tab takes the graph away rather than hiding it mounted",()=>!list()&&panel().classList.contains("hidden"));
+ graphTab().click();await until(()=>list(),"graph again");
+ check("coming back draws the rows at once",()=>row(0)?.textContent.includes("commit number 0"));
+
+ // --- the keyboard ------------------------------------------------------------------
+ list().focus();await tick();
+ key(list(),"ArrowDown");key(list(),"ArrowDown");key(list(),"ArrowDown");key(list(),"Enter");
+ await until(()=>state().selectedCommitId!==null,"keyboard open");
+ // Focus puts the cursor on the newest row (nothing is selected), so three steps land on row 3.
+ check("the arrows and Enter open a commit without the mouse",()=>state().selectedCommitId===hex(3)&&state().activeTab==="history"&&state().viewSections.history==="diff");
+
+ // --- the collapsed rail -----------------------------------------------------------
+ gitTab().click();await until(()=>!list(),"back on Git");
+ preview.querySelector('[aria-label="Collapse sidebar"]').click();
+ await until(()=>preview.querySelector('[data-testid="sidebar-rail-graph"]'),"rail drawn");
+ preview.querySelector('[data-testid="sidebar-rail-graph"]').click();
+ await until(()=>list(),"graph from the rail");
+ check("the collapsed rail's Graph button opens the sidebar straight onto the graph",()=>graphTab()?.getAttribute("aria-selected")==="true"&&row(0)?.textContent.includes("commit number 0"));
+
+ // --- another repository ------------------------------------------------------------
+ // The sidebar is not remounted on a repository switch, so the list must be.
+ row(2).dispatchEvent(new MouseEvent("click",{bubbles:true,shiftKey:true}));await tick();
+ list().scrollTop=900;list().dispatchEvent(new Event("scroll"));await wait(80);
+ const scrolledBefore=list().scrollTop>0&&!!panel().querySelector("[data-compare-armed]");
+ const beta="/workspace/beta";
+ await repoStore.openRepo(beta);graphStore.showRepo(beta);await graphStore.loadGraph(beta,"",null);
+ await until(()=>get(repoStore).currentPath===beta&&list()&&row(0),"second repository drawn");
+ check("another repository starts at its own top, with no pick carried over",()=>scrolledBefore&&list().scrollTop===0&&!panel().querySelector("[data-compare-armed]"));
+
+ // --- the narrowest sidebar ------------------------------------------------------------
+ layoutStore.setWidth(SIDEBAR_MIN_WIDTH);await wait(120);
+ const tabButtons=[...preview.querySelectorAll('[data-testid="sidebar-view-switcher"] [role="tab"]')];
+ check("at the narrowest sidebar all three tab labels fit their tabs",()=>aside().getBoundingClientRect().width<=SIDEBAR_MIN_WIDTH+1&&tabButtons.length===3&&tabButtons.every(b=>{const label=b.querySelector("span:last-child").getBoundingClientRect(),box=b.getBoundingClientRect();return b.scrollWidth<=b.clientWidth+1&&label.left>=box.left-1&&label.right<=box.right+1;}));
+ check("and the graph still fits the column",()=>panel().scrollWidth<=panel().clientWidth+1&&row(0)?.getBoundingClientRect().right<=aside().getBoundingClientRect().right+1);
+
+ check("No unexpected commands",()=>unexpected.length===0);
+ check("No runtime errors",()=>crashes.length===0);
+}catch(error){stopped(error);}
+ const result={results,crashes,unexpected};window.__gpResult=result;
+ document.documentElement.dataset.gpResult=encodeURIComponent(JSON.stringify(result));
+ document.getElementById("result").textContent=results.map(r=>(r.pass?"ok   ":"FAIL ")+r.name).join("\n");
+ const report=new URLSearchParams(location.search).get("report");if(report)await fetch(report,{method:"POST",body:document.documentElement.outerHTML});
+})();
+</script></body></html>

@@ -191,8 +191,12 @@ describe("App hosts the terminal as a dock, not a view", () => {
     // expand and restore of the dock.
     expect(source).toContain("expanded = $bindable(false)");
     expect(source).not.toContain("let expanded = $state(");
-    expect(app).toContain("bind:expanded={terminalDockExpanded}");
-    expect(app).toContain("const viewCoveredByTerminal = $derived(terminalDockOpen && terminalDockExpanded);");
+    // The flag is a store (terminal/dockExpansion.ts) so the sidebar's Graph
+    // view can shrink the dock; App still binds the dock to it and hides the
+    // view from it.
+    expect(app).toContain('import { terminalDockExpanded } from "./lib/terminal/dockExpansion";');
+    expect(app).toContain("bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}");
+    expect(app).toContain("const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);");
     expect(app).toMatch(
       /<div class="gp-view[^"]*" style:visibility=\{viewCoveredByTerminal \? "hidden" : null\} inert=\{viewCoveredByTerminal\}>/,
     );

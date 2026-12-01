@@ -197,6 +197,7 @@
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
+  import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
   import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { quitRisks } from "./lib/terminal/quitGuard";
@@ -291,12 +292,12 @@
   // used to open the dock over every other repository the user switched to,
   // and — because hosting a panel starts a shell — spawn a process in each.
   const terminalDockOpen = $derived($repoStore.terminalOpen);
-  let terminalDockExpanded = $state(false);
-  // An expanded dock takes the whole column. The view keeps its box (no
+  // An expanded dock takes the whole column (`terminal/dockExpansion.ts`, so
+  // the sidebar's Graph view can shrink it to show what a pick opened). The view keeps its box (no
   // display:none, which would replay the .gp-view entrance fade on restore and
   // hand every measuring child a zero width), but nothing in it may paint over
   // the terminal or take focus behind it.
-  const viewCoveredByTerminal = $derived(terminalDockOpen && terminalDockExpanded);
+  const viewCoveredByTerminal = $derived(terminalDockOpen && $terminalDockExpanded);
 
   // The Manvi pill lives in the status bar while that bar is on screen: on the
   // repository surface, with the bar not hidden by its setting. Everywhere else
@@ -1696,7 +1697,7 @@
                  unmount the PTY. -->
             <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("terminal", error)}>
               <TerminalDock
-                bind:expanded={terminalDockExpanded}
+                bind:expanded={() => $terminalDockExpanded, (next) => terminalDockExpanded.set(next)}
                 open={terminalDockOpen}
                 onClose={() => repoStore.setTerminalOpen(false)}
                 load={loadTerminalPanel}
