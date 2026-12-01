@@ -1428,6 +1428,18 @@ fn sanitize_claim_paths(items: &[String], label: &str) -> Result<Vec<String>, Co
             continue;
         }
         let slash_norm = trimmed.replace('\\', "/");
+        // Claims are repo-relative strings. Dropping empty segments would turn
+        // `/etc/passwd` into a plausible `etc/passwd`, so an absolute or
+        // drive-qualified path is refused instead of silently rewritten.
+        let drive_qualified = {
+            let b = slash_norm.as_bytes();
+            b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+        };
+        if slash_norm.starts_with('/') || drive_qualified {
+            return Err(CommandError::from(format!(
+                "{label} must be repo-relative, not absolute or drive-qualified"
+            )));
+        }
         let mut parts = Vec::new();
         for seg in slash_norm.split('/') {
             if seg.is_empty() || seg == "." {
@@ -7486,6 +7498,28 @@ mod tests {
                 .iter()
                 .any(|c| c.relation == "caller_callee_1hop" && c.caller_callee_linked_nodes >= 1),
             "expected in-memory 1-hop caller/callee collision without delta.sqlite on disk, got: {radar:?}"
+        );
+    }
+
+    #[test]
+    fn claim_paths_are_repo_relative_and_never_absolute_or_drive_qualified() {
+        for bad in [
+            "/etc/passwd",
+            "\\etc\\passwd",
+            "  /etc/passwd",
+            "C:/x",
+            "c:x",
+            "C:\\x",
+            "//server/share/x",
+        ] {
+            assert!(
+                sanitize_claim_paths(&[bad.to_string()], "files").is_err(),
+                "{bad:?} must be refused, not rewritten to a relative path"
+            );
+        }
+        assert_eq!(
+            sanitize_claim_paths(&["./src//a.rs".into(), "dir/a:b".into()], "files").unwrap(),
+            vec!["dir/a:b".to_string(), "src/a.rs".to_string()]
         );
     }
 

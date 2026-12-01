@@ -620,21 +620,32 @@ fn unpack_asset(
 }
 
 fn find_named_file(root: &Path, name: &str) -> Result<PathBuf, String> {
-    fn walk(dir: &Path, name: &str, out: &mut Option<PathBuf>) -> std::io::Result<()> {
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
+    // The archive is attacker-shaped until proven otherwise, so the walk never
+    // follows a link: a symlinked directory could lead out of the extraction
+    // root, and a symlinked binary would copy whatever it points at.
+    fn walk(dir: &Path, name: &str, out: &mut Option<PathBuf>) -> Result<(), String> {
+        for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
             let path = entry.path();
-            if path.is_dir() {
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let named = path.file_name().and_then(|s| s.to_str()) == Some(name);
+            if kind.is_symlink() {
+                if named {
+                    return Err(format!("archive entry {name} is a symlink"));
+                }
+            } else if kind.is_dir() {
                 walk(&path, name, out)?;
-            } else if path.file_name().and_then(|s| s.to_str()) == Some(name) {
+            } else if named {
                 *out = Some(path);
+            }
+            if out.is_some() {
                 return Ok(());
             }
         }
         Ok(())
     }
     let mut found = None;
-    walk(root, name, &mut found).map_err(|e| e.to_string())?;
+    walk(root, name, &mut found)?;
     found.ok_or_else(|| format!("archive did not contain {name}"))
 }
 
@@ -715,6 +726,43 @@ pub fn install_bytes_with_checksum(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn find_named_file_never_follows_a_symlinked_directory_or_returns_a_symlink() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::TempDir::new().unwrap();
+        fs::write(outside.path().join("devmap"), b"outside").unwrap();
+
+        // A directory link that leads out of the extraction root.
+        let via_dir = tempfile::TempDir::new().unwrap();
+        symlink(outside.path(), via_dir.path().join("link")).unwrap();
+        assert!(
+            super::find_named_file(via_dir.path(), "devmap").is_err(),
+            "a binary reachable only through a symlinked directory must not be found"
+        );
+
+        // The binary itself being a link to a file outside the root.
+        let via_file = tempfile::TempDir::new().unwrap();
+        symlink(
+            outside.path().join("devmap"),
+            via_file.path().join("devmap"),
+        )
+        .unwrap();
+        assert!(
+            super::find_named_file(via_file.path(), "devmap").is_err(),
+            "a symlinked binary must be refused"
+        );
+
+        // A real file in a real subdirectory is still found.
+        let honest = tempfile::TempDir::new().unwrap();
+        fs::create_dir(honest.path().join("pkg")).unwrap();
+        fs::write(honest.path().join("pkg/devmap"), b"ok").unwrap();
+        assert_eq!(
+            super::find_named_file(honest.path(), "devmap").unwrap(),
+            honest.path().join("pkg/devmap")
+        );
+    }
+
     #[test]
     fn audit_digest_requires_complete_hex_output() {
         for (digest, incomplete) in [

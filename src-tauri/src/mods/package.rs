@@ -92,6 +92,11 @@ fn extract_stored_zip(archive_path: &Path, dest_dir: &Path) -> Result<(), String
                 return Err(format!("Unsafe archive path rejected: '{name}'"));
             }
             let target = dest_dir.join(clean_name);
+            // Belt and braces behind the name check: whatever a host's `join`
+            // makes of the name, nothing is written outside the staging dir.
+            if !target.starts_with(dest_dir) {
+                return Err(format!("Unsafe archive path rejected: '{name}'"));
+            }
             if name.ends_with('/') {
                 fs::create_dir_all(&target).map_err(|e| e.to_string())?;
             } else {
@@ -331,6 +336,37 @@ mod tests {
             .expect_err("a control character in the URL must be refused");
         assert!(error.contains("Invalid clone URL"), "{error}");
         assert!(!mods_root.join("x").exists());
+    }
+
+    /// One stored (method 0) ZIP local entry.
+    fn stored_entry(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x50, 0x4b, 0x03, 0x04];
+        out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]); // version, flags, method, time, date
+        out.extend_from_slice(&[0; 4]); // crc is not checked by the extractor
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn a_drive_qualified_archive_entry_is_refused_before_anything_is_written() {
+        // Windows `Path::join` discards the base for `C:/x`, so the entry would
+        // land anywhere. The refusal must hold on every host.
+        for name in ["C:/x.txt", "C:x.txt", "dir/a:b", "\\\\?\\C:\\x"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let archive = tmp.path().join("evil.wmod");
+            fs::write(&archive, stored_entry(name, b"pwn")).unwrap();
+            let dest = tmp.path().join("stage");
+            fs::create_dir_all(&dest).unwrap();
+            let err = extract_stored_zip(&archive, &dest)
+                .expect_err("a drive-qualified entry name must be refused");
+            assert!(err.contains("Unsafe archive path"), "{name:?}: {err}");
+            assert_eq!(fs::read_dir(&dest).unwrap().count(), 0, "{name:?}");
+        }
     }
 
     #[test]
