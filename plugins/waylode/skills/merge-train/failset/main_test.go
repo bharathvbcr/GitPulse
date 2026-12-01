@@ -708,10 +708,11 @@ func TestExpiredQuarantineFailsTheCompareLoudly(t *testing.T) {
 
 func TestStaleQuarantineIsReportedOnlyWhereItsGateRanToTheEnd(t *testing.T) {
 	c := newCLI(t)
-	base, batch := c.file("base.log", cleanBase), c.file("batch.log", cleanBase)
+	// The base carried adv_pop; on the batch it passes.
+	base, batch := c.file("base.log", withAdvPop), c.file("batch.log", cleanBase)
 	q := c.file("q.json", quarantineJSON(
-		qEntry{advPop, "fix/adv-pop", "fixed since", "2026-12-01", "2099-01-01"},
-		qEntry{"harness:graph", "fix/graph", "fixed since", "2026-12-01", "2099-01-01"},
+		qEntry{"nextest:gitpulse adv_w3gb2_tests::adv_pop", "fix/adv-pop", "fixed since", "2026-12-01", "2099-01-01"},
+		qEntry{"Browser regressions (headless Chrome) :: harness:graph", "fix/graph", "fixed since", "2026-12-01", "2099-01-01"},
 		qEntry{"Worktree crate tests :: *", "fix/lock", "lockfile", "2026-12-01", "2099-01-01"},
 		qEntry{"pytest:tests/test_x.py::test_y", "card-9", "not in this log", "2026-12-01", "2099-01-01"},
 	))
@@ -720,7 +721,7 @@ func TestStaleQuarantineIsReportedOnlyWhereItsGateRanToTheEnd(t *testing.T) {
 		t.Fatalf("a stale entry is reported, not failed on: exit %d\n%s", code, out)
 	}
 	stale := section(out, "STALE QUARANTINE")
-	if !strings.Contains(stale, advPop) || !strings.Contains(stale, "harness:graph") || strings.Contains(stale, "Worktree crate") || strings.Contains(stale, "pytest:") {
+	if !strings.Contains(stale, "adv_pop") || !strings.Contains(stale, "harness:graph") || strings.Contains(stale, "Worktree crate") || strings.Contains(stale, "pytest:") {
 		t.Fatalf("stale only where the entry's gate or runner ran to the end:\n%s", out)
 	}
 	unchecked := section(out, "QUARANTINE NOT CHECKED")
@@ -735,6 +736,35 @@ func TestStaleQuarantineIsReportedOnlyWhereItsGateRanToTheEnd(t *testing.T) {
 	_, out, _ = c.run("compare", "--quarantine", q, base, cutLog)
 	if strings.Contains(section(out, "STALE QUARANTINE"), advPop) || !strings.Contains(section(out, "QUARANTINE NOT CHECKED"), advPop) {
 		t.Fatalf("an incomplete gate cannot make an entry stale:\n%s", out)
+	}
+}
+
+func TestStaleNeedsTheGateThatCarriedTheFailureOnTheBase(t *testing.T) {
+	c := newCLI(t)
+	const parity = "vitest:scripts/managed-provider-parity-contract.test.ts > managed provider parity > agrees with the harness's adapter set"
+	// The batch skipped the gate that carried the failure on the base, and a
+	// second vitest gate (the timezone run) passed. That second gate never
+	// ran the test, so it cannot make the entry stale.
+	batch := strings.Replace(ciLocalBase,
+		" FAIL  scripts/managed-provider-parity-contract.test.ts > managed provider parity > agrees with the harness's adapter set\n",
+		"\n▶ Frontend timezone and DST tests\n RUN  v5.1.1 /x\n Test Files  6 passed (6)\n", 1)
+	batch = strings.Replace(batch,
+		"  FAIL  Frontend unit tests with coverage           145.7s  (exit 1)\n",
+		"  SKIP  Frontend unit tests with coverage                    (could not run)\n  PASS  Frontend timezone and DST tests               4.0s\n", 1)
+	if r := extract(t, batch); !r.Complete {
+		t.Fatalf("fixture: %+v", r)
+	}
+	q := c.file("q.json", quarantineJSON(qEntry{parity, "card-3", "known red", "2026-12-01", "2099-01-01"}))
+	_, out, _ := c.run("compare", "--quarantine", q, c.file("base.log", ciLocalBase), c.file("batch.log", batch))
+	if strings.Contains(section(out, "STALE QUARANTINE"), "managed-provider") || !strings.Contains(section(out, "QUARANTINE NOT CHECKED"), "managed-provider") {
+		t.Fatalf("only the gate that carried the failure on the base can show it passes:\n%s", out)
+	}
+
+	// An id the base does not carry has no gate to read on the batch.
+	q = c.file("q2.json", quarantineJSON(qEntry{"vitest:src/other.test.ts > x", "card-4", "flaky", "2026-12-01", "2099-01-01"}))
+	_, out, _ = c.run("compare", "--quarantine", q, c.file("clean.log", cleanBase), c.file("clean2.log", cleanBase))
+	if strings.Contains(section(out, "STALE QUARANTINE"), "other.test.ts") || !strings.Contains(section(out, "QUARANTINE NOT CHECKED"), "other.test.ts") {
+		t.Fatalf("a failure the base does not carry is not checked, not stale:\n%s", out)
 	}
 }
 

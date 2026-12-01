@@ -64,11 +64,6 @@ type Report struct {
 	Incomplete []string `json:"incomplete"`
 	Gates      []Gate   `json:"gates"`
 	Failures   []string `json:"failures"`
-	// Kinds names, per gate, the test runners whose output the gate printed
-	// (nextest, libtest, vitest, go, pytest, playwright, harness). A
-	// quarantine reads it to tell a test that did not fail from one whose
-	// runner never ran there.
-	Kinds map[string][]string `json:"-"`
 }
 
 // Gate is one step of the runner, in the order the log first named it.
@@ -201,7 +196,6 @@ type parser struct {
 	goPending  []string                     // go: failed tests waiting for their package line
 	open       map[string]map[string]string // gate -> runner -> why it is not complete
 	summarised map[string]bool              // gate + runner that printed its summary
-	kinds      map[string]map[string]bool   // gate -> the runner kinds it printed
 
 	// Standalone generic test runners (used only if no wrapper format matched).
 	genericRunners map[string]string // runner -> "passed" | "failed"
@@ -218,7 +212,7 @@ type parser struct {
 }
 
 func newParser() *parser {
-	return &parser{format: FormatUnknown, gate: "(top)", status: map[string]string{}, ids: map[string]map[string]bool{}, open: map[string]map[string]string{}, summarised: map[string]bool{}, kinds: map[string]map[string]bool{},
+	return &parser{format: FormatUnknown, gate: "(top)", status: map[string]string{}, ids: map[string]map[string]bool{}, open: map[string]map[string]string{}, summarised: map[string]bool{},
 		genericRunners: map[string]string{}, genericOpen: map[string]string{},
 		named: map[string]bool{}, prevOf: map[string]string{}, children: map[string][]string{}}
 }
@@ -311,14 +305,6 @@ func (p *parser) runner(name string, started bool, why string) {
 	} else {
 		delete(p.open[p.gate], name)
 	}
-}
-
-// saw records that a runner of the given kind printed output in the current gate.
-func (p *parser) saw(kind string) {
-	if p.kinds[p.gate] == nil {
-		p.kinds[p.gate] = map[string]bool{}
-	}
-	p.kinds[p.gate][kind] = true
 }
 
 func (p *parser) see(gate string) {
@@ -515,22 +501,6 @@ func (p *parser) line(raw string) {
 	}
 
 	// Test runners.
-	switch {
-	case nextestDone.MatchString(l), nextestStart.MatchString(l):
-		p.saw("nextest")
-	case vitestDone.MatchString(l), vitestStart.MatchString(l):
-		p.saw("vitest")
-	case libtestSummary.MatchString(l), libtestBin.MatchString(l):
-		p.saw("libtest")
-	case pytestStart.MatchString(l), pytestDone.MatchString(l), pytestFail.MatchString(l):
-		p.saw("pytest")
-	case goRunStart.MatchString(l), goPkgPass.MatchString(l), goFail.MatchString(l), goPkgFail.MatchString(l):
-		p.saw("go")
-	case pwFail.MatchString(l):
-		p.saw("playwright")
-	case harnessFail.MatchString(l):
-		p.saw("harness")
-	}
 	if m := nextestDone.FindStringSubmatch(l); m != nil {
 		why := ""
 		if m[1] != "" && m[1] != m[2] {
@@ -643,12 +613,6 @@ func (p *parser) foldUnnamed() {
 			}
 			p.open[cur][runner] = why
 		}
-		for kind := range p.kinds[g] {
-			if p.kinds[cur] == nil {
-				p.kinds[cur] = map[string]bool{}
-			}
-			p.kinds[cur][kind] = true
-		}
 		delete(p.status, g)
 	}
 	p.order = kept
@@ -678,7 +642,7 @@ func (p *parser) report() Report {
 		p.foldUnnamed()
 	}
 	if p.format == FormatUnknown && (len(p.genericRunners) > 0 || len(p.genericOpen) > 0) {
-		r := Report{Format: FormatGeneric, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}, Kinds: map[string][]string{}}
+		r := Report{Format: FormatGeneric, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}}
 		runners := map[string]bool{}
 		for name := range p.genericRunners {
 			runners[name] = true
@@ -691,10 +655,6 @@ func (p *parser) report() Report {
 			names = append(names, name)
 		}
 		sort.Strings(names)
-		for _, name := range names {
-			// A standalone runner's gate is the runner itself.
-			r.Kinds[name] = []string{strings.TrimSuffix(name, "-test")}
-		}
 		byGate := map[string]map[string]bool{}
 		for id := range p.ids["(top)"] {
 			g := genericGateForID(id)
@@ -735,13 +695,7 @@ func (p *parser) report() Report {
 		sort.Strings(r.Failures)
 		return r
 	}
-	r := Report{Format: p.format, Complete: p.complete, Reason: p.reason, StoppedAt: p.stoppedAt, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}, Kinds: map[string][]string{}}
-	for g, kinds := range p.kinds {
-		for kind := range kinds {
-			r.Kinds[g] = append(r.Kinds[g], kind)
-		}
-		sort.Strings(r.Kinds[g])
-	}
+	r := Report{Format: p.format, Complete: p.complete, Reason: p.reason, StoppedAt: p.stoppedAt, Incomplete: []string{}, Gates: []Gate{}, Failures: []string{}}
 	if p.format == FormatUnknown {
 		r.Complete = false
 		r.Reason = "no gate runner this tool reads (a ci-local.mjs summary or step headers, a verify.sh, a local-ci.js step table, or a standalone cargo/vitest/go/pytest summary) was found in the log"
@@ -1068,10 +1022,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 //     does not by itself fail the verdict;
 //   - an entry past its expiry date covers nothing and fails the compare
 //     (exit 4) until it is renewed or removed;
-//   - an entry whose test did not fail, in a gate whose runner ran to the
-//     end on the batch, is listed as stale: remove it;
-//   - an entry the batch log cannot confirm either way (its gate is absent,
-//     skipped, or stopped part way) is listed as not checked;
+//   - an entry whose test did not fail, in the gate that runs it (the one it
+//     names, or the one that carried it on the base) which ran to the end on
+//     the batch, is listed as stale: remove it;
+//   - an entry the logs cannot confirm either way (that gate is absent,
+//     skipped or stopped part way, or the base does not carry the failure)
+//     is listed as not checked;
 //   - a file that is missing, unreadable or malformed fails closed (exit 5).
 //
 // The file:
@@ -1220,32 +1176,33 @@ func (e QuarantineEntry) label() string {
 }
 
 // checkedWithoutFailing reports whether the batch shows the entry's test
-// ran without failing: the gate it names (or, for an id without a gate, a
-// gate whose output came from its runner) ran to the end, passed or failed.
-// A gate that is absent, skipped, not applicable, stopped part way, or whose
-// outcome was never printed proves nothing.
-func (e QuarantineEntry) checkedWithoutFailing(batch Report) bool {
-	finished := func(status string) bool { return status == "passed" || status == "failed" }
-	if gate, _, qualified := strings.Cut(e.Test, " :: "); qualified {
-		for _, g := range batch.Gates {
-			if g.Name == gate {
-				return finished(g.Status)
-			}
-		}
-		return false
-	}
-	kind := kindOf(e.Test)
+// ran without failing, given that it did not fail there: the gate that would
+// run it reached its end on the batch, passed or failed. That gate is the one
+// the entry names, or, for an id without a gate, every gate that carried the
+// failure on the base. A gate that is absent, skipped, not applicable,
+// stopped part way, or whose outcome was never printed proves nothing, and
+// neither does another gate that merely runs the same runner: Waylode's
+// ci:local has two vitest gates, and the timezone one never runs the rest.
+// An id the base does not carry has no gate to read, so it is not checked.
+func (e QuarantineEntry) checkedWithoutFailing(base, batch Report) bool {
+	status := map[string]string{}
 	for _, g := range batch.Gates {
-		if !finished(g.Status) {
-			continue
-		}
-		for _, k := range batch.Kinds[g.Name] {
-			if k == kind {
-				return true
+		status[g.Name] = g.Status
+	}
+	finished := func(gate string) bool { return status[gate] == "passed" || status[gate] == "failed" }
+	if gate, _, qualified := strings.Cut(e.Test, " :: "); qualified {
+		return finished(gate)
+	}
+	carried := false
+	for _, f := range base.Failures {
+		if e.covers(f) {
+			carried = true
+			if !finished(gateOf(f)) {
+				return false
 			}
 		}
 	}
-	return false
+	return carried
 }
 
 // ApplyQuarantine reads a comparison again with the quarantine applied, on
@@ -1311,7 +1268,7 @@ func ApplyQuarantine(c Comparison, base, batch Report, q Quarantine, today time.
 			if used[e.Test] {
 				continue
 			}
-			if e.checkedWithoutFailing(batch) {
+			if e.checkedWithoutFailing(base, batch) {
 				c.StaleQuarantine = append(c.StaleQuarantine, e.Test+" "+e.label())
 			} else {
 				c.UncheckedQuarantine = append(c.UncheckedQuarantine, e.Test+" "+e.label())

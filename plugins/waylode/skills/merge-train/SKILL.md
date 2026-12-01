@@ -134,8 +134,8 @@ Run `"$LOGS/failset" compare --quarantine "$LOGS/quarantine-<main-sha12>.json" <
 - **QUARANTINED:** batch failures a quarantine entry covers, with the entry's owner, expiry and reason. They do not fail the verdict by themselves. List them in the report.
   - A quarantined gate with no per-test detail (`<gate> :: *`) stays under MASKED as well: a new failure inside it cannot be seen.
 - **EXPIRED QUARANTINE:** an entry past its expiry covers nothing, and the compare fails (exit 4, or 1 when its failure is now new). Tell the owner; renewing it is their call, with a new reason.
-- **STALE QUARANTINE:** the entry's test did not fail in a gate whose runner ran to the end on the batch. Report it so the entry is removed.
-- **QUARANTINE NOT CHECKED:** the batch log cannot show either way (the entry's gate is absent, skipped, or stopped part way). This is not stale.
+- **STALE QUARANTINE:** the entry's test did not fail on the batch, in the gate that runs it (the one the entry names, or the one that carried the failure in the base log), and that gate ran to the end. Report it so the entry is removed.
+- **QUARANTINE NOT CHECKED:** the logs cannot show either way: that gate is absent, skipped or stopped part way on the batch, or the base log does not carry the failure. This is not stale.
 - **MASKED:** the gate already failed on main with no per-test detail (fmt, clippy, lint, a coverage floor). A new failure inside it cannot be told apart. Compare that gate's own error lines by hand and report what you found.
 - **NOT COMPARED:** a gate that ran in only one log, one that was skipped in both, or one whose test runner stopped part way. This is not a pass. Name each one in the report.
   - A gate skipped on this platform in both logs keeps the verdict at `partial`: the batch's effect on it is unknown.
