@@ -484,7 +484,10 @@ describe("RepoTabBar", () => {
         // Opening the pinned tab leaves the group collapsed: it is already on screen.
         await repoStore.activateTab(anchor.id);
         expect(get(repoStore).collapsedGroups).toContain("kit");
-        expect(render(RepoTabBar).body).not.toContain(">drifter</span>");
+        const activePinned = render(RepoTabBar).body;
+        expect(activePinned).not.toContain(">drifter</span>");
+        // The active tab is its own pill, so the collapsed head is not a second tab stop.
+        expect(activePinned).toContain('data-group-head="kit" tabindex="-1"');
       } finally {
         repoStore.ungroupTabs();
         while (get(repoStore).openTabs.length > 0) {

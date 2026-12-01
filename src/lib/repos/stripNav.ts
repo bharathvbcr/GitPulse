@@ -93,14 +93,42 @@ function reorderAt(layout: TabLayoutResult, at: Location, destination: number): 
   return sameOrder(order, layout.order) ? null : order;
 }
 
+/** Whether a collapse leaves this node on screen (a group's own children only). */
+function drawn(node: StripNode): boolean {
+  if (node.kind === "tab") return !node.item.isInsideCollapsedGroup;
+  if (node.kind === "stack") return !node.header.isInsideCollapsedGroup;
+  return true;
+}
+
+/**
+ * The sibling index a step of `delta` lands on, or null past the edge. A unit
+ * the reader can see steps over siblings a collapse hides (a pinned or active
+ * tab beside a collapsed group's other members), so every move changes the
+ * strip; a hidden unit, moved from a menu, steps among all of them.
+ */
+function stepDestination(at: Location, delta: number): number | null {
+  const self = at.siblings[at.index];
+  if (!drawn(self)) {
+    const destination = at.index + delta;
+    return destination >= 0 && destination < at.siblings.length ? destination : null;
+  }
+  const direction = Math.sign(delta);
+  let remaining = Math.abs(delta);
+  for (let index = at.index + direction; index >= 0 && index < at.siblings.length; index += direction) {
+    if (!drawn(at.siblings[index])) continue;
+    remaining -= 1;
+    if (remaining === 0) return index;
+  }
+  return null;
+}
+
 /** New stored order after stepping a unit among its siblings; null for a no-op. */
 export function moveUnit(layout: TabLayoutResult, unit: StripUnit, delta: number): string[] | null {
   if (!Number.isInteger(delta) || delta === 0) return null;
   const at = locate(layout.tree, unit);
   if (!at) return null;
-  const destination = at.index + delta;
-  if (destination < 0 || destination >= at.siblings.length) return null;
-  return reorderAt(layout, at, destination);
+  const destination = stepDestination(at, delta);
+  return destination === null ? null : reorderAt(layout, at, destination);
 }
 
 /** New stored order with the unit first or last among its siblings. */
@@ -113,9 +141,16 @@ export function moveUnitToEdge(layout: TabLayoutResult, unit: StripUnit, edge: "
 /** Whether a unit can step that way at all, for disabling menu items. */
 export function canMoveUnit(layout: TabLayoutResult, unit: StripUnit, delta: -1 | 1): boolean {
   const at = locate(layout.tree, unit);
-  if (!at) return false;
-  const destination = at.index + delta;
-  return destination >= 0 && destination < at.siblings.length;
+  return at !== null && stepDestination(at, delta) !== null;
+}
+
+/**
+ * The user group a unit sits in (null at the top level), or undefined when the
+ * layout does not hold it. A drag over its own group's head is a reorder, not a
+ * move into the group, so it must not open a collapse.
+ */
+export function unitGroup(layout: TabLayoutResult, unit: StripUnit): string | null | undefined {
+  return locate(layout.tree, unit)?.group;
 }
 
 /** Ids a unit carries, in stored order. */

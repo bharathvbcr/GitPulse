@@ -60,7 +60,7 @@
     type StackHeaderItem,
     type TabItem,
   } from "../repos/tabGroups";
-  import { activationStops, jumpDigitFor, planDrop, unitForTab, unitIds, type StripUnit } from "../repos/stripNav";
+  import { activationStops, jumpDigitFor, planDrop, unitForTab, unitGroup, unitIds, type StripUnit } from "../repos/stripNav";
   import { checkoutName } from "../repos/repoFamily";
   import { expandedStacks, lastUsedCheckouts, setStackExpanded } from "../repos/stackState";
   import {
@@ -819,7 +819,9 @@
     e.preventDefault();
     if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
     if (dragFrom === null) return;
-    if (isCollapsed) {
+    // A unit already in this group (a pinned tab drawn after its collapsed
+    // head) is being reordered, not moved in: leave the collapse alone.
+    if (isCollapsed && unitGroup(tabLayout, dragFrom) !== group) {
       if (dragHoverGroup !== group) {
         if (dragHoverGroupTimer) clearTimeout(dragHoverGroupTimer);
         dragHoverGroup = group;
@@ -843,7 +845,7 @@
   function onGroupDrop(e: DragEvent, group: string) {
     e.preventDefault();
     e.stopPropagation();
-    if (dragFrom !== null) {
+    if (dragFrom !== null && unitGroup(tabLayout, dragFrom) !== group) {
       // A folded stack carries every checkout in it into the group.
       const ids = unitIds(tabLayout, dragFrom);
       for (const id of ids) repoStore.setTabGroup(id, group);
