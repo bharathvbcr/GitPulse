@@ -1452,7 +1452,8 @@ mod tests {
         let path = dir.path().join(BOOT_TRAY_HINT_FILE);
 
         // Future v2 file on disk: read returns None AND write refuses to overwrite it.
-        let future_json = r#"{"version":2,"show_status_icon":true,"hide_dock_when_closed":false,"extra":"keep"}"#;
+        let future_json =
+            r#"{"version":2,"show_status_icon":true,"hide_dock_when_closed":false,"extra":"keep"}"#;
         fs::write(&path, future_json).unwrap();
         assert_eq!(read_boot_tray_hint_from(&path), None);
         let err = write_boot_tray_hint_to(
@@ -1473,7 +1474,11 @@ mod tests {
 
         // Oversized (> 4 KiB) file is ignored on read.
         let oversized = dir.path().join("oversized.json");
-        fs::write(&oversized, " ".repeat(MAX_BOOT_TRAY_HINT_BYTES as usize + 64)).unwrap();
+        fs::write(
+            &oversized,
+            " ".repeat(MAX_BOOT_TRAY_HINT_BYTES as usize + 64),
+        )
+        .unwrap();
         assert_eq!(read_boot_tray_hint_from(&oversized), None);
 
         // Symlinked hint file is rejected on both read and write.

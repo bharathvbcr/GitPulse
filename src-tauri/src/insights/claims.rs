@@ -579,10 +579,7 @@ pub(crate) fn transfer_file_claims_with_holders(
     let mut seen_holders = std::collections::HashSet::new();
     for raw in from_holders {
         let holder = raw.trim();
-        if holder.is_empty()
-            || holder == to_clean
-            || to_sid_clean.as_deref() == Some(holder)
-        {
+        if holder.is_empty() || holder == to_clean || to_sid_clean.as_deref() == Some(holder) {
             continue;
         }
         bounded(holder, "a claim holder")?;
@@ -898,7 +895,15 @@ fn prepare_compaction_with_releases(
     ttl_ms: u64,
     now_ms: u64,
 ) -> Result<Prepared, String> {
-    prepare_from_loaded_with_releases(store, load_lines(store)?, claims, releases, cap, ttl_ms, now_ms)
+    prepare_from_loaded_with_releases(
+        store,
+        load_lines(store)?,
+        claims,
+        releases,
+        cap,
+        ttl_ms,
+        now_ms,
+    )
 }
 
 fn prepare_from_loaded_with_releases(
@@ -2188,9 +2193,22 @@ mod tests {
         let wt_to = tempfile::tempdir().unwrap();
         let now = now_ms().saturating_sub(1_000);
 
-        record_observed(root, sid_from, "src/handoff.rs", &root.display().to_string(), now)
-            .unwrap();
-        record_observed(root, sid_from, "src/keep.rs", &root.display().to_string(), now).unwrap();
+        record_observed(
+            root,
+            sid_from,
+            "src/handoff.rs",
+            &root.display().to_string(),
+            now,
+        )
+        .unwrap();
+        record_observed(
+            root,
+            sid_from,
+            "src/keep.rs",
+            &root.display().to_string(),
+            now,
+        )
+        .unwrap();
 
         let count = transfer_file_claims(
             root,
@@ -2203,7 +2221,10 @@ mod tests {
         assert_eq!(count, 1);
 
         let read = read_for_worktree(root, now_ms()).unwrap();
-        assert_eq!(read.skipped, 0, "release markers must never read as skipped");
+        assert_eq!(
+            read.skipped, 0,
+            "release markers must never read as skipped"
+        );
         assert!(
             read.rows
                 .iter()
@@ -2220,7 +2241,9 @@ mod tests {
         let to_claim = read
             .rows
             .iter()
-            .find(|r| r.path == "src/handoff.rs" && r.run_id.as_deref() == Some(&format!("agy:{sid_to}")))
+            .find(|r| {
+                r.path == "src/handoff.rs" && r.run_id.as_deref() == Some(&format!("agy:{sid_to}"))
+            })
             .expect("to_session declared claim recorded");
         assert_eq!(to_claim.source, ClaimSource::Declared);
         assert_eq!(to_claim.session_id.as_deref(), Some(sid_to));
@@ -2342,8 +2365,14 @@ mod tests {
         fs::write(&store, format!("{legacy}\n{future}\n")).unwrap();
 
         let read = read_store(&store, now, ttl, cap).unwrap();
-        assert_eq!(read.skipped, 0, "future v2 row must not be counted as corrupt");
-        assert_eq!(read.future_rows, 1, "future v2 row must be counted on StoreRead");
+        assert_eq!(
+            read.skipped, 0,
+            "future v2 row must not be counted as corrupt"
+        );
+        assert_eq!(
+            read.future_rows, 1,
+            "future v2 row must be counted on StoreRead"
+        );
         assert!(
             read.degraded()
                 .as_deref()

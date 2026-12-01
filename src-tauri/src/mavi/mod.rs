@@ -463,15 +463,7 @@ fn start(
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
     let mut history = earlier_turns(&request, &target)?;
     history.resumed = resume_id;
-    let session = Session::spawn(
-        id.clone(),
-        target,
-        mode,
-        model,
-        command,
-        emit,
-        history,
-    )?;
+    let session = Session::spawn(id.clone(), target, mode, model, command, emit, history)?;
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -894,7 +886,9 @@ mod tests {
     fn the_mode_comes_from_the_shared_policy_table() {
         let args = claude_args(&request("ask", false)).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
-        assert!(args.iter().any(|a| a == "--allow-dangerously-skip-permissions"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
             claude_args(&request("bypass", false)).is_err(),

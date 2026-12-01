@@ -1119,9 +1119,15 @@ fn stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_nam
     };
 
     let inert = repo();
-    git_ok(inert.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+    git_ok(
+        inert.path(),
+        &["commit", "--allow-empty", "-q", "-m", "base"],
+    );
     git_ok(inert.path(), &["checkout", "-q", "-b", "feature"]);
-    git_ok(inert.path(), &["commit", "--allow-empty", "-q", "-m", "work"]);
+    git_ok(
+        inert.path(),
+        &["commit", "--allow-empty", "-q", "-m", "work"],
+    );
     assert_eq!(scope_of(inert.path()), TrustScope::Inert);
     let answer = stack_info(inert.path()).expect("an inert repository answers a stack read");
     assert_eq!(answer["ok"], true, "{answer}");
@@ -1153,10 +1159,17 @@ fn stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_nam
     // refused.
     for plant in ["post-index-change", "fsmonitor"] {
         let hostile = repo();
-        git_ok(hostile.path(), &["commit", "--allow-empty", "-q", "-m", "base"]);
+        git_ok(
+            hostile.path(),
+            &["commit", "--allow-empty", "-q", "-m", "base"],
+        );
         let marker = hostile.path().join("PWNED");
         let program = hostile.path().join(".git/planted.sh");
-        fs::write(&program, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
+        fs::write(
+            &program,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
         fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
         if plant == "post-index-change" {
             let hook = hostile.path().join(".git/hooks/post-index-change");
@@ -1171,8 +1184,8 @@ fn stack_info_answers_for_an_inert_repository_and_runs_nothing_a_hostile_one_nam
                 .write_all(format!("[core]\n\tfsmonitor = {}\n", program.display()).as_bytes())
                 .unwrap();
         }
-        let error = stack_info(hostile.path())
-            .expect_err("a repository that names a program is refused");
+        let error =
+            stack_info(hostile.path()).expect_err("a repository that names a program is refused");
         assert!(refused(&error), "{plant}: {error}");
         assert!(!marker.exists(), "{plant}: the planted program ran");
     }

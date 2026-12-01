@@ -165,7 +165,11 @@ fn refused(change: impl Into<String>, reason: impl Into<String>) -> CodeintelBla
 }
 
 fn to_payload(report: BlastReport, indexed_head: &str) -> CodeintelBlastPayload {
-    let refusals: Vec<String> = report.unavailable.iter().map(Unavailable::describe).collect();
+    let refusals: Vec<String> = report
+        .unavailable
+        .iter()
+        .map(Unavailable::describe)
+        .collect();
     let scope = CodeintelBlastScope {
         indexed_head: indexed_head.to_string(),
         change: report.change.clone(),
@@ -321,10 +325,7 @@ pub fn blast_report(
             );
         }
         (Some(_), Some(_)) => {
-            return refused(
-                "",
-                "provide either `since` or `at`, not both",
-            );
+            return refused("", "provide either `since` or `at`, not both");
         }
         _ => {}
     }
@@ -610,9 +611,19 @@ mod tests {
         assert!(!missing.response.available);
         assert!(missing.scope.is_none());
 
-        let both = blast_report("/nonexistent-repo", Some("main"), Some("src/lib.rs:1"), None);
+        let both = blast_report(
+            "/nonexistent-repo",
+            Some("main"),
+            Some("src/lib.rs:1"),
+            None,
+        );
         assert!(!both.response.available);
-        assert!(both.response.reason.as_deref().unwrap().contains("not both"));
+        assert!(both
+            .response
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("not both"));
 
         let zero_depth = blast_since("/nonexistent-repo", "main", Some(0));
         assert!(!zero_depth.response.available);
@@ -634,6 +645,11 @@ mod tests {
 
         let bad_at = blast_report("/nonexistent-repo", None, Some("src/lib.rs:0"), None);
         assert!(!bad_at.response.available);
-        assert!(bad_at.response.reason.as_deref().unwrap().contains("line 0"));
+        assert!(bad_at
+            .response
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("line 0"));
     }
 }

@@ -227,7 +227,10 @@ fn every_write_tool_is_refused_for_an_inert_repository() {
     let mut admitted = Vec::new();
     for tool in advertised(false) {
         let name = tool["name"].as_str().unwrap().to_owned();
-        if REPOSITORY_INDEPENDENT_WRITES.iter().any(|(n, _)| *n == name) {
+        if REPOSITORY_INDEPENDENT_WRITES
+            .iter()
+            .any(|(n, _)| *n == name)
+        {
             continue;
         }
         if !refused(&answer(&tool, inert.path())) {

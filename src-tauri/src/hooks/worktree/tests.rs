@@ -1154,7 +1154,10 @@ fn the_untrusted_note_says_how_to_trust_in_this_build() {
         ),
         "{headless}"
     );
-    assert!(!headless.contains("yourself") && !headless.contains("--yes"), "{headless}");
+    assert!(
+        !headless.contains("yourself") && !headless.contains("--yes"),
+        "{headless}"
+    );
     assert!(!headless.contains("GitPulse"), "{headless}");
     let desktop = untrusted_note(false, root);
     assert!(
