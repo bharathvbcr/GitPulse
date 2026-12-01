@@ -227,13 +227,26 @@ export function splitSeqReport(seen: SplitSeqSeen | undefined): { seenSeq: numbe
   return { seenSeq: seen.floor, seenSeqs: [...seen.above].sort((a, b) => a - b) };
 }
 
+/** How many parents' seqs are kept: parents that never start (a tab that never appears) are dropped oldest first. */
+export const MAX_SPLIT_SEQ_PARENTS = 64;
+
 /**
- * Forgets the parents that are gone. A parent whose tab has not reached
- * `started` has no backend id yet, so `live` cannot name it: while any tab is
- * pending its seqs, which the first report after its start still needs, are
- * kept, and only a settled strip prunes.
+ * Forgets the parents that are gone. A parent is gone once it has been `live`
+ * (named by a report) and no longer is: its tab closed or exited. A parent
+ * that has not been live yet, whether its attach has not reached `started`
+ * or its tab is not restored at all, keeps its seqs, which the first report
+ * after its start still needs. `everLive` is the caller's record of the ids a
+ * previous call saw live; it is updated here. Parents that never become live
+ * are bounded by `MAX_SPLIT_SEQ_PARENTS`, oldest first.
  */
-export function pruneSplitSeq(seen: Map<string, SplitSeqSeen>, live: ReadonlySet<string>, anyPending: boolean): void {
-  if (anyPending) return;
-  for (const id of [...seen.keys()]) if (!live.has(id)) seen.delete(id);
+export function pruneSplitSeq(seen: Map<string, SplitSeqSeen>, live: ReadonlySet<string>, everLive: Set<string>): void {
+  for (const id of live) everLive.add(id);
+  for (const id of [...seen.keys()]) {
+    if (!live.has(id) && everLive.has(id)) seen.delete(id);
+  }
+  for (const id of [...everLive]) if (!live.has(id)) everLive.delete(id);
+  for (const id of seen.keys()) {
+    if (seen.size <= MAX_SPLIT_SEQ_PARENTS) break;
+    if (!live.has(id)) seen.delete(id);
+  }
 }

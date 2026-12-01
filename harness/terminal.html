@@ -215,10 +215,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const refused = splitHintRefusals.get(args.sessionId) ?? 0;
             const known = sessions.has(args.sessionId) && refused === 0;
-            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, seenSeq: args.seenSeq ?? null, known, t: performance.now() });
+            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, seenSeq: args.seenSeq ?? null, seenSeqs: args.seenSeqs ?? null, known, t: performance.now() });
             if (refused > 0) { splitHintRefusals.set(args.sessionId, refused - 1); return false; }
             const list = Array.isArray(args.grids) ? args.grids : args.grid ? [args.grid] : [];
-            splitUnseen.set(args.sessionId, (splitUnseen.get(args.sessionId) ?? []).filter((seq) => seq > (args.seenSeq ?? 0)));
+            splitUnseen.set(args.sessionId, (splitUnseen.get(args.sessionId) ?? []).filter((seq) => seq > (args.seenSeq ?? 0) && !(args.seenSeqs ?? []).includes(seq)));
             if (list.length) splitHintLists.set(args.sessionId, list.slice(0, 4).map((g) => ({ ...g }))); else splitHintLists.delete(args.sessionId);
             const next = nextSplitHint(args.sessionId);
             if (next) splitHints.set(args.sessionId, next); else splitHints.delete(args.sessionId);
@@ -4247,6 +4247,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the grid reported for the next child follows the layout", () => new Set(seenHints.map((h) => JSON.stringify(h))).size > 1, () => JSON.stringify(seenHints));
           // The report says how far the view has laid out, so the backend can tell which of the entries it has taken the report does not cover yet.
           check("a report after the children says the highest child it has laid out", () => parentCalls().length > 0 && parentCalls().at(-1).seenSeq === 5, () => JSON.stringify(parentCalls().slice(-3)));
+          // Two spawns announced out of order: the later one alone must not be reported as a high-water mark that covers the gap.
+          const late = [6, 7].map(spawnChild);
+          const callsBefore = parentCalls().length;
+          await announce(late[1]);
+          await until(() => parentCalls().length > callsBefore, 6000);
+          check("a child announced ahead of an earlier one is reported as a set, not as a mark past the gap", () => { const c = parentCalls().at(-1); return c && c.seenSeq === 5 && JSON.stringify(c.seenSeqs) === "[7]"; }, () => JSON.stringify(parentCalls().slice(-2)));
+          check("the earlier child is still counted as unseen by the backend", () => (splitUnseen.get(PARENT) ?? []).includes(late[0].seq) && !(splitUnseen.get(PARENT) ?? []).includes(late[1].seq), () => JSON.stringify(splitUnseen.get(PARENT)));
         } catch (error) {
           stopped(error);
         } finally {

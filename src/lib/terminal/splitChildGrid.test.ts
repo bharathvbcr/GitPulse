@@ -13,6 +13,7 @@ import {
   splitSeqReport,
   pruneSplitSeq,
   MAX_SPLIT_SEQ_ABOVE,
+  MAX_SPLIT_SEQ_PARENTS,
 } from "./splitChildGrid";
 import {
   computeSplitLayout,
@@ -291,13 +292,41 @@ describe("split seq tracking", () => {
     expect(splitSeqReport(undefined)).toEqual({ seenSeq: 0, seenSeqs: [] });
   });
 
-  it("does not prune a parent while a tab has not started, and prunes once the strip settles", () => {
+  it("overflow keeps the seqs it retains apart from the gaps between them", () => {
     const seen = new Map<string, SplitSeqSeen>();
+    for (let seq = 2; seq <= 200; seq += 2) noteSplitSeq(seen, "p", seq);
+    const { seenSeq, seenSeqs } = splitSeqReport(seen.get("p"));
+    const covers = (seq: number) => seq <= seenSeq || seenSeqs.includes(seq);
+    expect(seenSeqs.length).toBeLessThanOrEqual(MAX_SPLIT_SEQ_ABOVE);
+    expect(covers(200)).toBe(true);
+    // An odd seq above the floor is a spawn that was never announced: it must stay uncovered.
+    expect(covers(seenSeqs[0] - 1)).toBe(false);
+    expect(covers(199)).toBe(false);
+  });
+
+  it("keeps a parent that has not been live, and prunes it once it has been and left", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
     noteSplitSeq(seen, "not-yet-known", 1);
     noteSplitSeq(seen, "gone", 1);
-    pruneSplitSeq(seen, new Set(["other"]), true);
+    pruneSplitSeq(seen, new Set(["gone"]), everLive);
     expect([...seen.keys()].sort()).toEqual(["gone", "not-yet-known"]);
-    pruneSplitSeq(seen, new Set(["not-yet-known"]), false);
+    pruneSplitSeq(seen, new Set(["not-yet-known"]), everLive);
     expect([...seen.keys()]).toEqual(["not-yet-known"]);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect([...seen.keys()]).toEqual([]);
+  });
+
+  it("is not held open by tabs that never start, and bounds parents that never appear", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    noteSplitSeq(seen, "closed", 1);
+    pruneSplitSeq(seen, new Set(["closed"]), everLive);
+    noteSplitSeq(seen, "never-a-tab", 1);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect([...seen.keys()]).toEqual(["never-a-tab"]);
+    for (let n = 0; n < MAX_SPLIT_SEQ_PARENTS + 20; n += 1) noteSplitSeq(seen, `ghost-${n}`, 1);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(seen.size).toBeLessThanOrEqual(MAX_SPLIT_SEQ_PARENTS);
   });
 });

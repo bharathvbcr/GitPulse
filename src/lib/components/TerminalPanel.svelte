@@ -3235,6 +3235,8 @@
   const reportedSplitGrids = new Map<string, string>();
   /** The `split_grid_seq`s the child events have told this view for each parent: which of the backend's unseen children its layout holds. */
   const seenSplitSeq = new Map<string, SplitSeqSeen>();
+  /** The parents a report has named, so a seq pruned only once its parent has left; one not started yet keeps what was drained at mount. */
+  const startedSplitParents = new Set<string>();
   /** The key the backend refused as unknown, per session: the same key is not sent again until the retry, a child event or a changed layout. */
   const refusedSplitGrids = new Map<string, string>();
   /** Sessions whose refused report has had its one timed retry. */
@@ -3247,17 +3249,12 @@
     splitGridTimer = null;
     const canvas = panesContainerEl;
     const live = new Set<string>();
-    let pendingParent = false;
     for (const tab of tabState.tabs) {
       const instance = sessions[tab.id];
       const backendId = instance?.backendSessionId?.();
       // An exited tab keeps its strip slot but the registry drops its record, so it would only ever be refused.
       if (tabStatuses[tab.id] === "exited") continue;
-      // A tab whose attach has not reached started has no backend id yet: seqs drained at mount belong to it.
-      if (!instance || !backendId) {
-        pendingParent = true;
-        continue;
-      }
+      if (!instance || !backendId) continue;
       live.add(backendId);
       const shown = canvas !== null && hasRenderedBox(canvas) && visibleIds.includes(tab.id);
       const grids = shown
@@ -3305,7 +3302,7 @@
       for (const id of [...map.keys()]) if (!live.has(id)) map.delete(id);
     }
     for (const id of [...retriedSplitGrids]) if (!live.has(id)) retriedSplitGrids.delete(id);
-    pruneSplitSeq(seenSplitSeq, live, pendingParent);
+    pruneSplitSeq(seenSplitSeq, live, startedSplitParents);
   }
   function scheduleSplitGridReport() {
     if (splitGridTimer !== null) return;
