@@ -84,6 +84,16 @@ describe("TerminalDock", () => {
     expect(source).toContain("aria-valuemax={heightCeiling}");
   });
 
+  it("renders its height as CSS against the column, so a window resize moves it with the width", () => {
+    // `height: ${height}px` was derived from a ResizeObserver's report of the column, so on
+    // a window grow the box got its width in one layout pass and its height a render later:
+    // two PTY resizes per pane. The fit scheduler cannot tell that second change from a
+    // new gesture; the box must change once.
+    expect(source).toContain("terminalDockCssHeight(");
+    expect(source).toContain("`height: ${cssHeight}`");
+    expect(source).not.toContain("height: ${height}px");
+  });
+
   it("commits a drag to the store once on release, not on every pointermove", () => {
     // setTerminalDockHeight is a synchronous localStorage write plus an
     // interfaceStore publish; per pointermove it re-ran every subscriber.

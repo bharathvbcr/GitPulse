@@ -43,3 +43,21 @@ export function fitTerminalDockHeight(
 ): number {
   return fitPaneHeight(requested, containerHeight, minViewHeight, TERMINAL_DOCK_BOUNDS);
 }
+
+/**
+ * `fitTerminalDockHeight` as a CSS length, for the dock's own `height`.
+ *
+ * The ceiling is the height of the column the dock shares with the view, so it is
+ * the column's percentage, not a number a script measured and passed back in. A
+ * height derived in script lands a render after the width that CSS gave the same
+ * box in the same layout pass: a window that grows or shrinks reflowed the terminal
+ * twice (width, then height) and the PTY heard two sizes. `max(min, min(requested,
+ * 100% - minViewHeight))` is `fitPaneHeight` (it too returns the minimum when the
+ * room is smaller than it, and the request when the room is unknown), so the box
+ * changes once. The percentage resolves against the column, a flex container the
+ * dock is a direct child of.
+ */
+export function terminalDockCssHeight(requested: number, minViewHeight = 160): string {
+  const wanted = clampTerminalDockHeight(requested);
+  return `max(${TERMINAL_DOCK_MIN_HEIGHT}px, min(${wanted}px, calc(100% - ${minViewHeight}px)))`;
+}
