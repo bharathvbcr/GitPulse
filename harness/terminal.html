@@ -973,6 +973,74 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               return rows.every((row) => row === "dom/0");
             });
             const [target] = shown();
+            // -- The renderer is not part of the grid: DOM and WebGL cut a cell differently unless the
+            // advance is pinned, and a grid that followed the cell would tell the PTY (a full repaint)
+            // on every swap.
+            {
+              const mark = resizeLog.length;
+              interfaceStore.setTerminalGpu(false); await wait(400);
+              const offRenderer = target.dataset.renderer;
+              interfaceStore.setTerminalGpu(true); await wait(400);
+              check(`turning the GPU setting off and on again tells no PTY a new size (renderer ${offRenderer} then ${target.dataset.renderer}; saw ${JSON.stringify(resizeLog.slice(mark))})`,
+                () => offRenderer === "dom" && target.dataset.renderer === "webgl" && resizeLog.length === mark);
+            }
+            // The same at every font size: a renderer swap (the pin, `data-cell-pin`) tells no PTY a new size. This
+            // block alone does not tell `fitCell` (cutting the box by the device cell) from the DOM renderer's CSS cell:
+            // a swap holds the box fixed. The next block does, in WebKit (ratio 2): it WIDENS a held DOM grid, where
+            // the CSS cell depends on the columns held. Verified: with `fitCell` returning the CSS cell it fails.
+            {
+              const rows = [];
+              for (const size of [13, 14, 15, 16, 12]) {
+                interfaceStore.setTerminalFontSize(size); await wait(700);
+                const mark = resizeLog.length;
+                interfaceStore.setTerminalGpu(false); await wait(400);
+                const off = target.dataset.renderer;
+                interfaceStore.setTerminalGpu(true); await wait(400);
+                rows.push({ size, off, on: target.dataset.renderer, resizes: resizeLog.slice(mark).length });
+              }
+              check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
+                () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)
+                  && shown().length > 0 && shown().every((el) => el.dataset.cellPin === "on"));
+            }
+            // -- The DOM renderer fits the same grid as WebGL while it HOLDS a grid and the box widens. Its CSS cell is
+            // `round(device cell * cols / dpr) / cols`, so at an odd device cell width it depends on the columns held
+            // (font 16 at ratio 2: a 19 px device cell, 9.5 px; holding 139 columns the CSS cell is 9.5036, and a
+            // 1330 px box then fits 139 where WebGL's 9.5 fits 140). `fitCell` cuts the box by the device cell, so the
+            // two agree. A box is reached 1 px at a time because the box that tells them apart is one pixel wide (a
+            // multiple of 9.5 from an odd held grid); the widest box this sweep may use is derived from the live
+            // window, not assumed. It needs a pixel ratio where the CSS cell is not the device cell over the ratio:
+            // WebKit's (2). At ratio 1 (Chrome) the CSS cell equals the device cell and nothing here can tell them
+            // apart; the check passes there and says so in its message.
+            {
+              const rootEl = document.querySelector(".h-screen");
+              const savedMax = rootEl.style.maxWidth, savedWidth = rootEl.style.width;
+              const gridCols = () => Number((target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "0x0").split("x")[0]);
+              interfaceStore.setTerminalFontSize(16); await wait(700);
+              const natural = Math.floor(rootEl.getBoundingClientRect().width);
+              const base = natural - 40;
+              const steps = 22;
+              const sweep = async (renderer) => {
+                const cols = [];
+                for (let i = 0; i < steps; i++) {
+                  rootEl.style.maxWidth = `${base + i}px`; await wait(200);
+                  cols.push(gridCols());
+                }
+                return { renderer: target.dataset.renderer, cols };
+              };
+              rootEl.style.maxWidth = `${base}px`; await wait(500);
+              const gl = await sweep("webgl");
+              interfaceStore.setTerminalGpu(false); await wait(400);
+              rootEl.style.maxWidth = `${base}px`; await wait(500);
+              const dom = await sweep("dom");
+              interfaceStore.setTerminalGpu(true); await wait(400);
+              rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
+              interfaceStore.setTerminalFontSize(12); await wait(700);
+              const dpr = window.devicePixelRatio || 1;
+              const moved = gl.cols[gl.cols.length - 1] - gl.cols[0];
+              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols };
+              check(`a DOM terminal holding a grid and widened 1 px at a time (${steps} px from ${base}) fits the columns WebGL does, at font 16 and pixel ratio ${dpr}${dpr === 1 ? " (ratio 1: the CSS cell is the device cell, nothing to tell apart)" : ""} (webgl ${gl.renderer} ${JSON.stringify(gl.cols)}, dom ${dom.renderer} ${JSON.stringify(dom.cols)})`,
+                () => gl.renderer === "webgl" && dom.renderer === "dom" && moved >= 1 && gl.cols.every((c) => c > 0) && JSON.stringify(gl.cols) === JSON.stringify(dom.cols));
+            }
             const firstCanvas = glCanvas(target);
             const firstGl = firstCanvas?.getContext("webgl2");
             check("the on-screen session's canvas holds a live WebGL2 context", () => !!firstGl && !firstGl.isContextLost());
@@ -4412,7 +4480,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const adopt = warm.length && warm.every((row) => row.pass) ? await runAdopt() : [];
         const drain = adopt.length && adopt.every((row) => row.pass) ? await runMountDrain() : [];
         const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain];
-        const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}`;
+        const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}; widen ${JSON.stringify(report.widen ?? null)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         }

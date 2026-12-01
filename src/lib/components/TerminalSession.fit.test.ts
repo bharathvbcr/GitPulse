@@ -34,7 +34,7 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   it("asks whether the box exists before it measures, in the one function that fits", () => {
     const body = source.slice(source.indexOf("function refitIfResized"), source.indexOf("function launcherConfig"));
     expect(body).toContain("hasRenderedBox(container)");
-    expect(body.indexOf("hasRenderedBox(container)")).toBeLessThan(body.indexOf("proposeDimensions()"));
+    expect(body.indexOf("hasRenderedBox(container)")).toBeLessThan(body.indexOf("proposeGrid(term)"));
     expect(body).toMatch(/shouldRefit\([^)]*,\s*rendered\)/);
   });
 
@@ -62,7 +62,7 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   });
 
   it("has exactly one place that resizes the emulator", () => {
-    expect(source.match(/fitAddon\.fit\(\)/g)?.length).toBe(1);
+    expect(source).not.toMatch(/fitAddon/);
     expect(source.match(/\bterm\.resize\(/g)?.length).toBe(1);
   });
 

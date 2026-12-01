@@ -227,12 +227,12 @@ describe("createCellSizeWatch", () => {
 
 describe("readFitMetrics", () => {
   /** Plain objects standing in for the DOM: the reads are `getComputedStyle` on the host and the terminal element. */
-  const source = (overrides: Record<string, unknown> = {}) => {
+  const source = (overrides: Record<string, unknown> = {}, ratio?: number) => {
     const hostStyle = { width: "600.5px", height: "300px" };
     const elementStyle = { paddingLeft: "3px", paddingRight: "3px", paddingTop: "2px", paddingBottom: "2px" };
     const element: { parentElement?: unknown } = {};
     const host = {
-      ownerDocument: { defaultView: { getComputedStyle: (el: unknown) => (el === element ? elementStyle : hostStyle) } },
+      ownerDocument: { defaultView: { devicePixelRatio: ratio, getComputedStyle: (el: unknown) => (el === element ? elementStyle : hostStyle) } },
     };
     element.parentElement = host;
     return {
@@ -263,6 +263,31 @@ describe("readFitMetrics", () => {
       expect(readFitMetrics(source({ options }))?.insetWidth).toBe(6);
     }
     expect(readFitMetrics(source({ options: { scrollbar: { width: 10 } } }))?.insetWidth).toBe(16);
+  });
+
+  /** The dimensions xterm's two renderers hold for one pinned 19 x 33 device-pixel cell at pixel ratio 2 and 61 x 13 cells. */
+  const renderedAt2 = (renderer: "webgl" | "dom") => {
+    const [cols, rows] = [61, 13];
+    const deviceWidth = renderer === "dom" ? 19.001 : 19;
+    const cssWidth = renderer === "dom" ? Math.round((deviceWidth * cols) / 2) / cols : 19 / 2;
+    const cssHeight = renderer === "dom" ? Math.round((33 * rows) / 2) / rows : 33 / 2;
+    return {
+      device: { cell: { width: deviceWidth, height: 33 }, canvas: { width: deviceWidth * cols, height: 33 * rows } },
+      css: { cell: { width: cssWidth, height: cssHeight }, canvas: { width: cssWidth * cols, height: cssHeight * rows } },
+    };
+  };
+
+  it("cuts the box by the device cell, so both renderers read the same cell at an odd device width", () => {
+    const gl = readFitMetrics(source({ dimensions: renderedAt2("webgl") }, 2));
+    const dom = readFitMetrics(source({ dimensions: renderedAt2("dom") }, 2));
+    expect(gl?.cellWidth).toBe(9.5);
+    expect(dom?.cellWidth).toBe(9.5);
+    expect(dom?.cellHeight).toBe(gl?.cellHeight);
+  });
+
+  it("answers null while the dimensions are from another pixel ratio than the window's", () => {
+    expect(readFitMetrics(source({ dimensions: renderedAt2("webgl") }, 1))).toBeNull();
+    expect(readFitMetrics(source({ dimensions: renderedAt2("webgl") }, 2))).not.toBeNull();
   });
 
   it("answers null until the terminal has a cell size", () => {

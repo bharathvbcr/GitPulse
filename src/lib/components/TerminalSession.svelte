@@ -164,7 +164,6 @@
   import { platformChord } from "../ui/platformCopy";
   import { invoke } from "../ipc/invoke";
   import { Terminal as XTerm } from "@xterm/xterm";
-  import { FitAddon } from "@xterm/addon-fit";
   import { SearchAddon } from "@xterm/addon-search";
   import { SerializeAddon } from "@xterm/addon-serialize";
   import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -246,8 +245,9 @@
   import { watchDevicePixelRatio } from "../dom/devicePixelRatio";
   import { createFitScheduler, FIT_FONT_SETTLE_MS, FIT_UNZOOM_SETTLE_MS, FIT_WINDOW_SETTLE_MS } from "../terminal/fitSchedule";
   import { terminalResizeLog, type ResizeCause } from "../terminal/resizeLog";
-  import { createCellSizeWatch, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
+  import { createCellSizeWatch, proposeGrid, readFitMetrics, type FitMetrics } from "../terminal/splitChildGrid";
   import { fitActionForRendererChange } from "../terminal/rendererFit";
+  import { pinCellAdvance } from "../terminal/cellAdvance";
   import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import { createScrollFeel, isScrolledBack, scrollFeelOptions, type ScrollFeel } from "../terminal/scrollFeel";
   import { wheelDiagnostic } from "../terminal/wheelDiagnostic";
@@ -656,7 +656,6 @@
   let stopAgentMeta: (() => void) | null = null;
   /** Frame pacing on request from the program in this terminal (OSC 7700). */
   const frameProbe = createFrameProbe();
-  let fitAddon: FitAddon | null = null;
   let searchAddon: SearchAddon | null = null;
   let serializeAddon: SerializeAddon | null = null;
   let searchKey: string | null = null;
@@ -993,8 +992,6 @@
     // one that is given an ended session's remembered tail.
     created.loadAddon(new Unicode11Addon());
     created.unicode.activeVersion = "11";
-    fitAddon = new FitAddon();
-    created.loadAddon(fitAddon);
     searchAddon = new SearchAddon({ highlightLimit: SEARCH_HIGHLIGHT_LIMIT });
     created.loadAddon(searchAddon);
     serializeAddon = new SerializeAddon();
@@ -1350,16 +1347,14 @@
   /** The emulator is being fitted to the grid its PTY is about to start at: no PTY exists to tell, and the start is told it. */
   let startingAtGrid = false;
   function fitNow(cause: ResizeCause = "unknown") {
-    if (disposed || !fitAddon || !term) return;
+    if (disposed || !term) return;
     fitCause = cause;
     try {
       const rendered = hasRenderedBox(container);
-      const proposal = rendered ? fitAddon.proposeDimensions() : undefined;
-      const proposed = proposal ? { cols: Math.min(1000, proposal.cols), rows: Math.min(1000, proposal.rows) } : proposal;
-      if (!shouldRefit({ cols: term.cols, rows: term.rows }, proposed, rendered)) return;
-      if (proposal && (proposal.cols > 1000 || proposal.rows > 1000) && proposed) {
-        term.resize(proposed.cols, proposed.rows);
-      } else fitAddon.fit();
+      // The grid is cut by the cell `fitCell` names, the same under both renderers and under any grid held.
+      const proposed = rendered ? proposeGrid(term) : undefined;
+      if (!proposed || !shouldRefit({ cols: term.cols, rows: term.rows }, proposed, rendered)) return;
+      term.resize(proposed.cols, proposed.rows);
     } catch {
       /* container collapsed; refit when it has size again */
     } finally {
@@ -1561,7 +1556,7 @@
           // A tab hidden before its shell starts measures as NaN; NaN becomes
           // `null` on the wire and the backend's u16 refuses the spawn.
           const boxed = hasRenderedBox(container);
-          const { rows, cols } = spawnGridSize(fitAddon?.proposeDimensions(), boxed);
+          const { rows, cols } = spawnGridSize(term ? proposeGrid(term) : undefined, boxed);
           // This grid supersedes a size queued while the lifecycle had no process: sent after the start, it
           // would leave the PTY at a grid the emulator has already left. Only a pane with a box is fitted to
           // it; a hidden start measures the 24x80 fallback while the emulator keeps the grid it was last
@@ -2674,6 +2669,8 @@
       host.addEventListener("contextmenu", onViewportContextMenu);
       const t = ensureTerm();
       t?.open(host);
+      // One cell width under both renderers: a swap never changes the grid (see cellAdvance.ts).
+      if (t) host.setAttribute("data-cell-pin", pinCellAdvance(t) ? "on" : "off");
       if (t) host.setAttribute("data-grid", `${t.cols}x${t.rows}`);
       if (t) scrollFeel = createScrollFeel(t, { enabled: () => get(interfaceStore).terminalSmoothWheel, onSample: wheelDiagnostic() });
       if (t) {
@@ -2818,7 +2815,6 @@
       commandBlocks.clear();
       term?.dispose();
       term = null;
-      fitAddon = null;
       searchAddon = null;
       serializeAddon = null;
     };
