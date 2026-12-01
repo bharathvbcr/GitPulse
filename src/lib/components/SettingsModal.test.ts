@@ -659,7 +659,7 @@ describe("SettingsModal Manvi deep links", () => {
     };
     const reveal = source.slice(
       source.indexOf("async function revealManviFocus"),
-      source.indexOf("function jumpToGroup"),
+      source.indexOf("function groupTarget"),
     );
     inOrder(reveal, [
       'query = "";',
@@ -871,26 +871,39 @@ describe("SettingsModal group pills and rail tooltips", () => {
     },
   );
 
-  it("puts a pill per group across the top of a long page, each with its settings as hover text", () => {
-    const appearance = panel(body, "appearance");
-    const nav = appearance.slice(
-      appearance.indexOf('data-settings-groups="appearance"'),
-      appearance.indexOf("</nav>"),
-    );
-    expect(nav).not.toBe("");
+  it("puts a pill per group of the open page above the scroller, each with its settings as hover text", () => {
+    const start = body.indexOf('data-settings-groups="appearance"');
+    expect(start).toBeGreaterThan(-1);
+    const nav = body.slice(start, body.indexOf("</nav>", start));
     for (const label of ["Theme and wallpaper", "Type", "Density", "Terminal", "Interface"]) {
       expect(nav, label).toContain(asRendered(label));
     }
     expect(nav).toContain(asRendered("Type\n• Text size\n• Interface font\n• Code font"));
-    // The bar comes before the first control row.
-    expect(appearance.indexOf('data-settings-groups="appearance"')).toBeLessThan(
-      appearance.indexOf('data-setting="theme"'),
-    );
+    // Outside the scroller, so it stays in view while the page scrolls.
+    expect(start).toBeLessThan(body.indexOf("data-dialog-body"));
+    // One bar, for the open page only.
+    expect(body.match(/data-settings-groups=/g) ?? []).toHaveLength(1);
   });
 
-  it("draws no bar on a page that is one group", () => {
-    expect(panel(body, "updates")).not.toContain("data-settings-groups");
-    expect(panel(body, "mods")).not.toContain("data-settings-groups");
+  it("marks no pill current until the page has been measured", () => {
+    // The server render cannot measure; the browser harness checks the marking.
+    expect(body).not.toContain('aria-current="true"');
+    expect(source).toContain('aria-current={current ? "true" : undefined}');
+  });
+
+  it("splits Terminal and Profiles into a row per card, each still lazily loaded", () => {
+    for (const [id, part] of [
+      ["terminal-dock", "dock"],
+      ["terminal-type", "type"],
+      ["terminal-input", "input"],
+      ["profiles-presets", "presets"],
+      ["profiles-portable", "portable"],
+    ] as const) {
+      const row = source.slice(source.indexOf(`data-setting="${id}"`));
+      expect(row.slice(0, row.indexOf("</div>")), id).toContain(`props={{ part: "${part}" }}`);
+    }
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "terminal")).toHaveLength(3);
+    expect(SETTINGS_GROUPS.filter((group) => group.section === "profiles")).toHaveLength(2);
   });
 
   it("lists a page's groups and settings in its rail tab's tooltip", () => {
@@ -902,12 +915,12 @@ describe("SettingsModal group pills and rail tooltips", () => {
   });
 
   it("jumps through the shared reveal path, without an attribute selector that would read as a row", () => {
-    const fn = source.slice(source.indexOf("function jumpToGroup"), source.indexOf("$effect", source.indexOf("function jumpToGroup")));
+    const fn = source.slice(source.indexOf("function groupTarget"), source.indexOf("// --- where the reader is"));
     expect(fn).toContain("revealCard(target)");
     expect(fn).toContain("el.dataset.setting === first");
     // The dialog is itself a gp-card: the card search must stop at the panel.
     expect(fn).toContain("panelEl.contains(card)");
-    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function jumpToGroup"));
+    const manvi = source.slice(source.indexOf("async function revealManviFocus"), source.indexOf("function groupTarget"));
     expect(manvi).toContain("revealCard(card)");
   });
 });

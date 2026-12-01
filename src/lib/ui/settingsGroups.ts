@@ -79,8 +79,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "features", label: "Background work", settings: ["features-background"] },
 
   { section: "mods", label: "Installed mods & Safe Mode", settings: ["mods-manager"] },
-  { section: "terminal", label: "Dock & runtime", settings: ["terminal-settings"] },
-  { section: "profiles", label: "Presets & portable config", settings: ["profiles-presets"] },
+  { section: "terminal", label: "Dock & new tab", settings: ["terminal-dock"] },
+  { section: "terminal", label: "Font & scrollback", settings: ["terminal-type"] },
+  { section: "terminal", label: "Input & rendering", settings: ["terminal-input"] },
+  { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
+  { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
   { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },

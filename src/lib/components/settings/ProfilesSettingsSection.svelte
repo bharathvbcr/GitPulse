@@ -10,6 +10,12 @@
   } from "../../settings/profiles";
   import { exportToolsConfig, importToolsConfig } from "../../mods/modStore";
 
+  /**
+   * Which card to draw. Settings stamps each card as its own catalog row (one
+   * pill each); a card's status and error lines are its own.
+   */
+  let { part }: { part: "presets" | "portable" } = $props();
+
   let profileName = $state("My Workspace");
   let exportedJson = $state("");
   let importJson = $state("");
@@ -94,7 +100,12 @@
   }
 </script>
 
-<div class="flex flex-col gap-4">
+{#snippet feedback()}
+  {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
+  {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+{/snippet}
+
+{#if part === "presets"}
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Workspace Presets</h3>
     <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
@@ -115,8 +126,9 @@
         </button>
       {/each}
     </div>
+    {@render feedback()}
   </section>
-
+{:else}
   <section class="gp-card p-4 flex flex-col gap-3">
     <h3 class="gp-label">Portable Profile Export &amp; Import</h3>
     <div class="flex flex-wrap items-center gap-2">
@@ -174,7 +186,6 @@
         <span>Import tools.json</span>
       </button>
     </div>
-    {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
-    {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+    {@render feedback()}
   </section>
-</div>
+{/if}

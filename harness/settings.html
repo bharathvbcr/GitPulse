@@ -923,15 +923,22 @@
           // Group pills: what a page holds, before any scrolling.
           tab("agents").click();
           await wait(60);
-          const pillBar = () => panel("agents").querySelector("[data-settings-groups]");
+          const pillBar = () => document.querySelector("[data-settings-groups]");
+          const currentPill = () => pills().find((b) => b.getAttribute("aria-current") === "true");
+          const body = () => document.querySelector("[data-dialog-body]");
           const pills = () => [...(pillBar()?.querySelectorAll("button") ?? [])];
           const pill = (label) => pills().find((b) => b.textContent.includes(label));
-          check("a long page puts a bar of group pills above its first card", pills().length >= 5
-            && Boolean(pillBar().compareDocumentPosition(panel("agents").querySelector(".gp-card")) & Node.DOCUMENT_POSITION_FOLLOWING));
+          check("a long page puts a bar of group pills above its scroller", pills().length >= 5
+            && pillBar().dataset.settingsGroups === "agents" && !body().contains(pillBar()));
+          // The scroller keeps its offset across pages, and earlier checks left Agents scrolled.
+          body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
+          body().scrollTop = 0;
+          await wait(120);
+          check("at the top of the page the first pill is current", currentPill()?.textContent.includes("Agent defaults"));
           check("the pills read in page order", pills()[0]?.textContent.includes("Agent defaults") && pills().at(-1)?.textContent.includes("DevMap and Manvi"));
           check("a pill's hover text lists the settings in its group", pill("Host load")?.title.includes("• Host load: swap used"));
           check("a rail tab's hover text lists the page's groups and settings", tab("graph").title.includes("Authors: Author avatars, GitHub profile pictures"));
-          panel("agents").closest("[data-dialog-body]").scrollTop = 0;
+          body().scrollTop = 0;
           pill("Host load").click();
           await wait(400);
           const hostRow = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "host-load");
@@ -940,6 +947,22 @@
           check("a pill scrolls its group's card into view and focuses it", inView(hostGroupCard) && document.activeElement === hostGroupCard);
           check("a pill flashes the card it lands on, and only that one", hostGroupCard.classList.contains("gp-focus-flash") && document.querySelectorAll(".gp-focus-flash").length === 1);
           check("a pill's focus target is not a tab stop", hostGroupCard.tabIndex === -1);
+          check("the pill you picked is the current one", currentPill() === pill("Host load"));
+          check("the bar stays in view after the jump", inView(pillBar()));
+          body().dispatchEvent(new WheelEvent("wheel", { deltaY: -1 }));
+          body().scrollTop = 0;
+          await wait(120);
+          check("scrolling back to the top by hand makes the first pill current", currentPill()?.textContent.includes("Agent defaults"));
+          const sessions = pill("Sessions and limits");
+          const sessionsCard = [...panel("agents").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === "agent-live-runs")?.closest(".gp-card");
+          body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
+          body().scrollTop += sessionsCard.getBoundingClientRect().top - body().getBoundingClientRect().top;
+          await wait(120);
+          check("scrolling a group's card to the top by hand makes its pill current", currentPill() === sessions);
+          body().dispatchEvent(new WheelEvent("wheel", { deltaY: 1 }));
+          body().scrollTop = body().scrollHeight;
+          await wait(120);
+          check("at the end of the page the last pill is current", currentPill()?.textContent.includes("DevMap and Manvi"));
           await wait(1700);
           pill("Manvi").click();
           await wait(400);
@@ -952,7 +975,23 @@
           check("a search that leaves one group on a page drops its bar", !panel("agents").hidden && pillBar() === null);
           await typeSearch("");
           check("clearing the search brings the bar back", pills().length >= 5);
-          check("a page that is one group has no bar", !panel("updates").querySelector("[data-settings-groups]"));
+          tab("updates").click();
+          await wait(60);
+          check("a page that is one group has no bar", !pillBar());
+          tab("terminal").click();
+          await wait(400);
+          check("Terminal has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Dock & new tab|Font & scrollback|Input & rendering");
+          check("each Terminal card loads into its own row", await until(() => ["terminal-dock", "terminal-type", "terminal-input"].every((id) =>
+            [...panel("terminal").querySelectorAll("[data-setting]")].find((el) => el.dataset.setting === id)?.querySelector(".gp-card"))));
+          await typeSearch("voiceover");
+          check("a search for one Terminal card shows only that card", !panel("terminal").hidden
+            && [...panel("terminal").querySelectorAll("[data-setting]")].filter((el) => !el.hidden).map((el) => el.dataset.setting).join() === "terminal-input");
+          await typeSearch("");
+          tab("profiles").click();
+          await wait(400);
+          check("Profiles has a pill per card", pills().map((b) => b.textContent.trim()).join("|") === "Workspace presets|Export & import");
+          tab("agents").click();
+          await wait(60);
           await wait(1500);
 
           // A request made before the dialog is open waits for it.
