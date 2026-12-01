@@ -391,8 +391,10 @@ describe("annotated but unregistered commands", () => {
     // 410 with the twelve cmd_awake_* Keep Awake commands (feat/mac-lid-closed).
     // 414 with the four trusted-folder commands (inspect, grant, list, revoke).
     // 415 with cmd_terminal_set_split_child_grid (term/lane-i).
+    // 416 with cmd_terminal_publish_split_groups (split peers: a panel publishes
+    // which terminal sessions share a split, for the A2A `split:mine` scope).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(415);
+    expect(found.size).toBe(416);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
