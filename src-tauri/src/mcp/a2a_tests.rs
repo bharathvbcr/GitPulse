@@ -3501,3 +3501,58 @@ fn an_idle_two_second_wait_starts_at_most_one_worktree_listing() {
         "an idle 2 s wait started {listings} worktree listings"
     );
 }
+
+/// A registration reads its caller's hosted session from the process environment, and other
+/// tests bind that variable for a moment under the environment lock. The guard in front of the
+/// handler takes and releases that lock before the handler reads its caller, so without a seam
+/// at the read a binding from another test could land in the gap and be taken for this
+/// caller's own, refusing the registration as a different session. A thread that binds a
+/// foreign session over and over while this one registers many times forces that overlap.
+#[test]
+fn a_registration_never_reads_another_tests_session_binding_as_its_own() {
+    let (_dir, repo) = trusted_git_repo();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let binder = {
+        let stop = std::sync::Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let serial = crate::test_support::env::env_serial();
+                let _env = crate::test_support::env::bind_env(&serial)
+                    .set("WAYLODE_SESSION_ID", "99999999-9999-4999-8999-999999999999")
+                    .set(
+                        "GITPULSE_SESSION_ID",
+                        "99999999-9999-4999-8999-999999999999",
+                    );
+                std::thread::sleep(Duration::from_micros(300));
+                drop(_env);
+                drop(serial);
+                std::thread::yield_now();
+            }
+        })
+    };
+    let mut refused = Vec::new();
+    for n in 0..60 {
+        let result = handle_tool_call(
+            "waylode_agent_register",
+            &json!({
+                "repo_path": repo,
+                "provider": "claude",
+                "surface": "external_cli",
+                "provider_session_id": format!("aaaaaaaa-bbbb-4ccc-8ddd-{n:012}"),
+                "role": "implementer",
+                "pid": std::process::id(),
+            }),
+        );
+        if let Err(e) = result {
+            refused.push(e);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    binder.join().expect("binder thread");
+    assert!(
+        refused.is_empty(),
+        "{} of 60 registrations were refused against another test's binding, first: {:?}",
+        refused.len(),
+        refused.first()
+    );
+}
