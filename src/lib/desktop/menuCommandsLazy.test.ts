@@ -67,6 +67,23 @@ describe("createLazyMenuCommands", () => {
     expect(mod.fetchCmd).toHaveBeenCalledTimes(1);
   });
 
+  it("reports and retries every failed load, not only the first", async () => {
+    const load = vi.fn().mockRejectedValue(new Error("chunk 404"));
+    const commands = createLazyMenuCommands(load);
+    for (let pick = 1; pick <= 4; pick++) {
+      commands.fetch();
+      await flush();
+      expect(load).toHaveBeenCalledTimes(pick);
+      expect(toastError).toHaveBeenCalledTimes(pick);
+      expect(diagnosticsError).toHaveBeenCalledTimes(pick);
+    }
+    const mod = fakeModule();
+    load.mockResolvedValue(mod as never);
+    commands.fetch();
+    await flush();
+    expect(mod.fetchCmd).toHaveBeenCalledTimes(1);
+  });
+
   it("reports one failed load once, however many picks were waiting on it", async () => {
     const load = vi.fn().mockRejectedValue(new Error("chunk 404"));
     const commands = createLazyMenuCommands(load);
@@ -328,6 +345,10 @@ describe("createLazyMenuCommands", () => {
       ...Object.entries(mod.fns).filter(([, fn]) => fn.mock.calls.length > 0).map(([name]) => name),
       ...(mod.checkUpdatesFromMenu.mock.calls.length > 0 ? ["checkUpdates"] : []),
     ];
+
+    it("lists every command once", () => {
+      expect(new Set(LAZY_MENU_COMMAND_NAMES).size).toBe(LAZY_MENU_COMMAND_NAMES.length);
+    });
 
     it("lists the update check alongside the command set", () => {
       expect(LAZY_MENU_COMMAND_NAMES).toContain("checkUpdates");

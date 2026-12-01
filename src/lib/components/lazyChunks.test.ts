@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { LAZY_MENU_COMMAND_NAMES } from "../desktop/menuCommandsLazy";
 
 /**
  * The entry chunk has a hard byte budget (`MAX_PRODUCTION_CHUNK_BYTES` in
@@ -92,6 +93,30 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
       /^\s*\.\.\.createLazyMenuCommands\(\s*undefined,\s*createMenuPickGuard\(\{\s*readRepo: \(\) => get\(repoStore\),\s*quitRequested: \(\) => exitRequestPending,\s*promptOpen: isPromptOpen,\s*\}\),\s*\),$/m,
     );
     expect(app.match(/createMenuPickGuard\(/g)).toHaveLength(1);
+  });
+
+  it("no handler written beside the lazy set can override one of its commands", () => {
+    // `...createLazyMenuCommands(...)` is spread first, so a later key of the same
+    // name (`checkUpdates: () => ...`, a method, a shorthand) replaces the guarded
+    // handler and the pick runs unguarded. Every top-level key of the handlers
+    // object is checked against the lazy set's names.
+    const app = readFileSync(join(src, "App.svelte"), "utf8");
+    const start = app.indexOf("const shellHandlers: NativeShellHandlers = {");
+    expect(start).toBeGreaterThan(-1);
+    const end = app.indexOf("\n    };", start);
+    expect(end).toBeGreaterThan(start);
+    const body = app.slice(start, end).split("\n").slice(1);
+    const topLevel = body.filter((line) => /^ {6}[A-Za-z_$."']/.test(line));
+    const keys = topLevel
+      .map((line) => line.match(/^ {6}(?:async\s+)?(?:\.\.\.)?["']?([A-Za-z_$][\w$]*)["']?\s*(?:[:(,?]|$)/)?.[1])
+      .filter((key): key is string => key !== undefined);
+    // The extraction must see the object (the spread's own line, plus real keys).
+    expect(keys).toContain("canDispatch");
+    expect(keys).toContain("createLazyMenuCommands");
+    const unnamed = topLevel.filter((line) => !/^ {6}(?:async\s+)?(?:\.\.\.)?["']?[A-Za-z_$][\w$]*["']?\s*(?:[:(,?]|$)/.test(line));
+    expect(unnamed, "an unrecognised key shape beside the lazy set").toEqual([]);
+    const overrides = keys.filter((key) => LAZY_MENU_COMMAND_NAMES.includes(key));
+    expect(overrides).toEqual([]);
   });
 
   it("no other eager module statically imports them either", () => {

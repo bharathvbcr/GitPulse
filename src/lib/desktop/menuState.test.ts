@@ -764,4 +764,37 @@ describe("createMenuPickGuard", () => {
     state.prompt = true;
     expect(test()).toBe(false);
   });
+  it("drops a quit-asked-for pick even while a prompt is open", () => {
+    const { state, guard } = setup();
+    for (const name of ["fetch", "createBranch"]) {
+      const test = guard(name);
+      state.quit = true;
+      state.prompt = true;
+      expect(test(), name).toBe(false);
+      state.quit = false;
+      state.prompt = false;
+    }
+  });
+  it("keeps each pick's own workspace when several picks wait at once", () => {
+    const { state, guard } = setup();
+    const first = guard("fetch");
+    state.repo = { ...state.repo, currentPath: "/r/b" };
+    const second = guard("fetch");
+    // Both are tested after the later pick: the first moved, the second did not.
+    expect(first()).toBe(false);
+    expect(second()).toBe(true);
+  });
+  it("keeps each pick's own name when several picks wait at once", () => {
+    const { state, guard } = setup();
+    const createBranch = guard("createBranch");
+    const fetch = guard("fetch");
+    state.prompt = true;
+    expect(createBranch()).toBe(false);
+    expect(fetch()).toBe(true);
+    // And in the other order of picking.
+    const fetchFirst = guard("fetch");
+    const createBranchLast = guard("createBranch");
+    expect(fetchFirst()).toBe(true);
+    expect(createBranchLast()).toBe(false);
+  });
 });
