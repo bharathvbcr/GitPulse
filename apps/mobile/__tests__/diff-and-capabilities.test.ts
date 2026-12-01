@@ -126,17 +126,55 @@ describe("Flat-span mobile diff model & QR pairing parser", () => {
     expect(lines[3]?.segments?.some((s) => s.kind === "Added")).toBe(true);
   });
 
+  describe("parsePairingQrPayload hardening", () => {
+    const NOW = 1_800_000_000_000;
+    const good = {
+      v: 1,
+      host_id: "mac-1",
+      relay_url: "wss://relay.example.dev/v1/tunnel/ws",
+      host_x25519_pub_b64: Buffer.alloc(32, 7).toString("base64"),
+      pairing_token: Buffer.alloc(16, 9).toString("base64url"),
+      safety_code: "482-910",
+      expires_at_ms: NOW + 5 * 60_000,
+    };
+    const parse = (over: Record<string, unknown>) =>
+      parsePairingQrPayload(JSON.stringify({ ...good, ...over }), NOW);
+
+    it("accepts a well-formed payload", () => {
+      expect(parse({}).safety_code).toBe("482-910");
+    });
+
+    it.each([
+      ["ws scheme", { relay_url: "ws://relay.example.dev/x" }, /relay_url/],
+      ["https scheme", { relay_url: "https://relay.example.dev/x" }, /relay_url/],
+      ["userinfo", { relay_url: "wss://u:p@relay.example.dev/x" }, /credentials/],
+      ["unparseable relay", { relay_url: "not a url" }, /relay_url/],
+      ["expired", { expires_at_ms: NOW - 1 }, /expired/],
+      ["too far in future", { expires_at_ms: NOW + 10 * 60_000 + 1 }, /10 minutes/],
+      ["non-integer expiry", { expires_at_ms: NOW + 1000.5 }, /integer/],
+      ["short token", { pairing_token: "abc123" }, /pairing_token/],
+      ["non-base64url token", { pairing_token: "a".repeat(21) + "+" }, /pairing_token/],
+      ["oversized token", { pairing_token: "a".repeat(129) }, /pairing_token/],
+      ["16-byte host key", { host_x25519_pub_b64: Buffer.alloc(16).toString("base64") }, /32 bytes/],
+      ["33-byte host key", { host_x25519_pub_b64: Buffer.alloc(33).toString("base64") }, /32 bytes/],
+      ["bad safety code", { safety_code: "hello" }, /safety_code/],
+    ])("rejects %s", (_name, over, re) => {
+      expect(() => parse(over)).toThrow(re);
+    });
+  });
+
   it("validates pairing QR payloads and rejects malformed input", () => {
     const valid = parsePairingQrPayload(
       JSON.stringify({
         v: 1,
         host_id: "mac-1",
         relay_url: "wss://relay.gitpulse.dev/v1/tunnel/ws",
-        host_x25519_pub_b64: "pub==",
-        pairing_token: "tok-1",
+        host_x25519_pub_b64: Buffer.alloc(32, 1).toString("base64"),
+        pairing_token: Buffer.alloc(16, 2).toString("base64url"),
         safety_code: "482-910",
-        expires_at_ms: 1_900_000_000_000,
+        expires_at_ms: 1_000 + 60_000,
       }),
+      1_000,
     );
     expect(valid.safety_code).toBe("482-910");
 

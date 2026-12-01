@@ -469,10 +469,22 @@ export function deriveCapabilityBadges(session: SessionSnapshot): CapabilityBadg
   return badges;
 }
 
+/** A pairing QR is single-use and short-lived: reject anything valid for longer. */
+export const PAIRING_QR_MAX_TTL_MS = 10 * 60 * 1000;
+const PAIRING_TOKEN_RE = /^[A-Za-z0-9_-]{22,128}$/;
+/** Canonical standard base64 of exactly 32 bytes: 43 chars plus one "=" (last char's low 2 bits are zero). */
+const X25519_PUB_B64_RE = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+const SAFETY_CODE_RE = /^\d{3}-\d{3}$/;
+
 /**
  * Validates and parses a QR pairing payload scanned on Pair screen.
+ *
+ * SECURITY: pairing must not be wired to enrollment until the phone derives the
+ * safety code itself from the host key (host_x25519_pub_b64). Today safety_code
+ * is read from the same untrusted payload, so showing it proves nothing.
+ * `nowMs` is injectable for tests.
  */
-export function parsePairingQrPayload(raw: string): PairingQrPayload {
+export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): PairingQrPayload {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -498,8 +510,38 @@ export function parsePairingQrPayload(raw: string): PairingQrPayload {
       throw new Error(`Invalid pairing QR payload: missing "${field}".`);
     }
   }
-  if (typeof obj.expires_at_ms !== "number") {
-    throw new Error("Invalid pairing QR payload: missing numeric expires_at_ms.");
+  const invalid = (field: string, why: string): Error =>
+    new Error(`Invalid pairing QR payload: "${field}" ${why}.`);
+  let relay: URL;
+  try {
+    relay = new URL(obj.relay_url as string);
+  } catch {
+    throw invalid("relay_url", "is not a valid URL");
+  }
+  if (relay.protocol !== "wss:" || !relay.hostname) {
+    throw invalid("relay_url", "must be a wss:// URL");
+  }
+  if (relay.username || relay.password) {
+    throw invalid("relay_url", "must not contain credentials");
+  }
+  if (!X25519_PUB_B64_RE.test(obj.host_x25519_pub_b64 as string)) {
+    throw invalid("host_x25519_pub_b64", "must be base64 of exactly 32 bytes");
+  }
+  if (!PAIRING_TOKEN_RE.test(obj.pairing_token as string)) {
+    throw invalid("pairing_token", "must be base64url, 22 to 128 characters");
+  }
+  if (!SAFETY_CODE_RE.test(obj.safety_code as string)) {
+    throw invalid("safety_code", "must look like 123-456");
+  }
+  const exp = obj.expires_at_ms;
+  if (typeof exp !== "number" || !Number.isSafeInteger(exp)) {
+    throw new Error("Invalid pairing QR payload: missing integer expires_at_ms.");
+  }
+  if (exp <= nowMs) {
+    throw invalid("expires_at_ms", "has expired; generate a fresh code on Desktop");
+  }
+  if (exp > nowMs + PAIRING_QR_MAX_TTL_MS) {
+    throw invalid("expires_at_ms", "is more than 10 minutes in the future");
   }
   return obj as unknown as PairingQrPayload;
 }
