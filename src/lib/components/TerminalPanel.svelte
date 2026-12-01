@@ -11,6 +11,7 @@
   import { prewarmTabLimit } from "../resourceBudgets";
   import { closeWithConfirmation, sessionByNativeId, terminalSessions, type TerminalSessionRecord } from "../terminal/sessionRegistry";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
+  import type { ResizeCause } from "../terminal/resizeLog";
   import { loadAgentDefaults } from "../stores/agentDefaultsStore";
   import type { PermissionMode } from "../terminal/agentDefaults";
   import type { FocusOutcome } from "../terminal/sessionFocus";
@@ -3662,7 +3663,8 @@
     }
     terminalExplorerSidebar.toggle();
     if (activeId) {
-      void tick().then(() => revealTab(activeId));
+      // The pane stayed on screen and only its box changed: a layout change, as the pane beside it reports.
+      void tick().then(() => revealTab(activeId, "observer"));
     }
   }
 
@@ -3840,7 +3842,7 @@
       window.removeEventListener("pointercancel", finish);
       explorerResizing = false;
       terminalExplorerSidebar.setWidth(explorerSidebarWidth);
-      if (activeId) void tick().then(() => revealTab(activeId));
+      if (activeId) void tick().then(() => revealTab(activeId, "drag-settle"));
     };
 
     window.addEventListener("pointermove", onMove);
@@ -3948,8 +3950,10 @@
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
-  function revealTab(id: string) {
-    (sessions[id] ?? browsers[id] ?? filePanes[id])?.reveal();
+  function revealTab(id: string, cause: ResizeCause = "reveal") {
+    const session = sessions[id];
+    if (session) session.reveal(cause);
+    else (browsers[id] ?? filePanes[id])?.reveal();
   }
 
   /**
@@ -4593,8 +4597,9 @@
   function toggleZoomPane() {
     if (!splitRoot || !activeId || !hasPane(splitRoot, activeId)) return;
     zoomedPaneId = zoomedPaneId === activeId ? null : activeId;
+    const cause: ResizeCause = zoomedPaneId ? "zoom" : "unzoom";
     void tick().then(() => {
-      if (activeId) revealTab(activeId);
+      if (activeId) revealTab(activeId, cause);
     });
   }
 
@@ -4602,8 +4607,9 @@
     if (!splitRoot || !hasPane(splitRoot, id)) return;
     if (activeId !== id) selectTab(id);
     zoomedPaneId = zoomedPaneId === id ? null : id;
+    const cause: ResizeCause = zoomedPaneId ? "zoom" : "unzoom";
     void tick().then(() => {
-      revealTab(id);
+      revealTab(id, cause);
     });
   }
 

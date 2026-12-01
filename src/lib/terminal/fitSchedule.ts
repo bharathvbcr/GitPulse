@@ -31,12 +31,36 @@ export const FIT_DRAG_SETTLE_MS = 96;
  * size once, this long after the last event, not at the throttle's rate.
  */
 export const FIT_WINDOW_SETTLE_MS = 100;
+/**
+ * How long (ms) the first observer-reported change waits before it fits, when the window's
+ * viewport changed since the last fit, so that the window's own `resize` event right behind
+ * it can claim the fit.
+ *
+ * A discrete window size change (Zoom, macOS tiling, Stage Manager, a display change) is
+ * not announced first: the box changes width, the observer reports, and the window's own
+ * `resize` event follows with the height. A fit at the first report tells the PTY a size
+ * that is already out of date, and the event's hold then tells it the real one: two
+ * SIGWINCHes, two full repaints of every program (seen in the release app: 71x38 -> 98x38
+ * -> 98x47, with a log whose resolution, 1 s, cannot bound the gap between the two). The
+ * event's `hold` drops this wait, so the PTY hears the final size once.
+ *
+ * The gap is not measured, so the bound is a budget, not a fact: 100 ms is the interval a
+ * person starts to read as delay, and what a hold already waits after the event
+ * (`FIT_WINDOW_SETTLE_MS`). The event's `hold` keeps the deferred fit's deadline, so the
+ * whole wait is at most this long after the first report, however late the event comes (a
+ * hold that is already running is extended by further events, as for any live resize). The
+ * PTY still hears two sizes if the box changes again more than this long after the first
+ * report: the double fit needs a second box change that late (the height after the width,
+ * say), not a late window event. The wait only applies when the viewport changed, so a
+ * layout change inside an unchanged window (a sidebar, a split opening) is fitted at once.
+ */
+export const FIT_OBSERVER_DEFER_MS = 100;
 /** The same for a font-size slider: each step changes the cell size, only the last one the PTY. */
 export const FIT_FONT_SETTLE_MS = 120;
 /**
  * Quiet interval (ms) that ends a burst of observer-driven size changes: a sidebar
  * or dock whose width animates, with no pointer or window event beside it. The first
- * change after this long fits at once; changes that keep arriving inside it are
+ * change after this long fits at once (after the window-event wait, if the window changed); changes that keep arriving inside it are
  * one gesture, fitted once after it.
  */
 export const FIT_BURST_QUIET_MS = 100;
@@ -59,6 +83,14 @@ export const FIT_UNZOOM_SETTLE_MS = 100;
 export interface FitSchedulerOptions {
   minIntervalMs?: number;
   dragSettleMs?: number;
+  /** See `FIT_OBSERVER_DEFER_MS`. Zero (the default) fits the observer's first change at once. */
+  observedDeferMs?: number;
+  /**
+   * The window's size as a comparable value (its inner width and height). The observer's
+   * first change is deferred only when this differs from its value at the last fit: a
+   * window size change is what a window event can follow. Without it every change defers.
+   */
+  viewport?: () => string;
   now?: () => number;
   setTimer?: (run: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
@@ -76,7 +108,9 @@ export interface FitScheduler {
   request(cause?: ResizeCause): void;
   /**
    * The resize observer saw the box change. The first change after a quiet
-   * period fits as `request` does, so one discrete resize is not delayed; a
+   * period fits as `request` does, so one discrete resize is not delayed, except
+   * that one that comes with a new window size waits `FIT_OBSERVER_DEFER_MS`
+   * for the window's own event (a `hold` ends the wait); a
    * change that follows another within `FIT_BURST_QUIET_MS` is a gesture with no
    * event of its own (an animated layout), held like a window live-resize and
    * fitted once when the changes stop. A hold or a drag already in flight owns
@@ -116,6 +150,9 @@ export interface FitScheduler {
 export function createFitScheduler(run: (cause: ResizeCause) => void, options: FitSchedulerOptions = {}): FitScheduler {
   const minInterval = options.minIntervalMs ?? FIT_MIN_INTERVAL_MS;
   const dragSettle = options.dragSettleMs ?? FIT_DRAG_SETTLE_MS;
+  const observedDefer = options.observedDeferMs ?? 0;
+  const viewport = options.viewport;
+  let fittedViewport = viewport?.();
   const now = options.now ?? (() => performance.now());
   const setTimer = options.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
   const clearTimer = options.clearTimer ?? ((handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>));
@@ -140,16 +177,20 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
 
   /** The cause of the fit that is pending; the newest one that names itself wins. */
   let pendingCause: ResizeCause | null = null;
+  /** When the pending observer defer (`timer`) fires; the window event's hold may not wait past it. */
+  let deferUntil: number | null = null;
   const runNow = (fallback: ResizeCause) => {
     const cause = pendingCause ?? fallback;
     pendingCause = null;
     lastRun = now();
+    fittedViewport = viewport?.();
     run(cause);
   };
   const dropTimer = () => {
     if (timer === null) return;
     clearTimer(timer);
     timer = null;
+    deferUntil = null;
   };
   const dropHold = () => {
     if (holdTimer !== null) clearTimer(holdTimer);
@@ -216,6 +257,12 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
       }
     },
     hold(cause, quietMs = FIT_WINDOW_SETTLE_MS) {
+      // The window's own event claims a pending observer defer, but the fit still lands by the
+      // defer's deadline: the report came with the final box as often as not (a tile, a Zoom that
+      // keeps the height), and restarting a whole quiet window would double the wait. Events that
+      // keep coming (a live resize) extend the hold as before.
+      const bound = cause === "window-resize" && deferUntil !== null ? Math.max(0, deferUntil - now()) : null;
+      if (bound !== null) quietMs = Math.min(quietMs, bound);
       holdCause = cause;
       pendingCause = cause;
       held = true;
@@ -250,6 +297,16 @@ export function createFitScheduler(run: (cause: ResizeCause) => void, options: F
           return;
         }
         scheduler.hold("observer", FIT_BURST_QUIET_MS);
+      } else if (observedDefer > 0 && !held && !dragging && timer === null && (!viewport || viewport() !== fittedViewport)) {
+        // Leave room for a window event that follows this report; its `hold` drops the wait.
+        pendingCause = "observer";
+        const wait = Math.max(observedDefer, lastRun + minInterval - at);
+        deferUntil = at + wait;
+        timer = setTimer(() => {
+          timer = null;
+          deferUntil = null;
+          runNow("observer");
+        }, wait);
       } else scheduler.request("observer");
     },
     settle,

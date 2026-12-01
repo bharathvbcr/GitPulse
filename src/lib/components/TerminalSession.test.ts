@@ -245,7 +245,7 @@ describe("TerminalSession PTY contracts", () => {
     }
     const restartBody = source.slice(
       source.indexOf("export function restart()"),
-      source.indexOf("export function reveal()"),
+      source.indexOf("export function reveal("),
     );
     expect(restartBody).toContain("void lifecycle?.restart();");
 
@@ -432,10 +432,10 @@ describe("TerminalSession GPU wiring", () => {
     expect(source.indexOf("rafWrites.discard()", cleanupIdx)).toBeLessThan(
       source.indexOf("credit.releaseAll()", cleanupIdx),
     );
-    const revealStart = source.indexOf("export function reveal()");
+    const revealStart = source.indexOf("export function reveal(");
     const revealBody = source.slice(revealStart, source.indexOf("\n  }", revealStart));
-    expect(revealBody.indexOf('fitNow("reveal");')).toBeGreaterThan(-1);
-    expect(revealBody.indexOf('fitNow("reveal");')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, "reveal");'));
+    expect(revealBody.indexOf('fitNow(cause);')).toBeGreaterThan(-1);
+    expect(revealBody.indexOf('fitNow(cause);')).toBeLessThan(revealBody.indexOf('fits.settle(undefined, cause);'));
     expect(source).toContain("scrollbackSnapshots.capture(");
     expect(source).toContain("scrollbackSnapshots.take(");
   });
@@ -480,7 +480,7 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     // `reveal()` is the tab's one focus seam: the panel calls it after Escape
     // closes a menu, and the Sessions list and notifications call it through
     // the registry, while `active` and the prompt do not change.
-    const start = source.indexOf("export function reveal()");
+    const start = source.indexOf("export function reveal(");
     const body = source.slice(start, source.indexOf("\n  }", start));
     const ask = body.indexOf("if (awaitingAcknowledgement) declineButton?.focus({ preventScroll: true });");
     expect(ask).toBeGreaterThan(-1);
