@@ -53,6 +53,22 @@ function rig() {
 }
 
 describe("fit scheduler: a discrete window size change is one fit", () => {
+
+  it("keeps fitting a layout change at once after a window zoom (the fitted viewport follows each fit)", () => {
+    const r = rig();
+    r.setBox(98, 38);
+    r.setViewport("1400x900");
+    r.scheduler.observed();
+    r.advance(6);
+    r.setBox(98, 47);
+    r.scheduler.hold("window-resize", FIT_WINDOW_SETTLE_MS);
+    r.advance(1000);
+    // A sidebar or split toggle in the same window: the viewport is the one the last fit saw.
+    r.setBox(80, 47);
+    r.scheduler.observed();
+    r.advance(1);
+    expect(r.fits.map(({ cols }) => cols)).toEqual([98, 80]);
+  });
   it("fits once, at the final size, when the observer's report for the new width comes before the window's own event", () => {
     // The order a real window Zoom produced (release build, 71x38 -> 98x38 by the observer, then
     // 98x38 -> 98x47 by the window event): the box is wider at first and taller a moment later.
