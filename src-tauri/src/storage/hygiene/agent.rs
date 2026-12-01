@@ -1062,12 +1062,121 @@ fn triple_foreign(
     Ok(TripleReading::Clean)
 }
 
+/// The file the build-lease wrapper writes at the top of a scratch target it
+/// starts a build in, naming who made it. It is read only to explain a
+/// candidate; it never decides what is removed, and it is an accepted top-level
+/// file so that writing it does not make an otherwise removable target foreign.
+pub(crate) const OWNER_MARKER: &str = ".waylode-owner.json";
+/// A marker larger than this is not read.
+const OWNER_MARKER_MAX_BYTES: u64 = 8 * 1024;
+
+/// Who started the first build in a scratch target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OwnerMarker {
+    pub worktree: String,
+    pub branch: Option<String>,
+    pub session_id: Option<String>,
+    pub pid: u32,
+    /// Seconds since the Unix epoch.
+    pub created_at: u64,
+}
+
+/// The marker in `target`, when it is a small regular file holding a marker.
+pub(crate) fn read_owner_marker(target: &Path) -> Option<OwnerMarker> {
+    let path = target.join(OWNER_MARKER);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > OWNER_MARKER_MAX_BYTES {
+        return None;
+    }
+    let mut text = String::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(OWNER_MARKER_MAX_BYTES)
+        .read_to_string(&mut text)
+        .ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// Makes `marker` the owner of `target` as `<target>/.waylode-owner.json`:
+/// `Ok(true)` written, `Ok(false)` left alone because the marker already names
+/// the same worktree. A marker naming another worktree (a label reused after the
+/// first builder's worktree was deleted, or while it still exists) and one that
+/// cannot be read are replaced, so a live target is never reported as owned by
+/// a worktree that is not the one building in it. The replacement is a rename
+/// of a fresh file, so a symlink in the marker's place is never followed.
+pub(crate) fn write_owner_marker(target: &Path, marker: &OwnerMarker) -> std::io::Result<bool> {
+    if read_owner_marker(target).is_some_and(|held| held.worktree == marker.worktree) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(target)?;
+    let body = serde_json::to_vec_pretty(marker).map_err(std::io::Error::other)?;
+    // Created exclusively (O_EXCL), so a file or symlink already at the name is
+    // never written through; the next suffix is tried.
+    let mut staged = None;
+    for attempt in 0..8u32 {
+        let path = target.join(format!(
+            "{OWNER_MARKER}.{}.{attempt}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => {
+                staged = Some((path, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((staged, mut file)) = staged else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "every temporary name for the owner marker is taken",
+        ));
+    };
+    let written = std::io::Write::write_all(&mut file, &body)
+        .and_then(|()| std::fs::rename(&staged, target.join(OWNER_MARKER)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    written.map(|()| true)
+}
+
+/// `owner_worktree_gone=true` evidence when `target` carries an owner marker
+/// whose worktree no longer exists. Nothing is claimed for a missing,
+/// unreadable, oversized or malformed marker, or when the worktree could not be
+/// looked at: those are not "gone".
+fn owner_evidence(target: &Path) -> Option<String> {
+    let marker = read_owner_marker(target)?;
+    let worktree = Path::new(&marker.worktree);
+    if !worktree.is_absolute() {
+        return None;
+    }
+    match std::fs::symlink_metadata(worktree) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(format!(
+            "owner_worktree_gone=true: the worktree that started this build ({}{}, pid {}) no longer exists",
+            marker.worktree,
+            marker
+                .branch
+                .as_deref()
+                .map(|b| format!(", branch {b}"))
+                .unwrap_or_default(),
+            marker.pid
+        )),
+        _ => None,
+    }
+}
+
 /// The plain files Cargo, rustdoc and the coverage tools leave in a target or
 /// target-triple directory.
 fn accepted_file(name: &str) -> bool {
     [
         "CACHEDIR.TAG",
         ".rustc_info.json",
+        OWNER_MARKER,
         ".future-incompat-report.json",
         ".rustdoc_fingerprint.json",
         ".DS_Store",
@@ -1367,15 +1476,19 @@ pub(crate) fn scan_repository(repo: &Path, ctx: &Context<'_>, measure: bool) -> 
                 break;
             }
             match judge_repository(repo, &target, ctx) {
-                Ok(verdict) => scan.push_candidate(
-                    SCOPE_REPOSITORY,
-                    repo,
-                    &target,
-                    verdict,
-                    vec!["scratch build directory inside the repository; no session records who made it".into()],
-                    measure,
-                    ctx.deadline,
-                ),
+                Ok(verdict) => {
+                    let mut evidence = vec!["scratch build directory inside the repository; no session records who made it".into()];
+                    evidence.extend(owner_evidence(&target));
+                    scan.push_candidate(
+                        SCOPE_REPOSITORY,
+                        repo,
+                        &target,
+                        verdict,
+                        evidence,
+                        measure,
+                        ctx.deadline,
+                    );
+                }
                 Err(refusal) => scan.refuse(&target, SCOPE_REPOSITORY, &refusal),
             }
         }

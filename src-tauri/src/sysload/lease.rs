@@ -66,6 +66,9 @@ pub const QUEUE_DIR: &str = "queue";
 /// How many slot files exist. More than [`MAX_SLOTS`], so a build that waited
 /// too long (an overflow) still has a file to hold.
 pub const SLOT_FILES: usize = 16;
+/// The one lock file a build that waited past `wait_max` may start under,
+/// beside the numbered slots rather than among them.
+pub const OVERFLOW_SLOT: &str = "overflow-1";
 
 /// The most slots the setting may ask for.
 pub const MAX_SLOTS: u32 = 8;
@@ -164,6 +167,10 @@ pub struct Board {
     /// The slot numbers among them. A slot nobody can read may be held, so it
     /// counts against the capacity and is never offered as free.
     pub unreadable_slots: Vec<usize>,
+    /// The build holding the single overflow slot, when there is one. Not in
+    /// `holders` and never counted by `occupied()`: it runs beyond the
+    /// capacity, which is the point of showing it.
+    pub overflow: Option<LeaseHolder>,
 }
 
 impl Board {
@@ -305,6 +312,8 @@ pub struct LeaseStatus {
     /// How many may run now, and why that many.
     pub capacity: LeaseCapacity,
     pub holders: Vec<LeaseHolder>,
+    /// The build running on the single overflow slot, beyond the capacity.
+    pub overflow: Option<LeaseHolder>,
     /// In service order.
     pub queue: Vec<LeaseWaiter>,
     /// Slot files and tickets that could not be read.
@@ -408,6 +417,7 @@ pub fn status(
         configured: settings.slots,
         capacity,
         holders: Vec::new(),
+        overflow: None,
         queue: Vec::new(),
         unreadable: Vec::new(),
         error: None,
@@ -441,6 +451,7 @@ pub fn status(
             Ok(dir) => {
                 let board = dir.board(&Own::default());
                 out.holders = board.holders;
+                out.overflow = board.overflow;
                 out.queue = board.waiters;
                 out.unreadable = board.unreadable;
             }
@@ -1031,41 +1042,59 @@ mod unix {
             board
         }
 
+        /// Who holds the lock file `name`: `Ok(None)` when nobody does (or it
+        /// does not exist), `Err` when it could not be read or probed.
+        fn read_holder(&self, name: &str) -> Result<Option<(i32, Option<LeaseRecord>)>, String> {
+            let path = self.root.join(name);
+            let Some(file) = fs_entry::open_private_record_readonly(&path)? else {
+                return Ok(None);
+            };
+            match probe(&file) {
+                Ok(Probe::Free) => Ok(None),
+                Ok(Probe::Held(pid)) => {
+                    let record = fs_entry::read_bounded_nofollow(
+                        &self.root.join(format!("{name}.json")),
+                        super::RECORD_MAX_BYTES,
+                    )
+                    .ok()
+                    .and_then(|bytes| parse_record(&bytes))
+                    // A record another holder wrote is not this holder's.
+                    .filter(|record| record.pid == pid);
+                    Ok(Some((pid, record)))
+                }
+                Err(error) => Err(format!("could not probe {}: {error}", path.display())),
+            }
+        }
+
         fn read_slots(&self, own: &Own, board: &mut Board) {
             for slot in 1..=SLOT_FILES {
                 if own.slot == Some(slot) {
                     continue;
                 }
-                let path = self.slot_path(slot);
-                let file = match fs_entry::open_private_record_readonly(&path) {
-                    Ok(Some(file)) => file,
-                    Ok(None) => continue,
+                match self.read_holder(&slot_name(slot)) {
+                    Ok(Some((pid, record))) => {
+                        board.holders.push(LeaseHolder { slot, pid, record })
+                    }
+                    Ok(None) => {}
                     Err(why) => {
                         board.unreadable.push(why);
                         board.unreadable_slots.push(slot);
-                        continue;
-                    }
-                };
-                match probe(&file) {
-                    Ok(Probe::Free) => {}
-                    Ok(Probe::Held(pid)) => {
-                        let record = fs_entry::read_bounded_nofollow(
-                            &self.root.join(format!("{}.json", slot_name(slot))),
-                            super::RECORD_MAX_BYTES,
-                        )
-                        .ok()
-                        .and_then(|bytes| parse_record(&bytes))
-                        // A record another holder wrote is not this holder's.
-                        .filter(|record| record.pid == pid);
-                        board.holders.push(LeaseHolder { slot, pid, record });
-                    }
-                    Err(error) => {
-                        board
-                            .unreadable
-                            .push(format!("could not probe {}: {error}", path.display()));
-                        board.unreadable_slots.push(slot);
                     }
                 }
+            }
+            // The overflow slot is read apart: a holder here is beyond the
+            // capacity, and an unreadable file here blocks nobody (the next
+            // overflow build finds out for itself).
+            match self.read_holder(super::OVERFLOW_SLOT) {
+                Ok(Some((pid, record))) => {
+                    board.overflow = Some(LeaseHolder {
+                        slot: 0,
+                        pid,
+                        record,
+                    });
+                }
+                Ok(None) => {}
+                Err(why) => board.unreadable.push(why),
             }
         }
 
@@ -1208,6 +1237,28 @@ mod unix {
             }))
         }
 
+        /// Takes the single overflow slot (`overflow-1`): the one place a build
+        /// that waited past `wait_max` may start beyond the capacity. Its file is
+        /// not one of the numbered slots, so no reader counts it as held against
+        /// the capacity. `Ok(None)` when another process holds it, `Err` when the
+        /// file cannot be used at all.
+        pub fn take_overflow(&self, record: &LeaseRecord) -> Result<Option<Grant>, String> {
+            let path = self.root.join(super::OVERFLOW_SLOT);
+            let file = fs_entry::open_private_record(&path)?;
+            match try_lock(&file) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(error) => return Err(format!("could not lock {}: {error}", path.display())),
+            }
+            let record_error = self.write_record_as(super::OVERFLOW_SLOT, record).err();
+            Ok(Some(Grant {
+                slot: 0,
+                record: record.clone(),
+                record_error,
+                file,
+            }))
+        }
+
         /// The lowest slot file nobody holds, among the ones `board` saw and
         /// the calling process's own.
         pub fn lowest_free(board: &Board, own: &Own) -> Option<usize> {
@@ -1224,11 +1275,13 @@ mod unix {
         }
 
         fn write_record(&self, slot: usize, record: &LeaseRecord) -> Result<(), String> {
+            self.write_record_as(&slot_name(slot), record)
+        }
+
+        fn write_record_as(&self, name: &str, record: &LeaseRecord) -> Result<(), String> {
             let body = serde_json::to_vec(record).map_err(|e| e.to_string())?;
-            let tmp = self
-                .root
-                .join(format!("{}.json.{}.tmp", slot_name(slot), record.pid));
-            let target = self.root.join(format!("{}.json", slot_name(slot)));
+            let tmp = self.root.join(format!("{name}.json.{}.tmp", record.pid));
+            let target = self.root.join(format!("{name}.json"));
             let _ = std::fs::remove_file(&tmp);
             let mut file = OpenOptions::new()
                 .write(true)

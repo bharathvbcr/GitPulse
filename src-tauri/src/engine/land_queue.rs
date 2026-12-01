@@ -33,8 +33,8 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
-    active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch, HeldReason, IntegrateFailure,
+    active_commit_hooks, checkout_holders_for_target, land_verified,
+    verify_in_scratch_with_free_space, HeldReason, IntegrateFailure, ScratchReport,
 };
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
@@ -107,8 +107,10 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, verify the landed candidate in pooled scratch before CAS
-    /// and advance `refs/gitpulse/green/<target_branch>` best-effort.
+    /// When `true`, check the landed candidate out in pooled scratch before CAS.
+    /// No verification command runs, so the landing is NOT recorded as verified
+    /// and `refs/gitpulse/green/<target_branch>` is not advanced; the result's
+    /// `green_ref_note` says so and names any cold-scratch fallback.
     pub verify_in_scratch: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -161,6 +163,10 @@ pub struct LandOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
+    /// Set when this landing would be refused once landing fails closed: no
+    /// verification command ran for it (`<code>: <reason>`). Phase A records
+    /// it and refuses nothing.
+    pub would_refuse: Option<String>,
     pub telemetry: LandTelemetry,
 }
 
@@ -653,35 +659,39 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
-            let mut verified_tip: Option<String> = None;
+            // verify_in_scratch runs no command here, so the candidate is never
+            // a verified tip: only the checkout (and any cold fallback) is reported.
+            let mut scratch_note: Option<String> = None;
             let any_verify = attempt
                 .members
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
                 let mut gate = allow_all_gate;
-                if let Err(failure) =
-                    verify_in_scratch(&repo, &attempt.cur_tip, &mut |_, _| Ok(()), &mut gate)
-                {
-                    drop(ticket_guard);
-                    let err = map_integrate_failure(failure);
-                    let next = split_dependents_on_failure(
-                        &remaining,
-                        &attempt.members,
-                        &attempt.steps,
-                        &finalized_set,
-                        &batch,
-                        &tip,
-                        err,
-                        quarantine_runs,
-                        cas_attempts,
-                        batch_size,
-                        &mut final_outcomes,
-                    );
-                    remaining = next;
-                    continue;
+                match checkout_in_scratch(&repo, &attempt.cur_tip, &mut gate) {
+                    Ok(report) => {
+                        scratch_note = Some(unverified_scratch_note(&key.target_branch, report))
+                    }
+                    Err(failure) => {
+                        drop(ticket_guard);
+                        let err = map_integrate_failure(failure);
+                        let next = split_dependents_on_failure(
+                            &remaining,
+                            &attempt.members,
+                            &attempt.steps,
+                            &finalized_set,
+                            &batch,
+                            &tip,
+                            err,
+                            quarantine_runs,
+                            cas_attempts,
+                            batch_size,
+                            &mut final_outcomes,
+                        );
+                        remaining = next;
+                        continue;
+                    }
                 }
-                verified_tip = Some(attempt.cur_tip.clone());
             }
 
             cas_attempts += 1;
@@ -692,7 +702,6 @@ impl LandQueueRegistry {
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
                 attempt.members.len(),
-                verified_tip.as_deref(),
                 false,
             );
             drop(ticket_guard);
@@ -722,7 +731,12 @@ impl LandQueueRegistry {
                         if let Ok(ref mut ok) = res {
                             ok.checkout_advanced = checkout_advanced;
                             ok.checkout_note = checkout_note.clone();
-                            ok.green_ref_note = green_ref_note.clone();
+                            ok.green_ref_note = if batch[orig_idx].req.verify_in_scratch {
+                                join_notes(green_ref_note.clone(), scratch_note.clone())
+                            } else {
+                                green_ref_note.clone()
+                            };
+                            flag_unverified(&repo, ok, batch[orig_idx].req.verify_in_scratch);
                         }
                         final_outcomes[orig_idx] = Some(res);
                     }
@@ -885,12 +899,12 @@ impl LandQueueRegistry {
             attempt.quarantine.pack_and_migrate()?;
             drop(attempt.quarantine);
 
-            let mut verified_tip = None;
+            let mut scratch_note = None;
             if req.verify_in_scratch {
                 let mut gate = allow_all_gate;
-                verify_in_scratch(&req.repo, &attempt.cur_tip, &mut |_, _| Ok(()), &mut gate)
+                let report = checkout_in_scratch(&req.repo, &attempt.cur_tip, &mut gate)
                     .map_err(map_integrate_failure)?;
-                verified_tip = Some(attempt.cur_tip.clone());
+                scratch_note = Some(unverified_scratch_note(&key.target_branch, report));
             }
 
             *cas_attempts += 1;
@@ -901,7 +915,6 @@ impl LandQueueRegistry {
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
                 1,
-                verified_tip.as_deref(),
                 true,
             );
             drop(ticket_guard);
@@ -927,7 +940,8 @@ impl LandQueueRegistry {
                     if let Ok(ref mut ok) = res {
                         ok.checkout_advanced = checkout_advanced;
                         ok.checkout_note = checkout_note;
-                        ok.green_ref_note = green_ref_note;
+                        ok.green_ref_note = join_notes(green_ref_note, scratch_note);
+                        flag_unverified(&req.repo, ok, req.verify_in_scratch);
                     }
                     return res;
                 }
@@ -1177,7 +1191,6 @@ impl LandQueueRegistry {
         candidate_tip: &str,
         identities: &[(String, String)],
         member_count: usize,
-        verified_tip: Option<&str>,
         is_solo_fallback: bool,
     ) -> PublishOutcome {
         if let Some(ref batch_gate) = self.batch_gate {
@@ -1241,12 +1254,6 @@ impl LandQueueRegistry {
         };
 
         let mut gate = allow_all_gate;
-        let is_verified = match verified_tip {
-            Some(vt) => {
-                already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
-            }
-            None => false,
-        };
 
         match land_verified(
             repo,
@@ -1255,7 +1262,9 @@ impl LandQueueRegistry {
             expected_tip,
             candidate_tip,
             &touch,
-            is_verified,
+            // The queue runs no verification command, so no landing here is
+            // a verified one and the green ref is never advanced.
+            false,
             &mut gate,
         ) {
             Ok(landed) => {
@@ -1337,6 +1346,7 @@ impl StepResult {
                 checkout_advanced: false,
                 checkout_note: None,
                 green_ref_note: None,
+                would_refuse: None,
                 telemetry,
             }),
             Self::AlreadyLanded {
@@ -1353,6 +1363,7 @@ impl StepResult {
                 checkout_advanced: false,
                 checkout_note: None,
                 green_ref_note: None,
+                would_refuse: None,
                 telemetry,
             }),
             Self::Conflict {
@@ -1438,6 +1449,92 @@ fn split_dependents_on_failure(
         }
     }
     dependents
+}
+
+/// Checks the candidate out in scratch without running any command. Nothing
+/// is verified by this: the report says so and carries any cold fallback.
+fn checkout_in_scratch(
+    repo: &Path,
+    candidate: &str,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_free_space(repo, candidate, None, gate, crate::sysload::free_bytes)
+}
+
+fn unverified_scratch_note(target_branch: &str, report: ScratchReport) -> String {
+    let mut note = format!(
+        "verify_in_scratch only checked the candidate out in a scratch worktree; no verification command ran, so it is NOT verified and refs/gitpulse/green/{target_branch} was not advanced"
+    );
+    if let Some(fallback) = report.fallback {
+        note.push_str("; ");
+        note.push_str(&fallback.note());
+    }
+    note
+}
+
+/// Why a landing would be refused once landing fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WouldRefuse {
+    code: &'static str,
+    reason: &'static str,
+}
+
+/// `None` only for a landing a verification command passed. The queue runs
+/// none today, so every landing it makes is unverified; `verify_requested`
+/// says which kind of unverified.
+fn would_refuse_reason(verify_requested: bool, verified: bool) -> Option<WouldRefuse> {
+    if verified {
+        return None;
+    }
+    Some(if verify_requested {
+        WouldRefuse {
+            code: "checkout_only",
+            reason: "verify_in_scratch only checked the candidate out; no verification command ran",
+        }
+    } else {
+        WouldRefuse {
+            code: "not_verified",
+            reason: "no verification ran: verify_in_scratch was not requested",
+        }
+    })
+}
+
+/// Phase A of fail-closed landing: a landing that really moved the target and
+/// ran no verification says so in its result, in the log and in the ledger. It
+/// is still allowed.
+fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verify_requested: bool) {
+    if landed.already_landed {
+        return;
+    }
+    let Some(why) = would_refuse_reason(verify_requested, false) else {
+        return;
+    };
+    landed.would_refuse = Some(format!("{}: {}", why.code, why.reason));
+    log::warn!(
+        target: "land_queue",
+        "landed {} on {} without verification; it would be refused under fail-closed landing ({}: {})",
+        landed.branch,
+        landed.target_branch,
+        why.code,
+        why.reason
+    );
+    crate::ledger::record_land_would_refuse(
+        &repo.to_string_lossy(),
+        &landed.target_branch,
+        &landed.branch,
+        &landed.source_oid,
+        &landed.landed_oid,
+        why.code,
+        why.reason,
+        crate::ledger::ids::now_millis(),
+    );
+}
+
+fn join_notes(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 enum PublishOutcome {
@@ -2918,6 +3015,110 @@ mod tests {
         let oid = git(repo, &["rev-parse", "HEAD"]);
         git(repo, &["checkout", "-q", "main"]);
         oid
+    }
+
+    /// `verify_in_scratch` checks the candidate out and runs no command, so a
+    /// landing that asked for it is not a verified landing: the green ref stays
+    /// where it was and the result says so.
+    #[test]
+    fn verify_in_scratch_with_no_command_is_not_recorded_as_verified() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-v", "v.txt", "v\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
+        req.verify_in_scratch = true;
+        let outcome = registry.submit(req).expect("the lane lands");
+
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let green = git_captured(
+            repo,
+            &["show-ref", "--verify", "-q", "refs/gitpulse/green/main"],
+        )
+        .expect("run show-ref");
+        assert!(
+            !green.success,
+            "a checkout that ran no command must not advance refs/gitpulse/green/main"
+        );
+        let note = outcome
+            .green_ref_note
+            .expect("the result says it was not verified");
+        assert!(note.contains("NOT verified"), "{note}");
+    }
+
+    fn would_refuse_events(repo: &Path) -> Vec<String> {
+        let page = crate::ledger::query_readonly_page(
+            &repo.to_string_lossy(),
+            &crate::ledger::EventQuery {
+                descending: true,
+                limit: 50,
+                ..Default::default()
+            },
+            64 * 1024,
+        )
+        .expect("query ledger")
+        .expect("the ledger exists");
+        page.events
+            .iter()
+            .filter(|row| row.action == "land.would_refuse")
+            .map(|row| row.detail_json.clone().unwrap_or_default())
+            .collect()
+    }
+
+    /// Phase A of fail-closed landing: a landing no command verified still
+    /// lands, and says loudly, in its result and in the ledger, that it would
+    /// be refused once landing fails closed.
+    #[test]
+    fn a_checkout_only_landing_records_that_it_would_be_refused_under_fail_closed_landing() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-w", "w.txt", "w\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid);
+        req.verify_in_scratch = true;
+        let outcome = registry
+            .submit(req)
+            .expect("it still lands: nothing is refused yet");
+
+        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let reason = outcome.would_refuse.expect("an unverified landing says so");
+        assert!(reason.starts_with("checkout_only:"), "{reason}");
+        let events = would_refuse_events(repo);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(
+            events[0].contains("\"code\":\"checkout_only\""),
+            "{}",
+            events[0]
+        );
+        assert!(events[0].contains("lane-w"), "{}", events[0]);
+    }
+
+    #[test]
+    fn a_landing_that_asked_for_no_verification_would_also_be_refused() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "lane-n", "n.txt", "n\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let outcome = registry
+            .submit(LandRequest::new(repo.to_path_buf(), "lane-n", "main", oid))
+            .expect("lands");
+        let reason = outcome.would_refuse.expect("no verification ran");
+        assert!(reason.starts_with("not_verified:"), "{reason}");
+        assert_eq!(would_refuse_events(repo).len(), 1);
+    }
+
+    #[test]
+    fn a_verified_landing_would_not_be_refused() {
+        assert_eq!(would_refuse_reason(true, true), None);
+        assert_eq!(would_refuse_reason(false, true), None);
+        assert!(would_refuse_reason(true, false).is_some_and(|r| r.code == "checkout_only"));
+        assert!(would_refuse_reason(false, false).is_some_and(|r| r.code == "not_verified"));
     }
 
     /// Required Test 1:

@@ -281,6 +281,11 @@ mod disk {
         let rec = record(me, "agent:held", Priority::Observed, 1);
         let held: Box<dyn std::any::Any> = match what {
             "ticket" => Box::new(dir.enqueue(&rec).unwrap()),
+            "overflow" => Box::new(
+                dir.take_overflow(&rec)
+                    .unwrap()
+                    .expect("the overflow slot is free"),
+            ),
             "bare-slot" => {
                 // A lock with no record beside it.
                 use std::os::fd::AsRawFd;

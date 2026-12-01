@@ -498,6 +498,10 @@ pub struct WorktreeMergeBatchOutcome {
     pub checkout_advanced: bool,
     pub checkout_note: Option<String>,
     pub green_ref_note: Option<String>,
+    /// Set when the landing ran no verification and would be refused once
+    /// landing fails closed (phase A: recorded, nothing refused yet).
+    #[serde(default)]
+    pub would_refuse: Option<String>,
     pub worktree_removed: bool,
     pub removal_error: Option<String>,
     pub branch_deleted: bool,
@@ -572,6 +576,7 @@ fn failed_batch_outcome(
         checkout_advanced: false,
         checkout_note: None,
         green_ref_note: None,
+        would_refuse: None,
         worktree_removed: false,
         removal_error: None,
         branch_deleted: false,
@@ -857,6 +862,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         checkout_advanced: landed.checkout_advanced,
                         checkout_note: landed.checkout_note,
                         green_ref_note: landed.green_ref_note,
+                        would_refuse: landed.would_refuse,
                         worktree_removed,
                         removal_error,
                         branch_deleted,

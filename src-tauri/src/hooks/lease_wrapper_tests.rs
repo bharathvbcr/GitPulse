@@ -310,6 +310,7 @@ fn the_waiting_line_names_the_place_the_holders_and_the_reason() {
         1,
         3,
         &[holder(1, 10), holder(2, 7)],
+        None,
         &capacity,
         721_000_000_000,
     );
@@ -712,4 +713,390 @@ fn a_lease_names_the_session_above_it_by_the_one_ancestor_walk_never_a_recycled_
     assert_eq!(agent_ancestor_among(31, (70, 200), &links, &sessions), None);
     // Init is never a session, whatever the table says.
     assert_eq!(agent_ancestor_among(32, (1, 500), &links, &[(1, 10)]), None);
+}
+
+#[test]
+fn jobs_follow_the_capacity_in_force_not_the_configured_slots() {
+    // Configured 2 slots, 18 CPUs: an elevated verdict halves the capacity to
+    // 1, so the one build that runs may use all 18, not the 9 the configured
+    // count would give.
+    let (_temp, dir) = self::dir();
+    let mut ports = Fake::new(verdict(Tier::Elevated, true));
+    let acquired = acquire(&dir, &mine(ports.now), &policy(), &mut ports).unwrap();
+    assert!(matches!(acquired, Acquired::Granted { .. }));
+    assert_eq!(slots_in_force(Some(&acquired), 2), 1);
+    assert_eq!(jobs_for(18, slots_in_force(Some(&acquired), 2)), 18);
+    assert_eq!(
+        jobs_for(18, 2),
+        9,
+        "the configured count gives the old, smaller answer"
+    );
+
+    // A clear host keeps the configured count.
+    let (_temp_clear, dir_clear) = self::dir();
+    let mut ports = Fake::new(verdict(Tier::Clear, true));
+    let acquired = acquire(&dir_clear, &mine(ports.now), &policy(), &mut ports).unwrap();
+    assert_eq!(slots_in_force(Some(&acquired), 2), 2);
+    // No capacity read (queue unused): the configured count stands.
+    assert_eq!(slots_in_force(None, 3), 3);
+}
+
+#[test]
+fn an_overflow_start_uses_the_capacity_it_started_under() {
+    let (temp, dir) = dir();
+    let target = temp.path().join("elsewhere");
+    std::fs::write(&target, b"").unwrap();
+    symlink(&target, dir.root().join("slot-1")).unwrap();
+    let mut one = policy();
+    one.slots = 2;
+    one.wait_max = Duration::from_secs(4);
+    let mut ports = Fake::new(verdict(Tier::Elevated, true));
+    // Capacity 1 (halved from 2) and the only slot file is unreadable.
+    let acquired = acquire(&dir, &mine(ports.now), &one, &mut ports).unwrap();
+    let Acquired::Overflow { capacity, .. } = &acquired else {
+        panic!("{acquired:?}")
+    };
+    assert_eq!(capacity.slots, 1);
+    assert_eq!(slots_in_force(Some(&acquired), 2), 1);
+}
+
+#[test]
+fn the_waiting_line_explains_more_held_than_the_capacity() {
+    let capacity = crate::sysload::lease::capacity(2, &verdict(Tier::Elevated, true));
+    assert_eq!(capacity.slots, 1);
+    let holder = |slot, pid, overflow| crate::sysload::lease::LeaseHolder {
+        slot,
+        pid,
+        record: Some(LeaseRecord {
+            granted_mono_ns: Some(1_000_000_000),
+            overflow,
+            ..mine(1_000_000_000)
+        }),
+    };
+    let line = waiting_line(
+        0,
+        1,
+        &[holder(1, 10, false), holder(2, 11, false)],
+        None,
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(line.contains("2 of 1 slots held"), "{line}");
+    assert!(line.contains("capacity is 1 now"), "{line}");
+    assert!(line.contains("granted before it was lowered"), "{line}");
+    assert!(!line.contains("overflow"), "{line}");
+
+    let line = waiting_line(
+        0,
+        1,
+        &[holder(1, 10, false), holder(2, 11, true)],
+        None,
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(
+        line.contains("an overflow build is running without a slot"),
+        "{line}"
+    );
+
+    let line = waiting_line(
+        0,
+        1,
+        &[holder(1, 10, false)],
+        None,
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(
+        !line.contains("more held"),
+        "no note when within capacity: {line}"
+    );
+}
+
+#[test]
+fn only_an_absolute_target_inside_repository_scratch_gets_an_owner_marker() {
+    let inside = "/repo/.gitpulse/scratch/target-x";
+    assert_eq!(
+        scratch_target(OsStr::new(inside)),
+        Some(PathBuf::from(inside))
+    );
+    for not in [
+        "relative/.gitpulse/scratch/target-x",
+        "/repo/.gitpulse/scratch",
+        "/repo/target",
+        "/repo/.gitpulse/scratch/../../target",
+        "/repo/.gitpulse/worktrees/w/target",
+    ] {
+        assert_eq!(scratch_target(OsStr::new(not)), None, "{not}");
+    }
+}
+
+#[test]
+fn a_cargo_build_in_another_worktree_rewrites_the_scratch_owner_marker() {
+    use crate::storage::hygiene::agent::{OwnerMarker, OWNER_MARKER};
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("repo/.gitpulse/scratch/target-x");
+    let worktree_a = temp.path().join("worktree-a");
+    let worktree_b = temp.path().join("worktree-b");
+    std::fs::create_dir_all(&worktree_a).unwrap();
+    std::fs::create_dir_all(&worktree_b).unwrap();
+    let read = |target: &Path| -> OwnerMarker {
+        serde_json::from_slice(&std::fs::read(target.join(OWNER_MARKER)).unwrap()).unwrap()
+    };
+
+    record_scratch_owner(&target, &worktree_a.to_string_lossy(), "s-a");
+    assert!(read(&target).worktree.ends_with("worktree-a"));
+    // The same worktree again leaves the marker as it was.
+    record_scratch_owner(&target, &worktree_a.to_string_lossy(), "s-a2");
+    assert_eq!(read(&target).session_id.as_deref(), Some("s-a"));
+    // A later worktree reusing the label owns it now.
+    record_scratch_owner(&target, &worktree_b.to_string_lossy(), "s-b");
+    let now = read(&target);
+    assert!(now.worktree.ends_with("worktree-b"), "{now:?}");
+    assert_eq!(now.session_id.as_deref(), Some("s-b"));
+}
+
+/// A record lock is invisible to its own process, so a slot another build
+/// holds is held by another process: the lease tests' holder, run again.
+struct OtherBuild {
+    child: std::process::Child,
+}
+
+impl OtherBuild {
+    fn holding(root: &Path, what: &str) -> Self {
+        use crate::procguard::LockedSpawn;
+        use std::io::BufRead;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sysload::lease::tests::disk::hold_a_slot_or_a_ticket_process",
+                "--nocapture",
+                "--test-threads=1",
+                "-q",
+            ])
+            .env(
+                "GITPULSE_LEASE_TEST_HOLD",
+                format!("{}|{what}", root.display()),
+            )
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let mut lines = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(
+                lines.read_line(&mut line).unwrap() > 0,
+                "the holder exited early"
+            );
+            if line.trim() == "held" {
+                break;
+            }
+        }
+        Self { child }
+    }
+}
+
+impl Drop for OtherBuild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn one_slot_policy() -> Policy {
+    let mut one = policy();
+    one.slots = 1;
+    one.wait_max = Duration::from_secs(4);
+    one.wait_hard = Duration::from_secs(30);
+    one
+}
+
+#[test]
+fn after_the_wait_a_build_takes_the_single_overflow_slot_and_never_a_normal_one() {
+    let (_temp, dir) = dir();
+    let _busy = OtherBuild::holding(dir.root(), "1");
+    let mut ports = Fake::new(verdict(Tier::Clear, true));
+    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
+    let Acquired::Overflow { grant, waited, .. } = acquired else {
+        panic!("{acquired:?}")
+    };
+    assert!(waited >= Duration::from_secs(4));
+    let grant = grant.expect("the overflow slot was free");
+    assert!(grant.record.overflow);
+    assert!(dir.root().join("overflow-1").exists());
+    assert!(dir.root().join("overflow-1.json").exists());
+    assert!(
+        !dir.root().join("slot-2.json").exists() && !dir.root().join("slot-2").exists(),
+        "an overflow is not a second normal slot"
+    );
+    // It does not count against the capacity either.
+    assert_eq!(
+        dir.board(&crate::sysload::lease::Own::default()).occupied(),
+        1
+    );
+}
+
+#[test]
+fn a_second_overflow_keeps_waiting_and_gives_up_at_the_hard_limit() {
+    let (_temp, dir) = dir();
+    let _busy = OtherBuild::holding(dir.root(), "1");
+    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
+    let mut ports = Fake::new(verdict(Tier::Clear, true));
+    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
+    let Acquired::GaveUp { waited } = acquired else {
+        panic!("a held overflow slot means waiting, not a third way to start: {acquired:?}")
+    };
+    assert!(waited >= Duration::from_secs(30), "{waited:?}");
+    assert!(!dir.root().join("slot-2.json").exists());
+}
+
+#[test]
+fn a_refusing_verdict_takes_no_overflow_slot_either() {
+    let (_temp, dir) = dir();
+    let mut ports = Fake::new(verdict(Tier::Severe, true));
+    let acquired = acquire(&dir, &mine(ports.now), &one_slot_policy(), &mut ports).unwrap();
+    assert!(matches!(acquired, Acquired::GaveUp { .. }), "{acquired:?}");
+    assert!(!dir.root().join("overflow-1.json").exists());
+}
+
+#[test]
+fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
+    let preset = vec![
+        (OsString::from("CARGO_BUILD_JOBS"), OsString::from("8")),
+        (OsString::from("GOMAXPROCS"), OsString::from("1")),
+        (OsString::from("OTHER"), OsString::from("x")),
+    ];
+    let (set, note) = overflow_env(&preset);
+    assert_eq!(
+        set,
+        vec![
+            ("CARGO_BUILD_JOBS", "1".to_string()),
+            ("GOMAXPROCS", "1".to_string())
+        ]
+    );
+    let note = note.expect("overriding a preset value is said");
+    assert!(note.contains("CARGO_BUILD_JOBS=8"), "{note}");
+    assert!(
+        !note.contains("GOMAXPROCS"),
+        "already 1, nothing overridden: {note}"
+    );
+    let env = exec_env(preset, &set, &[("CARGO_BUILD_JOBS", "16".into())]);
+    let get = |k: &str| {
+        env.iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+    };
+    assert_eq!(get("CARGO_BUILD_JOBS").as_deref(), Some("1"));
+    assert_eq!(get("GOMAXPROCS").as_deref(), Some("1"));
+    assert_eq!(get("OTHER").as_deref(), Some("x"));
+
+    let (_, quiet) = overflow_env(&[]);
+    assert_eq!(quiet, None);
+}
+
+#[test]
+fn an_overflow_holder_shows_on_the_board_apart_from_the_capacity_and_in_the_waiting_line() {
+    let (_temp, dir) = dir();
+    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
+    let board = dir.board(&crate::sysload::lease::Own::default());
+    let overflow = board
+        .overflow
+        .as_ref()
+        .expect("the overflow holder is on the board");
+    assert_eq!(overflow.slot, 0, "it is not one of the numbered slots");
+    assert!(board.holders.is_empty());
+    assert_eq!(
+        board.occupied(),
+        0,
+        "it does not count against the capacity"
+    );
+
+    let capacity = crate::sysload::lease::capacity(1, &verdict(Tier::Clear, true));
+    let line = waiting_line(
+        0,
+        1,
+        &board.holders,
+        board.overflow.as_ref(),
+        &capacity,
+        2_000_000_000,
+    );
+    assert!(line.contains("0 of 1 slots held"), "{line}");
+    assert!(line.contains("an overflow build"), "{line}");
+    assert!(line.contains("beyond the capacity"), "{line}");
+    assert!(line.contains(&format!("pid {}", overflow.pid)), "{line}");
+}
+
+#[test]
+fn health_status_carries_the_overflow_holder_beside_the_holders() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let dir = Dir::open(&crate::sysload::lease::lease_dir(&config)).unwrap();
+    let _overflowing = OtherBuild::holding(dir.root(), "overflow");
+    let status = crate::sysload::lease::status(
+        Some(&config),
+        &crate::tool_config::HostLoadLeases::default(),
+        &verdict(Tier::Clear, true),
+        Ok((0, false)),
+        false,
+    );
+    assert!(status.holders.is_empty());
+    assert!(status.overflow.is_some(), "{:?}", status.error);
+}
+
+#[test]
+fn an_overflow_build_drops_a_jobs_flag_that_would_beat_its_environment() {
+    let words = |w: &[&str]| os(w);
+    let strip = |w: &[&str]| {
+        let (kept, dropped) = strip_jobs_flags(&words(w));
+        (kept, dropped)
+    };
+    assert_eq!(
+        strip(&["build", "-j", "8", "--release"]),
+        (words(&["build", "--release"]), vec!["-j 8".to_string()])
+    );
+    assert_eq!(
+        strip(&["test", "-j4", "--lib"]),
+        (words(&["test", "--lib"]), vec!["-j4".to_string()])
+    );
+    assert_eq!(
+        strip(&["build", "--jobs", "3"]),
+        (words(&["build"]), vec!["--jobs 3".to_string()])
+    );
+    assert_eq!(
+        strip(&["build", "--jobs=3"]),
+        (words(&["build"]), vec!["--jobs=3".to_string()])
+    );
+    assert_eq!(
+        strip(&["build", "-j"]),
+        (words(&["build"]), vec!["-j".to_string()])
+    );
+    // What follows `--` belongs to the program under test.
+    assert_eq!(
+        strip(&["test", "--", "-j", "2"]),
+        (words(&["test", "--", "-j", "2"]), Vec::new())
+    );
+    assert_eq!(
+        strip(&["build", "--release"]),
+        (words(&["build", "--release"]), Vec::new())
+    );
+}
+
+#[test]
+fn a_give_up_time_shorter_than_the_wait_is_raised_to_it() {
+    let (_temp, dir) = dir();
+    let mut ports = Fake::new(verdict(Tier::Severe, true));
+    let mut skewed = policy();
+    skewed.wait_max = Duration::from_secs(60);
+    skewed.wait_hard = Duration::from_secs(10);
+    let acquired = acquire(&dir, &mine(ports.now), &skewed, &mut ports).unwrap();
+    let Acquired::GaveUp { waited } = acquired else {
+        panic!("{acquired:?}")
+    };
+    assert!(
+        waited >= Duration::from_secs(60),
+        "a refused build waits at least the soft wait before giving up: {waited:?}"
+    );
 }

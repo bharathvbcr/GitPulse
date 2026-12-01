@@ -5245,6 +5245,8 @@ pub const MAX_OPS: usize = 50;
 /// Snapshot retention window in seconds before automatic expiry pruning (7 days).
 pub const OP_EXPIRY_SECS: u64 = 7 * 24 * 3600;
 const OP_SNAPSHOT_VERSION: u32 = 1;
+/// Ids tried for one snapshot before a ref collision is reported as a failure.
+const OP_SEQ_ATTEMPTS: usize = 16;
 const OP_SNAPSHOT_PARENT_CAP: usize = 64;
 const OP_MAX_LIST_LIMIT: usize = 200;
 
@@ -6041,6 +6043,36 @@ fn op_snapshot_test_failures() -> &'static Mutex<Vec<(PathBuf, String)>> {
     FAILURES.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Op refs another process "creates" right after a snapshot listed the existing
+/// ones, so the id it picked is taken by the time it writes its ref.
+#[cfg(test)]
+fn op_snapshot_test_races() -> &'static Mutex<Vec<(PathBuf, u64)>> {
+    static RACES: OnceLock<Mutex<Vec<(PathBuf, u64)>>> = OnceLock::new();
+    RACES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(test)]
+fn plant_racing_op_refs(repo: &Path, oid: &str) {
+    let seqs: Vec<u64> = {
+        let mut guard = op_snapshot_test_races()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut taken = Vec::new();
+        guard.retain(|(p, seq)| {
+            let mine = p == repo;
+            if mine {
+                taken.push(*seq);
+            }
+            !mine
+        });
+        taken
+    };
+    for seq in seqs {
+        let name = format!("{OP_REF_PREFIX}{seq}");
+        git_captured(repo, &["update-ref", &name, oid]).expect("plant racing op ref");
+    }
+}
+
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) fn inject_next_op_snapshot_failure_for_test(repo_path: &str, reason: &str) {
     let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
@@ -6202,32 +6234,16 @@ impl GitWriter {
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
         let existing_tips = list_op_ref_tips(&repo)?;
-        let next_seq = existing_tips
+        let mut next_seq = existing_tips
             .last()
             .map(|(seq, _, _)| seq.saturating_add(1))
             .unwrap_or(1);
-        let op_ref = format!("{OP_REF_PREFIX}{next_seq}");
+        #[cfg(test)]
+        if let Some(oid) = head_oid.as_deref() {
+            plant_racing_op_refs(&repo, oid);
+        }
         let created_at = i64::try_from(now_ms / 1000).unwrap_or(i64::MAX);
         let redacted_command = crate::ledger::redact::text(command);
-
-        let payload = OpSnapshotPayload {
-            v: OP_SNAPSHOT_VERSION,
-            seq: next_seq,
-            created_at,
-            command: redacted_command.clone(),
-            head_ref: head_ref.clone(),
-            head_oid: head_oid.clone(),
-            stash_oid: stash_oid.clone(),
-            refs: live_refs
-                .iter()
-                .map(|r| OpSnapshotRefRecord {
-                    refname: r.refname.clone(),
-                    oid: r.oid.clone(),
-                })
-                .collect(),
-        };
-        let payload_bytes = serde_json::to_vec(&payload)
-            .map_err(|e| format!("Failed to serialize op snapshot payload: {e}"))?;
 
         let mut all_parents: Vec<String> = Vec::new();
         let mut seen_parents: HashSet<String> = HashSet::new();
@@ -6286,46 +6302,79 @@ impl GitWriter {
             capped
         };
 
-        let mut args: Vec<String> = SNAPSHOT_IDENTITY_ARGS
-            .iter()
-            .map(|a| (*a).to_string())
-            .chain(["commit-tree".to_string(), tree_oid])
-            .collect();
-        for p in &parents {
-            args.push("-p".into());
-            args.push(p.clone());
-        }
-        args.push("-F".into());
-        args.push("-".into());
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
-        if !commit_run.success {
-            return Err(format!(
-                "Failed to write op snapshot commit object: {}",
-                String::from_utf8_lossy(&commit_run.stderr).trim()
-            )
-            .into());
-        }
-        let snapshot_oid = String::from_utf8_lossy(&commit_run.stdout)
-            .trim()
-            .to_string();
-        validate_oid(&snapshot_oid)?;
+        let mut attempt = 0;
+        let (op_ref, snapshot_oid) = loop {
+            let op_ref = format!("{OP_REF_PREFIX}{next_seq}");
+            let payload = OpSnapshotPayload {
+                v: OP_SNAPSHOT_VERSION,
+                seq: next_seq,
+                created_at,
+                command: redacted_command.clone(),
+                head_ref: head_ref.clone(),
+                head_oid: head_oid.clone(),
+                stash_oid: stash_oid.clone(),
+                refs: live_refs
+                    .iter()
+                    .map(|r| OpSnapshotRefRecord {
+                        refname: r.refname.clone(),
+                        oid: r.oid.clone(),
+                    })
+                    .collect(),
+            };
+            let payload_bytes = serde_json::to_vec(&payload)
+                .map_err(|e| format!("Failed to serialize op snapshot payload: {e}"))?;
+            let mut args: Vec<String> = SNAPSHOT_IDENTITY_ARGS
+                .iter()
+                .map(|a| (*a).to_string())
+                .chain(["commit-tree".to_string(), tree_oid.clone()])
+                .collect();
+            for p in &parents {
+                args.push("-p".into());
+                args.push(p.clone());
+            }
+            args.push("-F".into());
+            args.push("-".into());
+            let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let commit_run = git_captured_with_stdin(&repo, &arg_refs, &payload_bytes)?;
+            if !commit_run.success {
+                return Err(format!(
+                    "Failed to write op snapshot commit object: {}",
+                    String::from_utf8_lossy(&commit_run.stderr).trim()
+                )
+                .into());
+            }
+            let snapshot_oid = String::from_utf8_lossy(&commit_run.stdout)
+                .trim()
+                .to_string();
+            validate_oid(&snapshot_oid)?;
 
-        // The state was read above. If the asker has stopped waiting, its write
-        // may already have changed the repository, so what was read is not a
-        // pre-op state: leave the commit object unreferenced (git gc collects
-        // it) and write no ref.
-        if deadline_passed() {
-            return Err(OP_DEADLINE_PASSED.into());
-        }
-        let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
-        if !ref_run.success {
-            return Err(format!(
-                "Failed to record snapshot ref {op_ref}: {}",
-                String::from_utf8_lossy(&ref_run.stderr).trim()
-            )
-            .into());
-        }
+            // The state was read above. If the asker has stopped waiting, its write
+            // may already have changed the repository, so what was read is not a
+            // pre-op state: leave the commit object unreferenced (git gc collects
+            // it) and write no ref.
+            if deadline_passed() {
+                return Err(OP_DEADLINE_PASSED.into());
+            }
+            // `absent_oid` makes this a create-only compare-and-swap: it never
+            // overwrites a ref that appeared after the tips were listed (another
+            // process, or a ref the listing could not see). On that collision the
+            // next id is tried, bounded, with the payload rebuilt for the new seq.
+            let ref_run = git_captured(&repo, &["update-ref", &op_ref, &snapshot_oid, absent_oid])?;
+            if ref_run.success {
+                break (op_ref, snapshot_oid);
+            }
+            let stderr = String::from_utf8_lossy(&ref_run.stderr).trim().to_string();
+            if !stderr.contains("already exists") || attempt + 1 >= OP_SEQ_ATTEMPTS {
+                return Err(format!("Failed to record snapshot ref {op_ref}: {stderr}").into());
+            }
+            log::warn!("op snapshot ref {op_ref} already exists; retrying with the next id");
+            let listed_next = list_op_ref_tips(&repo)?
+                .last()
+                .map(|(seq, _, _)| seq.saturating_add(1))
+                .unwrap_or(1);
+            next_seq = next_seq.saturating_add(1).max(listed_next);
+            attempt += 1;
+        };
 
         let keep = if max_ops > 0 { Some(next_seq) } else { None };
         // The ref is durable now, so the snapshot exists whatever retention
@@ -11930,6 +11979,54 @@ mod bound_to_checked_state {
             config_after, config_before,
             "pruning must write no .git/config"
         );
+    }
+
+    #[test]
+    fn a_snapshot_whose_next_id_is_taken_meanwhile_lands_on_a_new_id_and_leaves_the_other_ref_alone(
+    ) {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+        std::fs::write(p.join("file.txt"), "one\n").unwrap();
+        git_in(p, &["add", "--", "file.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+        let head = git_text(p, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Another process takes ids 1 and 2 after this snapshot has listed the
+        // existing refs (none) and chosen 1.
+        for seq in [1, 2] {
+            op_snapshot_test_races()
+                .lock()
+                .unwrap()
+                .push((repo_canon.clone(), seq));
+        }
+        let snap = GitWriter::record_op_snapshot_with_limits(
+            repo_str,
+            "git commit --allow-empty -m raced",
+            None,
+            None,
+            1_700_000_000_000,
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+        )
+        .expect("a taken id is retried, not reported as a failed snapshot");
+        assert_eq!(snap.seq, 3);
+        assert_eq!(snap.op_ref, "refs/gitpulse/ops/3");
+        for taken in ["refs/gitpulse/ops/1", "refs/gitpulse/ops/2"] {
+            assert_eq!(
+                git_text(p, &["rev-parse", taken]).unwrap().trim(),
+                head,
+                "{taken} belongs to the other writer and must be untouched"
+            );
+        }
     }
 
     /// A repository holding an expired snapshot 1 whose ref cannot be deleted:

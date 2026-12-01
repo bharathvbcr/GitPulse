@@ -306,6 +306,7 @@ export type Reason =
   | "elevated"
   | "pressure"
   | "launch_gate_off"
+  | "session_cap"
   | "sensor_unavailable"
   | "switched_off"
   | "not_governed";
@@ -1047,6 +1048,8 @@ export interface LeaseStatus {
   configured: number;
   capacity: LeaseCapacity;
   holders: LeaseHolder[];
+  /** The build on the single overflow slot, running beyond the capacity. */
+  overflow?: LeaseHolder | null;
   queue: LeaseWaiter[];
   unreadable: string[];
   error: string | null;

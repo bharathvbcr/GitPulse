@@ -212,7 +212,7 @@ Locked-in candidates get their own group. Wait for the owner's yes, and take the
 Choose the Waylode landing tool matching your batch size — both default to preserving worktrees (`remove_worktree(s): false`) and refuse to delete locked or `archive/**` branches while saving backup refs under `refs/gitpulse/backups/<branch>-<ts>`:
 
 1. **Multi-branch batch (2+ candidates) — `waylode_worktree_merge_batch` (`LandQueue`):**
-   - Pass `lanes: [{ branch, worktree_path?, source_oid: <pinned sha>, squash: false, commit_message?, hot_files?, verify_in_scratch? }]`, `target_branch: <default>`, and `remove_worktrees: false`.
+   - Pass `lanes: [{ branch, worktree_path?, source_oid: <pinned sha>, squash: false, commit_message?, hot_files?, verify_in_scratch? }]`, `target_branch: <default>`, and `remove_worktrees: false`. `verify_in_scratch: true` only checks the candidate out in a scratch worktree; it runs no command, so the landing is not verified and `refs/gitpulse/green/<target>` is not advanced (read each lane's `green_ref_note`, which also names a cold-scratch fallback). Verify with your own gate run first.
    - `LandQueue` coalesces the batch into one `ObjectQuarantine` + one `git pack-objects` migration + one atomic CAS `update-ref`, isolating conflicting lanes without losing clean lanes (`CompleteEarly` safety proof, `split_dependents`, and sequential solo fallback on hook rejection).
    - Inspect `landed_count`, `failed_count`, and per-lane `outcomes` (`landed`, `already_landed`, `conflict`, `held`, `failed`).
 2. **Single branch — `waylode_worktree_merge`:**

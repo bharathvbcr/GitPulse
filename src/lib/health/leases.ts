@@ -36,6 +36,15 @@ export function holderCells(holder: LeaseHolder, nowNs: number): string[] {
   ];
 }
 
+/** The build running on the single overflow slot, which no capacity counts; null when there is none. */
+export function overflowLine(status: LeaseStatus): string | null {
+  const o = status.overflow;
+  if (!o) return null;
+  const r = o.record;
+  const who = r ? `${r.label} in ${r.cwd}` : "an unrecorded build";
+  return `An overflow build is running beyond the capacity: ${who} (pid ${o.pid}), with one job.`;
+}
+
 /** One waiter as table cells: place, build, session, waiting. */
 export function waiterCells(waiter: LeaseWaiter, position: number, nowNs: number): string[] {
   const r = waiter.record;
