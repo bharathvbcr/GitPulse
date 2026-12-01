@@ -7,9 +7,8 @@ use std::time::Instant;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, Term};
-use alacritty_terminal::vte::ansi::Processor;
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 
-use crate::sync::FlagSync;
 use crate::wrapper::{Guard, Shadow};
 
 /// Fewest columns the engine is ever given. One column made `Term::resize`
@@ -125,7 +124,7 @@ impl Dimensions for Size {
 /// An engine instance: grid, parser and byte counters.
 pub struct VtCore {
     term: Term<Listener>,
-    processor: Processor<FlagSync>,
+    processor: Processor<StdSyncHandler>,
     listener: Listener,
     switches: Switches,
     shadow: Shadow,
@@ -188,14 +187,20 @@ impl VtCore {
         self.fed
     }
 
-    /// Bytes reflected in the grid: `fed` minus the held synchronized-update bytes.
+    /// Bytes consumed by the parser: `fed` minus the held synchronized-update bytes.
+    ///
+    /// A trailing partial escape or UTF-8 sequence counts as applied (the parser has taken
+    /// it and keeps it internally); whether the parser is in its ground state at this offset
+    /// is a separate question, answered by the attach-cut probe in M4. The opening BSU is
+    /// consumed and counts as applied; a BSU that follows an ESU in the same chunk is
+    /// held, so `applied` then sits before it.
     pub fn applied(&self) -> u64 {
         self.fed - self.processor.sync_bytes_count() as u64
     }
 
     /// When the open synchronized update must be closed, if one is open.
     pub fn sync_deadline(&self) -> Option<Instant> {
-        self.processor.sync_timeout().deadline()
+        self.processor.sync_timeout().sync_timeout()
     }
 
     /// Apply the held synchronized-update bytes now and close the update.

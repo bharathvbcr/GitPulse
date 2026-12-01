@@ -157,6 +157,29 @@ fn narrow_grids_two_and_three_columns() {
             common::cells_without_wrapline(r.term()),
             "cols={cols}: only the flag may differ"
         );
+        assert!(
+            wrapped(f.term(), 0),
+            "cols={cols}: the wrapped row keeps its flag"
+        );
+        // A wide glyph whose spacer lands in the flagged last cell: the engine loses the flag.
+        let script = [
+            fill.as_str(),
+            "b\x1b[1;",
+            &(cols - 1).to_string(),
+            "H\u{4e16}",
+        ]
+        .concat();
+        let r = run(3, cols, raw(), &script);
+        let f = run(3, cols, fixed(), &script);
+        assert!(
+            !wrapped(r.term(), 0),
+            "cols={cols}: raw engine loses the flag"
+        );
+        assert!(wrapped(f.term(), 0), "cols={cols}: wrapper keeps it");
+        assert_eq!(
+            common::cells_without_wrapline(f.term()),
+            common::cells_without_wrapline(r.term())
+        );
     }
 }
 
@@ -254,6 +277,19 @@ fn region_tracking_follows_a_reset() {
     assert_scrolled_cleanly(&c);
 }
 
+/// DECCOLM (?3h and ?3l) clears the region inside the engine, with no
+/// set_scrolling_region call in the stream.
+#[test]
+fn region_tracking_follows_deccolm() {
+    for mode in ["\x1b[?3l", "\x1b[?3h"] {
+        let mut c = core(4, 4, 100, fixed());
+        c.feed(b"\x1b[1;2r");
+        c.feed(mode.as_bytes());
+        c.feed(FLAGGED_BOTTOM_4X4.as_bytes());
+        assert_scrolled_cleanly(&c);
+    }
+}
+
 #[test]
 fn region_tracking_follows_a_resize() {
     let mut c = core(3, 4, 100, fixed());
@@ -273,4 +309,11 @@ fn region_tracking_follows_a_resize() {
         "\x1b[1;2r\x1b[3;1H\x1b[4;1Habcdefg\x1b[4;4Hz\x1b[4hy",
     );
     assert_eq!(screen(d.term()), screen(e.term()));
+    // The wrap has nowhere to go (cursor below the region), so the flagged row keeps its flag.
+    // A wrapper that wrongly reset its region on a same-size resize would skip the restore.
+    assert!(
+        wrapped(d.term(), 3),
+        "the flagged bottom row keeps its flag"
+    );
+    assert!(!wrapped(e.term(), 3), "raw engine loses it (the defect)");
 }

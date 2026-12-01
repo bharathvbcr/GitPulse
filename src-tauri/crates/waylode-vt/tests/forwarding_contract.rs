@@ -176,6 +176,8 @@ fn hand_written_methods_are_exactly_the_known_set() {
         "clear_screen",
         "terminal_attribute",
         "set_scrolling_region",
+        "set_private_mode",
+        "unset_private_mode",
         "reset_state",
     ]
     .into_iter()

@@ -12,8 +12,8 @@ use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes,
-    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, PrivateMode, Rgb,
-    ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
+    KeyboardModesApplyBehavior, LineClearMode, Mode, ModifyOtherKeys, NamedPrivateMode,
+    PrivateMode, Rgb, ScpCharPath, ScpUpdateMode, StandardCharset, TabulationClearMode,
 };
 
 use crate::core::Switches;
@@ -23,19 +23,19 @@ use crate::core::Switches;
 /// cursor row scrolls, moves down, or has nowhere to go. Mirrors the engine's
 /// handling of DECSTBM, reset and resize.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Shadow {
+pub(crate) struct Shadow {
     region_end: usize,
 }
 
 impl Shadow {
-    pub fn new(screen_lines: usize) -> Self {
+    pub(crate) fn new(screen_lines: usize) -> Self {
         Self {
             region_end: screen_lines,
         }
     }
 
     /// Region back to the whole screen (reset, or a resize that changed the size).
-    pub fn reset(&mut self, screen_lines: usize) {
+    pub(crate) fn reset(&mut self, screen_lines: usize) {
         self.region_end = screen_lines;
     }
 
@@ -48,23 +48,19 @@ impl Shadow {
 }
 
 /// Borrows the engine for one parse call and forwards the parser's actions to it.
-pub struct Guard<'a, L: EventListener> {
+pub(crate) struct Guard<'a, L: EventListener> {
     term: &'a mut Term<L>,
     switches: Switches,
     shadow: &'a mut Shadow,
 }
 
 impl<'a, L: EventListener> Guard<'a, L> {
-    pub fn new(term: &'a mut Term<L>, switches: Switches, shadow: &'a mut Shadow) -> Self {
+    pub(crate) fn new(term: &'a mut Term<L>, switches: Switches, shadow: &'a mut Shadow) -> Self {
         Self {
             term,
             switches,
             shadow,
         }
-    }
-
-    pub fn term(&self) -> &Term<L> {
-        self.term
     }
 }
 
@@ -86,6 +82,12 @@ impl<L: EventListener> Guard<'_, L> {
     fn last_cell_flag(&self, line: Line) -> bool {
         let last = Column(self.term.columns() - 1);
         self.term.grid()[line][last].flags.contains(Flags::WRAPLINE)
+    }
+
+    fn follow_column_mode(&mut self, mode: PrivateMode) {
+        if mode == PrivateMode::Named(NamedPrivateMode::ColumnMode) {
+            self.shadow.reset(self.term.screen_lines());
+        }
     }
 
     fn set_last_cell_flag(&mut self, line: Line) {
@@ -209,6 +211,17 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         Handler::set_scrolling_region(&mut *self.term, top, bottom)
     }
 
+    /// DECCOLM clears the region inside the engine, with no DECSTBM in the stream.
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        Handler::set_private_mode(&mut *self.term, mode);
+        self.follow_column_mode(mode);
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        Handler::unset_private_mode(&mut *self.term, mode);
+        self.follow_column_mode(mode);
+    }
+
     fn reset_state(&mut self) {
         self.shadow.reset(self.term.screen_lines());
         Handler::reset_state(&mut *self.term)
@@ -264,8 +277,6 @@ impl<L: EventListener> Handler for Guard<'_, L> {
         fn set_mode(&mut self, mode: Mode);
         fn unset_mode(&mut self, mode: Mode);
         fn report_mode(&mut self, mode: Mode);
-        fn set_private_mode(&mut self, mode: PrivateMode);
-        fn unset_private_mode(&mut self, mode: PrivateMode);
         fn report_private_mode(&mut self, mode: PrivateMode);
         fn set_keypad_application_mode(&mut self);
         fn unset_keypad_application_mode(&mut self);
@@ -384,6 +395,7 @@ mod tests {
         region: (usize, usize),
         insert: bool,
         autowrap: bool,
+        alt: bool,
     }
 
     impl Pair {
@@ -402,7 +414,28 @@ mod tests {
                 region: (0, rows),
                 insert: false,
                 autowrap: true,
+                alt: false,
             }
+        }
+
+        /// The alternate screen keeps no history whatever the primary's cap is.
+        fn history_cap(&self) -> usize {
+            if self.alt {
+                0
+            } else {
+                self.cap
+            }
+        }
+
+        /// A row's cells without its last one (a wrap can rewrite that) and without WRAPLINE.
+        fn row_body(term: &Term<VoidListener>, line: i32) -> Vec<Cell> {
+            (0..term.columns() - 1)
+                .map(|c| {
+                    let mut cell = term.grid()[Line(line)][Column(c)].clone();
+                    cell.flags.remove(Flags::WRAPLINE);
+                    cell
+                })
+                .collect()
         }
 
         fn both(&mut self, f: impl Fn(&mut dyn Handler)) {
@@ -418,9 +451,9 @@ mod tests {
         fn scrolled(&self, v: &[bool], history: usize) -> Vec<bool> {
             let (top, end) = self.region;
             let mut out = v.to_vec();
-            if top == 0 && self.cap > 0 {
+            if top == 0 && self.history_cap() > 0 {
                 out.insert(history + end, false);
-                if history + 1 > self.cap {
+                if history + 1 > self.history_cap() {
                     out.remove(0);
                 }
             } else {
@@ -443,6 +476,8 @@ mod tests {
             let wraps =
                 self.autowrap && width > 0 && (pending || (width == 2 && col + 1 == self.cols));
             let scrolls = wraps && line + 1 == self.region.1;
+            let above_pre = (line >= 1).then(|| Self::row_body(&self.raw, line as i32 - 1));
+            let own_pre = Self::row_body(&self.raw, line as i32);
             let (raw_base, fixed_base) = if scrolls {
                 (
                     self.scrolled(&raw_pre, history),
@@ -458,6 +493,31 @@ mod tests {
                 raw_base.len(),
                 "seed {seed}: oracle lost track of history"
             );
+            // The oracle's region model is checked against the engine itself, so a
+            // region change the oracle and the wrapper both miss cannot go unseen:
+            // the row above must now hold the old cursor row exactly when a scroll was predicted
+            // (rows that are identical anyway cannot tell, and are skipped; wide glyphs are not
+            // checked because they rewrite neighbouring cells).
+            if let Some(above_pre) = above_pre {
+                let above_post = Self::row_body(&self.raw, line as i32 - 1);
+                // A wide glyph written over a wide glyph's spacer blanks the old row's
+                // wide cell before the scroll, so such rows cannot be compared.
+                let wide = own_pre.iter().any(|c| {
+                    c.flags.intersects(
+                        Flags::WIDE_CHAR
+                            | Flags::WIDE_CHAR_SPACER
+                            | Flags::LEADING_WIDE_CHAR_SPACER,
+                    )
+                });
+                if width == 1 && own_pre != above_pre && !wide {
+                    assert_eq!(
+                        above_post == own_pre,
+                        scrolls,
+                        "seed {seed}: oracle region model disagrees with the engine (region {:?}, line {line}, col {col}, pending {pending}, glyph {c:?}, alt {}, autowrap {}, cols {}, rows {}, cap {})",
+                        self.region, self.alt, self.autowrap, self.cols, self.rows, self.cap
+                    );
+                }
+            }
             let expect: Vec<bool> = (0..raw_post.len())
                 .map(|i| fixed_base[i] || (raw_post[i] && !raw_base[i]))
                 .collect();
@@ -483,7 +543,7 @@ mod tests {
         let insert = Mode::Named(NamedMode::Insert);
         let mut checked = 0;
         for _ in 0..steps {
-            match rng.below(14) {
+            match rng.below(22) {
                 0 => {
                     let (l, c) = (rng.below(rows) as i32, rng.below(cols));
                     p.both(|h| h.goto(l, c));
@@ -518,6 +578,50 @@ mod tests {
                         p.region = (top - 1, end);
                     }
                     p.both(|h| h.set_scrolling_region(top, bottom));
+                }
+                8 | 9 => {
+                    // DECCOLM clears the grid, homes the cursor and resets the region.
+                    let mode = PrivateMode::Named(NamedPrivateMode::ColumnMode);
+                    p.region = (0, rows);
+                    if rng.below(2) == 0 {
+                        p.both(|h| h.set_private_mode(mode));
+                    } else {
+                        p.both(|h| h.unset_private_mode(mode));
+                    }
+                }
+                10 => {
+                    // RIS: region, modes and screen back to defaults.
+                    p.region = (0, rows);
+                    p.insert = false;
+                    p.autowrap = true;
+                    p.alt = false;
+                    p.both(|h| h.reset_state());
+                }
+                11 => {
+                    let alt = PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor);
+                    if p.alt {
+                        p.both(|h| h.unset_private_mode(alt));
+                    } else {
+                        p.both(|h| h.set_private_mode(alt));
+                    }
+                    p.alt = !p.alt;
+                }
+                12 => p.both(|h| h.linefeed()),
+                13 => {
+                    let n = 1 + rng.below(2);
+                    p.both(|h| h.scroll_up(n));
+                }
+                14 => {
+                    let n = 1 + rng.below(2);
+                    p.both(|h| h.scroll_down(n));
+                }
+                15 => {
+                    let n = 1 + rng.below(2);
+                    p.both(|h| h.insert_blank_lines(n));
+                }
+                16 => {
+                    let n = 1 + rng.below(2);
+                    p.both(|h| h.delete_lines(n));
                 }
                 _ => {
                     let (c, w) = GLYPHS[rng.below(GLYPHS.len())];

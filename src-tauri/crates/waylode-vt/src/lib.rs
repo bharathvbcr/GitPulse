@@ -9,13 +9,21 @@
 //! * `ESC[2J` on the primary screen pushes the screen into scrollback;
 //! * SGR 21 cancels bold instead of selecting double underline.
 //!
+//! The synchronized-update (DEC 2026) timeout is vte's own `StdSyncHandler`, which is
+//! already a flag: it answers `pending_timeout` from "a timeout was set and not cleared",
+//! never from a clock, and records the deadline for the owner's timer
+//! ([`VtCore::sync_deadline`]). Expiry goes only through `stop_sync`
+//! ([`VtCore::expire_sync`]), so held bytes are always applied before newer ones.
+//!
+//! Note for M2: the forwarding contract (`tests/forwarding_contract.rs`) reads vte's source
+//! from this crate's own `Cargo.lock`. Once the crate is wired into src-tauri, the vte the
+//! app links is the one in `src-tauri/Cargo.lock`; the contract must then read that lock, or
+//! assert that both resolve the same vte version.
+//!
 //! [`Handler`]: alacritty_terminal::vte::ansi::Handler
 
 mod core;
-mod sync;
 mod wrapper;
 
 pub use crate::core::{Listener, Switches, VtCore, MIN_COLUMNS, MIN_ROWS};
-pub use crate::sync::FlagSync;
-pub use crate::wrapper::Guard;
 pub use alacritty_terminal;

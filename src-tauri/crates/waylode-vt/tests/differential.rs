@@ -139,6 +139,21 @@ fn report(term: &alacritty_terminal::term::Term<waylode_vt::Listener>) -> Report
     }
 }
 
+/// Wrapper-only flags (rows the wrapper flags and the raw engine does not) and how many rows
+/// were looked at. Also checks the wrapper's flags contain the raw engine's.
+fn flag_stats(raw: &Raw, core: &VtCore, label: &str) -> (usize, usize) {
+    let (r, c) = (wrap_flags(&raw.term), wrap_flags(core.term()));
+    let mut only = 0;
+    for (i, (a, b)) in r.iter().zip(&c).enumerate() {
+        assert!(
+            !a || *b,
+            "{label}: row {i} has WRAPLINE in the raw engine but not in the wrapper"
+        );
+        only += usize::from(*b && !a);
+    }
+    (only, r.len())
+}
+
 fn compare(raw: &Raw, core: &VtCore, label: &str, exact_flags: bool) {
     let (r, c) = (report(&raw.term), report(core.term()));
     assert_eq!(
@@ -166,19 +181,21 @@ fn compare(raw: &Raw, core: &VtCore, label: &str, exact_flags: bool) {
             "{label}: WRAPLINE differs with every correction off"
         );
     } else {
-        for (i, (a, b)) in r.flags.iter().zip(&c.flags).enumerate() {
-            assert!(
-                !a || *b,
-                "{label}: row {i} has WRAPLINE in the raw engine but not in the wrapper"
-            );
-        }
+        flag_stats(raw, core, label);
     }
 }
 
-fn run(seed: u64, rows: usize, cols: usize, sw: Switches, exact_flags: bool) -> usize {
+fn run(
+    seed: u64,
+    rows: usize,
+    cols: usize,
+    sw: Switches,
+    exact_flags: bool,
+) -> (usize, usize, usize) {
     let bytes = stream(seed, 300);
     let mut raw = Raw::new(rows, cols, 500);
     let mut core = VtCore::with_switches(rows, cols, 500, sw);
+    let (mut only, mut rows_seen) = (0, 0);
     for piece in chunks(&bytes, seed) {
         raw.feed(piece);
         core.feed(piece);
@@ -186,13 +203,17 @@ fn run(seed: u64, rows: usize, cols: usize, sw: Switches, exact_flags: bool) -> 
             raw.processor.sync_bytes_count(),
             (core.fed() - core.applied()) as usize
         );
+        if !exact_flags {
+            let (o, b) = flag_stats(&raw, &core, &format!("seed {seed} {rows}x{cols}"));
+            (only, rows_seen) = (only + o, rows_seen + b);
+        }
     }
     raw.stop_sync();
     core.stop_sync();
     let label = format!("seed {seed} {rows}x{cols}");
     compare(&raw, &core, &label, exact_flags);
     assert_eq!(screen(&raw.term), screen(core.term()));
-    bytes.len()
+    (bytes.len(), only, rows_seen)
 }
 
 fn intercepts_off() -> Switches {
@@ -205,13 +226,25 @@ fn intercepts_off() -> Switches {
 
 #[test]
 fn wrapper_with_intercepts_off_matches_raw_except_wrapline() {
-    let mut total = 0;
+    let (mut total, mut only, mut rows_seen) = (0, 0, 0);
     for seed in 1..=120u64 {
         for (rows, cols) in [(5, 7), (6, 12), (8, 20), (4, 3), (10, 40)] {
-            total += run(seed, rows, cols, intercepts_off(), false);
+            let (t, o, b) = run(seed, rows, cols, intercepts_off(), false);
+            (total, only, rows_seen) = (total + t, only + o, rows_seen + b);
         }
     }
     assert!(total > 500_000, "streams too small: {total}");
+    // The fix must be doing something, but only on the few rows it applies to: a wrapper that
+    // flagged rows it should not would flag most of the rows observed.
+    eprintln!("wrapper-only flags {only} of {rows_seen} row observations");
+    assert!(
+        only >= 50,
+        "only {only} wrapper-only flags: the streams barely exercise the fix"
+    );
+    assert!(
+        only * 10 <= rows_seen,
+        "{only} of {rows_seen} row observations carry a wrapper-only flag"
+    );
 }
 
 #[test]
@@ -246,13 +279,14 @@ fn the_comparison_can_fail() {
     );
 }
 
-/// Real transcripts, private: runs only when WAYLODE_VT_CORPUS names a directory.
+/// Real transcripts are private and never committed. This test is ignored by default so a
+/// plain run reports it as ignored, not as passed; run it with
+/// `WAYLODE_VT_CORPUS=<dir> cargo test --test differential -- --ignored`.
 #[test]
+#[ignore = "needs WAYLODE_VT_CORPUS=<dir of transcripts>; run with --ignored"]
 fn corpus_from_environment() {
-    let Some(dir) = std::env::var_os("WAYLODE_VT_CORPUS") else {
-        eprintln!("skipped: WAYLODE_VT_CORPUS is not set");
-        return;
-    };
+    let dir = std::env::var_os("WAYLODE_VT_CORPUS")
+        .expect("WAYLODE_VT_CORPUS must name a directory of transcript files");
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("WAYLODE_VT_CORPUS {dir:?}: {e}"))
         .filter_map(Result::ok)

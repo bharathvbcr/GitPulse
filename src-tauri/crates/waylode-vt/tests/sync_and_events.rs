@@ -98,10 +98,12 @@ impl Timeout for ClockSync {
     }
 }
 
-/// Why the flag exists: with a clock, a lapsed timeout makes the parser take
-/// new bytes ahead of the bytes it is still holding.
+/// Upstream characterization, not a test of this crate: it exercises only vte and a
+/// test-local clock-based `Timeout`, to document why expiry must go through `stop_sync`
+/// and never through `pending_timeout` (a lapsed clock makes the parser take new bytes
+/// ahead of the bytes it is still holding).
 #[test]
-fn a_clock_based_timeout_reorders_bytes() {
+fn upstream_characterization_a_clock_based_timeout_reorders_bytes() {
     let mut term: Term<Listener> = Term::new(
         Config::default(),
         &Size { rows: 3, cols: 20 },
@@ -182,4 +184,24 @@ fn counters_without_any_sync() {
     c.feed(b"");
     assert_eq!((c.fed(), c.applied()), (5, 5));
     assert_eq!(c.switches(), Switches::default());
+}
+
+#[test]
+fn a_bsu_after_an_esu_in_the_same_chunk_stays_held_and_applied_sits_before_it() {
+    let mut c = fresh();
+    // The first BSU is consumed; XY, the ESU and Z are one update; the second BSU opens another.
+    let chunk = [BSU, "XY", ESU, "Z", BSU, "W"].concat();
+    c.feed(chunk.as_bytes());
+    assert_eq!(
+        screen(c.term())[0],
+        "XYZ",
+        "the closed update is applied, W is held"
+    );
+    let held = (BSU.len() + "W".len()) as u64;
+    assert_eq!(c.fed() - c.applied(), held, "the new BSU is held with W");
+    assert_eq!(c.applied(), c.fed() - held);
+    assert!(c.sync_deadline().is_some(), "a new update is open");
+    c.feed(ESU.as_bytes());
+    assert_eq!(screen(c.term())[0], "XYZW");
+    assert_eq!(c.applied(), c.fed());
 }
