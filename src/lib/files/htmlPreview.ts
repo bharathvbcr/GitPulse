@@ -52,10 +52,14 @@ export const HTML_MODE_TTL_MS = 30_000;
 /**
  * Defense-in-depth CSP injected inside the sandboxed `srcdoc` document.
  * Scripts, plugins, frames, form submissions, and arbitrary network fetches
- * are blocked; inline/inlined styles and local/HTTPS images remain permitted.
+ * are blocked; inline/inlined styles and local (data:/blob:) images remain
+ * permitted. Remote images are deliberately NOT allowed: a repository HTML file
+ * must not phone home (tracking pixel, IP leak) just by being previewed. img-src
+ * also governs srcset, <picture>, CSS url(), poster and SVG <image>, so dropping
+ * https: here blocks every remote fetch class without rewriting markup.
  */
 export const HTML_PREVIEW_SANDBOX_CSP =
-  "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob: https:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';";
+  "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-src 'none'; object-src 'none';";
 
 /** Container width threshold for side-by-side vs stacked Split mode. */
 export const HTML_SPLIT_HORIZONTAL_MIN_WIDTH = 620;
