@@ -1109,6 +1109,25 @@ fn is_shell_program(program: Option<&str>) -> bool {
     )
 }
 
+/// The argv that hands `text` to `launcher`'s CLI as its opening prompt.
+///
+/// The one owner of how a prompt is passed, because the text is data from an
+/// MCP caller and a bare argv element is parsed as an option when it starts
+/// with `-` (`--add-dir=/x`, `-c key=value`). Claude Code and Grok (clap)
+/// take `--` before the prompt; Antigravity takes it as the value of
+/// `--prompt-interactive`. For a CLI we have not confirmed ends options at
+/// `--` the prompt cannot be protected, so an option-shaped one is refused.
+pub(crate) fn prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, String> {
+    match launcher {
+        "claude" | "grok" => Ok(vec!["--".to_owned(), text.to_owned()]),
+        "agy" => Ok(vec!["--prompt-interactive".to_owned(), text.to_owned()]),
+        _ if text.trim_start().starts_with('-') => Err(format!(
+            "{launcher} prompt must not start with '-': it would be read as a command-line option"
+        )),
+        _ => Ok(vec![text.to_owned()]),
+    }
+}
+
 /// Refuses raw session/resume flags in caller-supplied `args` (`--resume`,
 /// `-r`, `--session-id`, `--continue`, `-c`, `--conversation`, `--fork`,
 /// `--fork-session`, or `flag=value` variants) before any `--` prompt

@@ -34,7 +34,7 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   it("asks whether the box exists before it measures, in the one function that fits", () => {
     const body = source.slice(source.indexOf("function refitIfResized"), source.indexOf("function launcherConfig"));
     expect(body).toContain("hasRenderedBox(container)");
-    expect(body.indexOf("hasRenderedBox(container)")).toBeLessThan(body.indexOf("proposeDimensions()"));
+    expect(body.indexOf("hasRenderedBox(container)")).toBeLessThan(body.indexOf("proposeGrid(term)"));
     expect(body).toMatch(/shouldRefit\([^)]*,\s*rendered\)/);
   });
 
@@ -62,7 +62,7 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   });
 
   it("has exactly one place that resizes the emulator", () => {
-    expect(source.match(/fitAddon\.fit\(\)/g)?.length).toBe(1);
+    expect(source).not.toMatch(/fitAddon/);
     expect(source.match(/\bterm\.resize\(/g)?.length).toBe(1);
   });
 
@@ -73,7 +73,7 @@ describe("TerminalSession fit: a terminal nobody can see is never resized", () =
   });
 
   it("fits a terminal that is being shown after the layout that shows it, once", () => {
-    const body = source.slice(source.indexOf("export function reveal()"), source.indexOf("export async function openFind"));
+    const body = source.slice(source.indexOf("export function reveal("), source.indexOf("export async function openFind"));
     expect(body).toContain("fits.settle(");
     expect(body).not.toContain("refitIfResized()");
   });
@@ -140,12 +140,12 @@ describe("TerminalSession theme", () => {
 });
 
 describe("TerminalSession fit: one show is one resize", () => {
-  const revealBody = () => source.slice(source.indexOf("export function reveal()"), source.indexOf("export async function openFind"));
+  const revealBody = () => source.slice(source.indexOf("export function reveal("), source.indexOf("export async function openFind"));
 
   it("decides the renderer before it measures, so a show after the GPU hold sends one resize", () => {
     const body = revealBody();
     expect(body).toContain("gpu.sync(");
-    expect(body.indexOf("gpu.sync(")).toBeLessThan(body.indexOf('fitNow("reveal")'));
+    expect(body.indexOf("gpu.sync(")).toBeLessThan(body.indexOf('fitNow(cause)'));
   });
 
   it("does not fit inside the swap reveal causes; reveal fits once, after it", () => {

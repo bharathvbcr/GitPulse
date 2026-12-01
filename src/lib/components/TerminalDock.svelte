@@ -17,6 +17,7 @@
     TERMINAL_DOCK_RESIZE_STEP,
     clampTerminalDockHeight,
     fitTerminalDockHeight,
+    renderedTerminalDockCssHeight,
   } from "../terminal/dockMetrics";
   import { nextHostedTerminals } from "../terminal/repoHosts";
   import { awaitedTabIds, taskTerminalRequests } from "../terminal/taskLaunches";
@@ -332,6 +333,12 @@
         : fitTerminalDockHeight($interfaceStore.terminalDockHeight, containerHeight),
   );
 
+  // What the box is given: the same height as CSS, resolved against the column in
+  // the layout pass, so a window resize moves its height with its width (one fit).
+  let cssHeight = $derived(
+    renderedTerminalDockCssHeight(expanded, dragHeight, $interfaceStore.terminalDockHeight),
+  );
+
   /*
    * A double-click on the page above the dock, or on the page tab bar, hides
    * the dock, so the page is one gesture away in either mode; the shell keeps
@@ -420,7 +427,7 @@
     class:h-full={!overlay && $interfaceStore.terminalDockPosition === 'right'}
     class:gp-pane={!overlay && $interfaceStore.terminalDockPosition === 'right'}
     class:hidden={!open && !leaving}
-    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${height}px`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
+    style="{!overlay && $interfaceStore.terminalDockPosition === 'right' ? `width: ${expanded ? '100%' : 'clamp(300px, 38vw, 720px)'}` : `height: ${cssHeight}`}; --gp-dock-exit-ms: {exitMs}ms;{overlay ? ` z-index: ${LAYERS.STICKY};` : ''}"
     data-waylode-moddable="true"
     data-waylode-region="terminal-dock"
     data-terminal-dock

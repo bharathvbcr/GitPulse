@@ -8,6 +8,13 @@ import {
   SPLIT_PANE_HEADER_PX,
   type FitMetrics,
   type Grid,
+  type SplitSeqSeen,
+  noteSplitSeq,
+  splitSeqReport,
+  pruneSplitSeq,
+  SplitSeqBook,
+  MAX_SPLIT_SEQ_ABOVE,
+  MAX_SPLIT_SEQ_PARENTS,
 } from "./splitChildGrid";
 import {
   computeSplitLayout,
@@ -220,12 +227,12 @@ describe("createCellSizeWatch", () => {
 
 describe("readFitMetrics", () => {
   /** Plain objects standing in for the DOM: the reads are `getComputedStyle` on the host and the terminal element. */
-  const source = (overrides: Record<string, unknown> = {}) => {
+  const source = (overrides: Record<string, unknown> = {}, ratio?: number) => {
     const hostStyle = { width: "600.5px", height: "300px" };
     const elementStyle = { paddingLeft: "3px", paddingRight: "3px", paddingTop: "2px", paddingBottom: "2px" };
     const element: { parentElement?: unknown } = {};
     const host = {
-      ownerDocument: { defaultView: { getComputedStyle: (el: unknown) => (el === element ? elementStyle : hostStyle) } },
+      ownerDocument: { defaultView: { devicePixelRatio: ratio, getComputedStyle: (el: unknown) => (el === element ? elementStyle : hostStyle) } },
     };
     element.parentElement = host;
     return {
@@ -258,7 +265,144 @@ describe("readFitMetrics", () => {
     expect(readFitMetrics(source({ options: { scrollbar: { width: 10 } } }))?.insetWidth).toBe(16);
   });
 
+  /** The dimensions xterm's two renderers hold for one pinned 19 x 33 device-pixel cell at pixel ratio 2 and 61 x 13 cells. */
+  const renderedAt2 = (renderer: "webgl" | "dom") => {
+    const [cols, rows] = [61, 13];
+    const deviceWidth = renderer === "dom" ? 19.001 : 19;
+    const cssWidth = renderer === "dom" ? Math.round((deviceWidth * cols) / 2) / cols : 19 / 2;
+    const cssHeight = renderer === "dom" ? Math.round((33 * rows) / 2) / rows : 33 / 2;
+    return {
+      device: { cell: { width: deviceWidth, height: 33 }, canvas: { width: deviceWidth * cols, height: 33 * rows } },
+      css: { cell: { width: cssWidth, height: cssHeight }, canvas: { width: cssWidth * cols, height: cssHeight * rows } },
+    };
+  };
+
+  it("cuts the box by the device cell, so both renderers read the same cell at an odd device width", () => {
+    const gl = readFitMetrics(source({ dimensions: renderedAt2("webgl") }, 2));
+    const dom = readFitMetrics(source({ dimensions: renderedAt2("dom") }, 2));
+    expect(gl?.cellWidth).toBe(9.5);
+    expect(dom?.cellWidth).toBe(9.5);
+    expect(dom?.cellHeight).toBe(gl?.cellHeight);
+  });
+
+  it("answers null while the dimensions are from another pixel ratio than the window's", () => {
+    expect(readFitMetrics(source({ dimensions: renderedAt2("webgl") }, 1))).toBeNull();
+    expect(readFitMetrics(source({ dimensions: renderedAt2("webgl") }, 2))).not.toBeNull();
+  });
+
   it("answers null until the terminal has a cell size", () => {
     expect(readFitMetrics(source({ dimensions: undefined }))).toBeNull();
+  });
+});
+
+describe("split seq tracking", () => {
+  it("keeps a gap open instead of reporting a high-water mark past it", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    noteSplitSeq(seen, "p", 2);
+    expect(splitSeqReport(seen.get("p"))).toEqual({ seenSeq: 0, seenSeqs: [2] });
+    noteSplitSeq(seen, "p", 1);
+    expect(splitSeqReport(seen.get("p"))).toEqual({ seenSeq: 2, seenSeqs: [] });
+    noteSplitSeq(seen, "p", 1);
+    expect(splitSeqReport(seen.get("p"))).toEqual({ seenSeq: 2, seenSeqs: [] });
+  });
+
+  it("is bounded when a gap never fills", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    for (let seq = 2; seq < 200; seq += 1) noteSplitSeq(seen, "p", seq);
+    const report = splitSeqReport(seen.get("p"));
+    expect(report.seenSeqs.length).toBeLessThanOrEqual(MAX_SPLIT_SEQ_ABOVE);
+    expect(report.seenSeq + report.seenSeqs.length).toBe(199);
+  });
+
+  it("an unknown parent reports nothing seen", () => {
+    expect(splitSeqReport(undefined)).toEqual({ seenSeq: 0, seenSeqs: [] });
+  });
+
+  it("overflow keeps the seqs it retains apart from the gaps between them", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    for (let seq = 2; seq <= 200; seq += 2) noteSplitSeq(seen, "p", seq);
+    const { seenSeq, seenSeqs } = splitSeqReport(seen.get("p"));
+    const covers = (seq: number) => seq <= seenSeq || seenSeqs.includes(seq);
+    expect(seenSeqs.length).toBeLessThanOrEqual(MAX_SPLIT_SEQ_ABOVE);
+    expect(covers(200)).toBe(true);
+    // An odd seq above the floor is a spawn that was never announced: it must stay uncovered.
+    expect(covers(seenSeqs[0] - 1)).toBe(false);
+    expect(covers(199)).toBe(false);
+  });
+
+  it("keeps a parent that has not been live, and prunes it once it has been and left", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    noteSplitSeq(seen, "not-yet-known", 1);
+    noteSplitSeq(seen, "gone", 1);
+    pruneSplitSeq(seen, new Set(["gone"]), everLive);
+    expect([...seen.keys()].sort()).toEqual(["gone", "not-yet-known"]);
+    pruneSplitSeq(seen, new Set(["not-yet-known"]), everLive);
+    expect([...seen.keys()]).toEqual(["not-yet-known"]);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect([...seen.keys()]).toEqual([]);
+  });
+
+  it("is not held open by tabs that never start, and bounds parents that never appear", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    noteSplitSeq(seen, "closed", 1);
+    pruneSplitSeq(seen, new Set(["closed"]), everLive);
+    noteSplitSeq(seen, "never-a-tab", 1);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect([...seen.keys()]).toEqual(["never-a-tab"]);
+    for (let n = 0; n < MAX_SPLIT_SEQ_PARENTS + 20; n += 1) noteSplitSeq(seen, `ghost-${n}`, 1);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(seen.size).toBeLessThanOrEqual(MAX_SPLIT_SEQ_PARENTS);
+  });
+
+  it("keeps the record of started parents to the parents still live, however many come and go", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    for (let n = 0; n < 200; n += 1) {
+      noteSplitSeq(seen, `p-${n}`, 1);
+      pruneSplitSeq(seen, new Set([`p-${n}`]), everLive);
+    }
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(everLive.size).toBe(0);
+    expect(seen.size).toBe(0);
+  });
+
+  it("treats a parent that left and is announced for again as not started, so its entry waits for the next start", () => {
+    const seen = new Map<string, SplitSeqSeen>();
+    const everLive = new Set<string>();
+    noteSplitSeq(seen, "p", 1);
+    pruneSplitSeq(seen, new Set(["p"]), everLive);
+    pruneSplitSeq(seen, new Set(), everLive);
+    noteSplitSeq(seen, "p", 2);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(seen.has("p")).toBe(true);
+    pruneSplitSeq(seen, new Set(["p"]), everLive);
+    pruneSplitSeq(seen, new Set(), everLive);
+    expect(seen.has("p")).toBe(false);
+  });
+});
+
+describe("SplitSeqBook, the panel's one owner of the seen seqs", () => {
+  it("carries the seqs a mount drained into the first report of a parent that starts after the drain", () => {
+    const book = new SplitSeqBook();
+    // The mount drains two children of "p" and a first report runs before p's attach reaches started: p is not live yet.
+    book.note("p", 1);
+    book.note("p", 3);
+    book.prune(new Set(["other"]));
+    book.prune(new Set(["other"]));
+    // p starts: its first report names what the drain told the view.
+    expect(book.report("p")).toEqual({ seenSeq: 1, seenSeqs: [3] });
+    book.prune(new Set(["p", "other"]));
+    expect(book.report("p")).toEqual({ seenSeq: 1, seenSeqs: [3] });
+  });
+
+  it("forgets a parent once it has been live and left", () => {
+    const book = new SplitSeqBook();
+    book.note("p", 1);
+    book.prune(new Set(["p"]));
+    book.prune(new Set());
+    expect(book.has("p")).toBe(false);
+    expect(book.report("p")).toEqual({ seenSeq: 0, seenSeqs: [] });
   });
 });

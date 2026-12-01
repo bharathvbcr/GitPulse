@@ -3598,3 +3598,94 @@ fn a_registration_never_reads_another_tests_session_binding_as_its_own() {
         refused.first()
     );
 }
+
+/// A read that claims and acknowledges is an action as the reader, so it is held to the same
+/// identity as a send: a caller bound to another session may look at a peer's inbox but not
+/// consume it, and `agent_wait` (which acknowledges by default) quietly peeks for it.
+#[test]
+fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
+    let (_dir, repo) = trusted_git_repo();
+    let victim = "77777777-7777-4777-8777-777777777701";
+    let attacker = "77777777-7777-4777-8777-777777777702";
+    register_inbox_peer(&repo, victim, "ack-victim");
+    register_inbox_peer(&repo, attacker, "ack-attacker");
+    send_to_role(&repo, "ack-victim", "for the victim only");
+    let mb = Mailbox::at_default().expect("mailbox");
+    let pending = |sid: &str| {
+        mb.peek_pending(sid, 16, SystemTime::now())
+            .expect("peek mailbox")
+            .len()
+    };
+    assert_eq!(
+        pending(victim),
+        1,
+        "the message must reach the victim's mailbox"
+    );
+
+    {
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_SESSION_ID", attacker)
+            .set("GITPULSE_SESSION_ID", attacker)
+            .remove("WAYLODE_TERMINAL_SESSION")
+            .remove("GITPULSE_TERMINAL_SESSION");
+
+        // `agent_wait` acknowledges by default: for someone else it must peek.
+        let waited = handle_tool_call(
+            "waylode_agent_wait",
+            &json!({ "repo_path": repo, "for_peer": "ack-victim", "timeout_ms": 0 }),
+        )
+        .expect("a peek of another peer is allowed");
+        assert_eq!(waited["acked"], false, "{waited}");
+        assert_eq!(waited["acked_count"], 0, "{waited}");
+        assert_eq!(waited["messages"].as_array().unwrap().len(), 1, "{waited}");
+
+        // Asking to acknowledge for someone else is refused outright, however the reader is named.
+        for args in [
+            json!({ "for_peer": "ack-victim", "ack": true }),
+            json!({ "for_peer": victim, "ack": true }),
+            json!({ "for_peer": "somebody", "provider_session_id": victim, "ack": true }),
+        ] {
+            let mut args = args;
+            args["repo_path"] = json!(repo);
+            for tool in ["waylode_agent_wait", "waylode_agent_inbox"] {
+                let mut args = args.clone();
+                if tool == "waylode_agent_wait" {
+                    args["timeout_ms"] = json!(0);
+                }
+                let refused = handle_tool_call(tool, &args);
+                assert!(
+                    refused
+                        .as_ref()
+                        .is_err_and(|e| e.contains("reader_spoof_refused")),
+                    "{tool} {args}: {refused:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        pending(victim),
+        1,
+        "nothing the attacker did may consume the message"
+    );
+
+    // The owner still consumes its own inbox, with the default acknowledgement.
+    let serial = crate::test_support::env::env_serial();
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set("WAYLODE_SESSION_ID", victim)
+        .set("GITPULSE_SESSION_ID", victim)
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
+    let owned = handle_tool_call(
+        "waylode_agent_wait",
+        &json!({ "repo_path": repo, "for_peer": "ack-victim", "timeout_ms": 0 }),
+    )
+    .expect("the owner waits on its own inbox");
+    assert_eq!(owned["acked"], true, "{owned}");
+    assert_eq!(owned["acked_count"], 1, "{owned}");
+    assert_eq!(
+        pending(victim),
+        0,
+        "the owner's acknowledgement must claim the message"
+    );
+}

@@ -108,18 +108,78 @@ const LAUNCHER_EXTENSIONS: &[&str] = &[
     "run",
 ];
 
+/// More Windows shell handlers that run or load what they open: control-panel
+/// applets, Microsoft Management Console snap-ins, compiled help, ClickOnce and
+/// `.appref-ms` shortcuts, Windows Script Host files, PowerShell data and
+/// console files, and setup information files.
+#[rustfmt::skip]
+const WINDOWS_LAUNCHER_EXTENSIONS: &[&str] = &[
+    "cpl", "msc", "chm", "pif", "scf", "wsh", "wsc", "application", "appref-ms",
+    "settingcontent-ms", "library-ms", "xbap", "gadget", "inf", "ins", "isp", "mde", "msh",
+    "msh1", "msh2", "mshxml", "msh1xml", "msh2xml", "ps1xml", "ps2", "ps2xml", "psc1", "psc2",
+    "shb", "shs", "vbscript",
+];
+
+/// Extensions Windows opens in a viewer or editor. Interpreted languages that
+/// Windows runs through a registered host (`py`, `pyw`, `rb`, `pl`, `php`,
+/// `js`) and anything browser-scripted (`html`, `svg`) are left off on purpose.
+const WINDOWS_VIEWER_EXTENSIONS: &[&str] = &[
+    "txt", "md", "markdown", "rst", "log", "json", "jsonc", "yaml", "yml", "toml", "csv", "tsv",
+    "xml", "diff", "patch", "sql", "lock", "rs", "go", "c", "h", "cc", "cpp", "hpp", "cs", "java",
+    "kt", "swift", "ts", "tsx", "jsx", "svelte", "vue", "css", "scss", "png", "jpg", "jpeg", "gif",
+    "webp", "bmp", "ico", "tif", "tiff", "avif", "pdf",
+];
+
+/// The name-based half of [`execution_risk`], with the platform passed in so
+/// the Windows rule is unit-tested on every host.
+fn launcher_risk(file_name: &str, is_dir: bool, windows: bool) -> Option<String> {
+    // Win32 drops trailing dots and spaces when it opens a path, so
+    // "setup.js." runs as setup.js while Path::extension sees no extension.
+    let name = if windows {
+        file_name.trim_end_matches(['.', ' '])
+    } else {
+        file_name
+    };
+    let extension = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase());
+    if let Some(extension) = extension
+        .as_deref()
+        .filter(|e| LAUNCHER_EXTENSIONS.contains(e) || WINDOWS_LAUNCHER_EXTENSIONS.contains(e))
+    {
+        return Some(format!(
+            "a .{extension} file or bundle that the OS can launch"
+        ));
+    }
+    if windows && !is_dir {
+        // The deny-list above can never be complete on Windows, where any
+        // registered script host (.js, .wsh, .cpl, ...) runs on open and there
+        // is no execute bit to fall back on. So only extensions known to open
+        // in a viewer or editor skip the prompt.
+        let viewer = extension
+            .as_deref()
+            .is_some_and(|e| WINDOWS_VIEWER_EXTENSIONS.contains(&e));
+        if !viewer {
+            return Some(match extension {
+                Some(extension) => format!("a .{extension} file that Windows may run"),
+                None => "a file Windows may run".to_string(),
+            });
+        }
+    }
+    None
+}
+
 /// Why opening `target` would execute it rather than show it, if it would.
 ///
 /// A file with any execute bit counts whatever its name: git preserves the
 /// bit, so a repository can ship an executable called `README`.
 fn execution_risk(target: &Path) -> Option<String> {
-    let extension = target
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase());
-    if let Some(extension) = extension.filter(|e| LAUNCHER_EXTENSIONS.contains(&e.as_str())) {
-        return Some(format!(
-            "a .{extension} file or bundle that the OS can launch"
-        ));
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(risk) = launcher_risk(&name, target.is_dir(), cfg!(windows)) {
+        return Some(risk);
     }
     #[cfg(unix)]
     {
@@ -424,6 +484,67 @@ mod tests {
 
     /// Launchers and executables need a native Yes; a No refuses; plain
     /// documents open without a prompt.
+    #[test]
+    fn windows_confirms_launchers_the_deny_list_misses_and_anything_unknown() {
+        for risky in [
+            "setup.js",
+            "setup.JS",
+            "a.cpl",
+            "a.msc",
+            "a.chm",
+            "a.wsh",
+            "a.scf",
+            "a.application",
+            "a.appref-ms",
+            "a.settingcontent-ms",
+            "a.library-ms",
+            "a.xbap",
+            "a.inf",
+            "a.shs",
+            "a.ps1xml",
+            "a.psc1",
+            "a.py",
+            "a.html",
+            "a.unknownext",
+            "README",
+            "setup.js.",
+            "setup.js ",
+            "setup.js. .",
+        ] {
+            assert!(
+                launcher_risk(risky, false, true).is_some(),
+                "{risky} must be confirmed on Windows"
+            );
+        }
+        for viewed in [
+            "notes.txt",
+            "README.md",
+            "src/main.rs",
+            "a.PNG",
+            "doc.pdf",
+            "c.json",
+        ] {
+            let name = viewed.rsplit('/').next().expect("name");
+            assert!(
+                launcher_risk(name, false, true).is_none(),
+                "{viewed} opens in a viewer"
+            );
+        }
+        assert!(
+            launcher_risk("folder.js", true, true).is_none(),
+            "a directory"
+        );
+    }
+
+    #[test]
+    fn other_platforms_keep_the_deny_list_only() {
+        assert!(launcher_risk("setup.js", false, false).is_none());
+        assert!(launcher_risk("README", false, false).is_none());
+        for risky in ["a.cpl", "a.wsh", "run.command", "a.inf"] {
+            assert!(launcher_risk(risky, false, false).is_some(), "{risky}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn open_confirms_launchers_and_executables_but_not_documents() {

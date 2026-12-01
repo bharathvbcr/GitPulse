@@ -422,6 +422,11 @@ flowchart TD
 - Built-in local AI completions (commit messages, explanations and branch names)
   and local model probes restrict their transport to loopback addresses
   (`127.0.0.1`, `localhost`, `[::1]`); remote base URLs are rejected on that path.
+- Loopback keeps the prompt on the machine; it does not keep it within the
+  user. When the model server is not running, any other local account can bind
+  its port and receive the commit diff or prompt Waylode sends. This is an
+  accepted trade-off on a single-user Mac; on a shared host, keep the server
+  running or use the Manvi route.
 - Manvi's own config (`manvi use --json`) owns the local/cloud switch. In both modes
   the same features go through Manvi's `work.assist.complete`; that route never
   sweeps, probes or falls back to loopback after a failed call. In cloud mode the
@@ -468,9 +473,9 @@ flowchart TD
   - `Contained`: provider-first containment — delegates to each provider's native controls without outer OS double-sandboxing where supported, and wraps sandbox-less launchers (`grok` and raw shells) in `/usr/bin/sandbox-exec` (macOS SBPL) or `/usr/bin/bwrap` (Linux), failing closed if unavailable:
     - **Claude Code:** injects lane-scoped `--settings` JSON combining `permissions.deny` rules (`Read(//...)` / `Edit(//...)` / `WebFetch` for protected credential and `.git` admin paths), `permissions.disableBypassPermissionsMode: "disable"`, and Claude Code's built-in Bash sandbox (`sandbox.filesystem.denyRead`/`denyWrite`, `network.allowedDomains`) while leaving outer `claude` able to read macOS Keychain OAuth tokens.
     - **Codex & Antigravity (`agy`):** pass native `--sandbox` flags. Codex enforces its CLI sandbox (`workspace-write`/`read-only`); Antigravity's `--sandbox` enforces terminal command restrictions only (not filesystem/network isolation), and Waylode reports only what each CLI actually enforces rather than claiming full `deny_read` or egress allowlisting for Codex or Agy.
-    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes.
+    - **Grok & raw shells:** wrapped via Waylode OS sandbox (`sandbox-exec`/`bwrap`), denying reads to protected credential paths (`~/.ssh`, `~/.aws`, Waylode config), denying writes to `.git/hooks`, `.git/config`, and `<git-common-dir>` admin paths, and blocking Unix domain sockets (`SSH_AUTH_SOCK`, `DOCKER_HOST`) in both `Allowlist` and `DenyAll` modes. On macOS the profile also denies `mach-lookup` of `com.apple.SecurityServer` in every egress mode, so a wrapped lane cannot query any keychain: an item whose access list trusts `/usr/bin/security` would otherwise be readable by running that tool. Keychain-backed credential helpers (git's `osxkeychain`) therefore do not work inside these lanes.
   - `Container`: runs lanes inside ephemeral OCI containers or Apple microVMs against an Option A 1-commit isolated shallow clone (never RW-mounting host `<git-common-dir>`), with hardened `.devcontainer.json` auditing, cgroup/microVM resource limits, orphan lane reconciliation (`waylode.managed=true` + `boot_id`), and a host loopback HTTP/`CONNECT` egress proxy. Note two explicit v1 limits: on default OCI bridge networks, proxy env vars (`HTTP_PROXY`/`ALL_PROXY`) are advisory only (`curl --noproxy '*'` bypasses them unless `--network=none` / `DenyAll` is selected, so effective egress under default-bridge `Allowlist` degrades to `Open` with `degraded_reason`); and host proxy credential injection covers `http://` (and local reverse-proxy) origins only—HTTPS `CONNECT` tunnels pass through end-to-end encrypted without MITM header injection. Provider CLIs in `Container` posture require an admitted `.devcontainer/devcontainer.json` image containing that CLI.
-  - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active, and Mavi conversations (`src-tauri/src/mavi/`) use a separate stream-json adapter not confined by terminal isolation posture. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
+  - Orchestration child spawns (`WAYLODE_SESSION_TOKEN` `Spawn`/`Exec`) carry their session `isolation_posture` and enforce monotonic containment (`can_spawn_child`) plus `can_execute_host_mutation` for unsandboxed child execution. A caller that presents no session token has no sandbox of its own to report and is held to the effective configured posture, never assumed `Native`. An agent prompt is data: it reaches a launcher only through `terminal_command::prompt_args`, behind `--` for Claude Code and Grok, as the value of `--prompt-interactive` for Antigravity, and refused when it starts with `-` for a CLI not confirmed to end options at `--` (Codex, Manvi). Managed Manvi runs (`workbench/managed_run.rs`) refuse fail-closed when `Contained` or `Container` posture is active, and Mavi conversations (`src-tauri/src/mavi/`) use a separate stream-json adapter not confined by terminal isolation posture. If a verified signed `EnterprisePostureFloor` bundle from an admin-owned system path is active, weaker local selections are clamped fail-closed; local users require zero sign-in or entitlement to choose any posture.
 - Model-assisted remediation actions (`cmd_manvi_run_action`) are restricted to a strict command allowlist and require explicit user confirmation.
 - On Unix (`#[cfg(unix)]`), the PTYs live in a separate process, `waylode-ptyd` (legacy alias `gitpulse-ptyd`), reached over a
   unix socket that only the same user can connect to (`0700` directory, `0600` socket, peer uid
@@ -600,6 +605,14 @@ flowchart TD
   Waylode-launched Claude session, bounded by the waiter caps and the
   timeout. Expired entries are removed by the deposit and claim paths
   themselves, not by a daemon.
+- Reading another agent's inbox over MCP is a peek. `waylode_agent_inbox` and
+  `waylode_agent_wait` with `ack` claim mailbox entries and acknowledge bus
+  rows *as the named reader*, so they are held to the caller-identity evidence
+  a send is (`refuse_spoofed_sender`, plus the caller's session id against the
+  reader's). A caller bound to another session or process gets a peek from
+  `waylode_agent_wait` (whose default is to acknowledge) and a
+  `reader_spoof_refused` error from an explicit `ack: true`. A caller with no
+  identity evidence at all (the CLI, the desktop app) is treated as for a send.
 
 ### Local Dependency Scans Read, They Do Not Build
 - Health's local dependency scan runs whichever audit CLIs are already on
@@ -734,7 +747,7 @@ flowchart TD
 ### Stacked Worktree Leases, Agent Bus & Build Cache Boundaries
 - **Cross-repository lease & legacy pointer validation**: Canonical `StackedStore` leases (`stack_lease.json` referencing a sealed `0444` `base.sqlite` snapshot and lazy `delta.sqlite`) are accepted only when `resolve_git_common_dir` and `same_registered_repo` prove the linked worktree and `source_repo_root` share the exact canonical Git common directory and contain no `..` traversal components (`codeintel/worktree_overlay.rs`, `codeintel/mod.rs`). Retired `base_store_ref.json` pointers are actively refused fail-closed by `refuse_legacy_base_store_ref` without auto-upgrading, and crafted leases targeting unrelated repositories or arbitrary SQLite databases fail closed.
 - **Managed lane directory reservation**: `.gitpulse/worktrees/` is reserved for Waylode-managed task-attempt lanes; manual UI, CLI, and MCP worktree creation inside that directory is refused (`refuse_gitpulse_lane_target`).
-- **Bounded, lock-serialized agent coordination bus**: `<git-common-dir>/gitpulse/lanes/` serializes reads and writes under `flock(2)` on `.bus.lock`, rejects absolute paths, `..` traversal segments, and NUL bytes (`sanitize_claim_paths`), and enforces hard caps on active lanes (64), claimed paths/symbols per lane (128), retained messages (256), message body bytes (16 KiB), and `waylode_worktree_radar` wire size (64 KiB, reporting `truncated: true` when cut).
+- **Bounded, lock-serialized agent coordination bus**: `<git-common-dir>/gitpulse/lanes/` serializes reads and writes under `flock(2)` on `.bus.lock`, rejects absolute and drive-qualified paths, `..` traversal segments, and NUL bytes (`sanitize_claim_paths`), and enforces hard caps on active lanes (64), claimed paths/symbols per lane (128), retained messages (256), message body bytes (16 KiB), and `waylode_worktree_radar` wire size (64 KiB, reporting `truncated: true` when cut).
 - **MCP write & Git mutation gates**: Read tools (`readOnlyHint: true`, including `waylode_worktree_inbox` and `waylode_worktree_radar`) never mutate Git or task state. Mutating `waylode_worktree_*` tools (and legacy `gitpulse_worktree_*` aliases) require explicit repository trust (`repository_trust::require`), canonical path containment within the repository's worktree family, and Manvi policy-harness checks (`harness::guard_command`) on Git mutations.
 - **Sound `waylode-rustc` artifact reuse**: `waylode-rustc` bounds `@<rspfile>` expansion (8 MiB, depth 4), never caches `-C incremental` or `build_script_build` invocations, re-verifies every `.d` file dependency and `# env-dep:` variable on Stage 2 hits, and strips comments and string literals before applying the compile-time `include*!(concat!(env!("OUT_DIR"), ...))` exemption so runtime `OUT_DIR` paths cannot leak across worktrees.
 
@@ -777,14 +790,64 @@ flowchart TD
 - Release checks only notify with a link to GitHub releases. Optional-tool setup
   is a separate, explicitly requested install/update workflow.
 
+### Stored Keys, Archives, Opened Files and Temporary Directories
+- **Claude API key.** The key is a login-Keychain item written and read
+  through `/usr/bin/security` (`src-tauri/src/harness/claude_key.rs`), so its
+  access list trusts that tool: any process of the same user that can run it
+  can read the key without a prompt. Seatbelt-wrapped Contained lanes (grok
+  and raw shells on macOS) cannot, because their profile denies the Keychain
+  daemon (see *Terminal & Process Isolation*). Lanes contained by their own
+  provider sandbox, `Native` lanes, and other same-user processes still can.
+  `manvi serve` also receives the key as `ANTHROPIC_API_KEY` in its
+  environment, which other processes of the same user can read while it runs.
+  An app-owned item is the planned fix; it waits on how the separately signed
+  headless binaries that start the Manvi sidecar (`waylode-mcp`,
+  `waylode-hook`) would read it without a Keychain prompt.
+- **Mod archives.** `.wmod` entry names and a mod's `css_file` go through
+  `is_safe_relative_path`, which refuses `:` (drive prefixes such as `C:/x` and
+  `C:x`, for which Windows `Path::join` discards the base, and alternate data
+  streams), backslashes, NUL, empty, `.` and `..` segments, and any
+  non-`Normal` path component. The extractor also checks that each joined
+  target stays under the staging directory before it writes.
+- **Prebuilt tool archives.** Locating the binary in an unpacked release never
+  follows a link, and a symlinked binary is refused.
+- **Opening a repository file with the OS.** `cmd_open_worktree_path` asks
+  first for a file the OS would run rather than show. On Windows that is any
+  extension not on a short viewer allow-list (text, source, images, PDF), with
+  trailing dots and spaces trimmed as Windows does, because a deny-list there
+  misses script hosts such as `.js`, `.cpl`, `.msc` and `.chm`.
+- **Clone URLs.** `validate_clone_url` and inert admission share one
+  classifier, `repository_trust::url_shape`: only schemes Git speaks itself,
+  scp-like `host:path` and local paths are accepted, so neither a
+  `<scheme>::` pseudo-transport nor an unknown `scheme://` (which runs
+  `git-remote-<scheme>`) is cloned. Merge-and-teardown validates the lane's
+  branch name as it does the target's.
+- **Temporary directories.** State kept under the system temporary directory
+  (Firebase CLI debug logs, hook notice markers) lives in a directory named
+  for the uid, created `0700`, and refused if it is a symlink, owned by another
+  user or open to group or other. If the Firebase log root is refused, the CLI
+  runs without `FIREBASE_DEBUG_PATH` and the refusal is logged.
+- **Forwarded frontend logs** are redacted before they are length-bounded, so
+  a token cannot be split across the truncation marker into halves no
+  detector matches.
+- **Relay handshake (not yet wired into a running daemon).** A msg1 digest
+  enters the replay guard only after the Noise read authenticates it, so junk
+  frames cannot evict genuine entries; a frame whose `stream_id` carries no
+  parseable host epoch is refused; org policy bundles are verified with strict
+  Ed25519.
+
 ### Webview Content Security Policy (CSP)
 The webview operates under a strict CSP configured in `src-tauri/tauri.conf.json`:
 - `default-src 'self'`
 - `connect-src 'self' ipc: http://ipc.localhost`
 - `img-src 'self' data: blob: https:` — pictures, and only pictures, may load
-  from any https origin, so a README's badges show. Fetching one reveals the
-  viewer's IP address and the time to that host, the same as opening the
-  README on a forge; rendered `<img>` elements carry `referrerpolicy="no-referrer"`,
+  from an https origin, but none loads unasked. Rendered Markdown withholds
+  every remote picture (`data-withheld-src`) until the reader clicks it, and
+  the HTML file preview injects its own `img-src data: blob:` policy, so a
+  repository file cannot act as a tracking pixel. The automatic exceptions are
+  GitHub avatars from `avatars.githubusercontent.com`, only when that setting
+  is on. A fetched picture reveals the viewer's IP address and the time to that
+  host; rendered `<img>` elements carry `referrerpolicy="no-referrer"`,
   and plain-http pictures are not fetched. No directive other than `img-src`
   admits an `https:` source or a wildcard (`scripts/dev-port.test.ts` holds the
   CSP to exactly this).
@@ -901,6 +964,17 @@ The September 2026 GTK migration replaced the old `glib 0.18.5` dependency
 with `glib 0.22.9`; the previous unresolved RUSTSEC-2024-0429 note no longer
 matches the lockfile. The maintained GTK consumer patches and their validation
 are documented in [Dependency Health](DEPENDENCY_HEALTH.md).
+
+On 2026-11-30, `cargo deny check advisories` for `src-tauri` passes with one
+new reasoned exception, RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend):
+release builds use the stable toolchain and set no AVX-512 cfg or target
+feature, so that backend is not compiled, and the 4.1.3 copy under `snow` uses
+only x-only X25519, which the advisory exempts (see `src-tauri/deny.toml`).
+`cookie` moved to 0.18.3 and its exception was removed. In `apps/mobile`,
+`overrides` pin `zod` to `^4.6.7` and `minimatch@^10` dependents to `11.0.9`;
+`decode-uri-component` (GHSA-qr28-fpjm-wq7f) remains, because its only patched
+release is ESM-only and breaks the `require` in `query-string@7` that
+`expo-router` bundles.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no

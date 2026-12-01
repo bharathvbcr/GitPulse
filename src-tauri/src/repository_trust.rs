@@ -68,6 +68,7 @@ use crate::ledger::ids::fnv1a64;
 pub mod always_ask;
 pub mod folder;
 mod inert;
+pub(crate) use inert::{url_shape, UrlShape};
 
 #[cfg(all(test, unix))]
 mod admission_tests;

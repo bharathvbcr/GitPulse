@@ -14,6 +14,19 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       import "../src/app.css";
 
       const params = new URLSearchParams(location.search);
+      // `?only=winzoom` hosts the whole page in a frame whose size the page can change: a frame's
+      // viewport is a real window size (innerWidth, innerHeight and a native `resize` event), which
+      // the page cannot give itself. This top page only holds the frame; the framed copy of the
+      // page (`frame=1`) runs the check and posts the verdict.
+      if (params.get("only") === "winzoom" && !params.has("frame")) {
+        document.body.replaceChildren();
+        const frameEl = document.createElement("iframe");
+        frameEl.id = "winzoom-frame";
+        frameEl.style.cssText = "border:0;position:absolute;left:0;top:0;width:900px;height:600px";
+        frameEl.src = `${location.pathname}?${params}&frame=1`;
+        document.body.append(frameEl);
+        await new Promise(() => {});
+      }
       const sessions = new Map();
       /** Every `cmd_terminal_ack` the view sent, so a painted chunk that never released its credit fails a check. */
       const acks = [];
@@ -136,7 +149,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        * openable URL with a query, a repository file with line and column, a
        * refused scheme, and a path that climbs out of the repository. */
       const LINK_LINE = "Links: https://example.com/a?b=1 src/lib/terminal/links.ts:240:5 file:///etc/passwd ../../etc/passwd:1";
-      mockIPC((cmd, args) => {
+      /** Sessions whose `cmd_terminal_attach` waits for the promise held here: the attach has not reached `started` yet. */
+      const attachHolds = new Map();
+      const ipcHandler = (cmd, args) => {
+        if (cmd === "cmd_terminal_attach" && attachHolds.has(args.sessionId)) {
+          const gate = attachHolds.get(args.sessionId);
+          attachHolds.delete(args.sessionId);
+          return gate.then(() => ipcHandler(cmd, args));
+        }
         switch (cmd) {
           case "cmd_resolve_repo": return { path: args.repoPath, name: args.repoPath.split("/").pop(), is_bare: false };
           case "plugin:opener|open_url": if (openerFails) throw new Error("the opener refused"); opened.push(args.url ?? args.path); return null;
@@ -215,10 +235,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           {
             const refused = splitHintRefusals.get(args.sessionId) ?? 0;
             const known = sessions.has(args.sessionId) && refused === 0;
-            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, seenSeq: args.seenSeq ?? null, known, t: performance.now() });
+            splitHintCalls.push({ id: args.sessionId, grids: args.grids ?? null, seenSeq: args.seenSeq ?? null, seenSeqs: args.seenSeqs ?? null, known, t: performance.now() });
             if (refused > 0) { splitHintRefusals.set(args.sessionId, refused - 1); return false; }
             const list = Array.isArray(args.grids) ? args.grids : args.grid ? [args.grid] : [];
-            splitUnseen.set(args.sessionId, (splitUnseen.get(args.sessionId) ?? []).filter((seq) => seq > (args.seenSeq ?? 0)));
+            splitUnseen.set(args.sessionId, (splitUnseen.get(args.sessionId) ?? []).filter((seq) => seq > (args.seenSeq ?? 0) && !(args.seenSeqs ?? []).includes(seq)));
             if (list.length) splitHintLists.set(args.sessionId, list.slice(0, 4).map((g) => ({ ...g }))); else splitHintLists.delete(args.sessionId);
             const next = nextSplitHint(args.sessionId);
             if (next) splitHints.set(args.sessionId, next); else splitHints.delete(args.sessionId);
@@ -330,7 +350,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             return { path: args.filePath, is_binary: false, is_image: false, mime: "text/plain", text: Array.from({ length: 400 }, (_, i) => `line ${i + 1} of the fixture file`).join("\n"), base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "fixture" };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
-      }, { shouldMockEvents: true });
+      };
+      mockIPC(ipcHandler, { shouldMockEvents: true });
 
       const { mount } = await import("svelte");
       const { repoStore } = await import("../src/lib/stores/repoStore");
@@ -965,6 +986,84 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               return rows.every((row) => row === "dom/0");
             });
             const [target] = shown();
+            // -- The renderer is not part of the grid: DOM and WebGL cut a cell differently unless the
+            // advance is pinned, and a grid that followed the cell would tell the PTY (a full repaint)
+            // on every swap.
+            {
+              const mark = resizeLog.length;
+              interfaceStore.setTerminalGpu(false); await wait(400);
+              const offRenderer = target.dataset.renderer;
+              interfaceStore.setTerminalGpu(true); await wait(400);
+              check(`turning the GPU setting off and on again tells no PTY a new size (renderer ${offRenderer} then ${target.dataset.renderer}; saw ${JSON.stringify(resizeLog.slice(mark))})`,
+                () => offRenderer === "dom" && target.dataset.renderer === "webgl" && resizeLog.length === mark);
+            }
+            // The same at every font size: a renderer swap (the pin, `data-cell-pin`) tells no PTY a new size. This
+            // block alone does not tell `fitCell` (cutting the box by the device cell) from the DOM renderer's CSS cell:
+            // a swap holds the box fixed. The next block does, in WebKit (ratio 2): it WIDENS a held DOM grid, where
+            // the CSS cell depends on the columns held. Verified: with `fitCell` returning the CSS cell it fails.
+            {
+              const rows = [];
+              for (const size of [13, 14, 15, 16, 12]) {
+                interfaceStore.setTerminalFontSize(size); await wait(700);
+                const mark = resizeLog.length;
+                interfaceStore.setTerminalGpu(false); await wait(400);
+                const off = target.dataset.renderer;
+                interfaceStore.setTerminalGpu(true); await wait(400);
+                rows.push({ size, off, on: target.dataset.renderer, resizes: resizeLog.slice(mark).length });
+              }
+              check(`a renderer swap tells no PTY a new size at fonts 12-16, and the sessions on screen report their cell pin on (saw ${JSON.stringify(rows)})`,
+                () => rows.every((r) => r.off === "dom" && r.on === "webgl" && r.resizes === 0)
+                  && shown().length > 0 && shown().every((el) => el.dataset.cellPin === "on"));
+            }
+            // -- The DOM renderer fits the same grid as WebGL while it HOLDS a grid and the box widens. Its CSS cell is
+            // `round(device cell * cols / dpr) / cols`, so at an odd device cell width it depends on the columns held
+            // (font 16 at ratio 2: a 19 px device cell, 9.5 px; holding 139 columns the CSS cell is 9.5036, and a
+            // 1330 px box then fits 139 where WebGL's 9.5 fits 140). `fitCell` cuts the box by the device cell, so the
+            // two agree. A box is reached 1 px at a time because the box that tells them apart is one pixel wide (a
+            // multiple of 9.5 from an odd held grid). The sweep is a fixed 22 px window that starts 40 px under the
+            // live window width: only its start is derived from the page, so nothing guarantees it crosses the step
+            // that matters (a column count going from odd to even). The check therefore ASSERTS that the WebGL column
+            // list holds such a step, and fails loudly ("cannot discriminate") when it does not, instead of passing
+            // on a sweep that could not have told the two renderers apart. It needs a pixel ratio where the CSS cell
+            // is not the device cell over the ratio: WebKit's (2). At ratio 1 (Chrome) the CSS cell equals the device
+            // cell and nothing here can tell them apart; the check passes there and says so in its message.
+            {
+              const rootEl = document.querySelector(".h-screen");
+              const savedMax = rootEl.style.maxWidth, savedWidth = rootEl.style.width;
+              const gridCols = () => Number((target.getAttribute("data-grid") ?? target.querySelector("[data-grid]")?.getAttribute("data-grid") ?? "0x0").split("x")[0]);
+              interfaceStore.setTerminalFontSize(16); await wait(700);
+              const natural = Math.floor(rootEl.getBoundingClientRect().width);
+              const base = natural - 40;
+              const steps = 22;
+              const sweep = async (renderer) => {
+                const cols = [];
+                for (let i = 0; i < steps; i++) {
+                  rootEl.style.maxWidth = `${base + i}px`; await wait(200);
+                  cols.push(gridCols());
+                }
+                return { renderer: target.dataset.renderer, cols };
+              };
+              rootEl.style.maxWidth = `${base}px`; await wait(500);
+              const gl = await sweep("webgl");
+              interfaceStore.setTerminalGpu(false); await wait(400);
+              rootEl.style.maxWidth = `${base}px`; await wait(500);
+              const dom = await sweep("dom");
+              interfaceStore.setTerminalGpu(true); await wait(400);
+              rootEl.style.maxWidth = savedMax; rootEl.style.width = savedWidth;
+              interfaceStore.setTerminalFontSize(12); await wait(700);
+              const dpr = window.devicePixelRatio || 1;
+              const moved = gl.cols[gl.cols.length - 1] - gl.cols[0];
+              // A held-odd -> even step: WebGL goes from an odd count n to n + 1 (even). From the odd grid the DOM
+              // renderer holds, its CSS cell is wider than the device cell over the ratio, so it is the pair of
+              // boxes where a DOM cell taken as the CSS cell would stop one column short of WebGL.
+              const oddToEven = gl.cols.some((c, i) => i > 0 && gl.cols[i - 1] % 2 === 1 && c === gl.cols[i - 1] + 1);
+              const mustDiscriminate = dpr === 2;
+              report.widen = { dpr, base, gl: gl.cols, dom: dom.cols, oddToEven };
+              check(`a DOM terminal holding a grid and widened 1 px at a time (${steps} px from ${base}) fits the columns WebGL does, at font 16 and pixel ratio ${dpr}${dpr === 1 ? " (ratio 1: the CSS cell is the device cell, nothing to tell apart)" : ""} (webgl ${gl.renderer} ${JSON.stringify(gl.cols)}, dom ${dom.renderer} ${JSON.stringify(dom.cols)})`,
+                () => gl.renderer === "webgl" && dom.renderer === "dom" && moved >= 1 && gl.cols.every((c) => c > 0) && JSON.stringify(gl.cols) === JSON.stringify(dom.cols));
+              check(`the widening sweep can discriminate: at pixel ratio 2 (WebKit) its WebGL column list holds an odd -> even step, else cannot discriminate (ratio ${dpr}${mustDiscriminate ? "" : ", not required here"}; webgl ${JSON.stringify(gl.cols)})`,
+                () => !mustDiscriminate || oddToEven);
+            }
             const firstCanvas = glCanvas(target);
             const firstGl = firstCanvas?.getContext("webgl2");
             check("the on-screen session's canvas holds a live WebGL2 context", () => !!firstGl && !firstGl.isContextLost());
@@ -2400,15 +2499,77 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         });
 
         await section(async (check) => {
+          // A native window Zoom (maximise, restore, tiling): not a gesture, so there is no
+          // live-resize to hold. The release app reported the new width through the resize
+          // observer first and the window's own event, with the height, a moment later; each
+          // report used to tell the PTY (71x38 -> 98x38 -> 98x47), two repaints of every program.
+          tabs()[0].click(); await wait(250);
+          root.style.maxWidth = "700px"; await wait(500);
+          // The page cannot resize its window, so the zoom stubs innerWidth/innerHeight; the real
+          // descriptors are put back afterwards (an own accessor in Chrome, so `delete` would
+          // leave the later sections reading undefined), even when a check below throws.
+          const widthDescriptor = Object.getOwnPropertyDescriptor(window, "innerWidth");
+          const heightDescriptor = Object.getOwnPropertyDescriptor(window, "innerHeight");
+          try {
+            const rowsBefore = { ...(resizeLog.filter((row) => !row.attach).at(-1) ?? { cols: 0, rows: 0 }) };
+            const zoom = async (width, height) => {
+              const mark = resizeLog.length;
+              // The release app reported the new width through the resize observer first. A
+              // ResizeObserver callback is delivered a frame before the session's own `observed()`
+              // runs (observeResize.ts), so the probe resolving does not mean the session has been
+              // told: wait two frames, then send the window's event. Chrome and WebKit then replay
+              // the observer-first order every time; at a fixed few ms they raced.
+              const box = boxOf(shownPanels()[0]);
+              await new Promise((resolve) => {
+                const probe = new ResizeObserver(() => { probe.disconnect(); resolve(); });
+                probe.observe(box);
+                // A window Zoom changes the window's size, which the session reads to know a
+                // window event can follow; the page cannot resize its own window, so it says so.
+                Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+                Object.defineProperty(window, "innerHeight", { configurable: true, value: height + 400 });
+                root.style.maxWidth = `${width}px`;
+              });
+              await frame(); await frame();
+              interfaceStore.setTerminalDockHeight(height);
+              window.dispatchEvent(new Event("resize"));
+              await wait(500);
+              return since(mark);
+            };
+            const out = await zoom(1300, 480);
+            const perPane = (rows) => Math.max(0, ...[...new Set(rows.map((row) => row.id))].map((id) => rows.filter((row) => row.id === id).length));
+            check(`a window zoom (width, then height and the window event) tells each visible pane once (${JSON.stringify(out)})`, () => out.length === 1 && perPane(out) === 1);
+            const before = rowsBefore;
+            check(`and tells it the final grid: wider and taller (${before.cols}x${before.rows} -> ${out[0]?.cols}x${out[0]?.rows})`, () => out.length === 1 && out[0].cols > before.cols && out[0].rows > before.rows);
+            const back = await zoom(700, 400);
+            check(`and so does the restore (${JSON.stringify(back)})`, () => back.length === 1 && perPane(back) === 1 && back[0].rows < out[0].rows && back[0].cols < out[0].cols);
+          } finally {
+            for (const [name, descriptor] of [["innerWidth", widthDescriptor], ["innerHeight", heightDescriptor]]) {
+              if (descriptor) Object.defineProperty(window, name, descriptor); else delete window[name];
+            }
+          }
+          check(`the real window size is back after the zoom (${window.innerWidth}x${window.innerHeight})`, () => Number.isFinite(window.innerWidth) && Number.isFinite(window.innerHeight));
+          interfaceStore.setTerminalDockHeight(400);
+          restoreRoot(); await wait(500);
+        });
+
+        await section(async (check) => {
           // Unzoom brings every pane back at once: each is told once, after the layout settles.
           tabs()[0].click(); await wait(250);
           button("Split terminal right").click(); await wait(300);
           await wait(250);
           check("split view shows two panes before the zoom", () => shownPanels().length === 2);
+          const { terminalResizeLog } = await import("../src/lib/terminal/resizeLog.ts");
+          const causesSince = (index) => terminalResizeLog.entries().slice(index).filter((entry) => entry.kind === "resize").map((entry) => entry.cause);
+          let logMark = terminalResizeLog.entries().length;
           button("Zoom active pane").click(); await wait(420);
           check("zoom shows one pane", () => shownPanels().length === 1);
+          const zoomCauses = causesSince(logMark);
+          check(`a pane zoom is logged as zoom, not reveal (${JSON.stringify(zoomCauses)})`, () => zoomCauses.length > 0 && zoomCauses.every((cause) => cause === "zoom"));
+          logMark = terminalResizeLog.entries().length;
           const mark = resizeLog.length;
           button("Restore split panes").click(); await wait(480);
+          const unzoomCauses = causesSince(logMark);
+          check(`an unzoom is logged as unzoom, not reveal (${JSON.stringify(unzoomCauses)})`, () => unzoomCauses.length > 0 && unzoomCauses.every((cause) => cause === "unzoom"));
           const told = since(mark);
           const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
           check(`unzoom shows both panes again`, () => shownPanels().length === 2);
@@ -2449,6 +2610,160 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         report.fit = all;
         showReport();
         return all;
+      }
+
+      /**
+       * A window Zoom that GROWS the window, in the layout the release app has: the dock maximized
+       * with two split panes. The dock's pixel height is derived in JS (TerminalDock: a
+       * ResizeObserver on its parent sets `containerHeight`, Svelte then renders the new height), so
+       * a grown window gives the terminal box its new width from CSS first and its new height only
+       * after that script has run. The release app told each pane's PTY twice on every grow
+       * (observer, then window-resize ~98 ms later) and once on every shrink.
+       *
+       * STATUS: opt-in (`?only=winzoom`, about 14 s on its own; the default run ends within ~30 s of
+       * its 300 s deadline, so it is not part of it). The PTY-count checks pass on the old code too:
+       * the engine delivers the window's `resize` before the ResizeObserver reports, so the window
+       * event's hold owns the fit. What does tell the old dock from the CSS-length one is the
+       * ResizeObserver count per terminal box: the pixel height derived in script gave each box its
+       * new width and, a render later, its new height (two reports, ~8.6 ms apart in Chrome), and
+       * the CSS height gives one. Checked against 3ef0bdd3e's TerminalDock.svelte and dockMetrics.ts:
+       * "each terminal box reports one size change" fails there in Chrome and WebKit.
+       *
+       * It then un-maximizes the dock and drives its handle with pointer events and the keyboard,
+       * reading `getComputedStyle(dock).height` from the engine: mid-drag it follows the pointer
+       * while the store keeps its value, release commits it, ArrowUp/ArrowDown move it by
+       * TERMINAL_DOCK_RESIZE_STEP. (Making the rendered height ignore the drag fails the mid-drag check.)
+       *
+       * The page is hosted in a frame (`?only=winzoom`, see the top of this script) and the frame's
+       * width and height change in one statement, which is what Zoom does to a window: the frame's
+       * `innerWidth`/`innerHeight` are real, and its `resize` event is the engine's own.
+       */
+      async function runWinZoom() {
+        const { results, check, stopped } = createChecks();
+        const trace = [];
+        const note = (entry) => trace.push({ t: Math.round(performance.now() * 10) / 10, ...entry });
+        let diagnostics = "";
+        try {
+          const frameEl = window.frameElement;
+          check("the page runs in a frame whose size it can change", () => Boolean(frameEl) && frameEl.style.width !== "");
+          const setWindow = (width, height) => { frameEl.style.width = `${width}px`; frameEl.style.height = `${height}px`; };
+          setWindow(900, 600);
+          await wait(400);
+          const { get } = await import("svelte/store");
+          const { promptState, completePrompt } = await import("../src/lib/stores/modalStore");
+          if (get(promptState)) { completePrompt(false); await wait(200); }
+          interfaceStore.setTerminalFontSize(12);
+          interfaceStore.setTerminalDockHeight(300);
+          if (label("Close split view")) { button("Close split view").click(); await wait(); }
+          button("Repository GitPulse").click(); await wait();
+          if (!visible("[data-terminal-dock]").length) { button("Show terminal").click(); await wait(); }
+          const tabs = () => visible('[role="tab"]');
+          tabs()[0].click(); await wait(300);
+          button("Split terminal right").click(); await wait(500);
+          if (label("Expand the dock")) { button("Expand the dock").click(); await wait(600); }
+          const dockHost = () => visible("[data-terminal-host]")[0];
+          const panels = () => [...dockHost().querySelectorAll('[role="tabpanel"]')].filter((panel) => panel.getClientRects().length);
+          const boxOf = (panel) => panel.querySelector("[data-terminal-session]");
+          const rowsOf = (panel) => panel.querySelectorAll(".xterm-rows > div").length;
+          const rowHeight = (panel) => parseFloat(panel.querySelector(".xterm-rows > div")?.style.height) || 0;
+          const fitsHeight = (panel) => {
+            const box = boxOf(panel).clientHeight, rows = rowsOf(panel), height = rowHeight(panel);
+            return rows > 0 && rows * height <= box + 1 && box - rows * height < height + 1;
+          };
+          check(`setup: two panes in the maximized dock (${panels().length} panes, dock ${document.querySelector("[data-terminal-dock]")?.getBoundingClientRect().height}px of ${innerHeight}px)`, () => panels().length === 2 && label("Restore dock size"));
+          // The size of everything that takes part, as the engine delivers it (an unthrottled observer).
+          // Every report, in order, so a window change can be counted per box: the box's size is a
+          // CSS function of the column, so one layout pass must give it one report (width and height
+          // together). A height that lands a render after the width reports twice.
+          const roReports = [];
+          const watch = new ResizeObserver((entries) => {
+            for (const entry of entries) {
+              const w = Math.round(entry.contentRect.width), h = Math.round(entry.contentRect.height);
+              note({ ev: "ro-raw", el: entry.target.dataset.rawName, w, h });
+              roReports.push({ el: entry.target.dataset.rawName, w, h });
+            }
+          });
+          const dockEl = document.querySelector("[data-terminal-dock]");
+          dockEl.dataset.rawName = "dock"; watch.observe(dockEl);
+          dockEl.parentElement.dataset.rawName = "dock-parent"; watch.observe(dockEl.parentElement);
+          panels().forEach((panel, i) => { boxOf(panel).dataset.rawName = `box${i}`; watch.observe(boxOf(panel)); });
+          window.addEventListener("resize", () => note({ ev: "win-resize-raw", iw: innerWidth, ih: innerHeight }));
+          const original = resizeLog.push.bind(resizeLog);
+          resizeLog.push = (...rows) => { for (const row of rows) note({ ev: "pty", id: row.id, grid: `${row.cols}x${row.rows}` }); return original(...rows); };
+          const cycle = async (width, height) => {
+            const mark = resizeLog.length, roMark = roReports.length;
+            note({ ev: "set-window", width, height });
+            setWindow(width, height);
+            await wait(900);
+            const told = resizeLog.slice(mark);
+            const perPane = told.reduce((counts, row) => ({ ...counts, [row.id]: (counts[row.id] ?? 0) + 1 }), {});
+            const reports = roReports.slice(roMark);
+            const perBox = (name) => reports.filter((row) => row.el === name);
+            return { told, perPane, reports, perBox };
+          };
+          const describeReports = ({ reports }) => reports.filter((row) => row.el.startsWith("box")).map((row) => `${row.el}:${row.w}x${row.h}`).join(" ");
+          const dockFillsColumn = () => {
+            const dockBox = document.querySelector("[data-terminal-dock]");
+            const style = getComputedStyle(dockBox.parentElement);
+            // The percentage resolves against the column's content box, not its border box.
+            const column = dockBox.parentElement.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+            return { dock: dockBox.getBoundingClientRect().height, column };
+          };
+          const describe = ({ told }) => told.map((row) => `${row.id}:${row.cols}x${row.rows}`).join(" ");
+          for (let i = 0; i < 3; i++) {
+            const grow = await cycle(1200, 800);
+            check(`window grow ${i + 1}: each pane's PTY is told once (${describe(grow)})`, () => Object.keys(grow.perPane).length === 2 && Object.values(grow.perPane).every((count) => count === 1));
+            check(`window grow ${i + 1}: and it is told the final grid, where the box is filled (rows ${panels().map(rowsOf).join(",")})`, () => panels().every(fitsHeight));
+            const shrink = await cycle(900, 600);
+            check(`window shrink ${i + 1}: each pane's PTY is told once (${describe(shrink)})`, () => Object.keys(shrink.perPane).length === 2 && Object.values(shrink.perPane).every((count) => count === 1));
+            check(`window shrink ${i + 1}: and the box is filled (rows ${panels().map(rowsOf).join(",")})`, () => panels().every(fitsHeight));
+            check(`window grow ${i + 1}: each terminal box reports one size change, width and height together (${describeReports(grow)})`, () => grow.perBox("box0").length === 1 && grow.perBox("box1").length === 1);
+            check(`window shrink ${i + 1}: each terminal box reports one size change, width and height together (${describeReports(shrink)})`, () => shrink.perBox("box0").length === 1 && shrink.perBox("box1").length === 1);
+            // An expanded dock is the whole column: reserve 0, so it follows the column to the pixel.
+            const filled = dockFillsColumn();
+            check(`window shrink ${i + 1}: the expanded dock's height is its column's (${filled.dock}px of ${filled.column}px)`, () => Math.abs(filled.dock - filled.column) <= 0.5);
+          }
+          watch.disconnect();
+          // The un-maximized dock: its height is a CSS length the drag, the store and the keyboard
+          // each feed. Read from the engine (getComputedStyle), not from the component's own state.
+          setWindow(1200, 900);
+          button("Restore dock size").click();
+          await wait(700);
+          const dock = () => document.querySelector("[data-terminal-dock]");
+          const computed = () => parseFloat(getComputedStyle(dock()).height);
+          const stored = () => get(interfaceStore).terminalDockHeight;
+          const near = (a, b) => Math.abs(a - b) <= 0.5;
+          const handle = dock().querySelector('[role="separator"]');
+          check("the restored dock has a resize handle", () => Boolean(handle));
+          check(`the restored dock renders the stored height (${computed()}px, stored ${stored()})`, () => near(computed(), 300) && stored() === 300);
+          if (handle) {
+            // A synthetic pointer id is not an active pointer, so capture would throw; the handle's
+            // own listeners (the ones startPaneDrag adds) still receive the events.
+            handle.setPointerCapture = () => {}; handle.releasePointerCapture = () => {};
+            const at = (type, clientY) => handle.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 52, clientX: 100, clientY }));
+            const y0 = 500;
+            at("pointerdown", y0); await wait(100);
+            at("pointermove", y0 - 100); await wait(150);
+            check(`mid-drag (100px up) the dock follows the pointer to 400px (${computed()}px) without writing the store (${stored()})`, () => near(computed(), 400) && stored() === 300);
+            at("pointermove", y0 + 50); await wait(150);
+            check(`mid-drag (50px down) the dock follows the pointer to 250px (${computed()}px)`, () => near(computed(), 250) && stored() === 300);
+            at("pointerup", y0 + 50); await wait(250);
+            check(`after release the dock keeps the committed height (${computed()}px, stored ${stored()})`, () => near(computed(), 250) && stored() === 250);
+            handle.focus();
+            const key = (name) => document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+            check("the handle takes keyboard focus", () => document.activeElement === handle);
+            const { TERMINAL_DOCK_RESIZE_STEP } = await import("../src/lib/terminal/dockMetrics.ts");
+            key("ArrowUp"); await wait(200);
+            check(`ArrowUp on the focused handle grows the dock by one step (${computed()}px, step ${TERMINAL_DOCK_RESIZE_STEP})`, () => near(computed(), 250 + TERMINAL_DOCK_RESIZE_STEP) && stored() === 250 + TERMINAL_DOCK_RESIZE_STEP);
+            key("ArrowDown"); key("ArrowDown"); await wait(200);
+            check(`two ArrowDown shrink it by two steps (${computed()}px)`, () => near(computed(), 250 - TERMINAL_DOCK_RESIZE_STEP) && stored() === 250 - TERMINAL_DOCK_RESIZE_STEP);
+          }
+          check("no runtime errors", () => report.errors.length === 0);
+        } catch (error) {
+          stopped(error);
+        }
+        diagnostics = `trace ${JSON.stringify(trace)}`;
+        return { results, diagnostics };
       }
 
       /**
@@ -3092,8 +3407,16 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           await waitFor(() => visible('[role="tabpanel"]').length === 2);
           const explorerToggle = visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0];
           if (!explorerToggle) throw new Error("Missing terminal-explorer-sidebar-toggle");
+          // The toggle narrows panes that stay on screen: their resize is a layout change ("observer"), never a reveal.
+          const { terminalResizeLog: explorerResizeLog } = await import("../src/lib/terminal/resizeLog.ts");
+          const explorerCausesSince = (index) => explorerResizeLog.entries().slice(index).filter((entry) => entry.kind === "resize").map((entry) => entry.cause);
+          let explorerLogMark = explorerResizeLog.entries().length;
           explorerToggle.click();
           const explorerAside = await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]')[0]);
+          await waitFor(() => explorerCausesSince(explorerLogMark).length > 0);
+          await wait(150);
+          const explorerOpenCauses = explorerCausesSince(explorerLogMark);
+          check(`G1: opening the explorer logs its resize as observer, not reveal and not dropped (${JSON.stringify(explorerOpenCauses)})`, () => explorerOpenCauses.length > 0 && explorerOpenCauses.every((cause) => cause === "observer"));
           check("G1: toggling File Explorer sidebar docks beside a 2-pane split without forcing a 3rd split pane", () => {
             const panes = visible('[role="tabpanel"]');
             // The open target is the app-wide setting, "auto" by default.
@@ -3106,8 +3429,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               Boolean(splitTarget)
             );
           });
+          explorerLogMark = explorerResizeLog.entries().length;
           explorerToggle.click();
           await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
+          await waitFor(() => explorerCausesSince(explorerLogMark).length > 0);
+          await wait(150);
+          const explorerCloseCauses = explorerCausesSince(explorerLogMark);
+          check(`G1: closing the explorer logs its resize as observer, not reveal and not dropped (${JSON.stringify(explorerCloseCauses)})`, () => explorerCloseCauses.length > 0 && explorerCloseCauses.every((cause) => cause === "observer"));
 
           // Session Typer: brand icon on trigger + File Explorer option
           const typerBtn = visible('[aria-label="New session type"]')[0];
@@ -4247,9 +4575,107 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           check("the grid reported for the next child follows the layout", () => new Set(seenHints.map((h) => JSON.stringify(h))).size > 1, () => JSON.stringify(seenHints));
           // The report says how far the view has laid out, so the backend can tell which of the entries it has taken the report does not cover yet.
           check("a report after the children says the highest child it has laid out", () => parentCalls().length > 0 && parentCalls().at(-1).seenSeq === 5, () => JSON.stringify(parentCalls().slice(-3)));
+          // Two spawns announced out of order: the later one alone must not be reported as a high-water mark that covers the gap.
+          const late = [6, 7].map(spawnChild);
+          const callsBefore = parentCalls().length;
+          await announce(late[1]);
+          await until(() => parentCalls().length > callsBefore, 6000);
+          check("a child announced ahead of an earlier one is reported as a set, not as a mark past the gap", () => { const c = parentCalls().at(-1); return c && c.seenSeq === 5 && JSON.stringify(c.seenSeqs) === "[7]"; }, () => JSON.stringify(parentCalls().slice(-2)));
+          check("the earlier child is still counted as unseen by the backend", () => (splitUnseen.get(PARENT) ?? []).includes(late[0].seq) && !(splitUnseen.get(PARENT) ?? []).includes(late[1].seq), () => JSON.stringify(splitUnseen.get(PARENT)));
+          // A child spawned into a linked worktree is announced with that worktree's path: the view opens no tab for it, but the backend has spent an entry on it and the view must count it.
+          const callsBeforeWt = parentCalls().length;
+          emit("terminal-child-spawned", { id: late[0].child, parent_session_id: PARENT, repo_path: `${REPO}-wt`, cwd: `${REPO}-wt`, shell: "/bin/zsh", launcher: "shell", title: "child wt", split: true, split_grid_seq: late[0].seq });
+          await until(() => parentCalls().length > callsBeforeWt, 6000);
+          check("a child announced with a linked worktree's path is still counted as laid out", () => { const c = parentCalls().at(-1); return c && c.seenSeq === 7 && (splitUnseen.get(PARENT) ?? []).length === 0; }, () => JSON.stringify({ calls: parentCalls().slice(-2), unseen: splitUnseen.get(PARENT) }));
         } catch (error) {
           stopped(error);
         } finally {
+          if (appRoot) { appRoot.style.maxWidth = rootStyle.maxWidth; appRoot.style.width = rootStyle.width; }
+        }
+        return results;
+      }
+
+      /**
+       * Split children announced before the panel mounted are buffered (`pendingChildSpawns`) and drained at mount,
+       * while the restored parent's attach has not reached `started`. A report that runs in that window (a child's
+       * tab is live) prunes the book without the parent in `live`: the parent has not been live yet, so it must keep
+       * the drained seqs, and its first report after it starts must count them. The backend's model (`splitUnseen`)
+       * is the oracle: a child the first report does not count is spawned at the wrong grid.
+       */
+      async function runMountDrain() {
+        const { results, check, stopped } = createChecks();
+        let appRoot = null, rootStyle = null, release = () => {}, stopListener = null;
+        try {
+          const REPO = "/fixture/Drain";
+          const PARENT = "warm-drain-parent";
+          warmRingLines = 0;
+          sessions.set(PARENT, REPO); detachedIds.add(PARENT);
+          const strip = { activeId: "t1", order: ["t1"], leaves: { t1: { launcher: "shell", slotIndex: 0, backendSessionId: PARENT } } };
+          localStorage.setItem(`gitpulse.terminal.splitLayout:${REPO}`, JSON.stringify({ version: 3, activeGroupId: null, groups: [], leaves: {}, strip }));
+          const { adoptDetachedSessions } = await import("../src/lib/terminal/detachedSessions.ts");
+          const { emit } = await import("@tauri-apps/api/event");
+          const { installChildSpawnListener, pendingChildSpawns } = await import("../src/lib/terminal/agentEvents.ts");
+          const { get } = await import("svelte/store");
+          interfaceStore.setTerminalGpu(true);
+          interfaceStore.setTerminalDockPosition("bottom");
+          appRoot = document.querySelector(".h-screen");
+          rootStyle = { maxWidth: appRoot.style.maxWidth, width: appRoot.style.width };
+          appRoot.style.maxWidth = ""; appRoot.style.width = "";
+          const until = async (predicate, ms) => { const end = performance.now() + ms; while (!predicate() && performance.now() < end) await wait(25); return predicate(); };
+          const attachOf = (id) => (report.attaches ?? []).filter((row) => row.sessionId === id);
+          const parentCalls = () => splitHintCalls.filter((c) => c.id === PARENT);
+          // The listener main.ts installs at boot: it buffers what arrives while no panel for the repository is mounted.
+          stopListener = await installChildSpawnListener();
+          // The backend has spawned two split children of the parent (seq 1, 2) before the view has a panel for them.
+          const spawned = [1, 2].map((n) => {
+            const child = `warm-drain-child-${n}`;
+            const { grid, seq } = takeSplitHint(PARENT);
+            livePty.set(child, grid ?? livePtyDefault ?? { rows: 24, cols: 80 });
+            sessions.set(child, REPO);
+            return { n, child, seq };
+          });
+          for (const { n, child, seq } of spawned) {
+            await emit("terminal-child-spawned", { id: child, parent_session_id: PARENT, repo_path: REPO, cwd: REPO, shell: "/bin/zsh", launcher: "shell", title: `child ${n}`, split: true, split_grid_seq: seq });
+          }
+          check("the children announced before the mount are buffered for the panel to drain", () => get(pendingChildSpawns).filter((p) => p.parent_session_id === PARENT).length === 2, () => JSON.stringify(get(pendingChildSpawns)));
+          // The parent's attach does not return until released: its tab has no backend id (not `started`) meanwhile.
+          const gate = new Promise((resolve) => { release = resolve; });
+          attachHolds.set(PARENT, gate);
+          await adoptDetachedSessions();
+          await repoStore.openRepo(REPO);
+          repoStore.setTerminalOpen(true);
+          await until(() => spawned.every(({ child }) => attachOf(child).length > 0), 10000);
+          // Past the report debounce (80 ms): every report that is going to run before the parent starts has run, each pruning the book.
+          await wait(600);
+          check("the window is real: the children are live and the parent's attach has not reached started", () => attachOf(PARENT).length === 0 && spawned.every(({ child }) => attachOf(child).length > 0), () => JSON.stringify({ parent: attachOf(PARENT), children: spawned.map(({ child }) => attachOf(child)) }));
+          check("no report was sent for the parent while it had not started", () => parentCalls().length === 0, () => JSON.stringify(parentCalls()));
+          check("the buffer was drained by the mount", () => get(pendingChildSpawns).filter((p) => p.parent_session_id === PARENT).length === 0, () => JSON.stringify(get(pendingChildSpawns)));
+          release();
+          await until(() => attachOf(PARENT).length > 0, 10000);
+          // The restored parent's tab is a background tab (the strip restore focuses another) and the report that
+          // counts its seqs only runs once it is shown. Find it by its backend session id, which the panel persists
+          // per tab id in the strip it writes back, then activate exactly that tab.
+          const parentTabId = () => {
+            try {
+              const saved = JSON.parse(localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`) ?? "null");
+              return Object.entries(saved?.strip?.leaves ?? {}).find(([, leaf]) => leaf?.backendSessionId === PARENT)?.[0] ?? null;
+            } catch { return null; }
+          };
+          await until(() => parentTabId() !== null && document.getElementById(`terminal-tab-${parentTabId()}`) !== null, 5000);
+          check("the restored parent's tab is found by its backend session id", () => parentTabId() !== null && document.getElementById(`terminal-tab-${parentTabId()}`) !== null, () => JSON.stringify({ strip: localStorage.getItem(`gitpulse.terminal.splitLayout:${REPO}`), tabs: [...document.querySelectorAll('[role="tab"]')].map((el) => el.id) }));
+          document.getElementById(`terminal-tab-${parentTabId()}`)?.click();
+          await until(() => parentCalls().length > 0, 8000);
+          await wait(800);
+          // The FIRST report after the parent starts: nothing was sent before it (checked above), so it is index 0. A later
+          // report would count the same seqs again whatever the first one did, so only the first can show the mount drained them.
+          const first = () => parentCalls()[0];
+          check("the parent's first report after it starts counts the children the mount drained", () => first() && first().seenSeq === 2, () => JSON.stringify({ calls: parentCalls().slice(0, 4), allCalls: splitHintCalls.slice(-6), panels: [...document.querySelectorAll('[role="tabpanel"][data-pane-id]')].map((el) => ({ id: el.dataset.paneId, shown: el.getClientRects().length > 0, w: el.clientWidth, h: el.clientHeight })), attaches: report.attaches, errors: report.errors.slice(-3) }));
+          check("the backend counts neither drained child as unseen", () => parentCalls().length > 0 && (splitUnseen.get(PARENT) ?? []).length === 0, () => JSON.stringify({ unseen: splitUnseen.get(PARENT), calls: parentCalls().slice(0, 4) }));
+        } catch (error) {
+          stopped(error);
+        } finally {
+          release();
+          if (stopListener) stopListener();
           if (appRoot) { appRoot.style.maxWidth = rootStyle.maxWidth; appRoot.style.width = rootStyle.width; }
         }
         return results;
@@ -4289,6 +4715,14 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           const adoptOnly = await runAdopt();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: adoptOnly, errors: report.errors, diagnostics: "only=adopt" }));
           if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "drain") {
+          const drainOnly = await runMountDrain();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: drainOnly, errors: report.errors, diagnostics: "only=drain" }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
+        } else if (params.get("only") === "winzoom") {
+          const zoomOnly = await runWinZoom();
+          document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: zoomOnly.results, errors: report.errors, diagnostics: `only=winzoom; ${zoomOnly.diagnostics}` }));
+          if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         } else if (params.get("only") === "warm") {
           const warmOnly = await runWarm();
           document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results: warmOnly, errors: report.errors, diagnostics: "only=warm" }));
@@ -4302,8 +4736,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         const splitUx = bypass.length && bypass.every((row) => row.pass) ? await runSplitUx() : [];
         const warm = splitUx.length && splitUx.every((row) => row.pass) ? await runWarm() : [];
         const adopt = warm.length && warm.every((row) => row.pass) ? await runAdopt() : [];
-        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt];
-        const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}`;
+        const drain = adopt.length && adopt.every((row) => row.pass) ? await runMountDrain() : [];
+        const results = [...checks, ...stress, ...fit, ...sync.results, ...bypass, ...splitUx, ...warm, ...adopt, ...drain];
+        const diagnostics = `fitDrag ${JSON.stringify(report.fitDrag ?? null)}; sync ${JSON.stringify(sync.numbers)}; skipped in this engine ${JSON.stringify(report.skipped)}; dock churn ${JSON.stringify(report.churn ?? null)}; calm wait ms ${report.calmWaitMs ?? null}; widen ${JSON.stringify(report.widen ?? null)}`;
         document.documentElement.dataset.gpResult = encodeURIComponent(JSON.stringify({ results, errors: report.errors, diagnostics }));
         if (params.has("report")) await fetch(params.get("report"), { method: "POST", body: document.documentElement.outerHTML });
         }

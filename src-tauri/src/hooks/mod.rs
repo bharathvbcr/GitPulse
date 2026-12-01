@@ -4790,11 +4790,20 @@ fn first_notice_in_session(session: &str, cwd: &str, why: &str) -> bool {
     let root = find_git_root(Path::new(cwd))
         .map(|root| root.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_string());
-    let dir = std::env::temp_dir().join("gitpulse-hook-notices");
-    if std::fs::create_dir_all(&dir).is_err() {
+    first_notice_in(
+        &advisory_once::per_user_temp_dir("gitpulse-hook-notices"),
+        &[session, &root, why].join("\0"),
+    )
+}
+
+/// [`first_notice_in_session`] against an explicit directory. A directory that
+/// is not private to this user (planted by another local user, or a link) is
+/// not written into: that is one more way of not knowing, so it answers true.
+fn first_notice_in(dir: &Path, key: &str) -> bool {
+    if advisory_once::private_dir(dir).is_err() {
         return true;
     }
-    let marker = dir.join(format!("{:016x}", fnv1a(&[session, &root, why].join("\0"))));
+    let marker = dir.join(format!("{:016x}", fnv1a(key)));
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
