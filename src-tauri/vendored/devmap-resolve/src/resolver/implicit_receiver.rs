@@ -25,6 +25,7 @@ impl Resolver {
         family: LangFamily,
         caller_symbol: &str,
         method: &str,
+        site_pos: usize,
     ) -> Option<ImplicitReceiverAnswer> {
         let enclosing = self.self_type_at(file, family, caller_symbol)?;
         // The caller's declaring type is an exact identity even when another
@@ -33,19 +34,59 @@ impl Resolver {
             .type_methods
             .get(&(family, enclosing.clone(), method.to_string()))
         {
-            let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
-            if local.len() == 1 {
-                return Some(self.implicit_receiver_unique(
-                    family,
-                    &enclosing,
-                    method,
-                    local[0].0.clone(),
-                    local[0].1.clone(),
-                    enclosing.clone(),
-                ));
-            }
-            if local.len() > 1 {
-                return None;
+            // Rust: for concrete types under R-use-scope / R-inherent, rank all
+            // impls across files via `rust_pick_method` so a local trait impl
+            // never outranks a cross-file inherent impl. Inside a trait's own
+            // default body (`Template::hook`), `local.len() == 1` stays exact.
+            if family == LangFamily::Rust
+                && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+                && self.symbol_kind_in(file, &enclosing) != Some(SymbolKind::Trait)
+                && self
+                    .rust_site_scope
+                    .get(file)
+                    .is_some_and(|scope| scope.is_known())
+            {
+                if let Some((target_file, target_symbol)) =
+                    self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
+                {
+                    return Some(self.implicit_receiver_unique(
+                        family,
+                        &enclosing,
+                        method,
+                        target_file,
+                        target_symbol,
+                        enclosing.clone(),
+                    ));
+                }
+            } else {
+                let local: Vec<_> = hits.iter().filter(|(path, _)| path == file).collect();
+                if local.len() == 1 {
+                    return Some(self.implicit_receiver_unique(
+                        family,
+                        &enclosing,
+                        method,
+                        local[0].0.clone(),
+                        local[0].1.clone(),
+                        enclosing.clone(),
+                    ));
+                }
+                if local.len() > 1 {
+                    return None;
+                }
+                if family == LangFamily::Rust {
+                    if let Some((target_file, target_symbol)) =
+                        self.rust_self_method_elsewhere(file, site_pos, &enclosing, method, hits)
+                    {
+                        return Some(self.implicit_receiver_unique(
+                            family,
+                            &enclosing,
+                            method,
+                            target_file,
+                            target_symbol,
+                            enclosing.clone(),
+                        ));
+                    }
+                }
             }
         }
         let flat = self.supertype_method(family, vec![enclosing.clone()], method);
@@ -84,6 +125,18 @@ impl Resolver {
             }
         }
         let (target_file, target_symbol, receiver_type) = flat?;
+        if family == LangFamily::Rust
+            && self.rung_enabled(super::RUST_TYPE_PATH_RUNG)
+            && !self.rust_self_supertype_trait_in_scope(
+                file,
+                site_pos,
+                &enclosing,
+                &target_file,
+                &receiver_type,
+            )
+        {
+            return None;
+        }
         Some(self.implicit_receiver_unique(
             family,
             &enclosing,
@@ -146,97 +199,6 @@ impl Resolver {
             frontier = next;
         }
         None
-    }
-
-    /// How many declarations of `method` the type `enclosing` and its in-repo
-    /// supertypes carry between them (breadth-first, bounded like every other
-    /// heritage walk here).
-    fn chain_declarations_of(&self, family: LangFamily, enclosing: &str, method: &str) -> usize {
-        let mut frontier = vec![enclosing.to_string()];
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut total = 0;
-        for _ in 0..Self::HERITAGE_WALK_MAX_DEPTH {
-            let mut next: Vec<String> = Vec::new();
-            for type_name in frontier.drain(..) {
-                if !visited.insert(type_name.clone()) {
-                    continue;
-                }
-                if let Some(hits) =
-                    self.type_methods
-                        .get(&(family, type_name.clone(), method.to_string()))
-                {
-                    total += hits.len();
-                }
-                if let Some(bases) = self.supertypes.get(&(family, type_name)) {
-                    next.extend(bases.iter().cloned());
-                }
-            }
-            if next.is_empty() {
-                break;
-            }
-            frontier = next;
-        }
-        total
-    }
-
-    /// Java: whether the member the bare-call rung found is the one the call
-    /// names, which the language's own rules decide and this resolver can only
-    /// partly see. (Kotlin does not use this rung: ft-87b28bb6f7ee8702a35b06117e7efc0b.) Where it cannot prove it the rung abstains and the
-    /// call is left to the rungs after it, as it was before the rung existed.
-    ///
-    /// * **One declaration on the chain.** The call's arity is not extracted, so
-    ///   a name declared on two levels (or twice on one) may be an overload set
-    ///   whose members differ by arity, and the nearest is not necessarily the
-    ///   callee.
-    /// * **Not private on a supertype.** A `private` member is not inherited.
-    ///   The extractor's `is_exported` is false for Java `private` *and*
-    ///   `protected` (it cannot tell them apart), so a Java protected member of
-    ///   a superclass also abstains. A Java package-private member read from
-    ///   another package is exported as true and is not caught.
-    /// * **Not an interface member under an external class.** An external
-    ///   superclass may declare the name itself and the superclass wins over an
-    ///   interface default, so a member found only on an interface, while the
-    ///   chain reaches an external base, is not provable. Class and interface
-    ///   are told apart by the declaration's kind, since the heritage table
-    ///   keeps one set of names for both.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn jvm_bare_member_is_provable(
-        &self,
-        file: &str,
-        family: LangFamily,
-        caller_symbol: &str,
-        method: &str,
-        target_file: &str,
-        target_symbol: &str,
-        declaring_type: &str,
-    ) -> bool {
-        let Some(enclosing) = self.self_type_at(file, family, caller_symbol) else {
-            return false;
-        };
-        if self.chain_declarations_of(family, &enclosing, method) != 1 {
-            return false;
-        }
-        if declaring_type == enclosing {
-            return true;
-        }
-        if self
-            .unexported_symbols
-            .contains(&(target_file.to_string(), target_symbol.to_string()))
-        {
-            return false;
-        }
-        let declared_by_an_interface = self
-            .symbol_index
-            .get(declaring_type)
-            .into_iter()
-            .flatten()
-            .any(|(path, kind, candidate_family, _)| {
-                path == target_file
-                    && family.admits(*candidate_family)
-                    && *kind == SymbolKind::Interface
-            });
-        !(declared_by_an_interface
-            && self.has_external_supertype(file, family, Some(caller_symbol)))
     }
 
     /// A unique hit on the receiver's type, or [`ImplicitReceiverAnswer::VirtualOverride`]
@@ -718,7 +680,13 @@ impl Resolver {
             ) {
                 (Some(caller_package), Some(target_package)) => caller_package == target_package,
                 _ => false,
-            };
+            }
+            // A C/C++ `#include` brings the included header's declarations into
+            // scope without per-type entries in `import_bindings`.
+            || self
+                .cstyle_included_files
+                .get(call_file)
+                .is_some_and(|included| included.contains(target_file.as_str()));
         corroborated.then_some((target_file.as_str(), target_symbol.as_str()))
     }
 

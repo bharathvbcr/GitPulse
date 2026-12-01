@@ -229,6 +229,11 @@ impl Resolver {
         caller_symbol: &str,
     ) -> Option<String> {
         if let Some(parent) = self.declaring_type_of(file, caller_symbol) {
+            let parent = if family == LangFamily::CStyle {
+                parent.rsplit('.').next().unwrap_or(parent)
+            } else {
+                parent
+            };
             return Some(parent.to_string());
         }
         let declares_a_type_here = self
@@ -257,6 +262,13 @@ impl Resolver {
         caller_symbol
             .rsplit("::")
             .next()
+            .map(|tail| {
+                if family == LangFamily::CStyle {
+                    tail.rsplit('.').next().unwrap_or(tail)
+                } else {
+                    tail
+                }
+            })
             .filter(|type_name| !type_name.is_empty())
             .map(str::to_string)
     }

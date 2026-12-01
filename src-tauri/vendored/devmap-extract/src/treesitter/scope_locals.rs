@@ -128,7 +128,10 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
     // identifier into `collect_non_symbol_locals`, and `name_is_shadowed_by_local`
     // would then drop non-call references to it from inside its own body.
     if c_declarator_declaration(node).is_some_and(|declaration| {
-        matches!(declaration.kind(), "function_definition" | "function_item")
+        matches!(
+            declaration.kind(),
+            "function_definition" | "function_item" | "type_definition"
+        )
     }) {
         return true;
     }
@@ -171,6 +174,7 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
             | "enum_item"
             | "trait_item"
             | "enum_declaration"
+            | "alias_declaration"
     ) && field_contains(parent, "name", node)
     {
         return true;
@@ -1765,6 +1769,8 @@ pub(super) fn is_inside_import_or_export(node: Node) -> bool {
                 | "import_clause"
                 | "use_declaration"
                 | "use_list"
+                | "using_declaration"
+                | "namespace_alias_definition"
         ) {
             return true;
         }

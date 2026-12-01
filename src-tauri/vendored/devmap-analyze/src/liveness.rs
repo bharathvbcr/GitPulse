@@ -2172,6 +2172,8 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
     ) && match &row.resolution {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
+                && !(row.class == UnresolvedClass::LocalBinding
+                    && reason.starts_with("no resolution rung matched Type reference "))
         }
         _ => true,
     }
@@ -3173,6 +3175,10 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
         set.insert((file.to_string(), short_name.to_string()));
         if let Some(member) = short_name.rsplit('.').next() {
             set.insert((file.to_string(), member.to_string()));
+            let bare = member.trim_start_matches(['-', '+']);
+            if bare != member && !bare.is_empty() {
+                set.insert((file.to_string(), bare.to_string()));
+            }
         }
     }
 }

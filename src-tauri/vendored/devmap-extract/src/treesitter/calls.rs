@@ -293,20 +293,30 @@ pub(super) fn split_call_target_inner(
             get_child_text(function_node, "property", source).unwrap_or_default(),
             receiver_from_field(function_node, "object", source, depth),
         ),
-        // C++ scope resolution: `ns::fn()`, `S::sm()`, `a::b::c()`.
+        // C++ scope resolution: `ns::fn()`, `S::sm()`, `a::b::c()`, `::ext::fn()`, `::fn()`.
         //
-        // The whole path was previously the callee, so a namespaced or static
-        // member call named a symbol nothing can carry — the C++ shape of the
-        // Rust `scoped_identifier` gap SC26 closed. tree-sitter-cpp nests these
-        // to the *right* (`a::(b::c)`), so the walk recurses through `name` and
-        // the receiver is the innermost scope — `b` for `a::b::c()`, which is
-        // the type or namespace that actually owns `c`.
+        // tree-sitter-cpp nests these to the *right* (`a::(b::c)`), so the walk
+        // recurses through `name` and preserves the full `::`-joined scope path
+        // (including leading `::` for global-qualified calls) rather than
+        // dropping outer namespace qualifiers.
         "qualified_identifier" => match function_node.child_by_field_name("name") {
             Some(name) => {
                 let (callee, inner_scope) = split_call_target_inner(name, source, depth + 1);
-                let scope = inner_scope
-                    .or_else(|| get_child_text(function_node, "scope", source))
-                    .filter(|scope| !scope.is_empty());
+                let outer_scope = get_child_text(function_node, "scope", source)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let has_leading_colons = outer_scope.is_none()
+                    && get_node_text(function_node, source)
+                        .trim_start()
+                        .starts_with("::");
+                let scope = match (outer_scope, inner_scope) {
+                    (Some(outer), Some(inner)) => Some(format!("{outer}::{inner}")),
+                    (Some(outer), None) => Some(outer),
+                    (None, Some(inner)) if has_leading_colons => Some(format!("::{inner}")),
+                    (None, Some(inner)) => Some(inner),
+                    (None, None) if has_leading_colons => Some("::".to_string()),
+                    (None, None) => None,
+                };
                 (callee, scope)
             }
             None => (get_node_text(function_node, source), None),

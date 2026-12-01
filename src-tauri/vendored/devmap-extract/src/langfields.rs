@@ -88,17 +88,33 @@ pub(crate) fn extract_field_type(
     // record component, written in the record's header, is both.
     let java_binding =
         lang == "java" && node.kind() != "field_declaration" && !java_is_record_component(node);
-    let enclosing = match owning_type_name(node, source).filter(|_| !java_binding) {
-        Some(owner) => format!("{file_symbol_name}::{owner}"),
-        // A Kotlin parameter, or a typed local, is the enclosing function's: the
-        // owner walk stops at a callable, and the binding is that callable's.
-        None if lang == "kotlin" => {
-            crate::langcalls::scope::enclosing_emitted_symbol(node, source, lang, file_symbol_name)?
+    let enclosing = if matches!(lang, "c" | "cpp" | "cuda") {
+        let owner = crate::treesitter::c_enclosing_type(node, source)?;
+        match crate::treesitter::c_enclosing_namespace(node, source) {
+            Some(ns) => format!("{file_symbol_name}::{ns}.{owner}"),
+            None => format!("{file_symbol_name}::{owner}"),
         }
-        None if java_binding && java_binding_is_in_a_callable(node) => {
-            crate::langcalls::scope::enclosing_emitted_symbol(node, source, lang, file_symbol_name)?
+    } else {
+        match owning_type_name(node, source).filter(|_| !java_binding) {
+            Some(owner) => format!("{file_symbol_name}::{owner}"),
+            // A Kotlin parameter, or a typed local, is the enclosing function's: the
+            // owner walk stops at a callable, and the binding is that callable's.
+            None if lang == "kotlin" => crate::langcalls::scope::enclosing_emitted_symbol(
+                node,
+                source,
+                lang,
+                file_symbol_name,
+            )?,
+            None if java_binding && java_binding_is_in_a_callable(node) => {
+                crate::langcalls::scope::enclosing_emitted_symbol(
+                    node,
+                    source,
+                    lang,
+                    file_symbol_name,
+                )?
+            }
+            None => return None,
         }
-        None => return None,
     };
     // Both halves are gated on the type resolving, which is the original Go
     // arm's shape and not an accident of it: a package qualifier with no type

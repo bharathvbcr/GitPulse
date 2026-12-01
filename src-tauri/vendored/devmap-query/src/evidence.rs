@@ -30,7 +30,10 @@
 //!     inbound call edges, from the same walk `affected_tests` runs. Test files
 //!     already in `files` are not repeated.
 //!
-//! Nothing here reads a file or re-ranks: order and scores are `ask`'s. The
+//! Nothing here reads a file or re-ranks: order and scores are `ask`'s in its
+//! evidence shape ([`crate::ask::AskShape::Evidence`]), which differs from
+//! plain `ask` in one way: every implementation hit is ordered ahead of every
+//! test hit before the budget cut ([`crate::ask::implementation_first`]). The
 //! page is budgeted by [`fold_aware_take`] rather than `ask`'s take, so a hit
 //! an earlier hit already prints costs only its lead and the same budget can
 //! hold more hits; `tokens_used` is recomputed after folding, so it describes

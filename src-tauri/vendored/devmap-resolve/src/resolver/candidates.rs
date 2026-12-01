@@ -27,7 +27,7 @@ impl Resolver {
             Self::parent_dir(file)
         } else if hidden_somewhere && Self::visibility_hides_from_global_rung(family) {
             match family {
-                LangFamily::Rust => self.rust_crate_src_root(file),
+                LangFamily::Rust => self.rust_module_graph.crate_view_key(file),
                 _ => file.to_string(),
             }
         } else {
@@ -74,7 +74,7 @@ impl Resolver {
         ) {
             return skipped(&mut cache, key, error);
         }
-        let mut candidates = Vec::new();
+        let mut raw_candidates = Vec::new();
         let mut retained = 0u64;
         for (path, kind, candidate_family, identity) in hits {
             if family.admits(*candidate_family)
@@ -91,7 +91,7 @@ impl Resolver {
                 retained = retained.saturating_add(
                     (std::mem::size_of::<(String, String)>() + path.len() + identity.len()) as u64,
                 );
-                candidates.push((path.clone(), identity.to_string()));
+                raw_candidates.push((path.clone(), *kind, identity.to_string()));
             }
         }
         if let Err(error) = charge(
@@ -102,24 +102,16 @@ impl Resolver {
         ) {
             return skipped(&mut cache, key, error);
         }
-        // A Java *record* and its canonical constructor are one declaration of the
-        // name, not two: `new Canon(1, 2)` names the record, whose constructor
-        // runs. A record with an explicit or compact canonical constructor lost
-        // its `new` binding when the record became a symbol, because `Canon` and
-        // `Canon.Canon` made two declarations where base (the record not a symbol)
-        // had one. A plain class and its constructors stay as they were: that
-        // collapse is carded to the C-style Java step (J-T1).
-        if !self.java_records.is_empty() {
-            let records: BTreeSet<(String, String)> = candidates
-                .iter()
-                .filter(|candidate| self.java_records.contains(*candidate))
-                .cloned()
-                .collect();
-            candidates.retain(|(path, identity)| {
-                let owner = identity.strip_suffix(&format!(".{name}"));
-                !owner.is_some_and(|owner| records.contains(&(path.clone(), owner.to_string())))
-            });
+        if family == LangFamily::CStyle && raw_candidates.len() > 1 {
+            if let Some(unique_impl) = Self::collapse_cstyle_header_and_unique_impl(&raw_candidates)
+            {
+                raw_candidates = vec![unique_impl];
+            }
         }
+        let mut candidates: Vec<(String, String)> = raw_candidates
+            .into_iter()
+            .map(|(path, _, identity)| (path, identity))
+            .collect();
         let declarations = candidates.len();
         candidates.sort();
         candidates.dedup();
@@ -170,6 +162,54 @@ impl Resolver {
         Ok(candidates)
     }
 
+    /// Within `global_candidates` for `LangFamily::CStyle`, when surviving
+    /// visible candidates all share the same bare/qualified symbol name and
+    /// `SymbolKind` and consist of header declaration(s)
+    /// (`.h`/`.hh`/`.hpp`/`.hxx`/`.cuh`) plus **exactly one** non-header
+    /// implementation definition (`.cpp`/`.cc`/`.cxx`/`.C`/`.c`/`.m`/`.mm`/`.cu`),
+    /// collapse to that unique non-header definition.
+    ///
+    /// Two or more non-header definitions, two or more headers with no unique
+    /// non-header definition, differing qualified names, or mixed kinds
+    /// (`Function` + `Method`) return `None` so they remain strictly
+    /// `AmbiguousGlobal`.
+    fn collapse_cstyle_header_and_unique_impl(
+        candidates: &[(String, SymbolKind, String)],
+    ) -> Option<(String, SymbolKind, String)> {
+        let first = candidates.first()?;
+        if candidates.len() <= 1 {
+            return None;
+        }
+        let expected_kind = first.1;
+        fn canonical_sym(identity: &str) -> &str {
+            let tail = identity.rsplit_once("::").map_or(identity, |(_, sym)| sym);
+            devmap_extract::model::cfg_copy_base(tail).unwrap_or(tail)
+        }
+        let expected_sym = canonical_sym(&first.2);
+        let mut header_count = 0usize;
+        let mut unique_impl: Option<&(String, SymbolKind, String)> = None;
+        for item in candidates {
+            if item.1 != expected_kind || canonical_sym(&item.2) != expected_sym {
+                return None;
+            }
+            if cpp_using::is_cpp_header_file(&item.0) {
+                header_count += 1;
+            } else if cpp_using::is_cpp_impl_file(&item.0) {
+                if unique_impl.is_some() {
+                    return None;
+                }
+                unique_impl = Some(item);
+            } else {
+                return None;
+            }
+        }
+        if header_count >= 1 {
+            unique_impl.cloned()
+        } else {
+            None
+        }
+    }
+
     /// Families whose declarations carry a visibility the extractor reads into
     /// `is_exported`, and the bare-name rung must honour (S2): a Swift
     /// `private`/`fileprivate` declaration is invisible outside its file, a
@@ -181,16 +221,27 @@ impl Resolver {
     /// `is_exported == false` as well as a `private` one, so hiding them from
     /// the global rung would drop a subclass's reach to a base declared in
     /// another file. See [`Self::visibility_hides_from_global_rung`].
+    ///
+    /// `LangFamily::CStyle` is deliberately **not** in this list: C/C++
+    /// `is_exported` encodes header-API dead-code exemption (every ordinary
+    /// non-`static` definition in a `.c`/`.cpp` file has `is_exported == false`),
+    /// not translation-unit linkage. Instead, `index_extractions` fills
+    /// `unexported_symbols` for `CStyle` solely from `Extraction::tu_private_statics`,
+    /// and [`Self::visibility_hides_from_global_rung`] hides those entries from
+    /// other files.
     pub(super) fn visibility_is_enforced(family: LangFamily) -> bool {
-        Self::visibility_hides_from_global_rung(family) || family == LangFamily::Java
+        matches!(
+            family,
+            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust | LangFamily::Java
+        )
     }
 
-    /// Families whose unexported declarations the global rung may not offer to
-    /// another file.
+    /// Families whose unexported declarations (or, for `CStyle`, TU-private
+    /// `static` free functions) the global rung may not offer to another file.
     pub(super) fn visibility_hides_from_global_rung(family: LangFamily) -> bool {
         matches!(
             family,
-            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust
+            LangFamily::Swift | LangFamily::JsTs | LangFamily::Rust | LangFamily::CStyle
         )
     }
 
@@ -226,8 +277,7 @@ impl Resolver {
         {
             return true;
         }
-        family == LangFamily::Rust
-            && self.rust_crate_src_root(file) == self.rust_crate_src_root(path)
+        family == LangFamily::Rust && self.rust_module_graph.shares_crate_or_unowned(file, path)
     }
 
     /// Swift: whether the member `hit` (a `type_methods` entry) of the type
@@ -338,16 +388,15 @@ impl Resolver {
     }
 
     /// Whether the bare-name rung must decline the one namesake it found
-    /// because the call is written in provably plain C and the namesake is a
-    /// method.
+    /// because the call is written in plain C and the namesake is a method.
     ///
-    /// C has no methods and no implicit `this`, so a bare `name()` in a `.c`
-    /// file never calls a `SymbolKind::Method` of C++, Objective-C or CUDA,
-    /// although `CStyle` is one family for all four. The caller must be a
-    /// lowercase `.c` file: extraction reads every `.h` as C although a header
-    /// may be C++, and `.C` is C++ by convention, so neither proves the caller
-    /// has no implicit `this` (ft-915ee323, an extractor change, owns that
-    /// residual).
+    /// C has no methods and no implicit `this`, so a bare `name()` in plain C
+    /// source never calls a `SymbolKind::Method` of C++, Objective-C or CUDA,
+    /// although `CStyle` is one family for all four. The caller's effective
+    /// language is read from `code_language_of(&ext.language, &ext.engine)`:
+    /// `.c` files and plain-C `.h` headers answer `"c"` (gated), whereas `.C`
+    /// files and C++ `.h` headers re-parsed under `tree-sitter-cpp` answer
+    /// `"cpp"` (not gated, so implicit-`this` calls keep binding).
     ///
     /// This is a post-lookup refusal, never a change to the candidate set: the
     /// set is built and charged exactly as before (one cache entry and one
@@ -359,16 +408,12 @@ impl Resolver {
     pub(super) fn plain_c_caller_declines_method(
         &self,
         family: LangFamily,
-        file: &str,
+        effective_lang: &str,
         name: &str,
         target_file: &str,
         target_identity: &str,
     ) -> bool {
-        if family != LangFamily::CStyle
-            || std::path::Path::new(file)
-                .extension()
-                .is_none_or(|extension| extension != "c")
-        {
+        if family != LangFamily::CStyle || effective_lang != "c" {
             return false;
         }
         let mut kinds = self
@@ -664,22 +709,34 @@ impl Resolver {
                 .get(&ext.file_path)
                 .and_then(|bindings| bindings.get(name))
             {
-                return Ok((
-                    target_f.clone(),
-                    Resolution::ImportScoped {
-                        target_symbol: target_symbol.clone(),
-                        target_file: target_f.clone(),
-                        imported_from: name.to_string(),
-                    },
-                ));
+                let target_identity = self.qualified_for(target_f, target_symbol);
+                if family != LangFamily::CStyle
+                    || self.candidate_is_visible_from(
+                        family,
+                        &ext.file_path,
+                        target_f,
+                        &target_identity,
+                    )
+                {
+                    return Ok((
+                        target_f.clone(),
+                        Resolution::ImportScoped {
+                            target_symbol: target_symbol.clone(),
+                            target_file: target_f.clone(),
+                            imported_from: name.to_string(),
+                        },
+                    ));
+                }
             }
         }
         let family_hits: Vec<_> = hits
             .iter()
-            .filter(|(path, _, candidate_family, _)| {
+            .filter(|(path, _, candidate_family, identity)| {
                 family.admits(*candidate_family)
                     && (*candidate_family != LangFamily::Go
                         || Self::go_symbol_visible_from(&ext.file_path, path, name))
+                    && (*candidate_family != LangFamily::CStyle
+                        || self.candidate_is_visible_from(family, &ext.file_path, path, identity))
                     && qualifier.is_none_or(|qualifier| {
                         let dir = Self::parent_dir(path);
                         let stem = path

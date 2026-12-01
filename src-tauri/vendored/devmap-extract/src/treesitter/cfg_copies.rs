@@ -24,8 +24,34 @@ struct Rename {
 /// Returns false when the extraction deadline passes. The caller refuses the
 /// file: a half-applied split is not a complete read. No IO. The clock is the
 /// one the walk already armed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
-    if extraction.language != "rust" {
+    let mut statics = Vec::new();
+    let lang = extraction.language.clone();
+    split_cfg_copies(extraction, &lang, None, &mut statics)
+}
+
+/// Split later conditional-compilation copies (`#[cfg]` in Rust, `#if` /
+/// distinct Objective-C `@implementation` blocks in C/C++/Objective-C/CUDA)
+/// onto their own qualified names (`name@<start_byte>`).
+///
+/// Earliest non-overlapping span keeps the bare name; each later copy gets
+/// `@<start_byte>` and its calls, references, local bindings, scope locals,
+/// wiring annotations, and TU-private static entries are retargeted to match.
+///
+/// For C-family grammars, duplicate symbols in the same
+/// `(enclosing_preproc_branch, enclosing_objc_implementation)` scope — such as
+/// C++ function/method overloads (`void set_data(int); void set_data(float);`)
+/// or C forward-declaration + definition pairs (`typedef struct T T; struct T {
+/// ... };`) — are NEVER split.
+pub(super) fn split_cfg_copies(
+    extraction: &mut Extraction,
+    effective_lang: &str,
+    root: Option<tree_sitter::Node<'_>>,
+    tu_private_static_spans: &mut [(String, crate::model::Span)],
+) -> bool {
+    let is_c_family = super::is_c_family_grammar(effective_lang);
+    if effective_lang != "rust" && !is_c_family {
         return true;
     }
     if walk_deadline_passed() {
@@ -36,13 +62,32 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
         if index.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
             return false;
         }
-        if matches!(symbol.kind, SymbolKind::Function | SymbolKind::Method) {
+        let splittable = matches!(
+            symbol.kind,
+            SymbolKind::Function | SymbolKind::Method | SymbolKind::Struct | SymbolKind::Enum
+        ) || (is_c_family && matches!(symbol.kind, SymbolKind::Class));
+        if splittable {
             groups
                 .entry(symbol.qualified_name.clone())
                 .or_default()
                 .push(index);
         }
     }
+    let has_duplicates = groups.values().any(|indexes| indexes.len() >= 2);
+    if !has_duplicates {
+        return !walk_deadline_passed();
+    }
+    let c_family_scopes = if is_c_family {
+        let Some(root_node) = root else {
+            return !walk_deadline_passed();
+        };
+        match collect_c_family_branch_scopes(root_node) {
+            Some(scopes) => Some(scopes),
+            None => return false,
+        }
+    } else {
+        None
+    };
     let mut taken: BTreeSet<String> = extraction
         .symbols
         .iter()
@@ -53,7 +98,16 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
         if walk_deadline_passed() {
             return false;
         }
-        renames.extend(plan_group(&extraction.symbols, &indexes, &mut taken));
+        if let Some(scopes) = c_family_scopes.as_deref() {
+            renames.extend(plan_c_family_group(
+                &extraction.symbols,
+                &indexes,
+                scopes,
+                &mut taken,
+            ));
+        } else {
+            renames.extend(plan_group(&extraction.symbols, &indexes, &mut taken));
+        }
     }
     if renames.is_empty() {
         return !walk_deadline_passed();
@@ -81,7 +135,170 @@ pub(super) fn split_rust_cfg_copies(extraction: &mut Extraction) -> bool {
     if !retarget_bindings(extraction, &renames) {
         return false;
     }
+    retarget_wiring(extraction, &renames);
+    retarget_tu_private_statics(tu_private_static_spans, &renames);
     duplicate_scope_locals(extraction, &renames)
+}
+
+fn retarget_wiring(extraction: &mut Extraction, renames: &[Rename]) {
+    let mut extra = Vec::new();
+    for annotation in &extraction.wiring {
+        for rename in renames {
+            if annotation.target_symbol == rename.old {
+                extra.push(crate::model::WiringAnnotation {
+                    kind: annotation.kind,
+                    target_symbol: rename.new_name.clone(),
+                    details: annotation.details.clone(),
+                });
+            }
+        }
+    }
+    for item in extra {
+        if !extraction.wiring.iter().any(|existing| {
+            existing.kind == item.kind
+                && existing.target_symbol == item.target_symbol
+                && existing.details == item.details
+        }) {
+            extraction.wiring.push(item);
+        }
+    }
+}
+
+fn retarget_tu_private_statics(
+    tu_private_static_spans: &mut [(String, crate::model::Span)],
+    renames: &[Rename],
+) {
+    for (qname, span) in tu_private_static_spans.iter_mut() {
+        if let Some(rename) = renames
+            .iter()
+            .find(|r| *qname == r.old && r.start == span.start_byte && r.end == span.end_byte)
+        {
+            qname.clone_from(&rename.new_name);
+        }
+    }
+}
+
+struct BranchScope {
+    start_byte: usize,
+    end_byte: usize,
+    node_id: usize,
+}
+
+fn collect_c_family_branch_scopes(root: tree_sitter::Node<'_>) -> Option<Vec<BranchScope>> {
+    let mut scopes = Vec::new();
+    let mut stack = vec![root];
+    let mut cursor = root.walk();
+    let mut visited = 0usize;
+    while let Some(node) = stack.pop() {
+        if visited.is_multiple_of(DEADLINE_CHECK_STRIDE as usize) && walk_deadline_passed() {
+            return None;
+        }
+        visited += 1;
+        if matches!(
+            node.kind(),
+            "preproc_if"
+                | "preproc_ifdef"
+                | "preproc_elif"
+                | "preproc_elifdef"
+                | "preproc_else"
+                | "class_implementation"
+                | "category_implementation"
+        ) {
+            scopes.push(BranchScope {
+                start_byte: node.start_byte(),
+                end_byte: node.end_byte(),
+                node_id: node.id(),
+            });
+        }
+        cursor.reset(node);
+        if cursor.goto_first_child() {
+            let mut children = Vec::new();
+            loop {
+                children.push(cursor.node());
+                if !cursor.goto_next_sibling() {
+                    break;
+                }
+            }
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+    }
+    Some(scopes)
+}
+
+fn c_family_branch_key(start_byte: usize, end_byte: usize, scopes: &[BranchScope]) -> Vec<usize> {
+    scopes
+        .iter()
+        .filter(|scope| scope.start_byte <= start_byte && end_byte <= scope.end_byte)
+        .map(|scope| scope.node_id)
+        .collect()
+}
+
+fn plan_c_family_group(
+    symbols: &[ExtractedSymbol],
+    indexes: &[usize],
+    scopes: &[BranchScope],
+    taken: &mut BTreeSet<String>,
+) -> Vec<Rename> {
+    if indexes.len() < 2 {
+        return Vec::new();
+    }
+    let kind = symbols[indexes[0]].kind;
+    if indexes.iter().any(|&index| symbols[index].kind != kind) {
+        return Vec::new();
+    }
+    let mut ordered = indexes.to_vec();
+    ordered.sort_by(|&left, &right| {
+        let a = &symbols[left].span;
+        let b = &symbols[right].span;
+        (a.start_byte, a.end_byte).cmp(&(b.start_byte, b.end_byte))
+    });
+    for pair in ordered.windows(2) {
+        let earlier = &symbols[pair[0]].span;
+        let later = &symbols[pair[1]].span;
+        if earlier.end_byte > later.start_byte {
+            return Vec::new();
+        }
+    }
+    let mut branch_groups: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    for &index in &ordered {
+        let span = &symbols[index].span;
+        let key = c_family_branch_key(span.start_byte, span.end_byte, scopes);
+        if let Some((_, members)) = branch_groups
+            .iter_mut()
+            .find(|(existing_key, _)| *existing_key == key)
+        {
+            members.push(index);
+        } else {
+            branch_groups.push((key, vec![index]));
+        }
+    }
+    // Same preprocessor branch + ObjC @implementation scope (e.g. C++
+    // overloads or C forward-decl + definition pairs): never split.
+    if branch_groups.len() < 2 {
+        return Vec::new();
+    }
+    let old = symbols[ordered[0]].qualified_name.clone();
+    let mut renames = Vec::new();
+    for (_, members) in branch_groups.into_iter().skip(1) {
+        let first_span = &symbols[members[0]].span;
+        let Some(new_name) = allocate(&old, first_span.start_byte, first_span.end_byte, taken)
+        else {
+            continue;
+        };
+        for index in members {
+            let span = &symbols[index].span;
+            renames.push(Rename {
+                old: old.clone(),
+                new_name: new_name.clone(),
+                start: span.start_byte,
+                end: span.end_byte,
+                index,
+            });
+        }
+    }
+    renames
 }
 
 fn plan_group(
