@@ -25,6 +25,8 @@
   } from "../terminal/recipient";
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
+  import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import { fetchAgentPeers } from "../agents/collaboration";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import { resolveFileOpen, sidebarNavStore, type ResolvedFileOpen, type SidebarFileOpenTarget } from "../sidebar/layoutStore";
   import { lastSurface } from "../ui/lastSurface";
@@ -221,11 +223,9 @@
   import RepoLogo from "./RepoLogo.svelte";
   import {
     activateTab,
-    buildPairHandoffPrompt,
     childTabsForParent,
     dockTabTypesFor,
     offeredDockTabKind,
-    resolvePairHandoffTargets,
     sessionTypesFor,
     canOpenTab,
     MAX_STRIP_TABS,
@@ -247,7 +247,6 @@
     setTabStartDir,
     setTabInitialCommand,
     type BrowserPageState,
-    type PairHandoffTarget,
     type ResumeLaunch,
     setTabTitle,
     setTabUrl,
@@ -1465,10 +1464,64 @@
   const activeChildTabs = $derived(
     childTabsForParent(tabState, activeBackendSessionId, tabStatuses),
   );
-  const pairHandoffTargets = $derived(
-    splitRoot ? resolvePairHandoffTargets(tabState.tabs, visibleIds, activeId, tabStatuses) : [],
-  );
-  const pairHandoffTarget = $derived(pairHandoffTargets[0] ?? null);
+  // Split peers: the backend learns which panes share a split, so the agents in them can find and
+  // message each other (`split:mine`); the group chip shows how many agents a split links.
+  const splitPublish = $derived(splitPublishPayload(splitGroups, backendSessionIdByTabId));
+  const splitPublishKey = $derived(JSON.stringify(splitPublish));
+  let splitPublisher = $state.raw<ReturnType<typeof createSplitPublisher> | null>(null);
+  let splitReach = $state<Record<string, number>>({});
+  /** Live registered peer ids on each split pane's backend session, for "Message agent…". */
+  let splitPeerIds = $state<Record<string, string[]>>({});
+  $effect(() => {
+    const path = repoPath;
+    if (!path) return;
+    const publisher = createSplitPublisher({
+      repoPath: path,
+      onError: (error) => console.warn("terminal: split groups were not published", error),
+    });
+    splitPublisher = publisher;
+    // The next publisher replaces this one; a disposed one ignores later updates.
+    return () => void publisher.dispose();
+  });
+  $effect(() => {
+    void splitPublishKey;
+    const publisher = splitPublisher;
+    if (publisher) publisher.update(untrack(() => splitPublish));
+  });
+  $effect(() => {
+    void splitPublishKey;
+    const path = repoPath;
+    const groups = untrack(() => splitPublish.groups);
+    if (!path || groups.length === 0) {
+      splitReach = {};
+      splitPeerIds = {};
+      return;
+    }
+    let cancelled = false;
+    const load = () =>
+      fetchAgentPeers(path).then(
+        (snapshot) => {
+          if (cancelled) return;
+          const byTerminal = livePeerIdsByTerminal(snapshot.peers);
+          splitPeerIds = byTerminal;
+          splitReach = reachableAgentsByGroup(groups, byTerminal);
+        },
+        () => {
+          if (cancelled) return;
+          splitReach = {};
+          splitPeerIds = {};
+        },
+      );
+    // Peers register a moment after their pane starts: look again shortly, then now and then.
+    const soon = setTimeout(load, 1_500);
+    const stopEvery = createAdaptiveTimer(() => void load(), 30_000);
+    void load();
+    return () => {
+      cancelled = true;
+      clearTimeout(soon);
+      stopEvery();
+    };
+  });
   let collisionSummary = $state<CollisionRisk | null>(null);
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */
   let dockMenuOpen = $state(false);
@@ -3374,30 +3427,20 @@
     }
   }
 
-  function handOffToPairPartner(target: PairHandoffTarget | null = pairHandoffTarget) {
-    const partner = target;
-    if (!activeTab || !partner) return;
-    const visibleFileTab = tabState.tabs.find(
-      (tab) => tab.launcher === "file" && visibleIds.includes(tab.id) && tab.filePath,
-    );
-    const tail =
-      sessions[activeTab.id]?.retainedOutput() ||
-      sessions[activeTab.id]?.serializeVisualOutput() ||
-      "";
-    const prompt = buildPairHandoffPrompt({
-      fromLauncher: activeTab.launcher,
-      fromSlot: partner.fromSlot,
-      toLauncher: partner.launcher,
-      toSlot: partner.slot,
-      checkoutBranch: checkoutInfo?.currentBranch ?? null,
-      openFilePath: visibleFileTab?.filePath ?? null,
-      openFileLine: visibleFileTab?.revealLine ?? null,
-      terminalTail: tail,
+  /** Asks for a message and sends it to the agent in a split pane over the A2A bus. */
+  async function messagePaneAgent(path: string, peerId: string, paneName: string) {
+    const body = await askText({
+      title: `Message ${paneName}`,
+      message: `Sent to ${peerId} over the agent bus. It reaches the agent at its next turn or tool call; nothing is typed into its pane.`,
+      placeholder: "What should this agent know or do?",
+      confirmLabel: "Send",
+      validate: (value) => (value.trim() ? null : "Write a message first."),
     });
-    selectTab(partner.id);
-    const inserted = sessions[partner.id]?.insertText(prompt, { focus: true }) ?? false;
-    if (!inserted) {
-      sessionError = `${partner.label} session is not ready to receive input yet.`;
+    if (!body?.trim()) return;
+    try {
+      await messageSplitAgent({ repoPath: path, peerId, body: body.trim() });
+    } catch (error: unknown) {
+      sessionError = describeError(error, "terminal");
     }
   }
 
@@ -5534,6 +5577,15 @@
                 style:z-index={LAYERS.STICKY}
               ></span>
             {/if}
+            {#if (splitReach[segment.group.id] ?? 0) >= 2}
+              {@const linked = splitReach[segment.group.id]}
+              <span
+                data-testid="terminal-group-agent-link"
+                class="shrink-0 px-0.5 text-micro text-accent tabular-nums"
+                title={`${linked} panes in this split run agents that can message each other`}
+                aria-label={`${linked} panes in this split run agents that can message each other`}
+              >⇄{linked}</span>
+            {/if}
             {#if inlineRenameGroupId === segment.group.id}
               <input
                 bind:this={inlineRenameGroupInput}
@@ -5838,15 +5890,6 @@
             {/if}
           </div>
         {/if}
-        {#each pairHandoffTargets as target (target.id)}
-          <button
-            type="button"
-            class="gp-btn py-0! px-1.5! text-micro!"
-            data-testid="terminal-pair-handoff-btn"
-            title={`Send bounded context handoff to ${target.label}`}
-            onclick={() => handOffToPairPartner(target)}
-          ><LauncherIcon kind={target.launcher} size={11} class="shrink-0" />Hand off → {target.label}</button>
-        {/each}
         <button
           type="button"
           class="terminal-follow-agent gp-icon-btn {followAgent ? 'text-accent bg-accent/15' : ''}"
@@ -6165,6 +6208,7 @@
         {@const closableOtherIds = orderedStripTabs.filter((candidate) => candidate.id !== ctxTab.id && !candidate.pinned).map((candidate) => candidate.id)}
         {@const closableRightIds = ctxStripIdx >= 0 ? orderedStripTabs.slice(ctxStripIdx + 1).filter((candidate) => !candidate.pinned).map((candidate) => candidate.id) : []}
         {@const endedTabIds = orderedStripTabs.filter((candidate) => tabStatuses[candidate.id] === "exited").map((candidate) => candidate.id)}
+        {@const ctxPeerId = ctxGroup ? (splitPeerIds[backendSessionIdByTabId[ctxTab.id] ?? ""]?.[0] ?? null) : null}
         <div
           {@attach focusFirstContextMenuItem}
           use:portal={"body"}
@@ -6188,6 +6232,26 @@
             {/if}
           </div>
           <div class="gp-menu-sep my-0.5" role="separator"></div>
+          {#if ctxPeerId && repoPath}
+            <button
+              type="button"
+              role="menuitem"
+              class="gp-menu-item text-textMuted"
+              data-testid="terminal-tab-ctx-message-agent"
+              title={`Send a message to ${ctxPeerId} over the agent bus; it arrives through the agent's hooks`}
+              onclick={() => {
+                const peerId = ctxPeerId;
+                const path = repoPath;
+                const name = tabLabel(ctxTab);
+                closeChrome();
+                void messagePaneAgent(path, peerId, name);
+              }}
+            >
+              <Send size={13} class="shrink-0" />
+              <span>Message Agent…</span>
+            </button>
+            <div class="gp-menu-sep my-0.5" role="separator"></div>
+          {/if}
           {#if ctxCanPairWithActive}
             <button
               type="button"

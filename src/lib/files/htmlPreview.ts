@@ -320,14 +320,26 @@ export interface InlinedAssetResult {
 const SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
 const EXTERNAL_URL_RE = /^(?:https?:|\/\/)/i;
 
+const BASIC_ENTITY_VALUES: Readonly<Record<string, string>> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  "#39": "'",
+  apos: "'",
+  nbsp: " ",
+};
+
+/**
+ * Decodes the basic named entities exactly once, in a single left-to-right pass.
+ * Sequential per-entity replaces would decode `&amp;lt;` twice (to `<`); here it
+ * decodes to the literal text `&lt;`, so the later `escapeAttrValue` escapes once.
+ */
 function decodeBasicEntities(text: string): string {
-  return text
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&nbsp;/gi, " ");
+  return text.replace(
+    /&(amp|lt|gt|quot|#39|apos|nbsp);/gi,
+    (_match, name: string) => BASIC_ENTITY_VALUES[name.toLowerCase()],
+  );
 }
 
 function escapeAttrValue(value: string): string {

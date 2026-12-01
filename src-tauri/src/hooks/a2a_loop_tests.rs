@@ -21,13 +21,39 @@ fn peer_ids() -> (String, String) {
     (format!("claude:{CLAUDE_SID}"), format!("agy:{AGY_SID}"))
 }
 
+#[cfg(unix)]
+thread_local! {
+    /// One stand-in agent process per peer, per test thread: a caller is who its ancestor
+    /// process says it is, so two peers must be two processes.
+    static AGENT_PROCESSES: [crate::mcp::a2a::StandInProcess; 2] = [
+        crate::mcp::a2a::StandInProcess::spawn(),
+        crate::mcp::a2a::StandInProcess::spawn(),
+    ];
+}
+
+/// The pid of the process standing in for the peer with session `sid`.
+#[cfg(unix)]
+fn agent_pid(sid: &str) -> Option<u32> {
+    let index = match sid {
+        CLAUDE_SID => 0,
+        AGY_SID => 1,
+        _ => return None,
+    };
+    Some(AGENT_PROCESSES.with(|procs| procs[index].pid()))
+}
+
+#[cfg(not(unix))]
+fn agent_pid(_sid: &str) -> Option<u32> {
+    None
+}
+
 fn register(repo: &str, provider: &str, sid: &str) {
     let args = json!({
         "repo_path": repo,
         "provider": provider,
         "surface": "terminal",
         "provider_session_id": sid,
-        "pid": std::process::id(),
+        "pid": agent_pid(sid).unwrap_or_else(std::process::id),
     });
     crate::mcp::parse::<crate::mcp::AgentRegisterArgs>("waylode_agent_register", &args)
         .and_then(crate::mcp::a2a::handle_agent_register)
@@ -39,6 +65,21 @@ fn send(repo: &str, extra: serde_json::Value) -> serde_json::Value {
     for (key, value) in extra.as_object().expect("object") {
         args[key] = value.clone();
     }
+    // The sender's own process is the caller: the process its peer record names, which a hook
+    // may have re-recorded since registration. A sender that is no registered peer has none.
+    let sender_pid = args["from_peer"]
+        .as_str()
+        .and_then(|peer| peer.split_once(':'))
+        .filter(|(_, sid)| agent_pid(sid).is_some())
+        .and_then(|(_, sid)| {
+            crate::engine::agent_bus::list_reconciled_peers(repo)
+                .ok()?
+                .into_iter()
+                .find(|p| p.record.provider_session_id.as_deref() == Some(sid))?
+                .record
+                .pid
+        });
+    let _ancestor = sender_pid.map(crate::mcp::a2a::TestAncestor::bind);
     crate::mcp::parse::<crate::mcp::AgentSendArgs>("waylode_agent_send", &args)
         .and_then(crate::mcp::a2a::handle_agent_send)
         .expect("send")

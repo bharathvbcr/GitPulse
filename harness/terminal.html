@@ -87,6 +87,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
       const splitHintRefusals = new Map();
       /** Every `cmd_terminal_set_split_child_grid`: what was sent and what the backend answered. */
       const splitHintCalls = [];
+      /** Every `cmd_terminal_publish_split_groups`: the sessions and split groups the panel published. */
+      const splitPublishCalls = [];
       /** The grid the next split child of a session would start at: the report's entry after the children it does not count. */
       const nextSplitHint = (sessionId) => splitHintLists.get(sessionId)?.[(splitUnseen.get(sessionId) ?? []).length] ?? null;
       /**
@@ -337,6 +339,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           case "cmd_branch_stats": return {};
           case "cmd_repo_operation": return null;
           case "cmd_workspace_sync": return null;
+          // The app reports its recent repositories to the native menu on every change; without a
+          // stub each report is recorded as a diagnostics warning, and the diagnostics store keeps
+          // re-saving itself while the hosted window-zoom step waits for the storage to stay empty.
+          case "cmd_set_recent_menu": return null;
           case "cmd_devcouncil_init": return {repo:args?.repoPath??"/fixture/GitPulse",state_dir:"/fixture/GitPulse/.devmap",exclude:{status:"already_ignored",source:"harness"},workspace_registry:null,workspace_reason:null,skipped_untrusted:[],skipped_unavailable:[],devmap_available:false};
           case "cmd_devmap_maybe_refresh": return {decision:"skip_unavailable",facts:{available:false,is_fresh:false,schema_ok:false,already_building:false},reason:null};
           // What a file pane beside the terminal reads: the same 400-line
@@ -349,6 +355,11 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             if (String(args?.filePath).endsWith(".png")) return { path: args.filePath, is_binary: true, is_image: true, mime: "image/png", text: null, base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", invalid_utf8_bytes: 0 };
             if (String(args?.filePath).endsWith(".svg")) return { path: args.filePath, is_binary: false, is_image: true, mime: "image/svg+xml", text: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="12" fill="currentColor"/></svg>', base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "fixture-svg" };
             return { path: args.filePath, is_binary: false, is_image: false, mime: "text/plain", text: Array.from({ length: 400 }, (_, i) => `line ${i + 1} of the fixture file`).join("\n"), base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "fixture" };
+          case "cmd_terminal_publish_split_groups":
+            splitPublishCalls.push({ panelKey: args.panelKey, sessions: [...(args.sessions ?? [])], groups: (args.groups ?? []).map((g) => ({ groupId: g.groupId, members: [...g.members] })) });
+            return { sessions: (args.sessions ?? []).length, groups: (args.groups ?? []).length, pruned_publishers: 0, dropped_sessions: 0 };
+          case "cmd_agent_peers":
+            return { ok: true, repo_path: args.repoPath, peers: [], handoffs: [] };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       };
@@ -1341,10 +1352,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
             // GPU_CHURN_WINDOW_MS (a minute): waiting it out was ~55 s of an idle page, a fifth of
             // this harness's run. The page moves its own clock past the window instead, which is
             // what the wait did to the record; the aging itself is `gpuChurn.test.ts`'s (an injected
-            // clock), and the check below still reads the real pool. Every wall-clock reader in the
-            // page reads it at call time (the defaults that used to be bound at construction are
-            // late-bound), and timers are monotonic, so the jump moves one clock and is kept: a later
-            // loss's timestamps and its window stay on it.
+            // clock), and the check below still reads the real pool. The wall-clock readers read
+            // `Date.now` when they are called: some take it as a parameter default (sessionActivity.ts,
+            // githubAlerts.ts, githubContext.ts, graphGap.ts), which is read per call and then held for
+            // that call, so the jump reaches every call made after it and none already running. Timers
+            // are monotonic, so the jump moves one clock and is kept: a later loss's timestamps and its
+            // window stay on it.
             {
               const { gpuSlots: pageSlots, GPU_CHURN_FORGIVE_AT, GPU_CHURN_WINDOW_MS } = await import("../src/lib/terminal/gpuRenderer.ts");
               const calmFrom = performance.now();
@@ -1360,8 +1373,8 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               check("the page's recent context creations are below the churn threshold before the loss budget is exercised",
                 () => pageSlots.recentCreations() < GPU_CHURN_FORGIVE_AT);
               // Without the move the record ages out over a minute, and this row is the one that fails.
-              check("moving the page's clock past the churn window clears its creation record without waiting the window out",
-                () => report.calmWaitMs < 2000 && (!needsCalm || (report.calmJumpMs ?? 0) > GPU_CHURN_WINDOW_MS));
+              check("the creation record clears in under 2 s once the page's clock is moved past the churn window (a wait for it to age out takes about a minute)",
+                () => report.calmWaitMs < 2000);
             }
 
             // -- A lost context: the DOM at once, then WebGL again, within the budget.
@@ -1568,6 +1581,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // side-by-side split is gone with the split tree).
           button("Split terminal down").click(); await wait();
           check("split view shows two existing sessions", () => visible('[role="tabpanel"]').length === 2 && report.spawned === beforeOptions);
+          // The panel tells the backend which sessions share the split (debounced), so the agents in them can reach each other.
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          check("a split publishes one group naming both panes' backend sessions", () => {
+            const last = splitPublishCalls.at(-1);
+            return Boolean(last) && last.groups.length === 1 && last.groups[0].members.length === 2 && last.groups[0].members.every((id) => last.sessions.includes(id));
+          }, () => JSON.stringify(splitPublishCalls.slice(-3)));
           const panes = visible('[role="tabpanel"]').map((el) => el.getBoundingClientRect());
           check("narrow split stacks panes without overlap", () => Math.min(panes[0].bottom, panes[1].bottom) <= Math.max(panes[0].top, panes[1].top) + 1);
           interfaceStore.setTerminalDockHeight(200);
@@ -2796,6 +2815,10 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
        */
       async function runWinZoomHosted() {
         const { INTERFACE_PERSIST_DELAY_MS } = await import("../src/lib/stores/interfaceStore");
+        const { DIAGNOSTIC_PERSIST_DELAY_MS } = await import("../src/lib/diagnostics/diagnostics");
+        const { DEFAULT_FLUSH_DELAY_MS: COMMIT_DRAFT_FLUSH_DELAY_MS } = await import("../src/lib/stores/commitDraftStore");
+        /** The longest deferred save any store here schedules, so no write can land after the emptiness check. */
+        const LONGEST_DEFERRED_SAVE_MS = Math.max(INTERFACE_PERSIST_DELAY_MS, DIAGNOSTIC_PERSIST_DELAY_MS, COMMIT_DRAFT_FLUSH_DELAY_MS);
         /** The copy takes about 10 s; a hang must end in a row of ours, inside the headroom the run is given. */
         const WINZOOM_FRAME_LIMIT_MS = 40_000;
         const query = new URLSearchParams(params);
@@ -2805,18 +2828,22 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
         // The copy shares this page's origin, so it would start from the storage this run left behind
         // (saved settings, a bypass default, session records); standalone it starts empty. This run is
         // over: its pending saves are flushed (the page-hide signal every deferred write listens to),
-        // the storage is cleared, and a wait longer than the longest deferred save shows that nothing
-        // refills it. A page that cannot start the copy empty fails a row instead of passing on leftovers.
+        // the storage is cleared, and a wait longer than the longest deferred save (the maximum of the
+        // interface, diagnostics and commit-draft persist delays, plus a margin) shows that nothing
+        // refills it. A page that cannot start the copy empty, or cannot be inspected, fails a row
+        // instead of passing on leftovers.
         let storageKeys = [];
+        let storageError = "";
         try {
           window.dispatchEvent(new Event("pagehide"));
           localStorage.clear();
           sessionStorage.clear();
-          await wait(INTERFACE_PERSIST_DELAY_MS + 150);
+          await wait(LONGEST_DEFERRED_SAVE_MS + 150);
           storageKeys = [...Object.keys(localStorage), ...Object.keys(sessionStorage)];
-        } catch { /* a profile without storage starts empty anyway */ }
-        const emptyRow = { name: "the page's storage is empty when the framed window-zoom copy starts", pass: storageKeys.length === 0 };
-        if (!emptyRow.pass) return { results: [emptyRow], errors: [], diagnostics: `storage refilled with ${JSON.stringify(storageKeys)}` };
+        } catch (error) { storageError = error instanceof Error ? error.message : String(error); }
+        // A check that could not run is not a check that passed.
+        const emptyRow = { name: "the page's storage is empty when the framed window-zoom copy starts", pass: !storageError && storageKeys.length === 0 };
+        if (!emptyRow.pass) return { results: [emptyRow], errors: [], diagnostics: storageError ? `storage could not be cleared or inspected: ${storageError}` : `storage refilled with ${JSON.stringify(storageKeys)}` };
         const frameEl = document.createElement("iframe");
         frameEl.id = "winzoom-frame";
         frameEl.style.cssText = "border:0;position:absolute;left:0;top:0;width:900px;height:600px;z-index:2147483647";

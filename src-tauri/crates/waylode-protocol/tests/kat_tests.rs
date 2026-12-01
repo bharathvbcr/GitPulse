@@ -544,6 +544,66 @@ fn kat_msg1_replay_guard_is_not_flushed_by_junk_frames() {
     ));
 }
 
+/// A handshake that has read one tampered message is never used again
+/// (RUSTSEC-2026-0626: `snow` < 0.10.2 rolls back the symmetric state but not
+/// the cipher key, so the same state must not read a second message). The
+/// genuine msg1 then goes to a fresh responder, which completes the handshake.
+#[test]
+fn kat_a_failed_handshake_state_refuses_every_later_message() {
+    let (identity_pub, host_cert, mobile_cert) = fixture_certs();
+    let stream_id = "dev_host_01:42";
+    let host_epoch = 42u64;
+    let responder = || {
+        NoiseHandshake::new_responder(
+            &HOST_X_SECRET,
+            &mobile_cert,
+            &identity_pub,
+            RevocationPolicy::NeverIssued { min_version: 0 },
+            NOW,
+            stream_id,
+            host_epoch,
+        )
+        .expect("responder")
+    };
+    let mut initiator = NoiseHandshake::new_initiator(
+        &MOBILE_X_SECRET,
+        &host_cert,
+        &identity_pub,
+        RevocationPolicy::NeverIssued { min_version: 0 },
+        NOW,
+        stream_id,
+        host_epoch,
+    )
+    .expect("initiator");
+    let m1 = initiator.write_message(&[]).expect("m1");
+    let mut tampered = m1.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+
+    let mut poisoned = responder();
+    assert!(
+        poisoned.read_message(&tampered).is_err(),
+        "a tampered msg1 must fail"
+    );
+    let again = poisoned.read_message(&m1);
+    assert!(
+        matches!(&again, Err(ProtocolError::Noise(m)) if m.contains("already failed")),
+        "a failed state must refuse even a genuine msg1: {again:?}"
+    );
+    assert!(
+        poisoned.write_message(&[]).is_err(),
+        "nor write after failing"
+    );
+
+    let mut fresh = responder();
+    fresh
+        .read_message(&m1)
+        .expect("a fresh responder reads the genuine msg1");
+    let m2 = fresh.write_message(&[]).expect("m2");
+    initiator.read_message(&m2).expect("initiator reads m2");
+    assert!(fresh.is_handshake_finished() && initiator.is_handshake_finished());
+}
+
 #[test]
 fn kat_noise_ik_sliding_replay_window_accepts_in_window_reorder_and_rejects_duplicates_and_below_window(
 ) {

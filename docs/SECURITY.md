@@ -638,7 +638,29 @@ flowchart TD
   reader's). A caller bound to another session or process gets a peek from
   `waylode_agent_wait` (whose default is to acknowledge) and a
   `reader_spoof_refused` error from an explicit `ack: true`. A caller with no
-  identity evidence at all (the CLI, the desktop app) is treated as for a send.
+  identity evidence at all (a person's shell, a script) is treated as for a send.
+- **What counts as identity evidence.** Only the caller's own agent ancestor
+  process: the walk up the process table from the MCP server finds the agent
+  (Claude, Codex, Cursor, Grok, Antigravity, Manvi) that launched it, and that
+  process is evidence for a peer only when a *live* peer is registered under
+  the same pid and, where both sides recorded one, the same process start
+  stamp (a reused pid has another). The caller's environment is a claim, not
+  evidence: `WAYLODE_SESSION_ID` / `GITPULSE_SESSION_ID` and
+  `WAYLODE_TERMINAL_SESSION` / `GITPULSE_TERMINAL_SESSION` name ids that
+  `waylode_agent_peers` lists to every caller, and a process writes its own
+  environment, so a plain shell could present any live peer's ids. They no
+  longer prove a session for a send, handoff, update, result, acknowledgement,
+  registration update or deregistration. A caller that proves it is another
+  session is refused as that peer whatever its liveness; one that proves
+  nothing is refused as a *live* peer bound to a provider session (a
+  `sender_spoof_refused` for a send, a peek for a read), and keeps access to a
+  peer that is exited, has no bound session, or is owned by the serving process
+  itself. A session capability token (`WAYLODE_SESSION_TOKEN`) is verified
+  inside the desktop app and is not consulted by this check. Not covered: a
+  same-uid process can still spawn under, or ptrace, an agent process and so
+  acquire that agent's ancestry, and an agent registered without a pid has no
+  process to prove (it is treated as having no evidence, so it can be peeked
+  but not acknowledged as itself until it registers with its pid).
 
 ### Local Dependency Scans Read, They Do Not Build
 - Health's local dependency scan runs whichever audit CLIs are already on
@@ -1053,12 +1075,25 @@ number and cannot see the patch; `apps/mobile/__tests__/dependency-advisories.te
 is the check that the patched decoder is the one resolved and is linear on the
 advisory's payload.
 
+On 2026-12-01, RUSTSEC-2026-0626 (`snow` restores its symmetric state but not
+its cipher key after a bad handshake message) is handled in Waylode's own code:
+`waylode-protocol`'s `NoiseHandshake` refuses every message after its first
+failure, so no handshake state processes a message after a tampered one. The
+fixed `snow` 0.10.2 is inside the publish cooldown, so `deny.toml` carries a
+reasoned exception to revisit by 2026-12-04.
+
 On 2026-12-01, the nine `heapless` 0.8.0 soundness advisories that `cargo audit`
-reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` under `gix-hash`)
-were checked for reachability: `faster-hex` uses `heapless` only under
-`cfg(not(feature = "alloc"))`, and `gix` enables `alloc` through `std`, so none of
-that code is compiled into Waylode. The crate is still linked because Cargo does
-not evaluate feature cfgs in target-dependency tables.
+reports as warnings (RUSTSEC-2026-0574 to -0582, via `faster-hex` 0.10 under
+`gix-hash` 0.28) were first checked for reachability: `faster-hex` used `heapless`
+only under `cfg(not(feature = "alloc"))`, and `gix` enables `alloc` through `std`,
+so none of that code was compiled into Waylode. The crate was still in the lockfile
+because Cargo does not evaluate feature cfgs in target-dependency tables, so
+Scorecard's OSV check kept reporting it. `gix` 0.91 moves `gix-hash` to `faster-hex`
+2.x, which depends on the patched `heapless` 0.9.4, and both `src-tauri/Cargo.lock`
+and `crates/waylode-worktree/Cargo.lock` now carry that line; `scripts/advisory-lockfile-contract.test.ts`
+fails if either returns to `heapless` 0.8. The same change moves `crates/waylode-worktree`
+`rustix` to 1.1.6 (RUSTSEC-2026-0486). `chrono` (RUSTSEC-2026-0543, unmaintained)
+has no replacement release and stays.
 
 On 2026-09-12, the pinned revision `ac84b24` passed `cargo audit --deny warnings`
 for 550 Rust dependencies and `npm audit` for 175 npm dependencies, with no

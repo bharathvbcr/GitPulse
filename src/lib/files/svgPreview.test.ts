@@ -524,10 +524,13 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
     const prepared = prepareSvgPreviewDocument(raw);
     expect(prepared.parseError).toBeNull();
     expect(prepared.stats.strippedStylesheetPiCount).toBe(1);
-    expect(prepared.stats.unsafeHrefCount).toBe(2);
+    // Allow-list: data:text/html, data:application/xhtml+xml, plus the file: and ftp: <image> hrefs
+    // (neither scheme is allow-listed; the old deny-list kept them) are all stripped.
+    expect(prepared.stats.unsafeHrefCount).toBe(4);
     expect(prepared.stats.unsafeSmilCount).toBe(3);
     expect(prepared.stats.animationCount).toBe(4);
     // 1 (xml-stylesheet https) + 3 (<style>: @import https, @import url file, url ftp) + 1 (inline style https) + 2 (<image> file, ftp) = 7
+    // (the two <image> hrefs are also stripped by the scheme allow-list, so they appear in unsafeHrefCount too)
     expect(prepared.stats.externalRefCount).toBe(7);
 
     const out = decodeDataUrl(prepared.dataUrl);
@@ -730,5 +733,68 @@ describe("SVG viewBox synthesis, strict XML root/case handling, and extended san
     } finally {
       Object.defineProperty(globalThis, "localStorage", { value: origStorage, configurable: true });
     }
+  });
+});
+
+describe("SVG link allow-list and metadata text (CodeQL js/incomplete-url-scheme-check, js/incomplete-multi-character-sanitization)", () => {
+  const svgWithHref = (href: string): string =>
+    `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><a href="${href}"><rect width="4" height="4"/></a></svg>`;
+
+  it.each([
+    "javascript:alert(1)",
+    "JaVaScRiPt:alert(1)",
+    "  \tjavascript:alert(1)",
+    "java&#x09;script:alert(1)",
+    "java&#10;script:alert(1)",
+    "&#106;avascript:alert(1)",
+    "&amp;#106;avascript:alert(1)",
+    "&#x6A;&#x61;vascript:alert(1)",
+    "vbscript:msgbox(1)",
+    "VBScript:msgbox(1)",
+    "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
+    "DATA:application/xhtml+xml;base64,AAAA",
+    "data:application/xml;base64,AAAA",
+    "data:;base64,AAAA",
+    "data:,hello",
+    "blob:https://example.com/uuid",
+    "file:///etc/passwd",
+    "livescript:alert(1)",
+    "java\u200bscript:alert(1)",
+    "x-unknown:payload",
+  ])("strips unsafe link value %j", (href) => {
+    const prepared = prepareSvgPreviewDocument(svgWithHref(href));
+    expect(prepared.stats.unsafeHrefCount).toBe(1);
+    expect(prepared.normalizedXml).not.toContain("href=");
+  });
+
+  it.each([
+    "#fragment",
+    "./local.png",
+    "../up/icon.svg",
+    "/abs/path.png",
+    "?q=a:b",
+    "dir/file:name.png",
+    "https://example.com/a",
+    "HTTP://example.com/a",
+    "mailto:someone@example.com",
+    "tel:+15551234567",
+    "data:image/png;base64,iVBORw0KGgo=",
+    "DATA:image/svg+xml;base64,PHN2Zy8+",
+  ])("keeps safe link value %j", (href) => {
+    const prepared = prepareSvgPreviewDocument(svgWithHref(href));
+    expect(prepared.stats.unsafeHrefCount).toBe(0);
+    expect(prepared.normalizedXml).toContain("href=");
+  });
+
+  it("extracts title text structurally: comments dropped, CDATA unwrapped, entities decoded once", () => {
+    const svg = (title: string): string =>
+      `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><title>${title}</title></svg>`;
+    expect(prepareSvgPreviewDocument(svg("<!-- hidden -->Visible")).stats.title).toBe("Visible");
+    expect(prepareSvgPreviewDocument(svg("a<![CDATA[ <b> ]]>c")).stats.title).toBe("a <b> c");
+    // Entities decode exactly once and the decoded text is never rescanned.
+    expect(prepareSvgPreviewDocument(svg("&amp;lt;!-- x --&amp;gt;")).stats.title).toBe("&lt;!-- x --&gt;");
+    expect(prepareSvgPreviewDocument(svg("&lt;!-- shown --&gt;")).stats.title).toBe("<!-- shown -->");
+    // An unterminated comment swallows the remainder rather than leaking it.
+    expect(prepareSvgPreviewDocument(svg("ok<!-- never closed")).stats.title).toBe("ok");
   });
 });

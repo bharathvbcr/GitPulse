@@ -3,9 +3,9 @@
  *
  * The dock houses more than a shell — agents, files and the policy console
  * sit beside it — but the tabs themselves are never partitioned by kind: a
- * split pair deliberately mixes a shell and an agent, and handoff runs
- * between them. So Shell is the workspace (every tab, every split) and the
- * other three are lenses that hand back to it.
+ * split pair deliberately mixes a shell and an agent side by side. So Shell
+ * is the workspace (every tab, every split) and the other three are lenses
+ * that hand back to it.
  *
  * Pure data and one small persisted store; `TerminalPanel.svelte` owns the
  * per-panel state and `DockHeader.svelte` draws the switcher.

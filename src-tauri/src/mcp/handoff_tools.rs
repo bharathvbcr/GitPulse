@@ -116,7 +116,10 @@ pub(crate) fn record_offer(p: &OfferParams) -> Result<Offered, String> {
         );
     }
     let selector = p.to_peer.trim();
-    if selector.eq_ignore_ascii_case("all") || agent_bus::provider_class_of(selector).is_some() {
+    if selector.eq_ignore_ascii_case("all")
+        || agent_bus::provider_class_of(selector).is_some()
+        || agent_bus::split_groups::is_split_selector(selector)
+    {
         return Err(
             "a handoff goes to one peer: name a peer_id, session id, role or branch (waylode_agent_send reaches several)"
                 .into(),

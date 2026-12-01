@@ -7,7 +7,7 @@
  * against the layout's own bookkeeping.
  */
 import { describe, expect, it } from "vitest";
-import { computeTabLayout, type StackingOptions, type TabLayoutResult } from "./tabGroups";
+import { computeTabLayout, type GroupingOptions, type StackingOptions, type TabLayoutResult } from "./tabGroups";
 import {
   activationStops,
   canMoveUnit,
@@ -46,17 +46,36 @@ function randomWorkspace(seed: number) {
   }
   const active = Math.floor(next() * tabs.length);
   tabs[active] = { ...tabs[active], isActive: true };
+  for (let i = 0; i < tabs.length; i += 1) {
+    if (next() < 0.2) tabs[i] = { ...tabs[i], pinned: true };
+  }
   const stacking: StackingOptions = {
     enabled: next() > 0.15,
     expanded: [],
     lastUsed: new Map(ROOTS.map((root) => [`${root}/.git`, pick(tabs).id])),
   };
-  const collapsed = GROUPS.filter((g): g is string => g !== null && next() < 0.3);
+  // Every way a group hides tabs: whole groups, collapse-inactive (everywhere
+  // or per group), and live shells kept or not.
+  const collapsed: Collapse = {
+    groups: GROUPS.filter((g): g is string => g !== null && next() < 0.3),
+    grouping: {
+      collapseInactive: next() < 0.3,
+      collapsedInactiveGroups: GROUPS.filter((g): g is string => g !== null && next() < 0.3),
+      keepActiveShells: next() < 0.5,
+    },
+    terminals: new Map(tabs.filter(() => next() < 0.2).map((tab) => [tab.path, 1])),
+  };
   return { tabs, stacking, collapsed, next, pick };
 }
 
-function draw(tabs: OpenRepoTab[], stacking: StackingOptions, collapsed: string[]): TabLayoutResult {
-  return computeTabLayout(tabs, collapsed, undefined, [], stacking);
+interface Collapse {
+  groups: string[];
+  grouping: GroupingOptions;
+  terminals: Map<string, number>;
+}
+
+function draw(tabs: OpenRepoTab[], stacking: StackingOptions, collapsed: Collapse): TabLayoutResult {
+  return computeTabLayout(tabs, collapsed.groups, collapsed.terminals, [], stacking, collapsed.grouping);
 }
 
 function apply(tabs: OpenRepoTab[], order: string[], regroup?: { ids: string[]; group: string | null }) {
@@ -68,7 +87,7 @@ function apply(tabs: OpenRepoTab[], order: string[], regroup?: { ids: string[]; 
   });
 }
 
-function checkInvariants(seed: number, tabs: OpenRepoTab[], stacking: StackingOptions, collapsed: string[]) {
+function checkInvariants(seed: number, tabs: OpenRepoTab[], stacking: StackingOptions, collapsed: Collapse) {
   const where = `seed ${seed}`;
   const layout = draw(tabs, stacking, collapsed);
   const ids = tabs.map((t) => t.id);
@@ -110,6 +129,26 @@ function checkInvariants(seed: number, tabs: OpenRepoTab[], stacking: StackingOp
       (item) => item.kind === "group-header" && item.isCollapsed && item.hasActiveTab,
     );
     expect(pill || header || group, `${where}: active tab not reachable`).toBe(true);
+  }
+
+  // 4b. A collapse never hides a pinned tab: it is its own pill, or the header
+  //     of the stack it is folded into is on screen.
+  for (const pinned of tabs.filter((t) => t.pinned)) {
+    const pill = layout.visibleTabs.some((t) => t.id === pinned.id);
+    const stackHeader = layout.visibleItems.some(
+      (item) => item.kind === "stack-header" && item.tabIds.includes(pinned.id),
+    );
+    expect(pill || stackHeader, `${where}: pinned ${pinned.id} hidden`).toBe(true);
+  }
+  // 4c. A collapsed header claims the active tab only when nothing else shows it.
+  if (active) {
+    for (const item of layout.visibleItems) {
+      if (item.kind !== "group-header" || !item.hasActiveTab) continue;
+      const shown =
+        layout.visibleTabs.some((t) => t.id === active.id) ||
+        layout.visibleItems.some((other) => other.kind === "stack-header" && other.current.id === active.id);
+      expect(item.hidesActiveTab, `${where}: hidesActiveTab`).toBe(!shown);
+    }
   }
 
   // 5. Item ids are unique — Svelte keys the strip on them.

@@ -954,7 +954,7 @@ impl Mailbox {
             } else {
                 log::warn!(
                     target: "mailbox",
-                    "downgrading unverified HumanConfirmed envelope (session={session_uuid}, request_id={request_id}) to untrusted PeerAgent framing"
+                    "downgrading unverified HumanConfirmed envelope (request_id={request_id}) to untrusted PeerAgent framing"
                 );
                 (downgraded_peer_provenance(request_id), false)
             }
@@ -2040,6 +2040,24 @@ impl Mailbox {
         self.write_u64_counter(".continuations", &key, 0, now)?;
         self.write_u64_counter(".stop_continued", &key, 0, now)?;
         Ok(true)
+    }
+
+    /// The signature of the split-group notice last shown to this session (`0`: none, or "not in
+    /// a split" was the last thing said).
+    pub(crate) fn split_notice_signature(&self, session: &str) -> Result<u64, MailboxError> {
+        let key = session_key(session)?;
+        self.read_u64_counter(".split_notice", &key)
+    }
+
+    /// Records the signature of the split-group notice just shown to this session.
+    pub(crate) fn set_split_notice_signature(
+        &self,
+        session: &str,
+        value: u64,
+    ) -> Result<(), MailboxError> {
+        let key = session_key(session)?;
+        let _session_lock = self.lock_session(&key)?;
+        self.write_u64_counter(".split_notice", &key, value, SystemTime::now())
     }
 
     /// Reads the current per-turn continuation count for Antigravity hooks.

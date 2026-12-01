@@ -709,8 +709,35 @@ function isActionOrHrefAttr(lowerName: string): boolean {
   return isHrefLikeAttr(lowerName) || lowerName === "action" || lowerName === "formaction";
 }
 
+/** URL schemes an SVG link may keep. Everything else with a scheme is stripped. */
+const SAFE_HREF_SCHEMES: ReadonlySet<string> = new Set(["http", "https", "mailto", "tel"]);
+/** `data:` media types an SVG link may keep (static images only, never script-capable documents). */
+const SAFE_DATA_IMAGE_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "image/bmp",
+  "image/svg+xml",
+]);
+
+/**
+ * Allow-list check for a link-like attribute value. Entities are decoded to a
+ * fixed point (bounded) and every ASCII whitespace/control character is dropped
+ * anywhere in the value, as URL parsers do, so `java&#x09;script:`,
+ * `&#106;avascript:`, upper-case and padded schemes all reduce to their real
+ * scheme. A value with no scheme (fragment, relative path, query) is safe; a value
+ * with a scheme is safe only when the scheme is allow-listed and, for `data:`,
+ * the media type is a static image. An unparsable scheme-like prefix fails closed.
+ */
 function isUnsafeScriptHref(rawValue: string): boolean {
-  const decoded = decodeXmlEntities(rawValue);
+  let decoded = rawValue;
+  for (let pass = 0; pass < 4; pass++) {
+    const next = decodeXmlEntities(decoded);
+    if (next === decoded) break;
+    decoded = next;
+  }
   let stripped = "";
   for (let i = 0; i < decoded.length; i++) {
     const code = decoded.charCodeAt(i);
@@ -719,16 +746,18 @@ function isUnsafeScriptHref(rawValue: string): boolean {
     }
   }
   const lower = stripped.toLowerCase();
-  return (
-    lower.startsWith("javascript:") ||
-    lower.startsWith("vbscript:") ||
-    lower.startsWith("data:text/html") ||
-    lower.startsWith("data:application/xhtml+xml") ||
-    lower.startsWith("data:text/javascript") ||
-    lower.startsWith("data:application/javascript") ||
-    lower.startsWith("data:text/ecmascript") ||
-    lower.startsWith("data:application/ecmascript")
-  );
+  const colon = lower.indexOf(":");
+  if (colon < 0) return false;
+  for (let i = 0; i < colon; i++) {
+    const ch = lower[i];
+    if (ch === "/" || ch === "?" || ch === "#") return false;
+  }
+  const scheme = lower.slice(0, colon);
+  if (scheme === "data") {
+    const mediaType = lower.slice(colon + 1).split(/[;,]/, 1)[0];
+    return !SAFE_DATA_IMAGE_TYPES.has(mediaType);
+  }
+  return !SAFE_HREF_SCHEMES.has(scheme);
 }
 
 function isCssIdentChar(code: number): boolean {
@@ -1635,16 +1664,42 @@ function isUnsafeSmilAnimationTag(tok: Extract<XmlToken, { kind: "tag" }>): bool
   return isEventHandlerAttr(target);
 }
 
+/**
+ * Reduces a `<title>` / `<desc>` body to plain display text in one structural
+ * left-to-right scan: comments are dropped (an unterminated one drops the rest,
+ * as an XML parser would reject it), CDATA wrappers are unwrapped, and the
+ * remaining character data has its entities decoded exactly once. Text produced
+ * by decoding is never rescanned, so `&lt;!--` can only ever surface as literal
+ * text. The result is only ever rendered as text, never as markup.
+ */
 function stripMetadataInner(rawInner: string): string {
-  // Remove simple XML comment or CDATA wrappers cleanly without backtracking regexes.
-  let text = rawInner;
-  if (text.includes("<![CDATA[")) {
-    text = text.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1");
+  let out = "";
+  let cursor = 0;
+  while (cursor < rawInner.length) {
+    const lt = rawInner.indexOf("<", cursor);
+    if (lt < 0) {
+      out += decodeXmlEntities(rawInner.slice(cursor));
+      break;
+    }
+    out += decodeXmlEntities(rawInner.slice(cursor, lt));
+    if (rawInner.startsWith("<!--", lt)) {
+      const close = rawInner.indexOf("-->", lt + 4);
+      if (close < 0) break;
+      cursor = close + 3;
+    } else if (rawInner.startsWith("<![CDATA[", lt)) {
+      const close = rawInner.indexOf("]]>", lt + 9);
+      if (close < 0) {
+        out += rawInner.slice(lt + 9);
+        break;
+      }
+      out += rawInner.slice(lt + 9, close);
+      cursor = close + 3;
+    } else {
+      out += "<";
+      cursor = lt + 1;
+    }
   }
-  if (text.includes("<!--")) {
-    text = text.replace(/<!--[\s\S]*?-->/g, "");
-  }
-  return decodeXmlEntities(text).replace(/\s+/g, " ").trim().slice(0, 512);
+  return out.replace(/\s+/g, " ").trim().slice(0, 512);
 }
 
 function emptySvgStats(byteCount: number, lineCount: number): SvgDocumentStats {
@@ -1733,13 +1788,15 @@ function inspectSvgTokens(
         eventHandlerCount += 1;
       }
       if (isActionOrHrefAttr(attr.name)) {
-        if (isUnsafeScriptHref(attr.value)) {
-          unsafeHrefCount += 1;
-        } else if (isHrefLikeAttr(attr.name)) {
+        const unsafe = isUnsafeScriptHref(attr.value);
+        if (unsafe) unsafeHrefCount += 1;
+        if (isHrefLikeAttr(attr.name)) {
           const val = attr.value.trim();
+          // file:/ftp:/// remote refs are stripped by the allow-list yet still reported as external.
           if (EXTERNAL_URL_RE.test(val)) {
             externalRefCount += 1;
           } else if (
+            !unsafe &&
             (tagLocal === "image" || tagLocal === "feimage") &&
             isLocalRef(val)
           ) {
