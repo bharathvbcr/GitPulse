@@ -141,12 +141,15 @@
   // A remote thread offers only the remote modes (spec 004 T-06): moving to
   // ssh with an unattended mode chosen falls back to Ask first, and drops a
   // bypass acknowledgement given for this Mac.
-  $effect(() => {
-    if (where === "ssh" && !MAVI_SSH_MODES.includes(mode)) {
+  // The mode picker offers only the remote modes while `where` is ssh, so the
+  // one way to hold a refused mode over ssh is this move.
+  function chooseSsh() {
+    where = "ssh";
+    if (!MAVI_SSH_MODES.includes(mode)) {
       mode = "ask";
       acknowledged = false;
     }
-  });
+  }
   let model = $state(
     untrack(() => initialModel ?? seededModelFor(initialAgent ?? maviPrefs.defaultAgent)),
   );
@@ -1025,7 +1028,7 @@
                     aria-pressed={where === "ssh"}
                     disabled={agent === "agy"}
                     title={agent === "agy" ? "Antigravity sessions run locally in the terminal dock" : "Run on an SSH host"}
-                    onclick={() => (where = "ssh")}
+                    onclick={chooseSsh}
                   >
                     <Server size={12} aria-hidden="true" />
                     <span>SSH host</span>

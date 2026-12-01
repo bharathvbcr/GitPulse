@@ -633,16 +633,16 @@
               <span class="text-xs font-semibold text-textPrimary">Install DevCouncil &amp; Manvi</span>
               <div class="flex items-center gap-1.5">
                 {#if $suiteReport}
-                  <span class="gp-chip text-[10px]" data-tone={devcouncilReady ? "ok" : "warn"}>
+                  <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
                     DevCouncil {analysisReadyCount}/4
                   </span>
                 {:else if $toolStatus}
-                  <span class="gp-chip text-[10px]" data-tone={devcouncilReady ? "ok" : "warn"}>
-                    devmap {devcouncilReady ? "Ready" : "Missing"}
+                  <span class="gp-chip text-micro" data-tone={devcouncilReady ? "ok" : "warn"}>
+                    DevMap {devcouncilReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
                 {#if $toolStatus}
-                  <span class="gp-chip text-[10px]" data-tone={manviReady ? "ok" : "warn"}>
+                  <span class="gp-chip text-micro" data-tone={manviReady ? "ok" : "warn"}>
                     manvi {manviReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
@@ -656,7 +656,7 @@
                 <button type="button" class="gp-btn" onclick={() => void cancelInstall()}>Cancel</button>
               </div>
               {#if $installProgress}
-                <p class="font-mono text-[11px] text-textMuted truncate">{$installProgress}</p>
+                <p class="font-mono text-meta text-textMuted truncate">{$installProgress}</p>
               {/if}
             {:else if stackReady}
               <p role="status" class="tour-success text-xs">
@@ -720,7 +720,7 @@
                 </div>
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
                 {#if blockedSingle}
-                  <p class="text-[11px] text-warn mt-1">
+                  <p class="text-meta text-warn mt-1">
                     {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
                   </p>
                 {/if}
