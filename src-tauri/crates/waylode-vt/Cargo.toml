@@ -15,3 +15,8 @@ path = "src/lib.rs"
 # Owner-approved engine (Stage 2 design, section 8). vte is reached through
 # `alacritty_terminal::vte`, so there is no direct vte or unicode-width line.
 alacritty_terminal = { version = "0.26.0", default-features = false }
+
+[dev-dependencies]
+# Test-only oracle: the app's current screen mirror (src-tauri/Cargo.toml:130, same version),
+# so the extractor parity tests run against the real vt100 and not a model of it.
+vt100 = "0.18.1"

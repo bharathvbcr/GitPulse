@@ -230,6 +230,12 @@ impl VtCore {
         &self.term
     }
 
+    /// History plus screen as logical lines: see [`logical_lines`](crate::logical_lines).
+    /// Bytes held inside an open synchronized update are not in the grid yet and so not here.
+    pub fn logical_lines(&self) -> Vec<String> {
+        crate::extract::logical_lines(&self.term)
+    }
+
     /// The last window title, or `None` before one is set or after a reset.
     pub fn title(&self) -> Option<String> {
         self.listener.title()
