@@ -60,6 +60,8 @@ const VENDORED_ALLOWED: &[(&str, usize, &str)] = &[
     ("devmap-analyze/src/scoping.rs", 3, "upstream DevCouncil: all three are safe, read at scoping.rs:232-238. `pattern[..len - 1]` and `pattern[..len - 2]` run only after `pattern.ends_with(\"/*\")`, and `target[..len - 2]` only after `target.ends_with(\"/*\")`; both tail chars are one-byte ASCII, so each cut is a boundary and len >= 2 (no underflow). The `specifier[prefix.len() + 1..]` that follows is not a len-N cut: `specifier.starts_with(pattern[..len - 1])` makes prefix.len() + 1 a boundary within specifier"),
     ("dc-store/src/workbench/vacuum.rs", 1, "upstream DevCouncil: guarded, `parse_df` slices `word[..word.len() - 1]` only after `word.ends_with('%')` (short-circuit &&), and '%' is one ASCII byte, so the cut is a boundary"),
     ("devmap-resolve/src/lsp.rs", 1, "upstream DevCouncil: slice of a Vec<&str> of stderr lines (`all[all.len().saturating_sub(N)..]`), not a str"),
+    ("devmap-resolve/src/resolver/cpp_using.rs", 2, "upstream DevCouncil: both slice a Vec<String> of namespace segments (`clean[..clean.len() - 1]` inside `if !clean.is_empty()`, `cur[..cur.len() - 1]` inside `while !cur.is_empty()`), not a str, so there is no char boundary and the guard rules out underflow"),
+    ("devmap-resolve/src/resolver/rust_site_scope.rs", 4, "upstream DevCouncil: all four slice a Vec of path segments (`decl_path`, `inst.path`, `target_inline_chain`, `t_full`), not a str, so there is no char boundary; each is guarded against underflow (`hops > decl_path.len()` returns first, `!inst.path.is_empty()`, `target_inline_chain.is_empty()` and `t_full.is_empty()` are checked before the cut)"),
 ];
 
 fn check(
