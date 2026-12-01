@@ -10,6 +10,7 @@ import {
   moveUnitToEdge,
   planDrop,
   unitForTab,
+  unitGroup,
   unitIds,
 } from "./stripNav";
 import type { OpenRepoTab } from "../stores/repoStore";
@@ -213,5 +214,39 @@ describe("digit jumps", () => {
         if (digit !== null) expect(jumpTargetIndex(digit, count), `${index} of ${count}`).toBe(index);
       }
     }
+  });
+});
+
+describe("pinned tabs beside a collapsed group's hidden members", () => {
+  // kit is collapsed: drawn [kit] anchor keeper Solo; drifter is hidden.
+  const tabs = () => [
+    repoTab("/code/kit/anchor", { group: "kit", pinned: true }),
+    repoTab("/code/kit/drifter", { group: "kit" }),
+    repoTab("/code/kit/keeper", { group: "kit", pinned: true }),
+    repoTab("/code/Solo", { isActive: true }),
+  ];
+  const anchor = { kind: "tab" as const, id: "/code/kit/anchor" };
+
+  it("steps a move over hidden siblings, so the strip changes with every move", () => {
+    const layout = layoutOf(tabs(), { enabled: false }, ["kit"]);
+    expect(moveUnit(layout, anchor, 1)).toEqual([
+      "/code/kit/drifter", "/code/kit/keeper", "/code/kit/anchor", "/code/Solo",
+    ]);
+    expect(canMoveUnit(layout, anchor, 1)).toBe(true);
+    expect(canMoveUnit(layout, anchor, -1)).toBe(false);
+  });
+
+  it("cannot move a pinned tab whose only siblings are hidden", () => {
+    const lone = tabs().filter((t) => t.id !== "/code/kit/keeper");
+    const layout = layoutOf(lone, { enabled: false }, ["kit"]);
+    expect(canMoveUnit(layout, anchor, 1)).toBe(false);
+    expect(moveUnit(layout, anchor, 1)).toBeNull();
+  });
+
+  it("names the group a dragged unit already sits in", () => {
+    const layout = layoutOf(tabs(), { enabled: false }, ["kit"]);
+    expect(unitGroup(layout, anchor)).toBe("kit");
+    expect(unitGroup(layout, { kind: "tab", id: "/code/Solo" })).toBeNull();
+    expect(unitGroup(layout, { kind: "tab", id: "/nope" })).toBeUndefined();
   });
 });
