@@ -174,6 +174,11 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   selection, "Select visible" (now a select-all box that shows a partial
   selection), checklist steps and "Transfer claims with handoff" are checkboxes
   instead of switches.
+- **Old dead peers are pruned again.** A peer write probes at most 32 old
+  records, and always the same first 32 in id order. Resumable sessions, which a
+  saved transcript always keeps, filled that budget, so provably dead records
+  sorted after them were never removed. The probe window now rotates with each
+  write, so every old record is checked within a few writes.
 - **`REPOSITORY_DIRECTORY_IS_SHARED` no longer refuses every directory under a
   `umask 002` home on Linux** (the headless source build; no Linux build is
   published). A group-write bit counts as private when the group is one only
