@@ -5488,7 +5488,7 @@ fn resolve_orchestrate_context_by(
     let root = crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path))
         .ok_or_else(|| format!("{repo_path} is not inside a git repository"))?;
     let repo = root.to_string_lossy().into_owned();
-    let (sid, tok) = read_caller_env(|| {
+    let (sid, tok, standalone) = read_caller_env(|| {
         let sid = caller_session_id
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty())
@@ -5519,14 +5519,21 @@ fn resolve_orchestrate_context_by(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
             });
-        (sid, tok)
+        // The standalone key is an environment read too: resolving it here
+        // keeps every identity variable inside the one locked read.
+        let standalone = (sid.is_none() && tok.is_none()).then(|| {
+            crate::terminal::orchestrate::standalone_caller_id(|| {
+                format!("mcp-{}", std::process::id())
+            })
+        });
+        (sid, tok, standalone)
     });
 
     match (sid, tok) {
         (Some(sid), Some(tok)) => Ok((repo, Some(sid), Some(tok), None)),
         (None, None) => {
-            let external = crate::terminal::orchestrate::standalone_caller_id(|| {
-                format!("mcp-{}", std::process::id())
+            let external = standalone.unwrap_or_else(|| {
+                Err("standalone caller was not resolved with the caller environment".to_string())
             })?;
             Ok((repo, None, None, Some(external)))
         }
