@@ -234,7 +234,10 @@ fn read_file_inner(path: &Path) -> Result<Option<SplitGroupsFile>, (bool, String
         .read_to_end(&mut buf)
         .map_err(|e| (false, format!("could not read {}: {e}", path.display())))?;
     if buf.len() as u64 > MAX_FILE_BYTES {
-        return Err((false, format!("{} is over {MAX_FILE_BYTES} bytes", path.display())));
+        return Err((
+            false,
+            format!("{} is over {MAX_FILE_BYTES} bytes", path.display()),
+        ));
     }
     let value: serde_json::Value = serde_json::from_slice(&buf)
         .map_err(|e| (false, format!("{} is not valid JSON: {e}", path.display())))?;
@@ -248,9 +251,12 @@ fn read_file_inner(path: &Path) -> Result<Option<SplitGroupsFile>, (bool, String
             path.display()
         )));
     }
-    serde_json::from_value(value)
-        .map(Some)
-        .map_err(|e| (false, format!("{} does not match schema {version}: {e}", path.display())))
+    serde_json::from_value(value).map(Some).map_err(|e| {
+        (
+            false,
+            format!("{} does not match schema {version}: {e}", path.display()),
+        )
+    })
 }
 
 fn publisher_liveness(publisher: &Publisher) -> Liveness {

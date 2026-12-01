@@ -51,8 +51,6 @@ pub mod devmap_parity;
 mod git_argv_injection_tests;
 #[cfg(test)]
 mod handoff_tests;
-#[cfg(test)]
-mod split_scope_tests;
 pub(crate) mod handoff_tools;
 #[cfg(test)]
 mod kickoff_placement_tests;
@@ -63,6 +61,8 @@ mod merge_conflicts_tool_tests;
 pub mod page;
 pub mod prompts;
 pub mod resources;
+#[cfg(test)]
+mod split_scope_tests;
 #[cfg(test)]
 mod tool_alias_tests;
 // Unix-only: its fixtures are `git init`s and it runs the tools in-process.
