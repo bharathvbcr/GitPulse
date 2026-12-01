@@ -426,9 +426,28 @@ flowchart TD
   (`127.0.0.1`, `localhost`, `[::1]`); remote base URLs are rejected on that path.
 - Loopback keeps the prompt on the machine; it does not keep it within the
   user. When the model server is not running, any other local account can bind
-  its port and receive the commit diff or prompt Waylode sends. This is an
-  accepted trade-off on a single-user Mac; on a shared host, keep the server
-  running or use the Manvi route.
+  its port, so before sending, Waylode verifies the listener's owner
+  (`ai::http::connect_verified`, using `terminal::port_probe::listener_owner`).
+  It connects, then asks about the connected peer address, and writes nothing
+  unless the listener on that port is one of the user's own processes. Every
+  request through the loopback client is covered, the model listing and the
+  completion alike, and so is the pre-flight before the harness's capability
+  probe (`verify_listener`). On macOS an unprivileged process can read only
+  its own uid's sockets, so a port that accepts and is not a listening socket
+  of one of our processes is another account's (or root's). On Linux the uid
+  column of `/proc/net/tcp{,6}` decides, and the refusal names the uid and
+  user. A listener of another user is refused and the message says to run the
+  model server as your own user; there is no per-port allow list yet, so a
+  system service such as `ollama.service` must be started by hand
+  (`ollama serve`) or served on the Manvi route. An unreadable socket table
+  also refuses. Remaining limits: Windows does not inspect socket owners and
+  behaves as before; the harness's own connection (the capability probe, and
+  the Manvi route's local mode) is a separate process that connects after the
+  pre-flight, so a listener swapped in between is not caught; a connection
+  that has not been accepted yet is held by no process, so the check names the
+  listener on the port, not the connection, leaving a window of microseconds
+  between the check and the first write; and a listener of the same uid is
+  trusted, because the user's own processes are not a boundary here.
 - Manvi's own config (`manvi use --json`) owns the local/cloud switch. In both modes
   the same features go through Manvi's `work.assist.complete`; that route never
   sweeps, probes or falls back to loopback after a failed call. In cloud mode the

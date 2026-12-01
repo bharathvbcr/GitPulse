@@ -11,10 +11,11 @@
 //! loopback, including the chunked responses llama.cpp-family servers send.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use crate::deadline::DeadlineStream;
+use crate::terminal::port_probe::{self, ListenerOwner};
 
 /// Hard ceiling on a response body. A model server answering a completion in
 /// gigabytes is a malfunction, and reading it into memory would make the
@@ -222,14 +223,70 @@ fn connect_any(candidates: &[SocketAddr], deadline: Instant) -> Result<TcpStream
     Err(failures.join("; "))
 }
 
-/// One request/response round trip. `body` is JSON for a POST, `None` for GET.
-pub fn request(
+/// Whether a listener of this owner may receive what Waylode sends.
+///
+/// Loopback keeps the bytes on the machine, not within the user: while the
+/// model server is down, any other local account can bind its port. So the
+/// listener must be one of the user's own processes. `Unchecked` is Windows,
+/// where socket owners are not inspected; `Unknown` (socket tables unreadable
+/// or no listener found) refuses, because a check that could not run must not
+/// read as one that passed.
+fn listener_verdict(owner: &ListenerOwner, peer: SocketAddr) -> Result<(), String> {
+    let at = format!("{}:{}", peer.ip(), peer.port());
+    match owner {
+        ListenerOwner::Ours(_) | ListenerOwner::Unchecked => Ok(()),
+        ListenerOwner::NotOurs { uid } => {
+            let who = match uid {
+                Some(uid) => match username_for_uid(*uid) {
+                    Some(name) => format!("owned by {name} (uid {uid})"),
+                    None => format!("owned by uid {uid}"),
+                },
+                None => "owned by another account".to_string(),
+            };
+            Err(format!(
+                "refusing to send to {at}: the listener on that port is not one of your own \
+                 processes ({who}), so it could read your code. Nothing was sent. Run the model \
+                 server as your own user (for a system service such as ollama.service, start \
+                 `ollama serve` yourself) or use a different port."
+            ))
+        }
+        ListenerOwner::Unknown => Err(format!(
+            "refusing to send to {at}: could not confirm that the listener on that port is one \
+             of your own processes (the system's socket tables were unreadable or showed no \
+             listener there). Nothing was sent."
+        )),
+    }
+}
+
+/// The login name for `uid`, from `/etc/passwd`, for the refusal message.
+#[cfg(unix)]
+fn username_for_uid(uid: u32) -> Option<String> {
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let name = fields.next()?;
+        let id: u32 = fields.nth(1)?.parse().ok()?;
+        (id == uid).then(|| name.to_string())
+    })
+}
+
+#[cfg(not(unix))]
+fn username_for_uid(_uid: u32) -> Option<String> {
+    None
+}
+
+/// Resolves, connects and then verifies who owns the listener on the other end,
+/// before any byte is written.
+///
+/// The check runs on the established connection's peer address, as close to the
+/// send as the platform allows. A connection that has not been accepted yet is
+/// held by no process, so the socket tables cannot name it; the listener on the
+/// port is what they can name (see [`port_probe::listener_owner`]).
+fn connect_verified(
     endpoint: &Endpoint,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-    timeout: Duration,
-) -> Result<HttpResponse, String> {
+    deadline: Instant,
+    owner_of: &dyn Fn(IpAddr, u16) -> ListenerOwner,
+) -> Result<TcpStream, String> {
     let candidates: Vec<SocketAddr> = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {}:{}: {}", endpoint.host, endpoint.port, e))?
@@ -238,9 +295,64 @@ pub fn request(
     // resolver that answers "localhost" with 8.8.8.8 second in line is just
     // as much an exfiltration route as first.
     all_loopback(&candidates)?;
-    let started = Instant::now();
-    let stream = connect_any(&candidates, started + timeout)
+    let stream = connect_any(&candidates, deadline)
         .map_err(|e| format!("cannot reach {}: {}", endpoint.base_url(), e))?;
+    let peer = stream.peer_addr().map_err(|e| {
+        format!(
+            "cannot identify the listener at {}: {e}",
+            endpoint.base_url()
+        )
+    })?;
+    all_loopback(&[peer])?;
+    listener_verdict(&owner_of(peer.ip(), peer.port()), peer)?;
+    Ok(stream)
+}
+
+/// Confirms that the listener at `endpoint` is one of the user's own processes,
+/// for a caller that hands the address to another process to send to. The
+/// connection is dropped unused, so the window before that process connects is
+/// wider than for [`request`].
+pub fn verify_listener(endpoint: &Endpoint, timeout: Duration) -> Result<(), String> {
+    connect_verified(
+        endpoint,
+        Instant::now() + timeout,
+        &port_probe::listener_owner,
+    )
+    .map(drop)
+}
+
+/// One request/response round trip. `body` is JSON for a POST, `None` for GET.
+/// Every request, the model listing included, goes only to a listener the user
+/// owns (see [`listener_verdict`]).
+pub fn request(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
+    request_with(
+        endpoint,
+        method,
+        path,
+        body,
+        timeout,
+        &port_probe::listener_owner,
+    )
+}
+
+/// [`request`] with the listener-owner lookup injected, so a test can prove a
+/// foreign listener is refused with nothing written to it.
+fn request_with(
+    endpoint: &Endpoint,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+    owner_of: &dyn Fn(IpAddr, u16) -> ListenerOwner,
+) -> Result<HttpResponse, String> {
+    let started = Instant::now();
+    let stream = connect_verified(endpoint, started + timeout, owner_of)?;
     let _ = stream.set_nodelay(true);
     let mut bounded = DeadlineStream::new(stream, started + timeout);
 
@@ -726,5 +838,152 @@ mod tests {
             .collect();
         assert_eq!(errs.len(), 1, "exactly the public candidate refuses");
         assert!(errs[0].contains("non-loopback"));
+    }
+
+    fn verdict_peer() -> SocketAddr {
+        "127.0.0.1:11434".parse().unwrap()
+    }
+
+    /// The decision that closes the shared-host exfiltration route: only a
+    /// listener of the user's own processes (or a platform that cannot tell)
+    /// may be sent to; a foreign or unidentifiable one never is.
+    #[test]
+    fn only_the_users_own_listener_may_receive_a_request() {
+        assert!(listener_verdict(&ListenerOwner::Ours(Some(42)), verdict_peer()).is_ok());
+        assert!(listener_verdict(&ListenerOwner::Unchecked, verdict_peer()).is_ok());
+
+        let foreign = listener_verdict(
+            &ListenerOwner::NotOurs {
+                uid: Some(4_242_424),
+            },
+            verdict_peer(),
+        )
+        .unwrap_err();
+        assert!(
+            foreign.contains("127.0.0.1:11434"),
+            "names the port: {foreign}"
+        );
+        assert!(
+            foreign.contains("not one of your own processes"),
+            "{foreign}"
+        );
+        assert!(
+            foreign.contains("uid 4242424"),
+            "names the owner: {foreign}"
+        );
+        assert!(foreign.contains("Nothing was sent"), "{foreign}");
+
+        let anonymous =
+            listener_verdict(&ListenerOwner::NotOurs { uid: None }, verdict_peer()).unwrap_err();
+        assert!(anonymous.contains("another account"), "{anonymous}");
+
+        let unknown = listener_verdict(&ListenerOwner::Unknown, verdict_peer()).unwrap_err();
+        assert!(unknown.contains("could not confirm"), "{unknown}");
+    }
+
+    /// A listener that is not the user's receives the connection and then
+    /// nothing: the check runs on the connected socket, before the first write.
+    /// The scanner is told the address the connection actually reached.
+    #[test]
+    fn a_foreign_listener_is_refused_before_any_byte_is_written() {
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("the connection is made first");
+            sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut got = Vec::new();
+            let _ = sock.read_to_end(&mut got);
+            got
+        });
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port: addr.port(),
+            prefix: "/v1".into(),
+        };
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let recorder = asked.clone();
+        let err = request_with(
+            &endpoint,
+            "POST",
+            "/chat/completions",
+            Some("{\"messages\":[{\"content\":\"SECRET DIFF\"}]}"),
+            Duration::from_secs(5),
+            &move |ip, port| {
+                recorder.lock().unwrap().push((ip, port));
+                ListenerOwner::NotOurs { uid: Some(1001) }
+            },
+        )
+        .expect_err("a foreign listener must be refused");
+        assert!(err.contains("not one of your own processes"), "{err}");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            vec![(addr.ip(), addr.port())],
+            "the scanner is asked about the connected peer, once"
+        );
+        let received = server.join().unwrap();
+        assert!(
+            received.is_empty(),
+            "no bytes may reach it, got {received:?}"
+        );
+    }
+
+    /// An unreadable socket table refuses as well: a check that could not run
+    /// is not a check that passed.
+    #[test]
+    fn an_unidentifiable_listener_is_refused_too() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            prefix: String::new(),
+        };
+        let err = request_with(
+            &endpoint,
+            "GET",
+            "/models",
+            None,
+            Duration::from_secs(5),
+            &|_, _| ListenerOwner::Unknown,
+        )
+        .expect_err("unknown owner must refuse");
+        assert!(err.contains("could not confirm"), "{err}");
+    }
+
+    /// The real scanner, on a listener this process itself bound: accepted, and
+    /// the request completes. Guards against the check refusing everything.
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn the_users_own_listener_is_accepted_by_the_real_scanner() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            use std::io::Write;
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut raw = Vec::new();
+            let mut byte = [0u8; 1];
+            while !raw.ends_with(b"\r\n\r\n") {
+                if sock.read(&mut byte).unwrap_or(0) == 0 {
+                    return;
+                }
+                raw.push(byte[0]);
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+        let endpoint = Endpoint {
+            host: "127.0.0.1".into(),
+            port,
+            prefix: String::new(),
+        };
+        let res = request(&endpoint, "GET", "/models", None, Duration::from_secs(10))
+            .expect("our own listener is accepted");
+        assert_eq!((res.status, res.body.as_str()), (200, "ok"));
+        server.join().unwrap();
     }
 }
