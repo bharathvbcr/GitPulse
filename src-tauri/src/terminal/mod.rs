@@ -4657,23 +4657,38 @@ fn reply_to_program(
 /// requests a view was shown that the program may still be waiting on (see
 /// `cursor_query::ConsoleWait`): conhost cannot close while it waits. Written
 /// here, on the closing thread, before the close and not queued behind it, so
-/// a full or stopped input lane cannot lose it. Returns how many it answered.
+/// a full or stopped input lane cannot lose it. The writer is waited for at
+/// most [`CLOSE_ANSWER_WAIT`]: a write stuck on a console that reads nothing
+/// must not hold the close as well (one waiting on the answer reads its input,
+/// so the writer is free). Returns how many it answered: none when it gave up.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn answer_before_close(
     wait: &cursor_query::ConsoleWait,
     writer: &Mutex<Box<dyn Write + Send>>,
 ) -> usize {
     let requests = wait.close();
-    if let Some(report) = cursor_query::report_for(requests) {
-        let mut writer = writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Err(error) = writer.write_all(&report).and_then(|()| writer.flush()) {
+    let Some(report) = cursor_query::report_for(requests) else {
+        return 0;
+    };
+    let Ok(mut writer) = lock_within(writer, CLOSE_ANSWER_WAIT) else {
+        log::warn!(
+            target: "terminal",
+            "a terminal's console may not close: its input was busy for {}ms, so its cursor report was not written",
+            CLOSE_ANSWER_WAIT.as_millis()
+        );
+        return 0;
+    };
+    match writer.write_all(&report).and_then(|()| writer.flush()) {
+        Ok(()) => requests,
+        Err(error) => {
             log::warn!(target: "terminal", "a terminal's console may not close: its cursor report was not written: {error}");
+            0
         }
     }
-    requests
 }
+
+/// How long [`answer_before_close`] waits for a session's writer.
+const CLOSE_ANSWER_WAIT: Duration = Duration::from_secs(1);
 
 /// Whether [`reply_to_program`] still writes once its session is closing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -9467,6 +9482,25 @@ mod tests {
         )
         .into_owned();
         assert!(printed.contains("GOT<1b5b313b3152>"), "{printed:?}");
+    }
+
+    /// The close's answer waits for the session's writer a bounded time, so
+    /// a write stuck on a console that reads nothing cannot hold the close too.
+    #[test]
+    fn the_close_answer_gives_up_on_a_writer_that_stays_busy() {
+        let wait = cursor_query::ConsoleWait::default();
+        assert!(wait.expect(cursor_query::REQUEST));
+        let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(Vec::new()));
+        let held = writer.lock().unwrap();
+        let started = Instant::now();
+        let answered = answer_before_close(&wait, &writer);
+        let waited = started.elapsed();
+        drop(held);
+        assert_eq!(answered, 0, "nothing was written");
+        assert!(
+            waited >= CLOSE_ANSWER_WAIT && waited < CLOSE_ANSWER_WAIT * 5,
+            "waited {waited:?}"
+        );
     }
 
     /// The defect: a panic in an engine reader thread ended the thread with the
