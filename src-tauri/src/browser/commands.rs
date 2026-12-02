@@ -38,7 +38,19 @@ pub async fn cmd_browser_open(
     validate_id(&id)?;
     bounds.validate()?;
     let url = loadable(&url)?;
-    imp::open(app, id, url, bounds).await
+    // wry reports no failed navigation, so whether anything answers there is
+    // asked first, and said before the load (`browser::unreachable_event`).
+    // A check that could not run says nothing.
+    let unreachable = {
+        let (id, url) = (id.clone(), url.clone());
+        crate::commands::off_thread(move || {
+            Ok::<_, crate::ipc_error::CommandError>(super::unreachable_event(&id, &url))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    imp::open(app, id, url, bounds, unreachable).await
 }
 
 /// Moves or resizes session `id`'s pane.
@@ -70,7 +82,19 @@ pub async fn cmd_browser_set_visible(
 pub async fn cmd_browser_navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
     validate_id(&id)?;
     let url = loadable(&url)?;
-    imp::navigate(app, id, url).await
+    // wry reports no failed navigation, so whether anything answers there is
+    // asked first, and said before the load (`browser::unreachable_event`).
+    // A check that could not run says nothing.
+    let unreachable = {
+        let (id, url) = (id.clone(), url.clone());
+        crate::commands::off_thread(move || {
+            Ok::<_, crate::ipc_error::CommandError>(super::unreachable_event(&id, &url))
+        })
+        .await
+        .ok()
+        .flatten()
+    };
+    imp::navigate(app, id, url, unreachable).await
 }
 
 /// Back, forward or reload in session `id`.
@@ -184,12 +208,22 @@ mod imp {
         error.to_string()
     }
 
+    /// Says, before a load, that nothing answers where it goes
+    /// (`browser::unreachable_event`, asked by the command).
+    fn report(app: &AppHandle, unreachable: Option<PaneEvent>) {
+        if let Some(event) = unreachable {
+            sink(app)(event);
+        }
+    }
+
     pub async fn open(
         app: AppHandle,
         id: String,
         url: String,
         bounds: Bounds,
+        unreachable: Option<PaneEvent>,
     ) -> Result<(), String> {
+        report(&app, unreachable);
         on_main_thread(app, move |app| {
             let window = app
                 .get_webview_window("main")
@@ -210,7 +244,13 @@ mod imp {
         .await
     }
 
-    pub async fn navigate(app: AppHandle, id: String, url: String) -> Result<(), String> {
+    pub async fn navigate(
+        app: AppHandle,
+        id: String,
+        url: String,
+        unreachable: Option<PaneEvent>,
+    ) -> Result<(), String> {
+        report(&app, unreachable);
         on_main_thread(app, move |_| {
             browser::with_webview(&id, |webview| webview.load_url(&url))
                 .map_err(text)?
@@ -334,12 +374,19 @@ mod imp {
 #[cfg(not(target_os = "macos"))]
 mod imp {
     use super::super::{
-        Bounds, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, UNSUPPORTED,
+        Bounds, BrowserElementPick, BrowserSnapshotPreview, InspectPointOptions, PaneEvent,
+        UNSUPPORTED,
     };
     use super::BrowserGo;
     use tauri::AppHandle;
 
-    pub async fn open(_: AppHandle, _: String, _: String, _: Bounds) -> Result<(), String> {
+    pub async fn open(
+        _: AppHandle,
+        _: String,
+        _: String,
+        _: Bounds,
+        _: Option<PaneEvent>,
+    ) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn set_bounds(_: AppHandle, _: String, _: Bounds) -> Result<(), String> {
@@ -348,7 +395,12 @@ mod imp {
     pub async fn set_visible(_: AppHandle, _: String, _: bool) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
-    pub async fn navigate(_: AppHandle, _: String, _: String) -> Result<(), String> {
+    pub async fn navigate(
+        _: AppHandle,
+        _: String,
+        _: String,
+        _: Option<PaneEvent>,
+    ) -> Result<(), String> {
         Err(UNSUPPORTED.into())
     }
     pub async fn go(_: AppHandle, _: String, _: BrowserGo) -> Result<(), String> {
@@ -380,6 +432,48 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The body of the function `signature` begins, from `from` on in this
+    /// file, up to the end of its outermost block at `indent`.
+    fn body_of(from: &str, signature: &str, indent: &str) -> &'static str {
+        let source = include_str!("commands.rs");
+        let scope = &source[source.find(from).unwrap_or_else(|| panic!("{from}"))..];
+        let body = &scope[scope
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature}"))..];
+        &body[..body
+            .find(&format!("\n{indent}}}\n"))
+            .expect("the end of the function")]
+    }
+
+    #[test]
+    fn opening_and_navigating_say_when_nothing_answers_before_they_load() {
+        for (command, call) in [
+            (
+                "cmd_browser_open",
+                "imp::open(app, id, url, bounds, unreachable)",
+            ),
+            (
+                "cmd_browser_navigate",
+                "imp::navigate(app, id, url, unreachable)",
+            ),
+        ] {
+            let body = body_of("", &format!("pub async fn {command}("), "");
+            assert!(
+                body.contains("super::unreachable_event(&id, &url)"),
+                "{command} does not ask"
+            );
+            assert!(body.contains(call), "{command} does not hand its answer on");
+        }
+        for name in ["open", "navigate"] {
+            let body = body_of("mod imp {", &format!("pub async fn {name}("), "    ");
+            let report = body
+                .find("report(&app, unreachable);")
+                .unwrap_or_else(|| panic!("imp::{name} does not say the page is unreachable"));
+            let load = body.find("on_main_thread(").expect("the load");
+            assert!(report < load, "imp::{name} says it only after the load");
+        }
+    }
 
     #[test]
     fn only_loopback_urls_are_loadable_and_the_refusal_says_why() {
