@@ -1493,9 +1493,9 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::super::sensor::{Cores, CpuUsage, HostSample, MemorySample, Reading, Why};
     #[cfg(test)]
     use super::super::sensor::Level;
+    use super::super::sensor::{Cores, CpuUsage, HostSample, MemorySample, Reading, Why};
     use super::{cpu_usage_from_deltas, parse_linux_loadavg, parse_proc_stat_cpu};
     use std::ffi::CString;
 
