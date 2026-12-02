@@ -2581,6 +2581,32 @@ mod tests {
         let mut legacy_writer = snapshot::Writer::elect(&legacy).unwrap().unwrap();
         legacy_writer.publish(&snap).unwrap();
 
+        // A host with no load sensor (Platform::Unavailable: Windows) reads
+        // every record as ungoverned and hands none back, primary or legacy
+        // (snapshot::report_on), so the fallback has nothing to fall back to.
+        if Platform::current() == Platform::Unavailable {
+            let status = reader_status_with_fallback(
+                &primary,
+                Some(&legacy),
+                Role::NotSampling,
+                Vec::new(),
+                TickStats::default(),
+                ProfileChoice::Auto,
+            );
+            assert_eq!(status.sensor.state, SensorState::Dead);
+            assert!(status.snapshot.is_none());
+            assert!(
+                status
+                    .sensor
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("ungoverned")),
+                "{:?}",
+                status.sensor
+            );
+            return;
+        }
+
         // Primary absent, legacy fresh -> falls back read-only to legacy fresh snapshot.
         let status = reader_status_with_fallback(
             &primary,
