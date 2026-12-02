@@ -14,8 +14,9 @@
 //! request must never straddle two messages. [`RequestCut`] holds back a
 //! trailing partial request (at most three bytes) until the bytes after it are
 //! read, and cuts a message that would be too long before a request, not
-//! inside one. A replay to a view that takes a session over drops the requests
-//! it holds ([`without_requests`]): each was answered when it was printed.
+//! inside one. A replay to a view that takes a session over carries none of
+//! the requests it holds ([`without_requests`]): each was answered when it was
+//! printed.
 //!
 //! A closing session refuses its view's input, answers included, and conhost
 //! cannot close while it waits for one: its wait holds the console lock that
@@ -131,24 +132,27 @@ impl ConsoleWait {
     }
 }
 
-/// `bytes` without the requests in it, for a replay to a view taking a
+/// `bytes` with no request left in it, for a replay to a view taking a
 /// session over: whoever was shown each request when it was printed, or the
 /// reader, has answered it, and a second answer would reach the program as
-/// typed input.
+/// typed input. Each request becomes `ESC [ 0 n`, which no terminal answers
+/// (xterm.js's `deviceStatus` answers 5 and 6 only), rather than being cut
+/// out: cutting would join what was around it, and `ESC [` + a request +
+/// `6 n` would become a request again. The bytes keep their length and every
+/// escape still ends where it did, so the view parses the rest as before.
 pub(super) fn without_requests(bytes: &[u8]) -> Cow<'_, [u8]> {
     if count(bytes) == 0 {
         return Cow::Borrowed(bytes);
     }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut rest = bytes;
-    while let Some(at) = rest
+    let mut out = bytes.to_vec();
+    let mut at = 0;
+    while let Some(found) = out[at..]
         .windows(REQUEST.len())
         .position(|window| window == REQUEST)
     {
-        out.extend_from_slice(&rest[..at]);
-        rest = &rest[at + REQUEST.len()..];
+        out[at + found + 2] = b'0';
+        at += found + REQUEST.len();
     }
-    out.extend_from_slice(rest);
     Cow::Owned(out)
 }
 
@@ -524,14 +528,37 @@ mod tests {
     }
 
     #[test]
-    fn a_replay_drops_requests_and_keeps_everything_else() {
+    fn a_replay_neuters_requests_and_keeps_everything_else() {
         let stream = stream();
         let replayed = without_requests(&stream);
         assert_eq!(count(&replayed), 0);
+        assert_eq!(replayed.len(), stream.len());
+        let neutered = b"\x1b[0n";
         let mut expected = Vec::new();
+        expected.extend_from_slice(neutered);
         expected.extend_from_slice(b"prompt \x1b[1mbold\x1b[0m ");
+        expected.extend_from_slice(neutered);
+        expected.extend_from_slice(neutered);
         expected.extend_from_slice(b" \x1b[6 not one \x1b[ \x1b[60n \x1b[?6n tail ");
+        expected.extend_from_slice(neutered);
         assert_eq!(replayed.as_ref(), expected.as_slice());
         assert!(matches!(without_requests(b"plain"), Cow::Borrowed(_)));
+    }
+
+    /// The reviewer's case: cutting a request out of `ESC [` + request + `6 n`
+    /// joined the two halves into a new request, which a view taking the
+    /// session over would answer.
+    #[test]
+    fn a_replay_never_joins_what_was_around_a_request_into_a_new_one() {
+        for crafted in [
+            [b"\x1b[".as_slice(), REQUEST, b"6n"].concat(),
+            [b"\x1b[\x1b[".as_slice(), REQUEST, b"6n6n"].concat(),
+            [b"\x1b".as_slice(), REQUEST, b"[6n"].concat(),
+            [b"\x1b[6".as_slice(), REQUEST, b"n"].concat(),
+        ] {
+            let replayed = without_requests(&crafted);
+            assert_eq!(count(&replayed), 0, "{crafted:?} became {replayed:?}");
+            assert_eq!(replayed.len(), crafted.len());
+        }
     }
 }
