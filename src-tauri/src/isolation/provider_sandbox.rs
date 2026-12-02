@@ -107,19 +107,22 @@ fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String
 }
 
 /// Builds Claude Code's `--settings` JSON object (`sandbox` + `permissions`).
+///
+/// Fails when a protected path has no deny-rule spelling Claude Code matches
+/// (see [`build_claude_permissions_value`]).
 pub fn build_claude_sandbox_settings(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
-) -> Value {
+) -> Result<Value, String> {
     let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
     let permissions_value =
-        build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir);
-    json!({
+        build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
+    Ok(json!({
         "sandbox": sandbox_value,
         "permissions": permissions_value,
-    })
+    }))
 }
 
 /// Builds only the `"sandbox"` sub-object for Claude Code's `--settings`.
@@ -180,7 +183,11 @@ fn claude_permission_path_pattern(path: &str) -> String {
 /// relative to the current directory: `Edit(C:\repo\.git\hooks/**)` denied
 /// nothing at `C:\repo\.git\hooks`. Elsewhere the path is only trimmed, because
 /// a `\\` is a filename character there.
-fn claude_rule_path(path: &str) -> String {
+///
+/// An `Err` names a path that has no rule spelling Claude Code is documented to
+/// match (see [`windows_rule_path`]); the caller refuses the lane rather than
+/// emit a rule that protects nothing.
+fn claude_rule_path(path: &str) -> Result<String, String> {
     let trimmed = path.trim();
     #[cfg(windows)]
     {
@@ -188,7 +195,7 @@ fn claude_rule_path(path: &str) -> String {
     }
     #[cfg(not(windows))]
     {
-        trimmed.to_owned()
+        Ok(trimmed.to_owned())
     }
 }
 
@@ -200,12 +207,18 @@ fn claude_rule_path(path: &str) -> String {
 /// drive path, so it loses the prefix whatever its length: a rule is text
 /// Claude Code matches, not a path anything opens, so the legacy length limit
 /// that keeps [`plain_path_text`](crate::engine::process::plain_path_text) from
-/// dropping it does not apply. Every other verbatim or UNC form is left as
-/// written.
+/// dropping it does not apply.
+///
+/// Refused, because no documented rule spelling reaches them: a network share
+/// (`\\server\share`, `\\?\UNC\...`), any other verbatim or device path
+/// (`\\?\Volume{...}`, `\\.\...`), and a drive-relative `C:dir`, which names a
+/// directory under that drive's current directory. Written as they are, each
+/// would be a deny rule that matches nothing, so the lane would run believing
+/// it was protected.
 ///
 /// String logic, so the rules are tested on every host.
 #[cfg(any(windows, test))]
-fn windows_rule_path(path: &str) -> String {
+fn windows_rule_path(path: &str) -> Result<String, String> {
     let slashed = path.replace('\\', "/");
     let slashed = match slashed.strip_prefix("//?/") {
         Some(rest)
@@ -219,12 +232,22 @@ fn windows_rule_path(path: &str) -> String {
     };
     match slashed.as_bytes() {
         [drive, b':'] if drive.is_ascii_alphabetic() => {
-            format!("/{}", drive.to_ascii_lowercase() as char)
+            Ok(format!("/{}", drive.to_ascii_lowercase() as char))
         }
-        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => {
-            format!("/{}{}", drive.to_ascii_lowercase() as char, &slashed[2..])
-        }
-        _ => slashed,
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => Ok(format!(
+            "/{}{}",
+            drive.to_ascii_lowercase() as char,
+            &slashed[2..]
+        )),
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => Err(format!(
+            "{path} is relative to the current directory of drive {}:, which a Claude Code rule cannot name",
+            drive.to_ascii_uppercase() as char
+        )),
+        [b'/', b'/', ..] => Err(format!(
+            "{path} is a network or device path, which a Claude Code rule cannot name; \
+             map it to a drive letter"
+        )),
+        _ => Ok(slashed),
     }
 }
 
@@ -252,18 +275,29 @@ fn looks_like_file_path(norm: &str, native: &str) -> bool {
 ///
 /// Absolute filesystem paths use `//` prefix per Claude Code's permissions rule syntax
 /// (whereas `sandbox.filesystem` uses single-slash absolute paths).
+///
+/// Fails closed: a protected path with no rule spelling Claude Code matches
+/// (a network share on Windows, say) refuses the whole object, because a lane
+/// started with that rule written anyway would be reported as contained while
+/// the path stayed open.
 pub fn build_claude_permissions_value(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
-) -> Value {
+) -> Result<Value, String> {
+    let unspellable = |why: String| {
+        format!(
+            "Contained isolation cannot write a Claude Code deny rule: {why}. \
+             The lane is refused rather than started with a rule that protects nothing."
+        )
+    };
     let deny_read = collect_deny_read(policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let mut deny_rules = Vec::new();
 
     for path in &deny_read {
-        let rule_path = claude_rule_path(path);
+        let rule_path = claude_rule_path(path).map_err(unspellable)?;
         let norm = rule_path.trim_end_matches('/');
         if norm.is_empty() {
             continue;
@@ -280,7 +314,7 @@ pub fn build_claude_permissions_value(
     }
 
     for path in &deny_write {
-        let rule_path = claude_rule_path(path);
+        let rule_path = claude_rule_path(path).map_err(unspellable)?;
         let norm = rule_path.trim_end_matches('/');
         if norm.is_empty() {
             continue;
@@ -300,10 +334,10 @@ pub fn build_claude_permissions_value(
 
     dedup_strings(&mut deny_rules);
 
-    json!({
+    Ok(json!({
         "deny": deny_rules,
         "disableBypassPermissionsMode": "disable",
-    })
+    }))
 }
 
 /// Scans raw caller-supplied CLI arguments for permission/sandbox bypass flags
@@ -504,7 +538,7 @@ pub fn resolve_contained_strategy(
             let sandbox_value =
                 build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
             let permissions_value =
-                build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir);
+                build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
             let settings_obj = json!({
                 "sandbox": sandbox_value.clone(),
                 "permissions": permissions_value.clone(),
@@ -827,33 +861,68 @@ mod tests {
     /// relative to the current directory, so they denied nothing.
     #[test]
     fn a_windows_path_is_written_in_the_form_claude_code_matches() {
+        let rule = |path: &str| windows_rule_path(path).unwrap();
+        assert_eq!(rule(r"C:\Users\alice\.ssh"), "/c/Users/alice/.ssh");
         assert_eq!(
-            windows_rule_path(r"C:\Users\alice\.ssh"),
-            "/c/Users/alice/.ssh"
-        );
-        assert_eq!(
-            claude_permission_path_pattern(&windows_rule_path(r"D:\repo\.git\hooks")),
+            claude_permission_path_pattern(&rule(r"D:\repo\.git\hooks")),
             "//d/repo/.git/hooks"
         );
-        assert_eq!(windows_rule_path("C:"), "/c");
-        assert_eq!(windows_rule_path(r"c:\"), "/c/");
+        assert_eq!(rule("C:"), "/c");
+        assert_eq!(rule(r"c:\"), "/c/");
         // Paths without a drive keep their shape, with `/` separators.
-        assert_eq!(windows_rule_path(r"/Users/alice\.ssh"), "/Users/alice/.ssh");
-        assert_eq!(windows_rule_path("~/.aws"), "~/.aws");
-        // A drive-relative path is not a drive root.
-        assert_eq!(windows_rule_path("C:repo"), "C:repo");
+        assert_eq!(rule(r"/Users/alice\.ssh"), "/Users/alice/.ssh");
+        assert_eq!(rule("~/.aws"), "~/.aws");
+        assert_eq!(rule("secrets"), "secrets");
         // The spelling `canonicalize` answers is the same drive path, at any
-        // length; other verbatim forms are not given a drive they do not have.
-        assert_eq!(
-            windows_rule_path(r"\\?\C:\Users\alice\.ssh"),
-            "/c/Users/alice/.ssh"
-        );
+        // length.
+        assert_eq!(rule(r"\\?\C:\Users\alice\.ssh"), "/c/Users/alice/.ssh");
         let long = format!(r"\\?\C:\{}", "d".repeat(300));
-        assert_eq!(windows_rule_path(&long), format!("/c/{}", "d".repeat(300)));
-        assert_eq!(
-            windows_rule_path(r"\\?\Volume{0123}\repo"),
-            "//?/Volume{0123}/repo"
+        assert_eq!(rule(&long), format!("/c/{}", "d".repeat(300)));
+    }
+
+    /// A path no documented rule spelling reaches is refused, not written as a
+    /// rule that matches nothing. Before this, `\\?\Volume{...}` became the dead
+    /// rule `//?/Volume{...}` and a share `\\server\share` became `///server/share`.
+    #[test]
+    fn a_windows_path_no_rule_can_name_is_refused() {
+        for path in [
+            r"\\server\share\repo\.git\hooks",
+            r"\\?\UNC\server\share\repo",
+            r"\\?\Volume{0123}\repo",
+            r"\\.\pipe\x",
+            "//server/share/repo",
+            "C:repo",
+        ] {
+            let refused = windows_rule_path(path).unwrap_err();
+            assert!(refused.contains(path), "{path}: {refused}");
+        }
+    }
+
+    /// On Windows a lane whose protected paths have no rule spelling is
+    /// refused whole: its deny rules could protect nothing. A volume-GUID path
+    /// stands in for a share, so the test never waits on a network lookup.
+    #[cfg(windows)]
+    #[test]
+    fn a_contained_claude_lane_on_a_path_no_rule_can_name_is_refused() {
+        let repo = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\repo";
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let refused = resolve_contained_strategy(
+            Some("claude"),
+            Some("edit"),
+            Path::new(repo),
+            None,
+            &policy,
+            Some(Path::new(r"C:\Users\alice")),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("cannot write a Claude Code deny rule"),
+            "{refused}"
         );
+        assert!(refused.contains(repo), "{refused}");
     }
 
     /// Off Windows a rule path is the policy's path, trimmed: a `\\` there is a
@@ -861,10 +930,16 @@ mod tests {
     #[cfg(not(windows))]
     #[test]
     fn a_rule_path_is_the_host_path_off_windows() {
-        for path in ["/Users/alice/.ssh", r"/tmp/odd\name", "C:/x", "~/.aws"] {
-            assert_eq!(claude_rule_path(path), path);
+        for path in [
+            "/Users/alice/.ssh",
+            r"/tmp/odd\name",
+            "C:/x",
+            "~/.aws",
+            "//net/x",
+        ] {
+            assert_eq!(claude_rule_path(path).unwrap(), path);
         }
-        assert_eq!(claude_rule_path("  /tmp/x  "), "/tmp/x");
+        assert_eq!(claude_rule_path("  /tmp/x  ").unwrap(), "/tmp/x");
     }
 
     #[test]
