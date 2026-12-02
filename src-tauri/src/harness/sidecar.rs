@@ -4704,7 +4704,25 @@ done
         // descriptor attached after, named by a variable that holds no secret.
         assert_eq!(value(CLAUDE_KEY_ENV), None);
         let mut command = command;
-        attach_claude_key(&mut command, Some(&key)).unwrap();
+        let attached = attach_claude_key(&mut command, Some(&key));
+        // Unix hands the key over on descriptor 3, named by a variable that
+        // holds no secret.
+        #[cfg(unix)]
+        {
+            attached.unwrap();
+        }
+        // Windows has no descriptor a child reads the same way, so the saved
+        // key is refused (`attach_claude_key`'s non-Unix arm), never put in
+        // the environment: the launch fails closed, naming why.
+        #[cfg(not(unix))]
+        {
+            match attached {
+                Err(HarnessError::Unavailable(why)) => {
+                    assert!(why.contains("environment"), "{why}");
+                }
+                other => panic!("a saved key must be refused off Unix: {other:?}"),
+            }
+        }
         let envs: std::collections::HashMap<String, Option<String>> = command
             .get_envs()
             .map(|(k, v)| {
@@ -4716,7 +4734,7 @@ done
             .collect();
         assert_eq!(
             envs.get(CREDENTIAL_FD_ENV).cloned().flatten(),
-            Some("3".into())
+            cfg!(unix).then(|| "3".to_string())
         );
         for (name, value) in &envs {
             let upper = name.to_ascii_uppercase();
