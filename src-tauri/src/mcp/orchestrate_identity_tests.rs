@@ -95,11 +95,19 @@ fn without_the_variable_the_standalone_caller_is_still_mcp_pid() {
 /// 46832361744). The loop is bounded by time as well as count, and too few
 /// resolutions is a failure that prints its numbers, never a pass that raced
 /// nothing.
+///
+/// The floor is set by how often the bug shows, not by a runner's speed. With
+/// the standalone key read outside the locked read (b06970974 reverted), 209
+/// to 285 of 20000 resolutions read a binder's key on macOS, about 1 in 100,
+/// so 1000 resolutions miss it with odds under 1 in 20000. A Windows runner
+/// resolves about 30 a second under the binders (1747 in 60 s, run
+/// 46944056764, where the old floor of 2000 failed a correct build), so the
+/// budget gives it some 3500, three times the floor.
 #[test]
 fn the_standalone_caller_is_never_read_from_another_tests_binding() {
     const RESOLUTIONS: usize = 20_000;
-    const AT_LEAST: usize = 2_000;
-    const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+    const AT_LEAST: usize = 1_000;
+    const BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
     let (_dir, repo) = trusted_repo();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let binders: Vec<_> = (0..3)
