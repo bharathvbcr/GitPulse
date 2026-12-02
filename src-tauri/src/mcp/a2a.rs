@@ -110,8 +110,9 @@ impl Drop for TestAncestor {
 /// A live process that is not the test's own, for a peer record another agent's process owns.
 ///
 /// One process, not a shell around one, so `Drop`'s kill ends what the pid names: `sleep` on
-/// Unix, and on Windows `ping` (`-n 301` waits about 300 s), which every Windows has and which
-/// runs without a console of its own to read.
+/// Unix, and on Windows the system's own `PING.EXE` (`-n 301` waits about 300 s), named by its
+/// path under `%SystemRoot%\System32` so a `ping` earlier on `PATH` (Git for Windows ships a
+/// Unix one, where `-n` means numeric output) cannot stand in for it.
 #[cfg(test)]
 pub(crate) struct StandInProcess(std::process::Child);
 
@@ -127,7 +128,12 @@ impl StandInProcess {
         };
         #[cfg(windows)]
         let mut command = {
-            let mut command = std::process::Command::new("ping");
+            let system_root =
+                std::env::var_os("SystemRoot").expect("SystemRoot names the Windows directory");
+            let ping = std::path::Path::new(&system_root)
+                .join("System32")
+                .join("PING.EXE");
+            let mut command = std::process::Command::new(ping);
             command.args(["-n", "301", "127.0.0.1"]);
             command
         };
