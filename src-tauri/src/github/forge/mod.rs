@@ -671,6 +671,7 @@ fn forge_http_client() -> Result<reqwest::Client, CommandError> {
         .map_err(|e| CommandError::from(format!("Cannot set up TLS for forge requests: {e}")))?;
     reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .timeout(FORGE_REQUEST_TIMEOUT)
@@ -690,6 +691,22 @@ mod tests {
     #[test]
     fn the_forge_client_builds_on_the_relays_rustls_config() {
         forge_http_client().unwrap_or_else(|e| panic!("forge client must build: {e:?}"));
+    }
+
+    /// A forge URL that is not https is refused before any connection: a token header can
+    /// never go out in clear text, even if a caller skipped the URL validation.
+    #[test]
+    fn a_plain_http_forge_url_is_refused_without_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let url = Url::parse(&format!("http://{}/api", listener.local_addr().unwrap())).unwrap();
+        let result =
+            forge_http_request(Method::GET, url, &[("Authorization", "secret", true)], None);
+        assert!(result.is_err(), "a plain-http forge request must fail");
+        assert!(
+            matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "nothing may connect to a plain-http forge URL"
+        );
     }
 
     #[test]
