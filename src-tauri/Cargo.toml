@@ -243,6 +243,23 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 libc = "0.2"
 
+# Windows' counterpart of the two Unix guarantees in `src/procguard`: a console
+# control handler (CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN
+# run the same sweep SIGTERM does) and a kill-on-close Job Object (children die
+# with a crashed or force-killed process). Already resolved in Cargo.lock at
+# 0.61.2 (the version most of the graph, including rusqlite, uses), so this adds
+# a direct edge and some feature flags, not a crate. Features are only what
+# procguard calls: Console, JobObjects, Threading (`GetCurrentProcess`),
+# Foundation (`CloseHandle`) and Security (`CreateJobObjectW` takes
+# `SECURITY_ATTRIBUTES`).
+windows-sys = { version = "0.61.2", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+] }
+
 # One GitPulse per machine, everywhere except macOS.
 #
 # `bundle.fileAssociations` registers `.git`, so "Open with GitPulse" and every

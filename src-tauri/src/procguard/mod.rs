@@ -58,13 +58,25 @@
 //!
 //! # Windows
 //!
-//! There is no `setpgid`, and the OS delivers no SIGTERM — a console control
-//! handler or a Job Object is the equivalent, and both need a Windows-specific
-//! dependency this crate does not have. So on Windows the registry and
-//! [`reap_all`] still work, backed by the `taskkill /T /F` tree kill the
-//! timeout path already used, and [`install_signal_handlers`] reports plainly
-//! that it armed nothing rather than returning the same value as a successful
-//! install.
+//! There is no `setpgid`, and the OS delivers no SIGTERM. The registry and
+//! [`reap_all`] work on top of the `taskkill /T /F` tree kill the timeout path
+//! already used, and the two Windows equivalents of the Unix guarantees are:
+//!
+//! * [`install_signal_handlers`] arms a console control handler
+//!   (`SetConsoleCtrlHandler`) for CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF
+//!   and CTRL_SHUTDOWN. It only records the event and wakes the shutdown
+//!   thread, which runs the same hook, sweep and exit the Unix signals run. A
+//!   process with no console (the release desktop app is a GUI-subsystem
+//!   process) is delivered none of these events; its logoff and shutdown reach
+//!   it as `WM_ENDSESSION`, which `tao` answers with `process::exit(0)`.
+//! * [`contain_children`] puts this process in a Job Object that kills every
+//!   member when the last handle closes, so a crash, a force-kill or that
+//!   `process::exit` takes the children with it, whatever the sweep managed.
+//!   A child meant to outlive this process is started with
+//!   [`Lifetime::OutlivesParent`], which breaks it out of the job.
+//!
+//! Either can fail to arm (a console-less host, a job that forbids nesting),
+//! and both say so in the log rather than being assumed.
 
 pub mod sandbox;
 #[cfg(unix)]
@@ -97,7 +109,6 @@ pub fn set_shutdown_hook(hook: impl Fn() + Send + Sync + 'static) {
 /// Runs the registered hook, giving up on it after [`HOOK_DEADLINE`]. Returns
 /// whether there was no hook or it finished; a hook that outlives its deadline
 /// is abandoned, not waited for, so the sweep and the exit still happen.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn run_shutdown_hook(deadline: Duration) -> bool {
     let Some(hook) = lock(&SHUTDOWN_HOOK).clone() else {
         return true;
@@ -783,6 +794,13 @@ pub fn spawn_detached(program: &std::path::Path, args: &[std::ffi::OsString]) ->
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // Meant to outlive us, so it leaves the job a contained process would
+    // otherwise put it in.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(creation_flags_for(Lifetime::OutlivesParent, 0, contained()));
+    }
     let child = cmd.spawn_locked()?;
     Ok(child.id())
 }
@@ -1500,9 +1518,211 @@ fn try_lock_for(pid: &Mutex<Option<u32>>, budget: Duration) -> Option<MutexGuard
     }
 }
 
-/// Whether this platform delivers termination signals that
-/// [`install_signal_handlers`] can arm.
-pub const SIGNALS_SUPPORTED: bool = cfg!(unix);
+/// Whether this platform delivers termination events that
+/// [`install_signal_handlers`] can arm: Unix signals, or Windows console
+/// control events. A start that arms nothing here has lost a guarantee another
+/// start could have had.
+pub const SIGNALS_SUPPORTED: bool = cfg!(any(unix, windows));
+
+/// Console control events, as the numbers `SetConsoleCtrlHandler` passes its
+/// routine. Spelt out here so the mapping is testable on every host;
+/// `sys::tests` on Windows pins them to `windows-sys`.
+const CTRL_C_EVENT: u32 = 0;
+const CTRL_BREAK_EVENT: u32 = 1;
+const CTRL_CLOSE_EVENT: u32 = 2;
+const CTRL_LOGOFF_EVENT: u32 = 5;
+const CTRL_SHUTDOWN_EVENT: u32 = 6;
+
+/// One console control event, as the shutdown path sees it.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ConsoleEvent {
+    name: &'static str,
+    /// The signal number the same event would be on Unix, so the exit status
+    /// (`128 + signo`) means the same thing to a supervisor on both.
+    signo: i32,
+    /// Windows ends the process as soon as the routine returns for these (and
+    /// after a few seconds regardless), so the routine must not return before
+    /// the shutdown has run. CTRL_C and CTRL_BREAK carry no such deadline.
+    must_finish: bool,
+}
+
+/// Every event [`install_signal_handlers`] arms on Windows, in the order it
+/// reports them.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const CONSOLE_EVENTS: [(u32, ConsoleEvent); 5] = [
+    (
+        CTRL_C_EVENT,
+        ConsoleEvent {
+            name: "CTRL_C",
+            signo: 2,
+            must_finish: false,
+        },
+    ),
+    // SIGBREAK is 21 in the Windows C runtime.
+    (
+        CTRL_BREAK_EVENT,
+        ConsoleEvent {
+            name: "CTRL_BREAK",
+            signo: 21,
+            must_finish: false,
+        },
+    ),
+    (
+        CTRL_CLOSE_EVENT,
+        ConsoleEvent {
+            name: "CTRL_CLOSE",
+            signo: 1,
+            must_finish: true,
+        },
+    ),
+    (
+        CTRL_LOGOFF_EVENT,
+        ConsoleEvent {
+            name: "CTRL_LOGOFF",
+            signo: 15,
+            must_finish: true,
+        },
+    ),
+    (
+        CTRL_SHUTDOWN_EVENT,
+        ConsoleEvent {
+            name: "CTRL_SHUTDOWN",
+            signo: 15,
+            must_finish: true,
+        },
+    ),
+];
+
+/// The event `ctrl_type` names, or `None` for one this process does not
+/// handle (which the routine must report as not handled).
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn console_event(ctrl_type: u32) -> Option<ConsoleEvent> {
+    CONSOLE_EVENTS
+        .iter()
+        .find(|(code, _)| *code == ctrl_type)
+        .map(|(_, event)| *event)
+}
+
+/// What a Windows install reports: every console event armed, or nothing, with
+/// the reason. A failed install must not describe itself like a working one.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn console_guard(armed: Result<(), String>) -> SignalGuard {
+    match armed {
+        Ok(()) => SignalGuard {
+            installed: CONSOLE_EVENTS.iter().map(|(_, event)| event.name).collect(),
+            skipped: Vec::new(),
+        },
+        Err(why) => SignalGuard {
+            installed: Vec::new(),
+            skipped: vec![format!("console control handler: {why}")],
+        },
+    }
+}
+
+/// How long a shutdown's hook may run on Windows, where CTRL_CLOSE,
+/// CTRL_LOGOFF and CTRL_SHUTDOWN allow the whole process about five seconds.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+const CONSOLE_HOOK_DEADLINE: Duration = Duration::from_secs(2);
+
+/// How a spawned child relates to this process's lifetime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifetime {
+    /// Ends with this process: it stays in the Job Object.
+    WithParent,
+    /// Meant to keep running after this process ends (the desktop app `waylode
+    /// open` starts): it breaks out of the Job Object.
+    OutlivesParent,
+}
+
+/// `CREATE_BREAKAWAY_FROM_JOB`: the child is not made a member of its
+/// parent's job.
+pub const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
+/// The Windows process-creation flags for a child of the given `lifetime`:
+/// `existing` (what the caller already set, such as `CREATE_NO_WINDOW`;
+/// `creation_flags` replaces rather than ORs) plus breakaway for a child that
+/// outlives us.
+///
+/// Breakaway is asked for only when `contained` — this process's own job
+/// permits it ([`Containment::is_active`]). Asking while in a job that does
+/// not permit breakaway makes `CreateProcess` fail outright, which would
+/// turn "could not be contained" into "could not start".
+pub fn creation_flags_for(lifetime: Lifetime, existing: u32, contained: bool) -> u32 {
+    match lifetime {
+        Lifetime::OutlivesParent if contained => existing | CREATE_BREAKAWAY_FROM_JOB,
+        Lifetime::OutlivesParent | Lifetime::WithParent => existing,
+    }
+}
+
+/// Whether [`contain_children`] put this process in a Job Object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Containment {
+    /// Children die with this process, except those started
+    /// [`Lifetime::OutlivesParent`].
+    Active,
+    /// The platform has no Job Object; process groups do this job.
+    NotApplicable,
+    /// The job could not be made or joined, and why. Children can outlive a
+    /// crash or force-kill of this process.
+    Unavailable(String),
+}
+
+impl Containment {
+    pub fn is_active(&self) -> bool {
+        matches!(self, Containment::Active)
+    }
+
+    /// A warning only where the guarantee is absent; the rest is information.
+    pub fn log_level(&self) -> log::Level {
+        match self {
+            Containment::Unavailable(_) => log::Level::Warn,
+            Containment::Active | Containment::NotApplicable => log::Level::Info,
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        match self {
+            Containment::Active => "spawned children are killed with this process (job object \
+                 with kill-on-close); processes meant to outlive it break away"
+                .to_string(),
+            Containment::NotApplicable => {
+                "no job object on this platform; spawned children are process-group leaders"
+                    .to_string()
+            }
+            Containment::Unavailable(why) => format!(
+                "spawned children are NOT contained, so a crash or force-kill of this process \
+                 orphans them: {why}"
+            ),
+        }
+    }
+
+    /// Logs [`Self::describe`] under the `setup` target at [`Self::log_level`],
+    /// except where there is nothing to contain with.
+    pub fn log_setup(&self) {
+        if *self != Containment::NotApplicable {
+            log::log!(target: "setup", self.log_level(), "{}", self.describe());
+        }
+    }
+}
+
+/// Puts this process in a Job Object that kills its members when this process
+/// ends, so every child inherits membership without each spawn site asking.
+///
+/// Idempotent, and never fatal: where the process cannot join a job (it is
+/// already in one that forbids nesting, as some terminals and CI runners do)
+/// the answer is [`Containment::Unavailable`] and the caller carries on
+/// without the guarantee, having logged that it is absent. Call it once, early,
+/// from the app and the long-running daemons — not from a one-shot tool, whose
+/// children the ordinary reap already ends.
+pub fn contain_children() -> Containment {
+    sys::contain_children()
+}
+
+/// Whether this process's own job permits breakaway, for [`creation_flags_for`].
+pub fn contained() -> bool {
+    sys::contained()
+}
 
 /// What [`install_signal_handlers`] actually armed.
 ///
@@ -1524,10 +1744,9 @@ impl SignalGuard {
     /// The level [`Self::describe`] is logged at.
     ///
     /// A warning means this start lost a guarantee another start could have
-    /// had. Where no termination signal exists to handle (Windows) nothing is
-    /// lost by this start in particular: the gap is stated at information
-    /// level instead, in every log that records setup. As a warning it went to
-    /// the stderr of every one-shot `gitpulse-mcp call`, beside the answer.
+    /// had. Where termination events cannot be handled at all
+    /// ([`SIGNALS_SUPPORTED` false]) nothing is lost by this start in
+    /// particular, and the gap is stated at information level instead.
     pub fn log_level(&self) -> log::Level {
         if self.is_armed() || !SIGNALS_SUPPORTED {
             log::Level::Info
@@ -1552,6 +1771,21 @@ impl SignalGuard {
         } else {
             format!("{armed}; not handled: {}", self.skipped.join(", "))
         }
+    }
+}
+
+/// What a caught signal does before the process ends, on every platform: the
+/// registered hook, then the sweep, each reported under the `shutdown` target.
+/// The caller ends the process with its own status.
+fn run_signal_shutdown(name: &str, hook_deadline: Duration) {
+    if !run_shutdown_hook(hook_deadline) {
+        log::warn!(target: "shutdown", "{name}: the shutdown hook did not finish in time");
+    }
+    let sweep = reap_all(CHILD_GRACE);
+    if sweep.is_complete() {
+        log::info!(target: "shutdown", "{name}: {}", sweep.describe());
+    } else {
+        log::warn!(target: "shutdown", "{name}: {}", sweep.describe());
     }
 }
 
@@ -1640,6 +1874,15 @@ mod sys {
     /// Unix can read a process's start time, so a kept pid can be confirmed
     /// to be the same process before it is retried.
     pub(super) const CAN_CONFIRM_IDENTITY: bool = true;
+
+    /// Process groups do what a Job Object does on Windows.
+    pub(super) fn contain_children() -> super::Containment {
+        super::Containment::NotApplicable
+    }
+
+    pub(super) fn contained() -> bool {
+        false
+    }
 
     /// Signals whose default action ends the process and which a supervisor, a
     /// shell or a terminal actually sends.
@@ -1917,15 +2160,7 @@ mod sys {
             .map(|(_, n)| *n)
             .unwrap_or("signal");
 
-        if !super::run_shutdown_hook(super::HOOK_DEADLINE) {
-            log::warn!(target: "shutdown", "{name}: the shutdown hook did not finish in time");
-        }
-        let sweep = reap_all(CHILD_GRACE);
-        if sweep.is_complete() {
-            log::info!(target: "shutdown", "{name}: {}", sweep.describe());
-        } else {
-            log::warn!(target: "shutdown", "{name}: {}", sweep.describe());
-        }
+        super::run_signal_shutdown(name, super::HOOK_DEADLINE);
         // 128 + signo is what a shell reports for a signalled process, and what
         // a supervisor watching our exit status expects to see.
         std::process::exit(128 + signo);
@@ -1981,10 +2216,20 @@ fn run_tree_killer(cmd: &mut Command, timeout: Duration) -> io::Result<bool> {
 
 #[cfg(windows)]
 mod sys {
-    use super::SignalGuard;
+    use super::{ConsoleEvent, SignalGuard};
     use std::io;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
     use std::time::Duration;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     /// `taskkill` without `/F` sends WM_CLOSE, which a console `git` never
     /// sees, so there is no graceful step to take.
@@ -2031,20 +2276,224 @@ mod sys {
         false
     }
 
-    /// Nothing is ever caught here, so [`super::exit`] is a plain exit.
-    pub(super) fn caught_signal() -> Option<i32> {
-        None
+    /// The signal number of the console event that started the shutdown, 0
+    /// while none has. Read by [`super::exit`] so a normal return cannot
+    /// overtake the watcher.
+    static CAUGHT: AtomicI32 = AtomicI32::new(0);
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+
+    /// What the control routine tells the shutdown thread.
+    enum Wake {
+        Event(ConsoleEvent),
+        /// The routine could not be installed; the thread has nothing to wait for.
+        Retire,
     }
 
+    /// The one-slot channel between the routine and the watcher. A mutex and
+    /// a condvar rather than a pipe: the routine runs on a thread Windows
+    /// creates for it, not in signal context, so it may lock.
+    static WAKE: (Mutex<Option<Wake>>, Condvar) = (Mutex::new(None), Condvar::new());
+
+    pub(super) fn caught_signal() -> Option<i32> {
+        match CAUGHT.load(Ordering::SeqCst) {
+            0 => None,
+            signo => Some(signo),
+        }
+    }
+
+    /// Installs [`on_console_event`] and the thread that does the work it
+    /// asks for. The thread exists before the routine does: a routine with
+    /// nobody to wake would swallow Ctrl+C and leave the process unkillable.
     pub(super) fn install_signal_handlers() -> SignalGuard {
-        SignalGuard {
-            installed: Vec::new(),
-            skipped: vec![
-                "Windows delivers no SIGTERM; a console control handler or a \
-                 Job Object needs a Windows-specific dependency this crate \
-                 does not have"
-                    .to_string(),
-            ],
+        if INSTALLED.swap(true, Ordering::SeqCst) {
+            let mut guard = super::console_guard(Ok(()));
+            guard.skipped = vec!["(handlers were already installed)".to_string()];
+            return guard;
+        }
+        if let Err(error) = std::thread::Builder::new()
+            .name("procguard-shutdown".to_string())
+            .spawn(watch)
+        {
+            INSTALLED.store(false, Ordering::SeqCst);
+            return super::console_guard(Err(format!("shutdown watcher could not start: {error}")));
+        }
+        // SAFETY: `on_console_event` matches `PHANDLER_ROUTINE` and lives for
+        // the whole process.
+        if unsafe { SetConsoleCtrlHandler(Some(on_console_event), 1) } == 0 {
+            let why = io::Error::last_os_error();
+            *super::lock(&WAKE.0) = Some(Wake::Retire);
+            WAKE.1.notify_one();
+            INSTALLED.store(false, Ordering::SeqCst);
+            return super::console_guard(Err(why.to_string()));
+        }
+        super::console_guard(Ok(()))
+    }
+
+    /// The control routine. It records the event and wakes [`watch`]; the work
+    /// happens there, never here. For the events Windows ends the process
+    /// after, it then holds the process open so the shutdown can finish: the
+    /// watcher's `process::exit` is what ends it, and the OS's own deadline is
+    /// the backstop if that is slow.
+    unsafe extern "system" fn on_console_event(ctrl_type: u32) -> i32 {
+        let Some(event) = super::console_event(ctrl_type) else {
+            return 0;
+        };
+        if CAUGHT
+            .compare_exchange(0, event.signo, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            *super::lock(&WAKE.0) = Some(Wake::Event(event));
+            WAKE.1.notify_one();
+        }
+        if event.must_finish {
+            std::thread::sleep(FINISH_WAIT);
+        }
+        1
+    }
+
+    /// Longer than the process is allowed to live after these events, so the
+    /// routine never returns before the OS ends the process on its own terms.
+    const FINISH_WAIT: Duration = Duration::from_secs(10);
+
+    /// Waits for [`on_console_event`], then runs the shutdown every platform
+    /// runs and exits with the status the Unix signal would have given.
+    fn watch() {
+        let wake = {
+            let mut slot = super::lock(&WAKE.0);
+            loop {
+                if let Some(wake) = slot.take() {
+                    break wake;
+                }
+                slot = WAKE.1.wait(slot).unwrap_or_else(PoisonError::into_inner);
+            }
+        };
+        let Wake::Event(event) = wake else { return };
+        super::run_signal_shutdown(event.name, super::CONSOLE_HOOK_DEADLINE);
+        std::process::exit(128 + event.signo);
+    }
+
+    /// The job this process joined, kept open for the life of the process:
+    /// closing the last handle is what kills the members.
+    static JOB: OnceLock<super::Containment> = OnceLock::new();
+
+    pub(super) fn contained() -> bool {
+        JOB.get().is_some_and(super::Containment::is_active)
+    }
+
+    pub(super) fn contain_children() -> super::Containment {
+        JOB.get_or_init(|| match join_new_job() {
+            Ok(()) => super::Containment::Active,
+            Err(why) => super::Containment::Unavailable(why),
+        })
+        .clone()
+    }
+
+    /// Creates a job that kills its members on close and allows breakaway, and
+    /// assigns this process to it. The handle is deliberately never closed.
+    fn join_new_job() -> Result<(), String> {
+        let step = |what: &str| format!("{what}: {}", io::Error::last_os_error());
+        // SAFETY: null attributes and name ask for an unnamed job with default
+        // security.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if job.is_null() {
+            return Err(step("CreateJobObjectW"));
+        }
+        // SAFETY: an all-zero `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is the
+        // documented "no limits" value; the flags are set next.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        // SAFETY: `limits` is live and its size is passed with it.
+        let set = unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                std::ptr::addr_of!(limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if set == 0 {
+            let error = step("SetInformationJobObject");
+            // SAFETY: `job` is the handle made above and shared with no one.
+            unsafe { CloseHandle(job) };
+            return Err(error);
+        }
+        // SAFETY: the pseudo-handle of this process needs no closing.
+        if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
+            let error = step(
+                "AssignProcessToJobObject (this process is probably already in a job that \
+                 does not allow nesting)",
+            );
+            // SAFETY: as above.
+            unsafe { CloseHandle(job) };
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Console as console;
+
+        #[test]
+        fn the_event_numbers_are_the_ones_windows_passes() {
+            assert_eq!(super::super::CTRL_C_EVENT, console::CTRL_C_EVENT);
+            assert_eq!(super::super::CTRL_BREAK_EVENT, console::CTRL_BREAK_EVENT);
+            assert_eq!(super::super::CTRL_CLOSE_EVENT, console::CTRL_CLOSE_EVENT);
+            assert_eq!(super::super::CTRL_LOGOFF_EVENT, console::CTRL_LOGOFF_EVENT);
+            assert_eq!(
+                super::super::CTRL_SHUTDOWN_EVENT,
+                console::CTRL_SHUTDOWN_EVENT
+            );
+        }
+
+        #[test]
+        fn the_breakaway_flag_is_the_one_windows_defines() {
+            assert_eq!(
+                super::super::CREATE_BREAKAWAY_FROM_JOB,
+                windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB
+            );
+        }
+
+        #[test]
+        fn an_event_nobody_armed_is_reported_as_not_handled() {
+            // SAFETY: the routine only reads its argument for an unknown event.
+            assert_eq!(unsafe { on_console_event(99) }, 0);
+            assert_eq!(
+                caught_signal(),
+                None,
+                "an unhandled event started a shutdown"
+            );
+        }
+
+        #[test]
+        fn installing_arms_every_console_event_and_a_second_call_agrees() {
+            let first = install_signal_handlers();
+            assert!(first.is_armed(), "{}", first.describe());
+            assert_eq!(first.installed.len(), super::super::CONSOLE_EVENTS.len());
+            let second = install_signal_handlers();
+            assert_eq!(second.installed, first.installed);
+        }
+
+        #[test]
+        fn this_process_joins_a_job_or_says_why_not() {
+            let first = contain_children();
+            match &first {
+                super::super::Containment::Active => assert!(contained()),
+                super::super::Containment::Unavailable(why) => {
+                    assert!(!contained());
+                    assert!(why.contains("job"), "the reason names no job call: {why}");
+                }
+                super::super::Containment::NotApplicable => {
+                    panic!("Windows has job objects: {first:?}")
+                }
+            }
+            assert_eq!(
+                contain_children(),
+                first,
+                "a second call changed the answer"
+            );
         }
     }
 }
@@ -2698,9 +3147,116 @@ mod tests {
             unarmed.describe()
         );
         assert_eq!(armed.log_level(), log::Level::Info);
-        // Where a handler could have been armed, failing to is a warning.
-        if SIGNALS_SUPPORTED {
-            assert_eq!(unarmed.log_level(), log::Level::Warn);
+        // Handlers can be armed on every platform this ships on, so failing
+        // to is a warning on every one.
+        assert_eq!(unarmed.log_level(), log::Level::Warn);
+    }
+
+    #[test]
+    fn each_console_event_maps_to_its_unix_equivalent_and_unknown_ones_to_nothing() {
+        let names: Vec<_> = CONSOLE_EVENTS.iter().map(|(_, e)| e.name).collect();
+        assert_eq!(
+            names,
+            [
+                "CTRL_C",
+                "CTRL_BREAK",
+                "CTRL_CLOSE",
+                "CTRL_LOGOFF",
+                "CTRL_SHUTDOWN"
+            ]
+        );
+        let c = console_event(CTRL_C_EVENT).expect("CTRL_C");
+        assert_eq!((c.signo, c.must_finish), (2, false), "{c:?}");
+        let close = console_event(CTRL_CLOSE_EVENT).expect("CTRL_CLOSE");
+        assert_eq!((close.signo, close.must_finish), (1, true), "{close:?}");
+        for logoff_or_shutdown in [CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            let event = console_event(logoff_or_shutdown).expect("armed");
+            assert_eq!((event.signo, event.must_finish), (15, true), "{event:?}");
+        }
+        // The event Windows sends for none of these (and any number outside
+        // the set) is not ours to answer.
+        assert_eq!(console_event(3), None);
+        assert_eq!(console_event(u32::MAX), None);
+        // Only the events that carry a deadline make the routine wait.
+        let waits: Vec<_> = CONSOLE_EVENTS
+            .iter()
+            .filter(|(_, e)| e.must_finish)
+            .map(|(_, e)| e.name)
+            .collect();
+        assert_eq!(waits, ["CTRL_CLOSE", "CTRL_LOGOFF", "CTRL_SHUTDOWN"]);
+    }
+
+    #[test]
+    fn the_windows_guard_names_every_event_it_armed_and_never_claims_a_failed_install() {
+        let armed = console_guard(Ok(()));
+        assert!(armed.is_armed());
+        assert_eq!(
+            armed.describe(),
+            "spawned children reaped on CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF, CTRL_SHUTDOWN"
+        );
+        assert_eq!(armed.log_level(), log::Level::Info);
+        let failed = console_guard(Err("access denied".to_string()));
+        assert!(!failed.is_armed());
+        assert_eq!(
+            failed.describe(),
+            "no termination signal is handled; not handled: console control handler: access denied"
+        );
+        assert!(
+            !failed.describe().contains("Windows delivers no SIGTERM"),
+            "the old claim that nothing can be armed came back: {}",
+            failed.describe()
+        );
+        assert_eq!(failed.log_level(), log::Level::Warn);
+    }
+
+    #[test]
+    fn only_a_child_meant_to_outlive_us_breaks_away_and_only_from_a_job_we_made() {
+        const NO_WINDOW: u32 = 0x0800_0000;
+        for contained in [false, true] {
+            assert_eq!(
+                creation_flags_for(Lifetime::WithParent, NO_WINDOW, contained),
+                NO_WINDOW,
+                "a child that must die with us was let out (contained={contained})"
+            );
+        }
+        // The flags the caller already set survive: `creation_flags` replaces.
+        assert_eq!(
+            creation_flags_for(Lifetime::OutlivesParent, NO_WINDOW, true),
+            NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB
+        );
+        assert_eq!(
+            creation_flags_for(Lifetime::OutlivesParent, 0, true),
+            0x0100_0000
+        );
+        // Without our own job, asking to break away from someone else's can
+        // make the spawn fail, so it is not asked for.
+        assert_eq!(
+            creation_flags_for(Lifetime::OutlivesParent, NO_WINDOW, false),
+            NO_WINDOW
+        );
+    }
+
+    #[test]
+    fn containment_says_whether_the_guarantee_holds_and_is_loud_only_when_it_does_not() {
+        let absent = Containment::Unavailable("already in a job".to_string());
+        assert!(!absent.is_active());
+        assert_eq!(absent.log_level(), log::Level::Warn);
+        assert!(
+            absent.describe().contains("NOT contained")
+                && absent.describe().contains("already in a job"),
+            "{}",
+            absent.describe()
+        );
+        assert!(Containment::Active.is_active());
+        assert_eq!(Containment::Active.log_level(), log::Level::Info);
+        assert!(Containment::Active.describe().contains("break away"));
+        assert_ne!(Containment::Active.describe(), absent.describe());
+        assert!(!Containment::NotApplicable.is_active());
+        // Process groups are the Unix equivalent; this host's answer is one of
+        // the two, never "unavailable".
+        if cfg!(unix) {
+            assert_eq!(contain_children(), Containment::NotApplicable);
+            assert!(!contained());
         }
     }
 
@@ -3113,17 +3669,20 @@ mod tests {
         assert!(status.success(), "{status:?}");
     }
 
-    /// Windows is the case where nothing can be armed. It must say so, not
-    /// return the value a working install returns.
+    /// Windows arms a console control handler, and says so.
     #[cfg(windows)]
     #[test]
-    fn windows_reports_that_it_armed_nothing() {
+    fn windows_arms_the_console_control_handler() {
         let guard = install_signal_handlers();
-        assert!(!guard.is_armed());
-        assert!(guard
+        assert!(guard.is_armed(), "{}", guard.describe());
+        assert!(
+            guard.describe().contains("CTRL_SHUTDOWN"),
+            "{}",
+            guard.describe()
+        );
+        assert!(!guard
             .describe()
             .contains("no termination signal is handled"));
-        // Every start is the same here, so it is not a warning about this one.
         assert_eq!(guard.log_level(), log::Level::Info);
     }
 }

@@ -477,6 +477,7 @@ fn main() {
     log::info!(target: "setup", "{}", waylode_lib::limits::raise_open_file_limit().describe());
     let signals = waylode_lib::procguard::install_signal_handlers();
     signals.log_setup();
+    waylode_lib::procguard::contain_children().log_setup();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match parse(&argv) {
         Parsed::Help => {
