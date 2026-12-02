@@ -13,6 +13,19 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ### Added
 
+- **A prompt box under agent terminals, for dictation and proofreading.** Turn
+  on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
+  box** in an agent tab's options. A terminal's input line is not a text field,
+  so dictation and writing tools that edit the focused field (macOS dictation,
+  Writing Tools, DevType's voice and proofread actions) cannot work inside it.
+  This box is an ordinary text field for them to edit. While the agent is
+  asking a permission question, Send waits and says why, because typed text
+  would answer that question. Return types the prompt into the session through the
+  same path as your own typing (a block of lines as one bracketed paste), then
+  presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
+  Shift+Return adds a line, and Escape goes back to the terminal. The box has a
+  fixed height, so typing never resizes the agent's screen. Off by default.
+
 - **Mavi over SSH lists Other changes and resumes with its history.** A
   thread running on an SSH host now takes the same turn fingerprint a local
   one does, read over ssh, so files a command, formatter or generator changed
@@ -26,19 +39,6 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
   by the absolute path the agent's edit tools use; a path that leaves it,
   directly or through a symbolic link to a directory, is refused
   ([Mavi](docs/MAVI.md)).
-
-- **A prompt box under agent terminals, for dictation and proofreading.** Turn
-  on **Settings → Appearance → Prompt box under agent terminals**, or **Prompt
-  box** in an agent tab's options. A terminal's input line is not a text field,
-  so dictation and writing tools that edit the focused field (macOS dictation,
-  Writing Tools, DevType's voice and proofread actions) cannot work inside it.
-  This box is an ordinary text field for them to edit. While the agent is
-  asking a permission question, Send waits and says why, because typed text
-  would answer that question. Return types the prompt into the session through the
-  same path as your own typing (a block of lines as one bracketed paste), then
-  presses Return after the same 40 ms settle that `waylode_terminal_send` uses.
-  Shift+Return adds a line, and Escape goes back to the terminal. The box has a
-  fixed height, so typing never resizes the agent's screen. Off by default.
 
 - **Allowed automatically: repositories whose Git setup runs nothing.** A
   repository whose own Git files name no program to run (no hooks but samples,
