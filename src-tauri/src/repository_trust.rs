@@ -2926,11 +2926,19 @@ mod tests {
         fs::write(&config, text).unwrap();
         let current = identity(repo.path().to_str().unwrap()).unwrap();
         let path = current.checkout.path.display().to_string();
+        // A Unix temp path is all characters a shell leaves alone, so the command
+        // names it bare. A Windows checkout is spelled `\\?\C:\...`, whose `\\` and
+        // `?` a POSIX shell would read, so it is single-quoted, as
+        // `a_headless_refusal_quotes_a_path_a_shell_would_split` pins.
+        #[cfg(not(windows))]
+        let spelled = path.clone();
+        #[cfg(windows)]
+        let spelled = format!("'{path}'");
 
         let headless = refusal_text(true, &current, false, None);
         assert!(headless.starts_with(REQUIRED), "{headless}");
         assert!(
-            headless.contains(&format!("`waylode-mcp trust {path}`")),
+            headless.contains(&format!("`waylode-mcp trust {spelled}`")),
             "{headless}"
         );
         assert!(headless.contains("terminal"), "{headless}");
