@@ -391,6 +391,39 @@ function walk(dir: string, exts: string[]): string[] {
   return out;
 }
 
+/** Directory walks and file reads the contract helpers have issued. */
+const treeIo = { walks: 0, reads: 0 };
+
+interface TreeFile {
+  file: string;
+  source: string;
+  /** The Svelte script text, extracted the first time an enum needs it. */
+  script?: string;
+}
+
+const trees = new Map<string, TreeFile[]>();
+
+/**
+ * Every file under `root` with the given extensions, read once per test file.
+ * Each enum is looked up against the same tree, so walking and reading it per
+ * enum made the cost enums x files, which Windows file opens turned into
+ * 70-100 s. Order is walk()'s, so the first match is unchanged. Fixture roots
+ * are fresh temp directories, so keying on the path never serves stale text.
+ */
+function readTree(root: string, exts: string[]): TreeFile[] {
+  const key = JSON.stringify([root, exts]);
+  let files = trees.get(key);
+  if (!files) {
+    treeIo.walks++;
+    files = walk(root, exts).map((file) => {
+      treeIo.reads++;
+      return { file, source: readFileSync(file, "utf8") };
+    });
+    trees.set(key, files);
+  }
+  return files;
+}
+
 function balanced(source: string, from: number): string {
   const open = source.indexOf("{", from);
   if (open === -1) return "";
@@ -426,8 +459,7 @@ interface RustEnum {
 
 function rustEnums(root = RUST_ROOT): Map<string, RustEnum> {
   const found = new Map<string, RustEnum>();
-  for (const file of walk(root, [".rs"])) {
-    const source = readFileSync(file, "utf8");
+  for (const { source } of readTree(root, [".rs"])) {
     for (const match of source.matchAll(/((?:#\[[^\]]*\]\s*)*)pub enum (\w+)\s*\{/g)) {
       // `Deserialize` does not contain `Serialize` (capital S), so both are named.
       if (!/\b(?:Serialize|Deserialize)\b/.test(match[1])) continue;
@@ -561,11 +593,11 @@ describe("TypeScript enum contract extraction", () => {
 
 /** String literals in the TS union named `name`, if one exists. */
 function tsUnion(name: string, tag?: string, root = TS_ROOT): { literals: Set<string>; file: string } | null {
-  for (const file of walk(root, [".ts", ".svelte"])) {
-    const source = readFileSync(file, "utf8");
+  for (const entry of readTree(root, [".ts", ".svelte"])) {
+    const { file, source } = entry;
     if (!new RegExp(`\\btype\\s+${name}\\s*=`).test(source)) continue;
-    let script = source;
-    if (file.endsWith(".svelte")) {
+    let script = entry.script ?? source;
+    if (entry.script === undefined && file.endsWith(".svelte")) {
       // Only Svelte's top-level module/instance scripts declare component
       // types. Comments, nested markup and similarly named tags do not.
       const component = parse(source, { modern: true, filename: file });
@@ -578,6 +610,7 @@ function tsUnion(name: string, tag?: string, root = TS_ROOT): { literals: Set<st
         }
         return [source.slice(content.start, content.end)];
       }).join("\n");
+      entry.script = script;
     }
     const literals = typeAliasLiterals(script, name, tag);
     if (literals === null) continue;
@@ -588,6 +621,46 @@ function tsUnion(name: string, tag?: string, root = TS_ROOT): { literals: Set<st
   }
   return null;
 }
+
+describe("enum contract tree reads", () => {
+  // Windows file opens are slow (Defender), so cost must be files, not
+  // enums x files: the tree is walked and read once per root, however many
+  // enums are looked up against it.
+  it("walks and reads each tree once, however many enums it is asked about", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-enum-contract-"));
+    try {
+      const names = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];
+      names.forEach((n, i) => {
+        writeFileSync(path.join(root, `${n}.${i % 2 === 0 ? "ts" : "svelte"}`),
+          i % 2 === 0 ? `export type ${n} = "${n.toLowerCase()}";`
+            : `<script lang="ts">type ${n} = "${n.toLowerCase()}";</script>`);
+      });
+      writeFileSync(path.join(root, "Ignored.test.ts"), `type Zeta = "zeta";`);
+      const before = { ...treeIo };
+      for (const n of [...names, ...names]) expect(tsUnion(n, undefined, root)?.literals.has(n.toLowerCase())).toBe(true);
+      expect(tsUnion("Zeta", undefined, root)).toBeNull();
+      expect(treeIo.walks - before.walks).toBe(1);
+      expect(treeIo.reads - before.reads).toBe(names.length);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("walks and reads the Rust tree once per root", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "gitpulse-enum-contract-"));
+    try {
+      writeFileSync(path.join(root, "a.rs"), "#[derive(Serialize)]\npub enum One {\n  A,\n}\n");
+      writeFileSync(path.join(root, "b.rs"), "#[derive(Serialize)]\npub enum Two {\n  B,\n}\n");
+      const before = { ...treeIo };
+      expect([...rustEnums(root).keys()].sort()).toEqual(["One", "Two"]);
+      expect([...rustEnums(root).keys()].sort()).toEqual(["One", "Two"]);
+      expect(treeIo.walks - before.walks).toBe(1);
+      expect(treeIo.reads - before.reads).toBe(2);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("Svelte enum contract extraction", () => {
   it.each([
