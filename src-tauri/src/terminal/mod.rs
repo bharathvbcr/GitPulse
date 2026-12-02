@@ -9465,14 +9465,14 @@ mod tests {
             24,
             80,
             Some("/bin/sh".into()),
-            Some(vec!["-c".into(), ASKS_FOR_THE_CURSOR.into()]),
+            Some(vec!["-c".into(), ASKS_AND_READS_TWELVE.into()]),
             None,
             output,
             None,
         )
         .unwrap();
         assert!(
-            has_printed(&seen, b"GOT<"),
+            has_printed(&seen, b">\r\n"),
             "the program never reported what it read"
         );
         let printed = String::from_utf8_lossy(
@@ -9481,7 +9481,28 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
         .into_owned();
+        // One answer and nothing after it: a second would have been read too.
         assert!(printed.contains("GOT<1b5b313b3152>"), "{printed:?}");
+    }
+
+    /// Asks for the cursor position and prints, in hex, everything that came
+    /// back on its input until three quiet seconds: a second answer shows.
+    #[cfg(unix)]
+    const ASKS_AND_READS_TWELVE: &str = "stty -icanon -echo min 0 time 30; printf '\\033[6n'; \
+         r=$(dd bs=1 count=12 2>/dev/null | od -An -tx1 | tr -d ' \\n'); printf 'GOT<%s>\\n' \"$r\"";
+
+    /// The answers the app and the reader write go through the same write
+    /// path as a person's keys (`InputOrigin::Human`, or a host `Write`), and
+    /// a cursor report must never count as answering a standing permission
+    /// dialog there: it is a CSI, which `input_answers_prompt` skips.
+    #[test]
+    fn a_cursor_report_never_answers_a_permission_dialog() {
+        assert!(!input_answers_prompt(cursor_query::HOME_REPORT));
+        assert!(!input_answers_prompt(&cursor_query::HOME_REPORT.repeat(3)));
+        assert!(
+            input_answers_prompt(b"y"),
+            "the check itself still sees a key"
+        );
     }
 
     /// The close's answer waits for the session's writer a bounded time, so
