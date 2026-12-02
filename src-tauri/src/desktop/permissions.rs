@@ -342,10 +342,8 @@ pub(crate) fn probe_login_items_in(
     // Deduplicate via canonical path so case-insensitive APFS does not double-report.
     let waylode_upper = launch_agents_dir.join("Waylode.plist");
     let waylode_lower = launch_agents_dir.join("waylode.plist");
-    let mut current_agents: Vec<(PathBuf, &str)> = vec![(
-        waylode_upper.clone(),
-        "Launch at login (Waylode.plist)",
-    )];
+    let mut current_agents: Vec<(PathBuf, &str)> =
+        vec![(waylode_upper.clone(), "Launch at login (Waylode.plist)")];
     if waylode_lower.exists() && !same_existing_file(&waylode_upper, &waylode_lower) {
         current_agents.push((waylode_lower, "Launch at login (waylode.plist)"));
     }
@@ -373,10 +371,8 @@ pub(crate) fn probe_login_items_in(
     // see and clean them up from Privacy & Permissions.
     let legacy_upper = launch_agents_dir.join("GitPulse.plist");
     let legacy_lower = launch_agents_dir.join("gitpulse.plist");
-    let mut legacy_agents: Vec<(PathBuf, &str)> = vec![(
-        legacy_upper.clone(),
-        "Legacy login item (GitPulse.plist)",
-    )];
+    let mut legacy_agents: Vec<(PathBuf, &str)> =
+        vec![(legacy_upper.clone(), "Legacy login item (GitPulse.plist)")];
     if legacy_lower.exists() && !same_existing_file(&legacy_upper, &legacy_lower) {
         legacy_agents.push((legacy_lower, "Legacy login item (gitpulse.plist)"));
     }
@@ -393,7 +389,9 @@ pub(crate) fn probe_login_items_in(
         match launch_agent::inspect(&path, current_exe) {
             Ok(Registration::Absent) => {}
             Ok(Registration::Current) => {
-                stale.push(format!("{label} is unmigrated and should be replaced by Waylode"));
+                stale.push(format!(
+                    "{label} is unmigrated and should be replaced by Waylode"
+                ));
             }
             Ok(Registration::Stale { registered }) => {
                 if registered.is_empty() {
@@ -693,7 +691,9 @@ pub fn cmd_open_system_settings_pane(pane: String) -> Result<(), String> {
             if detail.is_empty() {
                 Err(format!("Could not open System Settings pane ({pane})."))
             } else {
-                Err(format!("Could not open System Settings pane ({pane}): {detail}"))
+                Err(format!(
+                    "Could not open System Settings pane ({pane}): {detail}"
+                ))
             }
         }
     }
@@ -858,7 +858,9 @@ mod tests {
         ));
 
         assert_eq!(
-            app_bundle_root(Path::new("/Applications/Waylode.app/Contents/MacOS/waylode")),
+            app_bundle_root(Path::new(
+                "/Applications/Waylode.app/Contents/MacOS/waylode"
+            )),
             Some(Path::new("/Applications/Waylode.app"))
         );
         assert_eq!(
@@ -963,7 +965,10 @@ mod tests {
         .unwrap();
         let (status, detail) = probe_login_items_in(&agents2, &exe);
         assert_eq!(status, PermissionStatus::Stale);
-        assert!(detail.unwrap().to_ascii_lowercase().contains("gitpulse.plist"));
+        assert!(detail
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("gitpulse.plist"));
     }
 
     #[test]

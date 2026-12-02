@@ -121,8 +121,69 @@ struct ClaudeRegistryEntry {
     proc_start: String,
 }
 
+/// Names a JSON file a debug build reads its whole [`Observation`] from instead
+/// of looking at this machine. A test that drives a binary end to end
+/// (`waylode-mcp call …`) cannot hand it an observation, and the host's process
+/// table belongs to whatever else is running: one Manvi session elsewhere on
+/// the machine that the scan could not place turned the insights scale suite's
+/// collision check into exit 3 (2026-11-30). Release builds never read it.
+#[cfg(debug_assertions)]
+const OBSERVATION_FIXTURE_ENV: &str = "WAYLODE_TEST_SESSION_OBSERVATION";
+
+/// One kind of a fixture [`Observation`]: `[{"kind": "manvi", "ok": true,
+/// "unverified": [null]}, …]`. Everything but `kind` and `ok` defaults to
+/// empty, and an unknown field is refused rather than ignored.
+#[cfg(debug_assertions)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FixtureKind {
+    kind: String,
+    ok: bool,
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    live: Vec<LiveSession>,
+    #[serde(default)]
+    unverified: Vec<Option<String>>,
+    #[serde(default)]
+    truncated: bool,
+}
+
+/// The observation in `path`. A fixture that cannot be read or parsed is a
+/// failed scan for every kind, never an empty (quiet) one.
+#[cfg(debug_assertions)]
+fn fixture_observation(path: &Path) -> Observation {
+    let parsed = std::fs::read(path)
+        .map_err(|error| error.to_string())
+        .and_then(|bytes| {
+            serde_json::from_slice::<Vec<FixtureKind>>(&bytes).map_err(|error| error.to_string())
+        });
+    match parsed {
+        Ok(kinds) => kinds
+            .into_iter()
+            .map(|k| KindObservation {
+                kind: k.kind,
+                ok: k.ok,
+                error: k.error,
+                live: k.live,
+                unverified: k.unverified,
+                truncated: k.truncated,
+                ..KindObservation::default()
+            })
+            .collect(),
+        Err(error) => failed_scan(&format!(
+            "the session fixture {} is unreadable: {error}",
+            path.display()
+        )),
+    }
+}
+
 /// Observes every agent kind on this machine.
 pub(crate) fn observe() -> Observation {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os(OBSERVATION_FIXTURE_ENV) {
+        return fixture_observation(Path::new(&path));
+    }
     let configs = crate::workbench::conversation::claude_config_dirs();
     let registries: Vec<PathBuf> = configs
         .dirs
@@ -3692,5 +3753,39 @@ mod ide_peer_identity_tests {
         let without: IdePeerRecord =
             serde_json::from_value(serde_json::json!({ "pid": 7, "proc_start_ns": 9 })).unwrap();
         assert_eq!(without.proc_identity, None);
+    }
+}
+
+#[cfg(test)]
+mod fixture_tests {
+    use super::fixture_observation;
+
+    /// A fixture that cannot be read or parsed must not read as a quiet host:
+    /// every kind is a failed scan that says which file it was.
+    #[test]
+    fn a_session_fixture_that_cannot_be_parsed_is_a_failed_scan_not_a_quiet_host() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("sessions.json");
+        std::fs::write(&path, br#"[{"kind":"manvi","ok":true,"extra":1}]"#).expect("write");
+        for seen in [
+            fixture_observation(&path),
+            fixture_observation(&dir.path().join("absent.json")),
+        ] {
+            assert!(
+                !seen.is_empty()
+                    && seen
+                        .iter()
+                        .all(|kind| !kind.ok && kind.error.contains("session fixture")),
+                "{seen:?}"
+            );
+        }
+        std::fs::write(
+            &path,
+            br#"[{"kind":"manvi","ok":true,"unverified":[null]}]"#,
+        )
+        .expect("write");
+        let seen = fixture_observation(&path);
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].ok && seen[0].kind == "manvi" && seen[0].unverified == vec![None]);
     }
 }

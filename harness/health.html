@@ -238,6 +238,8 @@
           case "cmd_manvi_steward_run_now":
             return knobs.manviSteward ? knobs.manviSteward(cmd, args) : null;
           case "cmd_copy_text": return null;
+          // Every session start asks for trust first (d6ee10745); this checkout is trusted.
+          case "cmd_repository_trust": return { path: args.repoPath, git_dir: `${args.repoPath}/.git`, common_dir: `${args.repoPath}/.git`, identity: "fixture-identity", scope: "repository", worktrees: 1 };
           case "cmd_list_branches": case "cmd_get_status": case "cmd_list_remotes": case "cmd_list_submodules": return [];
           case "cmd_stash_list": return { entries: [], truncated: false };
           case "cmd_list_tags": return { tags: [], truncated: false };

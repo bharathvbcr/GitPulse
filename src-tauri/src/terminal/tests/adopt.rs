@@ -217,8 +217,16 @@ fn children_spawned_back_to_back_each_start_at_their_own_panes_grid() {
         true,
         &[((None, None), (36, 58)), ((None, None), (18, 58))],
     );
-    assert!(after[0].contains("36 58"), "the first child: {:?}", after[0]);
-    assert!(after[1].contains("18 58"), "the second child: {:?}", after[1]);
+    assert!(
+        after[0].contains("36 58"),
+        "the first child: {:?}",
+        after[0]
+    );
+    assert!(
+        after[1].contains("18 58"),
+        "the second child: {:?}",
+        after[1]
+    );
     for (child, resized) in [(0, "36 120"), (1, "36 58"), (1, "18 57")] {
         assert!(
             !after[child].contains(resized),
@@ -253,7 +261,11 @@ fn a_spawn_that_fails_gives_its_grid_entry_back_to_the_next_child() {
         .set_split_child_grids(parent, &[(36, 58), (18, 58), (12, 58)], 0));
     let spawn_in = |fail: bool| {
         crate::terminal::orchestrate::FAIL_BEFORE_ANNOUNCE.with(|cell| cell.set(fail));
-        let result = execute(&state, &ui, spawn_call(&repo, parent, &token, (None, None), true));
+        let result = execute(
+            &state,
+            &ui,
+            spawn_call(&repo, parent, &token, (None, None), true),
+        );
         crate::terminal::orchestrate::FAIL_BEFORE_ANNOUNCE.with(|cell| cell.set(false));
         result
     };
@@ -288,15 +300,20 @@ fn a_spawn_that_fails_gives_its_grid_entry_back_to_the_next_child() {
         assert!(
             wait_until(Duration::from_secs(20), || {
                 *text.borrow_mut() = read();
-                text.borrow().lines().any(|l| l.split_whitespace().count() == 2
-                    && l.split_whitespace().all(|f| f.parse::<u16>().is_ok()))
+                text.borrow().lines().any(|l| {
+                    l.split_whitespace().count() == 2
+                        && l.split_whitespace().all(|f| f.parse::<u16>().is_ok())
+                })
             }),
             "the child never reported its grid"
         );
         let _ = kill_session(&state, &child, KillOrigin::Unspecified);
         text.into_inner()
     };
-    assert!(grid_of(&first).contains("36 58"), "the first child takes the first entry");
+    assert!(
+        grid_of(&first).contains("36 58"),
+        "the first child takes the first entry"
+    );
     let text = grid_of(&third);
     assert!(
         text.contains("18 58") && !text.contains("12 58"),
@@ -325,11 +342,17 @@ fn every_split_child_announces_its_sequence_number_on_the_wire() {
         .orchestration
         .register_test_parent(parent, std::path::Path::new(&repo));
     state.orchestration.resize(parent, 36, 120);
-    assert!(state.orchestration.set_split_child_grids(parent, &[(36, 58)], 0));
+    assert!(state
+        .orchestration
+        .set_split_child_grids(parent, &[(36, 58)], 0));
     let mut children = Vec::new();
     for split in [true, true, false] {
-        let spawned = execute(&state, &ui, spawn_call(&repo, parent, &token, (None, None), split))
-            .expect("the parent spawns a child");
+        let spawned = execute(
+            &state,
+            &ui,
+            spawn_call(&repo, parent, &token, (None, None), split),
+        )
+        .expect("the parent spawns a child");
         children.push(spawned["child_session_id"].as_str().unwrap().to_string());
     }
     let payloads = ui.spawned.lock().unwrap().clone();
@@ -340,9 +363,15 @@ fn every_split_child_announces_its_sequence_number_on_the_wire() {
         "the second split child took no entry and still has a place in the layout"
     );
     let wire = serde_json::to_value(&payloads[0]).unwrap();
-    assert_eq!(wire["split_grid_seq"], 1, "the field the view reads: {wire}");
+    assert_eq!(
+        wire["split_grid_seq"], 1,
+        "the field the view reads: {wire}"
+    );
     assert!(
-        serde_json::to_value(&payloads[2]).unwrap().get("split_grid_seq").is_none(),
+        serde_json::to_value(&payloads[2])
+            .unwrap()
+            .get("split_grid_seq")
+            .is_none(),
         "a non-split child carries no sequence"
     );
     for child in children {

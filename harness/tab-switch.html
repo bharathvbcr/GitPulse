@@ -127,6 +127,13 @@
       const fixtures = {
         // Mavi's store asks the host which agent threads run (Live pulse mounts it); none here.
         cmd_mavi_list: () => [],
+        // Settings → Features as a fresh install reads it: everything on. The
+        // header and its guide cards count sections against this list.
+        cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: [] }),
+        // No mods installed, so nothing is injected into the shell under test.
+        cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/tmp/gitpulse-harness-mods", stateError: null, mods: [] }),
+        // No other agents in either repository.
+        cmd_agent_peers: (a) => ({ ok: true, repo_path: a.repoPath, peers: [], handoffs: [] }),
         cmd_resolve_repo: (a) => ({ path: a.repoPath, name: a.repoPath.split("/").pop(), is_bare: false, common_dir: `${a.repoPath}/.git` }),
         // The missing-tool notice: no code index (the tool calls are in QUIET).
         cmd_codeintel_status: () => ({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),

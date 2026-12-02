@@ -178,6 +178,8 @@ IMPLEMENTATION_PLAN.md
 !.gitpulse/
 !.gitpulse/hooks.json
 !.gitpulse/hooks.toml
+# The merge-train quarantine: failures main is known to carry, each owned and dated (failset compare --quarantine).
+!.gitpulse/quarantine.json
 *.task.md
 *.tasks.md
 *.task.json

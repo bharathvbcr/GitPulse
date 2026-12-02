@@ -308,6 +308,32 @@ mockIPC(async (cmd, args) => {
       }
       return JSON.stringify({ok: true, items});
     }
+    // As dc-store answers it (src-tauri/vendored/dc-store/src/workbench/items.rs):
+    // blocked_by is every live, unfinished task whose "blocks" link names this one,
+    // blocking is this task's own "blocks" targets that are live and unfinished, and
+    // open_subtasks are its live, unfinished children. The task sheet's Relations
+    // section reads one (TaskRelations, e531cd2d6); a wave reads a batch.
+    case "items.readiness": {
+      const live = id => tasks.some(task => task.id === id) && !deleted.has(id);
+      const ref = id => { const task = tasks.find(item => item.id === id); return {id, title: task.title, status: task.status}; };
+      const open = id => live(id) && ref(id).status !== "done";
+      const blocks = task => (task?.links ?? []).filter(link => link.kind === "blocks");
+      const readiness = id => {
+        const blocked_by = tasks.filter(task => open(task.id) && blocks(task).some(link => link.item_id === id)).map(task => ref(task.id));
+        const blocking = blocks(tasks.find(task => task.id === id)).filter(link => open(link.item_id)).map(link => ref(link.item_id));
+        const children = [...parentOf].filter(([child, parent]) => parent === id && live(child)).map(([child]) => child);
+        const open_subtasks = children.filter(open).map(ref);
+        const ready = blocked_by.length === 0;
+        return {id, ready, ready_with_subtasks: ready && open_subtasks.length === 0,
+          readiness_reason: !ready ? "blocked_by_tasks" : open_subtasks.length ? "open_subtasks" : "ready",
+          blocked_by, blocking, open_subtasks, open_subtask_count: open_subtasks.length, total_subtask_count: children.length};
+      };
+      if (typeof input.id === "string") {
+        if (!live(input.id)) throw {code:"not_found", message:`no live task ${input.id}`};
+        return JSON.stringify({ok: true, item: readiness(input.id)});
+      }
+      return JSON.stringify({ok: true, items: input.ids.filter(live).map(readiness), truncated: false});
+    }
     case "enhancements.configuration": {
       if(failConfiguration) throw {code:"worker_error",message:"Manvi temporarily unavailable"};
       return JSON.stringify({ok:true,provider:"local",model:blankConfiguration ? "" : "quick-fixture",model_source:"fixture",providers:["local"]});

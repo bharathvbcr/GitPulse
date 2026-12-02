@@ -116,7 +116,7 @@ impl CommandLog {
 
     /// Publish one stage to the UI. Bounded by the same `PROGRESS_LINES` cap as
     /// the log, and silent when no app handle exists (tests, the MCP binary).
-#[cfg(feature = "gui")]
+    #[cfg(feature = "gui")]
     fn emit_stage(&self, stage: u8) {
         let Some(repository) = self.repository.as_ref() else {
             return;

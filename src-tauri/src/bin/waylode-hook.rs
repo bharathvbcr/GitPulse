@@ -579,9 +579,9 @@ fn parse_term_cli_with(
                     "--name" => name = Some(next_flag_value(flag, inline, &mut iter)?),
                     "--label" => {
                         let kv = next_flag_value(flag, inline, &mut iter)?;
-                        let (k, v) = kv.split_once('=').ok_or_else(|| {
-                            format!("--label expects KEY=VALUE, got {kv:?}")
-                        })?;
+                        let (k, v) = kv
+                            .split_once('=')
+                            .ok_or_else(|| format!("--label expects KEY=VALUE, got {kv:?}"))?;
                         labels.insert(k.trim().to_owned(), v.trim().to_owned());
                     }
                     "--outlive-parent" => {
@@ -647,13 +647,15 @@ fn parse_term_cli_with(
                 split,
                 rows,
                 cols,
-                agent: has_agent.then_some(waylode_lib::terminal::orchestrate::AgentLaunchOptions {
-                    model,
-                    mode,
-                    settings,
-                    resume_conversation_id,
-                    resume_row_id,
-                }),
+                agent: has_agent.then_some(
+                    waylode_lib::terminal::orchestrate::AgentLaunchOptions {
+                        model,
+                        mode,
+                        settings,
+                        resume_conversation_id,
+                        resume_row_id,
+                    },
+                ),
                 name,
                 labels: (!labels.is_empty()).then_some(labels),
                 outlive_parent,
@@ -1063,7 +1065,9 @@ fn parse_term_cli_with(
                 "`waylode-hook term send` requires --child <session-id>".to_string()
             })?;
             if input.is_none() && key.is_none() {
-                return Err("`waylode-hook term send` requires --input <text> or --key <name>".into());
+                return Err(
+                    "`waylode-hook term send` requires --input <text> or --key <name>".into(),
+                );
             }
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_common(repo_override, sid_override, tok_override)?;

@@ -376,11 +376,7 @@ pub fn validate_inspect_point(
 /// Builds a self-contained one-shot JavaScript IIFE that inspects the element at
 /// `(norm_x * innerWidth, norm_y * innerHeight)` (or resolves `options.query` /
 /// `options.selector`) without installing any globals.
-pub fn inspect_point_script(
-    norm_x: f64,
-    norm_y: f64,
-    options: &InspectPointOptions,
-) -> String {
+pub fn inspect_point_script(norm_x: f64, norm_y: f64, options: &InspectPointOptions) -> String {
     let nx = if norm_x.is_finite() {
         norm_x.clamp(0.0, 1.0)
     } else {
@@ -400,7 +396,8 @@ pub fn inspect_point_script(
     let sel_json = serde_json::to_string(&sel_opt).unwrap_or_else(|_| "null".into());
     let query_json = serde_json::to_string(&query_opt).unwrap_or_else(|_| "null".into());
     let frame_url_json = serde_json::to_string(&frame_url_opt).unwrap_or_else(|_| "null".into());
-    let shadow_host_json = serde_json::to_string(&shadow_host_opt).unwrap_or_else(|_| "null".into());
+    let shadow_host_json =
+        serde_json::to_string(&shadow_host_opt).unwrap_or_else(|_| "null".into());
     format!(
         r##"(() => {{
   const vw = Math.max(1, Number(window.innerWidth || document.documentElement?.clientWidth || 1));
@@ -1783,9 +1780,10 @@ fn redact_sensitive_query_params(val: &str) -> String {
         "api_key=",
     ];
     let lower = val.to_ascii_lowercase();
-    if !SENSITIVE_KEYS.iter().any(|k| {
-        lower.contains(&format!("?{k}")) || lower.contains(&format!("&{k}"))
-    }) {
+    if !SENSITIVE_KEYS
+        .iter()
+        .any(|k| lower.contains(&format!("?{k}")) || lower.contains(&format!("&{k}")))
+    {
         return val.to_owned();
     }
     let mut out = String::with_capacity(val.len());
@@ -1832,7 +1830,8 @@ fn sanitize_attributes(tag: &str, raw: Vec<RawElementAttr>) -> (Vec<BrowserEleme
             let name = attr.name.trim();
             let val = attr.value.trim();
             (name.eq_ignore_ascii_case("type") && val.eq_ignore_ascii_case("password"))
-                || ((name.eq_ignore_ascii_case("name") || name.eq_ignore_ascii_case("autocomplete"))
+                || ((name.eq_ignore_ascii_case("name")
+                    || name.eq_ignore_ascii_case("autocomplete"))
                     && contains_sensitive_token(val))
         });
     let mut normalized: Vec<BrowserElementAttr> = Vec::with_capacity(raw.len().min(16));
@@ -2186,7 +2185,9 @@ mod tests {
         assert_eq!(min_pick.rect.width, 0.0);
 
         // 2. Full rich payload with oversized arrays/strings, out-of-range indices, and unsafe attrs.
-        let many_classes: Vec<String> = (0..15).map(|i| format!("cls-{i}-{}", "a".repeat(100))).collect();
+        let many_classes: Vec<String> = (0..15)
+            .map(|i| format!("cls-{i}-{}", "a".repeat(100)))
+            .collect();
         let many_attrs: Vec<serde_json::Value> = vec![
             serde_json::json!({ "name": "onclick", "value": "evil()" }),
             serde_json::json!({ "name": "data-testid", "value": "deploy-btn" }),
@@ -2317,14 +2318,26 @@ mod tests {
         assert_eq!(pick.stack[0].rect.width, 0.0);
         assert_eq!(pick.stack[0].rect.height, MAX_EXTENT);
         assert!(pick.stack[0].in_iframe);
-        assert_eq!(pick.stack[0].frame_url, "http://localhost:5173/iframe?token=[redacted]");
+        assert_eq!(
+            pick.stack[0].frame_url,
+            "http://localhost:5173/iframe?token=[redacted]"
+        );
         assert!(pick.stack[1].in_shadow_dom);
         assert_eq!(pick.stack[1].shadow_host, "host-a >> host-b");
         assert!(pick.stack[1].pointer_events_none);
         assert!(pick.pointer_events_none);
-        assert_eq!(pick.prev_sibling.as_ref().map(|n| n.tag.as_str()), Some("span"));
-        assert_eq!(pick.next_sibling.as_ref().map(|n| n.pointer_events_none), Some(true));
-        assert_eq!(pick.interactive_ancestor.as_ref().map(|n| n.role.as_str()), Some("link"));
+        assert_eq!(
+            pick.prev_sibling.as_ref().map(|n| n.tag.as_str()),
+            Some("span")
+        );
+        assert_eq!(
+            pick.next_sibling.as_ref().map(|n| n.pointer_events_none),
+            Some(true)
+        );
+        assert_eq!(
+            pick.interactive_ancestor.as_ref().map(|n| n.role.as_str()),
+            Some("link")
+        );
         assert_eq!(pick.stack_index, 32);
         assert_eq!(pick.ancestor_depth, 32);
         assert_eq!(pick.box_model.margin.top, -8.0);
@@ -2341,22 +2354,29 @@ mod tests {
         // Security checks on attributes: onclick dropped, data:/blob: redacted, aria-label capped.
         assert!(!pick.attributes.iter().any(|a| a.name == "onclick"));
         assert_eq!(
-            pick.attributes.iter().find(|a| a.name == "src").map(|a| a.value.as_str()),
+            pick.attributes
+                .iter()
+                .find(|a| a.name == "src")
+                .map(|a| a.value.as_str()),
             Some("[redacted]")
         );
         assert_eq!(
-            pick.attributes.iter().find(|a| a.name == "href").map(|a| a.value.as_str()),
+            pick.attributes
+                .iter()
+                .find(|a| a.name == "href")
+                .map(|a| a.value.as_str()),
             Some("[redacted]")
         );
-        assert!(pick
-            .attributes
-            .iter()
-            .find(|a| a.name == "aria-label")
-            .unwrap()
-            .value
-            .chars()
-            .count()
-            <= 160);
+        assert!(
+            pick.attributes
+                .iter()
+                .find(|a| a.name == "aria-label")
+                .unwrap()
+                .value
+                .chars()
+                .count()
+                <= 160
+        );
 
         // 3. Password & secret/token/cc- input values must never survive parsing even if sent.
         for (attr_name, attr_val) in [
