@@ -592,6 +592,12 @@ fn a_one_shot_read_on_an_inert_repository_is_answered_not_refused() {
             path.as_str(),
             "commit_sha=HEAD",
         ],
+        &[
+            "call",
+            "waylode_provenance",
+            path.as_str(),
+            "commit_sha=0000000000000000000000000000000000000000",
+        ],
     ] {
         let (code, stdout, stderr) = run_one_shot(args);
         assert_ne!(
