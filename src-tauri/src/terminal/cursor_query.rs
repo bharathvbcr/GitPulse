@@ -21,9 +21,10 @@
 //! cannot close while it waits for one: its wait holds the console lock that
 //! its own close takes (microsoft/terminal `VtIo::StartIfNeeded` and
 //! `VtIo::SendCloseEvent`), so a Close that lands after the request and before
-//! the view's answer never finishes. [`ViewAnswers`] counts the requests views
-//! were shown and have not answered; the close answers those, and from then on
-//! the reader answers every request itself, a closing session included.
+//! the view's answer never finishes. [`ConsoleWait`] keeps, from the program's
+//! own output, whether requests a view was shown may still be waiting; the
+//! close answers those, and from then on the reader answers every request
+//! itself, a closing session included.
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -49,87 +50,82 @@ pub(super) fn report_for(requests: usize) -> Option<Vec<u8>> {
     (requests > 0).then(|| HOME_REPORT.repeat(requests))
 }
 
-/// How many cursor-position reports (`ESC [ row ; col R`) `bytes` holds: what
-/// a view writes back for a request.
-pub(super) fn reports(bytes: &[u8]) -> usize {
-    let mut found = 0;
-    let mut rest = bytes;
-    while let Some(at) = rest.windows(2).position(|window| window == b"\x1b[") {
-        rest = &rest[at + 2..];
-        let row = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
-        if row == 0 || rest.get(row) != Some(&b';') {
-            continue;
-        }
-        let after = &rest[row + 1..];
-        let col = after
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if col > 0 && after.get(col) == Some(&b'R') {
-            found += 1;
-            rest = &after[col + 1..];
-        }
+/// How many requests `message` ends with: those with nothing printed after
+/// them, which the program may still be waiting on.
+fn trailing(message: &[u8]) -> usize {
+    let mut rest = message;
+    let mut requests = 0;
+    while let Some(before) = rest.strip_suffix(REQUEST) {
+        requests += 1;
+        rest = before;
     }
-    found
+    requests
 }
 
 /// The ledger bit that says the session has begun to close.
 const CLOSED: usize = 1 << (usize::BITS - 1);
 
-/// The requests a session's views were shown and have not answered yet, and
-/// whether the session has begun to close; one per session, shared by its
-/// reader, its input path and its close.
+/// How many requests a view was shown that the program may still be waiting
+/// on, and whether the session has begun to close; one per session, shared by
+/// its reader and its close.
 ///
-/// Each request is answered once, by whichever gets there first: the view
-/// (counted out by [`answered`]), the close (which takes what is still
-/// counted, [`close`]), or the reader (a request no view was shown, or one
-/// that reaches the session after its close began). A count that goes wrong
-/// errs toward one more answer at the close, never toward none: a report the
-/// ledger did not expect is not counted below zero.
+/// Read from the program's output, never from what is typed: a key can encode
+/// exactly like a report (xterm sends Shift+F3 as `ESC [ 1 ; 2 R`), so input
+/// cannot tell an answer from a keystroke. A program waiting on an answer
+/// prints nothing until it has one (conhost waits holding the console lock, so
+/// it cannot even paint), so the requests a message ends with may still be
+/// waiting, and any output after them says they were answered.
 ///
-/// [`answered`]: Self::answered
+/// Each request is answered once: by the view it was shown to, by the close
+/// (which takes what may still be waiting, [`close`]), or by the reader (a
+/// request no view was shown, or one that reaches the session after its close
+/// began). The one overlap left: a view's answer the program has taken but
+/// printed nothing after yet when the close begins is answered again, into a
+/// console that is closing.
+///
 /// [`close`]: Self::close
 #[derive(Default)]
-pub(super) struct ViewAnswers(AtomicUsize);
+pub(super) struct ConsoleWait(AtomicUsize);
 
-impl ViewAnswers {
-    /// Before a message holding `requests` goes to a view that answers:
-    /// whether that view is to answer them. `false` once the session is
-    /// closing: its view's answers would be refused, so the reader answers.
-    pub(super) fn expect(&self, requests: usize) -> bool {
-        self.update(|count| (count + requests).min(CLOSED - 1))
+impl ConsoleWait {
+    /// Before `message` goes to a view that answers: whether that view is to
+    /// answer its requests, and if so the ones it ends with are now waiting on
+    /// the view. `false` once the session is closing: its view's answers
+    /// would be refused, so the reader answers.
+    pub(super) fn expect(&self, message: &[u8]) -> bool {
+        let waiting = trailing(message);
+        self.update(|_| waiting)
     }
 
-    /// A message [`expect`](Self::expect) counted did not reach the view after
-    /// all: how many of its requests the reader answers. None when the close
-    /// has begun, which took them with the rest.
-    pub(super) fn withdraw(&self, requests: usize) -> usize {
-        if self.update(|count| count - requests.min(count)) {
-            requests
+    /// The program printed something no view that answers was shown: nothing
+    /// it printed before is still waiting on a view.
+    pub(super) fn printed(&self) {
+        self.update(|_| 0);
+    }
+
+    /// A message [`expect`](Self::expect) passed did not reach the view after
+    /// all: how many of its requests the reader answers. All of them, less
+    /// what the close already took if it has begun.
+    pub(super) fn withdraw(&self, message: &[u8]) -> usize {
+        if self.update(|_| 0) {
+            count(message)
         } else {
-            0
+            count(message) - trailing(message)
         }
     }
 
-    /// The view's input holds `reports` answers: whether it may be written.
-    /// `false` once the session is closing, whose close answered them.
-    pub(super) fn answered(&self, reports: usize) -> bool {
-        reports == 0 || self.update(|count| count - reports.min(count))
-    }
-
-    /// The session closes: the requests views were shown and have not
-    /// answered, which the caller answers. Only the first call has any. Only
-    /// ConPTY's close waits for an answer, so only Windows calls this.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// The session closes: how many requests a view was shown that the
+    /// program may still be waiting on, which the caller answers. Only the
+    /// first call has any.
     pub(super) fn close(&self) -> usize {
         self.0.swap(CLOSED, Ordering::SeqCst) & !CLOSED
     }
 
-    /// Applies `change` to the count unless the session is closing.
-    fn update(&self, change: impl Fn(usize) -> usize) -> bool {
+    /// Sets the count to `next` of it unless the session is closing.
+    fn update(&self, next: impl Fn(usize) -> usize) -> bool {
         self.0
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
-                (state & CLOSED == 0).then(|| change(state))
+                (state & CLOSED == 0).then(|| next(state).min(CLOSED - 1))
             })
             .is_ok()
     }
@@ -228,15 +224,7 @@ mod tests {
         out
     }
 
-    /// Who answered a stream's requests.
-    #[derive(Debug, Default)]
-    struct Answers {
-        views: usize,
-        reader: usize,
-        close: usize,
-    }
-
-    /// How the views behave in one run of [`run`].
+    /// How one run of [`run`] treats the views and the close.
     #[derive(Clone, Copy)]
     struct Views<'a> {
         /// Whether message `index` goes to a view that answers.
@@ -244,52 +232,117 @@ mod tests {
         /// Whether a message sent to that view arrives (a page that is gone
         /// does not take it).
         arrives: &'a dyn Fn(usize) -> bool,
-        /// The session's close begins before this message, if any.
+        /// The session's close begins before this message, if any (and at the
+        /// end otherwise).
         close_before: Option<usize>,
         /// The view answers each message as it arrives, or only at the end:
-        /// before the close (`Some(true)`) or after it (`Some(false)`).
+        /// before the close (`Some(true)`) or after it (`Some(false)`, when a
+        /// closing session refuses the answer).
         late: Option<bool>,
     }
 
+    /// Who answered one request, and whether the program could still have
+    /// been waiting on it when the close began.
+    #[derive(Clone, Debug, Default)]
+    struct Request {
+        view: usize,
+        reader: usize,
+        close: usize,
+        /// The view's answer came after the close began and was refused.
+        refused: bool,
+        /// Something has been printed after it.
+        followed: bool,
+        /// Nothing had been printed after it when the close began: the
+        /// program could still have been waiting on it.
+        waiting_at_close: bool,
+    }
+
     /// Feeds `stream` through a cut in reads of `sizes` (cycled), routing each
-    /// message as the reader does, with the views and the close as `views`
-    /// says, and returns who answered and every byte routed, in order.
-    fn run(stream: &[u8], sizes: &[usize], limit: usize, views: Views<'_>) -> (Answers, Vec<u8>) {
+    /// message as the reader does with a real [`ConsoleWait`], the views and
+    /// the close as `views` says. Returns each request's answers and every
+    /// byte routed, in order.
+    fn run(
+        stream: &[u8],
+        sizes: &[usize],
+        limit: usize,
+        views: Views<'_>,
+    ) -> (Vec<Request>, Vec<u8>) {
         let mut cut = RequestCut::default();
-        let ledger = ViewAnswers::default();
-        let mut answers = Answers::default();
+        let wait = ConsoleWait::default();
+        let mut requests: Vec<Request> = Vec::new();
         let mut routed = Vec::new();
-        // Requests the view holds and has not answered.
-        let mut unanswered = 0;
+        let mut closed = false;
+        // The requests the view holds and has not answered.
+        let mut held: Vec<usize> = Vec::new();
+        // The last message a view was to answer: its request ids.
+        let mut last_shown: Vec<usize> = Vec::new();
         let mut index = 0;
-        let view_answers = |unanswered: &mut usize, answers: &mut Answers| {
-            if ledger.answered(*unanswered) {
-                answers.views += *unanswered;
+        let close = |requests: &mut Vec<Request>, last_shown: &[usize], closed: &mut bool| {
+            for request in requests.iter_mut() {
+                request.waiting_at_close = !request.followed;
             }
-            *unanswered = 0;
+            let taken = wait.close();
+            assert!(taken <= last_shown.len());
+            for &id in &last_shown[last_shown.len() - taken..] {
+                requests[id].close += 1;
+            }
+            *closed = true;
         };
-        let mut route =
-            |message: Vec<u8>, index: &mut usize, unanswered: &mut usize, answers: &mut Answers| {
-                assert!(message.len() <= limit, "a message over the limit");
-                if views.close_before == Some(*index) {
-                    answers.close += ledger.close();
-                }
-                let requests = count(&message);
-                if (views.shown)(*index) && ledger.expect(requests) {
-                    if (views.arrives)(*index) {
-                        *unanswered += requests;
-                    } else {
-                        answers.reader += ledger.withdraw(requests);
-                    }
+        let answer_held = |requests: &mut Vec<Request>, held: &mut Vec<usize>, closed: bool| {
+            for id in held.drain(..) {
+                if closed {
+                    requests[id].refused = true;
                 } else {
-                    answers.reader += requests;
+                    requests[id].view += 1;
                 }
-                if views.late.is_none() {
-                    view_answers(unanswered, answers);
+            }
+        };
+        let mut route = |message: Vec<u8>,
+                         index: &mut usize,
+                         requests: &mut Vec<Request>,
+                         held: &mut Vec<usize>,
+                         last_shown: &mut Vec<usize>,
+                         closed: &mut bool| {
+            assert!(message.len() <= limit, "a message over the limit");
+            if views.close_before == Some(*index) {
+                close(requests, last_shown, closed);
+            }
+            // Whatever was printed before this is followed by it.
+            for request in requests.iter_mut() {
+                request.followed = true;
+            }
+            let first = requests.len();
+            let ids: Vec<usize> = (first..first + count(&message)).collect();
+            requests.resize(first + ids.len(), Request::default());
+            // Within the message, a request with output after it is followed.
+            for &id in &ids[..ids.len() - trailing(&message)] {
+                requests[id].followed = true;
+            }
+            for &id in &ids[ids.len() - trailing(&message)..] {
+                requests[id].followed = false;
+            }
+            wait.printed();
+            if (views.shown)(*index) && wait.expect(&message) {
+                *last_shown = ids.clone();
+                if (views.arrives)(*index) {
+                    held.extend(&ids);
+                } else {
+                    let reader = wait.withdraw(&message);
+                    for &id in &ids[..reader] {
+                        requests[id].reader += 1;
+                    }
                 }
-                *index += 1;
-                routed.extend_from_slice(&message);
-            };
+            } else {
+                for &id in &ids {
+                    requests[id].reader += 1;
+                }
+            }
+            if views.late.is_none() {
+                answer_held(requests, held, *closed);
+            }
+            *index += 1;
+            routed.extend_from_slice(&message);
+        };
         let mut at = 0;
         for size in sizes.iter().cycle() {
             if at >= stream.len() {
@@ -297,20 +350,36 @@ mod tests {
             }
             let end = (at + size).min(stream.len());
             for message in cut.messages(&stream[at..end], limit) {
-                route(message, &mut index, &mut unanswered, &mut answers);
+                route(
+                    message,
+                    &mut index,
+                    &mut requests,
+                    &mut held,
+                    &mut last_shown,
+                    &mut closed,
+                );
             }
             at = end;
         }
         let rest = cut.finish();
         if !rest.is_empty() {
-            route(rest, &mut index, &mut unanswered, &mut answers);
+            route(
+                rest,
+                &mut index,
+                &mut requests,
+                &mut held,
+                &mut last_shown,
+                &mut closed,
+            );
         }
         if views.late == Some(true) {
-            view_answers(&mut unanswered, &mut answers);
+            answer_held(&mut requests, &mut held, closed);
         }
-        answers.close += ledger.close();
-        view_answers(&mut unanswered, &mut answers);
-        (answers, routed)
+        if !closed {
+            close(&mut requests, &last_shown, &mut closed);
+        }
+        answer_held(&mut requests, &mut held, closed);
+        (requests, routed)
     }
 
     #[test]
@@ -319,6 +388,9 @@ mod tests {
         assert_eq!(count(b"\x1b[6"), 0);
         assert_eq!(count(b"\x1b[?6n\x1b[16n\x1b[60n"), 0);
         assert_eq!(count(&REQUEST.repeat(3)), 3);
+        assert_eq!(trailing(&stream()), 1);
+        assert_eq!(trailing(&REQUEST.repeat(2)), 2);
+        assert_eq!(trailing(b"\x1b[6nx"), 0);
     }
 
     #[test]
@@ -328,81 +400,72 @@ mod tests {
         assert_eq!(report_for(0), None);
     }
 
+    /// The three ways a request can be answered, in every order against the
+    /// close.
     #[test]
-    fn a_views_reports_are_counted_whole_and_only_whole() {
-        assert_eq!(reports(b"\x1b[12;40R"), 1);
-        assert_eq!(reports(b"\x1b[1;1R\x1b[3;4Rls\r"), 2);
-        assert_eq!(reports(b"x\x1b[\x1b[2;3R"), 1);
-        assert_eq!(reports(HOME_REPORT), 1);
-        for not_one in [
-            &b"\x1b[;1R"[..],
-            b"\x1b[1R",
-            b"\x1b[1;R",
-            b"\x1b[1;2",
-            b"\x1b[6n",
-            b"[1;1R",
-        ] {
-            assert_eq!(reports(not_one), 0, "{not_one:?}");
-        }
+    fn the_view_the_close_and_the_reader_answer_each_waiting_request_once() {
+        let asked = [b"prompt".as_slice(), REQUEST].concat();
+        // The program printed after the request: its view answered it, and
+        // the close has nothing to answer.
+        let wait = ConsoleWait::default();
+        assert!(wait.expect(&asked));
+        wait.printed();
+        assert_eq!(wait.close(), 0);
+
+        // Nothing after it: the close answers it, once.
+        let wait = ConsoleWait::default();
+        assert!(wait.expect(&asked));
+        assert_eq!(wait.close(), 1);
+        assert_eq!(wait.close(), 0, "a second close answers nothing more");
+        // A request that reaches the session after its close is the reader's.
+        assert!(!wait.expect(REQUEST));
+
+        // A message that never reached its view goes back to the reader,
+        // less what the close already took.
+        let wait = ConsoleWait::default();
+        assert!(wait.expect(&asked));
+        assert_eq!(wait.withdraw(&asked), 1);
+        assert_eq!(wait.close(), 0);
+        let wait = ConsoleWait::default();
+        let both = [REQUEST, b"x", REQUEST].concat();
+        assert!(wait.expect(&both));
+        assert_eq!(wait.close(), 1);
+        assert_eq!(wait.withdraw(&both), 1, "the one the close did not take");
     }
 
-    /// The three ways a request can be answered, in every order against the
-    /// close: exactly one of them answers.
+    /// The reviewer's case: a key that encodes like a report (xterm's
+    /// Shift+F3 is `ESC [ 1 ; 2 R`) typed while a request waits does not stop
+    /// the close answering it. Nothing typed reaches the ledger at all: only
+    /// the program's output does.
     #[test]
-    fn the_view_the_close_and_the_reader_answer_each_request_once() {
-        // The view answers before the close: the close has nothing to answer.
-        let ledger = ViewAnswers::default();
-        assert!(ledger.expect(1));
-        assert!(ledger.answered(1));
-        assert_eq!(ledger.close(), 0);
-
-        // The close comes first: it answers, and the view's late answer is refused.
-        let ledger = ViewAnswers::default();
-        assert!(ledger.expect(2));
-        assert_eq!(ledger.close(), 2);
-        assert!(!ledger.answered(1));
-        assert_eq!(ledger.close(), 0, "a second close answers nothing more");
-
-        // A request that reaches the session after its close is the reader's.
-        assert!(!ledger.expect(1));
-
-        // A message that never reached its view goes back to the reader, unless
-        // the close already took it.
-        let ledger = ViewAnswers::default();
-        assert!(ledger.expect(1));
-        assert_eq!(ledger.withdraw(1), 1);
-        assert_eq!(ledger.close(), 0);
-        let ledger = ViewAnswers::default();
-        assert!(ledger.expect(1));
-        assert_eq!(ledger.close(), 1);
-        assert_eq!(ledger.withdraw(1), 0);
-
-        // A report nobody asked for (a key that encodes the same way) is not
-        // counted below zero, and input with no report is not the ledger's.
-        let ledger = ViewAnswers::default();
-        assert!(ledger.answered(3));
-        assert!(ledger.expect(1));
-        assert_eq!(ledger.close(), 1);
-        assert!(ledger.answered(0));
+    fn a_key_that_looks_like_a_report_does_not_cancel_the_close_answer() {
+        let wait = ConsoleWait::default();
+        assert!(wait.expect(REQUEST));
+        // Typed input (Shift+F3, Ctrl+F3) has no way in: the ledger reads output.
+        assert_eq!(wait.close(), 1);
     }
 
     /// Every way of splitting the output into reads, every pattern of a view
-    /// being there, taking the message or not, and every point the close can
-    /// come at, with the view answering at once or late: each request is
-    /// answered exactly once (by a view, the close or the reader), no byte is
-    /// lost or reordered, and no message is over the limit.
+    /// being there and taking the message or not, every point the close can
+    /// begin at, and the view answering at once or late: no byte is lost or
+    /// reordered, no message is over the limit, and each request is answered
+    /// exactly once, but for the two cases the design leaves:
+    ///
+    /// - a view's answer refused after the close began, to a request the
+    ///   program printed after (so was not waiting on), stays unanswered;
+    /// - a view's answer to a request nothing was printed after when the
+    ///   close began is answered again by the close (into a closing console).
     #[test]
-    fn split_reads_views_and_a_close_answer_every_request_exactly_once() {
+    fn split_reads_views_and_a_close_answer_every_waiting_request_once() {
         let stream = stream();
-        let requests = count(&stream);
         let shown: [&dyn Fn(usize) -> bool; 4] =
             [&|_| false, &|_| true, &|index| index % 2 == 0, &|index| {
                 index % 3 == 1
             }];
         let arrives: [&dyn Fn(usize) -> bool; 2] = [&|_| true, &|index| index % 4 != 3];
         for first in 1..=stream.len() {
-            for second in [1, 3, 64] {
-                for limit in [REQUEST.len(), 7, 64] {
+            for second in [1, 2, 3, 5, 64] {
+                for limit in [REQUEST.len(), 5, 7, 64] {
                     for shown in shown {
                         for arrives in arrives {
                             for close_before in [None, Some(0), Some(1), Some(3)] {
@@ -413,17 +476,28 @@ mod tests {
                                         close_before,
                                         late,
                                     };
-                                    let (answers, routed) =
+                                    let (requests, routed) =
                                         run(&stream, &[first, second], limit, views);
                                     let case = format!(
-                                        "reads {first},{second} limit {limit} close {close_before:?} late {late:?}: {answers:?}"
+                                        "reads {first},{second} limit {limit} close {close_before:?} late {late:?}"
                                     );
                                     assert_eq!(routed, stream, "{case}");
-                                    assert_eq!(
-                                        answers.views + answers.reader + answers.close,
-                                        requests,
-                                        "{case}"
-                                    );
+                                    assert_eq!(requests.len(), count(&stream), "{case}");
+                                    for (id, request) in requests.iter().enumerate() {
+                                        let answers = request.view + request.reader + request.close;
+                                        let expected =
+                                            if request.refused && !request.waiting_at_close {
+                                                0
+                                            } else if request.view == 1 && request.close == 1 {
+                                                2
+                                            } else {
+                                                1
+                                            };
+                                        assert_eq!(
+                                            answers, expected,
+                                            "{case}: request {id} {request:?}"
+                                        );
+                                    }
                                 }
                             }
                         }
