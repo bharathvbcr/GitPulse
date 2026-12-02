@@ -5082,13 +5082,28 @@ done
     /// The saved key reaches a Manvi that accepts it on the descriptor named by
     /// `MANVI_CREDENTIAL_FD`, as one JSON object read to end-of-file, and is in
     /// no variable of its environment. An unrelated child started at the same
-    /// time, from another thread, inherits no descriptor 3.
+    /// time, from another thread, inherits no descriptor that is the key's pipe.
+    ///
+    /// The pipe is recognised by what it is, not by the number it has: Manvi
+    /// records the identity (`st_dev:st_ino`) of its descriptor 3, and each
+    /// unrelated child reports the identity of every descriptor from 3 up that
+    /// it holds. A number alone cannot tell a leak from a descriptor the test
+    /// process itself inherited (a CI runner left one open at 3, and every
+    /// child then "leaked" it), and it misses a leak at any other number: the
+    /// parent's copy of the read end sits at 10 or above.
     #[cfg(unix)]
     #[test]
     fn saved_key_reaches_manvi_on_a_descriptor_and_not_in_its_environment() {
         use crate::procguard::LockedSpawn;
         use std::os::unix::fs::PermissionsExt;
         const KEY: &str = "sk-ant-api03-fd-fixture-0123456789";
+        // GNU stat on Linux, BSD stat elsewhere; both print a descriptor's
+        // device and inode the same way through `-L` and a `/dev/fd` path.
+        const STAT: &str = if cfg!(target_os = "linux") {
+            "/usr/bin/stat -L -c '%d:%i'"
+        } else {
+            "/usr/bin/stat -L -f '%d:%i'"
+        };
         let dir = tempfile::TempDir::new().unwrap();
         let out = dir.path().join("out");
         std::fs::create_dir_all(&out).unwrap();
@@ -5096,7 +5111,7 @@ done
         std::fs::write(
             &binary,
             format!(
-                "#!/bin/sh\n/usr/bin/env > '{out}/env'\n/bin/cat <&\"$MANVI_CREDENTIAL_FD\" > '{out}/payload'\nexit 0\n",
+                "#!/bin/sh\n/usr/bin/env > '{out}/env'\n{STAT} \"/dev/fd/$MANVI_CREDENTIAL_FD\" >> '{out}/key-ids' 2>> '{out}/key-errors'\n/bin/cat <&\"$MANVI_CREDENTIAL_FD\" > '{out}/payload'\nexit 0\n",
                 out = out.display()
             ),
         )
@@ -5107,26 +5122,60 @@ done
         };
         let credential = ClaudeCredential::Key(KEY.into());
 
-        // Another thread starts plain children for the whole of the run; none
-        // may ever see descriptor 3 open.
+        // Another thread starts plain children for the whole of the run, each
+        // reporting "<number> <dev>:<ino>" for every descriptor from 3 up it
+        // holds. None may ever hold the key's pipe.
+        //
+        // A sentinel the children must all report: a descriptor this process
+        // leaves inheritable on purpose, so it reaches them the way a leaked
+        // key would, by plain inheritance and through no helper. A probe that
+        // cannot see it (a spawn path that starts closing what it does not
+        // name, say) could not see a leak either, and fails here instead of
+        // passing on nothing.
+        let (sentinel_pipe, _sentinel_writer) = std::io::pipe().unwrap();
+        let sentinel = {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            // SAFETY: plain fcntl on a descriptor this test owns; `F_DUPFD`
+            // (not `_CLOEXEC`) is the point.
+            let raw = unsafe { libc::fcntl(sentinel_pipe.as_raw_fd(), libc::F_DUPFD, 64) };
+            assert!(raw >= 0, "{}", std::io::Error::last_os_error());
+            // SAFETY: `raw` is a fresh descriptor from `F_DUPFD`.
+            unsafe { OwnedFd::from_raw_fd(raw) }
+        };
+        let sentinel_fd = std::os::fd::AsRawFd::as_raw_fd(&sentinel);
+        let probe = format!(
+            "for f in /dev/fd/*; do n=${{f##*/}}; [ \"$n\" -ge 3 ] 2>/dev/null || continue; \
+             printf '%s ' \"$n\"; {STAT} \"$f\" 2>/dev/null || echo; done"
+        );
         let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let watcher = {
             let stop = stop.clone();
+            let finished = finished.clone();
             std::thread::spawn(move || {
-                let mut leaks = Vec::new();
-                let mut started = 0usize;
-                while !stop.load(Ordering::Acquire) && started < 400 {
+                let mut seen: Vec<(usize, Vec<String>)> = Vec::new();
+                while !stop.load(Ordering::Acquire) && seen.len() < 4000 {
                     let mut plain = Command::new("/bin/sh");
-                    plain.args(["-c", "{ : <&3; } 2>/dev/null && echo open || echo closed"]);
+                    plain.args(["-c", &probe]);
                     let output = plain.output_locked().unwrap();
-                    started += 1;
-                    if String::from_utf8_lossy(&output.stdout).trim() != "closed" {
-                        leaks.push(started);
-                    }
+                    let held = String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect();
+                    seen.push((seen.len() + 1, held));
+                    finished.fetch_add(1, Ordering::Release);
                 }
-                (started, leaks)
+                seen
             })
         };
+        // Stops the watcher if an assertion below unwinds before `stop` is set.
+        struct StopOnDrop(std::sync::Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _stop_watcher = StopOnDrop(stop.clone());
         for round in 0..12 {
             let mut command = sidecar_command(
                 binary.to_str().unwrap(),
@@ -5135,6 +5184,16 @@ done
                 Some(&credential),
             );
             attach_claude_key(&mut command, Some(&credential)).unwrap();
+            // Unrelated children start while this process holds the key's
+            // pipe, the window a leak would use. Spawns are serialised, so
+            // without this wait the watcher could miss it every round.
+            let before = finished.load(Ordering::Acquire);
+            assert!(
+                crate::test_support::wait_until(Duration::from_secs(20), || {
+                    finished.load(Ordering::Acquire) >= before + 2
+                }),
+                "round {round}: no unrelated child ran while the key's pipe was open"
+            );
             let started = crate::procguard::spawn(&mut command, "fake manvi");
             drop(command);
             let (mut child, _guard) = started.unwrap();
@@ -5162,11 +5221,71 @@ done
             );
         }
         stop.store(true, Ordering::Release);
-        let (started, leaks) = watcher.join().unwrap();
-        assert!(started > 0, "the concurrent children never ran");
+        let seen = watcher.join().unwrap();
+        assert!(!seen.is_empty(), "the concurrent children never ran");
+
+        let key_ids: Vec<String> = std::fs::read_to_string(out.join("key-ids"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            key_ids.len(),
+            12,
+            "Manvi recorded its descriptor every round: {key_ids:?} {:?}",
+            std::fs::read_to_string(out.join("key-errors")).unwrap_or_default()
+        );
+        assert!(
+            key_ids.iter().all(|id| id
+                .split_once(':')
+                .is_some_and(|(dev, ino)| !dev.is_empty() && !ino.is_empty())),
+            "{key_ids:?}"
+        );
+        // The probe works: every child reports the inherited sentinel, with
+        // one identity, and that identity is not the key's.
+        let sentinel_line = |held: &[String]| {
+            held.iter()
+                .find_map(|line| line.strip_prefix(&format!("{sentinel_fd} ")))
+                .map(str::to_owned)
+        };
+        let sentinel_id = sentinel_line(&seen[0].1).unwrap_or_default();
+        assert!(
+            sentinel_id.contains(':'),
+            "the first child did not report the inherited sentinel {sentinel_fd}: {:?}",
+            seen[0]
+        );
+        let blind: Vec<&(usize, Vec<String>)> = seen
+            .iter()
+            .filter(|(_, held)| sentinel_line(held).as_deref() != Some(sentinel_id.as_str()))
+            .collect();
+        assert!(
+            blind.is_empty(),
+            "{} of {} children did not report the inherited sentinel as {sentinel_id}, so \
+             the probe could not have seen a leak: {:?}",
+            blind.len(),
+            seen.len(),
+            blind.first()
+        );
+        assert!(
+            !key_ids.contains(&sentinel_id),
+            "{sentinel_id} is in {key_ids:?}"
+        );
+        drop(sentinel);
+
+        let leaks: Vec<&(usize, Vec<String>)> = seen
+            .iter()
+            .filter(|(_, held)| {
+                held.iter().any(|line| {
+                    line.split_once(' ')
+                        .is_some_and(|(_, id)| key_ids.iter().any(|key| key == id))
+                })
+            })
+            .collect();
         assert!(
             leaks.is_empty(),
-            "descriptor 3 leaked into {leaks:?} of {started} unrelated children"
+            "the key's pipe leaked into {} of {} unrelated children: {leaks:?} (key {key_ids:?})",
+            leaks.len(),
+            seen.len()
         );
     }
 
