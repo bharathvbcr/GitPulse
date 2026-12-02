@@ -408,6 +408,7 @@ jobs:
       # Two tests drive a real `manvi` under its default gate, built from
       # Manvi at MANVI_REV with CGO_ENABLED=0 and cached on that SHA.
       - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -416,18 +417,21 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
+        if: ${{ !cancelled() }}
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
 
       - name: Cache manvi
+        if: ${{ !cancelled() }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -656,6 +660,7 @@ jobs:
           key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}
 
       - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -664,18 +669,21 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
+        if: ${{ !cancelled() }}
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
 
       - name: Cache manvi
+        if: ${{ !cancelled() }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -699,10 +707,14 @@ jobs:
       # Two ledger tests hold the ledger's write lock from a second process,
       # the real `sqlite3` CLI, and failed on Windows with "program not found":
       # the Linux and macOS images ship it, the Windows one does not.
-      # Last before the tests on purpose: a failed step skips every step after
-      # it, and when it sat above the manvi build a Chocolatey outage also cost
-      # the manvi gate tests ("manvi gate did not run ... not_installed").
+      # Last before the tests on purpose: when it sat above the manvi build a
+      # Chocolatey outage also cost the manvi gate tests ("manvi gate did not
+      # run ... not_installed"). The manvi and sqlite3 steps also run after an
+      # earlier install failed (!cancelled()): neither needs devmap, and a devmap
+      # it could not build must not turn the manvi and ledger tests into
+      # "not installed" failures that hide what they test.
       - name: Install sqlite3
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           # The Chocolatey community feed answers 504 now and then, so try a
@@ -897,6 +909,7 @@ jobs:
       # fnmatch either way. Go's version is the one Manvi's go.mod names. Cached
       # on the SHA and saved as soon as it runs, as devmap is.
       - name: Check out Manvi at MANVI_REV
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -905,18 +918,21 @@ jobs:
           git -C "$src" checkout --quiet "$MANVI_REV"
 
       - name: Setup Go for Manvi
+        if: ${{ !cancelled() }}
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version-file: ${{ runner.temp }}/manvi-src/Manvi/manvi/go.mod
           cache: false
 
       - name: Cache manvi
+        if: ${{ !cancelled() }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/gitpulse-ci/manvi
           key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}
 
       - name: Install manvi
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
