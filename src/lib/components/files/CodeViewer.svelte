@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { repoStore } from "../../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { densityStore } from "../../stores/densityStore";
   import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
   import { invoke } from "../../ipc/invoke";
@@ -154,7 +154,8 @@
   let pendingGdTimer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
-    const repo = $repoStore.currentPath;
+    // The repository key alone: `$repoStore` would re-run this on every publish.
+    const repo = $currentRepoPath;
     const path = filePath;
     symbolIntelGuard?.cancel();
     if (!repo || !path || isEditing) {

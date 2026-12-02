@@ -169,14 +169,14 @@ fn strip_quotes_and_file_uri(raw: &str) -> Result<String, CommandError> {
     let trimmed = raw.trim();
     validate_raw_input(trimmed, "path")?;
 
-    let unquoted = if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        trimmed[1..trimmed.len() - 1].trim()
-    } else {
-        trimmed
-    };
+    let unquoted = ['"', '\'']
+        .into_iter()
+        .find_map(|quote| {
+            trimmed
+                .strip_prefix(quote)
+                .and_then(|rest| rest.strip_suffix(quote))
+        })
+        .map_or(trimmed, str::trim);
     validate_raw_input(unquoted, "path")?;
 
     if unquoted.len() >= 7 && unquoted[..7].eq_ignore_ascii_case("file://") {

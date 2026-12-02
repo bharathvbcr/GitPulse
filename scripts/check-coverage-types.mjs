@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 162 contracts over
- * 428 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 176 contracts over
+ * 452 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -409,14 +409,41 @@ export const CONTRACTS = Object.freeze([
   { label: "isolation-devcontainer", rustPath: rust("isolation", "devcontainer.rs"), tsPath: ts("isolation", "types.ts"), structs: ["DevcontainerFinding", "DevcontainerAudit"] },
   { label: "isolation-reconcile", rustPath: rust("isolation", "reconcile.rs"), tsPath: ts("isolation", "types.ts"), structs: ["ReconcileReport"] },
   { label: "isolation-egress", rustPath: rust("isolation", "egress_proxy.rs"), tsPath: ts("isolation", "types.ts"), structs: ["EgressAuditEntry"] },
+  // Remote runners (spec 004): the Runners panel reads probe results, approvals,
+  // sessions and budgets from these, and a renamed field would read as a runner
+  // that is not ready, an approval that is gone, or a budget of nothing.
+  // ApprovalView is not here; see UNCHECKED in scripts/ipc-type-coverage-contract.test.ts.
+  { label: "runners", rustPath: rust("runner", "types.rs"), tsPath: ts("runners", "client.ts"), structs: ["ApprovalList", "ProvisionBudgetView", "RunnerProbe", "RunnerSession", "RunnerStatus", "RunnerView", "StopOutcome", "TeardownOutcome"] },
+  { label: "runner-cloud-vms", rustPath: rust("runner", "provision.rs"), tsPath: ts("runners", "client.ts"), structs: ["CloudVmsConfigView"] },
+  { label: "runner-bring-back", rustPath: rust("runner", "bundle.rs"), tsPath: ts("runners", "client.ts"), structs: ["SnapshotReview"] },
+  // Campaign DAGs and best-of-N races: the matrix panel renders node and
+  // candidate state from these.
+  { label: "campaigns", rustPath: rust("campaigns", "commands.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["CampaignDagView", "ReplayBundleExport"] },
+  { label: "best-of-n", rustPath: rust("engine", "best_of_n.rs"), tsPath: ts("campaigns", "client.ts"), structs: ["BestOfNRaceView"] },
+  // The policy dry-run and scoped capability grants: a renamed `status` or
+  // `expires_at` would read as no verdict or a grant that never ends.
+  { label: "policy-dry-run", rustPath: rust("harness", "policy.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["PolicyDryRunResult"] },
+  { label: "capability-grants", rustPath: rust("grants", "capability.rs"), tsPath: ts("harness", "policySimulator.ts"), structs: ["CapabilityGrant"] },
+  { label: "custom-launchers", rustPath: rust("tool_config.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["CustomLauncherProfile"] },
+  { label: "diagnostics-bundle", rustPath: rust("desktop", "diagnostics.rs"), tsPath: ts("settings", "platformOps.ts"), structs: ["DiagnosticsBundleReceipt"] },
+  { label: "forge", rustPath: rust("github", "forge", "mod.rs"), tsPath: ts("forge", "client.ts"), structs: ["ForgeNoteReceipt", "ForgeRepoRef"] },
+  { label: "tracker-import", rustPath: rust("github", "forge", "trackers.rs"), tsPath: ts("forge", "client.ts"), structs: ["WorkbenchImportedTask"] },
+  { label: "transcript-fts", rustPath: rust("ledger", "transcript_fts.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["TranscriptFtsHit"] },
+  { label: "mcp-inspector", rustPath: rust("mcp", "inspector.rs"), tsPath: ts("insights", "searchInspector.ts"), structs: ["McpInspectorSnapshot"] },
+  // The live spend HUD and its breakers: a renamed cap would read as no limit.
+  { label: "spend", rustPath: rust("insights", "spend.rs"), tsPath: ts("insights", "spendHud.ts"), structs: ["SpendBreakerConfig", "SpendSummary"] },
 ]);
 
 /**
  * Strip // and block comments so they cannot masquerade as code tokens.
+ *
+ * One pass, so whichever comment opens first wins: a `/*` written inside a
+ * line comment (a doc line naming `hooks/*`) is text, not the start of a
+ * block comment that would swallow the declarations after it.
  * @param {string} source
  */
 function stripComments(source) {
-  return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/[^\n]*/g, "");
+  return source.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
 }
 
 /** Line/column-free index helper for diagnostics.
@@ -843,11 +870,13 @@ function parseInterfaceBody(body, name, unparseable) {
  *   interfaces: Map<string, { props: Map<string, { type: string, optional: boolean }>, line: number }>,
  *   unparseable: Array<{ interface: string, segment: string }>,
  *   violations: string[],
+ *   stringAliases: Set<string>,
  * }}
  */
 export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
   const stripped = stripComments(tsSource);
   const interfaces = new Map();
+  const stringAliases = stringLiteralAliases(stripped);
   /** @type {Array<{ interface: string, segment: string }>} */
   const unparseable = [];
   /** @type {string[]} */
@@ -908,7 +937,44 @@ export function parseTsInterfaces(tsSource, checked = CHECKED_STRUCTS) {
       violations.push(`ts: could not parse interface ${name}: ${/** @type {Error} */ (err).message}`);
     }
   }
-  return { interfaces, unparseable, violations };
+  return { interfaces, unparseable, violations, stringAliases };
+}
+
+/**
+ * Names of the type aliases in one TS source whose every member is a string
+ * literal (`type RaceStatus = "running" | "promoted"`). Such an alias is a
+ * `string` on the wire exactly as the inline union is (see normalizeTsType);
+ * naming it is what lets scripts/enum-variant-contract.test.ts compare it to
+ * the Rust enum whose labels a view carries as a String.
+ *
+ * @param {string} stripped comment-stripped TS source
+ * @returns {Set<string>}
+ */
+function stringLiteralAliases(stripped) {
+  const aliases = new Set();
+  for (const match of stripped.matchAll(/(?:^|\n)\s*(?:export\s+)?type\s+(\w+)\s*=\s*([^;]+);/g)) {
+    const parts = splitTopLevel(match[2].replace(/\s+/g, ""), "|").filter((part) => part !== "");
+    if (parts.length > 0 && parts.every((part) => /^"[^"]*"$/.test(part) || /^'[^']*'$/.test(part))) {
+      aliases.add(match[1]);
+    }
+  }
+  return aliases;
+}
+
+/**
+ * Read a same-file string-literal alias as `string`, only where Rust sends a
+ * string. A Rust enum field still compares by name, so an alias standing in
+ * for an enum is not silently accepted against an unrelated String.
+ *
+ * @param {string} tsType normalized TS type
+ * @param {string} rustType normalized Rust type
+ * @param {Set<string> | undefined} aliases
+ */
+function widenStringAliases(tsType, rustType, aliases) {
+  if (!aliases || aliases.size === 0) return tsType;
+  if (!splitTopLevel(rustType, "|").includes("string")) return tsType;
+  const parts = splitTopLevel(tsType, "|").map((part) => (aliases.has(part) ? "string" : part));
+  return [...new Set(parts)].sort().join("|");
 }
 
 /**
@@ -940,7 +1006,8 @@ export function compareTypes(rust, ts, checked = CHECKED_STRUCTS) {
       // field that is always serialized (Option<T> is nullable, not absent).
       // The dangerous direction is Rust being able to omit a field while TS
       // requires it; that would surface as undefined at runtime.
-      if (rustField.type !== tsField.type || (rustField.optional && !tsField.optional)) {
+      const tsType = widenStringAliases(tsField.type, rustField.type, ts.stringAliases);
+      if (rustField.type !== tsType || (rustField.optional && !tsField.optional)) {
         typeDrifts.push({
           struct: name,
           field,

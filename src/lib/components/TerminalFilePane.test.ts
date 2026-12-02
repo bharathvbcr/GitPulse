@@ -161,8 +161,8 @@ describe("TerminalFilePane contracts", () => {
     const { body } = render(TerminalFilePane, {
       props: {
         tabId: "file-folder-1",
-        repoPath: "/Users/bharath/Code/content/shorts/111-how-i-build",
-        agentRepoPath: "/Users/bharath/Code/devtools/GitPulse",
+        repoPath: "/Users/someone/Code/content/shorts/111-how-i-build",
+        agentRepoPath: "/Users/someone/Code/devtools/GitPulse",
         filePath: "SHORTS.md",
         folderMode: true,
         initialViewMode: "diff",
@@ -190,8 +190,8 @@ describe("TerminalFilePane contracts", () => {
     const external = render(TerminalFilePane, {
       props: {
         tabId: "file-ext-repo",
-        repoPath: "/Users/bharath/Code/devtools/DevCouncil",
-        agentRepoPath: "/Users/bharath/Code/devtools/GitPulse",
+        repoPath: "/Users/someone/Code/devtools/DevCouncil",
+        agentRepoPath: "/Users/someone/Code/devtools/GitPulse",
         filePath: "rust/devmap-cli/src/main.rs",
         onSendToAgent: () => {},
       },
@@ -207,8 +207,8 @@ describe("TerminalFilePane contracts", () => {
     const sameRepoRender = render(TerminalFilePane, {
       props: {
         tabId: "file-same-repo",
-        repoPath: "/Users/bharath/Code/devtools/GitPulse",
-        agentRepoPath: "/Users/bharath/Code/devtools/GitPulse",
+        repoPath: "/Users/someone/Code/devtools/GitPulse",
+        agentRepoPath: "/Users/someone/Code/devtools/GitPulse",
         filePath: "src/App.svelte",
         onSendToAgent: () => {},
       },

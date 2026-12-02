@@ -20,6 +20,7 @@
       // times could start no more.
       import { mockIPC } from "@tauri-apps/api/mocks";
 import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
+      import { spendSummaryFixture } from "./spendFixture";
       import "../src/app.css";
       import { holdForeground } from "./foreground";
       holdForeground();
@@ -47,6 +48,11 @@ import { adoptOutput, pushOutput, emitExit } from "./tauriMocks";
         cmd_workspace_sync: () => null, cmd_repo_operation: () => null, cmd_watch_repo: () => null, cmd_set_recent_menu: () => null,
         cmd_last_fetch_at: () => null, cmd_devmap_maybe_refresh: () => null, cmd_devcouncil_init: () => null, cmd_agent_defaults: () => null,
         cmd_session_alerts_visible: () => null, cmd_note_tab_activated: () => null,
+        // The terminal dock's spend HUD reads the month's local spend on mount: no usage in this fixture.
+        cmd_spend_summary: ({ repoPath }) => spendSummaryFixture(repoPath),
+        // Each panel publishes its sessions and split groups on a 250 ms debounce, so whether one
+        // lands inside the run is timing; the backend answers with what it now holds.
+        cmd_terminal_publish_split_groups: (args) => ({ sessions: (args.sessions ?? []).length, groups: (args.groups ?? []).length, pruned_publishers: 0, dropped_sessions: 0 }),
         // The durable session ledger the terminal dock reads on mount: empty, so no reopen offers.
         cmd_terminal_session_ledger: () => ({ offers: [], reopenable_count: 0, unreadable_count: 0 }),
         cmd_workbench_launch_terminal: (args) => {

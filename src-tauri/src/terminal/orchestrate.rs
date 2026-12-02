@@ -1586,10 +1586,16 @@ impl OrchestrationRegistry {
     fn take_split_child_slot(&self, session_id: &str) -> Option<(u64, Option<(u16, u16)>)> {
         let mut inner = self.lock();
         let record = inner.sessions.get_mut(session_id)?;
-        let grid = record.split_child_grids.get(record.split_grid_unseen.len()).copied();
+        let grid = record
+            .split_child_grids
+            .get(record.split_grid_unseen.len())
+            .copied();
         record.split_grid_seq += 1;
         let seq = record.split_grid_seq;
-        record.split_grid_unseen.push(SplitGridUnseen { seq, announced_at: None });
+        record.split_grid_unseen.push(SplitGridUnseen {
+            seq,
+            announced_at: None,
+        });
         record.bound_split_grid_unseen();
         Some((seq, grid))
     }
@@ -1597,7 +1603,11 @@ impl OrchestrationRegistry {
     /// The view is about to be told of the child that took `seq`.
     fn announce_split_child(&self, session_id: &str, seq: u64) {
         if let Some(record) = self.lock().sessions.get_mut(session_id) {
-            if let Some(unseen) = record.split_grid_unseen.iter_mut().find(|unseen| unseen.seq == seq) {
+            if let Some(unseen) = record
+                .split_grid_unseen
+                .iter_mut()
+                .find(|unseen| unseen.seq == seq)
+            {
                 unseen.announced_at = Some(Instant::now());
             }
         }
@@ -3711,13 +3721,19 @@ impl OrchestratedRecord {
     /// to report. Only a report does this, never a take: without a report the
     /// list is the old one, and the child's pane is still the one it took.
     fn expire_split_grid_unseen(&mut self) {
-        self.split_grid_unseen
-            .retain(|unseen| unseen.announced_at.is_none_or(|at| at.elapsed() < SPLIT_GRID_UNSEEN_TTL));
+        self.split_grid_unseen.retain(|unseen| {
+            unseen
+                .announced_at
+                .is_none_or(|at| at.elapsed() < SPLIT_GRID_UNSEEN_TTL)
+        });
     }
 
     /// Forgets the oldest children past `MAX_SPLIT_GRID_UNSEEN`.
     fn bound_split_grid_unseen(&mut self) {
-        let excess = self.split_grid_unseen.len().saturating_sub(MAX_SPLIT_GRID_UNSEEN);
+        let excess = self
+            .split_grid_unseen
+            .len()
+            .saturating_sub(MAX_SPLIT_GRID_UNSEEN);
         self.split_grid_unseen.drain(..excess);
     }
 }
@@ -3745,14 +3761,18 @@ struct SplitGridClaim<'a> {
 impl SplitGridClaim<'_> {
     fn spend(&mut self) {
         self.spent = true;
-        self.state.orchestration.announce_split_child(&self.session_id, self.seq);
+        self.state
+            .orchestration
+            .announce_split_child(&self.session_id, self.seq);
     }
 }
 
 impl Drop for SplitGridClaim<'_> {
     fn drop(&mut self) {
         if !self.spent {
-            self.state.orchestration.forget_split_child(&self.session_id, self.seq);
+            self.state
+                .orchestration
+                .forget_split_child(&self.session_id, self.seq);
         }
     }
 }
@@ -6024,10 +6044,13 @@ pub(crate) mod tests {
         cols: Option<u16>,
     ) -> ((u16, u16), Option<(u16, u16)>) {
         let (grid, claim) = child_spawn_grid(state, caller, split, rows, cols);
-        (grid, claim.and_then(|mut claim| {
-            claim.spend();
-            claim.grid
-        }))
+        (
+            grid,
+            claim.and_then(|mut claim| {
+                claim.spend();
+                claim.grid
+            }),
+        )
     }
 
     /// A caller's own size outranks the view's report, a child that is not
@@ -6045,7 +6068,11 @@ pub(crate) mod tests {
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
         let grid = |split, rows, cols| spent_grid(&state, &caller, split, rows, cols).0;
-        let report = |grids: &[(u16, u16)]| state.orchestration.set_split_child_grids(parent, grids, u64::MAX);
+        let report = |grids: &[(u16, u16)]| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, u64::MAX)
+        };
         assert!(report(&[(30, 50)]));
         assert_eq!(grid(true, None, None), (30, 50));
         assert!(report(&[(30, 50), (20, 40)]));
@@ -6057,10 +6084,16 @@ pub(crate) mod tests {
         );
         assert!(report(&[(30, 50)]));
         assert_eq!(grid(false, None, None), (36, 120));
-        assert_eq!(grid(true, None, None), (30, 50), "a tab child leaves the report for the split one");
+        assert_eq!(
+            grid(true, None, None),
+            (30, 50),
+            "a tab child leaves the report for the split one"
+        );
         assert!(report(&[]));
         assert_eq!(grid(true, None, None), (36, 120));
-        assert!(!state.orchestration.set_split_child_grids("term-gone", &[], 0));
+        assert!(!state
+            .orchestration
+            .set_split_child_grids("term-gone", &[], 0));
     }
 
     /// Two children spawned back to back, before the view has seen the first
@@ -6079,14 +6112,20 @@ pub(crate) mod tests {
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
         let spawn = || spent_grid(&state, &caller, true, None, None);
-        assert!(state.orchestration.set_split_child_grids(parent, &[(36, 58), (36, 38), (18, 38)], 0));
+        assert!(state.orchestration.set_split_child_grids(
+            parent,
+            &[(36, 58), (36, 38), (18, 38)],
+            0
+        ));
         assert_eq!(spawn().0, (36, 58));
         assert_eq!(spawn().0, (36, 38));
         assert_eq!(spawn().0, (18, 38));
         assert_eq!(spawn().0, (36, 120), "the list is spent: the parent's grid");
         // The list is bounded.
         let long: Vec<(u16, u16)> = (1..=40).map(|n| (n, n)).collect();
-        assert!(state.orchestration.set_split_child_grids(parent, &long, u64::MAX));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &long, u64::MAX));
         let mut count = 0;
         while spawn().1.is_some() {
             count += 1;
@@ -6109,7 +6148,11 @@ pub(crate) mod tests {
             id: parent.into(),
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
-        let report = |grids: &[(u16, u16)]| state.orchestration.set_split_child_grids(parent, grids, u64::MAX);
+        let report = |grids: &[(u16, u16)]| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, u64::MAX)
+        };
         assert!(report(&[(36, 58), (36, 38), (18, 38)]));
         assert_eq!(spent_grid(&state, &caller, true, None, None).0, (36, 58));
         let (first, claim) = child_spawn_grid(&state, &caller, true, None, None);
@@ -6162,10 +6205,14 @@ pub(crate) mod tests {
         ));
         assert_eq!(take().0, (18, 38), "C starts at C's pane, not at B's");
         // Once the view has laid out all three, the next report is exact.
-        assert!(state.orchestration.set_split_child_grids(parent, &[(12, 38)], 3));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &[(12, 38)], 3));
         assert_eq!(take().0, (12, 38));
         // Everything taken is acknowledged by now, so a report drops nothing.
-        assert!(state.orchestration.set_split_child_grids(parent, &[(10, 10)], 4));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &[(10, 10)], 4));
         assert_eq!(take().0, (10, 10));
     }
 
@@ -6183,9 +6230,12 @@ pub(crate) mod tests {
         let mut claim_a = claim_a.expect("a claim");
         let (_, b_seq) = take_split(&state, &caller);
         assert_eq!((claim_a.seq, b_seq), (1, 2));
-        assert!(state
-            .orchestration
-            .set_split_child_grids_seen(parent, &[(30, 30), (31, 31)], 0, &[b_seq]));
+        assert!(state.orchestration.set_split_child_grids_seen(
+            parent,
+            &[(30, 30), (31, 31)],
+            0,
+            &[b_seq]
+        ));
         claim_a.spend();
         assert_eq!(
             take_split(&state, &caller).0,
@@ -6227,7 +6277,11 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93010-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         assert!(set(&[(10, 10), (11, 11), (12, 12)], 0));
         let (grid, claim) = child_spawn_grid(&state, &caller, true, None, None);
         assert_eq!(grid, (10, 10));
@@ -6235,7 +6289,11 @@ pub(crate) mod tests {
         // Computed before the in-flight child existed, so the view cannot have seen `seq`.
         assert!(set(&[(20, 20), (21, 21), (22, 22)], seq - 1));
         drop(claim);
-        assert_eq!(take_split(&state, &caller).0, (20, 20), "the child that failed laid nothing out");
+        assert_eq!(
+            take_split(&state, &caller).0,
+            (20, 20),
+            "the child that failed laid nothing out"
+        );
         assert_eq!(take_split(&state, &caller).0, (21, 21));
     }
 
@@ -6248,15 +6306,26 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93011-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         assert!(set(&[(36, 58), (36, 38), (18, 38)], 0));
         let seqs: Vec<u64> = (0..3).map(|_| take_split(&state, &caller).1).collect();
         let (fourth, fourth_seq) = take_split(&state, &caller);
         assert_eq!(fourth, (36, 120), "the list is spent: the parent's grid");
-        assert!(fourth_seq > seqs[2], "a child past the list still has a sequence number to announce");
+        assert!(
+            fourth_seq > seqs[2],
+            "a child past the list still has a sequence number to announce"
+        );
         // The view has laid out three children, not the fourth.
         assert!(set(&[(12, 38), (9, 38), (7, 38)], seqs[2]));
-        assert_eq!(take_split(&state, &caller).0, (9, 38), "the fifth child starts at the fifth pane");
+        assert_eq!(
+            take_split(&state, &caller).0,
+            (9, 38),
+            "the fifth child starts at the fifth pane"
+        );
     }
 
     /// A taken entry whose spawn failed is dropped from what reports count,
@@ -6266,7 +6335,11 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93012-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         assert!(set(&[(10, 10), (11, 11)], 0));
         drop(child_spawn_grid(&state, &caller, true, None, None).1);
         assert!(set(&[(20, 20), (21, 21)], 0));
@@ -6282,7 +6355,11 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93013-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         let grids = [(20, 20), (21, 21)];
         assert!(set(&grids, 0));
         assert_eq!(take_split(&state, &caller).0, (20, 20));
@@ -6297,7 +6374,14 @@ pub(crate) mod tests {
         let old = Instant::now()
             .checked_sub(SPLIT_GRID_UNSEEN_TTL + Duration::from_secs(1))
             .expect("the clock has run for longer than the TTL");
-        for unseen in &mut state.orchestration.lock().sessions.get_mut(parent).unwrap().split_grid_unseen {
+        for unseen in &mut state
+            .orchestration
+            .lock()
+            .sessions
+            .get_mut(parent)
+            .unwrap()
+            .split_grid_unseen
+        {
             if unseen.announced_at.is_some() {
                 unseen.announced_at = Some(old);
             }
@@ -6320,12 +6404,21 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93015-1";
         let (caller, _dir) = split_parent(&state, parent);
-        assert!(state.orchestration.set_split_child_grids(parent, &[(20, 20)], 0));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &[(20, 20)], 0));
         assert_eq!(take_split(&state, &caller).0, (20, 20));
         let old = Instant::now()
             .checked_sub(SPLIT_GRID_UNSEEN_TTL + Duration::from_secs(1))
             .expect("the clock has run for longer than the TTL");
-        for unseen in &mut state.orchestration.lock().sessions.get_mut(parent).unwrap().split_grid_unseen {
+        for unseen in &mut state
+            .orchestration
+            .lock()
+            .sessions
+            .get_mut(parent)
+            .unwrap()
+            .split_grid_unseen
+        {
             unseen.announced_at = Some(old);
         }
         assert_eq!(
@@ -7756,10 +7849,26 @@ pub(crate) mod tests {
             ..Default::default()
         };
 
-        let shell = spawn_with(&state, &repo, stand_in(bin.path(), "claude"), hinted(None), None);
-        let identity = state.orchestration.identity_of(&shell.id).expect("identity");
-        assert_eq!(identity.launcher, Launcher::Shell, "a program named claude, started as a shell");
-        assert_eq!(state.session_ledger().brief(&shell.id).unwrap().launcher, "shell");
+        let shell = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "claude"),
+            hinted(None),
+            None,
+        );
+        let identity = state
+            .orchestration
+            .identity_of(&shell.id)
+            .expect("identity");
+        assert_eq!(
+            identity.launcher,
+            Launcher::Shell,
+            "a program named claude, started as a shell"
+        );
+        assert_eq!(
+            state.session_ledger().brief(&shell.id).unwrap().launcher,
+            "shell"
+        );
 
         let agent = spawn_with(
             &state,
@@ -7768,9 +7877,19 @@ pub(crate) mod tests {
             hinted(Some(Launcher::Claude)),
             None,
         );
-        let identity = state.orchestration.identity_of(&agent.id).expect("identity");
-        assert_eq!(identity.launcher, Launcher::Claude, "a renamed agent binary, started as claude");
-        assert_eq!(state.session_ledger().brief(&agent.id).unwrap().launcher, "claude");
+        let identity = state
+            .orchestration
+            .identity_of(&agent.id)
+            .expect("identity");
+        assert_eq!(
+            identity.launcher,
+            Launcher::Claude,
+            "a renamed agent binary, started as claude"
+        );
+        assert_eq!(
+            state.session_ledger().brief(&agent.id).unwrap().launcher,
+            "claude"
+        );
         assert_eq!(identity.session_id, agent.id);
 
         let _ = crate::terminal::kill_session(&state, &shell.id, KillOrigin::Unspecified);
@@ -7814,7 +7933,10 @@ pub(crate) mod tests {
         assert_eq!(identity.placement, placement);
         assert_eq!(identity.launcher, Launcher::Claude);
         assert_eq!(identity.gate, Gate::None, "no gate runs on a remote host");
-        assert_eq!(state.session_ledger().brief(&tab.id).unwrap().launcher, "shell");
+        assert_eq!(
+            state.session_ledger().brief(&tab.id).unwrap().launcher,
+            "shell"
+        );
 
         let local = spawn_with(
             &state,
@@ -7826,9 +7948,16 @@ pub(crate) mod tests {
             },
             None,
         );
-        let identity = state.orchestration.identity_of(&local.id).expect("identity");
+        let identity = state
+            .orchestration
+            .identity_of(&local.id)
+            .expect("identity");
         assert_eq!(identity.placement, Placement::Local);
-        assert_eq!(identity.gate, Gate::Advisory, "local Claude runs behind the advisory gate");
+        assert_eq!(
+            identity.gate,
+            Gate::Advisory,
+            "local Claude runs behind the advisory gate"
+        );
         let _ = crate::terminal::kill_session(&state, &tab.id, KillOrigin::Unspecified);
         let _ = crate::terminal::kill_session(&state, &local.id, KillOrigin::Unspecified);
     }
@@ -7880,7 +8009,10 @@ pub(crate) mod tests {
                 pool_token_hash: None,
             }),
         );
-        let identity = state.orchestration.identity_of(&child.id).expect("identity");
+        let identity = state
+            .orchestration
+            .identity_of(&child.id)
+            .expect("identity");
         assert_eq!(identity.placement, placement, "inherited exactly");
         assert_eq!(identity.launcher, Launcher::Claude);
         assert_eq!(
@@ -10139,7 +10271,8 @@ pub(crate) mod tests {
         let cfg_dir = tempfile::tempdir().unwrap();
         std::fs::write(cfg_dir.path().join("isolation-policy.json"), "{not-json").unwrap();
         assert!(
-            crate::isolation::effective::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
+            crate::isolation::effective::effective_isolation_policy_from_dir(Some(cfg_dir.path()))
+                .is_err()
         );
 
         // #29: Codex child spawn with `mode: None` defaults to `"ask"` (`--sandbox read-only`)

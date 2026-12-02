@@ -2,8 +2,10 @@ import { invoke } from "../ipc/invoke";
 import type { ChannelFactory, PtyBus } from "../terminal/ptyBus";
 import { ptyBus } from "../terminal/ptyBus.tauri";
 
-export type RunnerOrigin = "user" | "provisioned";
-export type RunnerSessionState = "starting" | "active" | "stop_pending" | "ended";
+/** Mirrors `Origin` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
+export type Origin = "user" | "provisioned";
+/** Mirrors `SessionState` in src-tauri/src/runner/types.rs (same name, so enum-variant-contract compares them). */
+export type SessionState = "starting" | "active" | "stop_pending" | "ended";
 export type CheckStatus = "pass" | "fail" | "not_run";
 
 export const RUNNER_LAUNCHERS = ["claude", "codex"] as const;
@@ -43,7 +45,7 @@ export interface RunnerView {
   id: string;
   alias: string;
   label: string;
-  origin: RunnerOrigin;
+  origin: Origin;
   added_at: string;
   target: string;
   last_probe: RunnerProbe | null;
@@ -60,7 +62,7 @@ export interface RunnerSession {
   mode: string | null;
   created_at: string;
   head: string;
-  state: RunnerSessionState;
+  state: SessionState;
   liveness: string;
   brought_back: boolean;
   ungated: boolean;
@@ -175,14 +177,14 @@ export interface CloudVmsConfigView {
   profile: string;
   owner_tag: string;
   monthly_budget_cap_cents: number;
-  identity_file?: string | null;
-  user?: string | null;
-  arch?: string | null;
-  subnet_id?: string | null;
+  identity_file?: string;
+  user?: string;
+  arch?: string;
+  subnet_id?: string;
   security_group_ids?: string[];
-  instance_type?: string | null;
-  idle_destroy_after_s?: number | null;
-  max_lifetime_s?: number | null;
+  instance_type?: string;
+  idle_destroy_after_s?: number;
+  max_lifetime_s?: number;
 }
 
 /** Validates an out-of-band pinned SSH host key (`<type> <base64>`), rejecting empty/control input. */
@@ -262,12 +264,19 @@ export interface ApprovalView {
   mac_signin_label: string | null;
 }
 
+/**
+ * Mirrors Rust runner::approval::Verdict. Only the verdicts for which
+ * Verdict::is_gone holds end an approval, so EndedApproval.reason is the
+ * gone subset (runner/service.rs maps them to these strings).
+ */
+export type Verdict = "valid" | "expired" | "host_key_changed" | "target_changed" | "reask";
+
 /** An approval that ended because the host changed or it was not used for 90 days. */
 export interface EndedApproval {
   id: string;
   runner_id: string;
   remote_path: string;
-  reason: "expired" | "host_key_changed" | "target_changed";
+  reason: Exclude<Verdict, "valid" | "reask">;
 }
 
 export interface ApprovalList {

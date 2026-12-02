@@ -33,9 +33,7 @@ use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader as AsyncBufReader,
-};
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 
@@ -528,47 +526,6 @@ impl AcpClient {
         })
     }
 
-    /// Creates an [`AcpClient`] over arbitrary async stdio streams (used for
-    /// deterministic mock-stdio tests without spawning a subprocess).
-    pub fn from_io<R, W>(
-        reader: R,
-        writer: W,
-        config: AcpLaunchConfig,
-        permission_callback: Option<PermissionCallback>,
-    ) -> Self
-    where
-        R: AsyncRead + Unpin + Send + 'static,
-        W: AsyncWrite + Unpin + Send + 'static,
-    {
-        let (events_tx, events_rx) = mpsc::channel(256);
-        let shared = Arc::new(AcpShared {
-            config,
-            writer: Arc::new(tokio::sync::Mutex::new(Box::pin(writer))),
-            next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
-            pending_calls: Arc::new(Mutex::new(HashMap::new())),
-            pending_permissions: Arc::new(Mutex::new(PendingPermissions::default())),
-            events_tx,
-            permission_callback: Mutex::new(permission_callback),
-            stderr_tail: Mutex::new(VecDeque::new()),
-        });
-
-        let task_shared = Arc::clone(&shared);
-        tokio::spawn(async move {
-            read_bounded_async_lines(reader, MAX_ACP_LINE_BYTES, |line| {
-                task_shared.handle_incoming_line(&line);
-            })
-            .await;
-            task_shared.finish_eof();
-        });
-
-        Self {
-            shared,
-            child: Mutex::new(None),
-            events_rx: tokio::sync::Mutex::new(events_rx),
-        }
-    }
-
     /// Installs or replaces the permission callback after construction.
     pub fn set_permission_callback(&self, cb: Option<PermissionCallback>) {
         *self
@@ -783,60 +740,105 @@ fn read_bounded_sync_lines(reader: impl Read, max_bytes: usize, mut on_line: imp
     }
 }
 
-/// Reads newline-delimited frames asynchronously with a strict per-line byte ceiling.
-async fn read_bounded_async_lines<R: AsyncRead + Unpin>(
-    reader: R,
-    max_bytes: usize,
-    mut on_line: impl FnMut(String),
-) {
-    let mut reader = AsyncBufReader::with_capacity(64 * 1024, reader);
-    let mut buf = Vec::new();
-    let mut overflow = false;
-    loop {
-        let available = match reader.fill_buf().await {
-            Ok([]) => break,
-            Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        let (chunk, found) = match available.iter().position(|b| *b == b'\n') {
-            Some(at) => (&available[..at], true),
-            None => (available, false),
-        };
-        if overflow || buf.len() + chunk.len() > max_bytes {
-            overflow = true;
-            buf.clear();
-        } else {
-            buf.extend_from_slice(chunk);
-        }
-        let used = chunk.len() + usize::from(found);
-        reader.consume(used);
-        if found {
-            if !overflow {
-                let line = String::from_utf8_lossy(&buf)
-                    .trim_end_matches('\r')
-                    .to_owned();
-                if !line.trim().is_empty() {
-                    on_line(line);
-                }
-            }
-            overflow = false;
-            buf.clear();
-        }
-    }
-    if !overflow && !buf.is_empty() {
-        let line = String::from_utf8_lossy(&buf).into_owned();
-        if !line.trim().is_empty() {
-            on_line(line);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use protocol::{PermissionOption, PermissionOptionKind, SessionUpdate, StopReason};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
+
+    /// Reads newline-delimited frames asynchronously with a strict per-line byte ceiling.
+    async fn read_bounded_async_lines<R: AsyncRead + Unpin>(
+        reader: R,
+        max_bytes: usize,
+        mut on_line: impl FnMut(String),
+    ) {
+        let mut reader = BufReader::with_capacity(64 * 1024, reader);
+        let mut buf = Vec::new();
+        let mut overflow = false;
+        loop {
+            let available = match reader.fill_buf().await {
+                Ok([]) => break,
+                Ok(bytes) => bytes,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let (chunk, found) = match available.iter().position(|b| *b == b'\n') {
+                Some(at) => (&available[..at], true),
+                None => (available, false),
+            };
+            if overflow || buf.len() + chunk.len() > max_bytes {
+                overflow = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(chunk);
+            }
+            let used = chunk.len() + usize::from(found);
+            reader.consume(used);
+            if found {
+                if !overflow {
+                    let line = String::from_utf8_lossy(&buf)
+                        .trim_end_matches('\r')
+                        .to_owned();
+                    if !line.trim().is_empty() {
+                        on_line(line);
+                    }
+                }
+                overflow = false;
+                buf.clear();
+            }
+        }
+        if !overflow && !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf).into_owned();
+            if !line.trim().is_empty() {
+                on_line(line);
+            }
+        }
+    }
+
+    impl AcpClient {
+        /// Creates an [`AcpClient`] over arbitrary async stdio streams, for
+        /// deterministic mock-stdio tests without spawning a subprocess. It lives
+        /// with the tests because its reader is a bare `tokio::spawn`, which
+        /// production code may not start (`tests/supervised_threads.rs`).
+        fn from_io<R, W>(
+            reader: R,
+            writer: W,
+            config: AcpLaunchConfig,
+            permission_callback: Option<PermissionCallback>,
+        ) -> Self
+        where
+            R: AsyncRead + Unpin + Send + 'static,
+            W: AsyncWrite + Unpin + Send + 'static,
+        {
+            let (events_tx, events_rx) = mpsc::channel(256);
+            let shared = Arc::new(AcpShared {
+                config,
+                writer: Arc::new(tokio::sync::Mutex::new(Box::pin(writer))),
+                next_id: AtomicU64::new(1),
+                closed: AtomicBool::new(false),
+                pending_calls: Arc::new(Mutex::new(HashMap::new())),
+                pending_permissions: Arc::new(Mutex::new(PendingPermissions::default())),
+                events_tx,
+                permission_callback: Mutex::new(permission_callback),
+                stderr_tail: Mutex::new(VecDeque::new()),
+            });
+
+            let task_shared = Arc::clone(&shared);
+            tokio::spawn(async move {
+                read_bounded_async_lines(reader, MAX_ACP_LINE_BYTES, |line| {
+                    task_shared.handle_incoming_line(&line);
+                })
+                .await;
+                task_shared.finish_eof();
+            });
+
+            Self {
+                shared,
+                child: Mutex::new(None),
+                events_rx: tokio::sync::Mutex::new(events_rx),
+            }
+        }
+    }
 
     fn test_config() -> AcpLaunchConfig {
         let mut cfg = AcpLaunchConfig::new("mock-acp", "/tmp");

@@ -744,11 +744,21 @@ fn repoints_dangling_and_stale_waylode_or_gitpulse_symlinks_atomically() {
 
     let runner = FakeRunner::new(vec![]);
     let plan = build_plan(&env(&fx, &runner, &none));
-    assert_eq!(action(&plan, "link:waylode-hook").state, ConnectActionState::Todo);
-    assert_eq!(action(&plan, "link:waylode-mcp").state, ConnectActionState::Todo);
+    assert_eq!(
+        action(&plan, "link:waylode-hook").state,
+        ConnectActionState::Todo
+    );
+    assert_eq!(
+        action(&plan, "link:waylode-mcp").state,
+        ConnectActionState::Todo
+    );
 
     let outcome = apply(&env(&fx, &runner, &none));
-    assert!(outcome.results.iter().all(|r| r.ok), "{:?}", outcome.results);
+    assert!(
+        outcome.results.iter().all(|r| r.ok),
+        "{:?}",
+        outcome.results
+    );
     assert_eq!(
         std::fs::read_link(bin.join("waylode-hook")).unwrap(),
         fx.bundle.join("waylode-hook")
@@ -1012,7 +1022,8 @@ fn multi_host_commands_align_with_devmap_integrate_and_native_agy_contracts() {
         assert!(
             entry.add.contains(&format!(
                 "devmap integrate {host} --servers-only --scope user --servers-stdin"
-            )) && !entry.add.contains("--dry-run") && !entry.add.contains("--apply"),
+            )) && !entry.add.contains("--dry-run")
+                && !entry.add.contains("--apply"),
             "{host}: {}",
             entry.add
         );
@@ -1057,7 +1068,13 @@ fn antigravity_cli_registers_verifies_and_cleans_legacy_gitpulse() {
         runner.adds(),
         vec![(
             "/fake/bin/agy".to_string(),
-            vec!["mcp".into(), "add".into(), "waylode".into(), "--".into(), mcp]
+            vec![
+                "mcp".into(),
+                "add".into(),
+                "waylode".into(),
+                "--".into(),
+                mcp
+            ]
         )]
     );
     assert_eq!(
@@ -1067,10 +1084,7 @@ fn antigravity_cli_registers_verifies_and_cleans_legacy_gitpulse() {
             vec!["mcp".into(), "remove".into(), "gitpulse".into()]
         )]
     );
-    assert!(out
-        .results
-        .iter()
-        .all(|r| r.ok), "{:?}", out.results);
+    assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
 }
 
 #[test]
@@ -1106,7 +1120,10 @@ fn antigravity_plugin_validated_with_agy_cli_marks_done_and_detects_duplicates_a
     // Strict validation failure blocks instead of registering a second server.
     let bad_runner = FakeRunner::new(vec![])
         .with_plugins(true, &agy_plugins)
-        .with_validate(false, r#"{"findings":[{"severity":"error","message":"bad hook"}]}"#);
+        .with_validate(
+            false,
+            r#"{"findings":[{"severity":"error","message":"bad hook"}]}"#,
+        );
     let bad_plan = build_plan(&env(&fx, &bad_runner, &only_agy));
     let bad_reg = action(&bad_plan, "register:antigravity");
     assert_eq!(bad_reg.state, ConnectActionState::Blocked);
@@ -1128,7 +1145,11 @@ fn antigravity_plugin_validated_with_agy_cli_marks_done_and_detects_duplicates_a
     let dup_plan = build_plan(&env(&fx, &dup_runner, &only_agy));
     let dup_reg = action(&dup_plan, "register:antigravity");
     assert_eq!(dup_reg.state, ConnectActionState::Blocked);
-    assert!(dup_reg.detail.contains("two `waylode` servers"), "{}", dup_reg.detail);
+    assert!(
+        dup_reg.detail.contains("two `waylode` servers"),
+        "{}",
+        dup_reg.detail
+    );
     assert_eq!(dup_reg.commands, ["agy mcp remove waylode"]);
 }
 
@@ -1139,7 +1160,11 @@ fn antigravity_honors_antigravity_home_cleans_legacy_plugin_and_supports_ide_onl
     let cfg_dir = fx.home.join("custom/.gemini/config");
     let legacy_plugin = cfg_dir.join("plugins/gitpulse");
     std::fs::create_dir_all(&legacy_plugin).unwrap();
-    std::fs::write(legacy_plugin.join(".gitpulse-managed"), "managed_by=gitpulse\n").unwrap();
+    std::fs::write(
+        legacy_plugin.join(".gitpulse-managed"),
+        "managed_by=gitpulse\n",
+    )
+    .unwrap();
     std::fs::write(
         cfg_dir.join("mcp_config.json"),
         serde_json::json!({
@@ -1173,7 +1198,10 @@ fn antigravity_honors_antigravity_home_cleans_legacy_plugin_and_supports_ide_onl
 
     let out = apply(&e);
     assert!(out.results.iter().all(|r| r.ok), "{:?}", out.results);
-    assert!(!legacy_plugin.exists(), "legacy .gitpulse-managed plugin removed");
+    assert!(
+        !legacy_plugin.exists(),
+        "legacy .gitpulse-managed plugin removed"
+    );
 
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(cfg_dir.join("mcp_config.json")).unwrap())
@@ -1264,8 +1292,12 @@ fn appimage_ephemeral_mount_is_refused_in_connect_plan() {
     let runner = FakeRunner::new(vec![]);
     let none = |_name: &str| None;
     let mut e = env(&fx, &runner, &none);
-    e.mcp = Ok(PathBuf::from("/tmp/.mount_WaylodAbC123/usr/bin/waylode-mcp"));
-    e.hook = Ok(PathBuf::from("/tmp/.mount_WaylodAbC123/usr/bin/waylode-hook"));
+    e.mcp = Ok(PathBuf::from(
+        "/tmp/.mount_WaylodAbC123/usr/bin/waylode-mcp",
+    ));
+    e.hook = Ok(PathBuf::from(
+        "/tmp/.mount_WaylodAbC123/usr/bin/waylode-hook",
+    ));
 
     let plan = build_plan(&e);
     assert!(!plan.available);

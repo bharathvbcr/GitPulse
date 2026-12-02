@@ -308,6 +308,24 @@ mockIPC(async (cmd, args) => {
       }
       return JSON.stringify({ok: true, items});
     }
+    // `items.readiness` as dc-store's items::readiness answers a batch: live ids
+    // only, each with its open subtasks from the same parent links. The fixture
+    // holds no 'blocks' links, so nothing is blocked.
+    case "items.readiness": {
+      const live = id => tasks.some(task => task.id === id) && !deleted.has(id);
+      const summary = id => { const task = tasks.find(t => t.id === id); return {id, title: task.title, status: task.status}; };
+      const readinessOf = id => {
+        const kids = [...parentOf].filter(([child, parent]) => parent === id && live(child)).map(([child]) => child);
+        const open = kids.filter(child => summary(child).status !== "done").map(summary);
+        return {id, ready: true, ready_with_subtasks: open.length === 0, readiness_reason: open.length ? "open_subtasks" : "ready",
+          blocked_by: [], blocking: [], open_subtasks: open, open_subtask_count: open.length, total_subtask_count: kids.length};
+      };
+      if (typeof input.id === "string") {
+        if (!live(input.id)) throw {code: "not_found", message: "missing"};
+        return JSON.stringify({ok: true, item: readinessOf(input.id)});
+      }
+      return JSON.stringify({ok: true, items: [...new Set(input.ids)].filter(live).map(readinessOf), truncated: false});
+    }
     case "enhancements.configuration": {
       if(failConfiguration) throw {code:"worker_error",message:"Manvi temporarily unavailable"};
       return JSON.stringify({ok:true,provider:"local",model:blankConfiguration ? "" : "quick-fixture",model_source:"fixture",providers:["local"]});

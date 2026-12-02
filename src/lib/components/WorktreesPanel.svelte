@@ -198,6 +198,8 @@
   // than in this panel — so the grant arrives as an announcement, and a new
   // count is a reason to reload for the same repository and generation.
   const generation = $derived($repoStore.generation);
+  // The open tabs alone, a field store that notifies only when the list is replaced.
+  const openTabsStore = repoStore.openTabs;
   $effect(() => {
     void $currentRepoPath;
     void generation;
@@ -902,7 +904,7 @@
       const failedCount = res.outcomes.length - landedCount;
       for (const outcome of res.outcomes) {
         if (outcome.worktree_removed && outcome.worktree_path) {
-          const stranded = $repoStore.openTabs.find((t) => t.path === outcome.worktree_path);
+          const stranded = $openTabsStore.find((t) => t.path === outcome.worktree_path);
           if (stranded) await repoStore.closeTab(stranded.id);
         }
       }

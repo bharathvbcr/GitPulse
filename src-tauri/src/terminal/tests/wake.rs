@@ -168,7 +168,9 @@ fn ten_idle_sessions_wake_their_readers_at_most_once_between_them() {
         .collect();
     std::thread::sleep(Duration::from_millis(700));
     let total = |state: &TerminalSessions| -> u64 {
-        ids.iter().map(|id| reader_wakeups(state, id).unwrap()).sum()
+        ids.iter()
+            .map(|id| reader_wakeups(state, id).unwrap())
+            .sum()
     };
     let before = total(&state);
     std::thread::sleep(Duration::from_millis(1500));

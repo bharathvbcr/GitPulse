@@ -762,10 +762,10 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
   it("probes primary base, fallbackPath, activeOsc7Path, and open sibling repos (capped) before reporting missing", async () => {
     const calls: Array<{ path: string; baseDir: string | null | undefined }> = [];
     const hit = foundFile(
-      "/Users/bharath/Code/devtools/DevCouncil/rust/devmap-cli/src/main.rs",
-      "/Users/bharath/Code/devtools/DevCouncil/rust/devmap-cli/src",
+      "/Users/someone/Code/devtools/DevCouncil/rust/devmap-cli/src/main.rs",
+      "/Users/someone/Code/devtools/DevCouncil/rust/devmap-cli/src",
       "main.rs",
-      "/Users/bharath/Code/devtools/DevCouncil",
+      "/Users/someone/Code/devtools/DevCouncil",
       "rust/devmap-cli/src/main.rs",
     );
 
@@ -778,21 +778,21 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
         column: null,
       },
       {
-        workPath: "/Users/bharath/Code/devtools/GitPulse",
-        activeOsc7Path: "/Users/bharath/Code/devtools/Manvi",
+        workPath: "/Users/someone/Code/devtools/GitPulse",
+        activeOsc7Path: "/Users/someone/Code/devtools/Manvi",
         openRepoPaths: [
-          "/Users/bharath/Code/devtools/GitPulse",
-          "/Users/bharath/Code/devtools/BrokenRepo",
-          "/Users/bharath/Code/devtools/DevCouncil",
+          "/Users/someone/Code/devtools/GitPulse",
+          "/Users/someone/Code/devtools/BrokenRepo",
+          "/Users/someone/Code/devtools/DevCouncil",
         ],
         pathOpts: { caseInsensitive: true },
         probe: async (path, baseDir) => {
           calls.push({ path, baseDir });
-          if (baseDir === "/Users/bharath/Code/devtools/BrokenRepo") {
+          if (baseDir === "/Users/someone/Code/devtools/BrokenRepo") {
             throw new Error("permission denied");
           }
           if (
-            baseDir === "/Users/bharath/Code/devtools/DevCouncil" &&
+            baseDir === "/Users/someone/Code/devtools/DevCouncil" &&
             path === "rust/devmap-cli/src/main.rs"
           ) {
             return hit;
@@ -805,33 +805,33 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
     expect(res.target).toEqual(hit);
     expect(res.error).toBeNull();
     expect(calls).toEqual([
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/GitPulse" },
-      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/GitPulse" },
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/Manvi" },
-      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/Manvi" },
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/BrokenRepo" },
-      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/BrokenRepo" },
-      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/DevCouncil" },
-      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/bharath/Code/devtools/DevCouncil" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/GitPulse" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/GitPulse" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/Manvi" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/Manvi" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/BrokenRepo" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/BrokenRepo" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/DevCouncil" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/DevCouncil" },
     ]);
   });
 
   it("probes external paths against activeOsc7Path ?? workPath and preserves nearest ancestor when missing", async () => {
     const calls: Array<{ path: string; baseDir: string | null | undefined }> = [];
     const missed = missing(
-      "/Users/bharath/Code/content/shorts/111-how-i-build/NOPE.md",
-      "/Users/bharath/Code/content/shorts/111-how-i-build",
+      "/Users/someone/Code/content/shorts/111-how-i-build/NOPE.md",
+      "/Users/someone/Code/content/shorts/111-how-i-build",
     );
     const res = await probeTerminalLinkTarget(
       {
         kind: "external",
-        rawPath: "/Users/bharath/Code/content/shorts/111-how-i-build/NOPE.md",
+        rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/NOPE.md",
         line: null,
         column: null,
       },
       {
-        workPath: "/Users/bharath/Code/devtools/GitPulse",
-        activeOsc7Path: "/Users/bharath/Code/devtools/DevCouncil",
+        workPath: "/Users/someone/Code/devtools/GitPulse",
+        activeOsc7Path: "/Users/someone/Code/devtools/DevCouncil",
         openRepoPaths: [],
         pathOpts: { caseInsensitive: true },
         probe: async (path, baseDir) => {
@@ -843,13 +843,13 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
 
     expect(calls).toEqual([
       {
-        path: "/Users/bharath/Code/content/shorts/111-how-i-build/NOPE.md",
-        baseDir: "/Users/bharath/Code/devtools/DevCouncil",
+        path: "/Users/someone/Code/content/shorts/111-how-i-build/NOPE.md",
+        baseDir: "/Users/someone/Code/devtools/DevCouncil",
       },
     ]);
     expect(res.target).toEqual(missed);
     expect(res.target?.exists).toBe(false);
-    expect(res.target?.folderPath).toBe("/Users/bharath/Code/content/shorts/111-how-i-build");
+    expect(res.target?.folderPath).toBe("/Users/someone/Code/content/shorts/111-how-i-build");
   });
 
   it("caps cross-repo fallback probes and stops immediately when superseded by a newer click", async () => {
@@ -907,7 +907,7 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
           path: "rust/devmap-cli/src/main.rs",
           line: 88,
           column: null,
-          repoPath: "/Users/bharath/Code/devtools/DevCouncil",
+          repoPath: "/Users/someone/Code/devtools/DevCouncil",
         },
         { os: "macos", canSplit: true },
       ),
@@ -917,10 +917,10 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
       formatTerminalLinkTitle(
         {
           kind: "external",
-          rawPath: "/Users/bharath/Code/devtools/GitPulse",
+          rawPath: "/Users/someone/Code/devtools/GitPulse",
           line: null,
           column: null,
-          repoPath: "/Users/bharath/Code/devtools/GitPulse",
+          repoPath: "/Users/someone/Code/devtools/GitPulse",
           repoRelativePath: "",
         },
         { os: "macos", canSplit: true },
@@ -931,14 +931,14 @@ describe("TerminalSession cross-repo, external, and directory links", () => {
       formatTerminalLinkTitle(
         {
           kind: "external",
-          rawPath: "/Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md",
+          rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
           line: 5,
           column: null,
         },
         { os: "linux", canSplit: true },
       ),
     ).toBe(
-      "Open /Users/bharath/Code/content/shorts/111-how-i-build/SHORTS.md (line 5) beside terminal (Ctrl+click for Code view)",
+      "Open /Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md (line 5) beside terminal (Ctrl+click for Code view)",
     );
 
     expect(

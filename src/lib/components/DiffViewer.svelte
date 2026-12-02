@@ -3,7 +3,7 @@
   // changes, so unrelated store publications cost O(1) and the exact parsed
   // row objects survive (keeping memoized word-diff segments attached).
   import { createParseCache, type AnnotatedDiffLine } from "../diff/wordDiff";
-  import { parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
+  import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
   import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -92,8 +92,8 @@
         isDeletedFile = false;
         hunkIdxInFile = 0;
         prevHunkEndNew = 0;
-        const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line.content);
-        if (m) activePath = m[2];
+        const sides = gitHeaderSides(line.content);
+        if (sides) activePath = sides[1];
         if (hasExpansions) out.push(line);
         i += 1;
         continue;

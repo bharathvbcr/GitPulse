@@ -81,6 +81,7 @@
           cmd_branch_stats: () => ({ updates: [], capped: false, compute_failures: 0, compared_to: "main" }),
           cmd_task_view: () => ({ available: scenario === "task", store_path: "", leases: [], error: "" }),
           cmd_list_worktrees: () => worktrees,
+          cmd_list_capability_grants: () => [],
           cmd_github_context: () => ({ available: scenario !== "unavailable", cli_present: true,
             owner: "example", repo: "repo", pull_requests: ["empty", "stress", "bare", "bare_probe_failed"].includes(scenario) ? [] : [
               pr(148, "Make code review easier to navigate", "codex/review-flow"),

@@ -63,7 +63,7 @@ contributors with legal forms:
 
 - **Code vs. Brand:** Permissive code licenses (`MIT OR Apache-2.0`) do not
   grant trademark rights. Keep [TRADEMARKS.md](../TRADEMARKS.md) explicit about
-  both the **Waylode** and historical **GitPulse** names and logos.
+  both the **Waylode** and historical **`GitPulse`** names and logos.
 - **Public OSS vs. Hosted Relay:** Hosted/commercial relay services (such as
   `gitpulse-relay`, licensed under `FCL-1.0-MIT`) live in separate repositories
   with their own `LICENSE`, `SECURITY.md`, `PRIVACY.md`, and `NOTICE` files.

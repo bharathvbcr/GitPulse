@@ -239,9 +239,7 @@ pub fn recommended_asset_for(
     }
     match (os, arch, install_method) {
         ("macos", _, _) => Some(format!("Waylode_{version}_universal.dmg")),
-        ("linux", "x86_64", "linux_appimage") => {
-            Some(format!("Waylode_{version}_amd64.AppImage"))
-        }
+        ("linux", "x86_64", "linux_appimage") => Some(format!("Waylode_{version}_amd64.AppImage")),
         ("linux", "x86_64", "linux_rpm") => {
             if version.is_beta() {
                 None
@@ -1165,14 +1163,9 @@ fn run_isolated_ls_remote(url: &str, timeout: Duration) -> Result<String, String
     let git = resolve_git_binary()?;
     let mut cmd = build_isolated_git_command(&git);
     cmd.args(["ls-remote", "--tags", "--refs", url]);
-    let run = process::run_bounded_capped(
-        cmd,
-        "git ls-remote",
-        timeout,
-        None,
-        LS_REMOTE_OUTPUT_CAP,
-    )
-    .map_err(|e| e.into_message())?;
+    let run =
+        process::run_bounded_capped(cmd, "git ls-remote", timeout, None, LS_REMOTE_OUTPUT_CAP)
+            .map_err(|e| e.into_message())?;
     let run = run
         .require_complete("git ls-remote")
         .map_err(|e| e.into_message())?;
@@ -2272,7 +2265,11 @@ mod tests {
             .env("XDG_CONFIG_HOME", dir.path())
             .args(["config", "--list", "--show-origin"]);
         let out = cmd.output_locked().expect("git config --list must run");
-        assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             !text.contains("hijacked.invalid"),
@@ -2299,9 +2296,13 @@ mod tests {
     #[test]
     fn probe_with_deadline_enforces_shared_wall_clock_ceiling() {
         let now = Instant::now();
-        let expired = probe_with_deadline(now, now, "v1.5.0", parse_version("1.5.0").unwrap(), &|_, _, _| {
-            panic!("expired deadline must fail without running probe")
-        });
+        let expired = probe_with_deadline(
+            now,
+            now,
+            "v1.5.0",
+            parse_version("1.5.0").unwrap(),
+            &|_, _, _| panic!("expired deadline must fail without running probe"),
+        );
         assert!(expired.is_err());
 
         let seen = std::cell::Cell::new(Duration::ZERO);
@@ -2327,7 +2328,9 @@ mod tests {
         assert_eq!(
             classify_install_method(
                 "macos",
-                Some(Path::new("/Applications/Waylode.app/Contents/MacOS/waylode")),
+                Some(Path::new(
+                    "/Applications/Waylode.app/Contents/MacOS/waylode"
+                )),
                 false,
                 false,
                 false,
@@ -2351,23 +2354,63 @@ mod tests {
             "macos_translocated"
         );
         assert_eq!(
-            classify_install_method("linux", Some(Path::new("/tmp/.mount/waylode")), true, false, false, false, false),
+            classify_install_method(
+                "linux",
+                Some(Path::new("/tmp/.mount/waylode")),
+                true,
+                false,
+                false,
+                false,
+                false
+            ),
             "linux_appimage"
         );
         assert_eq!(
-            classify_install_method("linux", Some(Path::new("/usr/bin/waylode")), false, false, true, true, false),
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                true,
+                true,
+                false
+            ),
             "linux_deb"
         );
         assert_eq!(
-            classify_install_method("linux", Some(Path::new("/usr/bin/waylode")), false, false, false, false, true),
+            classify_install_method(
+                "linux",
+                Some(Path::new("/usr/bin/waylode")),
+                false,
+                false,
+                false,
+                false,
+                true
+            ),
             "linux_rpm"
         );
         assert_eq!(
-            classify_install_method("windows", Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")), false, false, false, false, false),
+            classify_install_method(
+                "windows",
+                Some(Path::new(r"C:\Program Files\Waylode\waylode.exe")),
+                false,
+                false,
+                false,
+                false,
+                false
+            ),
             "windows_installer"
         );
         assert_eq!(
-            classify_install_method("macos", Some(Path::new("/repo/src-tauri/target/debug/waylode")), false, true, false, false, false),
+            classify_install_method(
+                "macos",
+                Some(Path::new("/repo/src-tauri/target/debug/waylode")),
+                false,
+                true,
+                false,
+                false,
+                false
+            ),
             "dev_build"
         );
 
@@ -2438,7 +2481,11 @@ mod tests {
         let mut cmd = build_isolated_git_command_in(&git, &sub);
         cmd.args(["config", "--list", "--show-origin"]);
         let out = cmd.output_locked().expect("git config --list must run");
-        assert!(out.status.success(), "{:?}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(
             !text.contains("parent-hijack.invalid"),
@@ -2483,7 +2530,10 @@ mod tests {
         assert!(available.update_available);
         assert_eq!(
             available.checksums_url.as_deref(),
-            Some(release_checksums_url("v1.3.0-beta.1", parse_version("1.3.0-beta.1").unwrap()).as_str())
+            Some(
+                release_checksums_url("v1.3.0-beta.1", parse_version("1.3.0-beta.1").unwrap())
+                    .as_str()
+            )
         );
 
         let stable = evaluate_on(Channel::Stable, "1.2.0", &output, &|_, _| Ok(true));

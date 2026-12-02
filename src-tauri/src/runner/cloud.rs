@@ -87,12 +87,13 @@ pub(crate) fn valid_region(text: &str) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
     parts.len() >= 3
         && parts.len() <= 4
-        && parts
-            .last()
-            .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
-        && parts[..parts.len() - 1]
-            .iter()
-            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()))
+        && parts.split_last().is_some_and(|(n, rest)| {
+            (1..=2).contains(&n.len())
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && rest
+                    .iter()
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase()))
+        })
 }
 
 fn inferred_arch_for_instance_type(instance_type: &str) -> Option<&'static str> {

@@ -1353,7 +1353,9 @@ fn analysis_remote_args(spec: &AnalysisCrateSpec) -> Vec<&'static str> {
     args
 }
 
-fn analysis_checkout_targets(root: &Path) -> Result<Vec<(&'static AnalysisCrateSpec, PathBuf)>, String> {
+fn analysis_checkout_targets(
+    root: &Path,
+) -> Result<Vec<(&'static AnalysisCrateSpec, PathBuf)>, String> {
     let mut targets = Vec::with_capacity(DEVCOUNCIL_ANALYSIS_CRATES.len());
     for spec in &DEVCOUNCIL_ANALYSIS_CRATES {
         let primary = root.join(spec.subdir);

@@ -13,8 +13,16 @@ import type { PermissionMode } from "./agentDefaults";
 
 export { stripTitleSpinner };
 
-/** What a tab runs. `shell` is the user's own login shell; the rest are agent CLIs. */
-export type LauncherKind = "shell" | "claude" | "manvi" | "codex" | "grok" | "agy";
+/**
+ * What a tab runs. `shell` is the user's own login shell; the rest are agent
+ * CLIs. Mirrors Rust terminal::session_identity::Launcher, whose from_name
+ * parses the launcher string these tabs send (commands/terminals.rs,
+ * commands/runners.rs), so scripts/enum-variant-contract.test.ts pins the
+ * spellings by this name.
+ */
+export type Launcher = "shell" | "claude" | "manvi" | "codex" | "grok" | "agy";
+
+export type LauncherKind = Launcher;
 
 export const LAUNCHERS: readonly { kind: LauncherKind; label: string }[] = [
   { kind: "shell", label: "Shell" },

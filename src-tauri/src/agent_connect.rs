@@ -196,7 +196,12 @@ impl AgentCliExt for IntegrationHost {
         match self {
             IntegrationHost::Claude => vec!["mcp".into(), "get".into(), server_name.into()],
             IntegrationHost::Codex => {
-                vec!["mcp".into(), "get".into(), server_name.into(), "--json".into()]
+                vec![
+                    "mcp".into(),
+                    "get".into(),
+                    server_name.into(),
+                    "--json".into(),
+                ]
             }
             IntegrationHost::Antigravity => vec!["mcp".into(), "list".into()],
             IntegrationHost::Cursor => Vec::new(),
@@ -1021,10 +1026,7 @@ fn inspect_mcp_servers_json(
                 ));
             }
             if !meta.is_file() {
-                return Registration::Unknown(format!(
-                    "{} is not a regular file",
-                    path.display()
-                ));
+                return Registration::Unknown(format!("{} is not a regular file", path.display()));
             }
         }
     }
@@ -1295,7 +1297,10 @@ fn agy_registration_for(
 
 fn plugin_serves_server(plugin_dir: &Path, server_name: &str) -> bool {
     if !plugin_dir.join("plugin.json").is_file()
-        && !plugin_dir.join(".cursor-plugin").join("plugin.json").is_file()
+        && !plugin_dir
+            .join(".cursor-plugin")
+            .join("plugin.json")
+            .is_file()
     {
         return false;
     }
@@ -1328,7 +1333,11 @@ fn agy_plugin_entry_serves(entry: &serde_json::Value, server_name: &str) -> bool
     }
 }
 
-fn agy_validate_plugin(program: &str, plugin_dir: &Path, runner: &dyn CliRunner) -> Result<(), String> {
+fn agy_validate_plugin(
+    program: &str,
+    plugin_dir: &Path,
+    runner: &dyn CliRunner,
+) -> Result<(), String> {
     let dir_str = plugin_dir.to_string_lossy().into_owned();
     let args = vec![
         "plugin".into(),
@@ -1378,7 +1387,10 @@ fn probe_agy_plugin(
     waylode_plugin_dir: &Path,
     legacy_plugin_dir: &Path,
     runner: &dyn CliRunner,
-) -> (AgyPluginState, Option<(ConnectActionState, String, Vec<String>)>) {
+) -> (
+    AgyPluginState,
+    Option<(ConnectActionState, String, Vec<String>)>,
+) {
     let mut legacy_action: Option<(ConnectActionState, String, Vec<String>)> = None;
     if let Ok(meta) = std::fs::symlink_metadata(legacy_plugin_dir) {
         if !meta.file_type().is_symlink()
@@ -1399,7 +1411,10 @@ fn probe_agy_plugin(
             let cmd = if program.is_some() {
                 vec!["agy plugin uninstall gitpulse".into()]
             } else {
-                vec![format!("rm -rf {}", shell_quote(&legacy_plugin_dir.to_string_lossy()))]
+                vec![format!(
+                    "rm -rf {}",
+                    shell_quote(&legacy_plugin_dir.to_string_lossy())
+                )]
             };
             legacy_action = Some((
                 ConnectActionState::Blocked,
@@ -2261,7 +2276,10 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 continue;
             }
             let plain_add = shell_words(agent.cli_program(), &agent.add_args(&command));
-            let env_add = shell_words(agent.cli_program(), &agent.add_args_with_env(&command, true));
+            let env_add = shell_words(
+                agent.cli_program(),
+                &agent.add_args_with_env(&command, true),
+            );
             if let Some(cmd_entry) = plan
                 .agent_commands
                 .iter_mut()
@@ -2349,10 +2367,7 @@ fn apply_link(dest: &Path, source: &Path) -> Result<(), String> {
                     .and_then(|n| n.to_str())
                     .unwrap_or("waylode-link");
                 let seq = LINK_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let tmp = parent.join(format!(
-                    ".{name}.waylode-link-{}-{seq}",
-                    std::process::id()
-                ));
+                let tmp = parent.join(format!(".{name}.waylode-link-{}-{seq}", std::process::id()));
                 std::os::unix::fs::symlink(source, &tmp)
                     .map_err(|e| format!("could not stage link {}: {e}", tmp.display()))?;
                 std::fs::rename(&tmp, dest).map_err(|e| {
@@ -2557,9 +2572,10 @@ fn apply_register(env: &ConnectEnv, action: &ConnectAction) -> Result<(), String
                 .program
                 .ok_or_else(|| format!("{} is no longer installed", agent.label()))?;
             let suppress_devmap = has_coinstalled_devmap(env, agent, &program, None);
-            let run = env
-                .runner
-                .run(&program, &agent.add_args_with_env(&mcp_str, suppress_devmap))?;
+            let run = env.runner.run(
+                &program,
+                &agent.add_args_with_env(&mcp_str, suppress_devmap),
+            )?;
             if run.success {
                 Ok(())
             } else {

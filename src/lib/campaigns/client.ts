@@ -1,6 +1,27 @@
 import { invoke } from "../ipc/invoke";
 
-export type CampaignNodeRole = "author" | "verifier";
+/** Mirrors Rust campaigns::dag::NodeRole (serde snake_case). */
+export type NodeRole = "author" | "verifier";
+
+/**
+ * Mirrors Rust campaigns::dag::NodeStatus. The view carries it as a String
+ * from status_label (campaigns/commands.rs), spelled like the serde variants,
+ * and CampaignsMatrixPanel's statusTone branches on it.
+ */
+export type NodeStatus = "pending" | "running" | "passed" | "failed" | "blocked" | "cancelled";
+
+/** Mirrors Rust engine::best_of_n::CandidateStatus (as_str matches serde snake_case). */
+export type CandidateStatus =
+  | "provisioned"
+  | "running"
+  | "verifying"
+  | "completed"
+  | "failed"
+  | "promoted"
+  | "retired";
+
+/** Mirrors Rust engine::best_of_n::RaceStatus (as_str matches serde snake_case). */
+export type RaceStatus = "running" | "ready_for_selection" | "promoted" | "cancelled";
 
 export interface CampaignNodeSpec {
   id: string;
@@ -8,7 +29,7 @@ export interface CampaignNodeSpec {
   task_id: string | null;
   depends_on: string[];
   launcher: string;
-  role: CampaignNodeRole;
+  role: NodeRole;
 }
 
 export interface CampaignNodeView {
@@ -17,8 +38,8 @@ export interface CampaignNodeView {
   task_id: string | null;
   depends_on: string[];
   launcher: string;
-  role: string;
-  status: string;
+  role: NodeRole;
+  status: NodeStatus;
   error: string | null;
 }
 
@@ -54,7 +75,7 @@ export interface BestOfNCandidateResult {
   model: string | null;
   branch: string;
   worktree_path: string;
-  status: string;
+  status: CandidateStatus;
   ci_passed: boolean | null;
   files_changed: number;
   insertions: number;
@@ -69,7 +90,7 @@ export interface BestOfNRaceView {
   repo_path: string;
   title: string;
   prompt: string;
-  status: string;
+  status: RaceStatus;
   winner_id: string | null;
   created_at: string;
   candidates: BestOfNCandidateResult[];

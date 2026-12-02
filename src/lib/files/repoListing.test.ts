@@ -144,7 +144,7 @@ describe("one owner for cmd_list_repo_files", () => {
 describe("listFolderFiles", () => {
   it("invokes cmd_list_folder_files and returns the folder listing", async () => {
     const listing = {
-      folderPath: "/Users/bharath/Code/content/shorts/111-how-i-build",
+      folderPath: "/Users/someone/Code/content/shorts/111-how-i-build",
       files: ["SHORTS.md", "notes/outline.md"],
       truncated: false,
     };

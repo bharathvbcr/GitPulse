@@ -7,6 +7,7 @@
 <script type="module">
 import "../src/app.css";
 import { hostLoadStatusFixture } from "./hostLoadFixture.ts";
+import { spendSummaryFixture } from "./spendFixture.ts";
 const crashes=[], unexpected=[], results=[], calls=[];
 window.addEventListener("error",event=>crashes.push(event.message));
 window.addEventListener("unhandledrejection",event=>crashes.push(String(event.reason)));
@@ -22,6 +23,9 @@ const fixtures={
  // The diff pane's missing-tool notice: no code index, devmap not installed.
  cmd_codeintel_status:()=>({available:false,is_fresh:false,freshness_reason:null,source_freshness:false,analyzer_freshness:false,pending_count:0,db_path:null,generation_id:null,total_files:0,total_symbols:0,total_edges:0,reason:"no code index in this fixture"}),
  cmd_tool_capability_refresh:()=>null,
+ // The status bar's spend HUD reads the month's local spend on mount; this
+ // fixture's ledger holds no usage, so it is the empty, armed summary.
+ cmd_spend_summary:a=>spendSummaryFixture(a.repoPath),
  cmd_external_tools_status:()=>({devmap:{tool:"devmap",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""},manvi:{tool:"manvi",installed:false,path:null,lookup:"missing",version:null,reason:"not installed in this fixture",source_checkout:null,install_ready:false,install_block:"Fixture does not install tools",install_command:""}}),
  // Commands the diff and AI surfaces call that this harness does not exercise.
  // Each answers the way a build without the feature does: a fixed HEAD, no
@@ -62,7 +66,8 @@ const fixtures={
  // Repository scope, to match cmd_collision_risk below: a fixture that reads
  // both worktrees is one whose approval reaches both. "checkout" here would
  // raise the extend-trust banner over every panel in this harness.
- cmd_repository_trust:()=>({path:"/workspace/alpha",git_dir:"/workspace/alpha/.git",common_dir:"/workspace/alpha/.git",identity:"fixture-identity",scope:"repository",worktrees:2}),
+ // The preview names the repository it was asked about, as the backend does.
+ cmd_repository_trust:a=>({path:a.repoPath,git_dir:`${a.repoPath}/.git`,common_dir:`${a.repoPath}/.git`,identity:"fixture-identity",scope:"repository",worktrees:2}),
  cmd_worktree_task:()=>null,cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],issues:[],releases:[],warnings:[],error:null}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:2,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,shared_worktrees:[],sessions_ok:true,sessions_error:""}),

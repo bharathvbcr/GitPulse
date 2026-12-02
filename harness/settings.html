@@ -433,6 +433,8 @@
             };
           }
           if (cmd === "cmd_list_trusted_repositories") return [];
+          // tool_config.rs answers Vec<CustomLauncherProfile>; none are configured here.
+          if (cmd === "cmd_custom_launchers_list") return [];
           if (cmd === "cmd_open_system_settings_pane" || cmd === "cmd_revoke_repository_trust") return null;
           return null;
         },
@@ -528,7 +530,11 @@
           await until(() => document.querySelector('[role="dialog"]'));
           await harnessStore.refresh();
           check("the settings dialog opens", document.querySelector('[role="dialog"]'));
-          check("the rail lists ten categories", document.querySelectorAll('[id^="settings-tab-"]').length === 10);
+          // With no filter typed every category is on the rail, in catalog order
+          // (settingsSections.ts owns the list; a literal count went stale twice).
+          const { SETTINGS_SECTION_IDS } = await import("../src/lib/ui/settingsSections");
+          const railIds = [...document.querySelectorAll('[id^="settings-tab-"]')].map((el) => el.id.slice("settings-tab-".length));
+          check("the rail lists every category in catalog order", railIds.join(",") === SETTINGS_SECTION_IDS.join(","));
           check("Privacy & Permissions tab and panel exist", Boolean(tab("permissions")) && Boolean(panel("permissions")));
           check("Appearance is the panel shown first", !panel("appearance").hidden && panel("agents").hidden);
 
@@ -618,7 +624,7 @@
             const text = clipboardWrites.at(-1) ?? "";
             return text.includes("/Applications/GitPulse.app/Contents/MacOS/gitpulse-mcp") && text.includes("claude plugin list --json");
           }));
-          check("copying the prompt confirms in the panel", await until(() => connectText().includes("Copied. Paste it into Claude Code or Codex.")));
+          check("copying the prompt confirms in the panel", await until(() => connectText().includes("Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity.")));
 
           // Scan and pick.
           const scanButton = [...document.querySelectorAll("#manvi-section-model button")].find((b) => b.textContent.includes("Scan local servers"));

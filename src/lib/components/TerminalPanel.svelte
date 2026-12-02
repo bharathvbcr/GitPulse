@@ -873,17 +873,22 @@
   const splitIds = $derived(splitRoot ? visibleIds : null);
   const splitLayout = $derived(computeSplitLayout(splitRoot, activeId, zoomedPaneId));
   const allSplitLeafIds = $derived(splitRoot ? leafPaneIds(splitRoot) : []);
-  const broadcastTargets = $derived(
-    broadcastInput && splitRoot
+  /** The panes broadcast could reach: terminal panes of the split, not file or browser panes. */
+  const broadcastEligible = $derived(
+    splitRoot
       ? allSplitLeafIds.filter((id) => {
           const tab = tabState.tabs.find((candidate) => candidate.id === id);
           return tab && tab.launcher !== "file" && tab.launcher !== "browser";
         })
       : [],
   );
+  const broadcastTargets = $derived(broadcastInput ? broadcastEligible : []);
 
+  // Broadcast turns off once fewer than two panes could receive it. The effect
+  // never reads `broadcastInput` (it writes it, so a tracked read would make it
+  // invalidate itself); the toggle refuses to turn it on below two panes instead.
   $effect(() => {
-    if (broadcastInput && (!splitRoot || broadcastTargets.length < 2)) {
+    if (!splitRoot || broadcastEligible.length < 2) {
       broadcastInput = false;
     }
   });
@@ -6262,7 +6267,7 @@
             : splitRoot
               ? "Broadcast typed keystrokes to all panes in the active split group"
               : "Open a split group (2+ panes) to broadcast input"}
-          onclick={() => (broadcastInput = !broadcastInput)}
+          onclick={() => (broadcastInput = !broadcastInput && broadcastEligible.length >= 2)}
         >
           <Radio size={12} class={broadcastInput ? "animate-pulse" : ""} />
           <span>{broadcastInput ? "Broadcast ON" : "Broadcast"}</span>
@@ -7443,6 +7448,27 @@
          every grid and PTY size, alone. The wrapper takes no pointer events; its children do. -->
     <div class="relative h-0 shrink-0" style:z-index={LAYERS.SCROLL_CUE} data-terminal-overlay="notices">
       <div class="absolute inset-x-0 top-0 flex flex-col gap-2 px-3 pt-2 pointer-events-none *:pointer-events-auto *:shadow-lg *:max-h-[60vh] *:overflow-y-auto">
+      {#if broadcastInput && splitRoot && mode === "shell"}
+        <div
+          class="gp-notice text-micro flex items-center justify-between gap-2"
+          data-tone="danger"
+          role="status"
+          data-testid="terminal-broadcast-banner"
+        >
+          <span class="flex items-center gap-1.5 font-semibold">
+            <AlertTriangle size={12} class="shrink-0" />
+            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
+          </span>
+          <button
+            type="button"
+            class="gp-btn text-danger border-danger/65"
+            data-size="sm"
+            onclick={() => (broadcastInput = false)}
+          >
+            Turn off
+          </button>
+        </div>
+      {/if}
       {#if trayEntries.length > 0}
         <!-- Context tray: file ranges set aside from the Code page. A row of its own under the header,
              so it shows in every section and the header stays one calm row. -->
@@ -7693,29 +7719,7 @@
       </div>
     </div>
 
-    <div class="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden" class:hidden={mode !== "shell"}>
-      {#if broadcastInput && splitRoot}
-        <div
-          class="gp-notice mx-2 mt-1 mb-0 shrink-0 text-micro flex items-center justify-between gap-2"
-          data-tone="danger"
-          role="status"
-          data-testid="terminal-broadcast-banner"
-        >
-          <span class="flex items-center gap-1.5 font-semibold">
-            <AlertTriangle size={12} class="shrink-0" />
-            <span>BROADCAST INPUT ACTIVE — keystrokes go to {broadcastTargets.length} panes in this split group</span>
-          </span>
-          <button
-            type="button"
-            class="gp-btn text-danger border-danger/65"
-            data-size="sm"
-            onclick={() => (broadcastInput = false)}
-          >
-            Turn off
-          </button>
-        </div>
-      {/if}
-      <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden">
+    <div class="flex-1 min-h-0 min-w-0 flex overflow-hidden" class:hidden={mode !== "shell"}>
       {#if explorerSidebarOpen && repoPath}
         <aside
           bind:this={explorerAsideEl}
@@ -8392,7 +8396,6 @@
       </div>
     </div>
     </div>
-    </div>
 
     {#if recipesMenuOpen && mode === "shell"}
       <div
@@ -8549,7 +8552,9 @@
   .terminal-tab-label { max-width: 14rem; }
   [data-crowded="true"] .terminal-tab-label { max-width: 7rem; }
   @container terminal-strip (max-width: 520px) {
-    .terminal-launcher-label {
+    /* Broadcast keeps its icon and title; its word returns while it is on. */
+    .terminal-launcher-label,
+    [data-testid="terminal-broadcast-toggle"]:not([aria-pressed="true"]) > span {
       position: absolute;
       width: 1px;
       height: 1px;
@@ -8571,6 +8576,11 @@
     .terminal-tab-label { max-width: 7rem; }
     .terminal-tab-open-split,
     .terminal-follow-agent:not([aria-pressed="true"]) {
+      display: none;
+    }
+    /* The status bar carries the same spend reading; the strip keeps it only
+       while a budget warns or has tripped. */
+    .terminal-strip-row :global([data-testid="terminal-spend-hud"][data-tone="neutral"]) {
       display: none;
     }
   }

@@ -142,9 +142,6 @@
   let lineageError = $state("");
   /** DAG dependency readiness for loaded cards (`items.readiness`). */
   let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
-  const COLUMN_RENDER_CAP = 200;
-  let columnRenderLimit = $state<Partial<Record<TaskStatus, number>>>({});
-  let listRenderLimit = $state(COLUMN_RENDER_CAP);
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -257,7 +254,7 @@
   // `JSON.stringify(facet)`, not `facet`: the Filters selects write a field in
   // place, which reading the object alone does not track, so a filter change
   // used to leave a selection it had hidden — for a bulk Delete to act on.
-  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; columnRenderLimit = {}; listRenderLimit = COLUMN_RENDER_CAP; });
+  $effect(() => { boardKey; JSON.stringify(facet); search; selected = new Set(); selectionAnchor = null; menu = null; });
   // An undo offer belongs to the board it was made on. A pending deletion is
   // not withdrawn by a scope change: it is still the reader's to undo.
   $effect(() => { JSON.stringify(scope); untrack(() => offerUndo(null)); });
@@ -781,18 +778,6 @@
     if (ranking && order === "relevance") return ranked.byStatus[status] ?? [];
     const items = (displayColumns[status]?.items ?? []).filter(cardVisible);
     return boardSort === "priority" ? sortByPriority(items) : items;
-  }
-  function renderCap(status: TaskStatus): number {
-    return columnRenderLimit[status] ?? COLUMN_RENDER_CAP;
-  }
-  function showMoreRendered(status: TaskStatus) {
-    columnRenderLimit = {
-      ...columnRenderLimit,
-      [status]: renderCap(status) + COLUMN_RENDER_CAP,
-    };
-  }
-  function showMoreListRendered() {
-    listRenderLimit += COLUMN_RENDER_CAP;
   }
   /** The list keeps a relevance ranking as ranked; otherwise it follows the reader's order across every status. */
   function listOrder(): "priority" | "board" {
@@ -3434,23 +3419,7 @@
             </div>
           {/each}
         {:else}
-          {@const drawnList = listCards.slice(0, listRenderLimit)}
-          {@const hiddenListRendered = Math.max(0, listCards.length - drawnList.length)}
-          {#each drawnList as card (card.id)}{@render listRow(card)}{/each}
-          {#if hiddenListRendered > 0}
-            <div class="px-1 pt-1">
-              <button
-                type="button"
-                class="gp-btn"
-                data-size="sm"
-                data-variant="ghost"
-                data-testid="task-column-show-more"
-                onclick={showMoreListRendered}
-              >
-                Show more ({Math.min(COLUMN_RENDER_CAP, hiddenListRendered)} of {hiddenListRendered} more)
-              </button>
-            </div>
-          {/if}
+          {#each listCards as card (card.id)}{@render listRow(card)}{/each}
         {/if}
         {#each shown as status (status)}{@render columnPaging(status, true)}{/each}
       </div>
@@ -3469,9 +3438,7 @@
             <h3 class="lane-title">{group.label}<span>{group.cards.length}</span></h3>
             <div class="lane-cells" style={laneGrid}>
               {#each shown as status (status)}
-                {@const allDrawn = group.cards.filter((card) => card.status === status)}
-                {@const drawn = allDrawn.slice(0, renderCap(status))}
-                {@const hiddenRendered = Math.max(0, allDrawn.length - drawn.length)}
+                {@const drawn = group.cards.filter((card) => card.status === status)}
                 <section
                   class="column lane-cell"
                   class:drop-target={drag !== null && drag.over === status && drag.lane === group.key}
@@ -3487,20 +3454,6 @@
                     {/each}
                     {#if insertAtEnd(status, group.key, drawn)}<div class="insert" aria-hidden="true"></div>{/if}
                   </div>
-                  {#if hiddenRendered > 0}
-                    <div class="px-1 pt-1">
-                      <button
-                        type="button"
-                        class="gp-btn w-full"
-                        data-size="sm"
-                        data-variant="ghost"
-                        data-testid="task-column-show-more"
-                        onclick={() => showMoreRendered(status)}
-                      >
-                        Show more ({Math.min(COLUMN_RENDER_CAP, hiddenRendered)} of {hiddenRendered} more)
-                      </button>
-                    </div>
-                  {/if}
                 </section>
               {/each}
             </div>
@@ -3511,14 +3464,15 @@
         </div>
       </div>
     {:else}
-      <!-- Each column renders up to COLUMN_RENDER_CAP cards initially, with
-           incremental "Show more" expansion to avoid mounting thousands of
-           unvirtualized DOM nodes at once. -->
+      <!-- Every loaded card is drawn (Load all budgets against MAX_CANDIDATES on
+           that premise). Windowing the column with a fixed row height was tried
+           and refused: a card's height follows its title, chips and labels, so
+           the window drifted off the cards; and the drop, Home/End, nudge and
+           move-across code finds cards in the DOM, so an unmounted card lost
+           the focus a keyboard move hands back to it. -->
       <div class="columns" aria-busy={blank || moving} data-testid="task-columns">
         {#each shown as status (status)}
-          {@const allVisible = visibleIn(status)}
-          {@const drawn = allVisible.slice(0, renderCap(status))}
-          {@const hiddenRendered = Math.max(0, allVisible.length - drawn.length)}
+          {@const drawn = visibleIn(status)}
           <section
             class="column"
             class:drop-target={drag !== null && drag.over === status}
@@ -3541,20 +3495,6 @@
                   {@render boardCard(card, status)}
                 {/each}
                 {#if insertAtEnd(status, "", drawn)}<div class="insert" aria-hidden="true"></div>{/if}
-              </div>
-            {/if}
-            {#if hiddenRendered > 0}
-              <div class="px-1 pt-1">
-                <button
-                  type="button"
-                  class="gp-btn w-full"
-                  data-size="sm"
-                  data-variant="ghost"
-                  data-testid="task-column-show-more"
-                  onclick={() => showMoreRendered(status)}
-                >
-                  Show more ({Math.min(COLUMN_RENDER_CAP, hiddenRendered)} of {hiddenRendered} more)
-                </button>
               </div>
             {/if}
             {@render columnPaging(status)}

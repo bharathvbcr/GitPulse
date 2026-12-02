@@ -8,17 +8,17 @@ mod adv_b2073_tests;
 mod adv_w3gb2_tests;
 // macOS only: the QoS classes and the `ps -o pri` band readings it asserts are
 // Darwin's, and `pools::current_thread_qos` exists only there.
+pub mod acp;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
-pub mod acp;
 mod agent_connect;
+pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
-pub mod agent_env;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;

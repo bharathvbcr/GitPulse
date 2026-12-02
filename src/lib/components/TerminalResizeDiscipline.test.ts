@@ -72,7 +72,12 @@ describe("resize causes name what moved the box", () => {
   });
 
   it("does not call a panel toggle beside a pane that stayed on screen a reveal", () => {
-    const toggle = panel.slice(panel.indexOf("function toggleExplorerSidebar()"), panel.indexOf("function setExplorerOpenTarget"));
+    // The toggle's own body: from its signature to its closing brace. (It used to
+    // end at `setExplorerOpenTarget`, the function after it, which moved into
+    // ExplorerOpenTarget.svelte with the dock explorer rework.)
+    const toggleAt = panel.indexOf("function toggleExplorerSidebar()");
+    expect(toggleAt).toBeGreaterThan(-1);
+    const toggle = panel.slice(toggleAt, panel.indexOf("\n  }\n", toggleAt));
     expect(toggle).toContain('revealTab(activeId, "observer")');
     expect(toggle).not.toMatch(/revealTab\(activeId\)/);
     // revealTab hands the cause on to the session untouched (a remap or a dropped argument re-tags the resize a reveal).

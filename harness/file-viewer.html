@@ -56,6 +56,9 @@ mockIPC((cmd, args) => {
     case "cmd_get_status": return statuses;
     case "cmd_detect_language": return { name: "TypeScript", color_hex: "#3178c6", category: "Programming" };
     case "cmd_syntax_highlight": return [];
+    // The quick lens asks for the symbols around the cursor; this fixture has no code index.
+    case "cmd_get_head_id": return "a".repeat(40);
+    case "cmd_codeintel_symbols_for_file": return { available: false, head_matches: false, file_path: args.filePath, requested_head_sha: args.headSha, items: [], reason: "no code index in this fixture" };
     case "cmd_get_file_blob": if (args.filePath === splitFile) return splitBlob(); blobReads.push(args); if (blobFails) throw new Error("unreadable by fixture"); if (blobGate) return blobGate.then(() => blob()); return blob();
     case "cmd_write_file_content":
       if (args.filePath === splitFile) {
@@ -109,7 +112,9 @@ const { results, check, stopped } = createChecks();
 const wait = (ms = 60) => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (test, label) => { const end = Date.now() + 8000; while (!test() && Date.now() < end) await wait(); if (!test()) throw new Error("Timed out: " + label); };
 const host = document.getElementById("host");
-const button = label => [...host.querySelectorAll("button")].find(el => el.textContent.trim().startsWith(label));
+// A label matches a button whose text starts with it as a whole word: "Edit" (and "Edit ⌘E")
+// but not the header's "Editor", which hands the file to an external editor.
+const button = label => [...host.querySelectorAll("button")].find(el => { const text = el.textContent.trim(); return text.startsWith(label) && !/^[\p{L}\p{N}]/u.test(text.slice(label.length)); });
 const textarea = () => host.querySelector("textarea");
 const banner = () => host.querySelector('[data-testid="editor-conflict"]');
 const type = async value => { const area = textarea(); area.value = value; area.dispatchEvent(new Event("input", { bubbles: true })); await tick(); await wait(80); };

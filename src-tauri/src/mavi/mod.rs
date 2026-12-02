@@ -564,15 +564,7 @@ fn start(
             cfg.program = PathBuf::from(program);
             cfg.approval_policy = approval_policy;
             cfg.sandbox_mode = sandbox_mode;
-            Session::spawn_codex(
-                id.clone(),
-                target,
-                mode,
-                model,
-                cfg,
-                emit,
-                resume_id,
-            )?
+            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
         }
         MaviBackend::Acp => {
             let launcher_id = request
@@ -598,15 +590,7 @@ fn start(
             let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
             cfg.args = profile.args;
             cfg.env = profile.env;
-            Session::spawn_acp(
-                id.clone(),
-                target,
-                mode,
-                model,
-                cfg,
-                cwd,
-                emit,
-            )?
+            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
         }
     };
     let summary = session.summary();
@@ -1033,7 +1017,9 @@ mod tests {
     fn the_mode_comes_from_the_shared_policy_table() {
         let args = claude_args(&request("ask", false)).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
-        assert!(args.iter().any(|a| a == "--allow-dangerously-skip-permissions"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
             claude_args(&request("bypass", false)).is_err(),

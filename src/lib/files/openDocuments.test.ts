@@ -524,7 +524,7 @@ describe("unloading", () => {
 });
 
 describe("read-only browse folder mode", () => {
-  const FOLDER = "/Users/bharath/Code/content/shorts/111-how-i-build";
+  const FOLDER = "/Users/someone/Code/content/shorts/111-how-i-build";
 
   it("routes reads through cmd_get_folder_file_blob and blocks edits/saves while browse folder is active", async () => {
     const folderBlob: FileBlob = {

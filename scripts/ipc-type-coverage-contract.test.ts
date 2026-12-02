@@ -57,6 +57,10 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
     { reason: "serde_json::Value, the portable config export document of cmd_config_export: free-form JSON by design (schema waylode-tools-export/1), read as Record<string, unknown> and re-validated field by field by cmd_config_import before anything is stored" },
   ],
   [
+    "ApprovalView",
+    { reason: "its tier field is the Rust runner::approval::Tier (src-tauri/src/runner/approval.rs), mirrored in src/lib/runners/client.ts as ApprovalTier; the struct checker compares type names, and the TS name Tier is already taken by the host-load union in src/lib/stores/hostLoadStore.ts, which enum-variant-contract resolves by name, so a CONTRACTS row would report the rename as drift" },
+  ],
+  [
     "AutoFetchOutcome",
     { reason: "internally tagged enum, not a struct; parseAutoFetchOutcome in src/lib/repos/autoFetch.ts refuses any shape but the two variants, pinned by autoFetch.test.ts and the Rust auto_fetch test" },
   ],

@@ -121,8 +121,9 @@ rustls-native-certs = "0.8"
 futures-util = "0.3"
 http = "1"
 url = "2"
-reqwest = { version = "0.13.4", default-features = false, features = ["native-tls"] }
-native-tls = "0.2.18"
+# rustls with no bundled provider: forge_http_request hands it the relay's ring-based config
+# (spec 004 T-26: no native-tls / OpenSSL in the graph).
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 zeroize = "1"
 notify = "8.2"

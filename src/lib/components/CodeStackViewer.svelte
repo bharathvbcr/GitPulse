@@ -169,6 +169,8 @@
     const repoPath = $repoStore.currentPath;
     const plan = stackPrPlan;
     if (!repoPath || !plan || submitSyncing) return;
+    // Pushes go to the repository this started on, even if the tab changes mid-run.
+    const target = repoStore.captureTarget() ?? undefined;
     submitSyncing = true;
     submitError = null;
     submitNotice = null;
@@ -180,19 +182,10 @@
       for (const item of plan.items) {
         if (pushBeforeCreate && item.needsPush) {
           submitProgress = `Pushing ${item.branch}…`;
-          const pushed: Guarded<string> = await invoke("cmd_push", {
-            repoPath,
-            branch: item.branch,
-            force: false,
-          });
-          harnessStore.recordVerdict(pushed.policy, repoPath);
-          harnessStore.recordAction({
-            repoPath,
-            kind: "push",
-            label: `Push ${item.branch}`,
-            ok: true,
-            verdict: pushed.policy,
-          });
+          // Through the store, which files the policy verdict and the action
+          // with the harness and offers a push past a secret-scan refusal.
+          const pushed = await repoStore.push(undefined, item.branch, false, target);
+          if (!pushed.ok) throw pushed.cause ?? new Error(pushed.error ?? `Failed to push ${item.branch}.`);
           pushedCount += 1;
         }
         if (item.action === "create") {

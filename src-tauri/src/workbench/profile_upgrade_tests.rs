@@ -515,9 +515,16 @@ fn a_real_pre_v16_profile_migrates_inbox_to_backlog_creates_v17_tables_and_is_id
             |r| r.get(0),
         )
         .unwrap();
-    assert!(!queue_exists_before, "fixture must not have schema-17 tables yet");
+    assert!(
+        !queue_exists_before,
+        "fixture must not have schema-17 tables yet"
+    );
     let status_before: String = conn
-        .query_row("SELECT status FROM work_items WHERE id=?1", [&item_id], |r| r.get(0))
+        .query_row(
+            "SELECT status FROM work_items WHERE id=?1",
+            [&item_id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(status_before, "inbox");
     drop(conn);
@@ -541,7 +548,12 @@ fn a_real_pre_v16_profile_migrates_inbox_to_backlog_creates_v17_tables_and_is_id
 
     // Verify all schema-17 tables were genuinely created by queue_outbox.sql.
     let conn = Connection::open(&path).unwrap();
-    for table in ["work_queue", "work_queue_members", "work_issue_sync", "work_outbox"] {
+    for table in [
+        "work_queue",
+        "work_queue_members",
+        "work_issue_sync",
+        "work_outbox",
+    ] {
         let exists: bool = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -632,7 +644,11 @@ fn failed_v16_to_v17_migration_rolls_back_cleanly_leaving_version_and_tasks_inta
         .unwrap();
     assert!(!outbox_exists, "partial schema-17 DDL must roll back");
     let task_count: i64 = conn
-        .query_row("SELECT count(*) FROM work_items WHERE id=?1", [&item_id], |r| r.get(0))
+        .query_row(
+            "SELECT count(*) FROM work_items WHERE id=?1",
+            [&item_id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert_eq!(task_count, 1, "existing task row must survive rollback");
 }

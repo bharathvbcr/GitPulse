@@ -307,8 +307,7 @@ fn strip_toml_comment(line: &str) -> &str {
 
 fn parse_toml_string(raw: &str) -> Result<String, CommandError> {
     let s = raw.trim();
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        let inner = &s[1..s.len() - 1];
+    if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
         let mut out = String::with_capacity(inner.len());
         let mut chars = inner.chars();
         while let Some(ch) = chars.next() {
@@ -332,8 +331,11 @@ fn parse_toml_string(raw: &str) -> Result<String, CommandError> {
             }
         }
         Ok(out)
-    } else if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
-        Ok(s[1..s.len() - 1].to_string())
+    } else if let Some(inner) = s
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        Ok(inner.to_string())
     } else {
         Err(format!("Expected quoted string in .waylode/ci.toml, got `{s}`").into())
     }
@@ -341,10 +343,10 @@ fn parse_toml_string(raw: &str) -> Result<String, CommandError> {
 
 fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, CommandError> {
     let s = raw.trim();
-    if !s.starts_with('[') || !s.ends_with(']') {
+    let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) else {
         return Err(format!("Expected string array `[...]` in .waylode/ci.toml, got `{s}`").into());
-    }
-    let inner = s[1..s.len() - 1].trim();
+    };
+    let inner = inner.trim();
     if inner.is_empty() {
         return Ok(Vec::new());
     }

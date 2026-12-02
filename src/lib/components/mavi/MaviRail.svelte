@@ -134,6 +134,9 @@
   }
 </script>
 
+<!-- Justified: ArrowUp/ArrowDown and j/k rove between the thread buttons and
+     Enter opens the focused one; the keys bubble here from native buttons and
+     the nav is not a focus stop. -->
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <nav
   bind:this={navEl}

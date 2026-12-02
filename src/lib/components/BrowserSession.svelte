@@ -594,6 +594,9 @@
   }
 </script>
 
+<!-- Justified: the root only catches Cmd/Ctrl+Shift+Escape bubbling from the
+     address field and toolbar buttons inside it, to hand focus back to Waylode;
+     it is not a focus stop and every control keeps its own keyboard handling. -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="h-full flex flex-col min-h-0" data-browser-session={tabId} onkeydown={onRootKeydown}>
   <form class="shrink-0 flex items-center gap-1 px-2 h-8" onsubmit={submit}>

@@ -49,11 +49,6 @@ export interface CreateCapabilityGrantInput {
   grantedBy?: string | null;
 }
 
-function isMissingCommandError(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error);
-  return /unknown command|not found|unregistered/i.test(text);
-}
-
 /**
  * Evaluates `command` in dry-run mode against Manvi policy + active scoped
  * capability grants + sandbox profile eligibility.
@@ -67,16 +62,15 @@ export async function simulatePolicyCommand(
   if (!repoPath || !trimmed) {
     throw new Error("Repository path and command are required for policy dry-run.");
   }
-  try {
-    return await invoke<PolicyDryRunResult>("cmd_policy_dry_run", {
-      repoPath,
-      command: trimmed,
-      workingDir: workingDir?.trim() || null,
-    });
-  } catch (error) {
-    if (!isMissingCommandError(error)) throw error;
-    throw new Error("Policy dry-run engine (`cmd_policy_dry_run`) is not enabled in this build.");
-  }
+  // `cmd_policy_dry_run` is registered in src-tauri/src/lib.rs; a failure is
+  // passed on as it came, never classified here by its text (see
+  // scripts/error-classifier-contract.test.ts). Tauri's own refusal of an
+  // unregistered command names the command, so the caller still sees which.
+  return invoke<PolicyDryRunResult>("cmd_policy_dry_run", {
+    repoPath,
+    command: trimmed,
+    workingDir: workingDir?.trim() || null,
+  });
 }
 
 export async function createCapabilityGrant(
