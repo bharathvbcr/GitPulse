@@ -1468,7 +1468,7 @@ pub(crate) struct TestBinaryBinding;
 impl Drop for TestBinaryBinding {
     fn drop(&mut self) {
         set_test_binary(None);
-        TEST_BINARY_ABSENT.store(false, std::sync::atomic::Ordering::SeqCst);
+        TEST_BINARY_ABSENT.with(|absent| absent.set(false));
         // The slot as well as the path: a sidecar already spawned from the fake
         // would otherwise stay cached and answer the next test from a binary
         // that no longer exists.
@@ -1488,16 +1488,25 @@ pub(crate) fn bind_test_binary(
     TestBinaryBinding
 }
 
-/// Makes [`resolve_binary`] find no `manvi` for the whole process, as on a
-/// machine with none installed, until the binding is dropped: what a test of
-/// the no-harness answer needs on a host whose `PATH` has a `manvi` on it.
 #[cfg(test)]
-static TEST_BINARY_ABSENT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Makes [`resolve_binary`] find no `manvi` on this thread, as on a
+    /// machine with none installed, until the binding is dropped: what a test of
+    /// the no-harness answer needs on a host whose `PATH` has a `manvi` on it.
+    ///
+    /// Per thread, unlike the stand-in path: `resolve_binary` is also asked
+    /// outside the sidecar funnel (`manvi_use`, `tool_install`, the hosted
+    /// probe), by tests that do not take [`test_serial`], and none of those
+    /// may be told "not installed" because another test is running. A request
+    /// through the funnel resolves on the asking thread, and the slot reset
+    /// below is covered by the serial guard the binding requires, so no other
+    /// test can respawn a real sidecar under it.
+    static TEST_BINARY_ABSENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(test)]
 fn test_binary_absent() -> bool {
-    TEST_BINARY_ABSENT.load(std::sync::atomic::Ordering::SeqCst)
+    TEST_BINARY_ABSENT.with(std::cell::Cell::get)
 }
 
 /// [`bind_test_binary`] for "no harness installed". Unix-only, as its one
@@ -1505,7 +1514,7 @@ fn test_binary_absent() -> bool {
 #[cfg(all(test, unix))]
 pub(crate) fn bind_no_binary(_serial: &SidecarTestGuard) -> TestBinaryBinding {
     set_test_binary(None);
-    TEST_BINARY_ABSENT.store(true, std::sync::atomic::Ordering::SeqCst);
+    TEST_BINARY_ABSENT.with(|absent| absent.set(true));
     reset();
     TestBinaryBinding
 }
