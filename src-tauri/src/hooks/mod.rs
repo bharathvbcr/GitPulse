@@ -10900,11 +10900,18 @@ done
         )
         .system_message
         .unwrap_or_default();
+        // Quoted for the terminal the person types it into: POSIX single quotes
+        // off Windows, double quotes on Windows, where cmd.exe keeps a single
+        // quote as part of the path.
+        #[cfg(not(windows))]
+        let command = "`waylode-mcp trust '/home/dev/my repo'`";
+        #[cfg(windows)]
+        let command = "`waylode-mcp trust \"/home/dev/my repo\"`";
         assert!(
-            headless.contains(
-                "The person who owns this host can run `waylode-mcp trust '/home/dev/my repo'` \
-                 in their own terminal (an agent must not run it)"
-            ),
+            headless.contains(&format!(
+                "The person who owns this host can run {command} in their own terminal (an \
+                 agent must not run it)"
+            )),
             "{headless}"
         );
         assert!(
