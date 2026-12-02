@@ -4338,7 +4338,7 @@ mod tests {
         let repo = main.path().to_str().unwrap();
         let out = std::process::Command::new("git")
             .args(["-C", repo, "worktree", "lock", wt.to_str().unwrap()])
-            .output()
+            .output_locked()
             .expect("git runs");
         assert!(out.status.success(), "{out:?}");
         fs::remove_dir_all(&wt).unwrap();
