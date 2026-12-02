@@ -134,6 +134,7 @@ fn read_bundle_id(bundle_root: &Path, fallback: &str) -> Option<String> {
 }
 
 /// Parses `/usr/bin/codesign -dv --verbose=2` stderr output into a `SigningKind`.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn parse_codesign_stderr(stderr: &str, exited_zero: bool) -> SigningKind {
     if stderr.contains("Authority=Developer ID Application") {
         SigningKind::DeveloperId
@@ -148,6 +149,7 @@ pub(crate) fn parse_codesign_stderr(stderr: &str, exited_zero: bool) -> SigningK
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn signing_detail_for(kind: SigningKind) -> String {
     match kind {
         SigningKind::DeveloperId => {
@@ -237,6 +239,7 @@ fn probe_bundle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> AppBundleTrustI
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn map_notification_status(available: bool, auth: &str) -> PermissionStatus {
     if !available {
         return PermissionStatus::Unavailable;

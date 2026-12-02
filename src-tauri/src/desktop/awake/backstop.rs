@@ -28,7 +28,7 @@ use super::sleep_guard::{SleepGuardError, SleepGuarding};
 use super::store::{
     awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 use crate::desktop::launch_agent;
 use crate::desktop::launch_agent::Registration;
 use crate::ipc_error::CommandError;
@@ -54,6 +54,7 @@ pub const EXIT_FAILED: i32 = 1;
 /// BSD `EX_TEMPFAIL`: recovery lock is held by a live session or in-flight command.
 pub const EXIT_LOCK_BUSY: i32 = 75;
 
+#[cfg(any(target_os = "macos", test))]
 const MAX_PLIST_BYTES: u64 = 16 * 1024;
 
 /// Status of the LaunchAgent backstop registration.
@@ -63,7 +64,7 @@ pub struct BackstopAgentStatus {
     pub current: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn app_executable(path: &Path) -> Result<&str, CommandError> {
     let text = path.to_str().ok_or("Application path is not UTF-8")?;
     if !path.is_absolute()

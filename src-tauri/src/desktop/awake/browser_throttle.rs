@@ -29,6 +29,7 @@ pub const SUPPORTED_BROWSER_BUNDLES: [(&str, &str); 9] = [
     ("ai.perplexity.comet", "Comet"),
 ];
 
+#[cfg(target_os = "macos")]
 const PS_TIMEOUT: Duration = Duration::from_secs(3);
 const QUIT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIT_POLL_INTERVAL: Duration = Duration::from_millis(200);

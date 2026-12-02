@@ -1559,6 +1559,7 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn psi_level(text: &str) -> Option<Level> {
         let res = super::linux_pressure::parse_psi_resource(text)?;
         super::linux_pressure::score_linux_pressure(

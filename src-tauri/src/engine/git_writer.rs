@@ -6109,7 +6109,8 @@ fn plant_racing_op_refs(repo: &Path, oid: &str) {
     }
 }
 
-#[cfg(test)]
+// Its only caller is a macOS-only hook test (`desktop::instance` is macOS only).
+#[cfg(all(test, target_os = "macos"))]
 pub(crate) fn inject_next_op_snapshot_failure_for_test(repo_path: &str, reason: &str) {
     let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
     op_snapshot_test_failures()
@@ -6145,7 +6146,7 @@ impl AskerDeadline {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn with_clock(expires_at: Instant, now: fn() -> Instant) -> Self {
         Self { expires_at, now }
     }
