@@ -47,6 +47,7 @@ pub fn sanitized_os_sandbox_env(
         .collect()
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
     let mut env = Vec::new();
     if spec.egress.mode == EgressMode::Allowlist {
@@ -482,6 +483,7 @@ where
 mod tests {
     use super::*;
     use crate::isolation::policy::{EgressPolicy, IsolationPosture, ResourceLimits};
+    #[cfg(target_os = "macos")]
     use crate::procguard::LockedSpawn as _;
 
     fn sample_spec(repo: &Path, common: &Path, ssh_dir: &Path) -> IsolationSpawnSpec {

@@ -1183,6 +1183,7 @@ fn serve_kickoff_spawn<R: tauri::Runtime>(
 
 /// The peer-message envelope a managed run receives. The recipient's own peer id rides along as
 /// `to`, as it does for hook deliveries, so the run replies as itself instead of guessing.
+#[cfg(any(target_os = "macos", test))]
 fn managed_peer_xml(
     msg_id: &str,
     m: &crate::engine::agent_bus::AgentBusMessage,

@@ -55,7 +55,8 @@ fn record_path(root: &Path, repository: &Path) -> PathBuf {
     ))
 }
 
-#[cfg(test)]
+// Read by admission_tests, which is Unix-only.
+#[cfg(all(test, unix))]
 pub(crate) fn record_path_for_test(root: &Path, repository: &Path) -> PathBuf {
     record_path(root, repository)
 }

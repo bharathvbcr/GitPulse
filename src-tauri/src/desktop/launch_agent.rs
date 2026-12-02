@@ -230,6 +230,7 @@ pub fn is_windows_startup_approved_disabled(stdout: &str) -> bool {
     u8::from_str_radix(&first_two, 16).is_ok_and(|byte| (byte & 1) == 1)
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn target_exists_any_case(dir: &Path, new_name: &str, ext: &str) -> bool {
     let exact = dir.join(format!("{new_name}.{ext}"));
     if exact.exists() {

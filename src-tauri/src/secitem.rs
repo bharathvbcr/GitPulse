@@ -30,7 +30,7 @@ pub(crate) trait GenericPasswords: Send + Sync {
 /// An in-memory [`GenericPasswords`] that keeps its items and a log of every
 /// call, so tests of its callers can assert order and absence without the
 /// login Keychain.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Default)]
 pub(crate) struct MemGenericPasswords {
     items: Mutex<HashMap<(String, String), Vec<u8>>>,
@@ -41,7 +41,7 @@ pub(crate) struct MemGenericPasswords {
     pub(crate) drop_add: AtomicBool,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl MemGenericPasswords {
     pub(crate) fn put(&self, service: &str, account: &str, value: &str) {
         self.items.lock().unwrap().insert(
@@ -61,7 +61,7 @@ impl MemGenericPasswords {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 impl GenericPasswords for MemGenericPasswords {
     fn read(&self, service: &str, account: &str) -> Result<Option<Vec<u8>>, String> {
         self.ops.lock().unwrap().push(format!("read {service}"));
@@ -105,11 +105,12 @@ impl GenericPasswords for MemGenericPasswords {
     }
 }
 
-#[cfg(test)]
+// For MemGenericPasswords, whose callers' tests are Unix-only.
+#[cfg(all(test, unix))]
 use std::collections::HashMap;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::sync::Mutex;
 
 #[cfg(target_os = "macos")]

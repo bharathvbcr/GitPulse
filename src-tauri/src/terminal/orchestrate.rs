@@ -423,15 +423,19 @@ impl<R: tauri::Runtime> OrchestrateUiSink for AppOrchestrateUiSink<R> {
 
 /// Headless [`OrchestrateUiSink`] used when MCP calls `orchestrate` without a
 /// running desktop GUI (backed directly by `waylode-ptyd`).
+/// Only the macOS MCP server falls back to it (`ask_app_to_orchestrate`).
+#[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) struct HeadlessOrchestrateUiSink;
 
+#[cfg(target_os = "macos")]
 #[cfg_attr(test, allow(dead_code))]
 struct HeadlessSessionEvents {
     orchestration: Arc<OrchestrationRegistry>,
     session_ledger: Arc<crate::terminal::session_ledger::SessionLedger>,
 }
 
+#[cfg(target_os = "macos")]
 impl SessionEvents for HeadlessSessionEvents {
     fn loss(&self, _payload: crate::terminal::TerminalLossPayload) {}
 
@@ -457,6 +461,7 @@ impl SessionEvents for HeadlessSessionEvents {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl OrchestrateUiSink for HeadlessOrchestrateUiSink {
     fn child_spawned(&self, _payload: TerminalChildSpawnedPayload) {}
 
@@ -1731,7 +1736,7 @@ impl OrchestrationRegistry {
     /// Keystrokes written to `session_id`'s PTY by a human. Production callers
     /// name their origin through [`Self::note_input_with_origin`]; this is the
     /// human-typed shorthand the unit tests drive.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn note_input(&self, session_id: &str, bytes: &[u8]) {
         self.note_input_with_origin(session_id, bytes, InputOrigin::Human);
     }
@@ -1762,7 +1767,8 @@ impl OrchestrationRegistry {
     }
 
     /// Records the agent's canonical conversation UUID (e.g. Claude/Agy session
-    /// UUID) when emitted via hook/meta.
+    /// UUID) when emitted via hook/meta. Only the Unix terminal host records it.
+    #[cfg(unix)]
     pub(crate) fn note_agent_meta(
         &self,
         session_id: &str,
@@ -1988,7 +1994,7 @@ impl OrchestrationRegistry {
     /// off its screen is no longer open. Live hook traffic reaches
     /// [`Self::clear_prompt`] through [`Self::note_hook_lifecycle`]'s
     /// `prompt_submitted` arm; this names the banner-resolving form for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn note_hook_resolution(&self, session_id: &str) {
         self.clear_prompt(session_id, true);
     }

@@ -1844,6 +1844,7 @@ pub(crate) mod status_reads {
     }
 
     /// How many kept reads of `dir` were handed out on a watch's word.
+    #[cfg(unix)]
     pub(crate) fn vouched_in(dir: &Path) -> usize {
         vouched_log()
             .lock()
