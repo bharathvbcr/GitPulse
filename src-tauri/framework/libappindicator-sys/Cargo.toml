@@ -11,9 +11,17 @@
 
 [package]
 edition = "2018"
+rust-version = "1.92"
 name = "libappindicator-sys"
-version = "0.9.0"
+version = "0.10.0"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
 description = "Rust sys bindings for libappindicator"
+readme = false
 keywords = [
     "linux",
     "gui",
@@ -21,15 +29,16 @@ keywords = [
 categories = ["external-ffi-bindings"]
 license = "Apache-2.0 OR MIT"
 
+[features]
+backcompat = []
+default = ["backcompat"]
+
+[lib]
+name = "libappindicator_sys"
+path = "src/lib.rs"
+
 [dependencies.gtk-sys]
 version = "0.19"
 
 [dependencies.libloading]
-version = "0.7"
-
-[dependencies.once_cell]
-version = "1.12"
-
-[features]
-backcompat = []
-default = ["backcompat"]
+version = "0.9"

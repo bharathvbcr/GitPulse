@@ -1,6 +1,6 @@
 [package]
 name = "tauri-runtime"
-version = "2.12.1"
+version = "2.13.0"
 description = "Runtime for Tauri applications"
 exclude = ["CHANGELOG.md", "/target"]
 authors = ["Tauri Programme within The Commons Conservancy"]
@@ -9,7 +9,7 @@ repository = "https://github.com/tauri-apps/tauri"
 categories = ["gui", "web-programming"]
 license = "Apache-2.0 OR MIT"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.92"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -26,7 +26,7 @@ targets = [
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tauri-utils = { version = "~2.10.1", git = "https://github.com/tauri-apps/tauri", rev = "30da1fd6e17de6107ecc850c95dfb16b5729f2dd" }
+tauri-utils = { version = "~2.11.0", git = "https://github.com/tauri-apps/tauri", rev = "9379ff12ec0d87b969bb3e845acc5e34f19f5b31" }
 http = "1"
 raw-window-handle = "0.6"
 url = { version = "2" }
@@ -43,7 +43,7 @@ webview2-com = "0.39"
 
 [target."cfg(any(target_os = \"linux\", target_os = \"dragonfly\", target_os = \"freebsd\", target_os = \"openbsd\", target_os = \"netbsd\"))".dependencies]
 gtk = { version = "0.19", features = ["v3_24"] }
-webkit2gtk = { version = "=2.0", features = ["v2_40"] }
+webkit2gtk = { version = "3", features = ["v2_40"] }
 
 [target."cfg(target_os = \"android\")".dependencies]
 jni = "0.21"
@@ -76,3 +76,6 @@ collapsible_if = "allow"
 redundant_clone = "warn"
 assigning_clones = "warn"
 or_fun_call = "warn"
+
+[lints.cargo]
+unused_dependencies = "deny"
