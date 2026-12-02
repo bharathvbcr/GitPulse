@@ -13454,9 +13454,10 @@ done
         /// judged: no decision is taken, so the host's own permission rules run,
         /// and the session is told the write ran UNGATED. Never a silent pass.
         /// This is the documented standing condition
-        /// ([`PolicyVerdict::gate_failed`] excludes `not_installed`), pinned so
-        /// that changing it is a decision and not a side effect; the test above
-        /// installs a harness and so no longer covers it.
+        /// ([`PolicyVerdict::gate_failed`] excludes `not_installed`), which the
+        /// owner decided on 2026-12-02 to keep. Pinned so that changing it is a
+        /// decision and not a side effect; the test above installs a harness and
+        /// so no longer covers it.
         #[test]
         fn a_bound_session_with_no_harness_writes_ungated_and_is_told_so() {
             let serial = crate::harness::sidecar::test_serial();
@@ -13475,6 +13476,15 @@ done
                         && text.contains("It ran UNGATED."),
                     "{target}: {text}"
                 );
+                // The nested checkout's unreadable owner is said beside it, as
+                // with a harness installed: an ungated write must not hide
+                // that it was judged as the session's own file.
+                if target.starts_with(&nested) {
+                    assert!(
+                        text.contains("could not read the checkout"),
+                        "{target}: {text}"
+                    );
+                }
             }
         }
 
