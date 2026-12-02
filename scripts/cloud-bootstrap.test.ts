@@ -196,14 +196,40 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh an
     if (farm) return farm;
     farm = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-path-"));
     tmps.push(farm);
-    for (const dir of ["/usr/bin", "/bin"]) {
-      for (const name of readdirSync(dir)) {
-        if (name === "timeout" || name === "gtimeout" || existsSync(path.join(farm, name))) continue;
-        symlinkSync(path.join(dir, name), path.join(farm, name));
-      }
-    }
+    linkFarm(farm, ["/usr/bin", "/bin"], new Set(["timeout", "gtimeout"]));
     return farm;
   }
+
+  /** Links each name found in `dirs` into `farm` once, the first directory's entry winning, leaving out `skip`. */
+  function linkFarm(farm: string, dirs: string[], skip: Set<string>): void {
+    const linked = new Set<string>();
+    for (const dir of dirs) {
+      for (const name of readdirSync(dir)) {
+        if (skip.has(name) || linked.has(name)) continue;
+        symlinkSync(path.join(dir, name), path.join(farm, name));
+        linked.add(name);
+      }
+    }
+  }
+
+  // On Ubuntu /bin is /usr/bin (usrmerge), so every name comes twice, and some
+  // entries are dangling symlinks (/bin/grub-ntldr-img): existsSync() follows
+  // the farm's link to them and reads false, so the second pass linked the name
+  // again and failed with EEXIST (CI run 46797642555).
+  it("the timeout-free PATH links a name found twice once, even when it is a dangling symlink", () => {
+    const base = mkdtempSync(path.join(tmpdir(), "cloud-bootstrap-farm-"));
+    tmps.push(base);
+    const [a, b, out] = ["a", "b", "out"].map((d) => path.join(base, d));
+    [a, b, out].forEach((d) => mkdirSync(d));
+    for (const dir of [a, b]) {
+      symlinkSync(path.join(base, "nowhere"), path.join(dir, "dangling"));
+      writeFileSync(path.join(dir, "tool"), "");
+    }
+    writeFileSync(path.join(a, "timeout"), "");
+    linkFarm(out, [a, b], new Set(["timeout"]));
+    expect(readdirSync(out).sort()).toEqual(["dangling", "tool"]);
+    expect(lstatSync(path.join(out, "dangling")).isSymbolicLink()).toBe(true);
+  });
 
   /** A sandbox with a devmap that builds, and a `waylode-mcp` stub that logs every call. */
   function withMcp(name: string, body: string, env: Record<string, string> = {}, opts: { noTimeout?: boolean } = {}) {

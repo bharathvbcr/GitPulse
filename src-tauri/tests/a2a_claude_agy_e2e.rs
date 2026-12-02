@@ -4,13 +4,16 @@
 //! stdin (Claude's snake_case, agy's camelCase protojson); tool calls spawn the
 //! real `waylode-mcp`. Nothing registers a peer by hand: discovery must come
 //! from the SessionStart hooks alone.
+//!
+//! Each session has a host process ([`Host`]) that its hooks and tool calls
+//! run under, as Claude Code and Antigravity run theirs.
 
 mod common;
 
 use serde_json::{json, Value};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use tempfile::TempDir;
 use waylode_lib::procguard::LockedSpawn;
 
@@ -18,6 +21,11 @@ const HOOK: &str = env!("CARGO_BIN_EXE_waylode-hook");
 const MCP: &str = env!("CARGO_BIN_EXE_waylode-mcp");
 const CLAUDE_SID: &str = "6f1d2c3b-4a59-4e7d-9c8b-0a1b2c3d4e5f";
 const AGY_SID: &str = "ec33ebf9-0cba-4100-8142-c61503f6c587";
+
+/// Set in a host process: it runs [`agent_host_mode`].
+const HOST_ROLE: &str = "WAYLODE_TEST_E2E_AGENT_HOST";
+/// How a host's answer starts, apart from the test harness's own output.
+const HOST_REPLY: &str = "e2e-agent-host-reply ";
 
 fn repo() -> TempDir {
     common::unmetered_spawns();
@@ -32,50 +40,166 @@ fn log_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("HOME").expect("HOME")).join("logs")
 }
 
-/// One `waylode-mcp call`: (exit code, parsed stdout, raw text).
-fn call(tool: &str, args: &[(&str, String)]) -> (i32, Value, String) {
-    let mut cmd = Command::new(MCP);
-    cmd.arg("call").arg(tool);
-    cmd.env(waylode_lib::logging::LOG_DIR_ENV, log_dir());
-    for (k, v) in args {
-        cmd.arg(format!("{k}={v}"));
-    }
-    cmd.arg("--write").arg("--compact");
-    let out = cmd.output_locked().expect("spawn waylode-mcp");
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    let v = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
-    (
-        out.status.code().unwrap_or(-1),
-        v,
-        format!("{stdout}{stderr}"),
-    )
+/// An agent host as the binaries see one: a process named as the host's CLI
+/// (`claude`, `agy`), which the process scan classifies as that agent, alive
+/// for the whole test, with every hook and tool call made for that session run
+/// as its child.
+///
+/// That is what the sender check works from. A hook binds its peer to the agent
+/// process above it, and a tool call proves which peer it may speak for by
+/// walking up to its own agent process. With no agent above the test, a hook
+/// binds both peers to the test binary itself and no tool call can prove it is
+/// either of them, so every send is refused as a spoof. That is the case on CI
+/// (run 46797642555); on a developer's machine the agent running the tests was
+/// the process above both peers, and the tests passed there by accident.
+///
+/// The host is a copy of this test binary under the CLI's name, running
+/// [`agent_host_mode`].
+struct Host {
+    child: Child,
+    commands: Option<ChildStdin>,
+    replies: BufReader<ChildStdout>,
+    _exe: TempDir,
 }
 
-/// One hook invocation with `stdin` as the host would send it.
-fn hook(args: &[&str], cwd: &Path, stdin: &Value) -> (i32, String) {
-    let mut child = Command::new(HOOK)
-        .args(args)
-        .current_dir(cwd)
-        .env(waylode_lib::logging::LOG_DIR_ENV, log_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_locked()
-        .expect("spawn waylode-hook");
-    child
-        .stdin
-        .take()
-        .expect("stdin")
-        .write_all(stdin.to_string().as_bytes())
-        .expect("write hook stdin");
-    let out = child.wait_with_output().expect("hook output");
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    (out.status.code().unwrap_or(-1), text)
+impl Host {
+    fn start(cli: &str, cwd: &Path) -> Self {
+        let dir = tempfile::tempdir().expect("a directory for the host");
+        let exe = dir
+            .path()
+            .join(format!("{cli}{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(std::env::current_exe().expect("this test binary"), &exe)
+            .expect("copy this test binary as the host");
+        let mut child = Command::new(&exe)
+            .args([
+                "agent_host_mode",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .current_dir(cwd)
+            .env(HOST_ROLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn_locked()
+            .expect("start the agent host");
+        let commands = child.stdin.take();
+        let replies = BufReader::new(child.stdout.take().expect("the host's stdout"));
+        Self {
+            child,
+            commands,
+            replies,
+            _exe: dir,
+        }
+    }
+
+    /// Runs `program` with `args` in `cwd` as this host's child, with `input`
+    /// on its stdin: (exit code, stdout, stderr).
+    fn run(
+        &mut self,
+        program: &str,
+        args: &[String],
+        cwd: &Path,
+        input: &str,
+    ) -> (i32, String, String) {
+        let command = json!({
+            "program": program,
+            "args": args,
+            "cwd": cwd.to_str().expect("a UTF-8 path"),
+            "env": [[waylode_lib::logging::LOG_DIR_ENV, log_dir().to_str().expect("a UTF-8 path")]],
+            "stdin": input,
+        });
+        let commands = self.commands.as_mut().expect("the host's stdin");
+        writeln!(commands, "{command}")
+            .and_then(|()| commands.flush())
+            .expect("send the host a command");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = self.replies.read_line(&mut line).expect("read the host");
+            assert!(read > 0, "the agent host exited before answering");
+            // The harness has already written `test agent_host_mode ... ` on this
+            // line, so the answer is found after the marker, not at the start.
+            if let Some((_, reply)) = line.trim_end().split_once(HOST_REPLY) {
+                let reply: Value = serde_json::from_str(reply).expect("the host's answer");
+                return (
+                    i32::try_from(reply["code"].as_i64().expect("an exit code"))
+                        .expect("an exit code"),
+                    reply["stdout"].as_str().expect("stdout").to_owned(),
+                    reply["stderr"].as_str().expect("stderr").to_owned(),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        // Closing its stdin ends the host; the kill is for one that is stuck.
+        drop(self.commands.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Not a test of its own: the body of a [`Host`], run in a copy of this test
+/// binary. It runs each command it is sent as its own child and answers with
+/// what the command did, until its stdin closes.
+#[test]
+fn agent_host_mode() {
+    if std::env::var_os(HOST_ROLE).is_none() {
+        return;
+    }
+    let mut out = std::io::stdout();
+    for line in std::io::stdin().lock().lines() {
+        let line = line.expect("read a command");
+        let command: Value = serde_json::from_str(&line).expect("a command");
+        let text = |v: &Value| v.as_str().expect("a string").to_owned();
+        let mut cmd = Command::new(text(&command["program"]));
+        cmd.args(command["args"].as_array().expect("args").iter().map(text))
+            .current_dir(text(&command["cwd"]))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for pair in command["env"].as_array().expect("env") {
+            cmd.env(text(&pair[0]), text(&pair[1]));
+        }
+        let mut child = cmd.spawn_locked().expect("spawn the host's command");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(text(&command["stdin"]).as_bytes())
+            .expect("write the command's stdin");
+        let done = child.wait_with_output().expect("the command's output");
+        let reply = json!({
+            "code": done.status.code().unwrap_or(-1),
+            "stdout": String::from_utf8_lossy(&done.stdout),
+            "stderr": String::from_utf8_lossy(&done.stderr),
+        });
+        writeln!(out, "{HOST_REPLY}{reply}")
+            .and_then(|()| out.flush())
+            .expect("answer the test");
+    }
+}
+
+/// One `waylode-mcp call` from `host`: (exit code, parsed stdout, raw text).
+fn call(host: &mut Host, tool: &str, args: &[(&str, String)]) -> (i32, Value, String) {
+    let mut argv = vec!["call".to_owned(), tool.to_owned()];
+    argv.extend(args.iter().map(|(k, v)| format!("{k}={v}")));
+    argv.extend(["--write".to_owned(), "--compact".to_owned()]);
+    let cwd = std::env::current_dir().expect("the test's directory");
+    let (code, stdout, stderr) = host.run(MCP, &argv, &cwd, "");
+    let v = serde_json::from_str(stdout.trim()).unwrap_or(Value::Null);
+    (code, v, format!("{stdout}{stderr}"))
+}
+
+/// One hook invocation from `host` with `stdin` as the host would send it.
+fn hook(host: &mut Host, args: &[&str], cwd: &Path, stdin: &Value) -> (i32, String) {
+    let argv: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let (code, stdout, stderr) = host.run(HOOK, &argv, cwd, &stdin.to_string());
+    (code, format!("{stdout}{stderr}"))
 }
 
 fn claude_event(repo: &Path, event: &str) -> Value {
@@ -103,8 +227,8 @@ fn s(x: impl ToString) -> String {
     x.to_string()
 }
 
-fn peer_ids(repo: &str) -> Vec<String> {
-    let (code, v, raw) = call("waylode_agent_peers", &[("repo_path", s(repo))]);
+fn peer_ids(host: &mut Host, repo: &str) -> Vec<String> {
+    let (code, v, raw) = call(host, "waylode_agent_peers", &[("repo_path", s(repo))]);
     assert_eq!(code, 0, "peers: {raw}");
     v["peers"]
         .as_array()
@@ -119,13 +243,21 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let repo = root.to_str().unwrap().to_owned();
+    let mut claude = Host::start("claude", &root);
+    let mut agy = Host::start("agy", &root);
     let claude_peer = format!("claude:{CLAUDE_SID}");
     let agy_peer = format!("agy:{AGY_SID}");
 
     // 1. Each host's SessionStart hook is the only registration.
-    let (code, raw) = hook(&["peer-inbox"], &root, &claude_event(&root, "SessionStart"));
+    let (code, raw) = hook(
+        &mut claude,
+        &["peer-inbox"],
+        &root,
+        &claude_event(&root, "SessionStart"),
+    );
     assert_eq!(code, 0, "claude SessionStart: {raw}");
     let (code, raw) = hook(
+        &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
         &agy_event(&root, "SessionStart"),
@@ -133,15 +265,31 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
     assert_eq!(code, 0, "agy SessionStart: {raw}");
 
     // 2. Each can see the other.
-    let peers = peer_ids(&repo);
+    let peers = peer_ids(&mut claude, &repo);
     assert!(
         peers.contains(&claude_peer),
         "claude peer missing: {peers:?}"
     );
     assert!(peers.contains(&agy_peer), "agy peer missing: {peers:?}");
+    // Each is bound to its own live host, so every send below has to prove
+    // which peer it speaks for: an exited peer would let any caller through.
+    let (code, listed, raw) = call(
+        &mut claude,
+        "waylode_agent_peers",
+        &[("repo_path", s(&repo))],
+    );
+    assert_eq!(code, 0, "peers: {raw}");
+    for peer in [&claude_peer, &agy_peer] {
+        let row = listed["peers"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|p| p["peer_id"] == peer.as_str()))
+            .unwrap_or_else(|| panic!("{peer} missing: {raw}"));
+        assert_eq!(row["liveness"], "live", "{peer} is not live: {raw}");
+    }
 
     // 3. Claude asks Antigravity something.
     let (code, sent, raw) = call(
+        &mut claude,
         "waylode_agent_send",
         &[
             ("repo_path", s(&repo)),
@@ -160,6 +308,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
 
     // 4. Antigravity's next invocation boundary shows it, framed as untrusted.
     let (code, shown) = hook(
+        &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
         &agy_event(&root, "PreInvocation"),
@@ -177,6 +326,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
 
     // A second boundary must not deliver it again.
     let (_, again) = hook(
+        &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
         &agy_event(&root, "PostInvocation"),
@@ -185,6 +335,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
 
     // 5. Antigravity replies in-thread.
     let (code, reply, raw) = call(
+        &mut agy,
         "waylode_agent_send",
         &[
             ("repo_path", s(&repo)),
@@ -204,6 +355,7 @@ fn claude_and_antigravity_discover_each_other_and_round_trip_a_thread() {
 
     // 6. Claude's next prompt boundary shows the reply.
     let (code, shown) = hook(
+        &mut claude,
         &["peer-inbox"],
         &root,
         &claude_event(&root, "UserPromptSubmit"),
@@ -233,10 +385,16 @@ fn git_out(cwd: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
 
-fn both_sessions_started(root: &Path) {
-    let (code, raw) = hook(&["peer-inbox"], root, &claude_event(root, "SessionStart"));
+fn both_sessions_started(claude: &mut Host, agy: &mut Host, root: &Path) {
+    let (code, raw) = hook(
+        claude,
+        &["peer-inbox"],
+        root,
+        &claude_event(root, "SessionStart"),
+    );
     assert_eq!(code, 0, "claude SessionStart: {raw}");
     let (code, raw) = hook(
+        agy,
         &["--host=agy", "peer-inbox"],
         root,
         &agy_event(root, "SessionStart"),
@@ -251,12 +409,14 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let repo = root.to_str().unwrap().to_owned();
+    let mut claude = Host::start("claude", &root);
+    let mut agy = Host::start("agy", &root);
     let claude_peer = format!("claude:{CLAUDE_SID}");
     let agy_peer = format!("agy:{AGY_SID}");
     std::fs::write(root.join("parser.rs"), "fn parse() {}\n").unwrap();
     git_out(&root, &["add", "parser.rs"]);
     git_out(&root, &["commit", "-q", "-m", "parser"]);
-    both_sessions_started(&root);
+    both_sessions_started(&mut claude, &mut agy, &root);
 
     // Claude's work in progress: a tracked edit and a new file, uncommitted.
     std::fs::write(root.join("parser.rs"), "fn parse() { split(); }\n").unwrap();
@@ -265,6 +425,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
     let head_before = git_out(&root, &["rev-parse", "HEAD"]);
 
     let (code, handed, raw) = call(
+        &mut claude,
         "waylode_agent_handoff",
         &[
             ("repo_path", s(&repo)),
@@ -300,6 +461,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
 
     // Antigravity sees the handoff, addressed to itself.
     let (code, shown) = hook(
+        &mut agy,
         &["--host=agy", "peer-inbox"],
         &root,
         &agy_event(&root, "PreInvocation"),
@@ -335,6 +497,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
 
     // Only the addressee may report; a third party is refused.
     let (_, forged, raw) = call(
+        &mut claude,
         "waylode_agent_result",
         &[
             ("repo_path", s(&repo)),
@@ -351,6 +514,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
 
     // A done result on a commit that does not exist is refused.
     let (_, bogus, raw) = call(
+        &mut agy,
         "waylode_agent_result",
         &[
             ("repo_path", s(&repo)),
@@ -364,6 +528,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
     assert_ne!(bogus["verified"], true, "an unknown head verified: {raw}");
 
     let (code, done, raw) = call(
+        &mut agy,
         "waylode_agent_result",
         &[
             ("repo_path", s(&repo)),
@@ -384,6 +549,7 @@ fn claude_hands_uncommitted_work_to_antigravity_and_gets_a_verified_result() {
 
     // Claude's next prompt shows the verified result.
     let (code, shown) = hook(
+        &mut claude,
         &["peer-inbox"],
         &root,
         &claude_event(&root, "UserPromptSubmit"),
@@ -402,11 +568,14 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
     let dir = repo();
     let root = dir.path().canonicalize().unwrap();
     let repo = root.to_str().unwrap().to_owned();
+    let mut claude = Host::start("claude", &root);
+    let mut agy = Host::start("agy", &root);
     let claude_peer = format!("claude:{CLAUDE_SID}");
     let agy_peer = format!("agy:{AGY_SID}");
-    both_sessions_started(&root);
+    both_sessions_started(&mut claude, &mut agy, &root);
 
     let (code, sent, raw) = call(
+        &mut claude,
         "waylode_agent_send",
         &[
             ("repo_path", s(&repo)),
@@ -431,7 +600,7 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
     // Antigravity finishes a turn; its Stop hook claims the message.
     let mut stop = agy_event(&root, "Stop");
     stop["terminationReason"] = json!("NO_TOOL_CALL");
-    let (code, out) = hook(&["--host=agy", "stop-or-notify"], &root, &stop);
+    let (code, out) = hook(&mut agy, &["--host=agy", "stop-or-notify"], &root, &stop);
     assert_eq!(code, 0, "agy Stop: {out}");
     assert!(
         out.contains("e2e-fan-8812"),
@@ -439,6 +608,7 @@ fn receipts_name_the_antigravity_reader_after_a_stop_claim_and_provider_fanout_s
     );
 
     let (code, st, raw) = call(
+        &mut claude,
         "waylode_agent_status",
         &[("repo_path", s(&repo)), ("msg_id", s(&msg_id))],
     );

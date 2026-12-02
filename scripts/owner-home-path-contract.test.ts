@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,17 +19,27 @@ import { afterAll, describe, expect, it } from "vitest";
  * form a Claude project directory takes (`-Users-<owner>-`), in any case.
  */
 const OWNER = ["bha", "rath"].join("");
-const PATTERN = `[-/\\\\](users|home)[-/\\\\]{1,2}${OWNER}([^a-z0-9_]|$)`;
+const PATTERN = new RegExp(`[-/\\\\](users|home)[-/\\\\]{1,2}${OWNER}([^a-z0-9_]|$)`, "im");
 
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 /**
- * Tracked files under `cwd` whose working-tree content matches. `git grep`
- * exits 1 when nothing matches; anything else that is not 0 is a scan that did
- * not run, and that must fail rather than read as clean.
+ * Tracked files under `cwd` whose working-tree content matches.
+ *
+ * Two passes. `git grep` first lists the tracked files holding the owner's
+ * name anywhere, as a fixed string: every spelling the pattern covers contains
+ * it, and a fixed string is cheap where a case-insensitive extended regular
+ * expression over every tracked file is not (on a macOS runner that pass
+ * outlived vitest's 5 s limit, CI run 46797642555). The pattern then runs on
+ * those few files only, read the way `git grep` read them, from the working
+ * tree. Binary files stay in both passes.
+ *
+ * `git grep` exits 1 when nothing matches; anything else that is not 0 is a
+ * scan that did not run, and that must fail rather than read as clean. So
+ * must a candidate that cannot be read.
  */
 function trackedFilesWithOwnerHome(cwd: string): string[] {
-  const result = spawnSync("git", ["grep", "-l", "-i", "-E", "-e", PATTERN], {
+  const result = spawnSync("git", ["grep", "-l", "-z", "-i", "-F", "-e", OWNER], {
     cwd,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
@@ -37,7 +47,10 @@ function trackedFilesWithOwnerHome(cwd: string): string[] {
   expect(result.error, "git grep could not start").toBeUndefined();
   if (result.status === 1) return [];
   expect(result.status, `git grep failed: ${result.stderr}`).toBe(0);
-  return result.stdout.split("\n").filter(Boolean);
+  return result.stdout
+    .split("\0")
+    .filter(Boolean)
+    .filter((file) => PATTERN.test(readFileSync(path.join(cwd, file), "latin1")));
 }
 
 const fixtures: string[] = [];
