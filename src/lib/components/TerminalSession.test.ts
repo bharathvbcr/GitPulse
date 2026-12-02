@@ -594,15 +594,16 @@ describe("TerminalSession bypass prompt and status announcements", () => {
 
   it("shows the Preview chip only for a port the session listens on, and takes it down when the server stops", () => {
     // A URL in the output is a hint; it never sets the chip by itself.
-    expect(source).toContain("if (readyUrl) devServer.hint(readyUrl);");
+    expect(source).toMatch(/if \(readyUrl\) \{\s*devServer\.hint\(readyUrl\);\s*askDevServerRadar\(\);/);
     expect(source).not.toContain("devServerUrl = readyUrl");
     // A shown chip is asked about again on its own cadence and when a command finishes.
-    expect(source).toContain("createAdaptiveTimer(recheckDevServer, DEV_SERVER_RECHECK_MS)");
+    expect(source).toContain("createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS)");
+    expect(source).toContain("devServerUrl = devServer.answer(ports, options);");
     expect(source).toContain("if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen");
     // Replayed history names no server running now.
     expect(source).toMatch(/const readyUrl = replay\s*\?\s*null\s*:\s*scanChunkForServerUrl\(/);
     const finished = source.slice(source.indexOf('if (mark.kind === "command_finished") {'));
-    expect(finished.slice(0, 200)).toContain("recheckDevServer();");
+    expect(finished.slice(0, 400)).toContain("if (devServerUrl) askDevServerRadar({ commandEnded: true });");
     // A restarted or ended session shows nothing.
     expect(source).toContain("devServerUrl = null;\n            devServer.reset();");
     expect(source).toMatch(/if \(exited\) \{[^}]*devServer\.reset\(\);\s*devServerUrl = null;/);

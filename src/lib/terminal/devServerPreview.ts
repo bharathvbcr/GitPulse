@@ -10,11 +10,14 @@
  * replayed transcript and a server that has since stopped all print one, and
  * each used to put up a chip that opened an empty page.
  *
- * A shown chip is checked again: at once when a command finishes (how a
- * server stopped with Ctrl-C ends), and otherwise on a slow `RECHECK_MS`
- * cadence, skipped while the chip is dismissed, since each check is a
- * process-table scan. It comes down after `MISSES_TO_CLEAR` answers in a row that lack
- * its port: one miss can be a process the radar's candidate cap skipped. Only
+ * A hint is checked at once, so a chip follows the line that announced the
+ * server rather than the radar's backoff. A shown chip is checked again at
+ * once when a command finishes (how a server stopped with Ctrl-C ends), and
+ * otherwise on a slow `RECHECK_MS` cadence, skipped while the chip is
+ * dismissed, since each check is a process-table scan. It comes down after `MISSES_TO_CLEAR` answers in a row that lack
+ * its port: one miss can be a process the radar's candidate cap skipped. The
+ * answer asked for when a command ended is decisive on its own: the process
+ * that held the port has just gone, so one miss takes the chip down. Only
  * an answer counts; a check that failed is not reported here, so it changes
  * nothing. A server outside the terminal's process tree (a container, a tmux
  * server) is not this terminal's, and gets no chip.
@@ -28,8 +31,12 @@ export const MISSES_TO_CLEAR = 2;
 export interface DevServerPreview {
   /** Output named a loopback URL. Remembered as the preferred page; never shown alone. */
   hint(url: string): void;
-  /** A listening-ports answer for the session. Returns the URL the chip shows now. */
-  answer(ports: readonly number[]): string | null;
+  /**
+   * A listening-ports answer for the session. Returns the URL the chip shows
+   * now. `commandEnded`: asked because a command just finished, so a missing
+   * port clears the chip at once.
+   */
+  answer(ports: readonly number[], options?: { commandEnded?: boolean }): string | null;
   /** The URL the chip shows, or null for no chip. */
   readonly url: string | null;
   /** Back to a session that has shown nothing (the stream restarted or the session ended). */
@@ -67,7 +74,7 @@ export function createDevServerPreview(): DevServerPreview {
       const port = urlPort(url);
       if (port !== null) hinted = { url, port };
     },
-    answer(ports) {
+    answer(ports, options = {}) {
       const open = ports.filter(validPort);
       if (shown) {
         if (open.includes(shown.port)) {
@@ -75,7 +82,7 @@ export function createDevServerPreview(): DevServerPreview {
           return shown.url;
         }
         misses += 1;
-        if (misses < MISSES_TO_CLEAR) return shown.url;
+        if (misses < MISSES_TO_CLEAR && !options.commandEnded) return shown.url;
         shown = null;
         misses = 0;
       }

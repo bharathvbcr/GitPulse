@@ -39,6 +39,18 @@ describe("the Preview chip", () => {
     expect(preview.url).toBeNull();
   });
 
+  it("comes down on one miss asked for when a command ended", () => {
+    const preview = createDevServerPreview();
+    preview.answer([5173]);
+    expect(preview.answer([], { commandEnded: true })).toBeNull();
+  });
+
+  it("keeps the chip when the command that ended was not the server", () => {
+    const preview = createDevServerPreview();
+    preview.answer([5173]);
+    expect(preview.answer([5173], { commandEnded: true })).toBe("http://localhost:5173");
+  });
+
   it("forgives a single miss when the port answers again", () => {
     const preview = createDevServerPreview();
     preview.answer([5173]);

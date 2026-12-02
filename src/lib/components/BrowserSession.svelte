@@ -121,6 +121,7 @@
       .catch((cause: unknown) => {
         if (!disposed) {
           loading = false;
+          unreachable = false;
           error = describeError(cause, "browser");
         }
       });
@@ -286,6 +287,7 @@
         break;
       case "refused":
         loading = false;
+        unreachable = false;
         error = `Blocked ${event.url.slice(0, 200)}: browser sessions open local development servers only.`;
         break;
       case "unreachable":
@@ -295,6 +297,7 @@
         break;
       case "terminated":
         loading = false;
+        unreachable = false;
         terminated = true;
         error = "The browser page process stopped unexpectedly. Reload to restart it.";
         sentVisible = false;
@@ -623,9 +626,9 @@
       <AlertCircle size={12} class="shrink-0 mt-0.5" />
       <span class="flex-1" style="overflow-wrap:anywhere">{error}</span>
       {#if unreachable}
-        <button type="button" class="text-xs underline hover:text-white" data-testid="browser-session-retry" onclick={() => step("reload")}>Retry</button>
+        <button type="button" class="text-xs underline hover:text-white" data-testid="browser-session-retry" onclick={() => step("reload")}>Try again</button>
       {/if}
-      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => (error = null)}>✕</button>
+      <button type="button" class="text-xs hover:text-white" aria-label="Dismiss" onclick={() => { error = null; unreachable = false; }}>✕</button>
     </div>
   {/if}
   <div bind:this={host} class="relative flex-1 min-h-0" data-browser-host>

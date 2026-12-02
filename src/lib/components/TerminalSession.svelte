@@ -1079,7 +1079,7 @@
         portGate.mark(mark.kind, Date.now());
         if (mark.kind === "command_finished") {
           // A server stopped with Ctrl-C ends its command: ask now, not at the next tick.
-          recheckDevServer();
+          if (devServerUrl) askDevServerRadar({ commandEnded: true });
           lastExitCode = mark.exitCode;
           hasCompletedBlock = commandBlocks.lastCompletedBlock() !== null;
           const detail = commandBlocks.lastFinishedDetail();
@@ -1771,8 +1771,12 @@
                   { browserSessions: $hostPlatform.browser_sessions, onscreen, devServerUrl },
                   outputTextDecoder,
                 );
-            // Only a hint: the chip waits for the radar to find the port listening.
-            if (readyUrl) devServer.hint(readyUrl);
+            // Only a hint: the chip waits for the radar to find the port listening,
+            // asked at once rather than at the radar's next backed-off tick.
+            if (readyUrl) {
+              devServer.hint(readyUrl);
+              askDevServerRadar();
+            }
             // What a taken-over session printed before this view arrived is history.
             if (!replay) {
               sessionActivity.output(sessionId);
@@ -3021,31 +3025,32 @@
     });
   });
 
-  let devServerRecheckInFlight = false;
+  let devServerAskInFlight = false;
   /**
-   * Asks the radar again whether the chip's server still listens, so a chip
-   * for a server that stopped comes down (`devServerPreview`). A failed ask
+   * Asks the radar now which ports the session listens on: for a hint just
+   * printed, or whether the chip's server still listens, so a chip for a
+   * server that stopped comes down (`devServerPreview`). A failed ask
    * changes nothing: only an answer can take the chip down.
    */
-  function recheckDevServer() {
+  function askDevServerRadar(options: { commandEnded?: boolean } = {}) {
     const sessionId = nativeSessionId;
-    if (!devServerUrl || !sessionId || devServerRecheckInFlight || disposed) return;
-    devServerRecheckInFlight = true;
+    if (!sessionId || devServerAskInFlight || disposed || exited || !$hostPlatform.browser_sessions) return;
+    devServerAskInFlight = true;
     void invoke<number[]>("cmd_terminal_listening_ports", { sessionId })
       .then((ports) => {
-        if (disposed || nativeSessionId !== sessionId || !devServerUrl || !Array.isArray(ports)) return;
-        devServerUrl = devServer.answer(ports);
+        if (disposed || exited || nativeSessionId !== sessionId || !Array.isArray(ports)) return;
+        devServerUrl = devServer.answer(ports, options);
       })
       .catch(() => {})
       .finally(() => {
-        devServerRecheckInFlight = false;
+        devServerAskInFlight = false;
       });
   }
 
   /** While the chip is up, undismissed and on screen, its server is checked on a slow cadence of its own. */
   $effect(() => {
     if (!devServerUrl || devServerUrl === dismissedDevServerUrl || !onscreen || !nativeSessionId || !$hostPlatform.browser_sessions) return;
-    return untrack(() => createAdaptiveTimer(recheckDevServer, DEV_SERVER_RECHECK_MS));
+    return untrack(() => createAdaptiveTimer(() => askDevServerRadar(), DEV_SERVER_RECHECK_MS));
   });
 
   /**
