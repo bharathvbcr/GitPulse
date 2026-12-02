@@ -1124,7 +1124,11 @@ impl ScanFile {
         calls.retain(|call| wanted(&call.callee_name));
         calls.shrink_to_fit();
         let mut references = ext.references;
-        references.retain(|reference| wanted(&reference.name));
+        // A receiver-typing slot repeats a field's type; the field's own
+        // reference is the use, and counting the slot would count it twice.
+        references.retain(|reference| {
+            wanted(&reference.name) && !devmap_extract::model::is_receiver_slot(reference)
+        });
         references.shrink_to_fit();
         Self {
             file_path: ext.file_path,

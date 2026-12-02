@@ -7,7 +7,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-evidence",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -33,7 +33,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-glob",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -57,7 +57,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-proc",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -82,7 +82,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-redact",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -104,7 +104,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -140,7 +140,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-regress-store",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -167,7 +167,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/dc-store",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -230,7 +230,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-analyze",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -250,15 +250,15 @@
       ],
       "files": {
         "Cargo.toml": "4c7cf4e338cc643ad96fca19328e404eee92a45863340143d8f730ee19af3790",
-        "src/clones.rs": "0e57179bd70dc8e40aadc4e9e8b0914202101b2e047381dd54478522a39956f4",
+        "src/clones.rs": "0d10dffbc731ad6f12dbe6e3c53d958d82699e658978c0cff3ed4993c5197cc5",
         "src/clustering.rs": "a154f73f80f7b95838207aeaf4f3a903a473bb90cf2330ce0013e53a79b13b6c",
         "src/dead_clusters/handed_on_sets_tests.rs": "8d24252b9b05bb0ddcfa169cb8fa4cc0082d666ebae6c03fe86deeed13585e8e",
         "src/dead_clusters.rs": "08cec0d268c5ff3851567b865aea2a1354902ff59275c14127fa76bb8c672607",
         "src/dead_tier.rs": "278dfcee270b4e426b8d41c992bf97efae885b3133243d90cbfccaec4389b01c",
         "src/graph_intel.rs": "1f5a9035b0d30201d8ea8cc9463e3f142b565b092db56f9204af0774f93e2612",
-        "src/lib.rs": "c1636618e8f0e7c6305c28cc4f287cba7145a1e537f1e692a7ac729cc1cf04f8",
+        "src/lib.rs": "d0f3029936e6f4c2d238cf3e232abfdbf6cb711b1c5ec7133eb4a662896780fa",
         "src/liveness.rs": "634aa845469ee764bb93e2be50ecd4c37700680c79c9e0f3be49df72c367c6ae",
-        "src/model.rs": "7dc74d26b1237ab3d244fa73bf3c6a79a5a298e7c597bda7c22be679e5f3231c",
+        "src/model.rs": "edf244ed86033a00506518da638616f4ea992dacf86053c03ad6deed4506c2ad",
         "src/pdg.rs": "9342ca003249216c754d6591df73a7ce8083ace99f0f072b554f1e48c557b45d",
         "src/pdgsrc.rs": "0c71d5d7619e287680f367665f1eaea2fc732dc097d82a2ac87f1c8731eca964",
         "src/record_identity.rs": "e9a7ee1ed15ae79a65496a3c768d5318b8a4c1c44d14bcfba04a3dd4ec69eab7",
@@ -273,7 +273,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-extract",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -331,11 +331,11 @@
         "build.rs": "b0714b359f5862b7cbe8b852a04b2402f85b65f1917f950d136fcca14ed0d5de",
         "src/agent_text.rs": "ee2b869ed4a768b3adda6816111e0fd1319a40afc1b8d986ca9e469b9d0ca901",
         "src/androidmanifest.rs": "cadc69ef58a9a5842929b72020c51141fd46f86f04e8f56f9a2c77d5b00e311d",
-        "src/cache.rs": "ce9df11a86a6d7a9bd62de55994923eccf14a240dc93720ddd5088b80535ae47",
+        "src/cache.rs": "cbdfb005a907feee8af1ce780a8dcc3ce94f4a679d32562fe2c31224f1171d8e",
         "src/clonesig.rs": "fe6c8f9cdb25e8e481038568dc4b4a724ab6ca89dcb241e968b0ec6e6866a168",
         "src/cmacro.rs": "79e056c86016bbd1ac32142bd28b8dccb878688fc29953e5e59a2e7b2de05272",
-        "src/deref.rs": "c327f141d4d80e165033f20a55f183a832780d676364818cdf05754a52513ad2",
-        "src/embedded.rs": "3dd943b8a5e627547be6b84ace321d12ca50cebcbbd36b8d596c845d2a17714e",
+        "src/deref.rs": "fc5297b11adfbbfcff8a184338467939eed2234fda0054c48407ddb0eb07fd73",
+        "src/embedded.rs": "c131bbb10338aa8ac27a643f088f1a6c03c6f1e9848b5422fc43cfba0a72d34a",
         "src/entry_names.rs": "fbe34922205bcd363cf7907c26fc4a3edfd4f802d46fddbedd8af7ce7d9eef11",
         "src/fallback.rs": "bb58ced07b5a739dd7db25407498a6fb5a5667e227debfc71dd519aa3b4b8468",
         "src/frameworks.rs": "7b2730cd12905dd373039084357391ae4dc9bd97a705f4a1175ab2b1427e56e0",
@@ -379,7 +379,7 @@
         "src/langdecl/ruby.rs": "3e0290db9359ef1c5ef5407e20a8a41b8b49ed6e8a49f0164d3883fbf7da6ad2",
         "src/langdecl/solidity.rs": "696df03a24f1856fdb1dbfbcbc8cb697b5ff999b19caa72e3b270eacf91ab98d",
         "src/langdecl/swift.rs": "dd0105fe7d8fa4c8821f35ddf83f9554f18773427f29c486b33f73efe69248f6",
-        "src/langfields.rs": "811bdb17d2b1fab0336bbf7a7f516405af2980d13478fce027966c30827258bf",
+        "src/langfields.rs": "84e07364c8dafd8fbce27233c7ce01d80029e4f32ae8bb419f1903931fe6b43e",
         "src/langimports/cfamily.rs": "6fa9ca24a0b800f1d6dd39b44fcb5b2ef410fdd5bde28e9677934f0f00c87a87",
         "src/langimports/cfml.rs": "5a041aec5abb944a17d4f2d4830061f752e74ec01109c4f40dd355567042accd",
         "src/langimports/csharp.rs": "8b20d3192e8332acbdc6eb4d2fcaa7893b6cd02f39de3ca64e1a8d06b857c674",
@@ -405,7 +405,7 @@
         "src/lib.rs": "875a8ffe5398cdf6492468a9b62838c587211b58f31098d007bcb17a17ee3dcd",
         "src/literals.rs": "0819af8a5190d2643c32673b0dd11d203ffb75c13ab017f1d553a4b659e3c309",
         "src/markup.rs": "523018ecf091b703c6fa30f488d742c05957b641ab35919c97036c6a38e074a2",
-        "src/model.rs": "a86ef2b312a658ddbfc4cf42e1aa36cac559011b393103016b352286c6ba6744",
+        "src/model.rs": "c8302d96393b76d7aedff388dd36e52398f4c00cb389e35b0e356ad1d1c72d0b",
         "src/notebook.rs": "9f57b4cb2966ef23d99012760912e97887dbba902cff6e335138b15dbc691bf3",
         "src/parent_index.rs": "ea5d28f7310ddee2b2424146939e9ee33ab5abe838f1056c70552897b53c8b47",
         "src/parse_repair.rs": "1c79d4fe8c623908f99d3ffeadb0838593830e25cafc2c3ff977936fd321276b",
@@ -416,7 +416,7 @@
         "src/pyload.rs": "115c883e7924cb0f89dcdca04f079fd654d683cc4e42cf39ae392090b4b91d9e",
         "src/pyproject.rs": "c59b1c79dc80ca7be98da1ebb50b3670f5d9c9ec66e5f0c12d6369fb3c9ab573",
         "src/returns.rs": "4dd3406ef1feb1715589e421f740674bac6f7248dc224b8eb10aa41e0ad62553",
-        "src/rustlocal.rs": "40430e7e320f7854791cea1be5610a68c6a338ef6e31b1c0bbbe41573aab64a3",
+        "src/rustlocal.rs": "3a183e62c77836504eadfb27024210a35ab5f6a985d645e242216db87bd5c408",
         "src/rustsig.rs": "7a01fe8c360e5fc9da8d4e723652d960c721f0025e8d7c1b72b5f11499f73c8e",
         "src/safe_fs.rs": "af11450750792e78c3145821821a6ff06ee0db2fba02109ee41640b0589f8541",
         "src/secret.rs": "c43e8af018ecdb8d30e9d9512083fe2ff276ee2a9e59d3836340ad7c82e102f2",
@@ -432,12 +432,12 @@
         "src/treesitter/entry.rs": "d15f85c9f572d701b0cf056ec069ea1d42aa1e738c817204e58377d8f3ff7eff",
         "src/treesitter/extract_node.rs": "132ffe4e3cc835f8275ac3f3201b543e24c0f5a6f051972785e00ce8d984feca",
         "src/treesitter/java_facts.rs": "e2324e98e113643085ccf94e7a251528f43036cc979fefa9d1c1fb8919bc46aa",
-        "src/treesitter/lang_helpers.rs": "4da0dbecf4f756ed53590cae714ebb82b0e3e00c47b6800bafc54c6b175697ea",
+        "src/treesitter/lang_helpers.rs": "59f9ed3699dbfb459be405e973552efd1e6f8949d07c4ab5b24c1a46f04e0fe9",
         "src/treesitter/parent_work_regression.rs": "be792fb521cd90538097a115cb1a929af30a0de1b792dddb636c580cf27aff29",
         "src/treesitter/probe_deadlines_and_nesting_caps.rs": "dac899e328f7fe3570c2a130409d38180a98342be7035ad1df58d07b04cb8b11",
         "src/treesitter/references.rs": "15a8063fe12cf68f756ee1db38df408f65fac0b77f69583bb93d4dee02347465",
-        "src/treesitter/rust_use.rs": "2554eeb52af960c0fb3a31660662f92b08c18a0f7269db30b29e9f5485a3e338",
-        "src/treesitter/scope_locals.rs": "3f0756ccfdc79d16e2a6cfae183f261894d8cd1c773b1bc25eb10db1f6c1652e",
+        "src/treesitter/rust_use.rs": "58621e56caf758354cdcc4383d6ca530d7a71405146119aeb1f3ee32e090e621",
+        "src/treesitter/scope_locals.rs": "444f81786973796e998e219d180f9efd35df9bde34377eccf3b71e97d0669668",
         "src/treesitter/tests.rs": "4b7b1120ea45c83539b5fb899528b1925ea741bae58930f7f62cb7e106059e99",
         "src/treesitter/walk.rs": "dcc9970606a1262b78afe9d8e752d50fa0d1d286d4102c1d7553da2ae59eacfe",
         "src/treesitter.rs": "d8b8f7bba451abe486af10c305463ca3273d835fc2d7c78abca5eedf07c58e5c",
@@ -452,7 +452,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-query",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -522,13 +522,13 @@
         "src/doc_drift_tests.rs": "63d6c26cdb4cfc3a0f4507e65cacaddc94ce0384f7934fb47715c03e70a2b927",
         "src/engine/budget.rs": "7177421ec99c5a36bbb02d05e1621e99f335bff74a62799944793e521774b6df",
         "src/engine/dependencies.rs": "66324aca5fa9ced7094a69538cc12507a55502194c7b911232e9550920337560",
-        "src/engine/gaps.rs": "e0eb179e79bbd7084da4a7941e1005ef0270fbe1f858506d4d95eb4672e752d4",
+        "src/engine/gaps.rs": "22b98dba72306586014dfc5a0cbc39a069ed51a2a710797770d8b9153c9c5b00",
         "src/engine/hits.rs": "28d57bcbe5c277ac36422cff0b0505012f9c5c62cc14093a2f5c2df22c51412b",
         "src/engine/in_memory.rs": "7058a9d926d4451259ae01af2ed665ed01a7f0fd6f0f2daa5f940bfe9ceffc83",
         "src/engine/tests/attribution_disclosure_tests.rs": "47a0d4b3cf210be6674fe3a6762d5d0cbfd3b0cc9d5ee4c5eef87d9919657296",
         "src/engine/tests/charged_scope_pairing.rs": "99634662e6e5d678e9df37b10cc6dad960935d6a8cb3ce15db88e7ad61bf4775",
         "src/engine/tests/composition_cancellation_tests.rs": "b4b30fe9b843f24a87732bce7fd0a5c30ac6c951b452567aeb11c28242f13284",
-        "src/engine/tests/corpus_read_cancellation_tests.rs": "756f97160da1d76af1acaf39b0ca06bda005bff62f05aa1163fc98f898e334c2",
+        "src/engine/tests/corpus_read_cancellation_tests.rs": "0c1d351e250323781ebc14c96ad8bb60a932a908f4afbf9a5d1f3ddedfd02b12",
         "src/engine/tests/indexed_start_equivalence_tests.rs": "7f6502018604044b72fe6a2daef4bcf0fb5406492891623907ced4cf520c9958",
         "src/engine/tests/pruned_generation_namesake.rs": "1a7c1aa0943e4d7f8cb05f27043b5516d628e63d3ba70fd8415b7f00f773be8a",
         "src/engine/tests/pruned_keyword_page.rs": "1bb0eaec5f0ec1472bbdbbcb592b3683a18412b95119e9f30cb63f536d17567e",
@@ -542,18 +542,18 @@
         "src/engine/traversal.rs": "2c4b442bc9a933e345eeddafa8127116d2c3a54b9b8804c7e26d59c2ef52b07a",
         "src/engine/verdict.rs": "77e0308ec6766fef28bd60a88da1dfda96b5b2cb6ba736a7122f470f6483ba71",
         "src/engine/workspace.rs": "45fb2d4d0e72ebe9ef74b474c891c45e8ad271e9ede97bfcf13f1270f1452225",
-        "src/engine.rs": "e948d97b9a1c883c706ee1658c88f22e493f161829d5df3c9b7e44a874ef71f1",
+        "src/engine.rs": "da287fce473f3e5fcbb080c6c63c450caf9e135cb4f83d12d2b4a776f93ef6d3",
         "src/escape.rs": "d87b290b8613736bf735d4424495b33dfbbda99e1d944abb5507ef63a9b8b27e",
         "src/evidence.rs": "a8ae0839b75522f44169c7b64cc0ca3d176f0ad19059d2b51fff4b2296173687",
         "src/export.rs": "7fd87c98fd1ca3e851f637cf9118b3f8bc1163f4e342525c22f5348b86ad543f",
-        "src/federate.rs": "8800a58f4c3387ebdc0a321aa525e26382203aa994621fddfc4a3af737d135b5",
+        "src/federate.rs": "632670235984f59e3a89af37f1263f0ae35a9e0427769712a0a8d3a49b792b1a",
         "src/freshness.rs": "a1f3b67395cc4c64fc249487b40141658248ee1159387d37205a893b3f77291c",
         "src/guides.rs": "6829e8ca7befb4f231025c8e443594a2a0b1c35e423add21367bf19e81644b38",
         "src/host.rs": "9341d12d28352ff73fbe4e7dc8a2004bf664471b115e67feca14473e5ef3b7ae",
         "src/hygiene.rs": "164436b2d765e78c22412e8beb341e5fa184d12927c7dfa834e1168bc300f228",
         "src/inventory.rs": "f735277533a2af19582743da1d7e34d04bd4a756b8af39a7af19c16506d50df9",
         "src/lean_tcb.rs": "7520082878e0753511e69d0fdb5f30f2618d81ed55df3c1a3c0db5c64df7974d",
-        "src/lib.rs": "e1ea8932f132e4fec62bae506abc47b7b20d1c151cc0134bd2b1ee1401d4d399",
+        "src/lib.rs": "9ee43788f4998a0b82a405a9bdec28380a6fdd3075978316746821083cc00a5f",
         "src/linguist.rs": "f3ffadccd2eafa9f1613d7b71303ec573c8d8439b1003fb37c8f16118f3d3652",
         "src/manifest.rs": "580d36670c6a32a237afe9d79abc7cf3e0fb0f01d8c87c30e5dfeb9884684115",
         "src/map_preview.rs": "1b0c620a200928c602faad08f6a87c4604364f2f2de2582876dda8fd134f3a9a",
@@ -565,7 +565,7 @@
         "src/scope.rs": "31c2adc5f606e180d8707e868ef7ea4e4d1412d856cd96a11adb9a597e6826cf",
         "src/semantic.rs": "96a6cb9cc84f6e40fb810c5763b47d272da7ddf1418f23a5e8df066b0d543078",
         "src/snapshots.rs": "cc1397aa76a79ed99f70f228454c4cadc64c5ecbd343ec81d7d559e1bb3a2836",
-        "src/stacked.rs": "fc1d6ba4d4dc9d70c4340f7cb5a3d0fca452da2f8488aab40b9c9130f0014901",
+        "src/stacked.rs": "c89ee5ee1d6b4fee8a3fb5d3560655e483278e5ab02929f7f172b6866872d83a",
         "src/stat_memo.rs": "c9906d2f189c95ee291ddd6e6168cfd27df4ae9d0e10907803fd681b1636891e",
         "src/tests/inventory_reader.rs": "47467493c0bf1dfa4be29417942557e6dd63dd0541d225001853d5d96aa3789f",
         "src/viz.rs": "18fa04635ad46f092887e01da0b2b7e2dbd9cc25672f8bf647ca0c9f45a62de1",
@@ -579,7 +579,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-resolve",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -624,10 +624,10 @@
         "src/resolver/names.rs": "169ec43f1c094286e05f80f074cb2d0858f4db5fb5513f483c436478e1d6a111",
         "src/resolver/parallel_sort_tests.rs": "3f41faac160877acfee8732e0f9c3adb0a440bfb25d34cc0c7f24a6d9ae4df86",
         "src/resolver/pytypes.rs": "e6c4a34488df2029c76c71374a085a8d352122c27b4c45c4d78d9835c3b27972",
-        "src/resolver/receiver_types.rs": "082bc5d6a9cf9ec6e2702844b8d937e49c190d5959695146273db129b56e5145",
+        "src/resolver/receiver_types.rs": "e9bcc1e9c65d7cc573e8e6011a3c77cf2760797b054b06d74cb40edb97af6eca",
         "src/resolver/reference_resolution_tests.rs": "3f1df10460a6486859cb92cbd51cd188914c89a52eeb112eadb66d28867f70aa",
         "src/resolver/references.rs": "987c66d5206b992aa368965fb64a8f83dbff6d3749e99a11affebf9c18ff8cb3",
-        "src/resolver/resolve_all.rs": "34dbfcd0de06207552638f9487609c1124ea65a69afe87d8ac96cc9aee1eaca4",
+        "src/resolver/resolve_all.rs": "762c50534833025bf1b52f6bdbcfe4a3e068476e7ce95d3e80fc1ccfe826cf41",
         "src/resolver/rust_modules.rs": "53e6526342825cbded485a18e448a44fb16abcc497b68d281603ddc968f6619f",
         "src/resolver/rust_site_scope.rs": "1e57c53d288a46048e993eb82c0a337934c859e5e1e0400c7162af8f48aee808",
         "src/resolver/scope.rs": "2a66a30d1e5bba6e8f6cde95f538775757a68bf077d07a910722e0b6190c2dd9",
@@ -644,7 +644,7 @@
         "repo": "devcouncil",
         "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
         "path": "rust/devmap-store",
-        "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+        "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
       },
       "omitted": [
         "tests/",
@@ -673,7 +673,7 @@
         "src/csr/handle.rs": "df58b4680b35126006ba4923e3e7965b25a7836240a6fca22911fe483b8c288c",
         "src/csr/mod.rs": "ea163cdba30105060c768b1f36abaacdb6e9fe8dd7992ab2ceb3d9840e07a3d1",
         "src/csr/sqlite_v30.rs": "cdbff7cc19fdab9c20df0d4e5d1922e07d9f7c3a0f12fb4dc3888968a23e69a2",
-        "src/db/generation.rs": "cb19b9cf6764bdd1fea9a296db672e6612c6a3bd232a96457a3c4d940cfd0ecb",
+        "src/db/generation.rs": "fb3dd6b82fbf6ee2a6806cf9ee4afbcd5cb90dcf53ff492ebffc6c3605899c51",
         "src/db/integrity.rs": "d67907fcfd6eb3dd180e8beb9fa6bd7a50df1fb287580b4333e642b7a2a73d31",
         "src/db/maintenance.rs": "dcafd7ea494dc975e8650f99123cb66c63a87462e32bf2ea164f3dc27f9ff114",
         "src/db/migrate.rs": "34e3581918be9e5ec75cfd3b19cf699d24e8b9a59d97836c26d0fa89fa3c8e42",
@@ -819,7 +819,7 @@
       "repo": "devcouncil",
       "root_env": "GITPULSE_DEVCOUNCIL_ROOT",
       "path": "backend/contracts",
-      "commit": "48b114ee9f7c15e853c249431e756a47df67b1f4"
+      "commit": "a5eb0997d89114fd7952af077a1d313016fe0070"
     },
     "files": {
       "CHECKSUMS": "a23b5600ff67042e4708180ea985c178c6bbe6fa54dc08af0c371dee9cdaaf8b",

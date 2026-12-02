@@ -250,11 +250,25 @@ fn w6_BREAK_a_file_inside_a_nested_repository_another_worktree_modified_is_not_s
 fn w6_an_unreadable_or_vanished_worktree_is_a_notice_not_silence() {
     use std::os::unix::fs::PermissionsExt;
     let farm = farm_bound(false, false, 2);
-    // sibling-0 vanishes.
+    // sibling-0 vanishes while locked: git keeps a locked worktree on
+    // removable media from being pruned, so its files may be on a volume that
+    // is not mounted, and the answer is incomplete.
+    git_in(
+        Path::new(&farm.repo),
+        &["worktree", "lock", &sib(&farm, 0).to_string_lossy()],
+    );
     std::fs::remove_dir_all(sib(&farm, 0)).unwrap();
     let output = guard_here(&target(&farm, "README.md"));
-    not_silent("a worktree whose directory vanished", &output);
+    not_silent("a locked worktree whose directory vanished", &output);
     assert!(say(&output).contains("INCOMPLETE"), "{}", say(&output));
+    git_in(
+        Path::new(&farm.repo),
+        &["worktree", "unlock", &sib(&farm, 0).to_string_lossy()],
+    );
+    // Unlocked, the same registration is one `git worktree prune` would
+    // remove: it holds no file, and the answer is not incomplete for it.
+    let output = guard_here(&target(&farm, "README.md"));
+    assert!(!say(&output).contains("INCOMPLETE"), "{}", say(&output));
 
     // sibling-1 is unreadable.
     let dir = sib(&farm, 1);

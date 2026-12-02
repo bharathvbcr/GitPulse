@@ -741,6 +741,12 @@ mod mac {
         //     capability grants, with an id in the shape `tabs.ts` makes, and
         //     with the page events heard through the event plugin.
         let child = format!("http://127.0.0.1:{other_port}/child");
+        // A loopback port nothing listens on: bound, read and released.
+        let dead_port = TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .expect("bind a loopback port")
+            .port();
+        let dead = format!("http://127.0.0.1:{dead_port}/gone");
         let script = format!(
             r#"(async () => {{
   const inv = window.__TAURI_INTERNALS__.invoke;
@@ -763,6 +769,8 @@ mod mac {
   for (let waited = 0; waited < 10000 && !r.events.some(landed); waited += 50) {{
     await new Promise((done) => setTimeout(done, 50));
   }}
+  await step('deadOpen', 'cmd_browser_open', {{ id: 'tab-9', url: '{dead}', bounds: {{ x: 0, y: 0, width: 10, height: 10 }} }});
+  await step('deadClose', 'cmd_browser_close', {{ id: 'tab-9' }});
   await step('remote', 'cmd_browser_navigate', {{ id, url: 'https://example.com/' }});
   await step('go', 'cmd_browser_go', {{ id, to: 'reload' }});
   await step('badGo', 'cmd_browser_go', {{ id, to: 'home' }});
@@ -831,6 +839,20 @@ mod mac {
                     events.iter().any(|e| e["id"] == "tab-7" && e["kind"] == "loaded")
                         && events.iter().any(|e| e["id"] == "tab-7" && e["kind"] == "title" && e["title"] == "child"),
                     format!("ipc: the page's load and title reach the app's page as browser-pane events ({} heard)", events.len()),
+                );
+                check.that(
+                    ok("deadOpen")
+                        && events.iter().any(|e| {
+                            e["id"] == "tab-9" && e["kind"] == "unreachable" && e["url"] == dead.as_str()
+                        })
+                        && !events
+                            .iter()
+                            .any(|e| e["id"] == "tab-7" && e["kind"] == "unreachable"),
+                    format!(
+                        "ipc: opening a port nothing listens on says so as an unreachable event, and a page that answers never does (open {}, events {})",
+                        r["deadOpen"],
+                        serde_json::Value::Array(events.clone())
+                    ),
                 );
             }
             Err(e) => check.that(false, format!("ipc: {e}")),

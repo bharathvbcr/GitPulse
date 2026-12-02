@@ -165,7 +165,7 @@ fn a_cancelled_graph_core_read_stops_before_and_during_the_decode() {
 fn a_cancelled_clones_call_reads_no_candidates() {
     let (root, store) = fixture("clones");
     let engine = StoreQueryEngine::new(&store);
-    let report = engine.clones(8_000, None, 0).unwrap();
+    let report = engine.clones(8_000, None, 0, None).unwrap();
     assert!(
         report.groups.total > 0,
         "the fixture holds a duplicate body: {:?}",
@@ -177,7 +177,7 @@ fn a_cancelled_clones_call_reads_no_candidates() {
     assert_cancelled(
         StoreQueryEngine::new(&store)
             .with_cancel(cancel)
-            .clones(8_000, None, 0),
+            .clones(8_000, None, 0, None),
         "a cancelled clones call must stop before reading candidates",
     );
     std::fs::remove_dir_all(&root).ok();

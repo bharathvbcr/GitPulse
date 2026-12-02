@@ -1568,6 +1568,11 @@ pub fn collision_facts(
             risk.unscanned_worktrees
         ));
     }
+    // `missing_worktrees` does not make the answer partial: each is an unlocked
+    // registration whose directory does not exist, which `git worktree prune`
+    // would remove and which holds no file this edit could collide with. A
+    // locked one with no directory (perhaps on an unmounted volume) arrives as
+    // a failed worktree instead, and is counted above.
     if risk.truncated && risk.failed_worktrees == 0 && risk.unscanned_worktrees == 0 {
         partial.push("the overlap list was truncated".to_string());
     }
@@ -7231,6 +7236,7 @@ mod tests {
             scanned_worktrees: 2,
             unscanned_worktrees: 0,
             failed_worktrees: 0,
+            missing_worktrees: Vec::new(),
             truncated: false,
             items,
             shared_worktree_files: 0,
@@ -7892,6 +7898,7 @@ mod tests {
             scanned_worktrees: 1,
             unscanned_worktrees: 0,
             failed_worktrees: 5,
+            missing_worktrees: Vec::new(),
             truncated: true,
             items: Vec::new(),
             shared_worktree_files: 0,
@@ -7920,6 +7927,7 @@ mod tests {
         // A single failure has nothing to disambiguate, so it stays plain.
         let one = CollisionRisk {
             failed_worktrees: 1,
+            missing_worktrees: Vec::new(),
             ..risk
         };
         let facts = collision_facts(&one, Path::new("/repo"), "a.txt", &|_| String::new());
@@ -7958,6 +7966,7 @@ mod tests {
             scanned_worktrees: 0,
             unscanned_worktrees: 0,
             failed_worktrees: 1,
+            missing_worktrees: Vec::new(),
             truncated: false,
             items: Vec::new(),
             shared_worktree_files: 0,
@@ -11185,6 +11194,7 @@ done
             scanned_worktrees: 0,
             unscanned_worktrees: 0,
             failed_worktrees: 0,
+            missing_worktrees: Vec::new(),
             truncated: false,
             items: Vec::new(),
             shared_worktree_files: 0,
