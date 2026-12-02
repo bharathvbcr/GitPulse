@@ -739,6 +739,39 @@ fn a_checkout_that_stops_being_a_member_after_the_inert_test_is_refused() {
     );
 }
 
+/// The race moved the tree so far that the inert test fails on it as well.
+/// The checkout is refused as a non-member, and what the inert test said about
+/// the moved tree is not given as the reason, as if the repository's own Git
+/// setup were why it asks.
+#[test]
+fn a_checkout_that_stops_being_a_member_is_not_given_the_inert_tests_reason() {
+    let repo = repo();
+    let root = persistent_root().unwrap();
+    let read = identity(&text(repo.path())).unwrap();
+    let swap = || break_membership(repo.path());
+    let race = RaceAfterFirstRead::new(&swap);
+    let resolved = resolve_in_with(&root, None, &read, &|current| race.read(current)).unwrap();
+    assert!(
+        inert::assess_repository(
+            &read.common_dir.path,
+            &read.git_dir.path,
+            &read.checkout.path
+        )
+        .is_err(),
+        "the fixture must make the inert test fail on the moved tree"
+    );
+    assert_eq!(resolved.scope, TrustScope::None);
+    assert_eq!(
+        resolved.not_inert, None,
+        "membership, not the repository's setup, is why it is refused"
+    );
+    assert_eq!(
+        race.reads.get(),
+        2,
+        "read by covering, then after the inert test"
+    );
+}
+
 #[test]
 fn an_always_ask_overrides_a_trusted_folder_and_a_new_approval_ends_it() {
     let parent = tempfile::tempdir().unwrap();
