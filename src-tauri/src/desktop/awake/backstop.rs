@@ -28,7 +28,7 @@ use super::sleep_guard::{SleepGuardError, SleepGuarding};
 use super::store::{
     awake_dir, clear_state, load_state, quarantine_unreadable_session, save_state, StoreError,
 };
-use crate::desktop::launch_agent::{self, Registration};
+use crate::desktop::launch_agent::Registration;
 use crate::ipc_error::CommandError;
 use crate::sysload::{HostSample, Power, Reading, Sensor, Thermal};
 use std::path::{Path, PathBuf};
@@ -52,6 +52,7 @@ pub const EXIT_FAILED: i32 = 1;
 /// BSD `EX_TEMPFAIL`: recovery lock is held by a live session or in-flight command.
 pub const EXIT_LOCK_BUSY: i32 = 75;
 
+#[cfg(any(target_os = "macos", test))]
 const MAX_PLIST_BYTES: u64 = 16 * 1024;
 
 /// Status of the LaunchAgent backstop registration.
@@ -61,13 +62,13 @@ pub struct BackstopAgentStatus {
     pub current: bool,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn app_executable(path: &Path) -> Result<&str, CommandError> {
     let text = path.to_str().ok_or("Application path is not UTF-8")?;
     if !path.is_absolute()
         || text.len() > 4096
         || text.chars().any(char::is_control)
-        || launch_agent::is_translocated(path)
+        || crate::desktop::launch_agent::is_translocated(path)
         || !path.parent().is_some_and(|p| p.ends_with("Contents/MacOS"))
         || !path
             .parent()
@@ -253,7 +254,7 @@ pub fn status() -> BackstopAgentStatus {
         }
         let current = std::env::current_exe()
             .ok()
-            .and_then(|exe| launch_agent::inspect(&path, &exe).ok())
+            .and_then(|exe| crate::desktop::launch_agent::inspect(&path, &exe).ok())
             == Some(Registration::Current);
         BackstopAgentStatus {
             installed: true,
@@ -299,9 +300,9 @@ pub fn refresh_if_stale() -> Result<Registration, CommandError> {
         return Ok(Registration::Absent);
     }
     let current = std::env::current_exe().map_err(|e| e.to_string())?;
-    let found = launch_agent::inspect(&path, &current)?;
+    let found = crate::desktop::launch_agent::inspect(&path, &current)?;
     if let Registration::Stale { registered } = &found {
-        if launch_agent::is_translocated(&current) {
+        if crate::desktop::launch_agent::is_translocated(&current) {
             return Err(format!(
                 "the Keep Awake backstop LaunchAgent starts {registered:?}, but this copy runs from a translocated path; move Waylode to Applications and reopen it"
             )
@@ -729,7 +730,7 @@ pub fn run_backstop_transaction(
         ))
     };
 
-    let mut report = run_backstop_transaction_with(
+    let report = run_backstop_transaction_with(
         config_dir,
         battery_end_floor,
         force,
@@ -741,6 +742,9 @@ pub fn run_backstop_transaction(
         &app_nap_prefs,
         &signal_fn,
     );
+    // Only the macOS closed-lid follow-up below adds to the report.
+    #[cfg(target_os = "macos")]
+    let mut report = report;
     #[cfg(target_os = "macos")]
     if report.outcome == BackstopOutcome::Recovered
         && report.restored_sleep
@@ -802,19 +806,26 @@ fn current_boot_session_string() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // The fakes and the recovery tests that use them are Unix-only.
+    #[cfg(unix)]
     use crate::desktop::awake::app_nap::ExistingAppSleepPref;
+    #[cfg(unix)]
     use crate::desktop::awake::model::{AppNapOverride, AwakeRuntimeState, AwakeTier};
+    #[cfg(unix)]
     use crate::desktop::awake::sleep_guard::{PmsetCommand, PmsetLiveStatus};
     #[cfg(target_os = "macos")]
     use crate::procguard::LockedSpawn;
+    #[cfg(unix)]
     use std::sync::Mutex;
 
+    #[cfg(unix)]
     struct FakeSleepGuard {
         status: Mutex<PmsetLiveStatus>,
         cmds: Mutex<Vec<PmsetCommand>>,
         fail_restore: bool,
     }
 
+    #[cfg(unix)]
     impl FakeSleepGuard {
         fn new(sleep_disabled: bool, low_power_mode: bool) -> Self {
             Self {
@@ -828,6 +839,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl SleepGuarding for FakeSleepGuard {
         fn probe_status(&self) -> Result<PmsetLiveStatus, SleepGuardError> {
             Ok(*self.status.lock().unwrap())
@@ -856,10 +868,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     struct FakeAppNap {
         writes: Mutex<Vec<(String, Option<bool>)>>,
     }
 
+    #[cfg(unix)]
     impl FakeAppNap {
         fn new() -> Self {
             Self {
@@ -868,6 +882,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl AppNapPreferencing for FakeAppNap {
         fn is_supported(&self) -> bool {
             true
@@ -893,6 +908,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn healthy_sample() -> HostSample {
         HostSample {
             power: Reading::Value(Power::Battery),
@@ -904,6 +920,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn armed_session() -> AwakeSession {
         AwakeSession {
             session_id: "sess-1".into(),

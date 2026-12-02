@@ -285,6 +285,7 @@ pub fn is_builtin_protected(bundle_id: Option<&str>, name: &str, exec_name: Opti
     check_bin(name) || exec_name.is_some_and(check_bin)
 }
 
+#[cfg(unix)]
 fn matches_user_list(entry_list: &[String], candidate: &ProcessCandidate) -> bool {
     for raw in entry_list {
         let item = raw.trim();
