@@ -149,7 +149,7 @@ pub(crate) fn parse_codesign_stderr(stderr: &str, exited_zero: bool) -> SigningK
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 pub(crate) fn signing_detail_for(kind: SigningKind) -> String {
     match kind {
         SigningKind::DeveloperId => {
