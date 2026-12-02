@@ -1,0 +1,22 @@
+[package]
+name = "waylode-vt"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Terminal state core for Waylode: an alacritty_terminal engine behind a Handler wrapper that fixes soft-wrap, ED 2 and SGR 21 behaviour"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[lib]
+name = "waylode_vt"
+path = "src/lib.rs"
+
+[dependencies]
+# Owner-approved engine (Stage 2 design, section 8). vte is reached through
+# `alacritty_terminal::vte`, so there is no direct vte or unicode-width line.
+alacritty_terminal = { version = "0.26.0", default-features = false }
+
+[dev-dependencies]
+# Test-only oracle: the app's current screen mirror (src-tauri/Cargo.toml:130, same version),
+# so the extractor parity tests run against the real vt100 and not a model of it.
+vt100 = "0.18.1"
