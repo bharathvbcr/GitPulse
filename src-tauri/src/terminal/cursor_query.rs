@@ -18,7 +18,9 @@
 //! the queries it holds, this request or any other a view answers
 //! ([`without_queries`]): each was answered when it was printed.
 //!
-//! A closing session refuses its view's input, answers included, and conhost
+//! A closing (dead) session refuses its view's input, answers included: the
+//! write path checks the session's `dead` flag first (`engine_write_pty_bytes_with_origin`
+//! off Unix, `input::write` on Unix). And conhost
 //! cannot close while it waits for one: its wait holds the console lock that
 //! its own close takes (microsoft/terminal `VtIo::StartIfNeeded` and
 //! `VtIo::SendCloseEvent`), so a Close that lands after the request and before
@@ -75,7 +77,12 @@ const CLOSED: usize = 1 << (usize::BITS - 1);
 /// cannot tell an answer from a keystroke. A program waiting on an answer
 /// prints nothing until it has one (conhost waits holding the console lock, so
 /// it cannot even paint), so the requests a message ends with may still be
-/// waiting, and any output after them says they were answered.
+/// waiting, and any output after them says they were answered. Read from
+/// microsoft/terminal's `VtIo::StartIfNeeded`: 1.15 to 1.21, whose wait has no
+/// time limit, write the request alone and flush it before waiting; 1.22 and
+/// later write DA1 and mode sets after it in the same flush, but wait at most
+/// 3 s (1 s on main) with the lock suspended, so their request cannot hold a
+/// close and is rightly left to that timeout.
 ///
 /// Each request is answered once: by the view it was shown to, by the close
 /// (which takes what may still be waiting, [`close`]), or by the reader (a
@@ -625,16 +632,25 @@ mod tests {
         assert_eq!(wait.withdraw(&both), 1, "the one the close did not take");
     }
 
-    /// The reviewer's case: a key that encodes like a report (xterm's
-    /// Shift+F3 is `ESC [ 1 ; 2 R`) typed while a request waits does not stop
-    /// the close answering it. Nothing typed reaches the ledger at all: only
-    /// the program's output does.
+    /// What each conhost prints around its request, read from
+    /// microsoft/terminal's `VtIo::StartIfNeeded`. 1.15 to 1.21 write the
+    /// request alone (`VtEngine::RequestCursor`: `ESC [ 6 n`, then flush) and
+    /// then wait, holding the console lock, with no time limit: nothing can
+    /// follow it until it is answered, so the close answers it. 1.22 and later
+    /// write it with DA1 and two mode sets in one flush and wait at most 3 s
+    /// (1 s on main) with the lock suspended: those cannot hang a close, and
+    /// the bytes after the request rightly leave it to that timeout.
     #[test]
-    fn a_key_that_looks_like_a_report_does_not_cancel_the_close_answer() {
+    fn each_conhosts_request_is_answered_at_the_close_only_where_it_can_hang() {
+        let waits_for_good = REQUEST;
         let wait = ConsoleWait::default();
-        assert!(wait.expect(REQUEST));
-        // Typed input (Shift+F3, Ctrl+F3) has no way in: the ledger reads output.
+        assert!(wait.expect(waits_for_good));
         assert_eq!(wait.close(), 1);
+
+        let waits_three_seconds = [REQUEST, b"\x1b[c\x1b[?1004h\x1b[?9001h"].concat();
+        let wait = ConsoleWait::default();
+        assert!(wait.expect(&waits_three_seconds));
+        assert_eq!(wait.close(), 0);
     }
 
     /// Every way of splitting the output into reads, every pattern of a view
@@ -680,7 +696,10 @@ mod tests {
                                         let expected =
                                             if request.refused && !request.waiting_at_close {
                                                 0
-                                            } else if request.view == 1 && request.close == 1 {
+                                            } else if request.view == 1
+                                                && request.close == 1
+                                                && request.waiting_at_close
+                                            {
                                                 2
                                             } else {
                                                 1
