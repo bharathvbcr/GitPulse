@@ -430,6 +430,39 @@ pub(super) fn next_poll_backoff(current: Duration) -> Duration {
     current.saturating_mul(2).min(POLL_BACKOFF_MAX)
 }
 
+/// Waits up to `limit` for `child` to exit, returning as soon as it has.
+///
+/// The poll loop's Windows wait. Unix waits on the child's pipes, which close
+/// when it exits; Windows drains them on threads, and a plain sleep there
+/// slept out its whole backoff step after the child had gone. With the ramp
+/// doubling each step, a command that exits just after one poll was seen a
+/// whole step later: up to the command's own run time again (CI run
+/// 46911717935: a 7.2 ms spawn and reap took 15.3 ms through the runner). The
+/// process handle is signalled at exit, so waiting on it costs nothing for a
+/// running child and nothing after the exit. It never reaps: the caller's
+/// `try_wait` still reads the status, through its registration.
+#[cfg(windows)]
+pub(super) fn wait_for_exit_within(child: &std::process::Child, limit: Duration) {
+    use std::os::windows::io::AsRawHandle;
+    unsafe extern "system" {
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, millis: u32) -> u32;
+    }
+    /// `WaitForSingleObject`'s failure answer.
+    const WAIT_FAILED: u32 = u32::MAX;
+    // Whole milliseconds, rounded up: a sub-millisecond step must still wait,
+    // not spin; a step at or past `INFINITE` is clamped below it.
+    let millis = u32::try_from(limit.as_micros().div_ceil(1000))
+        .unwrap_or(u32::MAX - 1)
+        .min(u32::MAX - 1);
+    // SAFETY: `child` owns its process handle for the duration of the call,
+    // and waiting on a process handle neither closes nor consumes it.
+    let waited = unsafe { WaitForSingleObject(child.as_raw_handle().cast(), millis) };
+    if waited == WAIT_FAILED {
+        // Not a reason to spin: wait the step out as before.
+        thread::sleep(limit);
+    }
+}
+
 /// True when `err` says a command ended because its own timeout elapsed,
 /// whether it ran out of time while running or while waiting for a process
 /// slot. A load deferral never carries the marker, so it is not one.
@@ -1652,7 +1685,16 @@ fn run_admitted_inner(
                     guard.stop_and_reap(&mut child, Duration::ZERO).ok();
                     break Halt::Failed(format!("Failed to poll {label} output: {error}"));
                 }
-                #[cfg(not(unix))]
+                // Off Unix there are no pipes to wait on here (threads drain
+                // them), so the wait is on the child itself: it ends the
+                // moment the child exits, where a sleep finished its step
+                // first and added up to the whole step to a short command.
+                #[cfg(windows)]
+                wait_for_exit_within(
+                    &child,
+                    backoff.min(deadline.saturating_duration_since(Instant::now())),
+                );
+                #[cfg(not(any(unix, windows)))]
                 thread::sleep(backoff);
                 backoff = next_poll_backoff(backoff);
             }

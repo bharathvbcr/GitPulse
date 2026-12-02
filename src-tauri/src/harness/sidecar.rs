@@ -4804,12 +4804,49 @@ done
         let built = serve_command("manvi", dir.path(), Some(&selection), Some(&key));
         #[cfg(unix)]
         {
-            let command = built.expect("Unix carries the key on a descriptor");
+            use std::os::unix::fs::PermissionsExt;
+            drop(built.expect("Unix carries the key on a descriptor"));
+            // A stand-in Manvi that prints what it finds on the descriptor
+            // the command names, so the test sees the key arrive there.
+            let stand_in = dir.path().join("manvi-stand-in");
+            std::fs::write(&stand_in, "#!/bin/sh\ncat <&\"$MANVI_CREDENTIAL_FD\"\n").unwrap();
+            std::fs::set_permissions(&stand_in, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let command = serve_command(
+                stand_in.to_str().unwrap(),
+                dir.path(),
+                Some(&selection),
+                Some(&key),
+            )
+            .expect("Unix carries the key on a descriptor");
             let fd = command
                 .get_envs()
                 .find(|(name, _)| *name == std::ffi::OsStr::new(CREDENTIAL_FD_ENV))
                 .and_then(|(_, value)| value.map(|v| v.to_string_lossy().into_owned()));
             assert_eq!(fd.as_deref(), Some("3"));
+            for (name, value) in command.get_envs() {
+                let value = value
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                assert!(
+                    !value.contains("sk-ant-api03-fixture"),
+                    "the key is in the environment under {name:?}"
+                );
+            }
+            let ran = crate::engine::process::run_bounded_capped(
+                command,
+                "manvi stand-in",
+                Duration::from_secs(20),
+                None,
+                64 * 1024,
+            )
+            .expect("the stand-in runs");
+            let carried: Value = serde_json::from_slice(&ran.stdout).unwrap_or_else(|e| {
+                panic!(
+                    "descriptor 3 held no JSON ({e}): {:?}",
+                    String::from_utf8_lossy(&ran.stdout)
+                )
+            });
+            assert_eq!(carried[CLAUDE_KEY_ENV], "sk-ant-api03-fixture");
         }
         #[cfg(not(unix))]
         {
