@@ -340,13 +340,17 @@ pub(super) fn without_queries(bytes: &[u8]) -> Cow<'_, [u8]> {
         let slots: Vec<usize> = (0..span.len())
             .filter(|&at| at < 2 || !(csi && (span[at] < 0x20 || span[at] == 0x7f)))
             .collect();
-        let (last, middle) = (slots[slots.len() - 1], &slots[2..slots.len() - 1]);
-        span[slots[0]] = 0x1b;
-        span[slots[1]] = b'[';
+        // A query spans at least its two-byte introducer and a final byte
+        // that is not a C0 control, so it always has these three slots.
+        let [first, second, middle @ .., last] = slots.as_slice() else {
+            continue;
+        };
+        span[*first] = 0x1b;
+        span[*second] = b'[';
         for &at in middle {
             span[at] = b'0';
         }
-        span[last] = b'n';
+        span[*last] = b'n';
     }
     Cow::Owned(out)
 }

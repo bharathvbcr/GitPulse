@@ -9573,6 +9573,25 @@ pub(crate) mod tests {
 
     #[test]
     fn send_safety_guards_bracketed_paste_and_keys() {
+        /// Waits until `cid` has printed nothing for a second, at most 20 s.
+        fn wait_for_quiet_child(state: &TerminalSessions, cid: &str) {
+            const QUIET_MS: u64 = 1_000;
+            let started = clock_ms();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                let tel = state.orchestration.telemetry_for(cid).unwrap();
+                let last = tel.0.lock().unwrap().last_output_ms;
+                if clock_ms().saturating_sub(last.max(started)) >= QUIET_MS {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the child kept printing for 20 s"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+
         let (_trusted, repo) = init_trusted_repo();
         let repo_path = Path::new(&repo);
         let state = TerminalSessions::default();
@@ -9758,6 +9777,11 @@ pub(crate) mod tests {
         .unwrap_err();
         assert!(busy_err.contains("child_not_idle"), "{busy_err}");
 
+        // The child is a real shell. On Windows its console prints its first
+        // screen only once its cursor request is answered, which can land
+        // between the reset below and the send and make the child read as
+        // busy. Let its output settle first.
+        wait_for_quiet_child(&state, &cid);
         {
             let tel = state.orchestration.telemetry_for(&cid).unwrap();
             let mut guard = tel.0.lock().unwrap();
