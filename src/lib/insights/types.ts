@@ -226,6 +226,8 @@ export interface CollisionRisk {
   unscanned_worktrees: number;
   /** Attempted and errored. Absent from `items` despite possibly colliding. */
   failed_worktrees: number;
+  /** Registered, unlocked worktrees whose directory is gone (prunable). They hold no files, so they are neither failed nor unscanned and do not set `truncated`. A locked one whose directory is gone counts in `failed_worktrees`. Absent from older answers. */
+  missing_worktrees?: string[];
   truncated: boolean;
   items: CollisionItem[];
   /** Dirty files in worktrees two live sessions share — invisible to `overlapping_files`. */
