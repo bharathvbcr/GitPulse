@@ -16,8 +16,13 @@
 //!   where it leads: a repository reached through a link into the folder but
 //!   living elsewhere is not inside, and one living inside is, however it is
 //!   reached.
-//! * The caller still has to prove the checkout is a member of the repository
-//!   ([`super::member_of_repository`]), as every other grant does.
+//! * The checkout has to be a member of the repository
+//!   ([`super::member_of_repository`]), as every other grant requires.
+//!   [`covering`] reads that itself, and again when a folder admits, so a
+//!   checkout that stops being a member between two reads is refused rather
+//!   than admitted on an earlier answer. The read is passed in
+//!   ([`super::member_of_repository`] in production) so a test can move the
+//!   filesystem at a chosen read.
 //!
 //! # Where a folder cannot be
 //!
@@ -49,8 +54,8 @@
 //! which has no such rule.
 
 use super::{
-    directory, fnv1a64, member_of_repository, publish_locked, stored, with_store_lock,
-    CommandError, DirectoryIdentity, GrantSource, Identity, MAX_MIGRATION_ENTRIES,
+    directory, fnv1a64, publish_locked, stored, with_store_lock, CommandError, DirectoryIdentity,
+    GrantSource, Identity, MAX_MIGRATION_ENTRIES,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -525,16 +530,39 @@ fn records(root: &Path) -> Vec<PathBuf> {
     }
 }
 
-/// The trusted folder that contains this repository's common Git directory, if
-/// there is one. Looked up by hashing each ancestor of the common directory, so
-/// the cost is the depth of the path, not the size of the store.
+/// What [`covering`] found for a checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cover {
+    /// A trusted folder admits it.
+    Folder,
+    /// It is a member of its repository, and no trusted folder admits it.
+    Uncovered,
+    /// It is not a member of the repository it names, or stopped being one
+    /// while it was judged. Nothing below this may admit it: the inert test
+    /// requires membership as a folder does.
+    NotMember,
+}
+
+/// Whether a trusted folder contains this repository's common Git directory.
+/// Looked up by hashing each ancestor of the common directory, so the cost is
+/// the depth of the path, not the size of the store.
 ///
-/// Membership is the caller's: [`super::resolve`] has already required it.
+/// Membership is read here through `member`, on entry and again when a folder
+/// admits. Both read the filesystem, which can change between them (a rename
+/// of the checkout, a `.git` directory swapped for a gitfile), so the answer is
+/// the last read's: a checkout that was a member and is no longer one is
+/// [`Cover::NotMember`], in a release build as in a debug one. This used to be
+/// a `debug_assert!` on a read the caller had made earlier, which a rename
+/// between the two tripped in debug and a release build walked past to admit on
+/// the stale answer.
 pub(super) fn covering(
     root: &Path,
     current: &Identity,
-) -> Result<Option<DirectoryIdentity>, CommandError> {
-    debug_assert!(member_of_repository(current));
+    member: &dyn Fn(&Identity) -> bool,
+) -> Result<Cover, CommandError> {
+    if !member(current) {
+        return Ok(Cover::NotMember);
+    }
     for ancestor in current.common_dir.path.ancestors() {
         // `/` is never a trusted folder, and the `ancestors` walk ends there.
         if ancestor.parent().is_none() {
@@ -555,10 +583,14 @@ pub(super) fn covering(
             continue;
         };
         if record.folder.same_persisted_object(&now) && admits(&now.path, current) {
-            return Ok(Some(now));
+            return Ok(if member(current) {
+                Cover::Folder
+            } else {
+                Cover::NotMember
+            });
         }
     }
-    Ok(None)
+    Ok(Cover::Uncovered)
 }
 
 /// Whether a folder trusted at some point still admits this repository now: the

@@ -13397,8 +13397,18 @@ done
         /// own checkout cannot be read is judged as the session's own file: a
         /// task-bound session is refused what its plan does not name, as it was
         /// before nested checkouts were resolved.
+        ///
+        /// The refusal is the harness's, so the test installs one. With no
+        /// `manvi` on the machine a write runs UNGATED by design
+        /// ([`PolicyVerdict::gate_failed`] treats `not_installed` as a standing
+        /// condition), and this test used to borrow whatever `manvi` was on
+        /// `PATH`: on a runner whose manvi build was skipped it asserted a
+        /// refusal nothing could give. The stand-in refuses every scoped check,
+        /// so what is pinned here is what GitPulse asked it: the write as a file
+        /// of the session's own checkout, measured against the session's task.
         #[test]
         fn a_bound_session_is_denied_an_unplanned_write_into_an_unreadable_nested_checkout() {
+            let serial = crate::harness::sidecar::test_serial();
             for gitfile in [
                 "gitdir: /nowhere\n",
                 "no gitdir prefix here\n",
@@ -13406,6 +13416,11 @@ done
             ] {
                 let farm = farm_bound(false, true, 0);
                 let nested = unreadable_nested(&farm.repo, gitfile);
+                // Outside the farm, and fresh for each layout, so the requests
+                // read below are this layout's and the checkout stays clean.
+                let harness = tempfile::tempdir().unwrap();
+                let requests = harness.path().join("requests.ndjson");
+                let _binary = install_scoped_manvi(harness.path(), &requests, &serial);
                 let output = guard_here(&edit_call(&farm.repo, &format!("{nested}/foo.rs")));
                 let text = output.render().unwrap_or_default();
                 assert_eq!(
@@ -13416,6 +13431,56 @@ done
                 assert!(
                     text.contains("could not read the checkout"),
                     "{gitfile:?}: {text}"
+                );
+                let sent = std::fs::read_to_string(&requests).unwrap_or_default();
+                let checks: Vec<Value> = sent
+                    .lines()
+                    .filter(|line| line.contains("policy.check.file"))
+                    .map(|line| serde_json::from_str(line).expect("the request is JSON"))
+                    .collect();
+                assert_eq!(checks.len(), 1, "{gitfile:?}: one file check, got {sent}");
+                let params = &checks[0]["params"];
+                assert_eq!(params["root"], farm.repo.as_str(), "{gitfile:?}: {params}");
+                assert_eq!(
+                    params["path"], ".claude/worktrees/x/foo.rs",
+                    "{gitfile:?}: judged as a file of the session's own checkout: {params}"
+                );
+                assert_eq!(
+                    params["scope"]["task_id"], "TASK-HOOK",
+                    "{gitfile:?}: {params}"
+                );
+                assert_eq!(
+                    params["scope"]["planned_files"],
+                    serde_json::json!(["src/planned.rs"]),
+                    "{gitfile:?}: {params}"
+                );
+            }
+        }
+
+        /// With no harness on the machine a task-bound session's write is not
+        /// judged: no decision is taken, so the host's own permission rules run,
+        /// and the session is told the write ran UNGATED. Never a silent pass.
+        /// This is the documented standing condition
+        /// ([`PolicyVerdict::gate_failed`] excludes `not_installed`), pinned so
+        /// that changing it is a decision and not a side effect; the test above
+        /// installs a harness and so no longer covers it.
+        #[test]
+        fn a_bound_session_with_no_harness_writes_ungated_and_is_told_so() {
+            let serial = crate::harness::sidecar::test_serial();
+            let _absent = crate::harness::sidecar::bind_no_binary(&serial);
+            let farm = farm_bound(false, true, 0);
+            let nested = unreadable_nested(&farm.repo, "gitdir: /nowhere\n");
+            for target in [
+                format!("{}/seed.txt", farm.repo),
+                format!("{nested}/foo.rs"),
+            ] {
+                let output = guard_here(&edit_call(&farm.repo, &target));
+                let text = output.render().unwrap_or_default();
+                assert_eq!(decision_of(&output), None, "{target}: {text}");
+                assert!(
+                    text.contains("No MANVI harness is installed")
+                        && text.contains("It ran UNGATED."),
+                    "{target}: {text}"
                 );
             }
         }
