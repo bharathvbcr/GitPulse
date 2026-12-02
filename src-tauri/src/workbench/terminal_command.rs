@@ -4430,7 +4430,9 @@ mod hook_launch_tests {
                 )
                 .err()
                 .as_deref(),
-                Some("Refusing bypass flag '--dangerously-skip-permissions' under isolated posture."),
+                Some(
+                    "Refusing bypass flag '--dangerously-skip-permissions' under isolated posture."
+                ),
                 "{provider}"
             );
         }
@@ -4470,7 +4472,9 @@ mod hook_launch_tests {
                 )
                 .err()
                 .as_deref(),
-                Some("Permission mode 'bypass' cannot be combined with Contained isolation posture."),
+                Some(
+                    "Permission mode 'bypass' cannot be combined with Contained isolation posture."
+                ),
                 "{provider}"
             );
         }
