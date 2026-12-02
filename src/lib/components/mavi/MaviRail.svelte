@@ -11,6 +11,7 @@
   import { Columns2, Plus, Server, Laptop, Trash2, Pencil, Search, X, MessagesSquare } from "@lucide/svelte";
   import { askConfirm } from "../../stores/modalStore";
   import { maviStore } from "../../mavi/store.svelte";
+  import { stepRailThreadKey } from "../../mavi/triageJump";
   import { STATUS_LABEL, STATUS_PRIORITY, statusTone, targetLabel, type ThreadRecord } from "../../mavi/threads";
   import { formatAge } from "../../storage/format";
   import { createAdaptiveTimer } from "../../runtime/adaptiveTimer";
@@ -53,6 +54,52 @@
   let renaming = $state<string | null>(null);
   let draftTitle = $state("");
   let renameField: HTMLInputElement | undefined = $state();
+  let navEl: HTMLElement | undefined = $state();
+  let focusedKey = $state<string | null>(null);
+  const flatKeys = $derived(groups.flatMap((group) => group.records.map((r) => r.key)));
+
+  function focusThreadButton(key: string | null) {
+    if (!key || !navEl) return;
+    focusedKey = key;
+    const target = [...navEl.querySelectorAll<HTMLButtonElement>("[data-thread-key]")].find(
+      (btn) => btn.dataset.threadKey === key,
+    );
+    target?.focus();
+  }
+
+  function handleRailKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing || renaming !== null) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target as HTMLElement | null;
+    const isInput =
+      target?.tagName === "INPUT" ||
+      target?.tagName === "TEXTAREA" ||
+      target?.tagName === "SELECT" ||
+      target?.isContentEditable === true;
+
+    const lower = event.key.toLowerCase();
+    const isDown = event.key === "ArrowDown" || (!isInput && lower === "j");
+    const isUp = event.key === "ArrowUp" || (!isInput && lower === "k");
+
+    if (isDown || isUp) {
+      if (flatKeys.length === 0) return;
+      event.preventDefault();
+      const nextKey = stepRailThreadKey(flatKeys, focusedKey ?? maviStore.openKey, isDown ? 1 : -1);
+      focusThreadButton(nextKey);
+      return;
+    }
+
+    if (event.key === "Enter" && !isInput) {
+      const activeKey =
+        (target?.closest?.("[data-thread-key]") as HTMLElement | null)?.dataset.threadKey ??
+        focusedKey ??
+        maviStore.openKey;
+      if (activeKey && flatKeys.includes(activeKey)) {
+        event.preventDefault();
+        onOpen(activeKey);
+      }
+    }
+  }
 
   async function startRename(record: ThreadRecord) {
     renaming = record.key;
@@ -87,7 +134,16 @@
   }
 </script>
 
-<nav class="mavi-rail flex flex-col min-h-0 h-full" aria-label="Mavi threads">
+<!-- Justified: ArrowUp/ArrowDown and j/k rove between the thread buttons and
+     Enter opens the focused one; the keys bubble here from native buttons and
+     the nav is not a focus stop. -->
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<nav
+  bind:this={navEl}
+  class="mavi-rail flex flex-col min-h-0 h-full"
+  aria-label="Mavi threads"
+  onkeydown={handleRailKeydown}
+>
   <div class="mavi-rail-head flex items-center gap-2">
     <span class="text-xs font-medium text-textPrimary">Threads</span>
     {#if maviStore.records.length > 0}
@@ -181,8 +237,13 @@
             {:else}
               <button
                 class="mavi-thread-row rounded-lg flex items-start gap-2 w-full text-left"
+                data-thread-key={record.key}
                 aria-current={maviStore.openKey === record.key ? "true" : undefined}
-                onclick={() => onOpen(record.key)}
+                onfocus={() => (focusedKey = record.key)}
+                onclick={() => {
+                  focusedKey = record.key;
+                  onOpen(record.key);
+                }}
                 ondblclick={() => void startRename(record)}
               >
                 <span class="mavi-dot mt-1.5" class:animate-pulse={tone === "accent"} data-tone={tone} aria-hidden="true"></span>

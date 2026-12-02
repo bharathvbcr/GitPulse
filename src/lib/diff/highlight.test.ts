@@ -17,6 +17,7 @@ import {
   tokenTypeFromKind,
   tokensFromSpans,
   TREE_SITTER_LANGUAGES,
+  usesBackendHighlight,
   usesTreeSitter,
   type TreeSitterSpan,
 } from "./highlight";
@@ -226,8 +227,8 @@ describe("composeSpans / composeLineSpans", () => {
   });
 });
 
-describe("tree-sitter owner", () => {
-  it("names exactly the six languages MarkDev highlights", () => {
+describe("tree-sitter and syntect backend highlight owner", () => {
+  it("names the six MarkDev tree-sitter languages and routes all non-plaintext languages through backend highlight", () => {
     expect([...TREE_SITTER_LANGUAGES].sort()).toEqual([
       "javascript",
       "json",
@@ -236,9 +237,12 @@ describe("tree-sitter owner", () => {
       "shell",
       "typescript",
     ]);
-    expect(usesTreeSitter("rust")).toBe(true);
-    expect(usesTreeSitter("go")).toBe(false);
-    expect(usesTreeSitter("svelte")).toBe(false);
+    for (const lang of ["rust", "go", "svelte", "html", "css", "yaml", "markdown", "c", "cpp", "sql", "toml", "xml"] as const) {
+      expect(usesBackendHighlight(lang), lang).toBe(true);
+      expect(usesTreeSitter(lang), lang).toBe(true);
+    }
+    expect(usesBackendHighlight("plaintext")).toBe(false);
+    expect(usesTreeSitter("plaintext")).toBe(false);
   });
 
   it("maps highlight kinds onto the shared palette", () => {
@@ -277,9 +281,21 @@ describe("tree-sitter owner", () => {
     expect(lines[1].some((t) => t.type === "number")).toBe(true);
   });
 
-  it("highlightDocument returns null for languages without a grammar", async () => {
-    await expect(highlightDocument("go", "package main")).resolves.toBeNull();
+  it("highlightDocument returns null for plaintext and routes syntect languages through cmd_syntax_highlight", async () => {
+    vi.mocked(syntaxHighlight).mockClear();
+    await expect(highlightDocument("plaintext", "hello")).resolves.toBeNull();
     expect(syntaxHighlight).not.toHaveBeenCalled();
+
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([
+      { start: 0, end: 7, kind: "keyword" },
+    ] satisfies TreeSitterSpan[]);
+    const goLines = await highlightDocument("go", "package main");
+    expect(syntaxHighlight).toHaveBeenCalledWith("go", "package main");
+    expect(goLines?.[0]?.[0]).toEqual({ text: "package", type: "keyword" });
+
+    // Empty span list falls back cleanly to regex tokenizer (`null`) rather than plain text.
+    vi.mocked(syntaxHighlight).mockResolvedValueOnce([]);
+    await expect(highlightDocument("svelte", "<div />")).resolves.toBeNull();
   });
 
   it("highlightDocument slices a successful IPC answer", async () => {

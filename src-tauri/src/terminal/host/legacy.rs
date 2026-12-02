@@ -29,8 +29,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// The protocols this build can speak to as a previous host. Every entry has a
-/// dialect module (`compat_v4`); protocol 5 shares the exact stage-1 frame subset
-/// (`Hello`, `List`, `Kill`, `Transcript`, `Retire`) with v4.
+/// dialect module (`compat_v4`); protocol 5 shares the exact stage-1 frame
+/// subset (`Hello`, `List`, `Kill`, `Transcript`, `Retire`) with v4. Protocol 5
+/// is also what a pre-rename `gitpulse-ptyd` found in `legacy_dir()` speaks.
 pub const COMPAT_PROTOCOLS: &[u32] = &[v4::PROTOCOL, 5];
 
 /// How long `Hello` and a read (`List`, `Transcript`) may take; `Kill` gets
@@ -226,38 +227,55 @@ pub struct LegacyScan {
 /// and, for each, reports what could be learned. A host whose protocol this
 /// build has no dialect for is reported as such, without being connected to.
 pub fn discover(dir: &Path, current: u32) -> LegacyScan {
-    discover_matching(dir, |protocol| protocol != current)
+    discover_in(&[(dir, Some(current))])
 }
 
 /// Looks at every host socket in a legacy profile's `pty-host` directory,
 /// including sockets that speak the current protocol (for example an active
 /// `gitpulse-ptyd` still serving sessions under `GitPulse/pty-host/`).
 pub fn discover_all(dir: &Path) -> LegacyScan {
-    discover_matching(dir, |_| true)
+    discover_in(&[(dir, None)])
 }
 
-fn discover_matching(dir: &Path, include: impl Fn(u32) -> bool) -> LegacyScan {
-    let mut sockets: Vec<(u32, PathBuf)> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries
-            .flatten()
-            .filter_map(|entry| {
-                let protocol = entry
-                    .file_name()
-                    .to_str()
-                    .and_then(super::socket_protocol)?;
-                include(protocol).then(|| (protocol, entry.path()))
-            })
-            .collect(),
-        Err(_) => Vec::new(),
-    };
+/// Scans `primary` (skipping `current`) alongside an optional `legacy` host
+/// directory (such as `GitPulse/pty-host`), every socket of which is looked
+/// at as [`discover_all`] does, so surviving pre-rename `gitpulse-ptyd` hosts
+/// remain discoverable after profile migration.
+pub fn discover_with_legacy(primary: &Path, legacy: Option<&Path>, current: u32) -> LegacyScan {
+    match legacy.filter(|dir| *dir != primary) {
+        Some(legacy_dir) => discover_in(&[(primary, Some(current)), (legacy_dir, None)]),
+        None => discover_in(&[(primary, Some(current))]),
+    }
+}
+
+/// The one scan behind [`discover`], [`discover_all`] and
+/// [`discover_with_legacy`]: every host socket in each directory except one
+/// of that directory's skipped protocol, at most [`MAX_SOCKETS`] in all, each
+/// inspected in the directory it was found in.
+fn discover_in(dirs: &[(&Path, Option<u32>)]) -> LegacyScan {
+    let mut sockets: Vec<(u32, PathBuf, PathBuf)> = Vec::new();
+    for (dir, skip) in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(protocol) = entry.file_name().to_str().and_then(super::socket_protocol) else {
+                continue;
+            };
+            if *skip == Some(protocol) {
+                continue;
+            }
+            sockets.push((protocol, entry.path(), dir.to_path_buf()));
+        }
+    }
     sockets.sort();
     let truncated = sockets.len() > MAX_SOCKETS;
     sockets.truncate(MAX_SOCKETS);
     let hosts = sockets
         .into_iter()
-        .map(|(protocol, socket)| LegacyHostReport {
+        .map(|(protocol, socket, dir)| LegacyHostReport {
             protocol,
-            status: inspect(dir, protocol),
+            status: inspect(&dir, protocol),
             socket,
         })
         .collect();

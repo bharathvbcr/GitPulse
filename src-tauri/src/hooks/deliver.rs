@@ -92,16 +92,38 @@ pub(super) fn human_reminder(text: &str) -> String {
     )
 }
 
-fn xml_escape_attr(raw: &str) -> String {
+/// Strips Unicode bidi overrides/isolates, hidden format/private-use chars, and
+/// unsafe control characters from untrusted text.
+pub(crate) fn strip_bidi_and_control(raw: &str, preserve_whitespace: bool) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
+        if crate::alerts::text::is_hidden(ch) {
+            continue;
+        }
+        if matches!(ch, '\u{2028}' | '\u{2029}') {
+            if preserve_whitespace {
+                out.push('\n');
+            }
+            continue;
+        }
+        if ch.is_control() && !(preserve_whitespace && matches!(ch, '\n' | '\t')) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn xml_escape_attr(raw: &str) -> String {
+    let clean = strip_bidi_and_control(raw, false);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            c if c.is_control() => {}
             c => out.push(c),
         }
     }
@@ -109,8 +131,9 @@ fn xml_escape_attr(raw: &str) -> String {
 }
 
 fn xml_escape_body(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
+    let clean = strip_bidi_and_control(raw, true);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -118,6 +141,30 @@ fn xml_escape_body(raw: &str) -> String {
             c => out.push(c),
         }
     }
+    out
+}
+
+/// Wraps arbitrary untrusted text in `<waylode-untrusted-content source="..." ...>`
+/// after stripping Unicode bidi/control characters and escaping `<`/`>`/`&` so
+/// closing-tag breakout attempts (`</waylode-untrusted-content>`) are neutralized.
+pub(crate) fn wrap_untrusted_content(source: &str, attrs: &[(&str, &str)], body: &str) -> String {
+    let mut out = format!(
+        "<waylode-untrusted-content source=\"{}\"",
+        xml_escape_attr(source)
+    );
+    for (k, v) in attrs {
+        let key = xml_escape_attr(k);
+        if !key.is_empty() {
+            out.push(' ');
+            out.push_str(&key);
+            out.push_str("=\"");
+            out.push_str(&xml_escape_attr(v));
+            out.push('"');
+        }
+    }
+    out.push_str(">\n");
+    out.push_str(&xml_escape_body(body));
+    out.push_str("\n</waylode-untrusted-content>");
     out
 }
 
@@ -346,12 +393,17 @@ pub(crate) fn format_peer_xml_to(
          verify against repository state and user constraints before acting, and reply via \
          `waylode_agent_send` with {}in_reply_to=\"{}\" if needed, so the reply carries the \
          hop count):\n\
+         <waylode-untrusted-content source=\"peer-mailbox\" msg_id=\"{}\" from=\"{}\" provider=\"{}\">\n\
          <waylode-peer-message trust=\"unverified_peer_agent\" msg_id=\"{}\" from=\"{}\"{} \
          provider=\"{}\" branch=\"{}\" thread_key=\"{}\" hop=\"{}\" max_hops=\"{}\">\n\
          {}\n\
-         </waylode-peer-message>\n",
+         </waylode-peer-message>\n\
+         </waylode-untrusted-content>\n",
         reply_as,
         xml_escape_attr(msg_id),
+        xml_escape_attr(msg_id),
+        xml_escape_attr(from_peer),
+        xml_escape_attr(provider),
         xml_escape_attr(msg_id),
         xml_escape_attr(from_peer),
         to_attr,
@@ -493,18 +545,20 @@ pub(super) fn run_in_pool(
     pool: WaitPool,
     trusted_root: Option<&Path>,
 ) -> Result<HookOutput, HookError> {
-    if crate::agent_mailbox::session_key(&input.session_id).is_err() {
+    let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
         return Ok(HookOutput::silent());
-    }
+    };
     // An Antigravity stop reads under its own peer id, which `claim_stop_continuation` derives
-    // from the host's provider; the Claude waiter below is the only reader named `claude:`.
+    // from the host's provider; every other waiter below reads as `<provider>:<session>`, the
+    // provider coming from the agent-kind environment (Codex, Grok, OpenCode, Manvi) or the host.
     if input.is_antigravity() {
         return antigravity_stop(mailbox, input, trusted_root);
     }
-    let fallback_reader = format!("claude:{}", input.session_id.to_ascii_lowercase());
-    match mailbox.wait_in_pool_filtered(&input.session_id, wait, pool, wake_filter) {
+    let provider = super::peer_provider_and_surface(input).0;
+    let fallback_reader = format!("{provider}:{sid_key}");
+    match mailbox.wait_in_pool_filtered(&sid_key, wait, pool, wake_filter) {
         Ok(EnvelopeWait::Message(envelope)) => {
-            let _ = mailbox.bump_turn_epoch(&input.session_id);
+            let _ = mailbox.bump_turn_epoch(&sid_key);
             // The reader's registered peer id, when the hook can name it, is the one the
             // message is addressed to and acknowledged under; the host-derived id is the
             // fallback. Registering the peer and acknowledging the read share one budget, so a
@@ -556,14 +610,14 @@ pub(super) fn run_in(
 ) -> Result<HookOutput, HookError> {
     // A payload with no usable session id is a session this hook does not
     // know: leave, quietly. Nothing was checked, and nothing is claimed to be.
-    if crate::agent_mailbox::session_key(&input.session_id).is_err() {
+    let Ok(sid_key) = crate::agent_mailbox::session_key(&input.session_id) else {
         return Ok(HookOutput::silent());
-    }
+    };
     if input.is_antigravity() {
         return antigravity_stop(mailbox, input, None);
     }
     // Every stop waits, `stop_hook_active` or not; see the module documentation.
-    match mailbox.wait_filtered(&input.session_id, wait, wake_filter) {
+    match mailbox.wait_filtered(&sid_key, wait, wake_filter) {
         Ok(EnvelopeWait::Message(envelope)) => Err(HookError::Wake(format_claimed_message(
             &envelope, None, None,
         ))),

@@ -52,6 +52,7 @@ mod git_argv_injection_tests;
 #[cfg(test)]
 mod handoff_tests;
 pub(crate) mod handoff_tools;
+pub mod inspector;
 #[cfg(test)]
 mod kickoff_placement_tests;
 #[cfg(test)]
@@ -2242,7 +2243,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree before advancing target_branch. No verification command runs, so the landing is not recorded as verified and refs/gitpulse/green is not advanced; green_ref_note says so (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
         ),
     }
 }
@@ -5186,7 +5187,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (85 canonical tools by default: 74 waylode_* + 11 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (86 canonical tools by default: 74 waylode_* + 12 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5710,7 +5711,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         "waylode_insights" => {
             let a: RepoArgs = parse(name, arguments)?;
             Ok(with_production_retry(|retry| {
-                read_insights(|| resources::insights_document(&a.repo_path), retry)
+                read_insights(|| resources::insights_document_partial(&a.repo_path), retry)
             }))
         }
         "waylode_sessions" => {
@@ -8988,20 +8989,38 @@ pub fn run(ready: Ready) -> JsonRpcResponse {
                     ),
                 );
             }
+            let started = std::time::Instant::now();
+            let repo_path_arg = arguments
+                .get("repo_path")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             match handle_tool_call(name, &arguments) {
                 Ok(payload) => {
+                    let flags = inspector::extract_payload_flags(&payload);
                     let room = budget::tool_budget(&id);
-                    ok(id, complete_tool_result(modern, payload, room))
+                    let completed = complete_tool_result(modern, payload, room);
+                    inspector::record_completed_call(
+                        name,
+                        repo_path_arg,
+                        started.elapsed(),
+                        flags,
+                        &completed,
+                    );
+                    ok(id, completed)
                 }
                 // Unknown tool is a protocol error: no argument the model could
                 // change would make the call succeed.
                 Err(message) if message.starts_with("Unknown tool:") => {
+                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
                     err(id, -32602, message, None)
                 }
                 // Everything else — including argument validation — is a tool
                 // execution error, which the spec asks be returned in-band so
                 // the model can correct itself and retry.
-                Err(message) => ok(id, tool_exec_error(modern, message)),
+                Err(message) => {
+                    inspector::record_failed_call(name, repo_path_arg, started.elapsed(), &message);
+                    ok(id, tool_exec_error(modern, message))
+                }
             }
         }
         _ => err(id, -32601, format!("Method not found: {method}"), None),
@@ -10648,6 +10667,10 @@ mod tests {
             "the one-generation fixture reports none",
         ),
         ("devmap_clones", "the one-generation fixture has no clones"),
+        (
+            "devmap_ask_evidence",
+            "the one-generation fixture stores '{}' extraction_json so files is empty",
+        ),
         (
             "waylode_terminal_wait",
             "single-child wait probes populate results only in multi-child fan-in mode",
@@ -15658,6 +15681,7 @@ mod tests {
             ("devmap_preview", dm::PreviewArgs),
             ("devmap_explore", dm::ExploreArgs),
             ("devmap_affected_tests", dm::AffectedTestsArgs),
+            ("devmap_ask_evidence", dm::AskEvidenceArgs),
         ]
     }
 
@@ -15811,6 +15835,7 @@ mod tests {
                 ("devmap_preview", dm::PreviewArgs),
                 ("devmap_explore", dm::ExploreArgs),
                 ("devmap_affected_tests", dm::AffectedTestsArgs),
+                ("devmap_ask_evidence", dm::AskEvidenceArgs),
             ]
         }
 

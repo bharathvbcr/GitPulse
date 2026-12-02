@@ -787,7 +787,7 @@ fn admit_untracked(repo: &Path, index: &Path, cfg: &CaptureConfig) -> Untracked 
             om.nested_repos += 1;
             continue;
         }
-        if entry.starts_with(b".devcouncil/") {
+        if entry.starts_with(b".devcouncil/") || entry.starts_with(b".devmap/") {
             om.tool_state += 1;
             continue;
         }
@@ -1558,7 +1558,12 @@ fn working_tree_has_user_changes(worktree: &Path) -> Result<bool, String> {
         }
         let status = &entry[..2];
         let path = &entry[3..];
-        if status == "??" && (path == ".devcouncil" || path.starts_with(".devcouncil/")) {
+        if status == "??"
+            && (path == ".devcouncil"
+                || path.starts_with(".devcouncil/")
+                || path == ".devmap"
+                || path.starts_with(".devmap/"))
+        {
             continue;
         }
         return Ok(true);

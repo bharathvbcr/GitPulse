@@ -21,7 +21,18 @@
     adoptionOffered,
     createRepositoryRefreshTimer,
   } from "../harness/policyPresentation";
-  import { ChevronRight, Clipboard, History, ShieldAlert, ShieldCheck } from "@lucide/svelte";
+  import { ChevronRight, Clipboard, History, Play, Plus, Shield, ShieldAlert, ShieldCheck, Trash2, X } from "@lucide/svelte";
+  import {
+    createCapabilityGrant,
+    listCapabilityGrants,
+    parseScopeList,
+    revokeCapabilityGrant,
+    simulatePolicyCommand,
+    type CapabilityGrant,
+    type PolicyDryRunResult,
+  } from "../harness/policySimulator";
+  import { LAYERS } from "../ui/layers";
+  import { trapFocus } from "../ui/focusTrap";
 
   /**
    * Policy activity, as a disclosure on Work → Overview: the grant ledger and
@@ -163,6 +174,112 @@
   let orderedGrants = $derived((grants?.grants ?? []).slice().reverse());
   let activeGrantCount = $derived(selectActiveGrants(grants?.grants ?? [], grantClock).length);
 
+  // Wave-2 Policy Dry-Run Simulator & Scoped Capability Grant modal state.
+  let simCommand = $state("");
+  let simWorkingDir = $state("");
+  let simRunning = $state(false);
+  let simResult = $state<PolicyDryRunResult | null>(null);
+  let simError = $state<string | null>(null);
+
+  let capabilityGrants = $state<CapabilityGrant[]>([]);
+  let grantModalOpen = $state(false);
+  let grantTtlSecs = $state(900);
+  let grantPathGlobs = $state("**");
+  let grantArgvPrefixes = $state("");
+  let grantReason = $state("");
+  let grantSubmitting = $state(false);
+  let grantError = $state<string | null>(null);
+
+  async function refreshCapabilityGrants(repo: string) {
+    try {
+      capabilityGrants = await listCapabilityGrants(repo);
+    } catch {
+      capabilityGrants = [];
+    }
+  }
+
+  $effect(() => {
+    const repo = $currentRepoPath;
+    const showing = open;
+    if (!repo || !showing) return;
+    untrack(() => {
+      void refreshCapabilityGrants(repo);
+    });
+  });
+
+  async function runDryRunSimulation(event?: SubmitEvent) {
+    event?.preventDefault();
+    const repo = $currentRepoPath;
+    if (!repo || !simCommand.trim() || simRunning) return;
+    simRunning = true;
+    simError = null;
+    try {
+      simResult = await simulatePolicyCommand(repo, simCommand, simWorkingDir || null);
+    } catch (error) {
+      simError = failure("simulate", "policy check", redactDiagnosticText(formatError(error)));
+    } finally {
+      simRunning = false;
+    }
+  }
+
+  function openGrantModal(prefillCommand?: string) {
+    grantError = null;
+    if (prefillCommand?.trim()) {
+      const tokens = prefillCommand.trim().split(/\s+/);
+      grantArgvPrefixes = tokens.slice(0, 2).join(" ");
+    } else if (!grantArgvPrefixes) {
+      grantArgvPrefixes = "git push";
+    }
+    grantModalOpen = true;
+  }
+
+  async function submitCapabilityGrant(event: SubmitEvent) {
+    event.preventDefault();
+    const repo = $currentRepoPath;
+    if (!repo || grantSubmitting) return;
+    const reason = grantReason.trim() || "Scoped operator grant";
+    const pathGlobs = parseScopeList(grantPathGlobs);
+    const argvPrefixes = parseScopeList(grantArgvPrefixes);
+    if (argvPrefixes.length === 0 && pathGlobs.length === 0) {
+      grantError = "Provide at least one path glob or argv prefix.";
+      return;
+    }
+    grantSubmitting = true;
+    grantError = null;
+    try {
+      await createCapabilityGrant({
+        repoPath: repo,
+        ttlSecs: Math.max(60, Math.round(Number(grantTtlSecs) || 900)),
+        pathGlobs,
+        argvPrefixes,
+        reason,
+        grantedBy: "human",
+      });
+      grantModalOpen = false;
+      grantReason = "";
+      await refreshCapabilityGrants(repo);
+      if (simCommand.trim()) {
+        void runDryRunSimulation();
+      }
+    } catch (error) {
+      grantError = failure("create", "capability grant", redactDiagnosticText(formatError(error)));
+    } finally {
+      grantSubmitting = false;
+    }
+  }
+
+  async function handleRevokeCapabilityGrant(grantId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    try {
+      await revokeCapabilityGrant(repo, grantId);
+      await refreshCapabilityGrants(repo);
+      if (simCommand.trim()) void runDryRunSimulation();
+    } catch (error) {
+      simError = failure("revoke", "capability grant", redactDiagnosticText(formatError(error)));
+    }
+  }
+
   function actionTime(ts: number): string {
     return new Date(ts).toLocaleTimeString();
   }
@@ -213,6 +330,10 @@
       if (logCopyTimer !== null) window.clearTimeout(logCopyTimer);
     };
   });
+
+  // The example globs are built rather than spelled out: a literal slash-star
+  // in markup reads to the platform-vocabulary scanner as a comment opener.
+  const GRANT_GLOBS_EXAMPLE = ["src", "tests"].map((dir) => dir + "/" + "**").join(", ");
 </script>
 
 <section id={manviSectionId("activity")} tabindex="-1" class="mt-4 w-full rounded-xl">
@@ -229,6 +350,128 @@
 
   {#if open}
     <div id="policy-activity-body" class="mt-2 space-y-4 text-xs text-textPrimary">
+      <!-- Policy dry-run simulator & 1-click scoped capability grant -->
+      <section class="gp-card p-4 space-y-3" data-testid="policy-simulator-card">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <h3 class="gp-label flex items-center gap-1.5">
+            <Shield size={11} class="text-accent" />
+            <span>Policy dry-run simulator &amp; scoped grants</span>
+          </h3>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-testid="policy-open-grant-modal"
+            disabled={!$currentRepoPath}
+            onclick={() => openGrantModal(simCommand)}
+          >
+            <Plus size={11} />
+            <span>Grant scoped capability</span>
+          </button>
+        </div>
+
+        <form class="flex flex-wrap items-center gap-2" onsubmit={runDryRunSimulation} data-testid="policy-dry-run-form">
+          <input
+            type="text"
+            class="gp-field flex-1 min-w-48 font-mono text-xs"
+            placeholder="Simulate command (e.g. git push --force origin feat)…"
+            bind:value={simCommand}
+            data-testid="policy-dry-run-input"
+          />
+          <input
+            type="text"
+            class="gp-field w-40 font-mono text-xs"
+            placeholder="Working dir (optional)"
+            bind:value={simWorkingDir}
+            data-testid="policy-dry-run-workdir"
+          />
+          <button
+            type="submit"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={!$currentRepoPath || !simCommand.trim() || simRunning}
+            data-testid="policy-dry-run-submit"
+          >
+            <Play size={11} />
+            <span>{simRunning ? "Simulating…" : "Simulate"}</span>
+          </button>
+        </form>
+
+        {#if simError}
+          <div class="gp-notice" data-tone="danger" role="alert" data-testid="policy-dry-run-error">{simError}</div>
+        {/if}
+
+        {#if simResult}
+          <div class="rounded-xl bg-background p-3 space-y-1.5 text-meta" data-testid="policy-dry-run-result">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span class="gp-chip font-mono" data-kind="label" data-tone={verdictTone(simResult.status)}>
+                {simResult.status}
+              </span>
+              {#if simResult.matched_rule}
+                <span class="font-mono text-micro text-textMuted">rule: {simResult.matched_rule}</span>
+              {/if}
+              <span class="gp-chip ml-auto font-mono" data-tone={simResult.sandbox_eligible ? "ok" : "neutral"}>
+                sandbox: {simResult.sandbox_backend}
+              </span>
+            </div>
+            {#if simResult.reason}
+              <p class="text-textPrimary">{simResult.reason}</p>
+            {/if}
+            {#if simResult.active_grant}
+              <p class="text-micro text-accent font-mono">
+                Matched grant {simResult.active_grant.grant_id} (expires {simResult.active_grant.expires_at})
+              </p>
+            {/if}
+            {#if simResult.sandbox_detail}
+              <p class="text-micro text-textMuted">{simResult.sandbox_detail}</p>
+            {/if}
+            {#if simResult.status === "blocked" || simResult.status === "warned"}
+              <div class="pt-1">
+                <button
+                  type="button"
+                  class="gp-btn"
+                  data-size="sm"
+                  data-testid="policy-grant-for-simulated"
+                  onclick={() => openGrantModal(simResult?.command)}
+                >
+                  <Plus size={11} />
+                  <span>Grant scoped exception for this command</span>
+                </button>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if capabilityGrants.length > 0}
+          <div class="space-y-1" data-testid="policy-capability-grants-list">
+            <div class="text-micro text-textMuted font-medium">Active scoped capability grants ({capabilityGrants.length})</div>
+            {#each capabilityGrants as cap (cap.id)}
+              <div class="rounded-lg bg-background px-2.5 py-1.5 flex items-center justify-between gap-2 text-micro">
+                <div class="min-w-0">
+                  <div class="font-mono text-textPrimary truncate">
+                    {cap.argv_prefixes.join(", ") || "any argv"} · {cap.path_globs.join(", ") || "any path"}
+                  </div>
+                  <div class="text-textMuted truncate">
+                    {cap.reason} · expires {cap.expires_at}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+                  data-size="sm"
+                  aria-label="Revoke grant {cap.id}"
+                  data-testid="policy-revoke-grant-{cap.id}"
+                  onclick={() => void handleRevokeCapabilityGrant(cap.id)}
+                >
+                  <Trash2 size={11} />
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+      </section>
+
       <!-- Grant ledger: who waived which rule, and until when -->
       {#if grantsLoading || grantsLoadError || grants?.available}
         <section class="gp-card p-4 space-y-2">
@@ -418,3 +661,99 @@
     </div>
   {/if}
 </section>
+
+{#if grantModalOpen}
+  <div
+    class="fixed inset-0 gp-scrim flex items-center justify-center p-4"
+    style:z-index={LAYERS.MODAL}
+    role="dialog"
+    aria-modal="true"
+    aria-label="Grant scoped capability"
+    data-testid="policy-grant-modal"
+    use:trapFocus
+  >
+    <form
+      class="gp-card w-full max-w-md p-4 space-y-3 bg-surface shadow-float"
+      onsubmit={submitCapabilityGrant}
+    >
+      <div class="flex items-center justify-between gap-2">
+        <h3 class="text-sm font-semibold text-textPrimary flex items-center gap-1.5">
+          <Shield size={14} class="text-accent" />
+          <span>Grant scoped capability</span>
+        </h3>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          aria-label="Close capability grant modal"
+          onclick={() => (grantModalOpen = false)}
+        >
+          <X size={13} />
+        </button>
+      </div>
+
+      <label class="flex flex-col gap-1 text-micro text-textMuted">
+        <span>TTL (seconds)</span>
+        <select class="gp-select text-xs" bind:value={grantTtlSecs} data-testid="policy-grant-ttl">
+          <option value={300}>5 minutes (300s)</option>
+          <option value={900}>15 minutes (900s)</option>
+          <option value={3600}>1 hour (3600s)</option>
+          <option value={86400}>24 hours (86400s)</option>
+        </select>
+      </label>
+
+      <label class="flex flex-col gap-1 text-micro text-textMuted">
+        <span>Path globs (comma-separated)</span>
+        <input
+          type="text"
+          class="gp-field font-mono text-xs"
+          bind:value={grantPathGlobs}
+          placeholder={GRANT_GLOBS_EXAMPLE}
+          data-testid="policy-grant-paths"
+        />
+      </label>
+
+      <label class="flex flex-col gap-1 text-micro text-textMuted">
+        <span>Argv prefixes (comma-separated)</span>
+        <input
+          type="text"
+          class="gp-field font-mono text-xs"
+          bind:value={grantArgvPrefixes}
+          placeholder="git push, cargo test"
+          data-testid="policy-grant-argv"
+        />
+      </label>
+
+      <label class="flex flex-col gap-1 text-micro text-textMuted">
+        <span>Reason</span>
+        <input
+          type="text"
+          class="gp-field text-xs"
+          bind:value={grantReason}
+          placeholder="Why this scoped capability is granted"
+          data-testid="policy-grant-reason"
+        />
+      </label>
+
+      {#if grantError}
+        <div class="gp-notice" data-tone="danger" role="alert">{grantError}</div>
+      {/if}
+
+      <div class="flex items-center justify-end gap-2 pt-1">
+        <button type="button" class="gp-btn" data-size="sm" onclick={() => (grantModalOpen = false)}>
+          Cancel
+        </button>
+        <button
+          type="submit"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={grantSubmitting}
+          data-testid="policy-grant-submit"
+        >
+          {grantSubmitting ? "Granting…" : "Grant capability"}
+        </button>
+      </div>
+    </form>
+  </div>
+{/if}

@@ -2480,15 +2480,34 @@ fn check_legacy_locks(legacy_dir: &Path) -> Result<Option<String>, String> {
             owner.pid
         )));
     }
-    check_pty_host_locks(legacy_dir, "legacy")
+    // A surviving `gitpulse-ptyd` in `GitPulse/pty-host` does not block:
+    // `pty-host` stays in `GitPulse/` for `LegacyHost` to reattach or retire.
+    Ok(None)
+}
+
+/// Whether `instance.lock` in `target_dir` is held by this very process.
+///
+/// The app migrates after it has claimed single instance (`desktop::instance`
+/// writes its pid into `instance.lock` and serves `instance.sock` in the
+/// profile directory), so a target lock naming this process is its own claim,
+/// not a live competitor. Any other holder still blocks migration.
+fn target_instance_lock_is_ours(target_dir: &Path) -> Result<bool, String> {
+    Ok(
+        crate::daemon_lock::running_named(target_dir, "instance.lock")?
+            .is_some_and(|owner| owner.pid == Some(std::process::id())),
+    )
 }
 
 fn check_target_locks(target_dir: &Path) -> Result<Option<String>, String> {
     if let Some(owner) = crate::daemon_lock::running_named(target_dir, "instance.lock")? {
-        return Ok(Some(format!(
-            "target instance.lock held by pid {:?}",
-            owner.pid
-        )));
+        // This process's own single-instance claim is not a competitor: the
+        // app claims `instance.lock` before it migrates.
+        if owner.pid != Some(std::process::id()) {
+            return Ok(Some(format!(
+                "target instance.lock held by pid {:?}",
+                owner.pid
+            )));
+        }
     }
     let daemon_dir = target_dir.join("wayloded");
     if let Some(owner) =
@@ -2676,7 +2695,10 @@ fn copy_profile_tree(
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let name = entry.file_name();
-        if is_transient_socket_or_lock(&name) {
+        // `pty-host` stays in `GitPulse/pty-host` so a surviving `gitpulse-ptyd`
+        // keeps running there to be auto-retired or recovered via `LegacyHost`
+        // while Waylode starts `waylode-ptyd` in `Waylode/pty-host`.
+        if (depth == 0 && name == "pty-host") || is_transient_socket_or_lock(&name) {
             continue;
         }
         let name_str = name.to_string_lossy();
@@ -2942,6 +2964,40 @@ pub fn migrate_profile_in(
             staging.display()
         ));
     }
+    // The app migrates after it has claimed single instance, so its own
+    // `instance.lock` and `instance.sock` live in `target_dir`. Renaming
+    // `target_dir` aside would move, then delete, that live lock and mailbox, so
+    // each migrated entry is moved into place instead, and whatever
+    // `target_dir` already holds (`bin/`, `lease-bin/`, install records, the
+    // lock and the socket) stays as it is.
+    if target_instance_lock_is_ours(target_dir)? {
+        if let Some(holder) = check_target_locks(target_dir)? {
+            let _ = fs::remove_dir_all(&staging);
+            return Ok(ProfileMigrationOutcome::BlockedByLiveProcess(holder));
+        }
+        let moved = (|| -> Result<(), String> {
+            let entries = fs::read_dir(&staging)
+                .map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("cannot read {}: {e}", staging.display()))?;
+                let dest = target_dir.join(entry.file_name());
+                if fs::symlink_metadata(&dest).is_ok() {
+                    continue;
+                }
+                fs::rename(entry.path(), &dest).map_err(|err| {
+                    format!(
+                        "cannot move {} to {}: {err}",
+                        entry.path().display(),
+                        dest.display()
+                    )
+                })?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&staging);
+        moved?;
+        return Ok(ProfileMigrationOutcome::Copied { files });
+    }
     for preserved_dir_name in ["bin", "lease-bin"] {
         let existing_dir = target_dir.join(preserved_dir_name);
         if existing_dir.is_dir() {
@@ -3011,49 +3067,128 @@ pub fn migrate_profile_in(
     Ok(ProfileMigrationOutcome::Copied { files })
 }
 
-/// First-run profile migration on startup before locks or SQLite stores open.
-/// Failures are logged and never stop the app from starting.
-pub fn migrate_profile_dir() {
+/// Bundle-ID-gated profile migration, matching `identity_migration::run`:
+/// unbundled binaries (`cargo run`, `tauri dev`, tests) and non-shipped bundle
+/// identifiers must never migrate the user's real `Application Support/GitPulse`.
+pub fn migrate_profile_in_for_bundle(
+    legacy_dir: &Path,
+    target_dir: &Path,
+    own_identifier: Option<&str>,
+    shipped_identifier: &str,
+) -> Result<ProfileMigrationOutcome, String> {
+    if own_identifier != Some(shipped_identifier) {
+        return Ok(ProfileMigrationOutcome::NothingToMigrate);
+    }
+    migrate_profile_in(legacy_dir, target_dir)
+}
+
+/// Resolves the running binary's bundle identifier for migration gating.
+/// On macOS, unbundled binaries (`cargo run`, `tauri dev`, tests) report `None`
+/// from `NSBundle::mainBundle().bundleIdentifier()`.
+pub fn current_bundle_identifier(config_identifier: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = config_identifier;
+        objc2_foundation::NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|identifier| identifier.to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        config_identifier.map(str::to_owned)
+    }
+}
+
+/// Runs `migrate` and handles `BlockedByLiveProcess` via `on_blocked` (return
+/// `true` to retry, `false` to abort startup so Waylode never boots into an
+/// empty `Waylode/` profile that would permanently lock out migration with
+/// `TargetAlreadyExists`).
+pub fn resolve_profile_migration_with(
+    legacy_display: &Path,
+    target_display: &Path,
+    mut migrate: impl FnMut() -> Result<ProfileMigrationOutcome, String>,
+    mut on_blocked: impl FnMut(&str) -> bool,
+) -> Result<ProfileMigrationOutcome, String> {
+    loop {
+        match migrate() {
+            Ok(ProfileMigrationOutcome::Copied { files }) => {
+                invalidate_cache();
+                log::info!(
+                    target: "setup",
+                    "migrated {files} profile files from {} to {}",
+                    legacy_display.display(),
+                    target_display.display()
+                );
+                return Ok(ProfileMigrationOutcome::Copied { files });
+            }
+            Ok(ProfileMigrationOutcome::TargetAlreadyExists) => {
+                log::warn!(
+                    target: "setup",
+                    "skipped profile migration from {} to {}: target directory already contains profile state",
+                    legacy_display.display(),
+                    target_display.display()
+                );
+                return Ok(ProfileMigrationOutcome::TargetAlreadyExists);
+            }
+            Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
+                log::warn!(
+                    target: "setup",
+                    "profile migration from {} blocked ({reason})",
+                    legacy_display.display()
+                );
+                if on_blocked(&reason) {
+                    continue;
+                }
+                return Err(reason);
+            }
+            Ok(other) => return Ok(other),
+            Err(error) => {
+                log::warn!(
+                    target: "setup",
+                    "profile migration from {} failed: {error}",
+                    legacy_display.display()
+                );
+                return Ok(ProfileMigrationOutcome::NothingToMigrate);
+            }
+        }
+    }
+}
+
+/// First-run profile migration on startup after single-instance ownership is
+/// established and before locks or SQLite stores open in `Waylode/`.
+///
+/// Only the shipped bundle identifier migrates. Returns `Err(reason)` if a live
+/// legacy GitPulse process (such as `gitpulse-ptyd`) holds a lock and the user
+/// declines to retry so startup aborts cleanly rather than creating an empty
+/// `Waylode/` profile that would permanently trigger `TargetAlreadyExists`.
+pub fn migrate_profile_dir(
+    config_identifier: Option<&str>,
+    on_blocked: impl FnMut(&str) -> bool,
+) -> Result<(), String> {
     if crate::env_compat::var_os_compat(TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV).is_some() {
-        return;
+        return Ok(());
+    }
+    let own = current_bundle_identifier(config_identifier);
+    if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
+        return Ok(());
     }
     let (Some(legacy), Some(target)) = (legacy_config_dir(), default_config_dir()) else {
-        return;
+        return Ok(());
     };
-    match migrate_profile_in(&legacy, &target) {
-        Ok(ProfileMigrationOutcome::Copied { files }) => {
-            log::info!(
-                target: "setup",
-                "migrated {files} profile files from {} to {}",
-                legacy.display(),
-                target.display()
-            );
-        }
-        Ok(ProfileMigrationOutcome::TargetAlreadyExists) => {
-            log::warn!(
-                target: "setup",
-                "skipped profile migration from {} to {}: target directory already contains profile state",
-                legacy.display(),
-                target.display()
-            );
-        }
-        Ok(ProfileMigrationOutcome::BlockedByLiveProcess(reason)) => {
-            log::warn!(
-                target: "setup",
-                "blocked profile migration from {} to {} ({reason})",
-                legacy.display(),
-                target.display()
-            );
-        }
-        Ok(ProfileMigrationOutcome::NothingToMigrate) => {}
-        Err(error) => {
-            log::warn!(
-                target: "setup",
-                "profile migration from {} failed: {error}",
-                legacy.display()
-            );
-        }
-    }
+    resolve_profile_migration_with(
+        &legacy,
+        &target,
+        || {
+            migrate_profile_in_for_bundle(
+                &legacy,
+                &target,
+                own.as_deref(),
+                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
+            )
+        },
+        on_blocked,
+    )
+    .map(|_| ())
 }
 
 fn explicit_config_path(var_name: &str) -> Option<Result<PathBuf, String>> {
@@ -3443,6 +3578,13 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
                     out.push(format!("{tool} {label}: {new}"));
                 }
             }
+        }
+    }
+    let old_custom = custom_launchers_map_from_config(current);
+    for profile in custom_launchers_from_config(next) {
+        let trimmed = profile.binary.trim();
+        if !trimmed.is_empty() && old_custom.get(&profile.id).map(String::as_str) != Some(trimmed) {
+            out.push(format!("custom launcher {} binary: {trimmed}", profile.id));
         }
     }
     out
@@ -4267,6 +4409,335 @@ pub fn set_disabled(tool: crate::tool_install::ExternalTool, disabled: bool) -> 
         }
         Ok(())
     })
+}
+
+/// Top-level key under `tools.json` storing user-defined BYO CLI launchers.
+/// Stored in `ToolConfig::unknown` so `ToolConfig` / `ToolConfigView` keep
+/// exact IPC type parity with `scripts/check-coverage-types.mjs`.
+pub const CUSTOM_LAUNCHERS_KEY: &str = "custom_launchers";
+const MAX_CUSTOM_LAUNCHERS: usize = 32;
+const MAX_CUSTOM_LAUNCHER_ARGS: usize = 64;
+const MAX_CUSTOM_LAUNCHER_ARG_BYTES: usize = 1024;
+const MAX_CUSTOM_LAUNCHER_ENV: usize = 32;
+const MAX_CUSTOM_LAUNCHER_ENV_VAL_BYTES: usize = 4096;
+
+/// Launch mode for a BYO custom CLI launcher profile.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomLauncherMode {
+    #[default]
+    #[serde(alias = "Terminal")]
+    Terminal,
+    #[serde(alias = "Acp")]
+    Acp,
+}
+
+/// User-extensible BYO custom CLI launcher profile persisted in `tools.json`.
+///
+/// Allows power users to register OpenCode, Gemini CLI, Goose, Cursor Agent,
+/// or custom harnesses without recompiling Waylode.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CustomLauncherProfile {
+    pub id: String,
+    pub label: String,
+    pub binary: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub mode: CustomLauncherMode,
+    #[serde(default, alias = "readyPattern")]
+    pub ready_pattern: Option<String>,
+}
+
+const RESERVED_LAUNCHER_IDS: &[&str] = &["claude", "manvi", "codex", "grok", "agy", "shell"];
+
+const SHELL_INJECTION_METACHARS: &[char] = &[
+    ';', '&', '|', '$', '`', '(', ')', '<', '>', '\n', '\r', '\0', '\t', '\'', '"', '*', '?', '{',
+    '}', '[', ']', '!', '#', '~', '=',
+];
+
+const FORBIDDEN_LAUNCHER_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "GIT_"];
+const FORBIDDEN_LAUNCHER_ENV_EXACT: &[&str] = &["BASH_ENV", "ENV", "IFS", "CDPATH", "SHELLOPTS"];
+
+/// Validates a custom launcher ID slug (`[a-z0-9][a-z0-9_-]{0,63}`), rejecting
+/// reserved built-in launcher names.
+pub fn validate_custom_launcher_id(raw: &str) -> Result<String, String> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 64 {
+        return Err("Custom launcher id must be 1..=64 characters.".into());
+    }
+    let mut chars = id.chars();
+    let first = chars.next().unwrap_or_default();
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return Err(format!(
+            "Custom launcher id '{id}' must start with a lowercase ASCII letter or digit."
+        ));
+    }
+    if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_') {
+        return Err(format!(
+            "Custom launcher id '{id}' may only contain lowercase letters, digits, '-' or '_'."
+        ));
+    }
+    if RESERVED_LAUNCHER_IDS.contains(&id) {
+        return Err(format!(
+            "Custom launcher id '{id}' conflicts with a built-in launcher."
+        ));
+    }
+    Ok(id.to_string())
+}
+
+/// Validates a custom launcher executable name or path, refusing shell-injection
+/// metacharacters, flag-like leading `-`, whitespace, control characters, and `..` traversal.
+pub fn validate_custom_launcher_binary(raw: &str) -> Result<String, String> {
+    let bin = raw.trim();
+    if bin.is_empty() || bin.len() > 512 {
+        return Err("Custom launcher binary must be 1..=512 characters.".into());
+    }
+    if bin.starts_with('-') {
+        return Err("Custom launcher binary cannot begin with '-'.".into());
+    }
+    if bin
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || SHELL_INJECTION_METACHARS.contains(&c))
+    {
+        return Err(format!(
+            "Custom launcher binary '{bin}' contains disallowed whitespace or shell metacharacters."
+        ));
+    }
+    if Path::new(bin)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "Custom launcher binary '{bin}' cannot contain '..' path traversal components."
+        ));
+    }
+    Ok(bin.to_string())
+}
+
+impl CustomLauncherProfile {
+    /// Validates every field of a BYO custom launcher profile and returns a
+    /// trimmed canonical copy.
+    pub fn validated(&self) -> Result<Self, String> {
+        let id = validate_custom_launcher_id(&self.id)?;
+        let label = self.label.trim().to_string();
+        if label.is_empty() || label.len() > 80 {
+            return Err(format!(
+                "Custom launcher '{id}' label must be 1..=80 characters."
+            ));
+        }
+        if label.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        }) {
+            return Err(format!(
+                "Custom launcher '{id}' label contains disallowed control or bidi characters."
+            ));
+        }
+        let binary = validate_custom_launcher_binary(&self.binary)?;
+
+        if self.args.len() > MAX_CUSTOM_LAUNCHER_ARGS {
+            return Err(format!(
+                "Custom launcher '{id}' exceeds {MAX_CUSTOM_LAUNCHER_ARGS} arguments."
+            ));
+        }
+        let mut args = Vec::with_capacity(self.args.len());
+        for arg in &self.args {
+            if arg.len() > MAX_CUSTOM_LAUNCHER_ARG_BYTES {
+                return Err(format!(
+                    "Custom launcher '{id}' has an argument exceeding {MAX_CUSTOM_LAUNCHER_ARG_BYTES} bytes."
+                ));
+            }
+            if arg.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+                return Err(format!(
+                    "Custom launcher '{id}' argument contains NUL or newline characters."
+                ));
+            }
+            args.push(arg.clone());
+        }
+
+        if self.env.len() > MAX_CUSTOM_LAUNCHER_ENV {
+            return Err(format!(
+                "Custom launcher '{id}' exceeds {MAX_CUSTOM_LAUNCHER_ENV} environment entries."
+            ));
+        }
+        let mut env = std::collections::BTreeMap::new();
+        for (key, value) in &self.env {
+            let k = key.trim();
+            if k.is_empty()
+                || k.len() > 128
+                || !k.chars().enumerate().all(|(i, c)| {
+                    (i > 0 && c.is_ascii_digit()) || c.is_ascii_alphanumeric() || c == '_'
+                })
+                || k.chars().next().is_some_and(|c| c.is_ascii_digit())
+            {
+                return Err(format!(
+                    "Custom launcher '{id}' has invalid environment variable name '{k}'."
+                ));
+            }
+            let upper = k.to_ascii_uppercase();
+            if FORBIDDEN_LAUNCHER_ENV_EXACT.contains(&upper.as_str())
+                || FORBIDDEN_LAUNCHER_ENV_PREFIXES
+                    .iter()
+                    .any(|p| upper.starts_with(p))
+            {
+                return Err(format!(
+                    "Custom launcher '{id}' cannot override protected environment variable '{k}'."
+                ));
+            }
+            if value.len() > MAX_CUSTOM_LAUNCHER_ENV_VAL_BYTES || value.contains('\0') {
+                return Err(format!(
+                    "Custom launcher '{id}' environment value for '{k}' is too long or contains NUL."
+                ));
+            }
+            env.insert(k.to_string(), value.clone());
+        }
+
+        let ready_pattern = match &self.ready_pattern {
+            Some(pat) => {
+                let trimmed = pat.trim();
+                if trimmed.is_empty() || trimmed.len() > 256 {
+                    return Err(format!(
+                        "Custom launcher '{id}' ready_pattern must be 1..=256 characters."
+                    ));
+                }
+                if trimmed.chars().any(|c| c.is_control()) {
+                    return Err(format!(
+                        "Custom launcher '{id}' ready_pattern contains control characters."
+                    ));
+                }
+                regex::Regex::new(trimmed).map_err(|e| {
+                    format!("Custom launcher '{id}' ready_pattern is not a valid regex: {e}")
+                })?;
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+
+        Ok(Self {
+            id,
+            label,
+            binary,
+            args,
+            env,
+            mode: self.mode,
+            ready_pattern,
+        })
+    }
+}
+
+/// Validates and canonicalizes a slice of BYO custom launcher profiles,
+/// enforcing bounded count and unique IDs.
+pub fn validate_custom_launchers(
+    profiles: &[CustomLauncherProfile],
+) -> Result<Vec<CustomLauncherProfile>, String> {
+    if profiles.len() > MAX_CUSTOM_LAUNCHERS {
+        return Err(format!(
+            "At most {MAX_CUSTOM_LAUNCHERS} custom launchers may be configured."
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut validated = Vec::with_capacity(profiles.len());
+    for profile in profiles {
+        let clean = profile.validated()?;
+        if !seen.insert(clean.id.clone()) {
+            return Err(format!("Duplicate custom launcher id '{}'.", clean.id));
+        }
+        validated.push(clean);
+    }
+    Ok(validated)
+}
+
+fn custom_launchers_from_config(cfg: &ToolConfig) -> Vec<CustomLauncherProfile> {
+    let Some(raw) = cfg.unknown.get(CUSTOM_LAUNCHERS_KEY) else {
+        return Vec::new();
+    };
+    let Ok(items) = serde_json::from_value::<Vec<serde_json::Value>>(raw.clone()) else {
+        log::warn!(target: "tool_config", "ignoring malformed {CUSTOM_LAUNCHERS_KEY} array in tools.json");
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for item in items.into_iter().take(MAX_CUSTOM_LAUNCHERS) {
+        match serde_json::from_value::<CustomLauncherProfile>(item)
+            .map_err(|e| e.to_string())
+            .and_then(|p| p.validated())
+        {
+            Ok(valid) => {
+                if seen.insert(valid.id.clone()) {
+                    out.push(valid);
+                }
+            }
+            Err(err) => {
+                log::warn!(target: "tool_config", "ignoring invalid custom launcher in tools.json: {err}");
+            }
+        }
+    }
+    out
+}
+
+fn custom_launchers_map_from_config(
+    cfg: &ToolConfig,
+) -> std::collections::BTreeMap<String, String> {
+    custom_launchers_from_config(cfg)
+        .into_iter()
+        .map(|p| (p.id, p.binary))
+        .collect()
+}
+
+/// Returns all validated BYO custom CLI launcher profiles stored in `tools.json`.
+pub fn custom_launchers() -> Vec<CustomLauncherProfile> {
+    load()
+        .map(|cfg| custom_launchers_from_config(&cfg))
+        .unwrap_or_default()
+}
+
+/// Looks up one validated BYO custom CLI launcher profile by `id`.
+pub fn custom_launcher(id: &str) -> Option<CustomLauncherProfile> {
+    let trimmed = id.trim();
+    custom_launchers()
+        .into_iter()
+        .find(|profile| profile.id == trimmed)
+}
+
+/// Validates and persists BYO custom CLI launcher profiles to `tools.json`.
+pub fn set_custom_launchers(
+    profiles: Vec<CustomLauncherProfile>,
+) -> Result<Vec<CustomLauncherProfile>, String> {
+    let validated = validate_custom_launchers(&profiles)?;
+    update(|cfg| {
+        if validated.is_empty() {
+            cfg.unknown.remove(CUSTOM_LAUNCHERS_KEY);
+        } else {
+            let val = serde_json::to_value(&validated)
+                .map_err(|e| format!("failed to serialize custom launchers: {e}"))?;
+            cfg.unknown.insert(CUSTOM_LAUNCHERS_KEY.to_string(), val);
+        }
+        Ok(())
+    })?;
+    Ok(validated)
+}
+
+/// Wave-3 IPC helper: lists validated BYO custom CLI launchers from `tools.json`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_custom_launchers_list(
+) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || Ok(custom_launchers())).await
+}
+
+/// Wave-3 IPC helper: validates and persists BYO custom CLI launchers to `tools.json`.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_custom_launchers_save(
+    profiles: Vec<CustomLauncherProfile>,
+) -> Result<Vec<CustomLauncherProfile>, crate::ipc_error::IpcError> {
+    crate::commands::off_thread(move || {
+        set_custom_launchers(profiles).map_err(crate::ipc_error::CommandError::plain)
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -6922,7 +7393,6 @@ mod model_setting_tests {
         for (subdir, lock_file) in [
             (None, "instance.lock"),
             (Some("gitpulsed"), "gitpulsed.lock"),
-            (Some("pty-host"), "ptyd-v1.lock"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let legacy = root.path().join("GitPulse");
@@ -6946,6 +7416,151 @@ mod model_setting_tests {
             assert!(!target.exists());
             drop(held);
         }
+
+        // A live `gitpulse-ptyd` lock in `GitPulse/pty-host` does not block
+        // profile migration, and `pty-host` is left in `GitPulse/` for
+        // `LegacyHost` recovery rather than copied into `Waylode/`.
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("pty-host/receipts")).unwrap();
+        fs::write(legacy.join("tools.json"), "{}").unwrap();
+        fs::write(legacy.join("pty-host/receipts/r1.json"), "{}").unwrap();
+        let held_ptyd = match crate::daemon_lock::acquire_named(
+            &legacy.join("pty-host"),
+            "ptyd-v5.lock",
+            "0.1.0",
+        ) {
+            crate::daemon_lock::Acquire::Held(lock) => lock,
+            other => panic!("failed to acquire ptyd-v5.lock: {other:?}"),
+        };
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 1 });
+        assert!(target.join("tools.json").exists());
+        assert!(!target.join("pty-host").exists());
+        drop(held_ptyd);
+    }
+
+    #[test]
+    fn profile_migration_respects_shipped_bundle_id_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+        for non_shipped in [
+            None,
+            Some("dev.vbcr.waylode.e2e"),
+            Some("dev.vbcr.gitpulse"),
+            Some("com.gitpulse.desktop"),
+        ] {
+            let outcome = migrate_profile_in_for_bundle(
+                &legacy,
+                &target,
+                non_shipped,
+                crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
+            )
+            .unwrap();
+            assert_eq!(outcome, ProfileMigrationOutcome::NothingToMigrate);
+            assert!(
+                !target.exists(),
+                "target must stay absent for {non_shipped:?}"
+            );
+        }
+
+        let outcome = migrate_profile_in_for_bundle(
+            &legacy,
+            &target,
+            Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER),
+            crate::desktop::identity_migration::SHIPPED_IDENTIFIER,
+        )
+        .unwrap();
+        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 1 });
+        assert!(target.join("tools.json").exists());
+    }
+
+    #[test]
+    fn profile_migration_tolerates_single_instance_lock_and_socket_in_target() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(legacy.join("nested")).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+        fs::write(legacy.join("nested/workbench.sqlite"), "db").unwrap();
+
+        // Single-instance ownership creates Waylode/instance.lock and instance.sock
+        // before profile migration runs; this must not trigger TargetAlreadyExists.
+        let held = match crate::daemon_lock::acquire_named(&target, "instance.lock", "0.2.0") {
+            crate::daemon_lock::Acquire::Held(lock) => lock,
+            other => panic!("failed to acquire target instance.lock: {other:?}"),
+        };
+        fs::write(target.join("instance.sock"), "").unwrap();
+
+        let outcome = migrate_profile_in(&legacy, &target).unwrap();
+        assert_eq!(outcome, ProfileMigrationOutcome::Copied { files: 2 });
+        assert_eq!(
+            fs::read_to_string(target.join("tools.json")).unwrap(),
+            "{\"version\":1}"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("nested/workbench.sqlite")).unwrap(),
+            "db"
+        );
+        assert!(target.join("instance.lock").exists());
+        assert!(target.join("instance.sock").exists());
+        drop(held);
+    }
+
+    #[test]
+    fn profile_migration_blocked_by_live_process_aborts_or_retries_without_lockout() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("GitPulse");
+        let target = root.path().join("Waylode");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("tools.json"), "{\"version\":1}").unwrap();
+
+        let mut held = Some(
+            match crate::daemon_lock::acquire_named(
+                &legacy.join("gitpulsed"),
+                "gitpulsed.lock",
+                "0.1.0",
+            ) {
+                crate::daemon_lock::Acquire::Held(lock) => lock,
+                other => panic!("failed to acquire legacy gitpulsed lock: {other:?}"),
+            },
+        );
+
+        // User chooses Quit -> returns Err so Waylode never boots into an empty
+        // Waylode/ profile that would permanently trigger TargetAlreadyExists.
+        let mut prompted = Vec::new();
+        let aborted = resolve_profile_migration_with(
+            &legacy,
+            &target,
+            || migrate_profile_in(&legacy, &target),
+            |reason| {
+                prompted.push(reason.to_string());
+                false
+            },
+        );
+        assert!(aborted.is_err());
+        assert_eq!(prompted.len(), 1);
+        assert!(prompted[0].contains("gitpulsed.lock"), "{prompted:?}");
+        assert!(!target.exists());
+
+        // User stops gitpulsed and clicks Retry -> migration succeeds cleanly.
+        let retried = resolve_profile_migration_with(
+            &legacy,
+            &target,
+            || migrate_profile_in(&legacy, &target),
+            |_| {
+                drop(held.take());
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(retried, ProfileMigrationOutcome::Copied { files: 1 });
+        assert!(target.join("tools.json").exists());
     }
 
     #[test]
@@ -6984,6 +7599,106 @@ mod model_setting_tests {
             // Corrupt JSON falls back to `Ask`.
             write_raw(path, "{ broken");
             assert_eq!(shared_checkout_guard(), SharedCheckoutGuardMode::Ask);
+        });
+    }
+
+    #[test]
+    fn custom_launchers_roundtrip_and_strict_validation() {
+        with_temp_config(|path| {
+            assert!(custom_launchers().is_empty());
+
+            let opencode = CustomLauncherProfile {
+                id: "opencode".into(),
+                label: "OpenCode".into(),
+                binary: "/opt/homebrew/bin/opencode".into(),
+                args: vec!["acp".into()],
+                env: [("OPENCODE_NO_COLOR".into(), "1".into())]
+                    .into_iter()
+                    .collect(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: Some(r"^ready>".into()),
+            };
+            let gemini = CustomLauncherProfile {
+                id: "gemini-cli".into(),
+                label: "Gemini CLI".into(),
+                binary: "gemini".into(),
+                args: vec!["--experimental-acp".into()],
+                env: Default::default(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+            };
+            let saved = set_custom_launchers(vec![opencode.clone(), gemini.clone()])
+                .expect("valid custom launchers should save");
+            assert_eq!(saved.len(), 2);
+
+            invalidate_cache();
+            let loaded = custom_launchers();
+            assert_eq!(loaded, vec![opencode.clone(), gemini.clone()]);
+            assert_eq!(custom_launcher("opencode"), Some(opencode.clone()));
+
+            // Verify snake_case wire format in tools.json and preservation of unknown keys.
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["custom_launchers"][0]["mode"], "acp");
+            assert_eq!(stored["custom_launchers"][0]["ready_pattern"], "^ready>");
+
+            // Shell injection metacharacters in binary are rejected fail-closed.
+            for bad_bin in [
+                "opencode; rm -rf /",
+                "opencode && id",
+                "opencode | cat",
+                "$(whoami)",
+                "`id`",
+                "opencode --flag",
+                "-opencode",
+                "../evil/bin",
+                "bin\nnewline",
+            ] {
+                let mut bad = opencode.clone();
+                bad.binary = bad_bin.into();
+                assert!(
+                    set_custom_launchers(vec![bad]).is_err(),
+                    "binary {bad_bin:?} must be rejected"
+                );
+            }
+
+            // Invalid ID slugs, reserved IDs, duplicates, and dangerous env vars are rejected.
+            for bad_id in ["", "OpenCode", "-bad", "bad id", "claude", "codex", "a/b"] {
+                let mut bad = opencode.clone();
+                bad.id = bad_id.into();
+                assert!(
+                    set_custom_launchers(vec![bad]).is_err(),
+                    "id {bad_id:?} must be rejected"
+                );
+            }
+            assert!(set_custom_launchers(vec![opencode.clone(), opencode.clone()]).is_err());
+
+            let mut bad_env = opencode.clone();
+            bad_env
+                .env
+                .insert("LD_PRELOAD".into(), "/tmp/evil.so".into());
+            assert!(set_custom_launchers(vec![bad_env]).is_err());
+
+            let mut bad_regex = opencode.clone();
+            bad_regex.ready_pattern = Some("[unclosed".into());
+            assert!(set_custom_launchers(vec![bad_regex]).is_err());
+
+            // Valid entries were never overwritten by failed saves; malformed disk rows drop individually.
+            write_raw(
+                path,
+                r#"{"version":1,"custom_launchers":[{"id":"goose","label":"Goose","binary":"goose","mode":"Terminal"},{"id":"bad;id","label":"Bad","binary":"sh -c evil"}]}"#,
+            );
+            let recovered = custom_launchers();
+            assert_eq!(recovered.len(), 1);
+            assert_eq!(recovered[0].id, "goose");
+            assert_eq!(recovered[0].mode, CustomLauncherMode::Terminal);
+
+            // Wire serialization always emits `args`, `env`, and `ready_pattern`
+            // even when empty/`None` so TS callers never see `undefined`.
+            let serialized = serde_json::to_value(&recovered[0]).unwrap();
+            assert_eq!(serialized["args"], serde_json::json!([]));
+            assert_eq!(serialized["env"], serde_json::json!({}));
+            assert!(serialized.get("ready_pattern").is_some_and(|v| v.is_null()));
         });
     }
 
@@ -7106,6 +7821,9 @@ mod model_setting_tests {
         );
     }
 
+    // Unix only: there `desktop::instance` takes `instance.lock`; the fixture
+    // below rewrites the owner record, which Windows' share mode refuses.
+    #[cfg(unix)]
     #[test]
     fn profile_migration_refuses_swap_when_target_instance_lock_is_held() {
         let root = tempfile::tempdir().unwrap();
@@ -7120,6 +7838,14 @@ mod model_setting_tests {
                 crate::daemon_lock::Acquire::Held(lock) => lock,
                 other => panic!("expected Held, got {other:?}"),
             };
+        // A lock this process holds is its own single-instance claim and does
+        // not block, so name another process as the holder, as a second live
+        // Waylode records itself.
+        fs::write(
+            target.join("instance.lock"),
+            format!("{}\n0.2.0-beta.1\n", std::process::id().wrapping_add(1)),
+        )
+        .unwrap();
         let outcome = migrate_profile_in(&legacy, &target).unwrap();
         assert!(
             matches!(outcome, ProfileMigrationOutcome::BlockedByLiveProcess(ref why) if why.contains("target instance.lock")),

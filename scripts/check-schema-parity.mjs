@@ -28,7 +28,7 @@
  *   GitPulse keeps a copy it builds its side of the seam against. That row
  *   compares the two files byte for byte.
  *
- * - GitPulse serves 11 `devmap_*` tools through gitpulse-mcp without vendoring
+ * - GitPulse serves 12 `devmap_*` tools through gitpulse-mcp without vendoring
  *   devmap-serve, so no Rust test can see upstream's `TOOL_NAMES`. That row
  *   asserts GitPulse's names are a subset of devmap-serve's at the vendored
  *   DevCouncil commit.

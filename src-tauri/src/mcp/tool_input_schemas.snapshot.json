@@ -44,6 +44,58 @@
     ],
     "type": "object"
   },
+  "devmap_ask_evidence": {
+    "additionalProperties": false,
+    "properties": {
+      "budget": {
+        "description": "Maximum tokens of results",
+        "maximum": 200000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "languages": {
+        "description": "Restrict to files in these languages, as the index labels them (`rust`, `typescript`); a language no indexed file has is refused (each item at most 64 characters)",
+        "items": {
+          "maxLength": 64,
+          "type": "string"
+        },
+        "maxItems": 16,
+        "type": "array"
+      },
+      "min_confidence": {
+        "description": "Minimum edge confidence in [0,1] (default 0.0)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "paths": {
+        "description": "Restrict to files under these repository-relative path prefixes (`src/`); a prefix that matches no indexed file is refused (each item at most 4096 characters)",
+        "items": {
+          "maxLength": 4096,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "query": {
+        "description": "A plain-language question or description of behaviour. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "query"
+    ],
+    "type": "object"
+  },
   "devmap_clones": {
     "additionalProperties": false,
     "properties": {
@@ -3856,7 +3908,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree before advancing target_branch. No verification command runs, so the landing is not recorded as verified and refs/gitpulse/green is not advanced; green_ref_note says so (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
               "type": "boolean"
             },
             "worktree_path": {

@@ -31,7 +31,8 @@
     type ComposedBlastRadius,
   } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
-  import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
+  import LazyMount from "./LazyMount.svelte";
+  import { loadBlastRadiusPanel } from "./lazyLoaders";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   // The rail already derives its per-file verdict from these; the composer
   // used to re-render the raw report beside it, which is how the two came to
@@ -423,12 +424,16 @@
       {/if}
     </div>
 
-    <BlastRadiusPanel
-      {blast}
-      loading={blastLoading}
-      title={stagedFiles.length === 1
-        ? "Blast radius · 1 staged file"
-        : `Blast radius · all ${stagedFiles.length} staged files`}
+    <LazyMount
+      load={loadBlastRadiusPanel}
+      name="Blast radius"
+      props={{
+        blast,
+        loading: blastLoading,
+        title: stagedFiles.length === 1
+          ? "Blast radius · 1 staged file"
+          : `Blast radius · all ${stagedFiles.length} staged files`,
+      }}
     />
   {/if}
 

@@ -11,9 +11,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -445,6 +445,291 @@ impl PortlessSnapshot {
 /// [`PortlessSnapshot`] and asks it about each.
 pub fn detect_worktree_routes(worktree_path: &str, branch: Option<&str>) -> Vec<WorktreeRouteInfo> {
     PortlessSnapshot::load().detect(worktree_path, branch)
+}
+
+/// Filename written inside each provisioned worktree for isolated `PORT` and
+/// `COMPOSE_PROJECT_NAME` environment variables.
+pub const ENV_WORKTREE_FILE: &str = ".env.worktree";
+
+const MAX_ENV_WORKTREE_BYTES: u64 = 1 << 20;
+
+/// Result of actively provisioning per-worktree port and environment isolation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorktreeEnvProvision {
+    pub port: u16,
+    pub base_port: u16,
+    pub reassigned: bool,
+    pub compose_project_name: String,
+    pub env_file: PathBuf,
+    pub preserved_user_keys: usize,
+}
+
+/// Checks whether `port` is currently unused on localhost: neither accepting
+/// connections nor bound on `127.0.0.1`.
+pub fn is_port_available(port: u16) -> bool {
+    if port == 0 || is_port_listening(port) {
+        return false;
+    }
+    TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)).is_ok()
+}
+
+fn candidate_identity_name(worktree_path: &Path, branch: Option<&str>) -> String {
+    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+        return b.to_owned();
+    }
+    if let Some(name) = worktree_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.trim().is_empty())
+    {
+        return name;
+    }
+    worktree_path.to_string_lossy().into_owned()
+}
+
+/// Pure testable port allocator over [`FALLBACK_PORT_BASE`]..`+FALLBACK_PORT_SPAN`.
+/// Returns `(allocated_port, base_hash_port, reassigned)`.
+pub(crate) fn allocate_worktree_port_with(
+    candidate_name: &str,
+    occupied_ports: &HashSet<u16>,
+    is_free: impl Fn(u16) -> bool,
+) -> Result<(u16, u16, bool), String> {
+    let base = hash_port(candidate_name);
+    let base_offset = u64::from(base.saturating_sub(FALLBACK_PORT_BASE));
+    for step in 0..FALLBACK_PORT_SPAN {
+        let slot = (base_offset + step) % FALLBACK_PORT_SPAN;
+        let port = FALLBACK_PORT_BASE + u16::try_from(slot).unwrap_or(0);
+        if !occupied_ports.contains(&port) && is_free(port) {
+            return Ok((port, base, step > 0));
+        }
+    }
+    Err(format!(
+        "no collision-free port available in {}..{} for {candidate_name:?}",
+        FALLBACK_PORT_BASE,
+        u64::from(FALLBACK_PORT_BASE) + FALLBACK_PORT_SPAN
+    ))
+}
+
+/// Deterministically allocates a collision-free port in `3100..4000` for a
+/// worktree, probing live localhost availability and skipping `occupied_ports`.
+pub fn allocate_worktree_port(
+    worktree_path: &Path,
+    branch: Option<&str>,
+    occupied_ports: &HashSet<u16>,
+) -> Result<(u16, u16, bool), String> {
+    let name = candidate_identity_name(worktree_path, branch);
+    allocate_worktree_port_with(&name, occupied_ports, is_port_available)
+}
+
+/// Deterministically computes a valid, collision-resistant Docker Compose
+/// `COMPOSE_PROJECT_NAME` (`[a-z0-9_-]`, <= 63 bytes) for `(worktree_path, branch)`.
+pub fn compose_project_name(worktree_path: &Path, branch: Option<&str>) -> String {
+    let canonical = std::fs::canonicalize(worktree_path)
+        .unwrap_or_else(|_| worktree_path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let label_source = candidate_identity_name(worktree_path, branch);
+    let mut slug: String = label_source
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    let slug = slug.trim_matches(|c| c == '-' || c == '_');
+    let slug = if slug.is_empty() { "worktree" } else { slug };
+
+    let mut hash_input = canonical;
+    hash_input.push('\0');
+    if let Some(b) = branch {
+        hash_input.push_str(b.trim());
+    }
+    let hash = fnv1a_64(hash_input.as_bytes());
+    let suffix = format!("{:06x}", hash & 0xff_ffff);
+    // "wl-" (3) + slug + "-" (1) + suffix (6) <= 63 -> slug <= 53 bytes
+    let mut clipped: String = slug.chars().take(53).collect();
+    while clipped.ends_with('-') || clipped.ends_with('_') {
+        clipped.pop();
+    }
+    if clipped.is_empty() {
+        clipped.push_str("wt");
+    }
+    format!("wl-{clipped}-{suffix}")
+}
+
+fn parse_env_assignment_key(line: &str) -> Option<(bool, &str)> {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (exported, rest) = match trimmed.strip_prefix("export") {
+        Some(after) if after.starts_with(char::is_whitespace) => (true, after.trim_start()),
+        _ => (false, trimmed),
+    };
+    let (key, _val) = rest.split_once('=')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((exported, key))
+}
+
+/// Writes or updates `<worktree_path>/.env.worktree` with `PORT` and
+/// `COMPOSE_PROJECT_NAME` while preserving every user-owned key, comment,
+/// and ordering. Returns the count of preserved user-owned keys.
+pub fn sync_worktree_env_file(
+    worktree_path: &Path,
+    port: u16,
+    compose_project_name: &str,
+) -> Result<usize, String> {
+    if !worktree_path.is_dir() {
+        return Err(format!(
+            "worktree path does not exist or is not a directory: {}",
+            worktree_path.display()
+        ));
+    }
+    let env_path = worktree_path.join(ENV_WORKTREE_FILE);
+    let existing = match std::fs::symlink_metadata(&env_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "{} must be a regular file, not a symlink or directory",
+                    env_path.display()
+                ));
+            }
+            if meta.len() > MAX_ENV_WORKTREE_BYTES {
+                return Err(format!(
+                    "{} exceeds {} bytes",
+                    env_path.display(),
+                    MAX_ENV_WORKTREE_BYTES
+                ));
+            }
+            Some(
+                std::fs::read_to_string(&env_path)
+                    .map_err(|e| format!("could not read {}: {e}", env_path.display()))?,
+            )
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("could not inspect {}: {e}", env_path.display())),
+    };
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut saw_port = false;
+    let mut saw_compose = false;
+    let mut preserved_user_keys = 0usize;
+
+    if let Some(ref content) = existing {
+        for raw_line in content.lines() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            match parse_env_assignment_key(line) {
+                Some((exported, "PORT")) => {
+                    if !saw_port {
+                        let prefix = if exported { "export " } else { "" };
+                        out_lines.push(format!("{prefix}PORT={port}"));
+                        saw_port = true;
+                    }
+                }
+                Some((exported, "COMPOSE_PROJECT_NAME")) => {
+                    if !saw_compose {
+                        let prefix = if exported { "export " } else { "" };
+                        out_lines.push(format!(
+                            "{prefix}COMPOSE_PROJECT_NAME={compose_project_name}"
+                        ));
+                        saw_compose = true;
+                    }
+                }
+                Some(_) => {
+                    preserved_user_keys += 1;
+                    out_lines.push(line.to_owned());
+                }
+                None => {
+                    out_lines.push(line.to_owned());
+                }
+            }
+        }
+    } else {
+        out_lines.push("# Managed by Waylode per-worktree isolation".to_owned());
+    }
+
+    if !saw_port {
+        out_lines.push(format!("PORT={port}"));
+    }
+    if !saw_compose {
+        out_lines.push(format!("COMPOSE_PROJECT_NAME={compose_project_name}"));
+    }
+
+    let mut rendered = out_lines.join("\n");
+    rendered.push('\n');
+
+    let tmp_path = worktree_path.join(format!(
+        "{ENV_WORKTREE_FILE}.tmp.{}.{:08x}",
+        std::process::id(),
+        fnv1a_64(compose_project_name.as_bytes()) as u32
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut tmp = options
+        .open(&tmp_path)
+        .map_err(|e| format!("could not create temp {}: {e}", tmp_path.display()))?;
+    use std::io::Write as _;
+    if let Err(e) = tmp
+        .write_all(rendered.as_bytes())
+        .and_then(|()| tmp.sync_all())
+    {
+        drop(tmp);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("could not write {}: {e}", tmp_path.display()));
+    }
+    drop(tmp);
+    if let Err(e) = std::fs::rename(&tmp_path, &env_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("could not update {}: {e}", env_path.display()));
+    }
+    Ok(preserved_user_keys)
+}
+
+/// Actively provisions collision-free `PORT`, `COMPOSE_PROJECT_NAME`, and
+/// `.env.worktree` isolation for `worktree_path`.
+pub fn provision_worktree_env(
+    worktree_path: &Path,
+    branch: Option<&str>,
+) -> Result<WorktreeEnvProvision, String> {
+    let snapshot = PortlessSnapshot::load();
+    let occupied: HashSet<u16> = snapshot.routes.iter().map(|r| r.port).collect();
+    provision_worktree_env_with(worktree_path, branch, &occupied, is_port_available)
+}
+
+pub(crate) fn provision_worktree_env_with(
+    worktree_path: &Path,
+    branch: Option<&str>,
+    occupied_ports: &HashSet<u16>,
+    is_free: impl Fn(u16) -> bool,
+) -> Result<WorktreeEnvProvision, String> {
+    let name = candidate_identity_name(worktree_path, branch);
+    let (port, base_port, reassigned) =
+        allocate_worktree_port_with(&name, occupied_ports, is_free)?;
+    let compose = compose_project_name(worktree_path, branch);
+    let preserved_user_keys = sync_worktree_env_file(worktree_path, port, &compose)?;
+    Ok(WorktreeEnvProvision {
+        port,
+        base_port,
+        reassigned,
+        compose_project_name: compose,
+        env_file: worktree_path.join(ENV_WORKTREE_FILE),
+        preserved_user_keys,
+    })
 }
 
 /// Test-only count of attempts to read `routes.json`, so a test can prove how
@@ -989,6 +1274,127 @@ mod tests {
         for _ in 0..3 {
             assert!(attributed(Some("feat/x"), "zz", "feat-x.localhost"));
             assert!(attributed(Some("feat-x"), "zz", "feat-x.localhost"));
+        }
+    }
+
+    #[test]
+    fn allocate_worktree_port_avoids_occupied_and_listening_ports_deterministically() {
+        let base = hash_port("feat/api");
+        let mut occupied = HashSet::new();
+        let (p0, b0, reassigned0) =
+            allocate_worktree_port_with("feat/api", &occupied, |_| true).unwrap();
+        assert_eq!(p0, base);
+        assert_eq!(b0, base);
+        assert!(!reassigned0);
+
+        // Colliding on base port advances deterministically to next free port.
+        occupied.insert(base);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_live = listener.local_addr().unwrap().port();
+        let next_slot = FALLBACK_PORT_BASE
+            + u16::try_from((u64::from(base - FALLBACK_PORT_BASE) + 1) % FALLBACK_PORT_SPAN)
+                .unwrap();
+        let (p1, b1, reassigned1) =
+            allocate_worktree_port_with("feat/api", &occupied, |p| p != busy_live).unwrap();
+        assert_eq!(b1, base);
+        assert_eq!(p1, next_slot);
+        assert!(reassigned1);
+        assert!((FALLBACK_PORT_BASE..FALLBACK_PORT_BASE + FALLBACK_PORT_SPAN as u16).contains(&p1));
+
+        // Exhausted span fails closed.
+        let err = allocate_worktree_port_with("feat/api", &occupied, |_| false).unwrap_err();
+        assert!(err.contains("no collision-free port"), "{err}");
+    }
+
+    #[test]
+    fn compose_project_name_is_valid_and_disambiguates_similar_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt_a = dir.path().join("wt-a");
+        let wt_b = dir.path().join("wt-b");
+        std::fs::create_dir_all(&wt_a).unwrap();
+        std::fs::create_dir_all(&wt_b).unwrap();
+
+        let a = compose_project_name(&wt_a, Some("feat/auth"));
+        let b = compose_project_name(&wt_a, Some("feat-auth"));
+        let c = compose_project_name(&wt_b, Some("feat/auth"));
+        for name in [&a, &b, &c] {
+            assert!(name.len() <= 63, "{name}");
+            assert!(
+                name.bytes().all(|ch| ch.is_ascii_lowercase()
+                    || ch.is_ascii_digit()
+                    || ch == b'-'
+                    || ch == b'_'),
+                "{name}"
+            );
+        }
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a, compose_project_name(&wt_a, Some("feat/auth")));
+    }
+
+    #[test]
+    fn provision_worktree_env_writes_and_updates_env_worktree_preserving_user_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = dir.path().join("lane-alpha");
+        std::fs::create_dir_all(&wt).unwrap();
+        let env_path = wt.join(ENV_WORKTREE_FILE);
+        std::fs::write(
+            &env_path,
+            "# User custom settings\nDATABASE_URL=postgres://localhost/mydb\nexport PORT=9999\nSTRIPE_MODE=test\n",
+        )
+        .unwrap();
+
+        let mut occupied = HashSet::new();
+        occupied.insert(hash_port("feat/lane-alpha"));
+        let prov =
+            provision_worktree_env_with(&wt, Some("feat/lane-alpha"), &occupied, |_| true).unwrap();
+        assert!(prov.reassigned);
+        assert_ne!(prov.port, prov.base_port);
+        assert_eq!(prov.preserved_user_keys, 2);
+
+        let content = std::fs::read_to_string(&env_path).unwrap();
+        assert!(content.contains("# User custom settings"), "{content}");
+        assert!(
+            content.contains("DATABASE_URL=postgres://localhost/mydb"),
+            "{content}"
+        );
+        assert!(content.contains("STRIPE_MODE=test"), "{content}");
+        assert!(
+            content.contains(&format!("export PORT={}", prov.port)),
+            "{content}"
+        );
+        assert!(
+            content.contains(&format!(
+                "COMPOSE_PROJECT_NAME={}",
+                prov.compose_project_name
+            )),
+            "{content}"
+        );
+        assert!(!content.contains("PORT=9999"), "{content}");
+
+        // Second sync updates in-place without duplicating keys.
+        let prov2 =
+            provision_worktree_env_with(&wt, Some("feat/lane-alpha"), &HashSet::new(), |_| true)
+                .unwrap();
+        let content2 = std::fs::read_to_string(&env_path).unwrap();
+        assert_eq!(content2.matches("PORT=").count(), 1, "{content2}");
+        assert_eq!(
+            content2.matches("COMPOSE_PROJECT_NAME=").count(),
+            1,
+            "{content2}"
+        );
+        assert_eq!(prov2.port, prov2.base_port);
+
+        // Symlinked .env.worktree is refused fail-closed.
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.env");
+            std::fs::write(&target, "SECRET=1\n").unwrap();
+            std::fs::remove_file(&env_path).unwrap();
+            std::os::unix::fs::symlink(&target, &env_path).unwrap();
+            let err = sync_worktree_env_file(&wt, 3500, "wl-test").unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "SECRET=1\n");
         }
     }
 }

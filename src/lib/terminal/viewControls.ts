@@ -33,8 +33,8 @@ export function clampTerminalFontSize(size: number): number {
  */
 export const TERMINAL_SCROLLBACK_MIN = 100;
 export const TERMINAL_SCROLLBACK_MAX = 50_000;
-export const TERMINAL_SCROLLBACK_DEFAULT = 5_000;
-export const TERMINAL_AGENT_SCROLLBACK_DEFAULT = 1_000;
+export const TERMINAL_SCROLLBACK_DEFAULT = 10_000;
+export const TERMINAL_AGENT_SCROLLBACK_DEFAULT = 4_000;
 
 /** Whole rows within the bounds; anything unreadable takes `fallback`. */
 export function clampTerminalScrollback(value: unknown, fallback: number): number {

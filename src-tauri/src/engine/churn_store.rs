@@ -291,7 +291,7 @@ fn unpinned_store() -> &'static Mutex<Store> {
     UNPINNED_STORE.get_or_init(|| Mutex::new(Store::memory(MEMORY_ROWS)))
 }
 
-/// Best-effort, non-blocking idle trim across already-open churn SQLite stores.
+/// Best-effort bounded idle trim across already-open churn SQLite stores.
 pub(crate) fn trim_idle() -> usize {
     let mut trimmed = 0usize;
     for slot in [&PINNED_STORE, &UNPINNED_STORE] {
@@ -301,11 +301,7 @@ pub(crate) fn trim_idle() -> usize {
         let Ok(store) = mutex.try_lock() else {
             continue;
         };
-        if store
-            .conn
-            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")
-            .is_ok()
-        {
+        if crate::idle_trim::trim_sqlite_connection(&store.conn) {
             trimmed += 1;
         }
     }

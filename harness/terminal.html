@@ -351,6 +351,43 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           // Repository logos: GitPulse ships an icon, Other has none, so the
           // session list draws one logo and one set of initials.
           case "cmd_list_repo_files": return args?.repoPath === "/fixture/GitPulse" ? ["src-tauri/icons/128x128.png", "src/lib.ts", "src/main.ts"] : ["src/main.ts"];
+          case "cmd_resolve_path_target": {
+            const raw = String(args?.path ?? "").replace(/\\/g, "/");
+            const base = String(args?.baseDir ?? "/fixture/GitPulse").replace(/\\/g, "/").replace(/\/+$/, "");
+            const combined = raw.startsWith("/") ? raw : `${base}/${raw}`;
+            const segs = [];
+            for (const part of combined.split("/")) {
+              if (!part || part === ".") continue;
+              if (part === "..") segs.pop();
+              else segs.push(part);
+            }
+            const canonicalPath = `/${segs.join("/")}`;
+            const fixtureRepos = ["/fixture/GitPulse", "/fixture/Other"];
+            const gitRoot = fixtureRepos.find((root) => canonicalPath === root || canonicalPath.startsWith(`${root}/`)) ?? null;
+            const relativeToGitRoot = gitRoot
+              ? (canonicalPath === gitRoot ? "" : canonicalPath.slice(gitRoot.length + 1))
+              : null;
+            const isDir = canonicalPath === gitRoot || raw.endsWith("/");
+            const lastSlash = canonicalPath.lastIndexOf("/");
+            const folderPath = isDir ? canonicalPath : (lastSlash > 0 ? canonicalPath.slice(0, lastSlash) : "/");
+            const fileName = isDir ? null : canonicalPath.slice(lastSlash + 1);
+            return {
+              exists: true,
+              targetKind: isDir ? "directory" : "file",
+              canonicalPath,
+              folderPath,
+              fileName,
+              gitRoot,
+              relativeToGitRoot,
+            };
+          }
+          case "cmd_list_folder_files":
+            return {
+              folderPath: String(args?.folderPath ?? "/fixture/folder"),
+              files: ["README.md"],
+              truncated: false,
+            };
+          case "cmd_get_folder_file_blob":
           case "cmd_get_file_blob":
             if (String(args?.filePath).endsWith(".png")) return { path: args.filePath, is_binary: true, is_image: true, mime: "image/png", text: null, base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", invalid_utf8_bytes: 0 };
             if (String(args?.filePath).endsWith(".svg")) return { path: args.filePath, is_binary: false, is_image: true, mime: "image/svg+xml", text: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="12" fill="currentColor"/></svg>', base64: null, invalid_utf8_bytes: 0, eol: "lf", disk_base: "fixture-svg" };
@@ -3664,11 +3701,12 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
           if (!typerBtn) throw new Error("Missing New session type button for G2");
           typerBtn.click();
           await waitFor(() => visible('#terminal-launcher-menu [role="option"]').length > 0);
-          check("G2: Session Typer trigger renders launcher icon and menu offers File Explorer + sidebar quick toggle", () => {
+          check("G2: Session Typer trigger renders launcher icon and menu offers a Files tab + Explorer quick toggle", () => {
             const hasTriggerIcon = Boolean(typerBtn.querySelector("[data-launcher-icon]"));
             const options = [...document.querySelectorAll('#terminal-launcher-menu [role="option"]')].map((el) => el.textContent?.trim());
             const hasSidebarToggle = Boolean(document.querySelector('#terminal-launcher-menu [data-testid="terminal-launcher-toggle-explorer"]'));
-            return hasTriggerIcon && options.includes("Explorer") && hasSidebarToggle;
+            // The file-tab kind is "Files"; "Explorer" names only the tree.
+            return hasTriggerIcon && options.includes("Files") && hasSidebarToggle;
           });
           await setLauncherType("Shell");
 
@@ -3759,7 +3797,7 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               Boolean(splitCtxMenu) &&
               splitCtxText.includes("New Split With…") &&
               splitCtxText.includes("New Shell") &&
-              splitCtxText.includes("New Explorer") &&
+              splitCtxText.includes("New Files pane") &&
               splitCtxText.includes("Flip Split Orientation") &&
               splitCtxText.includes("Swap Split Panes") &&
               splitCtxText.includes("Equalize Split Sizes") &&
@@ -4068,26 +4106,101 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
                 await waitFor(() => visible("[data-terminal-file-explorer-card]").length === 1);
               }
               const sawInnerExplorerBeforeDock = visible("[data-terminal-file-explorer-card]").length === 1;
+              // "Move Explorer to the dock" moves the tree: the dock's opens, the
+              // sidebar goes back to Git, and the file pane's own rail folds.
               const dockTerminalBtn = explorerPane?.querySelector('[data-testid="sidebar-explorer-dock-terminal"]');
               dockTerminalBtn?.click();
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 1 && visible("[data-terminal-file-explorer-card]").length === 0);
+              const movedState = {
+                dockTrees: visible('[data-testid="terminal-explorer-sidebar"]').length,
+                paneRails: visible("[data-terminal-file-explorer-card]").length,
+                sidebarOnGit: sidebarHost.querySelector('[data-testid="sidebar-view-git"]')?.getAttribute("aria-selected"),
+                docked: getStore(sidebarExplorerDocked),
+              };
               const autoCollapsedDuplicateTree =
-                visible('[data-testid="terminal-explorer-sidebar"]').length === 1 &&
-                visible("[data-terminal-file-explorer-card]").length === 0;
-              // One docked Explorer at a time: the button MOVES it, so the
-              // sidebar gives its copy up and goes back to Git.
-              await waitFor(() => !sidebarHost.querySelector('[data-testid="sidebar-explorer-pane"]'));
-              const movedIntoTerminal =
-                visible('[data-testid="terminal-explorer-sidebar"]').length === 1 &&
-                !visible('[data-testid="sidebar-explorer-pane"]').some((el) => sidebarHost.contains(el)) &&
-                sidebarHost.querySelector('[data-testid="sidebar-view-git"]')?.getAttribute("aria-selected") === "true";
+                movedState.dockTrees === 1 && movedState.paneRails === 0 && movedState.sidebarOnGit === "true" && movedState.docked === false;
 
-              // Choosing Explorer in the sidebar moves it back: the terminal's column closes.
-              sidebarHost.querySelector('[data-testid="sidebar-view-files"]')?.click();
+              // The strip toggle closes the dock's Explorer again
+              visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
               await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
-              const toggledDockClosed =
-                visible('[data-testid="terminal-explorer-sidebar"]').length === 0 &&
-                Boolean(await waitFor(() => sidebarHost.querySelector('[data-testid="sidebar-explorer-pane"]')));
+              const toggledDockClosed = visible('[data-testid="terminal-explorer-sidebar"]').length === 0;
+
+              // Back to the sidebar's Explorer for the one-tree check below
+              filesViewBtn?.click();
+              await waitFor(() => getStore(sidebarExplorerDocked) === true);
+
+              // G8a: one file tree per checkout. With the sidebar showing the
+              // Explorer, the dock's Explorer control must not open a second tree
+              // beside it; it hands focus to the sidebar's tree instead.
+              const spawnedBeforeOneTree = report.spawned;
+              const killedBeforeOneTree = report.killed;
+              const dockExplorerBtn = visible('[data-testid="dock-section-files"]')[0];
+              dockExplorerBtn?.click();
+              await wait(120);
+              const oneTreeDockAsides = visible('[data-testid="terminal-explorer-sidebar"]').length;
+              const oneTreeSidebarStillShown = Boolean(sidebarHost.querySelector('[data-testid="sidebar-explorer-pane"]')?.offsetParent);
+              const oneTreeKeptSessions = report.spawned === spawnedBeforeOneTree && report.killed === killedBeforeOneTree;
+              visible('[data-testid="dock-section-shell"]')[0]?.click();
+              await wait(40);
+              if (oneTreeDockAsides !== 0) throw new Error(`G8a: sidebar shows the Explorer, yet the dock opened ${oneTreeDockAsides} more file tree(s)`);
+              if (!oneTreeSidebarStillShown) throw new Error("G8a: the sidebar Explorer disappeared when the dock's Explorer control was used");
+              if (!oneTreeKeptSessions) throw new Error("G8a: using the dock's Explorer control spawned or killed a session");
+              check("G8a: with the sidebar on Explorer, the dock's Explorer control opens no second file tree and keeps every session", () => true);
+
+              // G8e: the dock's Explorer is a toggle beside Shell, not a place. With
+              // the sidebar on Git it shows the tree beside the panes (pressed,
+              // focus on the tree), hides it again, and from Console brings Shell
+              // forward with the tree showing, without touching a session.
+              sidebarNavStore.setView("git");
+              await waitFor(() => getStore(sidebarExplorerDocked) === false);
+              const spawnedBeforeToggle = report.spawned;
+              const killedBeforeToggle = report.killed;
+              const explorerToggle = () => visible('[data-testid="dock-section-files"]')[0];
+              explorerToggle()?.click();
+              const toggleAside = await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]')[0]);
+              await waitFor(() => toggleAside?.contains(document.activeElement));
+              const toggleOpened = Boolean(toggleAside) && explorerToggle()?.getAttribute("aria-pressed") === "true";
+              const toggleFocusedTree = Boolean(toggleAside?.contains(document.activeElement));
+              const shellStillPressed = visible('[data-testid="dock-section-shell"]')[0]?.getAttribute("aria-pressed") === "true";
+              explorerToggle()?.click();
+              await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
+              const toggleClosed = visible('[data-testid="terminal-explorer-sidebar"]').length === 0 && explorerToggle()?.getAttribute("aria-pressed") === "false";
+              visible('[data-testid="dock-section-console"]')[0]?.click();
+              await waitFor(() => visible('[data-testid="dock-section-console"]')[0]?.getAttribute("aria-pressed") === "true");
+              // The Console says what it is where a reader first meets it, without
+              // its caption overflowing, and its Shell link goes back to Shell.
+              const consoleCaption = await waitFor(() => visible('[data-testid="console-caption"]')[0]);
+              const consoleCaptionFits = Boolean(consoleCaption) && consoleCaption.scrollWidth <= consoleCaption.clientWidth + 1;
+              const consoleExplainsShell = visible('[data-testid="console-vs-shell"]').length === 1;
+              visible('[data-testid="console-open-shell"]')[0]?.click();
+              await waitFor(() => visible('[data-testid="dock-section-shell"]')[0]?.getAttribute("aria-pressed") === "true");
+              const consoleLinkToShell = visible('[data-testid="dock-section-shell"]')[0]?.getAttribute("aria-pressed") === "true";
+              // The Explorer toggle reads unpressed behind a lens: the tree is not on screen there.
+              visible('[data-testid="dock-section-console"]')[0]?.click();
+              await waitFor(() => visible('[data-testid="dock-section-console"]')[0]?.getAttribute("aria-pressed") === "true");
+              const unpressedBehindLens = explorerToggle()?.getAttribute("aria-pressed") === "false";
+              if (!consoleCaptionFits) throw new Error(`G8f: the Console caption overflows its row (${consoleCaption?.scrollWidth} > ${consoleCaption?.clientWidth})`);
+              if (!consoleExplainsShell) throw new Error("G8f: the empty Console does not tell itself apart from Shell");
+              if (!consoleLinkToShell) throw new Error("G8f: the Console's Shell link did not go back to Shell");
+              if (!unpressedBehindLens) throw new Error("G8f: the Explorer toggle reads pressed behind the Console lens");
+              check("G8f: the Console caption fits, the empty Console tells itself apart from Shell and links back to it, and the Explorer toggle is unpressed behind a lens", () => true);
+              explorerToggle()?.click();
+              await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 1);
+              const fromConsoleToShell =
+                visible('[data-testid="dock-section-shell"]')[0]?.getAttribute("aria-pressed") === "true" &&
+                visible('[data-testid="terminal-explorer-sidebar"]').length === 1;
+              explorerToggle()?.click();
+              await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]').length === 0);
+              const toggleKeptSessions = report.spawned === spawnedBeforeToggle && report.killed === killedBeforeToggle;
+              filesViewBtn?.click();
+              await waitFor(() => getStore(sidebarExplorerDocked) === true);
+              if (!toggleOpened) throw new Error("G8e: the dock's Explorer toggle did not show the tree beside the panes, pressed");
+              if (!toggleFocusedTree) throw new Error("G8e: opening the dock's Explorer did not put focus on its tree");
+              if (!shellStillPressed) throw new Error("G8e: showing the Explorer left Shell instead of sitting beside it");
+              if (!toggleClosed) throw new Error("G8e: the dock's Explorer toggle did not hide the tree again");
+              if (!fromConsoleToShell) throw new Error("G8e: the Explorer toggle from Console did not bring Shell forward with the tree");
+              if (!toggleKeptSessions) throw new Error("G8e: the Explorer toggle spawned or killed a session");
+              check("G8e: the dock's Explorer toggles the tree beside Shell (focus on the tree), hides it, and from Console brings Shell forward, keeping every session", () => true);
 
               // Collapse Sidebar to rail and verify rail view buttons expand back to Git
               sidebarHost.querySelector('[aria-label="Collapse sidebar"]')?.click();
@@ -4103,14 +4216,13 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               if (!openedStandaloneTab) throw new Error(`G8: expected 1 standalone tabpanel, got ${terminalPanels().length}`);
               if (!noDoubleClickErrorToast) throw new Error("G8: double-clicking a file in SidebarExplorerPane triggered an error toast");
               if (!sawInnerExplorerBeforeDock) throw new Error("G8: inner file explorer card did not open before docking");
-              if (!autoCollapsedDuplicateTree) throw new Error("G8: duplicate inner file tree did not auto-collapse on dock");
-              if (!movedIntoTerminal) throw new Error("G8: moving the Explorer into the terminal left the sidebar's copy on screen");
-              if (!toggledDockClosed) throw new Error("G8: choosing the sidebar's Explorer did not close the terminal's explorer column");
+              if (!autoCollapsedDuplicateTree) throw new Error(`G8: moving the Explorer to the dock did not open exactly one dock tree, fold the pane rail, and return the sidebar to Git: ${JSON.stringify(movedState)}`);
+              if (!toggledDockClosed) throw new Error("G8: the strip toggle did not close the dock's Explorer");
               if (!sawRailButtons) throw new Error("G8: missing collapsed rail Git/Explorer buttons");
               if (!clearedOuterExplorerDockedOnCollapse) throw new Error("G8: sidebarExplorerDocked was not cleared when Sidebar collapsed");
               if (!restoredGitView) throw new Error("G8: rail Git button did not restore Git view");
 
-              check("G8: Sidebar switches Git/Explorer, opens standalone file tab on Tab target, moves the Explorer between sidebar and terminal (never both) while auto-collapsing duplicate inner file tree, and expands from rail", () => true);
+              check("G8: Sidebar switches Git/Explorer, opens standalone file tab on Tab target, moves the Explorer to the dock (sidebar back to Git, pane rail folded), and expands from rail", () => true);
 
               // Clean up opened main.ts tab and terminal explorer sidebar
               if (visible('[data-testid="terminal-explorer-sidebar"]').length > 0) {
@@ -4154,6 +4266,9 @@ import { adoptOutput, pushOutput, pushedBytes, emitExit } from "./tauriMocks";
               await closeFileTab("128x128.png");
               await closeFileTab("main.ts");
               sidebarNavStore.setView("git");
+              // The dock yields its tree while the sidebar shows this checkout's,
+              // so wait for the sidebar to let go before opening the dock's.
+              await waitFor(() => getStore(sidebarExplorerDocked) === false);
 
               visible('[data-testid="terminal-explorer-sidebar-toggle"]')[0]?.click();
               const dockAside = await waitFor(() => visible('[data-testid="terminal-explorer-sidebar"]')[0]);

@@ -83,6 +83,11 @@
       case "cmd_devmap_maybe_refresh": return { decision: "skip_unavailable", facts: { available: false, is_fresh: false, schema_ok: false, already_building: false }, reason: null };
       case "cmd_devcouncil_init": return { repo: args.repoPath, state_dir: "/fixture/.devmap", exclude: { status: "already_ignored", source: "harness" }, workspace_registry: null, workspace_reason: null, skipped_untrusted: [], skipped_unavailable: [], devmap_available: false };
       case "cmd_get_commit_graph": return { nodes: [], edges: [], total_commits: 0, truncated: false };
+      // The source view highlights in Rust (Tree-sitter, then syntect); no spans keeps the regex tokenizer.
+      case "cmd_syntax_highlight": return [];
+      // The quick lens asks for the symbols around the cursor; this fixture has no code index.
+      case "cmd_get_head_id": return "a".repeat(40);
+      case "cmd_codeintel_symbols_for_file": return { available: false, head_matches: false, file_path: args.filePath, requested_head_sha: args.headSha, items: [], reason: "no code index in this fixture" };
       case "cmd_get_file_blob":
         blobReads.push(args);
         if (files[args.filePath]) return files[args.filePath];

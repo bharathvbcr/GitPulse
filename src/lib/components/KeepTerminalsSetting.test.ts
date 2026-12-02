@@ -5,9 +5,13 @@ import { render } from "svelte/server";
 
 const invoke = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invoke(...args) }));
-vi.mock("../platform", () => ({ isTauri: () => true }));
+vi.mock("../platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../platform")>()),
+  isTauri: () => true,
+}));
 
 const { loadAgentDefaults, resetAgentDefaultsForTests } = await import("../stores/agentDefaultsStore");
+const { resetHostPlatformForTests } = await import("../stores/platformStore");
 const { keepsTerminalsRunning, withKeepTerminalsRunning } = await import("../terminal/agentDefaults");
 const { default: KeepTerminalsSetting } = await import("./KeepTerminalsSetting.svelte");
 
@@ -16,6 +20,7 @@ const source = readFileSync(new URL("./KeepTerminalsSetting.svelte", import.meta
 beforeEach(() => {
   invoke.mockReset();
   resetAgentDefaultsForTests();
+  resetHostPlatformForTests();
 });
 
 describe("KeepTerminalsSetting", () => {
@@ -115,5 +120,26 @@ describe("KeepTerminalsSetting", () => {
     }).body;
     expect(withError).toContain('data-testid="keep-terminals-backend-error"');
     expect(withError).toContain("Couldn't read which process holds the terminals. host timed out");
+  });
+
+  it("explains in-process behavior cleanly on Windows without claiming terminals run in waylode-ptyd", () => {
+    resetHostPlatformForTests({
+      os: "windows",
+      dock_hiding: false,
+      browser_sessions: false,
+      native_material: false,
+      liquid_glass: false,
+      high_refresh: false,
+    });
+    const { body } = render(KeepTerminalsSetting, {
+      props: {
+        active: false,
+        initialBackend: { backend: "in-process", trouble: [] },
+      },
+    });
+    expect(body).toContain("On Windows, terminal sessions run inside Waylode and end when Waylode quits.");
+    expect(body).toContain("held in-process (end when Waylode quits)");
+    expect(body).not.toContain("Terminal sessions run in a separate host process");
+    expect(body).not.toContain("gitpulse-ptyd");
   });
 });

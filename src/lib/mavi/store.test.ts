@@ -83,6 +83,7 @@ vi.mock("./childTabs.svelte", () => ({
 function summary(id: string, extra: Record<string, unknown> = {}): MaviSummary {
   return {
     id,
+    backend: "claude",
     target: { kind: "local", root: "/repo" },
     mode: "ask",
     model: null,

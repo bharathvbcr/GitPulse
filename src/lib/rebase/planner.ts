@@ -72,3 +72,15 @@ export function shouldReseed(args: {
   if (shouldSeed(args.isOpen, args.wasOpen)) return true;
   return !args.dirty && args.currentSignature !== args.seededSignature;
 }
+
+/** Moves an item one slot up (-1) or down (+1) in a rebase plan, returning a new array. */
+export function moveRebaseItem<T>(items: readonly T[], index: number, delta: -1 | 1): T[] {
+  const target = index + delta;
+  if (index < 0 || index >= items.length || target < 0 || target >= items.length) {
+    return items as T[];
+  }
+  const next = [...items];
+  const [item] = next.splice(index, 1);
+  next.splice(target, 0, item);
+  return next;
+}

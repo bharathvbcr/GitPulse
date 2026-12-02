@@ -1,0 +1,45 @@
+#!/bin/sh
+# Test double for the `claude` agent CLI. Used only by the runner tests.
+#
+# `--version` answers the probe. Otherwise it records what it was started with
+# ($HOME/claude.argv, one argument per line, and $HOME/claude.cwd), then does
+# what an agent does in a checkout: commits one change and leaves one
+# uncommitted.
+
+if [ "$1" = "--version" ]; then
+  echo "2.1.251 (Claude Code)"
+  exit 0
+fi
+
+# The probe asks for the sign-in (the exit code of `auth status`: 0 signed in,
+# 1 signed out; $HOME/.fake-claude-auth-exit overrides it) and the plugins. Every
+# `auth` call is logged, one line each. None of them is a session.
+if [ "$1" = "auth" ]; then
+  printf '%s\n' "$*" >> "$HOME/claude.auth.log"
+  if [ "$2" = "status" ]; then
+    [ -f "$HOME/.fake-claude-auth-exit" ] && exit "$(cat "$HOME/.fake-claude-auth-exit")"
+  fi
+  exit 0
+fi
+if [ "$1" = "plugin" ] && [ "$2" = "list" ]; then
+  printf 'Installed plugins:\n\n  \342\235\257 waylode@waylode\n    Status: enabled\n'
+  exit 0
+fi
+
+# Whether the agent was given the Mac's sign-in token: its length and a checksum
+# to compare, never the value. A probe or an `auth` call never gets here.
+if [ "${CLAUDE_CODE_OAUTH_TOKEN+set}" = set ]; then
+  printf 'len=%s sum=%s\n' "${#CLAUDE_CODE_OAUTH_TOKEN}" \
+    "$(printf %s "$CLAUDE_CODE_OAUTH_TOKEN" | cksum | cut -d' ' -f1)" > "$HOME/claude.token_check"
+else
+  echo unset > "$HOME/claude.token_check"
+fi
+
+printf '%s\n' "$@" > "$HOME/claude.argv"
+pwd > "$HOME/claude.cwd"
+
+echo "agent work" > agent-committed.txt
+git add agent-committed.txt
+git -c user.name=Agent -c user.email=agent@example.com -c commit.gpgsign=false commit -q -m "agent commit"
+echo "work in progress" > agent-uncommitted.txt
+exit 0

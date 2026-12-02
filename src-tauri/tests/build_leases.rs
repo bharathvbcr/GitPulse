@@ -684,7 +684,7 @@ fn a_build_that_waits_past_the_limit_takes_the_single_overflow_slot_and_says_so(
     let said = std::fs::read_to_string(stderr).unwrap();
     assert!(said.contains("single OVERFLOW slot"), "{said}");
     assert!(
-        said.contains("CARGO_BUILD_JOBS=1 and GOMAXPROCS=1"),
+        said.contains("CARGO_BUILD_JOBS=1, GOMAXPROCS=1 and CMAKE_BUILD_PARALLEL_LEVEL=1"),
         "it said it runs with one job: {said}"
     );
     assert!(

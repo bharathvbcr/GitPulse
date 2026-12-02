@@ -490,8 +490,19 @@ pub(crate) fn unavailable_status(reason: &str) -> CliStatus {
 
 /// Resolves the `devmap` binary (cached, including negative answers).
 ///
-/// Order: test override → `GITPULSE_DEVMAP_BIN` (refuse if set but missing) →
-/// saved config → shared PATH + GUI-fallback search.
+/// Order: test override → `WAYLODE_DEVMAP_BIN` / `GITPULSE_DEVMAP_BIN` (non-empty;
+/// refuse if set but missing) → saved config → shared PATH + GUI-fallback search.
+fn explicit_env_binary() -> Option<(&'static str, String)> {
+    for key in ["WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_BIN"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.is_empty() {
+                return Some((key, value));
+            }
+        }
+    }
+    None
+}
+
 pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
     #[cfg(test)]
     {
@@ -509,7 +520,7 @@ pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
     // Explicit env is never cached as Absent across a typo fix in the same
     // process without invalidate — but refuse-on-broken must stay uncached
     // past a missing file: callers need the specific error every time.
-    if let Ok(explicit) = std::env::var("GITPULSE_DEVMAP_BIN") {
+    if let Some((var_name, explicit)) = explicit_env_binary() {
         let path = PathBuf::from(&explicit);
         if path.is_file() {
             return Ok(ResolvedDevmap {
@@ -518,7 +529,7 @@ pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
             });
         }
         return Err(format!(
-            "GITPULSE_DEVMAP_BIN is set to {explicit}, but that path is not a file"
+            "{var_name} is set to {explicit}, but that path is not a file"
         ));
     }
 
@@ -556,7 +567,7 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
             });
         }
     }
-    if let Ok(explicit) = std::env::var("GITPULSE_DEVMAP_BIN") {
+    if let Some((var_name, explicit)) = explicit_env_binary() {
         let path = PathBuf::from(&explicit);
         if path.is_file() {
             return Ok(ResolvedDevmap {
@@ -565,7 +576,7 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
             });
         }
         return Err(format!(
-            "GITPULSE_DEVMAP_BIN is set to {explicit}, but that path is not a file"
+            "{var_name} is set to {explicit}, but that path is not a file"
         ));
     }
     if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Devmap) {
@@ -599,7 +610,7 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
             lookup: DevmapLookup::PathSearch,
         })
         .ok_or_else(|| {
-            "devmap is not installed (searched env, saved config, PATH and GUI fallbacks; set GITPULSE_DEVMAP_BIN or run setup)"
+            "devmap is not installed (searched env, saved config, PATH and GUI fallbacks; set WAYLODE_DEVMAP_BIN or run setup)"
                 .to_string()
         })
 }
@@ -2288,17 +2299,57 @@ exit 2
         // Two different things are process-global here and each has its own
         // serial: the sidecar's guards the environment, this one guards the
         // binary override. This test asserts on *resolution order*, and the
-        // override is consulted before `GITPULSE_DEVMAP_BIN` — so a binding
-        // held by any concurrent test would satisfy the lookup and the refusal
-        // under test would never happen. Acquired after the sidecar's, which is
-        // the order every binding site uses; reversing it anywhere would be a
-        // lock-order inversion.
+        // override is consulted before `WAYLODE_DEVMAP_BIN` / `GITPULSE_DEVMAP_BIN`
+        // — so a binding held by any concurrent test would satisfy the lookup
+        // and the refusal under test would never happen. Acquired after the
+        // sidecar's, which is the order every binding site uses; reversing it
+        // anywhere would be a lock-order inversion.
         let _no_override = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&_lock)
             .set("GITPULSE_DEVMAP_BIN", "/no/such/devmap-binary");
         let err = resolve_binary().expect_err("must refuse");
         assert!(err.contains("GITPULSE_DEVMAP_BIN"), "{err}");
         assert!(err.contains("not a file"), "{err}");
+    }
+
+    #[test]
+    fn waylode_devmap_bin_takes_precedence_over_legacy_when_non_empty() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let _no_override = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let new_bin = dir.path().join("waylode-devmap");
+        let old_bin = dir.path().join("gitpulse-devmap");
+        fs::write(&new_bin, b"new").unwrap();
+        fs::write(&old_bin, b"old").unwrap();
+
+        {
+            let _env = crate::test_support::env::bind_env(&_lock)
+                .set("WAYLODE_DEVMAP_BIN", &new_bin)
+                .set("GITPULSE_DEVMAP_BIN", &old_bin);
+            let resolved = resolve_binary_uncached().unwrap();
+            assert_eq!(resolved.path, new_bin.to_string_lossy());
+            assert_eq!(resolved.lookup, DevmapLookup::ExplicitEnv);
+        }
+
+        // Empty WAYLODE_DEVMAP_BIN falls back to non-empty GITPULSE_DEVMAP_BIN.
+        {
+            let _env = crate::test_support::env::bind_env(&_lock)
+                .set("WAYLODE_DEVMAP_BIN", "")
+                .set("GITPULSE_DEVMAP_BIN", &old_bin);
+            let resolved = resolve_binary_uncached().unwrap();
+            assert_eq!(resolved.path, old_bin.to_string_lossy());
+            assert_eq!(resolved.lookup, DevmapLookup::ExplicitEnv);
+        }
+
+        // Missing path in WAYLODE_DEVMAP_BIN is refused naming WAYLODE_DEVMAP_BIN.
+        {
+            let _env = crate::test_support::env::bind_env(&_lock)
+                .set("WAYLODE_DEVMAP_BIN", "/no/such/waylode-devmap")
+                .set("GITPULSE_DEVMAP_BIN", &old_bin);
+            let err =
+                resolve_binary_uncached().expect_err("must refuse missing WAYLODE_DEVMAP_BIN");
+            assert!(err.contains("WAYLODE_DEVMAP_BIN"), "{err}");
+        }
     }
 
     #[test]
@@ -3129,7 +3180,11 @@ exit 2
                 stop.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             assert!(waited, "no user read ever waited on the flooded budget");
-            let probe = with_background_processes(|| budget.admit(Duration::from_secs(2)));
+            let probe = with_background_processes(|| {
+                budget.admit(crate::test_support::coverage_relaxed(Duration::from_secs(
+                    2,
+                )))
+            });
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             probe.map(drop)
         });

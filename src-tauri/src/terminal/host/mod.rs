@@ -33,9 +33,14 @@ const RECEIPTS_DIR: &str = "receipts";
 /// Where each session's saved output lives inside the host directory.
 const TRANSCRIPTS_DIR: &str = "transcripts";
 
-/// The host directory in GitPulse's config directory.
+/// The host directory in Waylode's config directory.
 pub fn default_dir() -> Option<PathBuf> {
     crate::tool_config::default_config_dir().map(|dir| dir.join("pty-host"))
+}
+
+/// The pre-rename `gitpulse-ptyd` host directory (`GitPulse/pty-host` or `gitpulse/pty-host`).
+pub fn legacy_dir() -> Option<PathBuf> {
+    crate::tool_config::legacy_config_dir().map(|dir| dir.join("pty-host"))
 }
 
 /// The socket a host of `protocol` listens on. Versioned, so an app never

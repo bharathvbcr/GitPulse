@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
-import { SIDEBAR_VIEWS, sidebarViewForKey } from "./layoutStore";
+import { SIDEBAR_VIEWS, sidebarViewForKey, dockExplorerMove, isFreshExplorerRequest, requestDockExplorer, requestSidebarExplorerFocus, setSidebarExplorerDocked, sidebarExplorerDocked, sidebarExplorerFocusRequest, sidebarExplorerRepo, EXPLORER_REQUEST_FRESH_MS, dockExplorerRepos, setDockExplorerShown } from "./layoutStore";
 import { STRESS_TIMEOUT_MS, expectWithinBudget } from "../__tests__/perfBudget";
 import { get } from "svelte/store";
 import {
@@ -539,5 +539,54 @@ describe("loadSidebarNav: the versioned open target", () => {
     } finally {
       restore();
     }
+  });
+});
+
+describe("one file tree per checkout: the sidebar's published Explorer", () => {
+  it("publishes the checkout its Explorer shows, and nothing while it shows none", () => {
+    setSidebarExplorerDocked(true, "/w/app");
+    expect(get(sidebarExplorerDocked)).toBe(true);
+    expect(get(sidebarExplorerRepo)).toBe("/w/app");
+    setSidebarExplorerDocked(false, "/w/app");
+    expect(get(sidebarExplorerDocked)).toBe(false);
+    expect(get(sidebarExplorerRepo)).toBeNull();
+    // A repository switch while shown republishes the path.
+    setSidebarExplorerDocked(true, "/w/a");
+    setSidebarExplorerDocked(true, "/w/b");
+    expect(get(sidebarExplorerRepo)).toBe("/w/b");
+    setSidebarExplorerDocked(false);
+  });
+
+  it("numbers every focus and move request, so asking twice is two requests", () => {
+    const before = get(sidebarExplorerFocusRequest).n;
+    requestSidebarExplorerFocus(1_000);
+    requestSidebarExplorerFocus(1_001);
+    expect(get(sidebarExplorerFocusRequest)).toEqual({ n: before + 2, at: 1_001 });
+    const moveBefore = get(dockExplorerMove).n;
+    requestDockExplorer("/w/app", 5_000);
+    expect(get(dockExplorerMove)).toEqual({ n: moveBefore + 1, at: 5_000, checkout: "/w/app" });
+  });
+
+  it("keeps one dock-rail entry per panel, so a hidden panel clearing its own leaves the visible one's", () => {
+    const a = Symbol("a");
+    const b = Symbol("b");
+    setDockExplorerShown(a, "/w/app");
+    setDockExplorerShown(b, "/w/app/.claude/worktrees/lane");
+    expect([...get(dockExplorerRepos)].sort()).toEqual(["/w/app", "/w/app/.claude/worktrees/lane"]);
+    setDockExplorerShown(b, null);
+    expect(get(dockExplorerRepos)).toEqual(["/w/app"]);
+    setDockExplorerShown(b, null);
+    expect(get(dockExplorerRepos)).toEqual(["/w/app"]);
+    setDockExplorerShown(a, null);
+    expect(get(dockExplorerRepos)).toEqual([]);
+  });
+
+  it("lets a pane that mounts just after a request answer it, and never an old or empty one", () => {
+    expect(isFreshExplorerRequest({ n: 0, at: 0 }, 0)).toBe(false);
+    expect(isFreshExplorerRequest({ n: 3, at: 10_000 }, 10_000)).toBe(true);
+    expect(isFreshExplorerRequest({ n: 3, at: 10_000 }, 10_000 + EXPLORER_REQUEST_FRESH_MS)).toBe(true);
+    expect(isFreshExplorerRequest({ n: 3, at: 10_000 }, 10_001 + EXPLORER_REQUEST_FRESH_MS)).toBe(false);
+    // A clock that went backwards is not "fresh".
+    expect(isFreshExplorerRequest({ n: 3, at: 10_000 }, 9_000)).toBe(false);
   });
 });

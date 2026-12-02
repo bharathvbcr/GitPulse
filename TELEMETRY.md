@@ -1,0 +1,49 @@
+# Waylode Telemetry Notice
+
+**Waylode is local-first with no analytics dependency added: it builds in no product telemetry, usage analytics, behavioral tracking or automatic crash reporting. A full network audit is pending.**
+
+This notice explains both what Waylode **never transmits** off your machine and what **local-only operational metrics** exist inside the UI so engineers and auditors inspecting the codebase have complete clarity.
+
+---
+
+## 1. No Analytics Dependency (Network Audit Pending)
+
+- **No analytics or phone-home SDKs:** no PostHog, Sentry, Google Analytics, Mixpanel, OpenTelemetry collector, or ad/tracking SDK is declared in `src-tauri/Cargo.toml`, `package.json` or `apps/mobile/package.json`, which cover Waylode Desktop, its CLI helpers (`waylode-mcp`, `waylode-hook`, `waylode-ptyd`, `waylode-worktree`) and Mobile. The full network audit that would confirm no other path sends data is still pending.
+- **No hidden CDN requests:** The desktop webview Content Security Policy (`default-src 'self'`; `script-src 'self'`) prohibits remote scripts and third-party trackers.
+- **No Waylode collection server:** Waylode operates no server that receives hardware IDs, MAC addresses, repository names, file paths, or code metrics. Git remotes, GitHub and the providers you configure receive what those tools send, under their own policies.
+
+---
+
+## 2. Opt-In Release Check
+
+- **Default:** **Off**.
+- **When explicitly enabled in Settings → Updates:** Waylode runs `git ls-remote` at most once per day against the public GitHub release tags for `bharathvbcr/GitPulse` to check whether a newer tag exists.
+- **Data sent:** None beyond a standard unauthenticated Git tag listing request. No user tokens, repository paths, or hardware telemetry are ever sent.
+- **Verified in CI:** `scripts/update-privacy-contract.test.ts` verifies the opt-in release check contract against `docs/SECURITY.md`.
+
+---
+
+## 3. Local-Only Operational Metrics (On-Device Only)
+
+Certain features in the Waylode codebase use the word *"telemetry"* or *"metrics"* in internal type names. All of these are strictly **on-device** operational signals and are never uploaded or reported to Waylode:
+
+| Feature / UI Surface | What It Reads | Where It Goes |
+| --- | --- | --- |
+| **Host Load Strip** | Local CPU, GPU, RAM, thermal pressure, and disk indicators | Desktop memory pressure governor & UI only |
+| **Shell OSC Command Blocks** | Local terminal `OSC 7` / `OSC 133` exit codes and working directory | Desktop UI & paired E2EE remote observer session (only while remote control is explicitly enabled) |
+| **Pulse Activity & Coverage** | Local `git log`, commit churn, and user-provided coverage reports | Desktop Insights view only |
+| **Spend / Circuit-Breaker Counters** | Local agent session failure counts, tool-call rates, and local cost estimates | Local safety breakers & UI only (or user's own Space rollups if opted in on Labs branches) |
+| **Open Diagnostics** | App version, platform, and recent redacted log lines | User clipboard only when explicitly copied |
+
+---
+
+## 4. Verification Commands
+
+You can verify these contracts locally:
+
+```bash
+bun test scripts/update-privacy-contract.test.ts scripts/terminal-isolation-contract.test.ts
+bun test scripts/dev-port.test.ts
+```
+
+For full details on data flows, encryption, and trust boundaries, see [PRIVACY.md](PRIVACY.md) and [docs/SECURITY.md](docs/SECURITY.md).

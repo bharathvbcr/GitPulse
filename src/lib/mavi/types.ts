@@ -8,12 +8,16 @@ export type MaviTarget =
   | { readonly kind: "local"; readonly root: string }
   | { readonly kind: "ssh"; readonly host: string; readonly dir: string };
 
+/** Backend agent runtime powering a Mavi thread (`MaviBackend` in session.rs). */
+export type MaviBackend = "claude" | "codex" | "acp";
+
 /** The host's phase for a thread (`Phase` in session.rs). */
 export type MaviPhase = "ready" | "idle" | "working" | "approval" | "ended";
 
 /** `Summary` in session.rs: what the host keeps without a replay. */
 export interface MaviSummary {
   readonly id: string;
+  readonly backend: MaviBackend;
   readonly target: MaviTarget;
   readonly mode: string;
   readonly model: string | null;

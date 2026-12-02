@@ -1,6 +1,7 @@
 <script lang="ts">
   import { toastStore, type ToastItem, type ToastKind } from "../stores/toastStore";
-  import { CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
+  import { notificationRoutingStore, SEVERITY_LABELS } from "../notifications/routing";
+  import { BellOff, CheckCircle2, Info, AlertTriangle, AlertCircle, X } from "@lucide/svelte";
   import { fly, fade } from "svelte/transition";
   import { LAYERS } from "../ui/layers";
   import { motionExitMs, motionMs } from "../motion/tokens";
@@ -52,6 +53,22 @@
     } finally {
       if (!keep) toastStore.dismiss(toast.id);
     }
+  }
+
+  function dndButtonClass(active: boolean): string {
+    return active
+      ? "gp-btn px-2! text-micro flex items-center gap-1 border-accent bg-accent/15 text-accent"
+      : "gp-btn px-2! text-micro flex items-center gap-1 text-textMuted";
+  }
+
+  function severityBadgeClass(severity: ToastItem["severity"]): string {
+    if (severity === "blocking") {
+      return "mb-0.5 inline-block rounded px-1 py-0.5 text-micro font-semibold bg-warn/15 text-warn";
+    }
+    if (severity === "error") {
+      return "mb-0.5 inline-block rounded px-1 py-0.5 text-micro font-semibold bg-danger/15 text-danger";
+    }
+    return "mb-0.5 inline-block rounded px-1 py-0.5 text-micro font-semibold bg-surfaceHover text-textMuted";
   }
 
   let expanded = $state(false);
@@ -107,6 +124,20 @@
   </div>
 
   {#if toasts.length > 0}
+    <div class="pointer-events-auto flex items-center justify-end">
+      <button
+        type="button"
+        class={dndButtonClass($notificationRoutingStore.focusDnd)}
+        data-size="sm"
+        aria-pressed={$notificationRoutingStore.focusDnd}
+        data-testid="toast-dnd-toggle"
+        title="Toggle Focus / Do Not Disturb mode for agent notifications"
+        onclick={() => notificationRoutingStore.toggleFocusDnd()}
+      >
+        <BellOff size={11} />
+        <span>{$notificationRoutingStore.focusDnd ? "Focus DND on" : "Focus / DND"}</span>
+      </button>
+    </div>
     <!-- Newest toast in front. Lips above it are only edges. Hover or focus
          opens every toast so dismiss and actions stay reachable, and freezes
          the countdown while the pointer or focus is here. The container is
@@ -145,6 +176,15 @@
           </div>
 
           <div class="flex-1 min-w-0">
+            {#if toast.severity}
+              <span
+                class={severityBadgeClass(toast.severity)}
+                aria-hidden="true"
+                data-toast-severity={toast.severity}
+              >
+                {SEVERITY_LABELS[toast.severity]}
+              </span>
+            {/if}
             <p class="text-xs font-medium leading-snug {config.text} wrap-break-word" aria-hidden="true">
               {toast.message}
             </p>

@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalDock from "./TerminalDock.svelte";
+import TerminalDock, { MAX_HOSTED_IDLE_PANELS, pruneHostedTerminalsLru } from "./TerminalDock.svelte";
 import { TERMINAL_DOCK_DEFAULT_HEIGHT, TERMINAL_DOCK_MAX_HEIGHT, terminalDockCssHeight } from "../terminal/dockMetrics";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -67,6 +67,27 @@ describe("TerminalDock", () => {
   it("routes isolated agent worktree creation through repoStore.addWorktree with the panel's MutationTarget", () => {
     expect(source).toContain("repoStore.addWorktree(");
     expect(source).toContain("addAgentWorktree({ tabId: tab.id, path: tab.path }, targetPath, newBranch)");
+  });
+
+  it("routes cross-repo and browse-folder Code-view navigation through onOpenExternalInCodeView", () => {
+    expect(source).toContain("onOpenExternalInCodeView: openExternalInCodeView");
+    const inRepo = source.slice(
+      source.indexOf("function openInCodeView("),
+      source.indexOf("async function openExternalInCodeView("),
+    );
+    expect(inRepo).toContain("clearExplorerBrowseFolder();");
+    const handler = source.slice(
+      source.indexOf("async function openExternalInCodeView("),
+      source.indexOf("function openExplorerPage("),
+    );
+    expect(handler).toContain("listFolderFiles(rootPath)");
+    expect(handler).toContain("repoStore.selectFilePath(null)");
+    expect(handler).toContain("setExplorerBrowseFolder({");
+    expect(handler).toContain("sourceRepoPath: $currentRepoPath");
+    expect(handler).toContain("await repoStore.openRepo(rootPath)");
+    expect(handler).toContain("sameRepo(activePath, rootPath, { caseInsensitive: isCaseInsensitiveFs() })");
+    expect(handler).toContain("clearExplorerBrowseFolder();");
+    expect(handler).toContain('repoStore.setActiveTab("code", "explorer")');
   });
 
   it("a clicked session alert jumps through the same owner as Go to", () => {
@@ -286,5 +307,27 @@ describe("App hosts the terminal as a dock, not a view", () => {
     expect(app).toContain("$derived($repoStore.terminalOpen)");
     expect(app).not.toContain("interfaceStore.terminalDockOpen");
     expect(app).not.toContain("interfaceStore.setTerminalDockOpen");
+  });
+
+  it("bounds hidden session-less TerminalPanel mounts via LRU cap while pinning active, awaited, and open session tabs", () => {
+    expect(source).toContain("$terminalSessions");
+    expect(source).toContain("session.checkout");
+    const candidates = new Set(["tab-0", "tab-1", "tab-2", "tab-3", "tab-4", "tab-5", "tab-6"]);
+    const pinned = new Set(["tab-6"]);
+    const result = pruneHostedTerminalsLru(
+      candidates,
+      ["tab-4", "tab-3", "tab-2", "tab-1", "tab-0", "tab-6"],
+      "tab-5",
+      true,
+      pinned,
+      MAX_HOSTED_IDLE_PANELS,
+    );
+    expect(result.hosted.has("tab-5")).toBe(true);
+    expect(result.hosted.has("tab-6")).toBe(true);
+    expect(result.hosted.has("tab-0")).toBe(false);
+    expect(result.order[0]).toBe("tab-5");
+    expect([...result.hosted].filter((id) => id !== "tab-5" && id !== "tab-6")).toHaveLength(
+      MAX_HOSTED_IDLE_PANELS,
+    );
   });
 });

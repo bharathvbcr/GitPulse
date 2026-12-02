@@ -10,13 +10,13 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, shouldReseed, type RebaseStep } from "../rebase/planner";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import { reportPanelError } from "../diagnostics/report";
   import { describeFailure } from "../ui/copy/describeFailure";
-  import { GitMerge, Check, AlertCircle } from "@lucide/svelte";
+  import { GitMerge, Check, AlertCircle, ArrowUp, ArrowDown } from "@lucide/svelte";
 
   let {
     isOpen = false,
@@ -110,6 +110,23 @@
   function requestClose() {
     guardedDismiss(isExecuting, onClose);
   }
+
+  let listEl: HTMLDivElement | undefined = $state();
+
+  function reorderCommit(index: number, delta: -1 | 1) {
+    if (isExecuting) return;
+    const target = index + delta;
+    if (target < 0 || target >= items.length) return;
+    items = moveRebaseItem(items, index, delta);
+    planDirty = true;
+    const moved = items[target];
+    if (moved && listEl) {
+      queueMicrotask(() => {
+        const row = listEl?.querySelector<HTMLElement>(`[data-rebase-id="${moved.id}"]`);
+        row?.focus();
+      });
+    }
+  }
 </script>
 
 {#if isOpen}
@@ -165,9 +182,52 @@
         </div>
       {/if}
 
+      <div bind:this={listEl}>
       <div class="p-4 space-y-2 max-h-80 overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>
         {#each items as commit}
-          <div class="flex items-center gap-3 p-2.5 bg-background rounded-xl text-xs">
+          {@const idx = items.indexOf(commit)}
+          <!-- Justified: Alt+ArrowUp/ArrowDown on the row (focused programmatically
+               after a move, tabindex -1) is a shortcut for the row's own Move up /
+               Move down buttons, which stay the keyboard route. -->
+          <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+          <div
+            class="flex items-center gap-2 p-2.5 bg-background rounded-xl text-xs"
+            role="group"
+            aria-label="Rebase commit {commit.id.substring(0, 8)}"
+            data-rebase-id={commit.id}
+            tabindex="-1"
+            onkeydown={(e) => {
+              if (e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+                e.preventDefault();
+                e.stopPropagation();
+                reorderCommit(idx, e.key === "ArrowUp" ? -1 : 1);
+              }
+            }}
+          >
+            <div class="flex flex-col gap-0.5 shrink-0">
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                aria-label="Move commit {commit.id.substring(0, 8)} up"
+                title="Move up (Alt+↑)"
+                disabled={isExecuting || idx <= 0}
+                onclick={() => reorderCommit(idx, -1)}
+              >
+                <ArrowUp size={11} />
+              </button>
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                aria-label="Move commit {commit.id.substring(0, 8)} down"
+                title="Move down (Alt+↓)"
+                disabled={isExecuting || idx >= items.length - 1}
+                onclick={() => reorderCommit(idx, 1)}
+              >
+                <ArrowDown size={11} />
+              </button>
+            </div>
             <span class="font-mono text-accent w-20 truncate" title={commit.id}>{commit.id.substring(0, 8)}</span>
             <select
               bind:value={commit.action}
@@ -190,6 +250,7 @@
             />
           </div>
         {/each}
+      </div>
       </div>
 
       <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">

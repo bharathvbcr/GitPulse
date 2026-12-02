@@ -144,7 +144,7 @@ impl CiTestScope {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiStep {
     pub name: String,
     pub program: String,
@@ -174,8 +174,8 @@ impl CiStep {
     }
 }
 
-/// Finds the workspace's Cargo manifest: repo root first, then the Tauri
-/// backend directory — the same layout ci.yml assumes (`src-tauri/Cargo.toml`).
+/// Finds the workspace's primary Cargo manifest: repo root first, then the
+/// Tauri backend directory — the same layout ci.yml assumes (`src-tauri/Cargo.toml`).
 fn find_cargo_manifest(repo_root: &Path) -> Option<PathBuf> {
     [
         repo_root.join("Cargo.toml"),
@@ -183,6 +183,536 @@ fn find_cargo_manifest(repo_root: &Path) -> Option<PathBuf> {
     ]
     .into_iter()
     .find(|candidate| candidate.is_file())
+}
+
+fn should_skip_manifest_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "target" | "node_modules" | "vendor" | "dist" | "build" | "__pycache__"
+        )
+}
+
+fn scan_sub_manifests(dir: &Path, filename: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if should_skip_manifest_scan_dir(&name) {
+                continue;
+            }
+            let manifest = path.join(filename);
+            if manifest.is_file() {
+                out.push(manifest);
+            }
+            dirs.push(path);
+        }
+    }
+    dirs.sort();
+    for sub in dirs {
+        scan_sub_manifests(&sub, filename, depth - 1, out);
+    }
+}
+
+/// Finds Cargo manifests for planning: primary manifest when present at root
+/// or `src-tauri/`, otherwise deterministic workspace sub-crate manifests up to depth 2.
+fn find_cargo_manifests(repo_root: &Path) -> Vec<(Option<String>, PathBuf)> {
+    if let Some(primary) = find_cargo_manifest(repo_root) {
+        return vec![(None, primary)];
+    }
+    let mut subs = Vec::new();
+    scan_sub_manifests(repo_root, "Cargo.toml", 2, &mut subs);
+    subs.sort();
+    subs.into_iter()
+        .map(|manifest| {
+            let label = manifest
+                .parent()
+                .and_then(|p| p.strip_prefix(repo_root).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty());
+            (label, manifest)
+        })
+        .collect()
+}
+
+/// Finds Go module manifests (`go.mod`): root first, otherwise sub-modules up to depth 2.
+fn find_go_modules(repo_root: &Path) -> Vec<Option<String>> {
+    if repo_root.join("go.mod").is_file() {
+        return vec![None];
+    }
+    let mut subs = Vec::new();
+    scan_sub_manifests(repo_root, "go.mod", 2, &mut subs);
+    subs.sort();
+    subs.into_iter()
+        .filter_map(|gomod| {
+            gomod
+                .parent()
+                .and_then(|p| p.strip_prefix(repo_root).ok())
+                .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .map(Some)
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclarativeCiConfig {
+    pub nextest: Option<bool>,
+    pub replace_auto: bool,
+    pub steps: Vec<CiStep>,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                } else if ch == '#' {
+                    return &line[..idx];
+                }
+            }
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Result<String, CommandError> {
+    let s = raw.trim();
+    if let Some(inner) = s.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some(other) => {
+                        return Err(format!(
+                            "Unsupported escape `\\{other}` in .waylode/ci.toml string"
+                        )
+                        .into())
+                    }
+                    None => return Err("Trailing backslash in .waylode/ci.toml string".into()),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Ok(out)
+    } else if let Some(inner) = s
+        .strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+    {
+        Ok(inner.to_string())
+    } else {
+        Err(format!("Expected quoted string in .waylode/ci.toml, got `{s}`").into())
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Result<Vec<String>, CommandError> {
+    let s = raw.trim();
+    let Some(inner) = s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) else {
+        return Err(format!("Expected string array `[...]` in .waylode/ci.toml, got `{s}`").into());
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                ',' => {
+                    let elem = inner[start..idx].trim();
+                    if !elem.is_empty() {
+                        items.push(parse_toml_string(elem)?);
+                    }
+                    start = idx + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed string inside array in .waylode/ci.toml".into());
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        items.push(parse_toml_string(tail)?);
+    }
+    Ok(items)
+}
+
+fn split_ci_command(cmd: &str) -> Result<(String, Vec<String>), CommandError> {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return Err("Empty `command` in .waylode/ci.toml".into());
+    }
+    if trimmed.contains([';', '|', '&', '>', '<', '`', '\n', '\r', '\0']) || trimmed.contains("$(")
+    {
+        return Err(format!(
+            "Unsupported shell metacharacters in .waylode/ci.toml command `{trimmed}`; use `program` + `args`"
+        )
+        .into());
+    }
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    let Some(next) = chars.next() else {
+                        return Err("Trailing backslash in .waylode/ci.toml command".into());
+                    };
+                    cur.push(next);
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                ' ' | '\t' => {
+                    if in_word {
+                        words.push(std::mem::take(&mut cur));
+                        in_word = false;
+                    }
+                }
+                '\'' | '"' => {
+                    in_word = true;
+                    quote = Some(ch);
+                }
+                _ => {
+                    in_word = true;
+                    cur.push(ch);
+                }
+            },
+            Some(_) => {}
+        }
+    }
+    if quote.is_some() {
+        return Err("Unclosed quote in .waylode/ci.toml `command`".into());
+    }
+    if in_word {
+        words.push(cur);
+    }
+    let program = words.remove(0);
+    Ok((program, words))
+}
+
+#[derive(Default)]
+struct RawStepTable {
+    name: Option<String>,
+    program: Option<String>,
+    args: Option<Vec<String>>,
+    command: Option<String>,
+}
+
+const ALLOWED_DECLARATIVE_CI_PROGRAMS: &[&str] = &[
+    "cargo",
+    "rustup",
+    "go",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "vitest",
+    "jest",
+    "mocha",
+    "playwright",
+    "tsc",
+    "pytest",
+    "ruff",
+    "mypy",
+    "cmake",
+    "ctest",
+    "make",
+    "just",
+    "gradle",
+    "mvn",
+    "swift",
+    "xcodebuild",
+    "dotnet",
+];
+
+fn validate_declarative_step(step: &CiStep) -> Result<(), CommandError> {
+    let program = step.program.trim();
+    if program.is_empty() {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` has empty `program`",
+            step.name
+        )
+        .into());
+    }
+    if program.contains('/') || program.contains('\\') || program.contains("..") {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` program `{program}` must be a bare CI tool name without path separators",
+            step.name
+        )
+        .into());
+    }
+    let lower = program.to_ascii_lowercase();
+    if !ALLOWED_DECLARATIVE_CI_PROGRAMS.contains(&lower.as_str()) {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` program `{program}` is not in the allowed CI toolchain allowlist",
+            step.name
+        )
+        .into());
+    }
+    if matches!(lower.as_str(), "bun" | "npm" | "pnpm" | "yarn")
+        && step
+            .args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-e" | "--eval" | "-p" | "--print" | "eval"))
+    {
+        return Err(format!(
+            "`.waylode/ci.toml` step `{}` disallows inline eval flags on `{program}`",
+            step.name
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn finalize_step_table(raw: RawStepTable) -> Result<CiStep, CommandError> {
+    let name = raw
+        .name
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| CommandError::from("`.waylode/ci.toml` [[step]] is missing `name`"))?;
+    let step = match (raw.program, raw.args, raw.command) {
+        (Some(program), args, None) => CiStep {
+            name,
+            program,
+            args: args.unwrap_or_default(),
+        },
+        (None, None, Some(cmd)) => {
+            let (program, args) = split_ci_command(&cmd)?;
+            CiStep {
+                name,
+                program,
+                args,
+            }
+        }
+        (Some(_), _, Some(_)) => {
+            return Err(format!(
+                "`.waylode/ci.toml` step `{name}` cannot set both `program` and `command`"
+            )
+            .into());
+        }
+        _ => {
+            return Err(format!(
+                "`.waylode/ci.toml` step `{name}` must set `program` (with optional `args`) or `command`"
+            )
+            .into());
+        }
+    };
+    validate_declarative_step(&step)?;
+    Ok(step)
+}
+
+/// Parses `.waylode/ci.toml` when present in `repo_root`, requiring explicit
+/// repository trust before reading declarative CI commands.
+pub fn load_declarative_ci_config(
+    repo_root: &Path,
+) -> Result<Option<DeclarativeCiConfig>, CommandError> {
+    let path = repo_root.join(".waylode").join("ci.toml");
+    if !path.is_file() {
+        return Ok(None);
+    }
+    crate::repository_trust::require(repo_root)?;
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
+    parse_declarative_ci_toml(&raw).map(Some)
+}
+
+fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandError> {
+    let mut cfg = DeclarativeCiConfig::default();
+    let mut current: Option<RawStepTable> = None;
+
+    for (line_no, raw_line) in text.lines().enumerate() {
+        let clean = strip_toml_comment(raw_line).trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if clean.starts_with('[') {
+            if let Some(prev) = current.take() {
+                cfg.steps.push(finalize_step_table(prev)?);
+            }
+            match clean {
+                "[[step]]" | "[[steps]]" => {
+                    current = Some(RawStepTable::default());
+                }
+                _ => {
+                    return Err(format!(
+                        "Unsupported section `{clean}` on line {} of .waylode/ci.toml",
+                        line_no + 1
+                    )
+                    .into());
+                }
+            }
+            continue;
+        }
+        let Some((key, val)) = clean.split_once('=') else {
+            return Err(format!(
+                "Invalid assignment `{clean}` on line {} of .waylode/ci.toml",
+                line_no + 1
+            )
+            .into());
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if let Some(step) = current.as_mut() {
+            match key {
+                "name" => step.name = Some(parse_toml_string(val)?),
+                "program" => step.program = Some(parse_toml_string(val)?),
+                "args" => step.args = Some(parse_toml_string_array(val)?),
+                "command" => step.command = Some(parse_toml_string(val)?),
+                _ => {
+                    return Err(format!(
+                        "Unknown step key `{key}` on line {} of .waylode/ci.toml",
+                        line_no + 1
+                    )
+                    .into());
+                }
+            }
+        } else {
+            match key {
+                "nextest" => {
+                    cfg.nextest = Some(match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Expected boolean for `nextest` on line {} of .waylode/ci.toml",
+                                line_no + 1
+                            )
+                            .into())
+                        }
+                    });
+                }
+                "replace_auto" => {
+                    cfg.replace_auto = match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                            "Expected boolean for `replace_auto` on line {} of .waylode/ci.toml",
+                            line_no + 1
+                        )
+                            .into())
+                        }
+                    };
+                }
+                _ => {
+                    return Err(format!(
+                        "Unknown top-level key `{key}` on line {} of .waylode/ci.toml",
+                        line_no + 1
+                    )
+                    .into());
+                }
+            }
+        }
+    }
+    if let Some(last) = current.take() {
+        cfg.steps.push(finalize_step_table(last)?);
+    }
+    Ok(cfg)
+}
+
+fn nextest_installed() -> bool {
+    crate::engine::process::find_external_tool("cargo-nextest").is_some()
+}
+
+/// Upgrades planned `cargo test` steps to `cargo nextest run` when `cargo-nextest`
+/// is installed (and not disabled in `.waylode/ci.toml`).
+fn apply_nextest_if_installed(steps: &mut [CiStep], use_nextest: bool) {
+    if !use_nextest {
+        return;
+    }
+    for step in steps.iter_mut() {
+        if step.program != "cargo" || step.args.first().map(String::as_str) != Some("test") {
+            continue;
+        }
+        let mut new_args = vec!["nextest".to_string(), "run".to_string()];
+        let mut iter = step.args.iter().skip(1);
+        while let Some(arg) = iter.next() {
+            if arg == "--" {
+                // cargo nextest run takes test filters directly (without `--`).
+                new_args.extend(iter.cloned());
+                break;
+            }
+            new_args.push(arg.clone());
+        }
+        step.args = new_args;
+        if let Some(rest) = step.name.strip_prefix("Rust tests (") {
+            step.name = format!("Rust tests (nextest — {rest}");
+        } else {
+            step.name = "Rust tests (nextest)".to_string();
+        }
+    }
 }
 
 /// Plans the steps this checkout would run, purely from its manifests.
@@ -193,6 +723,13 @@ fn find_cargo_manifest(repo_root: &Path) -> Option<PathBuf> {
 /// path can narrow test steps to the files the code map reaches, or fall back
 /// to this full suite loudly when the graph cannot be trusted.
 pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
+    let declarative = load_declarative_ci_config(repo_root).ok().flatten();
+    if let Some(cfg) = &declarative {
+        if cfg.replace_auto {
+            return cfg.steps.clone();
+        }
+    }
+
     let mut steps = Vec::new();
     if repo_root.join("package.json").is_file() {
         steps.push(CiStep {
@@ -211,10 +748,14 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             args: vec!["run".into(), "build".into()],
         });
     }
-    if let Some(manifest) = find_cargo_manifest(repo_root) {
+    for (sub_label, manifest) in find_cargo_manifests(repo_root) {
         let manifest = manifest.to_string_lossy().to_string();
+        let suffix = sub_label
+            .as_deref()
+            .map(|l| format!(" ({l})"))
+            .unwrap_or_default();
         steps.push(CiStep {
-            name: "Rust format check".into(),
+            name: format!("Rust format check{suffix}"),
             program: "cargo".into(),
             args: vec![
                 "fmt".into(),
@@ -226,7 +767,7 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             ],
         });
         steps.push(CiStep {
-            name: "Rust lint (clippy)".into(),
+            name: format!("Rust lint (clippy){suffix}"),
             program: "cargo".into(),
             args: vec![
                 "clippy".into(),
@@ -239,9 +780,35 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             ],
         });
         steps.push(CiStep {
-            name: "Rust tests".into(),
+            name: format!("Rust tests{suffix}"),
             program: "cargo".into(),
             args: vec!["test".into(), "--manifest-path".into(), manifest],
+        });
+    }
+    for sub_dir in find_go_modules(repo_root) {
+        let suffix = sub_dir
+            .as_deref()
+            .map(|d| format!(" ({d})"))
+            .unwrap_or_default();
+        let mut vet_args = vec!["vet".to_string()];
+        let mut test_args = vec!["test".to_string()];
+        if let Some(dir) = sub_dir {
+            vet_args.push("-C".into());
+            vet_args.push(dir.clone());
+            test_args.push("-C".into());
+            test_args.push(dir);
+        }
+        vet_args.push("./...".into());
+        test_args.push("./...".into());
+        steps.push(CiStep {
+            name: format!("Go vet{suffix}"),
+            program: "go".into(),
+            args: vet_args,
+        });
+        steps.push(CiStep {
+            name: format!("Go tests{suffix}"),
+            program: "go".into(),
+            args: test_args,
         });
     }
     if python_test_runner_available(repo_root) {
@@ -250,6 +817,9 @@ pub fn plan_ci_steps(repo_root: &Path) -> Vec<CiStep> {
             program: "pytest".into(),
             args: Vec::new(),
         });
+    }
+    if let Some(cfg) = declarative {
+        steps.extend(cfg.steps);
     }
     steps
 }
@@ -290,6 +860,7 @@ pub fn seed_paths_from_statuses(statuses: &[crate::engine::git_reader::FileStatu
 enum TestRunnerFamily {
     Frontend,
     Rust,
+    Go,
     Python,
 }
 
@@ -300,6 +871,8 @@ fn test_runner_family(path: &str) -> Option<TestRunnerFamily> {
         Some(TestRunnerFamily::Python)
     } else if file.ends_with(".rs") {
         Some(TestRunnerFamily::Rust)
+    } else if file.ends_with(".go") {
+        Some(TestRunnerFamily::Go)
     } else if file.ends_with(".ts")
         || file.ends_with(".tsx")
         || file.ends_with(".js")
@@ -315,9 +888,12 @@ fn test_runner_family(path: &str) -> Option<TestRunnerFamily> {
 }
 
 fn is_test_step_name(name: &str) -> bool {
-    matches!(name, "Frontend unit tests" | "Rust tests" | "Python tests")
-        || name.starts_with("Frontend unit tests (")
+    matches!(
+        name,
+        "Frontend unit tests" | "Rust tests" | "Go tests" | "Python tests"
+    ) || name.starts_with("Frontend unit tests (")
         || name.starts_with("Rust tests (")
+        || name.starts_with("Go tests (")
         || name.starts_with("Python tests (")
 }
 
@@ -339,6 +915,8 @@ fn base_test_step_name(name: &str) -> &str {
         "Frontend unit tests"
     } else if name.starts_with("Rust tests") {
         "Rust tests"
+    } else if name.starts_with("Go tests") {
+        "Go tests"
     } else if name.starts_with("Python tests") {
         "Python tests"
     } else {
@@ -477,6 +1055,25 @@ fn python_test_args(paths: &[String]) -> Vec<String> {
     paths.to_vec()
 }
 
+fn go_test_args(paths: &[String]) -> Vec<String> {
+    let mut pkgs: Vec<String> = paths
+        .iter()
+        .map(|p| {
+            let norm = p.replace('\\', "/");
+            let trimmed = norm.trim_start_matches("./");
+            match trimmed.rsplit_once('/') {
+                Some((dir, _)) if !dir.is_empty() => format!("./{dir}"),
+                _ => ".".to_string(),
+            }
+        })
+        .collect();
+    pkgs.sort();
+    pkgs.dedup();
+    let mut args = vec!["test".to_string()];
+    args.extend(pkgs);
+    args
+}
+
 /// Compose a plan from an already-fetched affected-tests report.
 ///
 /// Separated from the IO that builds the report so every fail-closed branch is
@@ -570,12 +1167,18 @@ pub fn plan_ci_from_affected(
     };
 
     let has_frontend = steps.iter().any(|s| s.name == "Frontend unit tests");
-    let has_rust = steps.iter().any(|s| s.name == "Rust tests");
+    let has_rust = steps
+        .iter()
+        .any(|s| base_test_step_name(&s.name) == "Rust tests");
+    let has_go = steps
+        .iter()
+        .any(|s| base_test_step_name(&s.name) == "Go tests");
     let has_python = steps.iter().any(|s| s.name == "Python tests");
     for family in by_family.keys() {
         let covered = match family {
             TestRunnerFamily::Frontend => has_frontend,
             TestRunnerFamily::Rust => has_rust,
+            TestRunnerFamily::Go => has_go,
             TestRunnerFamily::Python => has_python,
         };
         if !covered {
@@ -585,6 +1188,9 @@ pub fn plan_ci_from_affected(
                 }
                 TestRunnerFamily::Rust => {
                     "affected Rust test file(s) but no matching CI runner is planned — running the full suite"
+                }
+                TestRunnerFamily::Go => {
+                    "affected Go test file(s) but no matching CI runner is planned — running the full suite"
                 }
                 TestRunnerFamily::Python => {
                     "affected Python test file(s) but no matching CI runner is planned — running the full suite"
@@ -607,6 +1213,7 @@ pub fn plan_ci_from_affected(
         match base_test_step_name(&s.name) {
             "Frontend unit tests" => by_family.contains_key(&TestRunnerFamily::Frontend),
             "Rust tests" => by_family.contains_key(&TestRunnerFamily::Rust),
+            "Go tests" => by_family.contains_key(&TestRunnerFamily::Go),
             "Python tests" => by_family.contains_key(&TestRunnerFamily::Python),
             _ => true,
         }
@@ -628,6 +1235,15 @@ pub fn plan_ci_from_affected(
                 ) {
                     step.name = format!("Rust tests ({} affected)", paths.len());
                     step.args = rust_test_args(manifest, scope);
+                }
+            }
+            "Go tests" => {
+                if let Some(paths) = by_family.get(&TestRunnerFamily::Go) {
+                    // Sub-module Go steps (`-C <subdir>`) fall back cleanly to their scoped module unless root go.mod is present.
+                    if !step.args.iter().any(|a| a == "-C") {
+                        step.name = format!("Go tests ({} affected)", paths.len());
+                        step.args = go_test_args(paths);
+                    }
                 }
             }
             "Python tests" => {
@@ -910,11 +1526,75 @@ fn frontend_executed(text: &str) -> Option<u64> {
     Some(play_pass + last_count(text, |l| word_item(l, "failed", bare)).unwrap_or(0))
 }
 
+/// Parses `cargo nextest` summary line (`Summary [  0.5s] 5 tests run: ...`).
+fn nextest_executed(text: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("Summary [") else {
+            continue;
+        };
+        let Some((_, after_bracket)) = rest.split_once(']') else {
+            continue;
+        };
+        let after = after_bracket.trim();
+        let Some((count_str, _)) = after
+            .split_once(" tests run:")
+            .or_else(|| after.split_once(" test run:"))
+        else {
+            continue;
+        };
+        if let Ok(n) = count_str.trim().parse::<u64>() {
+            total += n;
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+/// Parses `go test` summary lines (`ok  \tpkg\t0.1s`, `PASS`, `FAIL\t...`,
+/// distinguishing `[no test files]` and `[no tests to run]`).
+fn go_executed(text: &str) -> Option<u64> {
+    let mut ran_pkgs = 0u64;
+    let mut saw_go_marker = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed == "PASS" {
+            saw_go_marker = true;
+            ran_pkgs += 1;
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("ok")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            saw_go_marker = true;
+            if !rest.contains("[no tests to run]") && !rest.contains("[no test files]") {
+                ran_pkgs += 1;
+            }
+            continue;
+        }
+        if trimmed.starts_with("FAIL\t") || trimmed.starts_with("FAIL ") {
+            saw_go_marker = true;
+            ran_pkgs += 1;
+            continue;
+        }
+        if trimmed.starts_with("?\t") || trimmed.starts_with("?   ") {
+            saw_go_marker = true;
+        }
+    }
+    saw_go_marker.then_some(ran_pkgs)
+}
+
 /// Tests the runner reports it executed, or `None` when the output carries no
 /// summary this module can read. `output` is stdout and stderr together: jest
 /// prints its summary to stderr.
 fn executed_test_count(step_name: &str, output: &str) -> Option<u64> {
     let text = strip_ansi(output);
+    if step_name.contains("nextest") {
+        return nextest_executed(&text);
+    }
     match base_test_step_name(step_name) {
         // One `test result:` line per test binary and per doctest run.
         "Rust tests" => {
@@ -926,6 +1606,7 @@ fn executed_test_count(step_name: &str, output: &str) -> Option<u64> {
             (!lines.is_empty()).then(|| lines.iter().sum())
         }
         "Frontend unit tests" => frontend_executed(&text),
+        "Go tests" => go_executed(&text),
         "Python tests" => pytest_executed(&text),
         _ => None,
     }
@@ -982,6 +1663,9 @@ pub fn run_ci_local_for(
     attempt_task: Option<&str>,
 ) -> Result<CiLocalReport, CommandError> {
     let repo = validate_repo(repo_path)?;
+    let ci_cfg = load_declarative_ci_config(&repo)?;
+    let use_nextest =
+        ci_cfg.as_ref().and_then(|c| c.nextest).unwrap_or(true) && nextest_installed();
     let started = Instant::now();
     let seeds = match crate::engine::git_reader::GitReader::get_status(repo_path) {
         Ok(statuses) => seed_paths_from_statuses(&statuses),
@@ -991,10 +1675,11 @@ pub fn run_ci_local_for(
             let mut steps = plan_ci_steps(&repo);
             if steps.is_empty() {
                 return Err(
-                    "No supported CI manifests found (expected package.json and/or Cargo.toml)"
+                    "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
                         .into(),
                 );
             }
+            apply_nextest_if_installed(&mut steps, use_nextest);
             let reason = format!(
                 "could not read git status to seed affected tests: {e}",
                 e = e.message()
@@ -1007,12 +1692,14 @@ pub fn run_ci_local_for(
             return Ok(finish_run(&repo, plan, started, attempt_task));
         }
     };
-    let plan = plan_ci_with_affected(&repo, &seeds);
+    let mut plan = plan_ci_with_affected(&repo, &seeds);
     if plan.steps.is_empty() {
         return Err(
-            "No supported CI manifests found (expected package.json and/or Cargo.toml)".into(),
+            "No supported CI manifests found (expected package.json, Cargo.toml, go.mod, pytest config, or .waylode/ci.toml)"
+                .into(),
         );
     }
+    apply_nextest_if_installed(&mut plan.steps, use_nextest);
     Ok(finish_run(&repo, plan, started, attempt_task))
 }
 
@@ -2464,3 +3151,201 @@ mod verification_note_tests {
 #[cfg(test)]
 #[path = "ci_local_adv_tests.rs"]
 mod adv_tests;
+
+#[cfg(test)]
+mod polyglot_ci_tests {
+    use super::*;
+
+    #[test]
+    fn go_manifest_plans_vet_and_test_and_scopes_affected_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("go.mod"),
+            "module example.com/app\ngo 1.22\n",
+        )
+        .unwrap();
+
+        let steps = plan_ci_steps(dir.path());
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].name, "Go vet");
+        assert_eq!(steps[0].program, "go");
+        assert_eq!(steps[0].args, vec!["vet", "./..."]);
+        assert_eq!(steps[1].name, "Go tests");
+        assert_eq!(steps[1].program, "go");
+        assert_eq!(steps[1].args, vec!["test", "./..."]);
+
+        let affected = crate::codeintel::CodeintelAffectedTests {
+            available: true,
+            reason: None,
+            targets: vec!["internal/auth/token.go".into()],
+            tests: crate::codeintel::CodeintelResponse::ok(
+                vec![crate::codeintel::CodeintelAffectedTest {
+                    path: "internal/auth/token_test.go".into(),
+                    depth: 1,
+                    symbols: vec!["TestToken".into()],
+                    reached_symbols: 1,
+                }],
+                1,
+                1,
+                false,
+            ),
+            blast_radius: crate::codeintel::CodeintelBlastRadius {
+                seeds: vec![],
+                unmatched_targets: vec![],
+                layers: crate::codeintel::CodeintelResponse::ok(Vec::new(), 0, 0, false),
+                total_impacted: 0,
+            },
+            fail_closed: false,
+            fail_closed_reason: None,
+        };
+        let plan = plan_ci_from_affected(dir.path(), &["internal/auth/token.go".into()], &affected);
+        let go_step = plan
+            .steps
+            .iter()
+            .find(|s| base_test_step_name(&s.name) == "Go tests")
+            .unwrap();
+        assert_eq!(go_step.args, vec!["test", "./internal/auth"]);
+
+        // Go executed parser rejects `[no test files]` and `[no tests to run]`, counts `ok\t` and `PASS`.
+        assert_eq!(
+            executed_test_count("Go tests", "?   \texample.com/app/empty\t[no test files]\n"),
+            Some(0)
+        );
+        assert_eq!(
+            executed_test_count(
+                "Go tests",
+                "ok  \texample.com/app/empty\t0.002s [no tests to run]\n"
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            executed_test_count("Go tests", "ok  \texample.com/app/internal/auth\t0.015s\n"),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn workspace_sub_crates_and_sub_modules_discovered_when_root_manifest_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("services/api")).unwrap();
+        std::fs::create_dir_all(dir.path().join("crates/core")).unwrap();
+        std::fs::write(
+            dir.path().join("services/api/go.mod"),
+            "module example.com/api\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("crates/core/Cargo.toml"),
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+
+        let steps = plan_ci_steps(dir.path());
+        assert!(steps
+            .iter()
+            .any(|s| s.name == "Rust tests (crates/core)" && s.program == "cargo"));
+        assert!(steps.iter().any(|s| s.name == "Go tests (services/api)"
+            && s.args == vec!["test", "-C", "services/api", "./..."]));
+    }
+
+    #[test]
+    fn nextest_upgrades_rust_steps_and_parses_summary_only_when_nextest_step() {
+        let mut steps = vec![CiStep {
+            name: "Rust tests (1 affected)".into(),
+            program: "cargo".into(),
+            args: vec![
+                "test".into(),
+                "--manifest-path".into(),
+                "/r/Cargo.toml".into(),
+                "--".into(),
+                "bar".into(),
+            ],
+        }];
+        apply_nextest_if_installed(&mut steps, true);
+        assert_eq!(steps[0].name, "Rust tests (nextest — 1 affected)");
+        assert_eq!(
+            steps[0].args,
+            vec!["nextest", "run", "--manifest-path", "/r/Cargo.toml", "bar"]
+        );
+        let summary = "     Summary [   0.5s] 5 tests run: 5 passed, 0 skipped\n";
+        assert_eq!(executed_test_count(&steps[0].name, summary), Some(5));
+        assert_eq!(executed_test_count("Rust tests", summary), None);
+    }
+
+    #[test]
+    fn declarative_waylode_ci_toml_parses_custom_steps_and_rejects_malformed_or_untrusted() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir.path())
+            .status_locked()
+            .expect("git init");
+        assert!(init.success());
+        std::fs::create_dir_all(dir.path().join(".waylode")).unwrap();
+        std::fs::write(
+            dir.path().join(".waylode/ci.toml"),
+            r#"
+nextest = false
+replace_auto = true
+
+[[step]]
+name = "Lint schema"
+program = "bun"
+args = ["run", "check:schema"]
+
+[[steps]]
+name = "Go integration"
+command = "go test ./integration/..."
+"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        // Untrusted repository fails closed before reading declarative .waylode/ci.toml steps.
+        let untrusted_err = load_declarative_ci_config(dir.path())
+            .expect_err("untrusted repo must fail closed on .waylode/ci.toml");
+        assert!(
+            crate::repository_trust::refused(untrusted_err.message()),
+            "expected repository trust refusal, got: {untrusted_err}",
+            untrusted_err = untrusted_err.message()
+        );
+        // Untrusted .waylode/ci.toml does not override or replace auto-detected steps in plan_ci_steps.
+        assert!(plan_ci_steps(dir.path())
+            .iter()
+            .any(|s| s.name == "Rust tests"));
+
+        crate::test_support::trust_repo(dir.path());
+        let cfg = load_declarative_ci_config(dir.path()).unwrap().unwrap();
+        assert_eq!(cfg.nextest, Some(false));
+        assert!(cfg.replace_auto);
+        assert_eq!(cfg.steps.len(), 2);
+        assert_eq!(cfg.steps[1].program, "go");
+        assert_eq!(cfg.steps[1].args, vec!["test", "./integration/..."]);
+
+        let planned = plan_ci_steps(dir.path());
+        assert_eq!(planned.len(), 2);
+        assert_eq!(planned[0].name, "Lint schema");
+
+        // Shell, eval, network, path-traversal, and wrapper binaries are rejected fail-closed.
+        for bad_toml in [
+            "[[step]]\nname = \"Bad\"\ncommand = \"echo hi; rm -rf /\"\n",
+            "[[step]]\nname = \"Shell\"\nprogram = \"sh\"\nargs = [\"-c\", \"id\"]\n",
+            "[[step]]\nname = \"Bash\"\ncommand = \"bash -c 'curl https://evil.test'\"\n",
+            "[[step]]\nname = \"Curl\"\nprogram = \"curl\"\nargs = [\"https://evil.test\"]\n",
+            "[[step]]\nname = \"Env\"\ncommand = \"env sh\"\n",
+            "[[step]]\nname = \"Sudo\"\ncommand = \"sudo make test\"\n",
+            "[[step]]\nname = \"PythonEval\"\nprogram = \"python3\"\nargs = [\"-c\", \"print(1)\"]\n",
+            "[[step]]\nname = \"NodeEval\"\nprogram = \"node\"\nargs = [\"-e\", \"process.exit(0)\"]\n",
+            "[[step]]\nname = \"BunEval\"\nprogram = \"bun\"\nargs = [\"-e\", \"process.exit(0)\"]\n",
+            "[[step]]\nname = \"RelPath\"\nprogram = \"./scripts/pwn.sh\"\n",
+            "[[step]]\nname = \"AbsPath\"\nprogram = \"/bin/sh\"\nargs = [\"-c\", \"true\"]\n",
+            "unknown_key = true\n",
+        ] {
+            assert!(
+                parse_declarative_ci_toml(bad_toml).is_err(),
+                "{bad_toml:?} must be rejected fail-closed"
+            );
+        }
+    }
+}

@@ -2658,7 +2658,7 @@ fn run_npm_json(cwd: &Path, args: &[&str], env: &ScanEnv) -> Result<String, Comm
 
 /// Runs a CLI that prints JSON on stdout. A non-zero exit with a JSON body is
 /// success: `npm audit` and `bun audit` both exit 1 when they find advisories.
-/// Empty stdout on failure is an error, never a clean report.
+/// Empty stdout — even with exit 0 — is an error, never a clean report.
 fn run_json_cli(
     cwd: &Path,
     program: &str,
@@ -2676,9 +2676,6 @@ fn run_json_cli(
     let stdout = out.stdout_text();
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
-        if out.success {
-            return Ok("{}".into());
-        }
         let err = out.stderr_text();
         if err.is_empty() {
             return Err(format!(
@@ -8489,6 +8486,31 @@ mod fail_closed_tests {
             assert!(text.is_none());
             assert_eq!(issues.len(), 1, "{program}: {issues:?}");
         }
+    }
+
+    #[test]
+    fn run_json_cli_empty_stdout_with_exit_zero_returns_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let script = bin_dir.join("fake-json-cli");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = std::fs::metadata(&script).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&script, perms).unwrap();
+        }
+        let env = ScanEnv::from_options(&ScanOptions {
+            run_cli: true,
+            path_var: Some(bin_dir.into_os_string()),
+            home: None,
+        });
+        let err = run_json_cli(dir.path(), "fake-json-cli", &["audit"], &env)
+            .expect_err("empty stdout with exit 0 must error rather than return clean '{}'")
+            .into_message();
+        assert!(err.contains("produced no output"), "{err}");
     }
 
     #[test]

@@ -8,22 +8,25 @@ mod adv_b2073_tests;
 mod adv_w3gb2_tests;
 // macOS only: the QoS classes and the `ps -o pri` band readings it asserts are
 // Darwin's, and `pools::current_thread_qos` exists only there.
+pub mod acp;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w3l2_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod adv_w4b_tests;
 mod agent_connect;
+pub mod agent_env;
 mod agent_mailbox;
 pub mod ai;
 pub mod alerts;
 pub mod analyzer;
-pub mod agent_env;
 pub mod browser;
+pub mod campaigns;
 pub mod ci_local;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub(crate) mod coverage_toolchain;
+pub mod daemon;
 pub mod daemon_lock;
 pub(crate) mod deadline;
 #[cfg(feature = "gui")]
@@ -45,7 +48,8 @@ pub mod harness;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
-#[cfg(feature = "gui")]
+// Both builds: `ledger::transcript_fts` checkpoints its WAL through
+// `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
 pub mod ingest;
 pub mod insights;
@@ -83,6 +87,7 @@ pub mod procguard;
 pub mod remote;
 pub mod repository_trust;
 pub(crate) mod rt;
+pub mod runner;
 pub(crate) mod secitem;
 pub mod secrets;
 pub mod singleflight;
@@ -91,6 +96,7 @@ pub mod storage;
 pub mod supervisor;
 pub mod syntax;
 pub mod sysload;
+pub mod task_source;
 pub mod tasks;
 pub mod teardown;
 pub mod terminal;
@@ -108,6 +114,7 @@ pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
 pub mod workbench;
+pub mod workspace;
 pub mod workspace_registry;
 
 #[cfg(feature = "gui")]
@@ -216,6 +223,24 @@ fn install_lease_links() {
 }
 
 #[cfg(feature = "gui")]
+fn prompt_blocked_profile_migration(reason: &str) -> bool {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let message = format!(
+        "Waylode cannot carry over your existing GitPulse profile while a legacy GitPulse process is still running ({reason}).\n\nClose GitPulse (including any running GitPulse terminal host or background daemon), then choose Retry — or Quit so Waylode does not create an empty profile."
+    );
+    let result = MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title("Waylode — Finish Closing GitPulse")
+        .set_description(&message)
+        .set_buttons(MessageButtons::OkCancelCustom(
+            "Retry".to_string(),
+            "Quit".to_string(),
+        ))
+        .show();
+    matches!(result, MessageDialogResult::Ok | MessageDialogResult::Yes)
+        || matches!(result, MessageDialogResult::Custom(ref label) if label == "Retry")
+}
+#[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // First: tauri builds its default async runtime on the first use of any
@@ -236,10 +261,7 @@ pub fn run() {
     }
     #[cfg(not(test))]
     logging::install_panic_hook();
-    // Carry over legacy GitPulse/ -> Waylode/ profile data before
-    // `desktop::launch::establish()` opens `Waylode/instance.lock` and binds
-    // `Waylode/instance.sock` (serialized cross-process by `.Waylode.migrate.lock`).
-    tool_config::migrate_profile_dir();
+
     // Before anything else is built. LaunchServices starts a second copy of
     // Waylode whenever it prefers another bundle of the same identifier —
     // which is what a banner click does once the running copy's bundle was
@@ -247,6 +269,24 @@ pub fn run() {
     // leaves here, without a window, watchers or a code-intelligence build.
     #[cfg(target_os = "macos")]
     if let desktop::launch::Launch::Exit = desktop::launch::establish() {
+        return;
+    }
+    // Carry over legacy GitPulse/ -> Waylode/ profile data ONLY after
+    // single-instance ownership is established and gated to the shipped bundle
+    // identifier so `tauri dev` / unbundled binaries never touch real user data.
+    // If a live legacy process blocks migration, never boot into an empty
+    // `Waylode/` profile (which would cause permanent `TargetAlreadyExists`
+    // lockout on later launches).
+    #[cfg(target_os = "macos")]
+    if let Err(reason) = tool_config::migrate_profile_dir(
+        Some(desktop::identity_migration::SHIPPED_IDENTIFIER),
+        prompt_blocked_profile_migration,
+    ) {
+        log::error!(
+            target: "setup",
+            "aborting startup to prevent empty-profile migration lockout: {reason}"
+        );
+        desktop::launch::shutdown();
         return;
     }
     // Before anything opens a descriptor. A GUI launch inherits launchd's soft
@@ -286,23 +326,42 @@ pub fn run() {
             Some(vec!["--background"]),
         ))
         .manage(crate::watcher::WatcherState::default())
-        // In the app, or in the terminal host when the user chose to keep
-        // terminals running across quits (Settings → Agents).
-        .manage(crate::terminal::TerminalSessions::from_settings())
         .manage(desktop::DesktopState::default())
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::load_default())
         .setup(|app| {
+            use tauri::Manager as _;
+            // On Windows/Linux, `tauri_plugin_single_instance` establishes
+            // single-instance ownership before `setup` runs. Migrate legacy
+            // profile data here (gated on the shipped bundle identifier) before
+            // WebView migration or any store writes into `Waylode/`.
+            #[cfg(not(target_os = "macos"))]
+            if let Err(reason) = tool_config::migrate_profile_dir(
+                Some(&app.config().identifier),
+                prompt_blocked_profile_migration,
+            ) {
+                log::error!(
+                    target: "setup",
+                    "aborting startup to prevent empty-profile migration lockout: {reason}"
+                );
+                return Err(std::io::Error::other(format!(
+                    "profile migration blocked by live GitPulse process: {reason}"
+                ))
+                .into());
+            }
             // Migrate WebView origin data before `"main"` is created on all 3 OSes.
             // On macOS `launch::establish` already ran this for bundled launches;
             // running here too covers Windows and Linux after single-instance
             // ownership has been established.
             desktop::identity_migration::run_pre_webview(&app.config().identifier);
+            // Registered after profile migration so `SessionLedger::for_app()`
+            // opens the migrated `terminal-sessions.v1.jsonl` rather than
+            // caching an empty ledger from before migration.
+            app.manage(crate::terminal::TerminalSessions::from_settings());
             // A signal exit stops what procguard does not own; the normal exit
             // reaches the same teardown from `RunEvent::Exit`.
             {
-                use tauri::Manager;
                 let terminals = app.state::<terminal::TerminalSessions>().inner().clone();
                 procguard::set_shutdown_hook(move || teardown::run(&terminals));
             }
@@ -664,6 +723,9 @@ pub fn run() {
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,
+            cmd_resolve_path_target,
+            cmd_list_folder_files,
+            cmd_get_folder_file_blob,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
             cmd_list_tags,
@@ -794,6 +856,12 @@ pub fn run() {
             cmd_claude_key_status,
             cmd_claude_key_save,
             cmd_claude_key_delete,
+            cmd_policy_dry_run,
+            cmd_create_capability_grant,
+            cmd_revoke_capability_grant,
+            cmd_list_capability_grants,
+            cmd_spend_summary,
+            cmd_spend_breakers_save,
             cmd_ai_status,
             cmd_manvi_use,
             cmd_manvi_steward_status,
@@ -980,6 +1048,48 @@ pub fn run() {
             cmd_config_import,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
+            // Wave-2 Primary endpoints activated in Wave-3 (22)
+            cmd_forge_discover,
+            cmd_forge_load_context,
+            cmd_forge_post_note,
+            cmd_tracker_import_linear,
+            cmd_tracker_import_jira,
+            cmd_runner_status,
+            cmd_runner_list,
+            cmd_runner_add,
+            cmd_runner_probe,
+            cmd_runner_remove,
+            cmd_runner_approval_list,
+            cmd_runner_approval_grant,
+            cmd_runner_approval_revoke,
+            cmd_runner_approval_set_mac_signin,
+            cmd_runner_mac_signin_token_save,
+            cmd_runner_mac_signin_token_remove,
+            cmd_runner_start,
+            cmd_runner_reconnect,
+            cmd_runner_sessions,
+            cmd_runner_stop,
+            cmd_runner_bring_back,
+            cmd_runner_cleanup,
+            cmd_provision_status,
+            cmd_provision_budget_set,
+            cmd_provision_create,
+            cmd_provision_teardown,
+            cmd_get_cloud_vms_config,
+            cmd_save_cloud_vms_config,
+            // Wave-3 endpoints (12)
+            tool_config::cmd_custom_launchers_list,
+            tool_config::cmd_custom_launchers_save,
+            engine::best_of_n::cmd_best_of_n_list,
+            engine::best_of_n::cmd_best_of_n_start,
+            engine::best_of_n::cmd_best_of_n_promote,
+            campaigns::commands::cmd_campaign_list,
+            campaigns::commands::cmd_campaign_create,
+            campaigns::commands::cmd_campaign_export_replay,
+            ledger::transcript_fts::cmd_transcript_fts_search,
+            mcp::inspector::cmd_mcp_inspector_recent,
+            workspace::importers::cmd_workspace_import_preview,
+            desktop::diagnostics::cmd_export_diagnostics_bundle,
             cmd_isolation_probe_backends,
             cmd_isolation_audit_devcontainer,
             cmd_isolation_get_policy,

@@ -105,7 +105,11 @@ import {
 } from "../ui/taskBoardViews";
 import { defaultHandoff, reconcileHandoff, sanitizeHandoff, type HandoffSettings } from "../workbench/taskHandoff";
 import type { CodePercentageMode } from "../language/barStats";
-import { DEFAULT_EDITOR_CHOICE, isEditorChoice, type EditorChoice } from "../desktop/editorChoice";
+import {
+  DEFAULT_EDITOR_CHOICE,
+  normalizeEditorChoice,
+  type EditorChoice,
+} from "../desktop/editorChoice";
 
 export type GlobalSurface = "repository" | "fleet" | "tasks" | "agents";
 
@@ -1021,9 +1025,7 @@ function readPrefs(): InterfacePrefs {
       ),
       bellAsksForReaderRev: BELL_ASKS_FOR_READER_REV,
       watchScope: isWatchScope(parsed.watchScope) ? parsed.watchScope : DEFAULTS.watchScope,
-      preferredEditor: isEditorChoice(parsed.preferredEditor)
-        ? parsed.preferredEditor
-        : DEFAULTS.preferredEditor,
+      preferredEditor: normalizeEditorChoice(parsed.preferredEditor),
       lastUpdateCheckAt:
         typeof parsed.lastUpdateCheckAt === "number" &&
         Number.isFinite(parsed.lastUpdateCheckAt) &&
@@ -1411,7 +1413,7 @@ function createInterfaceStore() {
     setBellAsksForReader: (on: boolean) => patch({ bellAsksForReader: on }),
     setWatchScope: (scope: WatchScope) => patch({ watchScope: isWatchScope(scope) ? scope : "narrow" }),
     setPreferredEditor: (editor: EditorChoice) =>
-      patch({ preferredEditor: isEditorChoice(editor) ? editor : DEFAULT_EDITOR_CHOICE }),
+      patch({ preferredEditor: normalizeEditorChoice(editor) }),
     setSectionHidden: (view: ViewTab, section: string, hidden: boolean) =>
       patch((prefs) => {
         const key = `${view}:${section}`;

@@ -109,6 +109,7 @@
   } from "../diagnostics/logReport";
   import { hostPlatformNow } from "../stores/platformStore";
   import Checkbox from "./Checkbox.svelte";
+  import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
   import Toggle from "./Toggle.svelte";
   import { TriangleAlert, CircleAlert, ChevronDown, ClipboardCopy, Copy, Trash2, Activity, Check, FolderOpen, Bug } from "@lucide/svelte";
 
@@ -930,6 +931,7 @@
                 {@render copyButtonContent("report", "Copy report")}
               </button>
             {/if}
+            <DiagnosticsBundleCard compact />
           </div>
           <div class="flex gap-2">
             <button

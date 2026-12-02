@@ -727,7 +727,13 @@ impl Cleaner {
             SCOPE_WORKTREE_CACHE => {
                 quiet_worktree(&candidate.repo_path, candidate.branch.as_deref())
             }
-            SCOPE_PRUNE_WORKTREE => quiet_worktree(&candidate.path, candidate.branch.as_deref()),
+            SCOPE_PRUNE_WORKTREE => {
+                if Path::new(&candidate.path).is_dir() {
+                    quiet_worktree(&candidate.path, candidate.branch.as_deref())
+                } else {
+                    leases_clear(&candidate.repo_path, Some(candidate.branch.as_deref()))
+                }
+            }
             // A session scratchpad belongs to no repository: its veto is the
             // fresh judgement the delete step makes (live session, process
             // use, producer evidence, age), which has no state to read here.
@@ -1426,6 +1432,7 @@ impl Cleaner {
             // After the repository's own scan, so a scope that walks many
             // worktrees cannot spend the inventory budget before the
             // repository itself is read.
+            let mut diag_listed: Option<Vec<crate::engine::worktree::WorktreeInfo>> = None;
             if scopes.worktree_caches || scopes.prune_worktrees {
                 self.worktree_candidates(
                     &repo,
@@ -1476,6 +1483,7 @@ impl Cleaner {
                                 }
                             }
                         }
+                        diag_listed = Some(infos);
                     }
                 }
                 checkouts.retain(|checkout| agent.seen.insert(checkout.clone()));
@@ -1487,6 +1495,16 @@ impl Cleaner {
                 agent.scan(&mut result, &excludes, |ctx| {
                     super::agent::scan_claude_targets(&checkouts, ctx, measure)
                 });
+            }
+            let unstacked = detect_oversized_unstacked_devcouncil_for_repo(
+                &repo,
+                diag_listed.as_deref(),
+                &excludes,
+                OVERSIZED_UNSTACKED_DEVCOUNCIL_BYTES,
+                &mut result.issues,
+            );
+            if measure {
+                result.long_lived.extend(unstacked);
             }
         }
         if let Some(agent) = agent.as_mut() {
@@ -1667,10 +1685,12 @@ impl Cleaner {
                     for issue in report.issues {
                         push_issue(&mut result.issues, format!("{repo_path}: {issue}"));
                     }
-                    for row in report.worktrees.into_iter().filter(|w| w.stale) {
-                        let Ok(path) =
-                            crate::engine::process::canonicalize_plain(Path::new(&row.path))
-                        else {
+                    for row in report
+                        .worktrees
+                        .into_iter()
+                        .filter(|w| w.stale || (w.prunable && !w.locked))
+                    {
+                        let Some(path) = canonicalize_maybe_missing(Path::new(&row.path)) else {
                             continue;
                         };
                         if !inside(&path) || discovered.contains(&path) {
@@ -1679,12 +1699,20 @@ impl Cleaner {
                         result.candidates.push(CleanerCandidate {
                             repo_path: repo_path.into(),
                             path: path.to_string_lossy().into_owned(),
-                            provider: "Stale linked worktree".into(),
+                            provider: if row.prunable {
+                                "Prunable linked worktree record".into()
+                            } else {
+                                "Stale linked worktree".into()
+                            },
                             bytes: row.size.as_ref().map_or(0, |s| s.bytes),
                             scope: SCOPE_PRUNE_WORKTREE.into(),
                             private_bytes: row.size.as_ref().and_then(|s| s.private_bytes),
                             branch: row.branch,
-                            evidence: Vec::new(),
+                            evidence: if row.prunable {
+                                vec!["its directory is missing; git worktree prune clears the stale admin record".into()]
+                            } else {
+                                Vec::new()
+                            },
                         });
                     }
                 }
@@ -2006,10 +2034,14 @@ impl Cleaner {
                     return Err(error);
                 }
                 if candidate.scope == SCOPE_PRUNE_WORKTREE {
-                    // `git worktree remove`, never forced: git itself refuses a
-                    // worktree with uncommitted or untracked work.
-                    let argv =
-                        crate::engine::worktree::remove_worktree_argv(&candidate.path, false);
+                    let missing = !Path::new(&candidate.path).is_dir();
+                    // `git worktree remove` (never forced) for live directories,
+                    // `git worktree prune` for prunable missing-dir records.
+                    let argv = if missing {
+                        crate::engine::worktree::prune_worktree_argv()
+                    } else {
+                        crate::engine::worktree::remove_worktree_argv(&candidate.path, false)
+                    };
                     attempted_targets += 1;
                     row.status = "running".into();
                     run.items.push(row.clone());
@@ -2026,15 +2058,30 @@ impl Cleaner {
                     {
                         return Err("Target is excluded".into());
                     }
-                    gate(&candidate.repo_path, Some(argv.as_slice()), &candidate.path)?;
+                    let gate_target = if missing {
+                        &candidate.repo_path
+                    } else {
+                        &candidate.path
+                    };
+                    gate(&candidate.repo_path, Some(argv.as_slice()), gate_target)?;
                     self.still_authorized(config, &run.id)?;
-                    crate::engine::worktree::remove_worktree(
-                        &candidate.repo_path,
-                        &candidate.path,
-                        false,
-                    )?;
-                    row.status = "completed".into();
-                    row.message = "Removed the stale linked worktree with git worktree remove. Its branch is kept.".into();
+                    if missing {
+                        crate::engine::worktree::prune_worktree(&candidate.repo_path)?;
+                        row.status = "completed".into();
+                        row.message =
+                            "Pruned the stale linked worktree record with git worktree prune."
+                                .into();
+                    } else {
+                        crate::engine::worktree::remove_worktree(
+                            &candidate.repo_path,
+                            &candidate.path,
+                            false,
+                        )?;
+                        row.status = "completed".into();
+                        row.message =
+                            "Removed the stale linked worktree with git worktree remove. Its branch is kept."
+                                .into();
+                    }
                     row.bytes_after = Some(0);
                     return Ok(());
                 }
@@ -2704,6 +2751,153 @@ pub fn start_scheduler() -> Result<(), CommandError> {
         e.to_string()
     })?;
     Ok(())
+}
+
+/// Minimum unstacked `.devcouncil/` DB size inside a linked worktree before
+/// hygiene diagnostics surface it as an oversized duplicate copy (64 MiB).
+const OVERSIZED_UNSTACKED_DEVCOUNCIL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Canonicalizes `path`, or its deepest existing ancestor with the missing tail
+/// re-attached when `path` itself no longer exists on disk (e.g., prunable
+/// linked worktrees).
+fn canonicalize_maybe_missing(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = crate::engine::process::canonicalize_plain(path) {
+        return Some(real);
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = path;
+    while !cur.exists() {
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = cur.parent()?;
+    }
+    let mut real = crate::engine::process::canonicalize_plain(cur).ok()?;
+    for part in tail.into_iter().rev() {
+        real.push(part);
+    }
+    Some(real)
+}
+
+fn devcouncil_db_bytes(devcouncil_dir: &Path) -> u64 {
+    let is_db_file = |name: &str| {
+        name.ends_with(".sqlite")
+            || name.ends_with(".sqlite-wal")
+            || name.ends_with(".sqlite-shm")
+            || name.ends_with(".db")
+            || name.ends_with(".csr")
+    };
+    let mut total = 0u64;
+    for dir in [
+        devcouncil_dir.to_path_buf(),
+        devcouncil_dir.join("codeintel"),
+    ] {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_db_file(&name) {
+                continue;
+            }
+            if let Ok(m) = std::fs::symlink_metadata(entry.path()) {
+                if m.is_file() {
+                    total = total.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Detects oversized unstacked `.devcouncil/` DB copies inside linked worktrees
+/// (`.claude/worktrees/*/.devcouncil`, `.gitpulse/worktrees/*/.devcouncil`, and
+/// any listed linked worktree) for report-only hygiene diagnostics.
+pub(super) fn detect_oversized_unstacked_devcouncil_for_repo(
+    repo: &Path,
+    listed: Option<&[crate::engine::worktree::WorktreeInfo]>,
+    excludes: &[PathBuf],
+    threshold_bytes: u64,
+    issues: &mut Vec<String>,
+) -> Vec<super::long_lived::LongLivedItem> {
+    let mut worktrees: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(infos) = listed {
+        for info in infos
+            .iter()
+            .filter(|i| !i.is_main && !i.is_bare && !i.is_prunable)
+        {
+            if let Ok(real) = crate::engine::process::canonicalize_plain(Path::new(&info.path)) {
+                worktrees.insert(real);
+            }
+        }
+    }
+    for container in [
+        repo.join(".claude/worktrees"),
+        repo.join(".gitpulse/worktrees"),
+    ] {
+        let Ok(meta) = std::fs::symlink_metadata(&container) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&container) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(m) = std::fs::symlink_metadata(&path) {
+                if m.is_dir() {
+                    if let Ok(real) = crate::engine::process::canonicalize_plain(&path) {
+                        worktrees.insert(real);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for wt in worktrees {
+        if excludes.iter().any(|e| wt.starts_with(e)) {
+            continue;
+        }
+        let devcouncil = wt.join(".devcouncil");
+        let Ok(meta) = std::fs::symlink_metadata(&devcouncil) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        // Stacked worktrees store only a small overlay beside `stack_lease.json`.
+        if devcouncil.join("codeintel/stack_lease.json").is_file() {
+            continue;
+        }
+        let bytes = devcouncil_db_bytes(&devcouncil);
+        if bytes >= threshold_bytes {
+            let mib = bytes / (1024 * 1024);
+            push_issue(
+                issues,
+                format!(
+                    "{}: oversized unstacked .devcouncil/ DB copy ({mib} MiB) in worktree {}; switch to `devmap build --stacked` or remove the duplicate copy",
+                    repo.display(),
+                    wt.display()
+                ),
+            );
+            items.push(super::long_lived::LongLivedItem {
+                label: "Unstacked worktree .devcouncil DB copy".into(),
+                path: devcouncil.to_string_lossy().into_owned(),
+                bytes: Some(bytes),
+                at_least: false,
+                error: None,
+            });
+        }
+    }
+    items
 }
 
 #[cfg(test)]

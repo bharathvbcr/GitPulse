@@ -147,8 +147,8 @@ fn a_command_reachable_from_the_frontend_round_trips_through_the_bridge() {
 /// it runs.
 #[test]
 fn a_registered_command_no_capability_grants_is_refused_by_the_acl() {
-    let error = invoke("test_ungranted_command", json!({}))
-        .expect_err("an ungranted command must not run");
+    let error =
+        invoke("test_ungranted_command", json!({})).expect_err("an ungranted command must not run");
     assert!(error.to_string().contains("not allowed"), "{error}");
 }
 

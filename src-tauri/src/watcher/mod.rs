@@ -10,13 +10,13 @@ mod registration_timing;
 pub(crate) mod scan_watch;
 pub(crate) mod scope;
 pub(crate) mod skip;
-pub(crate) mod vouch;
 #[cfg(all(test, unix))]
 mod storm;
 #[cfg(test)]
 mod turn_ref_tests;
+pub(crate) mod vouch;
 
-pub use debouncer::RepoFileWatcher;
+pub use debouncer::{RepoFileWatcher, WatchDegradation, WatchDegradationKind};
 pub use scope::WatchScope;
 
 use crate::engine::git_cli::{
@@ -124,6 +124,38 @@ pub struct WatcherState {
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+}
+
+/// Diagnostic snapshot for one active repository watch session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RepoWatchDiagnostic {
+    pub path: String,
+    pub degraded: Option<WatchDegradation>,
+}
+
+impl WatcherState {
+    /// Reports explicit diagnostic state (including Linux `inotify` `ENOSPC`
+    /// watch-limit degradations) for all active watch sessions.
+    pub fn diagnostics(&self) -> Vec<RepoWatchDiagnostic> {
+        let guard = crate::supervisor::lock_or_recover(&self.sessions);
+        let mut out: Vec<RepoWatchDiagnostic> = guard
+            .iter()
+            .map(|(path, session)| RepoWatchDiagnostic {
+                path: path.clone(),
+                degraded: session
+                    .registration
+                    .as_ref()
+                    .and_then(|reg| reg.degradation()),
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        out
+    }
+}
+
+/// Returns diagnostic state for every active watch in `state`.
+pub fn watch_diagnostics(state: &WatcherState) -> Vec<RepoWatchDiagnostic> {
+    state.diagnostics()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1420,7 +1452,10 @@ where
                                 &mut change,
                             )
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            if debouncer::is_inotify_watch_limit_error(&err) {
+                                registration.note_inotify_limit(false, &err.to_string());
+                            }
                             change.kind(ChangeKind::Unknown);
                             true
                         }
@@ -1459,7 +1494,10 @@ where
             // A notify backend error carries no classifiable path; per the
             // fail-open rule above it counts as signal — open or extend the
             // pending window so the missed-events repo still refreshes.
-            Ok(Err(_)) => {
+            Ok(Err(err)) => {
+                if debouncer::is_inotify_watch_limit_error(&err) {
+                    registration.note_inotify_limit(false, &err.to_string());
+                }
                 change.kind(ChangeKind::Unknown);
                 if !pending {
                     first_pending = Some(env.now());
@@ -1721,70 +1759,74 @@ where
     let thread_stop = stop.clone();
     let session_stop = stop.clone();
     let loop_sessions = state.sessions.clone();
-    if let Err(e) = crate::supervisor::spawn_once("gitpulse-fs-watch", "file watcher", move || {
-        // The loop runs under catch_unwind so a panic inside it can
-        // neither kill its thread silently nor leak the session slot:
-        // the supervisor logs the outcome and, on panic, performs the
-        // same ptr_eq-guarded reap the DeadRepo path uses.
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            run_watch_loop(
-                &watcher,
-                WatchLoopContext {
-                    git_dir,
-                    internal_roots,
-                    emit_path: emit_path.clone(),
-                    timer_wakes: Default::default(),
-                },
-                thread_stop,
-                Some(loop_sessions.clone()),
-                session_stop.clone(),
-                on_change,
-            )
-        }));
-        match result {
-            Ok(WatchLoopExit::Stopped) => {
-                log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
-            }
-            Ok(WatchLoopExit::DeadRepo) => {
-                log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
-                // One announcement, not a change: nothing may refresh a
-                // path that no longer exists.
-                on_gone(RepoGonePayload {
-                    path: emit_path.clone(),
-                });
-            }
-            Ok(WatchLoopExit::EventStreamClosed) => {
-                log::warn!(
-                    target: "watcher",
-                    "watch event stream closed unexpectedly for {emit_path}; \
-                     UI refresh for this repo is dead until it is re-watched"
-                );
-            }
-            Err(panic) => {
-                crate::supervisor::note_stopped("file watcher", &*panic);
-                log::error!(
-                    target: "watcher",
-                    "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
-                    panic_payload_text(&*panic)
-                );
-                if let Ok(mut guard) = loop_sessions.lock() {
-                    if guard
-                        .get(&emit_path)
-                        .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
-                    {
-                        guard.remove(&emit_path);
+    if let Err(e) = crate::supervisor::spawn_one_of_many(
+        "gitpulse-fs-watch",
+        "file watcher",
+        move || {
+            // The loop runs under catch_unwind so a panic inside it can
+            // neither kill its thread silently nor leak the session slot:
+            // the supervisor logs the outcome and, on panic, performs the
+            // same ptr_eq-guarded reap the DeadRepo path uses.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_watch_loop(
+                    &watcher,
+                    WatchLoopContext {
+                        git_dir,
+                        internal_roots,
+                        emit_path: emit_path.clone(),
+                        timer_wakes: Default::default(),
+                    },
+                    thread_stop,
+                    Some(loop_sessions.clone()),
+                    session_stop.clone(),
+                    on_change,
+                )
+            }));
+            match result {
+                Ok(WatchLoopExit::Stopped) => {
+                    log::debug!(target: "watcher", "watch on {emit_path} stopped by request");
+                }
+                Ok(WatchLoopExit::DeadRepo) => {
+                    log::info!(target: "watcher", "watch on {emit_path} ended: repository disappeared");
+                    // One announcement, not a change: nothing may refresh a
+                    // path that no longer exists.
+                    on_gone(RepoGonePayload {
+                        path: emit_path.clone(),
+                    });
+                }
+                Ok(WatchLoopExit::EventStreamClosed) => {
+                    log::warn!(
+                        target: "watcher",
+                        "watch event stream closed unexpectedly for {emit_path}; \
+                         UI refresh for this repo is dead until it is re-watched"
+                    );
+                }
+                Err(panic) => {
+                    crate::supervisor::note_stopped("file watcher", &*panic);
+                    log::error!(
+                        target: "watcher",
+                        "fs-watch thread PANICKED for {emit_path}: {}; reaping session slot",
+                        panic_payload_text(&*panic)
+                    );
+                    if let Ok(mut guard) = loop_sessions.lock() {
+                        if guard
+                            .get(&emit_path)
+                            .is_some_and(|session| Arc::ptr_eq(&session.stop, &session_stop))
+                        {
+                            guard.remove(&emit_path);
+                        }
                     }
                 }
             }
-        }
-        // Release the callback and native handles before acknowledging
-        // retirement. No sessions mutex is held while waiting here.
-        let retired = watcher.shutdown();
-        if let Err(error) = &retired {
-            log::warn!(target: "watcher", "{emit_path}: {error}");
-        }
-        let _ = retired_tx.send(retired);
-    }) {
+            // Release the callback and native handles before acknowledging
+            // retirement. No sessions mutex is held while waiting here.
+            let retired = watcher.shutdown();
+            if let Err(error) = &retired {
+                log::warn!(target: "watcher", "{emit_path}: {error}");
+            }
+            let _ = retired_tx.send(retired);
+        },
+    ) {
         let _ = state.abandon_watch_slot(&key, &stop);
         return Err(format!("Failed to start watcher: {}", e).into());
     }
@@ -7001,6 +7043,83 @@ mod tests {
             if contaminated { "CONTAMINATED (above 30): not a result" } else { "clean" }
         );
         assert!(spawns[0].iter().chain(&spawns[2]).all(|n| *n == POLLS));
+    }
+
+    #[test]
+    fn inotify_max_files_watch_error_records_diagnostic_and_triggers_unknown_refresh() {
+        struct ErrorLoopEnv {
+            base: Instant,
+            elapsed: std::cell::Cell<Duration>,
+            sent: std::cell::Cell<bool>,
+        }
+
+        impl LoopEnv for ErrorLoopEnv {
+            fn now(&self) -> Instant {
+                self.base + self.elapsed.get()
+            }
+            fn recv(
+                &self,
+                _watcher: &RepoFileWatcher,
+                wait: Duration,
+            ) -> Result<Result<Event, notify::Error>, std::sync::mpsc::RecvTimeoutError>
+            {
+                if !self.sent.replace(true) {
+                    return Ok(Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch)));
+                }
+                let next = self.elapsed.get() + wait;
+                self.elapsed.set(next);
+                if next >= Duration::from_millis(2_000) {
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                }
+            }
+            fn try_next(&self, _watcher: &RepoFileWatcher) -> Option<Result<Event, notify::Error>> {
+                None
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        git_init(dir.path(), false);
+        let root = dir.path().canonicalize().unwrap();
+        let git_dir = root.join(".git");
+        let watcher = RepoFileWatcher::watch_repo(&git_dir, Some(&root), None).unwrap();
+
+        let env = ErrorLoopEnv {
+            base: Instant::now(),
+            elapsed: std::cell::Cell::new(Duration::ZERO),
+            sent: std::cell::Cell::new(false),
+        };
+        let ctx = WatchLoopContext {
+            git_dir: git_dir.clone(),
+            internal_roots: vec![git_dir],
+            emit_path: root.to_string_lossy().into_owned(),
+            timer_wakes: Arc::default(),
+        };
+        let payloads = std::cell::RefCell::new(Vec::new());
+        let stop = StopSignal::new();
+        run_watch_loop_with(&env, &watcher, ctx, stop.clone(), None, stop, |payload| {
+            payloads.borrow_mut().push(payload);
+        });
+
+        let diag = watcher
+            .registration()
+            .degradation()
+            .expect("MaxFilesWatch must record explicit degradation state");
+        assert_eq!(diag.kind, WatchDegradationKind::InotifyWatchLimit);
+        assert!(
+            diag.message.contains("max_user_watches"),
+            "{}",
+            diag.message
+        );
+
+        let emitted = payloads.into_inner();
+        assert!(!emitted.is_empty(), "must still emit fail-open refresh");
+        assert!(
+            emitted[0].change.kinds.contains(&ChangeKind::Unknown),
+            "{:?}",
+            emitted[0]
+        );
     }
 
     /// Linux and Windows: the root watch is not recursive, so nothing can show

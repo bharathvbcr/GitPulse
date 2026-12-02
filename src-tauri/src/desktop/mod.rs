@@ -2,6 +2,7 @@ pub mod accessibility;
 pub mod actions;
 pub mod awake;
 pub mod confirm;
+pub mod diagnostics;
 pub mod editor;
 pub mod exit;
 pub mod hibernate;

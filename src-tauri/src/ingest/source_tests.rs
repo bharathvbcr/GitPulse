@@ -164,3 +164,40 @@ fn claude_rows_are_byte_identical_to_what_they_were_before_sources() {
         "digest moved; rows were:\n{canonical}"
     );
 }
+
+#[test]
+fn waylode_transcript_root_takes_precedence_over_legacy_when_non_empty() {
+    use crate::ingest::source::{ClaudeSource, SourceRoot, TranscriptSource};
+    let dir = tempfile::tempdir().unwrap();
+    let new_root = dir.path().join("waylode-transcripts");
+    let old_root = dir.path().join("gitpulse-transcripts");
+    let serial = crate::test_support::env::env_serial();
+
+    {
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_TRANSCRIPT_ROOT", &new_root)
+            .set("GITPULSE_TRANSCRIPT_ROOT", &old_root);
+        let roots = ClaudeSource.roots();
+        assert_eq!(
+            roots.list,
+            vec![SourceRoot {
+                path: new_root.clone(),
+                explicit: true
+            }]
+        );
+    }
+
+    {
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set("WAYLODE_TRANSCRIPT_ROOT", "")
+            .set("GITPULSE_TRANSCRIPT_ROOT", &old_root);
+        let roots = ClaudeSource.roots();
+        assert_eq!(
+            roots.list,
+            vec![SourceRoot {
+                path: old_root,
+                explicit: true
+            }]
+        );
+    }
+}

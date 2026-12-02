@@ -1,0 +1,120 @@
+#!/bin/sh
+# Test double for /usr/bin/ssh (POSIX sh). Used only by the runner tests.
+#
+# It takes the argument shapes ssh takes: options (skipped, with the value of
+# the ones that have one), an optional `--`, the host alias, then the remote
+# command, which it runs under `sh -c` as the "runner" named by the alias:
+#
+#   HOME  = $FAKE_RUNNERS/<alias>/home
+#   PATH  = $FAKE_RUNNERS/<alias>/bin:$PATH
+#   SHELL = $FAKE_RUNNERS/<alias>/bin/login-shell
+#
+# stdin is passed through. Real git serves receive-pack and upload-pack.
+#
+#   * every call appends `<alias> TAB <remote command>` to $FAKE_RUNNERS/ssh.log
+#     (never stdin, so a prompt or a bundle is not in the log)
+#   * `-G` prints the three lines `ssh -G` prints that GitPulse reads
+#   * if $FAKE_RUNNERS/<alias>/fail exists its text goes to stderr and the exit
+#     is 255, as for an ssh that could not connect
+#   * an alias with no folder is "could not resolve hostname"
+#   * if $FAKE_RUNNERS/<alias>/hold exists the call creates `held` and waits
+#     until `hold` is removed (a minute at most)
+#
+# FAKE_RUNNERS defaults to the `runners` folder beside this script.
+
+here=$(cd "$(dirname "$0")" && pwd)
+FAKE_RUNNERS=${FAKE_RUNNERS:-$here/runners}
+mode=''
+kh=''
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o)
+      case "$2" in UserKnownHostsFile=*) kh=${2#UserKnownHostsFile=}; kh=${kh#\"}; kh=${kh%\"} ;; esac
+      shift 2 ;;
+    -F|-p|-l|-i|-J|-S|-E|-b|-c|-D|-L|-R|-W|-w|-B|-e) shift 2 ;;
+    -G) mode=G; shift ;;
+    --) shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+alias_=$1
+shift
+
+if [ -z "$alias_" ]; then
+  echo "usage: fake-ssh [options] host [command]" >&2
+  exit 255
+fi
+
+printf '%s\t%s\n' "$alias_" "$*" >> "$FAKE_RUNNERS/ssh.log"
+printf '%s\t%s\n' "$alias_" "${GITPULSE_SESSION_TOKEN-unset}" >> "$FAKE_RUNNERS/ssh.env"
+# Every GITPULSE_* name this ssh was started with (names only, never values).
+env | sed -n 's/^\(GITPULSE_[A-Za-z0-9_]*\)=.*/\1/p' | while IFS= read -r name; do
+  printf '%s\t%s\n' "$alias_" "$name" >> "$FAKE_RUNNERS/ssh.names"
+done
+
+if [ ! -d "$FAKE_RUNNERS/$alias_" ]; then
+  echo "ssh: Could not resolve hostname $alias_: nodename nor servname provided, or not known" >&2
+  exit 255
+fi
+if [ -f "$FAKE_RUNNERS/$alias_/fail" ]; then
+  cat "$FAKE_RUNNERS/$alias_/fail" >&2
+  exit 255
+fi
+
+# While $FAKE_RUNNERS/<alias>/hold exists a call says it arrived (by creating
+# `held`) and waits, at most a minute, so a test can look at what a start has
+# recorded while its work is still being sent.
+if [ -f "$FAKE_RUNNERS/$alias_/hold" ]; then
+  : > "$FAKE_RUNNERS/$alias_/held"
+  waited=0
+  while [ -f "$FAKE_RUNNERS/$alias_/hold" ] && [ "$waited" -lt 1200 ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
+fi
+
+# A machine with a `hostkey` file (one `<type> <base64>` line) is strict: a
+# connection (not `-G`) needs that key in the UserKnownHostsFile it was given.
+# A different key of the same type is the changed-key warning; none is unknown.
+if [ "$mode" != G ] && [ -f "$FAKE_RUNNERS/$alias_/hostkey" ]; then
+  want=$(cat "$FAKE_RUNNERS/$alias_/hostkey")
+  # A `@cert-authority` line pins no host key (the double cannot verify
+  # certificates), so only plain lines count.
+  if [ -n "$kh" ] && [ -f "$kh" ] && grep -v '^@' "$kh" | grep -qF " $want"; then
+    :
+  elif [ -n "$kh" ] && [ -f "$kh" ] && grep -v '^@' "$kh" | grep -q " ${want%% *} "; then
+    echo "@@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@@" >&2
+    echo "Host key verification failed." >&2
+    exit 255
+  else
+    echo "No ED25519 host key is known for $alias_ and you have requested strict checking." >&2
+    echo "Host key verification failed." >&2
+    exit 255
+  fi
+fi
+
+if [ "$mode" = G ]; then
+  printf 'user fake\nhostname %s.test\nport 22\nidentityfile ~/.ssh/id_ed25519\n' "$alias_"
+  # A machine with a `proxy` file is reached through that jump host.
+  if [ -f "$FAKE_RUNNERS/$alias_/proxy" ]; then
+    printf 'proxyjump %s\n' "$(cat "$FAKE_RUNNERS/$alias_/proxy")"
+  fi
+  exit 0
+fi
+
+home="$FAKE_RUNNERS/$alias_/home"
+mkdir -p "$home"
+cd "$home" || exit 255
+HOME="$home"
+PATH="$FAKE_RUNNERS/$alias_/bin:$PATH"
+SHELL="$FAKE_RUNNERS/$alias_/bin/login-shell"
+FAKE_LOGIN_PATH="$FAKE_RUNNERS/$alias_/bin:/usr/bin:/bin"
+export HOME PATH SHELL FAKE_LOGIN_PATH
+# A machine whose tmux must not share the person's own tmux socket (the one
+# test that runs a real tmux) names a private directory for it.
+if [ -f "$FAKE_RUNNERS/$alias_/tmux-tmpdir" ]; then
+  TMUX_TMPDIR=$(cat "$FAKE_RUNNERS/$alias_/tmux-tmpdir")
+  export TMUX_TMPDIR
+fi
+exec sh -c "$*"

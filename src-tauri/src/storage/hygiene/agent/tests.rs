@@ -1179,24 +1179,50 @@ fn a_target_too_large_to_verify_says_so() {
     assert_eq!(scan.unexamined, 0);
 }
 
-/// More folders than a scan finds Cargo targets for are reported, not silently
-/// dropped.
+/// Nineteen (and more) scratch targets under one root are all examined cleanly,
+/// and exceeding [`MAX_TARGETS_PER_ROOT`] returns a truncated oldest-first
+/// preview rather than failing closed with zero preview.
 #[test]
 fn more_targets_than_the_cap_are_reported() {
     let (_temp, root) = temp_root();
     let pad = scratchpad(&root, OLD);
-    for n in 0..=MAX_TARGETS_PER_ROOT {
-        cargo_target(&pad.join(format!("target-{n:02}")), 30);
+    for n in 0..19 {
+        cargo_target(&pad.join(format!("target-nineteen-{n:02}")), 30);
     }
-    let scan = run(&nobody(), &idle, |ctx| {
+    let nineteen = run(&nobody(), &idle, |ctx| {
         scan_sessions(&root, UID, ctx, false)
     });
+    assert_eq!(nineteen.candidates.len(), 19);
+    assert!(nineteen.complete, "{:?}", nineteen.issues);
+    assert!(nineteen.issues.is_empty(), "{:?}", nineteen.issues);
+
+    for n in 19..=MAX_TARGETS_PER_ROOT {
+        let dir = pad.join(format!("target-{n:03}"));
+        cargo_target(&dir, 30);
+    }
+    quiet_sessions(&root, 30);
+    // Re-age the newest target *after* `quiet_sessions` (which resets direct
+    // scratchpad children's own mtimes to 30 days) so oldest-first sorting
+    // places it past the cap.
+    age(&pad.join(format!("target-{MAX_TARGETS_PER_ROOT:03}")), 10);
+    let scan = run(&nobody(), &idle, |ctx| {
+        super::scan_sessions(&root, UID, ctx, false)
+    });
     assert_eq!(scan.candidates.len(), MAX_TARGETS_PER_ROOT);
-    assert!(!scan.complete);
+    assert!(
+        scan.complete,
+        "truncated oldest-first preview must not fail closed"
+    );
+    assert!(
+        !scan.candidates.iter().any(|c| c
+            .path
+            .ends_with(&format!("target-{MAX_TARGETS_PER_ROOT:03}"))),
+        "newest target should be truncated past oldest-first cap"
+    );
     assert!(
         scan.issues
             .iter()
-            .any(|i| i.contains("more than") && i.contains("not examined")),
+            .any(|i| i.contains("more than") && i.contains("the per-root cap")),
         "{:?}",
         scan.issues
     );
@@ -1754,7 +1780,7 @@ fn a_wrapper_that_cannot_be_listed_or_holds_too_many_is_said_so_and_a_symlink_is
         scan_sessions(&root, UID, ctx, false)
     });
     assert_eq!(scan.candidates.len(), MAX_TARGETS_PER_ROOT);
-    assert!(!scan.complete);
+    assert!(scan.complete);
     assert!(
         scan.issues
             .iter()

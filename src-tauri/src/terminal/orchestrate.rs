@@ -930,6 +930,11 @@ struct OrchestratedRecord {
     host_scanner: Option<crate::alerts::scan::Scanner>,
     blocks: Option<CommandBlockRecorder>,
     telemetry: SharedSessionTelemetry,
+    rate_permit: Option<crate::workbench::rate_governor::RatePermit>,
+    /// What the session is, minted at spawn ([`OrchestrationRegistry::bind_identity`]).
+    /// Absent for a session restored from the terminal host, which carries no
+    /// identity until the ledger does (spec 004 T-15).
+    posture: Option<super::session_identity::SessionPosture>,
     isolation_posture: crate::isolation::policy::IsolationPosture,
 }
 
@@ -1265,6 +1270,8 @@ impl OrchestrationRegistry {
                 host_scanner,
                 blocks,
                 telemetry,
+                rate_permit: None,
+                posture: None,
                 isolation_posture: crate::isolation::policy::IsolationPosture::Native,
             },
         );
@@ -1279,6 +1286,29 @@ impl OrchestrationRegistry {
         }
         self.changed.notify_all();
         Ok(())
+    }
+
+    /// Binds the identity minted at spawn to its registered session.
+    pub(crate) fn bind_identity(
+        &self,
+        session_id: &str,
+        identity: super::session_identity::SessionIdentity,
+    ) {
+        if let Some(record) = self.lock().sessions.get_mut(session_id) {
+            record.posture = Some(super::session_identity::SessionPosture::new(identity));
+        }
+    }
+
+    /// The identity a session was minted with, when it has one.
+    pub(crate) fn identity_of(
+        &self,
+        session_id: &str,
+    ) -> Option<super::session_identity::SessionIdentity> {
+        self.lock()
+            .sessions
+            .get(session_id)
+            .and_then(|record| record.posture.as_ref())
+            .map(|posture| posture.identity.clone())
     }
 
     pub(crate) fn set_session_isolation_posture(
@@ -1427,6 +1457,8 @@ impl OrchestrationRegistry {
                     host_scanner,
                     blocks: track_screen.then(CommandBlockRecorder::default),
                     telemetry,
+                    rate_permit: None,
+                    posture: None,
                     isolation_posture: snap.isolation_posture,
                 },
             );
@@ -1554,10 +1586,16 @@ impl OrchestrationRegistry {
     fn take_split_child_slot(&self, session_id: &str) -> Option<(u64, Option<(u16, u16)>)> {
         let mut inner = self.lock();
         let record = inner.sessions.get_mut(session_id)?;
-        let grid = record.split_child_grids.get(record.split_grid_unseen.len()).copied();
+        let grid = record
+            .split_child_grids
+            .get(record.split_grid_unseen.len())
+            .copied();
         record.split_grid_seq += 1;
         let seq = record.split_grid_seq;
-        record.split_grid_unseen.push(SplitGridUnseen { seq, announced_at: None });
+        record.split_grid_unseen.push(SplitGridUnseen {
+            seq,
+            announced_at: None,
+        });
         record.bound_split_grid_unseen();
         Some((seq, grid))
     }
@@ -1565,7 +1603,11 @@ impl OrchestrationRegistry {
     /// The view is about to be told of the child that took `seq`.
     fn announce_split_child(&self, session_id: &str, seq: u64) {
         if let Some(record) = self.lock().sessions.get_mut(session_id) {
-            if let Some(unseen) = record.split_grid_unseen.iter_mut().find(|unseen| unseen.seq == seq) {
+            if let Some(unseen) = record
+                .split_grid_unseen
+                .iter_mut()
+                .find(|unseen| unseen.seq == seq)
+            {
                 unseen.announced_at = Some(Instant::now());
             }
         }
@@ -1586,7 +1628,8 @@ impl OrchestrationRegistry {
     pub(crate) fn mark_ended(&self, session_id: &str, exit_code: Option<i32>) {
         let mut inner = self.lock();
         let mut announce = None;
-        let retain = match inner.sessions.get_mut(session_id) {
+        let mut succeeded_launcher: Option<String> = None;
+        let (retain, released_permit) = match inner.sessions.get_mut(session_id) {
             Some(record) => {
                 if !record.ended {
                     let state = if exit_code == Some(0) {
@@ -1595,6 +1638,10 @@ impl OrchestrationRegistry {
                         "ended"
                     };
                     announce = mavi_child_payload(session_id, record, state, None, exit_code);
+                }
+                let permit = record.rate_permit.take();
+                if exit_code == Some(0) && record.launcher != "shell" {
+                    succeeded_launcher = Some(record.launcher.clone());
                 }
                 record.token_hash = None;
                 record.ended = true;
@@ -1607,7 +1654,10 @@ impl OrchestrationRegistry {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner),
                 );
-                record.parent_session_id.is_some() || record.launcher == "shell"
+                (
+                    record.parent_session_id.is_some() || record.launcher == "shell",
+                    permit,
+                )
             }
             None => return,
         };
@@ -1640,6 +1690,10 @@ impl OrchestrationRegistry {
             .map(|(cid, _)| cid.clone())
             .collect();
         drop(inner);
+        drop(released_permit);
+        if let Some(launcher) = succeeded_launcher {
+            crate::workbench::rate_governor::RateGovernor::shared().record_success(&launcher);
+        }
         self.changed.notify_all();
         emit_child_state(&self.child_emitter, announce);
         if !children_to_close.is_empty() {
@@ -3667,13 +3721,19 @@ impl OrchestratedRecord {
     /// to report. Only a report does this, never a take: without a report the
     /// list is the old one, and the child's pane is still the one it took.
     fn expire_split_grid_unseen(&mut self) {
-        self.split_grid_unseen
-            .retain(|unseen| unseen.announced_at.is_none_or(|at| at.elapsed() < SPLIT_GRID_UNSEEN_TTL));
+        self.split_grid_unseen.retain(|unseen| {
+            unseen
+                .announced_at
+                .is_none_or(|at| at.elapsed() < SPLIT_GRID_UNSEEN_TTL)
+        });
     }
 
     /// Forgets the oldest children past `MAX_SPLIT_GRID_UNSEEN`.
     fn bound_split_grid_unseen(&mut self) {
-        let excess = self.split_grid_unseen.len().saturating_sub(MAX_SPLIT_GRID_UNSEEN);
+        let excess = self
+            .split_grid_unseen
+            .len()
+            .saturating_sub(MAX_SPLIT_GRID_UNSEEN);
         self.split_grid_unseen.drain(..excess);
     }
 }
@@ -3701,14 +3761,18 @@ struct SplitGridClaim<'a> {
 impl SplitGridClaim<'_> {
     fn spend(&mut self) {
         self.spent = true;
-        self.state.orchestration.announce_split_child(&self.session_id, self.seq);
+        self.state
+            .orchestration
+            .announce_split_child(&self.session_id, self.seq);
     }
 }
 
 impl Drop for SplitGridClaim<'_> {
     fn drop(&mut self) {
         if !self.spent {
-            self.state.orchestration.forget_split_child(&self.session_id, self.seq);
+            self.state
+                .orchestration
+                .forget_split_child(&self.session_id, self.seq);
         }
     }
 }
@@ -3765,6 +3829,33 @@ fn child_spawn_grid<'a>(
         ),
         taken,
     )
+}
+
+fn acquire_agent_launch_permit(
+    launcher: &str,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+    timeout: Duration,
+) -> Result<Option<crate::workbench::rate_governor::RatePermit>, String> {
+    if launcher == "shell" {
+        return Ok(None);
+    }
+    governor
+        .acquire_within(launcher, timeout)
+        .map(Some)
+        .map_err(|wait| format!("swarm rate governor throttled {launcher} spawn: {wait}"))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn record_agent_output_rate_limit(
+    launcher: &str,
+    text: &str,
+    governor: &crate::workbench::rate_governor::RateGovernor,
+) -> Option<Duration> {
+    if launcher == "shell" {
+        return None;
+    }
+    let hint = crate::workbench::rate_governor::RateGovernor::detect_rate_limit_signal(text)?;
+    Some(governor.record_rate_limit(launcher, (!hint.is_zero()).then_some(hint)))
 }
 
 fn spawn_child_internal(
@@ -4089,6 +4180,12 @@ fn spawn_child_internal(
         child_spawn_grid(state, caller, want_split, params.rows, params.cols);
     let events = ui.session_events(state);
 
+    let rate_permit = acquire_agent_launch_permit(
+        &launcher,
+        crate::workbench::rate_governor::RateGovernor::shared(),
+        Duration::from_millis(500),
+    )?;
+
     let spawned = spawn_at_with_isolation(
         state,
         Place::Repo {
@@ -4117,6 +4214,15 @@ fn spawn_child_internal(
         child_isolation,
     )
     .map_err(|e| e.into_message())?;
+
+    if let Some(permit) = rate_permit {
+        let mut inner = state.orchestration.lock();
+        if let Some(record) = inner.sessions.get_mut(&spawned.id) {
+            if !record.ended {
+                record.rate_permit = Some(permit);
+            }
+        }
+    }
 
     // Immediately detach the discard sink so an adopting frontend tab can
     // attach cleanly without hitting "already shown in a tab".
@@ -5938,10 +6044,13 @@ pub(crate) mod tests {
         cols: Option<u16>,
     ) -> ((u16, u16), Option<(u16, u16)>) {
         let (grid, claim) = child_spawn_grid(state, caller, split, rows, cols);
-        (grid, claim.and_then(|mut claim| {
-            claim.spend();
-            claim.grid
-        }))
+        (
+            grid,
+            claim.and_then(|mut claim| {
+                claim.spend();
+                claim.grid
+            }),
+        )
     }
 
     /// A caller's own size outranks the view's report, a child that is not
@@ -5959,7 +6068,11 @@ pub(crate) mod tests {
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
         let grid = |split, rows, cols| spent_grid(&state, &caller, split, rows, cols).0;
-        let report = |grids: &[(u16, u16)]| state.orchestration.set_split_child_grids(parent, grids, u64::MAX);
+        let report = |grids: &[(u16, u16)]| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, u64::MAX)
+        };
         assert!(report(&[(30, 50)]));
         assert_eq!(grid(true, None, None), (30, 50));
         assert!(report(&[(30, 50), (20, 40)]));
@@ -5971,10 +6084,16 @@ pub(crate) mod tests {
         );
         assert!(report(&[(30, 50)]));
         assert_eq!(grid(false, None, None), (36, 120));
-        assert_eq!(grid(true, None, None), (30, 50), "a tab child leaves the report for the split one");
+        assert_eq!(
+            grid(true, None, None),
+            (30, 50),
+            "a tab child leaves the report for the split one"
+        );
         assert!(report(&[]));
         assert_eq!(grid(true, None, None), (36, 120));
-        assert!(!state.orchestration.set_split_child_grids("term-gone", &[], 0));
+        assert!(!state
+            .orchestration
+            .set_split_child_grids("term-gone", &[], 0));
     }
 
     /// Two children spawned back to back, before the view has seen the first
@@ -5993,14 +6112,20 @@ pub(crate) mod tests {
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
         let spawn = || spent_grid(&state, &caller, true, None, None);
-        assert!(state.orchestration.set_split_child_grids(parent, &[(36, 58), (36, 38), (18, 38)], 0));
+        assert!(state.orchestration.set_split_child_grids(
+            parent,
+            &[(36, 58), (36, 38), (18, 38)],
+            0
+        ));
         assert_eq!(spawn().0, (36, 58));
         assert_eq!(spawn().0, (36, 38));
         assert_eq!(spawn().0, (18, 38));
         assert_eq!(spawn().0, (36, 120), "the list is spent: the parent's grid");
         // The list is bounded.
         let long: Vec<(u16, u16)> = (1..=40).map(|n| (n, n)).collect();
-        assert!(state.orchestration.set_split_child_grids(parent, &long, u64::MAX));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &long, u64::MAX));
         let mut count = 0;
         while spawn().1.is_some() {
             count += 1;
@@ -6023,7 +6148,11 @@ pub(crate) mod tests {
             id: parent.into(),
             posture: crate::isolation::policy::IsolationPosture::Native,
         };
-        let report = |grids: &[(u16, u16)]| state.orchestration.set_split_child_grids(parent, grids, u64::MAX);
+        let report = |grids: &[(u16, u16)]| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, u64::MAX)
+        };
         assert!(report(&[(36, 58), (36, 38), (18, 38)]));
         assert_eq!(spent_grid(&state, &caller, true, None, None).0, (36, 58));
         let (first, claim) = child_spawn_grid(&state, &caller, true, None, None);
@@ -6076,10 +6205,14 @@ pub(crate) mod tests {
         ));
         assert_eq!(take().0, (18, 38), "C starts at C's pane, not at B's");
         // Once the view has laid out all three, the next report is exact.
-        assert!(state.orchestration.set_split_child_grids(parent, &[(12, 38)], 3));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &[(12, 38)], 3));
         assert_eq!(take().0, (12, 38));
         // Everything taken is acknowledged by now, so a report drops nothing.
-        assert!(state.orchestration.set_split_child_grids(parent, &[(10, 10)], 4));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &[(10, 10)], 4));
         assert_eq!(take().0, (10, 10));
     }
 
@@ -6097,9 +6230,12 @@ pub(crate) mod tests {
         let mut claim_a = claim_a.expect("a claim");
         let (_, b_seq) = take_split(&state, &caller);
         assert_eq!((claim_a.seq, b_seq), (1, 2));
-        assert!(state
-            .orchestration
-            .set_split_child_grids_seen(parent, &[(30, 30), (31, 31)], 0, &[b_seq]));
+        assert!(state.orchestration.set_split_child_grids_seen(
+            parent,
+            &[(30, 30), (31, 31)],
+            0,
+            &[b_seq]
+        ));
         claim_a.spend();
         assert_eq!(
             take_split(&state, &caller).0,
@@ -6141,7 +6277,11 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93010-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         assert!(set(&[(10, 10), (11, 11), (12, 12)], 0));
         let (grid, claim) = child_spawn_grid(&state, &caller, true, None, None);
         assert_eq!(grid, (10, 10));
@@ -6149,7 +6289,11 @@ pub(crate) mod tests {
         // Computed before the in-flight child existed, so the view cannot have seen `seq`.
         assert!(set(&[(20, 20), (21, 21), (22, 22)], seq - 1));
         drop(claim);
-        assert_eq!(take_split(&state, &caller).0, (20, 20), "the child that failed laid nothing out");
+        assert_eq!(
+            take_split(&state, &caller).0,
+            (20, 20),
+            "the child that failed laid nothing out"
+        );
         assert_eq!(take_split(&state, &caller).0, (21, 21));
     }
 
@@ -6162,15 +6306,26 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93011-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         assert!(set(&[(36, 58), (36, 38), (18, 38)], 0));
         let seqs: Vec<u64> = (0..3).map(|_| take_split(&state, &caller).1).collect();
         let (fourth, fourth_seq) = take_split(&state, &caller);
         assert_eq!(fourth, (36, 120), "the list is spent: the parent's grid");
-        assert!(fourth_seq > seqs[2], "a child past the list still has a sequence number to announce");
+        assert!(
+            fourth_seq > seqs[2],
+            "a child past the list still has a sequence number to announce"
+        );
         // The view has laid out three children, not the fourth.
         assert!(set(&[(12, 38), (9, 38), (7, 38)], seqs[2]));
-        assert_eq!(take_split(&state, &caller).0, (9, 38), "the fifth child starts at the fifth pane");
+        assert_eq!(
+            take_split(&state, &caller).0,
+            (9, 38),
+            "the fifth child starts at the fifth pane"
+        );
     }
 
     /// A taken entry whose spawn failed is dropped from what reports count,
@@ -6180,7 +6335,11 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93012-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         assert!(set(&[(10, 10), (11, 11)], 0));
         drop(child_spawn_grid(&state, &caller, true, None, None).1);
         assert!(set(&[(20, 20), (21, 21)], 0));
@@ -6196,7 +6355,11 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93013-1";
         let (caller, _dir) = split_parent(&state, parent);
-        let set = |grids: &[(u16, u16)], seen| state.orchestration.set_split_child_grids(parent, grids, seen);
+        let set = |grids: &[(u16, u16)], seen| {
+            state
+                .orchestration
+                .set_split_child_grids(parent, grids, seen)
+        };
         let grids = [(20, 20), (21, 21)];
         assert!(set(&grids, 0));
         assert_eq!(take_split(&state, &caller).0, (20, 20));
@@ -6211,7 +6374,14 @@ pub(crate) mod tests {
         let old = Instant::now()
             .checked_sub(SPLIT_GRID_UNSEEN_TTL + Duration::from_secs(1))
             .expect("the clock has run for longer than the TTL");
-        for unseen in &mut state.orchestration.lock().sessions.get_mut(parent).unwrap().split_grid_unseen {
+        for unseen in &mut state
+            .orchestration
+            .lock()
+            .sessions
+            .get_mut(parent)
+            .unwrap()
+            .split_grid_unseen
+        {
             if unseen.announced_at.is_some() {
                 unseen.announced_at = Some(old);
             }
@@ -6234,12 +6404,21 @@ pub(crate) mod tests {
         let state = TerminalSessions::default();
         let parent = "term-93015-1";
         let (caller, _dir) = split_parent(&state, parent);
-        assert!(state.orchestration.set_split_child_grids(parent, &[(20, 20)], 0));
+        assert!(state
+            .orchestration
+            .set_split_child_grids(parent, &[(20, 20)], 0));
         assert_eq!(take_split(&state, &caller).0, (20, 20));
         let old = Instant::now()
             .checked_sub(SPLIT_GRID_UNSEEN_TTL + Duration::from_secs(1))
             .expect("the clock has run for longer than the TTL");
-        for unseen in &mut state.orchestration.lock().sessions.get_mut(parent).unwrap().split_grid_unseen {
+        for unseen in &mut state
+            .orchestration
+            .lock()
+            .sessions
+            .get_mut(parent)
+            .unwrap()
+            .split_grid_unseen
+        {
             unseen.announced_at = Some(old);
         }
         assert_eq!(
@@ -7612,6 +7791,239 @@ pub(crate) mod tests {
         }
     }
 
+    /// A stand-in program named `name`, so a spawn can start without the real
+    /// agent. Returns its path.
+    #[cfg(unix)]
+    fn stand_in(dir: &Path, name: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn spawn_with(
+        state: &TerminalSessions,
+        repo: &str,
+        program: String,
+        hints: crate::terminal::session_ledger::SpawnHints,
+        orchestrated: Option<ChildSpawnMeta>,
+    ) -> crate::terminal::TerminalSpawned {
+        crate::terminal::spawn_at_with_isolation(
+            state,
+            Place::Repo {
+                repo_path: repo.to_owned(),
+                start_dir: None,
+            },
+            24,
+            80,
+            Some(program),
+            None,
+            None,
+            discard_sink(),
+            Arc::new(RecordingEvents),
+            None,
+            orchestrated,
+            hints,
+            None,
+        )
+        .expect("spawned")
+    }
+
+    /// Spec 004 T-14. The launcher is what the caller named. It was read off
+    /// the program's file stem, which is wrong both ways: a program called
+    /// `claude` that was started as a shell is a shell, and an agent that is
+    /// started through another program (`/usr/bin/env ... ssh ... claude`, or a
+    /// renamed binary) is still that agent.
+    #[cfg(unix)]
+    #[test]
+    fn launcher_resolves_from_hints_and_not_the_program_stem() {
+        use crate::terminal::session_identity::Launcher;
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let hinted = |launcher| SpawnHints {
+            launcher,
+            ..Default::default()
+        };
+
+        let shell = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "claude"),
+            hinted(None),
+            None,
+        );
+        let identity = state
+            .orchestration
+            .identity_of(&shell.id)
+            .expect("identity");
+        assert_eq!(
+            identity.launcher,
+            Launcher::Shell,
+            "a program named claude, started as a shell"
+        );
+        assert_eq!(
+            state.session_ledger().brief(&shell.id).unwrap().launcher,
+            "shell"
+        );
+
+        let agent = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "renamed-agent"),
+            hinted(Some(Launcher::Claude)),
+            None,
+        );
+        let identity = state
+            .orchestration
+            .identity_of(&agent.id)
+            .expect("identity");
+        assert_eq!(
+            identity.launcher,
+            Launcher::Claude,
+            "a renamed agent binary, started as claude"
+        );
+        assert_eq!(
+            state.session_ledger().brief(&agent.id).unwrap().launcher,
+            "claude"
+        );
+        assert_eq!(identity.session_id, agent.id);
+
+        let _ = crate::terminal::kill_session(&state, &shell.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &agent.id, KillOrigin::Unspecified);
+    }
+
+    /// A tab for a remote agent runs `ssh`, so its launcher cannot come from
+    /// the program; and the placement it was given is the one the identity
+    /// carries. Its ledger row stays a shell row, which reopens nothing, until
+    /// `v: 2` rows can say where it ran (T-15).
+    #[cfg(unix)]
+    #[test]
+    fn placement_is_carried_and_a_remote_tab_keeps_its_launcher() {
+        use crate::terminal::session_identity::{Gate, Launcher, Placement, Workspace};
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let placement = Placement::Ssh {
+            runner_id: "r-0123456789ab".into(),
+            host_alias: "mini".into(),
+            resolved_target_hash: "ab".repeat(32),
+            host_key_set: vec!["SHA256:abc".into()],
+            remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
+            workspace: Workspace::Snapshot,
+            tmux_session: "wl-0123456789abcdef".into(),
+            runner_session_id: Some("0123456789abcdef".into()),
+        };
+        let tab = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "env"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                placement: Some(placement.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let identity = state.orchestration.identity_of(&tab.id).expect("identity");
+        assert_eq!(identity.placement, placement);
+        assert_eq!(identity.launcher, Launcher::Claude);
+        assert_eq!(identity.gate, Gate::None, "no gate runs on a remote host");
+        assert_eq!(
+            state.session_ledger().brief(&tab.id).unwrap().launcher,
+            "shell"
+        );
+
+        let local = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "env"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                ..Default::default()
+            },
+            None,
+        );
+        let identity = state
+            .orchestration
+            .identity_of(&local.id)
+            .expect("identity");
+        assert_eq!(identity.placement, Placement::Local);
+        assert_eq!(
+            identity.gate,
+            Gate::Advisory,
+            "local Claude runs behind the advisory gate"
+        );
+        let _ = crate::terminal::kill_session(&state, &tab.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &local.id, KillOrigin::Unspecified);
+    }
+
+    /// Rule 1 of the data model: a child an agent spawns inherits its parent's
+    /// placement exactly, and cannot have a better gate.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_inherits_the_parents_placement_and_cannot_improve_its_gate() {
+        use crate::terminal::session_identity::{Gate, Launcher, Placement, Workspace};
+        use crate::terminal::session_ledger::SpawnHints;
+        let (_dir, repo) = init_trusted_repo();
+        let state = TerminalSessions::default();
+        let bin = tempfile::tempdir().unwrap();
+        let placement = Placement::Ssh {
+            runner_id: "r-0123456789ab".into(),
+            host_alias: "mini".into(),
+            resolved_target_hash: "cd".repeat(32),
+            host_key_set: vec!["SHA256:abc".into()],
+            remote_dir: ".waylode-runner/worktrees/0123456789abcdef".into(),
+            workspace: Workspace::Snapshot,
+            tmux_session: "wl-0123456789abcdef".into(),
+            runner_session_id: None,
+        };
+        let parent = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "env"),
+            SpawnHints {
+                launcher: Some(Launcher::Claude),
+                placement: Some(placement.clone()),
+                ..Default::default()
+            },
+            None,
+        );
+        let child = spawn_with(
+            &state,
+            &repo,
+            stand_in(bin.path(), "claude"),
+            SpawnHints::default(),
+            Some(ChildSpawnMeta {
+                parent_session_id: parent.id.clone(),
+                launcher: "claude".into(),
+                title: None,
+                name: None,
+                labels: BTreeMap::new(),
+                outlive_parent: false,
+                pool_id: None,
+                pool_token_hash: None,
+            }),
+        );
+        let identity = state
+            .orchestration
+            .identity_of(&child.id)
+            .expect("identity");
+        assert_eq!(identity.placement, placement, "inherited exactly");
+        assert_eq!(identity.launcher, Launcher::Claude);
+        assert_eq!(
+            identity.gate,
+            Gate::None,
+            "a local Claude would have the advisory gate; this child's parent has none"
+        );
+        let _ = crate::terminal::kill_session(&state, &child.id, KillOrigin::Unspecified);
+        let _ = crate::terminal::kill_session(&state, &parent.id, KillOrigin::Unspecified);
+    }
+
     /// Before: only the UI's spawn command wrote a ledger row, so an agent
     /// started by another agent or over MCP could never be offered for reopen.
     #[cfg(unix)]
@@ -8941,6 +9353,65 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn orchestrate_rate_governor_caps_agent_spawns_and_releases_on_mark_ended() {
+        use crate::workbench::rate_governor::{RateGovernor, RateGovernorConfig};
+
+        let gov = RateGovernor::new(RateGovernorConfig {
+            default_max_concurrent: 2,
+            base_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(400),
+            jitter_ratio: 0.1,
+            ..Default::default()
+        });
+
+        // Shell spawns are ungoverned.
+        assert!(
+            acquire_agent_launch_permit("shell", &gov, Duration::from_millis(10))
+                .unwrap()
+                .is_none()
+        );
+
+        // Agent spawns respect the cap and release cleanly when mark_ended clears the record.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let state = TerminalSessions::default();
+        tracked_child(&state, &repo, "agent-1");
+        tracked_child(&state, &repo, "agent-2");
+
+        let p1 = acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        let p2 = acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10))
+            .unwrap()
+            .unwrap();
+        {
+            let mut inner = state.orchestration.lock();
+            inner.sessions.get_mut("agent-1").unwrap().rate_permit = Some(p1);
+            inner.sessions.get_mut("agent-2").unwrap().rate_permit = Some(p2);
+        }
+
+        // 3rd parallel codex spawn is throttled until one child finishes.
+        let throttled =
+            acquire_agent_launch_permit("codex", &gov, Duration::from_millis(20)).unwrap_err();
+        assert!(throttled.contains("rate governor throttled"), "{throttled}");
+
+        state.orchestration.mark_ended("agent-1", Some(0));
+        let p3 = acquire_agent_launch_permit("codex", &gov, Duration::from_millis(50))
+            .unwrap()
+            .unwrap();
+        drop(p3);
+        state.orchestration.mark_ended("agent-2", Some(0));
+        assert_eq!(gov.snapshot("codex").in_flight, 0);
+
+        // 429 output signal triggers backoff on that provider only.
+        let cooldown =
+            record_agent_output_rate_limit("codex", "HTTP 429 Too Many Requests", &gov).unwrap();
+        assert!(cooldown >= Duration::from_millis(40));
+        assert!(acquire_agent_launch_permit("codex", &gov, Duration::from_millis(10)).is_err());
+        assert!(acquire_agent_launch_permit("claude", &gov, Duration::from_millis(10)).is_ok());
+    }
+
+    #[test]
     fn security_limits_and_input_validation_enforced() {
         assert!(validate_child_input_bytes("\x03").is_ok());
         assert!(validate_child_input_bytes("line1\nline2").is_ok());
@@ -9800,7 +10271,8 @@ pub(crate) mod tests {
         let cfg_dir = tempfile::tempdir().unwrap();
         std::fs::write(cfg_dir.path().join("isolation-policy.json"), "{not-json").unwrap();
         assert!(
-            crate::isolation::effective::effective_isolation_policy_from_dir(Some(cfg_dir.path())).is_err()
+            crate::isolation::effective::effective_isolation_policy_from_dir(Some(cfg_dir.path()))
+                .is_err()
         );
 
         // #29: Codex child spawn with `mode: None` defaults to `"ask"` (`--sandbox read-only`)

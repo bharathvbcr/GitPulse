@@ -1,4 +1,12 @@
 <script module lang="ts">
+  import type { HostOS } from "../platform";
+  import { platformChord } from "../ui/platformCopy";
+  import { isHtmlFile } from "../files/htmlPreview";
+  import { isSvgFile } from "../files/svgPreview";
+  import { displayName, sameRepo, type PathIdentityOptions } from "../repos/paths";
+  import type { LinkAction } from "../terminal/links";
+  import type { ResolvedPathTarget } from "../files/explorerFolder";
+
   interface TermDims {
     cols: number;
     rows: number;
@@ -153,6 +161,150 @@
     if (/^#[0-9a-f]{8}$/i.test(value)) return value.slice(7, 9).toLowerCase() !== "ff";
     return false;
   }
+
+  export const MAX_CROSS_REPO_PROBES = 12;
+
+  export interface TerminalLinkProbeResult {
+    target: ResolvedPathTarget | null;
+    error: string | null;
+  }
+
+  /**
+   * Probes a resolved terminal file or external path against disk using
+   * metadata-only `resolvePathTarget` calls without reading file bytes.
+   *
+   * Search order for `"file"` actions:
+   * 1. Primary base (`resolved.repoPath ?? workPath`) with `resolved.path`, then `fallbackPath`.
+   * 2. Live OSC 7 CWD (`activeOsc7Path`) when it differs from `primaryBase`.
+   * 3. Other open repository tabs (capped at `MAX_CROSS_REPO_PROBES`) when no
+   *    specific `repoPath` was already matched, so bare relative paths printed
+   *    by an agent working across repos still open cleanly.
+   */
+  export async function probeTerminalLinkTarget(
+    resolved: Extract<LinkAction, { kind: "file" | "external" }>,
+    options: {
+      workPath: string;
+      activeOsc7Path: string | null;
+      openRepoPaths: readonly string[];
+      pathOpts: PathIdentityOptions;
+      probe: (path: string, baseDir?: string | null) => Promise<ResolvedPathTarget>;
+      isCurrent?: () => boolean;
+    },
+  ): Promise<TerminalLinkProbeResult> {
+    const isCurrent = options.isCurrent ?? (() => true);
+    let lastProbe: ResolvedPathTarget | null = null;
+    let firstError: string | null = null;
+
+    const tryProbe = async (rawPath: string, baseDir?: string | null): Promise<ResolvedPathTarget | null> => {
+      if (!isCurrent()) return null;
+      try {
+        const result = await options.probe(rawPath, baseDir);
+        if (!isCurrent()) return null;
+        if (result.exists) return result;
+        if (!lastProbe || (!lastProbe.folderPath && result.folderPath)) {
+          lastProbe = result;
+        }
+      } catch (err) {
+        if (!firstError) {
+          firstError = err instanceof Error ? err.message : String(err);
+        }
+      }
+      return null;
+    };
+
+    if (resolved.kind === "external") {
+      const hit = await tryProbe(resolved.rawPath, options.activeOsc7Path ?? options.workPath);
+      return { target: hit ?? lastProbe, error: hit ? null : firstError };
+    }
+
+    const primaryBase = resolved.repoPath ?? options.workPath;
+    const triedBases: string[] = [];
+    const probeAtBase = async (base: string): Promise<ResolvedPathTarget | null> => {
+      if (!base || triedBases.some((seen) => sameRepo(seen, base, options.pathOpts))) {
+        return null;
+      }
+      triedBases.push(base);
+      const direct = await tryProbe(resolved.path, base);
+      if (direct || !isCurrent()) return direct;
+      if (resolved.fallbackPath) {
+        return tryProbe(resolved.fallbackPath, base);
+      }
+      return null;
+    };
+
+    const primaryHit = await probeAtBase(primaryBase);
+    if (primaryHit || !isCurrent()) return { target: primaryHit, error: null };
+
+    if (options.activeOsc7Path) {
+      const cwdHit = await probeAtBase(options.activeOsc7Path);
+      if (cwdHit || !isCurrent()) return { target: cwdHit, error: null };
+    }
+
+    if (!resolved.repoPath) {
+      let probedTabs = 0;
+      for (const tabPath of options.openRepoPaths) {
+        if (!isCurrent() || probedTabs >= MAX_CROSS_REPO_PROBES) break;
+        if (!tabPath || triedBases.some((seen) => sameRepo(seen, tabPath, options.pathOpts))) {
+          continue;
+        }
+        probedTabs += 1;
+        const tabHit = await probeAtBase(tabPath);
+        if (tabHit || !isCurrent()) return { target: tabHit, error: null };
+      }
+    }
+
+    return { target: lastProbe, error: firstError };
+  }
+
+  /** Hover tooltip text for a resolved terminal link action. */
+  export function formatTerminalLinkTitle(
+    action: LinkAction,
+    options: {
+      os: HostOS;
+      canSplit: boolean;
+      browserSession?: boolean;
+    },
+  ): string {
+    if (action.kind === "url") {
+      return options.browserSession
+        ? `Open ${action.url} in a browser session (the address bar's ↗ opens it in your browser)`
+        : `Open ${action.url} in your browser`;
+    }
+    const chord = platformChord("⌘-click", "Ctrl+click", options.os);
+    if (action.kind === "file") {
+      const at =
+        action.line === null
+          ? ""
+          : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
+      const verb = (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open";
+      if (action.repoPath) {
+        const repoName = displayName(action.repoPath);
+        return options.canSplit
+          ? `${verb} ${action.path} in ${repoName}${at} beside terminal (${chord} to open repo)`
+          : `${verb} ${action.path} in ${repoName}${at}`;
+      }
+      return options.canSplit
+        ? `${verb} ${action.path}${at} beside terminal (${chord} for Code view)`
+        : `${verb} ${action.path}${at}`;
+    }
+    if (action.kind === "external") {
+      if (action.repoPath && action.repoRelativePath === "") {
+        return `Open ${displayName(action.repoPath)} in Explorer`;
+      }
+      const at =
+        action.line === null
+          ? ""
+          : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
+      const verb =
+        (isHtmlFile(action.rawPath) || isSvgFile(action.rawPath)) && action.line === null
+          ? "Preview"
+          : "Open";
+      return options.canSplit
+        ? `${verb} ${action.rawPath}${at} beside terminal (${chord} for Code view)`
+        : `${verb} ${action.rawPath}${at}`;
+    }
+    return action.reason;
+  }
 </script>
 
 <script lang="ts">
@@ -161,7 +313,6 @@
   import { listen } from "@tauri-apps/api/event";
   import { isTauri } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
-  import { platformChord } from "../ui/platformCopy";
   import { invoke } from "../ipc/invoke";
   import { Terminal as XTerm } from "@xterm/xterm";
   import { SearchAddon } from "@xterm/addon-search";
@@ -260,24 +411,36 @@
   import { terminalLaunchRequests } from "../terminal/launchRequests";
   import { requestRepositoryTrust } from "../repos/repositoryTrust";
   import { repoStore } from "../stores/repoStore";
-  import { linksForRow, resolveLinkAction, type LinkBuffer, type LinkRange } from "../terminal/links";
+  import {
+    linksForRow,
+    resolveLinkAction,
+    type LinkBuffer,
+    type LinkRange,
+    type ResolveLinkOptions,
+  } from "../terminal/links";
   import {
     extractTerminalTokenAtCell,
     isCellInTerminalRange,
-    isHtmlFile,
     requestHtmlViewMode,
     resolveTerminalHtmlCandidate,
     type HtmlViewMode,
     type TerminalHtmlTarget,
   } from "../files/htmlPreview";
   import {
-    isSvgFile,
     requestSvgViewMode,
     resolveTerminalSvgCandidate,
     type SvgViewMode,
     type TerminalSvgTarget,
   } from "../files/svgPreview";
-  import { consumeReveal, requestReveal } from "../files/revealRequests";
+  import { consumeReveal, requestReveal, requestTreeReveal } from "../files/revealRequests";
+  import {
+    clearExplorerBrowseFolder,
+    resolvePathTarget,
+    setExplorerBrowseFolder,
+  } from "../files/explorerFolder";
+  import { listFolderFiles } from "../files/repoListing";
+  import { isCaseInsensitiveFs } from "../repos/paths";
+  import { isAdmitted, type TrustPreview } from "../repos/repositoryTrust";
   import { openTaskForRun } from "../workbench/taskOpen";
   import { noteAttempt } from "../terminal/taskLaunches";
   import { toastStore } from "../stores/toastStore";
@@ -348,10 +511,12 @@
     revealSelf,
     confirmCloseSelf,
     onOpenFileSplit,
+    onRevealDirectory,
     onOpenSnippetSplit,
     onSendToAgent,
     onRunInNewShell,
     onAgentStatus,
+    onPtyInput,
     initialCommand,
     title,
     userNamed = false,
@@ -428,8 +593,18 @@
     revealSelf?: () => void;
     /** The panel's question before a close; see `TerminalSessionRecord.confirmClose`. */
     confirmCloseSelf?: () => Promise<boolean>;
-    /** Opens a repository-relative file inside a split `TerminalFilePane` beside this terminal. */
-    onOpenFileSplit?: (path: string, line: number | null, column: number | null, fallbackPath?: string) => boolean;
+    /** Opens a file inside a split `TerminalFilePane` beside this terminal (same repo, cross-repo, or read-only folder). */
+    onOpenFileSplit?: (
+      path: string,
+      line: number | null,
+      column: number | null,
+      fallbackPath?: string,
+      extra?: { checkout?: string; folderMode?: boolean },
+    ) => boolean;
+    /** Reveals a repository-relative directory (or root when `""`) in the Explorer sidebar. */
+    onRevealDirectory?: (dirPath: string) => void;
+    /** Optional broadcast hook fired when the user types into this PTY. */
+    onPtyInput?: (data: string, binary: boolean) => void;
     /** Opens a read-only Markdown/text snippet inside a split `TerminalFilePane` beside this terminal. */
     onOpenSnippetSplit?: (title: string, content: string) => boolean;
     /** Sends a reference or formatted failing-command payload to the active/paired agent session. */
@@ -501,6 +676,7 @@
   const osc7Tracker = createOsc7Tracker(
     localHostnames,
     (oscPath) => {
+      activeOsc7Path = oscPath;
       activeCwdSubdir = resolveOsc7Subdir(workPath, oscPath);
     },
     () => !disposed,
@@ -573,6 +749,8 @@
   let renderer = $state<GpuState>("dom");
   /** Live repository-relative directory from OSC 7 (`""` for root, `null` when outside repo or unknown). */
   let activeCwdSubdir = $state<string | null>(untrack(() => startDir ?? null));
+  /** Live absolute working directory from OSC 7, preserved even when the shell `cd`s outside `workPath`. */
+  let activeOsc7Path = $state<string | null>(null);
   /** The URL the Preview chip offers: a port this session's own processes listen on (see devServerPreview). */
   let devServerUrl = $state<string | null>(null);
   let dismissedDevServerUrl = $state<string | null>(null);
@@ -778,17 +956,111 @@
    * reason is the only thing that tells the user the output asked for
    * something GitPulse will not do.
    */
-  function resolveLinkInSession(text: string) {
+  const pathIdentityOpts: PathIdentityOptions = { caseInsensitive: isCaseInsensitiveFs() };
+  let linkActivationSeq = 0;
+
+  function linkResolveOptions(): ResolveLinkOptions {
+    return {
+      allowExternalPaths: true,
+      openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),
+      cwdPath: activeOsc7Path,
+      caseInsensitive: pathIdentityOpts.caseInsensitive,
+    };
+  }
+
+  function resolveLinkInSession(text: string): LinkAction {
+    const opts = linkResolveOptions();
     if (activeCwdSubdir) {
-      const subAction = resolveLinkAction(text, workPath, activeCwdSubdir);
+      const subAction = resolveLinkAction(text, workPath, activeCwdSubdir, opts);
       if (subAction.kind !== "refused") return subAction;
     }
-    return resolveLinkAction(text, workPath);
+    return resolveLinkAction(text, workPath, null, opts);
+  }
+
+  async function openInSessionCodeView(
+    filePath: string,
+    line: number | null,
+    column: number | null,
+    isCurrent: () => boolean,
+    preferHostRepo = false,
+  ): Promise<void> {
+    // `selectFilePath` acts on whichever repository tab is active, so a click
+    // in a background repository's terminal would open the path in the wrong
+    // checkout. Refuse instead of opening someone else's file.
+    const state = get(repoStore);
+    const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
+    if (!preferHostRepo && checkout && activePath !== checkout) {
+      // A hosted agent's files are in its own checkout, which has no tab
+      // until someone asks for one. This click is that ask.
+      let ready = false;
+      const openedRepo = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
+      if (!isCurrent()) return;
+      if (!openedRepo || !ready) {
+        warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${filePath}.`;
+        return;
+      }
+    } else if ((preferHostRepo || !checkout) && activePath !== repoPath) {
+      warning = "Switch to this terminal's repository to open its files.";
+      return;
+    }
+    // Recorded before the selection, so the request is already waiting when
+    // the viewer mounts and reads the file. A reference with no line simply
+    // opens the file, which is why an unusable request is not an error here.
+    clearExplorerBrowseFolder();
+    requestReveal(filePath, line, column);
+    repoStore.selectFilePath(filePath);
+    repoStore.setActiveTab("code");
+    warning = null;
+  }
+
+  async function openInExternalRepoCodeView(
+    targetRepoRoot: string,
+    filePath: string,
+    line: number | null,
+    column: number | null,
+    isCurrent: () => boolean,
+  ): Promise<void> {
+    const openedRepo = await repoStore.openRepo(targetRepoRoot);
+    if (!isCurrent()) return;
+    if (!openedRepo) {
+      warning = `Couldn't open ${displayName(targetRepoRoot)} to show ${filePath}.`;
+      return;
+    }
+    const latestState = get(repoStore);
+    const latestActive =
+      latestState.openTabs.find((tab) => tab.id === latestState.activeTabId)?.path ?? "";
+    if (!sameRepo(latestActive, targetRepoRoot, pathIdentityOpts)) return;
+    clearExplorerBrowseFolder();
+    requestReveal(filePath, line, column);
+    repoStore.selectFilePath(filePath);
+    repoStore.setActiveTab("code");
+    warning = null;
+  }
+
+  function openInBrowseFolderCodeView(
+    listing: { folderPath: string; truncated: boolean },
+    activeRepoPath: string | null,
+    fileName: string | null,
+    line: number | null,
+    column: number | null,
+  ): void {
+    repoStore.selectFilePath(null);
+    setExplorerBrowseFolder({
+      folderPath: listing.folderPath,
+      sourceRepoPath: activeRepoPath,
+      truncated: listing.truncated,
+    });
+    if (fileName) {
+      if (line !== null) requestReveal(fileName, line, column);
+      repoStore.selectFilePath(fileName);
+    }
+    repoStore.setActiveTab("code", "explorer");
+    warning = null;
   }
 
   async function activateLink(text: string, event?: MouseEvent) {
     const action = resolveLinkAction(text, workPath);
-    const resolved = activeCwdSubdir && action.kind !== "url" ? resolveLinkInSession(text) : action;
+    const resolved = action.kind === "url" ? action : resolveLinkInSession(text);
     if (resolved.kind === "refused") {
       warning = resolved.reason;
       return;
@@ -812,34 +1084,246 @@
       }
       return;
     }
+
+    const activationSeq = ++linkActivationSeq;
+    const isCurrent = () => !disposed && linkActivationSeq === activationSeq;
     const jumpToCodeView = Boolean(event?.metaKey || event?.ctrlKey);
-    if (!jumpToCodeView && onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath)) {
-      return;
-    }
-    // `selectFilePath` acts on whichever repository tab is active, so a click
-    // in a background repository's terminal would open the path in the wrong
-    // checkout. Refuse instead of opening someone else's file.
-    const state = get(repoStore);
-    const activePath = state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? "";
-    if (checkout && activePath !== checkout) {
-      // A hosted agent's files are in its own checkout, which has no tab
-      // until someone asks for one. This click is that ask.
-      let ready = false;
-      const opened = await repoStore.openRepo(checkout, { onReady: () => { ready = true; } });
-      if (!opened || !ready) {
-        warning = `Couldn't open ${checkout.split(/[\\/]/).pop()} to show ${resolved.path}.`;
+
+    if (!isTauri()) {
+      if (resolved.kind === "file") {
+        if (
+          !jumpToCodeView &&
+          (resolved.repoPath
+            ? onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath, {
+                checkout: resolved.repoPath,
+                folderMode: false,
+              })
+            : onOpenFileSplit?.(resolved.path, resolved.line, resolved.column, resolved.fallbackPath))
+        ) {
+          return;
+        }
+        if (resolved.repoPath) {
+          await openInExternalRepoCodeView(
+            resolved.repoPath,
+            resolved.path,
+            resolved.line,
+            resolved.column,
+            isCurrent,
+          );
+          return;
+        }
+        await openInSessionCodeView(resolved.path, resolved.line, resolved.column, isCurrent);
         return;
       }
-    } else if (!checkout && activePath !== repoPath) {
-      warning = "Switch to this terminal's repository to open its files.";
+      warning = `Opening ${resolved.rawPath} requires the desktop app.`;
       return;
     }
-    // Recorded before the selection, so the request is already waiting when
-    // the viewer mounts and reads the file. A reference with no line simply
-    // opens the file, which is why an unusable request is not an error here.
-    requestReveal(resolved.path, resolved.line, resolved.column);
-    repoStore.selectFilePath(resolved.path);
-    repoStore.setActiveTab("code");
+
+    const displayTarget = resolved.kind === "file" ? resolved.path : resolved.rawPath;
+    const openTabsSnapshot = get(repoStore).openTabs;
+    const openRepoPaths = openTabsSnapshot.map((t) => t.path).filter(Boolean);
+    const { target: probe, error: probeError } = await probeTerminalLinkTarget(resolved, {
+      workPath,
+      activeOsc7Path,
+      openRepoPaths,
+      pathOpts: pathIdentityOpts,
+      probe: resolvePathTarget,
+      isCurrent,
+    });
+    if (!isCurrent()) return;
+
+    if (!probe || !probe.exists) {
+      const ancestor = probe?.folderPath;
+      warning = ancestor
+        ? `Path not found: ${displayTarget} (nearest folder: ${ancestor})`
+        : probeError
+          ? `Couldn't resolve ${displayTarget}: ${probeError}`
+          : `Path not found: ${displayTarget}`;
+      return;
+    }
+
+    const state = get(repoStore);
+    const activeRepoPath =
+      state.openTabs.find((tab) => tab.id === state.activeTabId)?.path ?? repoPath;
+
+    try {
+      if (probe.targetKind === "directory") {
+        if (
+          probe.gitRoot &&
+          (sameRepo(probe.gitRoot, repoPath, pathIdentityOpts) ||
+            sameRepo(probe.gitRoot, workPath, pathIdentityOpts))
+        ) {
+          const relDir = probe.relativeToGitRoot ?? "";
+          clearExplorerBrowseFolder();
+          if (onRevealDirectory) {
+            onRevealDirectory(relDir);
+          } else {
+            if (relDir) requestTreeReveal(relDir);
+            repoStore.setActiveTab("code", "explorer");
+          }
+          warning = null;
+          return;
+        }
+        if (probe.gitRoot) {
+          const openedRepo = await repoStore.openRepo(probe.gitRoot);
+          if (!isCurrent()) return;
+          if (!openedRepo) {
+            warning = `Couldn't open ${displayName(probe.gitRoot)}.`;
+            return;
+          }
+          const latestState = get(repoStore);
+          const latestActive =
+            latestState.openTabs.find((tab) => tab.id === latestState.activeTabId)?.path ?? "";
+          if (!sameRepo(latestActive, probe.gitRoot, pathIdentityOpts)) return;
+          clearExplorerBrowseFolder();
+          if (probe.relativeToGitRoot) requestTreeReveal(probe.relativeToGitRoot);
+          repoStore.setActiveTab("code", "explorer");
+          warning = null;
+          return;
+        }
+        if (!probe.folderPath) {
+          warning = `Cannot open filesystem root: ${probe.canonicalPath}`;
+          return;
+        }
+        const listing = await listFolderFiles(probe.canonicalPath);
+        if (!isCurrent()) return;
+        openInBrowseFolderCodeView(listing, activeRepoPath, null, null, null);
+        return;
+      }
+
+      if (probe.targetKind === "file") {
+        // F1 — Inside current repo or session checkout.
+        const inWorkPath = Boolean(
+          probe.gitRoot && sameRepo(probe.gitRoot, workPath, pathIdentityOpts),
+        );
+        const inHostRepo = Boolean(
+          probe.gitRoot && sameRepo(probe.gitRoot, repoPath, pathIdentityOpts),
+        );
+        if (probe.gitRoot && (inWorkPath || inHostRepo) && probe.relativeToGitRoot) {
+          if (
+            !jumpToCodeView &&
+            onOpenFileSplit?.(probe.relativeToGitRoot, resolved.line, resolved.column, undefined, {
+              checkout: inWorkPath ? checkout : repoPath,
+              folderMode: false,
+            })
+          ) {
+            warning = null;
+            return;
+          }
+          await openInSessionCodeView(
+            probe.relativeToGitRoot,
+            resolved.line,
+            resolved.column,
+            isCurrent,
+            !inWorkPath && inHostRepo,
+          );
+          return;
+        }
+
+        // F2 — Inside another Git repository.
+        if (probe.gitRoot && probe.relativeToGitRoot) {
+          if (jumpToCodeView) {
+            await openInExternalRepoCodeView(
+              probe.gitRoot,
+              probe.relativeToGitRoot,
+              resolved.line,
+              resolved.column,
+              isCurrent,
+            );
+            return;
+          }
+          const currentTabs = get(repoStore).openTabs;
+          let trusted = currentTabs.some(
+            (tab) => !tab.trustRequired && sameRepo(tab.path, probe.gitRoot!, pathIdentityOpts),
+          );
+          if (!trusted) {
+            try {
+              const preview = await invoke<TrustPreview>("cmd_repository_trust", {
+                repoPath: probe.gitRoot,
+              });
+              if (!isCurrent()) return;
+              trusted = isAdmitted(preview);
+            } catch {
+              trusted = false;
+            }
+          }
+          if (trusted) {
+            if (
+              onOpenFileSplit?.(probe.relativeToGitRoot, resolved.line, resolved.column, undefined, {
+                checkout: probe.gitRoot,
+                folderMode: false,
+              })
+            ) {
+              warning = null;
+              return;
+            }
+            await openInExternalRepoCodeView(
+              probe.gitRoot,
+              probe.relativeToGitRoot,
+              resolved.line,
+              resolved.column,
+              isCurrent,
+            );
+            return;
+          }
+          if (probe.folderPath && probe.fileName) {
+            const listing = await listFolderFiles(probe.folderPath);
+            if (!isCurrent()) return;
+            if (
+              onOpenFileSplit?.(probe.fileName, resolved.line, resolved.column, undefined, {
+                checkout: listing.folderPath,
+                folderMode: true,
+              })
+            ) {
+              warning = null;
+              return;
+            }
+            openInBrowseFolderCodeView(
+              listing,
+              activeRepoPath,
+              probe.fileName,
+              resolved.line,
+              resolved.column,
+            );
+            return;
+          }
+          warning = `Couldn't open ${displayTarget}.`;
+          return;
+        }
+
+        // F3 — Non-git file on disk (e.g. ~/... or standalone folder).
+        if (!probe.folderPath || !probe.fileName) {
+          warning = `Couldn't open ${probe.canonicalPath}.`;
+          return;
+        }
+        const listing = await listFolderFiles(probe.folderPath);
+        if (!isCurrent()) return;
+        if (
+          !jumpToCodeView &&
+          onOpenFileSplit?.(probe.fileName, resolved.line, resolved.column, undefined, {
+            checkout: listing.folderPath,
+            folderMode: true,
+          })
+        ) {
+          warning = null;
+          return;
+        }
+        openInBrowseFolderCodeView(
+          listing,
+          activeRepoPath,
+          probe.fileName,
+          resolved.line,
+          resolved.column,
+        );
+        return;
+      }
+
+      warning = `Path not found: ${displayTarget}`;
+    } catch (err) {
+      if (isCurrent()) {
+        warning = `Couldn't open ${displayTarget}: ${describeError(err, "terminal")}`;
+      }
+    }
   }
 
   /** Whether a clicked link goes to a browser session rather than the system browser. */
@@ -850,19 +1334,11 @@
   /** Hover text for a link, so the target is readable before it is clicked. */
   function linkTitle(text: string): string {
     const action = resolveLinkInSession(text);
-    if (action.kind === "url") {
-      return opensInBrowserSession(action.url)
-        ? `Open ${action.url} in a browser session (the address bar's ↗ opens it in your browser)`
-        : `Open ${action.url} in your browser`;
-    }
-    if (action.kind === "file") {
-      const at = action.line === null ? "" : ` (line ${action.line}${action.column === null ? "" : `, column ${action.column}`})`;
-      const verb = (isHtmlFile(action.path) || isSvgFile(action.path)) && action.line === null ? "Preview" : "Open";
-      return onOpenFileSplit
-        ? `${verb} ${action.path}${at} beside terminal (${platformChord("⌘-click", "Ctrl+click", $hostPlatform.os)} for Code view)`
-        : `${verb} ${action.path}${at}`;
-    }
-    return action.reason;
+    return formatTerminalLinkTitle(action, {
+      os: $hostPlatform.os,
+      canSplit: Boolean(onOpenFileSplit),
+      browserSession: action.kind === "url" && opensInBrowserSession(action.url),
+    });
   }
 
   function pointerTerminalCell(event: MouseEvent): { row1: number; col1: number } | null {
@@ -912,6 +1388,7 @@
       warning = "Switch to this terminal's repository to open its files.";
       return;
     }
+    clearExplorerBrowseFolder();
     if (revealLine !== null) requestReveal(target.path, revealLine, revealColumn);
     repoStore.selectFilePath(target.path);
     repoStore.setActiveTab("code", "explorer");
@@ -941,6 +1418,7 @@
       warning = "Switch to this terminal's repository to open its files.";
       return;
     }
+    clearExplorerBrowseFolder();
     if (revealLine !== null) requestReveal(target.path, revealLine, revealColumn);
     repoStore.selectFilePath(target.path);
     repoStore.setActiveTab("code", "explorer");
@@ -1058,8 +1536,12 @@
       if (!isTerminalReplyOnly(data)) lastKeystrokeAt = performance.now();
       if (nativeSessionId && sessionActivity.input(nativeSessionId, data)) reportAttentionAnswered(nativeSessionId);
       lifecycle?.write(data);
+      onPtyInput?.(data, false);
     });
-    created.onBinary((data) => { lifecycle?.write(data, true); });
+    created.onBinary((data) => {
+      lifecycle?.write(data, true);
+      onPtyInput?.(data, true);
+    });
     // The renderer benches (scripts/tui-redraw-bench.mjs) ask for frame
     // pacing from inside the session. The answer goes back as the terminal's
     // own reply, not as typing; see diagnostics/frameProbe.ts.
@@ -1806,7 +2288,7 @@
             syncFrames.flush();
             rafWrites.flushSync();
             term.write("", () => {
-              if (!disposed) { commandDecorations.clear(); commandBlocks.clear(); hasCompletedBlock = false; term?.reset(); syncFrames.reset(); warning = null; searchKey = null; }
+              if (!disposed) { commandDecorations.clear(); commandBlocks.clear(); hasCompletedBlock = false; activeOsc7Path = null; activeCwdSubdir = startDir ?? null; term?.reset(); syncFrames.reset(); warning = null; searchKey = null; }
               resolve();
             });
           });
@@ -2219,6 +2701,13 @@
 
   export function isLive(): boolean {
     return !disposed && !exited;
+  }
+
+  /** Writes raw bytes directly to this PTY (used by split broadcast input without re-emitting onData). */
+  export function sendRawInput(data: string, binary = false): boolean {
+    if (disposed || exited || !lifecycle) return false;
+    lifecycle.write(data, binary);
+    return true;
   }
 
   /** What this terminal's fit measured, for the grid a pane beside it would hold; null out of sight. */

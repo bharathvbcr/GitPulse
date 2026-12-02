@@ -1,0 +1,9 @@
+#!/bin/sh
+# Test double for a login shell: `login-shell -lc <command>` runs the command
+# with PATH set to $FAKE_LOGIN_PATH (the runner's `bin` folder first), so the
+# probe resolves the fakes and does not depend on the developer's shell startup
+# files or on what their PATH holds. Used only by the runner tests.
+shift
+PATH="${FAKE_LOGIN_PATH:-/usr/bin:/bin}"
+export PATH
+exec /bin/sh -c "$@"

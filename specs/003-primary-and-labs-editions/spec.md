@@ -1,6 +1,6 @@
 # Feature: 003 - Waylode Primary (Free) & Waylode Labs Editions
 
-> **Status (2026-11-28)**: The edition boundary is implemented in the Waylode host (`src-tauri/src/remote/config.rs`, `src-tauri/src/commands/labs.rs`) and pinned by `contracts/edition-boundary.schema.json`. The hosted side (`gitpulse-relay`, `GitPulse-labs`) lives in private repositories that this checkout does not contain, so claims about it are recorded as unverified in `research.md`. Canonical owner: **Waylode** (this repository).
+> **Status (2026-11-28)**: The edition boundary is implemented in the Waylode host (`src-tauri/src/remote/config.rs`, `src-tauri/src/commands/labs.rs`) and pinned by `contracts/edition-boundary.schema.json`. The hosted side (`gitpulse-relay`, `GitPulse-labs`) lives in private repositories that this checkout does not contain, so claims about it are recorded as unverified in `research.md`. The Primary bring-your-own-key surfaces in this repository (SSH and cloud runners in `src-tauri/src/runner/`, multi-forge clients in `src-tauri/src/github/forge/`, external task sources in `src-tauri/src/task_source/`, solo spend in `src-tauri/src/insights/spend.rs`) are classified here as Primary and never consult the relay gates. Canonical owner: **Waylode** (this repository).
 
 ## 1. Problem Statement & Motivation
 
@@ -12,9 +12,9 @@ Without an enforced boundary, three failures are likely: a local feature quietly
 
 | Boundary | Surfaces & Responsibilities | Source of Truth |
 | --- | --- | --- |
-| **Owns** | The edition contract (`specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`); host-side tier and capability gating (`Tier`, `RelayCapability`, `evaluate_capability_gate`, `is_primary_offline` in `src-tauri/src/remote/config.rs`); the `wayloded --relay` refusal path (`src-tauri/src/remote/mod.rs`); the `cmd_labs_*` / `cmd_space_*` / `cmd_team_*` commands (`src-tauri/src/commands/labs.rs`); the `waylode_team_*` MCP surface (`src-tauri/src/mcp/team.rs`); the user-facing disclosures `PRIVACY.md` and `TELEMETRY.md`. | this repository |
-| **Delegates To** | Server-side entitlement resolution, billing, R2 storage and the relay routes → private `gitpulse-relay` (`internal/entitlements`). Labs feature registry and the `labs/**` modules → private `GitPulse-labs`. Policy evaluation inside an org-signed bundle → **Manvi**. | `gitpulse-relay`, `GitPulse-labs`, `Manvi` |
-| **Non-Goals / Forbidden Overlaps** | Never add `requires_sign_in` or a paywall to a local or bring-your-own-key (BYOK) feature; never open a socket or touch the Keychain while Primary is offline; never ship `labs/**` code or links into the public build; never store or proxy the user's SSH, cloud or provider credentials; never carry billing logic into DevCouncil or Manvi. | `plan.md`, `src-tauri/src/remote/config.rs`, `docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md` |
+| **Owns** | The edition contract (`specs/003-primary-and-labs-editions/contracts/edition-boundary.schema.json`); host-side tier and capability gating (`Tier`, `RelayCapability`, `evaluate_capability_gate`, `is_primary_offline` in `src-tauri/src/remote/config.rs`); the `wayloded --relay` refusal path (`src-tauri/src/remote/mod.rs`); the `cmd_labs_*` / `cmd_space_*` / `cmd_team_*` commands (`src-tauri/src/commands/labs.rs`); the `waylode_team_*` MCP surface (`src-tauri/src/mcp/team.rs`); the user-facing disclosures `PRIVACY.md` and `TELEMETRY.md`; the Primary classification of every local and BYOK feature: SSH and `cloud_vms` runners (`src-tauri/src/runner/`), multi-forge clients for GitHub, GitLab and Bitbucket (`src-tauri/src/github/forge/`), external task sources (`src-tauri/src/task_source/`) and solo AI spend with runaway circuit breakers (`src-tauri/src/insights/spend.rs`). | this repository |
+| **Delegates To** | Server-side entitlement resolution, billing, R2 storage and the relay routes → private `gitpulse-relay` (`internal/entitlements`). Labs feature registry and the `labs/**` modules → private `GitPulse-labs`. Policy evaluation inside an org-signed bundle → **Manvi**; Manvi's local harness, policy, audit export and spend accounting stay Primary. Local DevCouncil tools and the public `DevCouncil PR Gate` stay Primary, while the hosted private-repo PR Gate, the R2 `devmap` cache and `devmap federate` are Labs → **DevCouncil** (`specs/003-stack-boundaries-and-non-overlap`). | `gitpulse-relay`, `GitPulse-labs`, `Manvi`, `DevCouncil/specs/003-stack-boundaries-and-non-overlap` |
+| **Non-Goals / Forbidden Overlaps** | Never add `requires_sign_in` or a paywall to a local or bring-your-own-key (BYOK) feature, including SSH and `cloud_vms` runners, multi-forge clients, user model keys and plans, local policy bundles, local JSON audit export, and solo AI spend tracking and runaway circuit breakers; never open a socket or touch the Keychain while Primary is offline; never ship `labs/**` code or links into the public build; never store or proxy the user's SSH, cloud or provider credentials; never carry billing logic into DevCouncil or Manvi. | `plan.md`, `src-tauri/src/remote/config.rs`, `docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md` |
 
 ## 3. User Stories & Acceptance Scenarios
 
@@ -32,6 +32,10 @@ So that the free edition is complete on its own and I am never prompted for a Ke
   - **Given** a `free` tier or `remote_control_enabled = false`
   - **When** `evaluate_relay_gate` runs
   - **Then** it fails with exit code `4` (`EXIT_CODE_FREE_OR_DISABLED`) before any Unix socket or network connection is opened.
+- **Scenario 3: BYOK runners, multi-forge clients and solo spend need no account**
+  - **Given** a default `RemoteControlConfig` (signed out, `free`, remote control disabled)
+  - **When** the user adds an SSH host or a `cloud_vms` runner on their own AWS account, connects a GitLab or Bitbucket remote, imports issues from an external tracker, or reads solo AI spend and its circuit breakers
+  - **Then** each works with no sign-in prompt and no paywall, no relay gate is consulted, and the user's SSH keys, cloud credentials, forge tokens and provider keys are never sent to `gitpulse-relay` or any Waylode-operated server. The one credential that leaves the Mac is the opt-in Claude sign-in token, which goes only to a runner host the user approved (see *Remote Runners: The Mac Sign-In Token* in `docs/SECURITY.md`).
 
 ### US2: Tier Gates Map Capabilities To Wire Tiers (Priority: P1)
 As a Waylode Labs subscriber,
@@ -88,12 +92,15 @@ So that renaming a capability or flipping a tier's `requires_sign_in` fails a ga
 - **SC-003**: `cargo test --manifest-path src-tauri/Cargo.toml pro_team_and_enterprise_byoc_bundle_validation` passes, covering organization bundle validation.
 - **SC-004**: `bun run vitest run scripts/update-privacy-contract.test.ts` passes, covering the disclosed network paths in `PRIVACY.md` and `TELEMETRY.md`.
 - **SC-005**: `devcouncil spec validate 003 --strict --project-root "$PWD"` returns `"valid": true` with no blocking findings.
-- **SC-006**: After `[T-07]` lands, the edition-contract parity test fails when a capability string, its minimum tier or its edition differs between the schema and `src-tauri/src/remote/config.rs`.
+- **SC-006**: After `[T-08]` lands, the edition-contract parity test fails when a capability string, its minimum tier or its edition differs between the schema and `src-tauri/src/remote/config.rs`.
+- **SC-007**: `rg -n "RelayCapability|is_primary_offline|evaluate_capability_gate|RemoteControlConfig" src-tauri/src/runner src-tauri/src/github/forge src-tauri/src/task_source src-tauri/src/insights/spend.rs` finds no match: the Primary BYOK surfaces never consult a Labs gate. `[T-12]` turns this into a test.
 
 ## 5. Edge Cases, Exclusions & Open Questions
 
 - **Edge Case - Free inbox needs sign-in**: The contract sets `requires_sign_in: true` for the `free` wire tier because the inbox is a relay route. In code this is `EffectiveRelayConfig::allows_capability`, which refuses a `free` tier that is not `signed_in`. Local features are unaffected.
-- **Edge Case - Contract is narrower than code**: `RelayCapability` includes `team_presence`, `team_blast` and `cloud_a2a`, which the schema example does not list. `[T-07]` decides whether the schema gains them or the parity test lists them as documented exceptions.
+- **Edge Case - Contract is narrower than code**: `RelayCapability` includes `team_presence`, `team_blast` and `cloud_a2a`, which the schema example does not list. `[T-09]` decides whether the schema gains them or the parity test lists them as documented exceptions.
 - **Exclusion - Hosted side**: Stripe billing, R2 offload, the `gitpulse-relay` route table and the `labs/**` modules are not in this checkout. This spec does not assert their behavior.
 - **Exclusion - Unreviewed E2EE**: The external cryptographic review is a scheduled item in `docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md`. It is not complete, so the crypto-audit gate stays active.
 - **Exclusion - Capabilities with no host code**: `unlimited_private_pr_gates`, `team_spend_rollups`, `siem_soc2_audit_export`, `oidc_scim` and `mdm` appear in the contract but have no host-side gate in `src-tauri/src/remote/config.rs`.
+- **Edge Case - Offline or air-gapped Enterprise**: An Enterprise bring-your-own-cloud relay is meant to run `gitpulse-relay` inside the customer's perimeter without reaching Waylode-hosted servers. Only the host-side `ByocRelay` gate is in this checkout; the relay packaging is not.
+- **Exclusion - Private internal metadata**: Internal account numbers, private ruleset IDs, private Labs repository internals and work-in-progress branch hashes stay out of this public specification and are tracked in the private Labs repositories.

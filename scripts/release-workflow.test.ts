@@ -64,7 +64,7 @@ it("pins all build and verification jobs to the preflight commit", () => {
   const builds = workflow.slice(workflow.indexOf("\n  release:"));
   expect(builds).not.toContain("ref: ${{ env.RELEASE_TAG }}");
   expect(builds).toContain("ref: ${{ needs.preflight.outputs.commit }}");
-  expect(builds).toContain("releaseId: ${{ needs.prepare.outputs.release_id }}");
+  expect(builds).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
 });
 
 it("guards draft identity before uploads and verifies the notes round trip", () => {
@@ -74,11 +74,23 @@ it("guards draft identity before uploads and verifies the notes round trip", () 
   expect(workflow).toContain("node scripts/release-state.mjs finalize");
 });
 
-it("uploads into the prepared release id without retargeting the tag", () => {
-  const action = workflow.slice(workflow.indexOf("tauri-apps/tauri-action"), workflow.indexOf("\n  verify:"));
-  expect(action).toContain("releaseId: ${{ needs.prepare.outputs.release_id }}");
-  expect(action).not.toMatch(/^\s+tagName:/m);
-  expect(action).not.toMatch(/^\s+releaseCommitish:/m);
+it("keeps compile jobs contents:read without tauri-action upload tokens and uploads into the prepared release id in publish", () => {
+  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+  expect(release).toContain("contents: read");
+  expect(release).not.toContain("contents: write");
+  expect(release).not.toContain("GITHUB_TOKEN");
+  expect(release).not.toContain("releaseId:");
+  expect(release).not.toMatch(/^\s+tagName:/m);
+  expect(release).not.toMatch(/^\s+releaseCommitish:/m);
+  expect(release).toContain("uploadUpdaterJson: false");
+
+  const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
+  expect(publish).toContain("needs: [preflight, prepare, release]");
+  expect(publish).toContain("contents: write");
+  expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
+  expect(publish).toContain("node scripts/release-state.mjs check");
+  expect(publish).not.toMatch(/^\s+tagName:/m);
+  expect(publish).not.toMatch(/^\s+releaseCommitish:/m);
 });
 
 it("runs the macOS universal build through the package tauri script so PATH shims are reached", () => {
@@ -126,28 +138,34 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  expect(checkouts).toHaveLength(5);
+  expect(checkouts).toHaveLength(6);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
 });
 
-it("does not run dependency scripts while the release job holds the GitHub token", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  attest:"));
-  expect(release).toContain("contents: write");
+it("does not run dependency scripts in compile jobs and splits contents:write into publish", () => {
+  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
+  expect(release).toContain("contents: read");
+  expect(release).not.toContain("contents: write");
   expect(release).toContain("run: bun install --frozen-lockfile --ignore-scripts");
   expect(release).not.toContain("run: bun install --frozen-lockfile\n");
+
+  const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
+  expect(publish).toContain("contents: write");
+  expect(publish).not.toContain("bun install");
 });
 
 it("fails the release when any platform leg fails rather than publishing a partial draft", () => {
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
   expect(verify).toContain("if: always()");
   expect(verify).toContain("needs.release.result");
+  expect(verify).toContain("needs.publish.result");
   expect(verify).toContain("do not publish it");
 });
 
 it("builds Linux aarch64 and Windows arm64 on native runners with the Linux dependencies installed", () => {
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  attest:"));
+  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
   for (const platform of ["macos-latest", "ubuntu-22.04", "ubuntu-22.04-arm", "windows-latest", "windows-11-arm"]) {
     expect(release).toContain(`- platform: '${platform}'`);
   }
@@ -267,9 +285,9 @@ it("tells whoever rolls a release back how to delete its tag, and what the pre-p
   expect(hook).not.toMatch(/ls-remote|fetch|refs\/tags\/[^\n]*\$remote_sha/);
 });
 
-it("attaches checksums and SBOMs after every installer and before finalize", () => {
+it("attaches checksums and SBOMs after every installer is published and before finalize", () => {
   const attest = workflow.slice(workflow.indexOf("\n  attest:"), workflow.indexOf("\n  verify:"));
-  expect(attest).toContain("needs: [preflight, prepare, release]");
+  expect(attest).toContain("needs: [preflight, prepare, release, publish]");
   expect(attest).toContain("ref: ${{ needs.preflight.outputs.commit }}");
   expect(attest).toContain(
     "uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3",
@@ -278,7 +296,7 @@ it("attaches checksums and SBOMs after every installer and before finalize", () 
   expect(attest).toContain("cargo cyclonedx --manifest-path src-tauri/Cargo.toml");
   expect(attest).toContain("run: node scripts/release-state.mjs attest");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, prepare, release, attest]");
+  expect(verify).toContain("needs: [preflight, prepare, release, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 
@@ -304,7 +322,7 @@ it("verifies per-leg installer names, macOS app bundle integrity, release waylod
   const prepare = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
   const prepareTimeout = Number(/timeout-minutes:\s*(\d+)/.exec(prepare)?.[1]);
   expect(prepareTimeout).toBeGreaterThanOrEqual(10);
-  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  attest:"));
+  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  publish:"));
   expect(release).toContain("cache-on-failure: true");
   expect(release).toContain("node scripts/check-release-assets.mjs --bundles");
   expect(release).toContain("node scripts/check-release-assets.mjs --app src-tauri/target/universal-apple-darwin/release/bundle/macos/Waylode.app --universal");

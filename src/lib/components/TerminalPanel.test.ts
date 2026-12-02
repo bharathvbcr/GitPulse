@@ -75,17 +75,19 @@ describe("TerminalPanel docked Explorer: double-click opens the Explorer page", 
     "utf8",
   );
   const asideStart = source.indexOf('data-testid="terminal-explorer-sidebar"');
-  const aside = source.slice(asideStart, source.indexOf("</aside>", asideStart));
+  const asideTag = source.slice(source.lastIndexOf("<aside", asideStart), source.indexOf(">\n", asideStart));
 
-  it("hands the page owner to the shared docked Explorer, which owns the gesture and its button", () => {
-    // DockedExplorer.test.ts holds the double-click decision and the
-    // labelled "Open the Explorer page" button, shown only with a handler.
-    expect(aside).toContain('<DockedExplorer\n            surface="terminal"');
-    expect(aside).toContain("{onOpenExplorerPage}");
+  it("routes a double-click on the aside's empty space or title strip through the shared decision", () => {
+    expect(source).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
+    expect(asideTag).toMatch(/ondblclick=\{\(event\) => \{\s*if \(onOpenExplorerPage && opensExplorerPage\(event\)\) onOpenExplorerPage\(\);\s*\}\}/);
     expect(source).toContain("onOpenExplorerPage?: () => void;");
-    // The aside no longer reads double-clicks or modifier keys of its own.
-    expect(aside).not.toContain("ondblclick");
-    expect(aside).not.toContain("onpointerdowncapture");
+  });
+
+  it("offers the same move as a labelled button, only where a host can open the page", () => {
+    const button = source.indexOf('data-testid="terminal-explorer-open-page"');
+    expect(button).toBeGreaterThan(-1);
+    expect(source.slice(source.lastIndexOf("{#if onOpenExplorerPage}", button), button)).not.toContain("{/if}");
+    expect(source.slice(button, source.indexOf("</button>", button))).toContain('aria-label="Open the Explorer page"');
   });
 
   it("is given the page owner by the dock, the same call every other Explorer entry point makes", () => {
@@ -180,8 +182,13 @@ describe("TerminalPanel session ownership", () => {
 
 describe("TerminalPanel dock sections", () => {
   it("derives the pane mode from the section, so Agents and Console both take the panes off screen", () => {
-    expect(source).toContain("let section = $state<DockSection>(get(dockSection));");
-    expect(source).toContain('const mode = $derived<PtyMode>(section === "shell" || section === "files" ? "shell" : "console");');
+    expect(source).toContain("let section = $state<DockSection>(untrack(() => {");
+    // A dock saved in the old Files section opens in Shell with the Explorer showing.
+    const init = source.slice(source.indexOf("let section = $state<DockSection>"), source.indexOf("const mode = $derived<PtyMode>"));
+    expect(init).toContain('if (saved !== "files") return saved;');
+    expect(init).toContain("terminalExplorerSidebar.setOpen(true);");
+    expect(init).toContain('dockSection.set("shell");');
+    expect(source).toContain('const mode = $derived<PtyMode>(section === "agents" || section === "console" ? "console" : "shell");');
     expect(source).not.toMatch(/\bmode = "(shell|console)"/);
     expect(source).toContain("dockSection.set(next);");
   });
@@ -193,13 +200,29 @@ describe("TerminalPanel dock sections", () => {
     expect(source).toContain('{#if section === "agents"}');
   });
 
-  it("keeps the explorer's open-target row to the house segmented control, without a second Explorer title", () => {
-    // The row is the shared docked Explorer's (DockedExplorer.test.ts), not a
-    // copy here; the Code target shows only where Code view can take a file.
+  it("keeps the explorer's open-target row to the shared control, without a second Explorer title", () => {
     const aside = source.slice(source.indexOf('data-testid="terminal-explorer-sidebar"'), source.indexOf("</aside>"));
-    expect(aside).toContain("showCodeTarget={Boolean(onOpenInCodeView)}");
+    // The rail draws the shared "Open in" row (ExplorerOpenTarget.test.ts) and
+    // the dock's buttons in its own title row: no hand-rolled bar above it.
+    expect(aside).toContain('testidPrefix: "terminal-explorer"');
+    expect(aside).toContain("targets: onOpenInCodeView ? DOCK_OPEN_TARGETS_WITH_CODE : DOCK_OPEN_TARGETS");
+    expect(aside).toContain("{#snippet headerActions()}");
     expect(aside).not.toContain("gp-seg-btn");
     expect(aside).not.toContain('<span class="truncate">Explorer</span>');
+  });
+
+  it("opens no second file tree while the sidebar's Explorer shows the same checkout", () => {
+    expect(source).toContain("const sidebarOwnsTree = $derived(");
+    expect(source).toContain("$sidebarExplorerRepo as string");
+    expect(source).toContain("&& !sidebarOwnsTree");
+    // File panes' own rails stay closed whichever outer tree shows their
+    // checkout, decided per pane so a pane in another worktree keeps its tree.
+    expect(source).toContain("defaultExplorerOpen={outerTreeShows(tab.checkout) ? false : undefined}");
+    expect(source).toContain("function outerTreeShows(checkout: string | null | undefined): boolean {");
+    // The dock's Explorer controls go to the sidebar's tree instead.
+    const toggle = source.slice(source.indexOf("function toggleExplorerSidebar()"), source.indexOf("terminalExplorerSidebar.toggle();"));
+    expect(toggle).toContain("if (sidebarOwnsTree) {");
+    expect(toggle).toContain("requestSidebarExplorerFocus();");
   });
 
   it("gives the sidebar toggle its own icon, distinct from the Files section", () => {
@@ -230,21 +253,75 @@ describe("TerminalPanel dock sections", () => {
     expect(reveal).toContain("TAB_STRIP_CUE_INSET_PX,");
   });
 
-  it("lets the Files rail keep focus when entering Files also reveals the panes", () => {
-    // Agents/Console -> Files flips `mode` back to shell, so the pane-reveal
+  it("lets the Explorer rail keep focus when opening it also reveals the panes", () => {
+    // Agents/Console -> Explorer flips `mode` back to shell, so the pane-reveal
     // effect focuses the active pane after a tick. The rail must win.
-    const files = source.slice(source.indexOf("let filesFocusReady"), source.indexOf("let selectedExplorerFile"));
-    expect(files).toContain("if (paneRevealPending) return;");
-    expect(files).toContain("filesFocusOwed = true;");
+    const explorer = source.slice(source.indexOf("let explorerFocusOwed"), source.indexOf("let selectedExplorerFile"));
+    expect(explorer).toContain("if (paneRevealPending) return;");
+    expect(explorer).toContain("explorerFocusOwed = true;");
     const reveal = source.slice(source.indexOf("const revealedId = $derived"), source.indexOf("// Any split sibling brought on screen"));
     expect(reveal).toContain("paneRevealPending = true;");
     // The rail takes its owed focus only after the pane has been revealed.
-    expect(reveal.indexOf("settleFilesFocus();", reveal.indexOf("revealTab(id);"))).toBeGreaterThan(reveal.indexOf("revealTab(id);"));
+    expect(reveal.indexOf("settleExplorerFocus();", reveal.indexOf("revealTab(id);"))).toBeGreaterThan(reveal.indexOf("revealTab(id);"));
   });
 
-  it("shows the explorer in Files without writing the saved preference", () => {
-    expect(source).toContain('(explorerPreferenceOpen || section === "files")');
-    expect(source).toContain("explorerPreferenceOpen");
+  it("shows the tree the sidebar moved here, and opens files from that checkout", () => {
+    expect(source).toContain("resolveDockRail({");
+    expect(source).toContain("repoPath={dockTreeCheckout}");
+    const open = source.slice(source.indexOf("function openFromExplorerSidebar("), source.indexOf("function startExplorerResize"));
+    expect(open).toContain("const checkout = railTabCheckout;");
+    expect(open).not.toContain("activeTab?.checkout");
+    // The move is answered on mount too (the move opens the dock), and only by
+    // the panel that holds that checkout.
+    expect(source).toContain("isFreshExplorerRequest($dockExplorerMove)");
+    expect(source).toContain("if (!holdsCheckout(move.checkout)) return;");
+    expect(source).toContain("keepsRailPin({ open, activeId: active, pinnedFor: railPinnedFor })");
+    // A move that mounted the panel before it had a tab is adopted by the first active tab.
+    expect(source).toContain("if (railPinnedFor === null && active !== null) {");
+  });
+
+  it("opens a Files tab through the one owner every tab open uses, not a copy of its repoint search", () => {
+    const open = source.slice(source.indexOf("function openFromExplorerSidebar("), source.indexOf("function startExplorerResize"));
+    expect(open).toContain("openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false })");
+    expect(open).not.toContain("canRepointFileTab(");
+    // The owner keeps a double-clicked file in whichever pane it lands in, and
+    // repoints a pane already on screen without moving the active pane.
+    const owner = source.slice(source.indexOf("function openFileTabFor("), source.indexOf("function toggleExplorerSidebar()"));
+    expect(owner).toContain("const activateRepointed = options?.activateRepointed ?? shouldFocus;");
+    expect(owner).toContain("tabState = activateRepointed ? activateTab(updated, visibleFile.id) : updated;");
+    expect(owner).toContain("if (options?.keep) keepFileShown(filePath, checkout, visibleFile.id);");
+    expect(owner).toContain("if (options?.keep && filePath) keepFileShown(filePath, checkout, opened.id);");
+  });
+
+  it("publishes the checkout its visible rail shows, so the Explorer page yields to it", () => {
+    expect(source).toContain('setDockExplorerShown(railPanel, visible && explorerSidebarOpen && mode === "shell" ? dockTreeCheckout : null);');
+    expect(source).toContain("onDestroy(() => setDockExplorerShown(railPanel, null));");
+  });
+
+  it("tells the Console apart from Shell where a reader first meets it", () => {
+    expect(source).toContain('data-testid="console-vs-shell"');
+    expect(source).toContain('data-testid="console-open-shell" onclick={() => setSection("shell")}');
+  });
+
+  it("treats Explorer as a toggle beside Shell, never a section the dock sits in", () => {
+    // The chord and the header's Explorer control both arrive as "files".
+    const set = source.slice(source.indexOf("function setSection(next: DockSection)"), source.indexOf("function showShell()"));
+    expect(set).toContain('if (next === "files") {');
+    expect(set).toContain("showExplorer();");
+    const show = source.slice(source.indexOf("function showExplorer()"), source.indexOf("let selectedExplorerFile"));
+    // From a lens it brings Shell forward; in Shell it shows or hides the tree.
+    expect(show).toContain('const fromLens = section === "agents" || section === "console";');
+    expect(show).toContain('if (fromLens) setSection("shell");');
+    expect(show).toContain("terminalExplorerSidebar.setOpen(false);");
+    expect(show).toContain("terminalExplorerSidebar.setOpen(true);");
+    // One tree per checkout: the sidebar's wins.
+    expect(show.indexOf("requestSidebarExplorerFocus();")).toBeLessThan(show.indexOf("setOpen(true)"));
+    // The rail is the saved choice only; no section peeks at it.
+    expect(source).toContain("const explorerSidebarOpen = $derived(Boolean(repoPath) && explorerPreferenceOpen && !sidebarOwnsTree);");
+    expect(source).not.toContain('section === "files")');
+    // Pressed while this checkout's tree is on screen anywhere, the sidebar included.
+    expect(source).toContain('const explorerShown = $derived((explorerSidebarOpen && mode === "shell") || sidebarOwnsTree);');
+    expect(source).toContain("explorerOpen={explorerShown}");
   });
 
   it("takes the section chords before the tab and split chords, from the panel and from xterm", () => {
@@ -279,7 +356,7 @@ describe("TerminalPanel rendering", () => {
     expect(body).toContain('aria-label="Dock"');
     expect(body).toContain("Shell");
     expect(body).toContain("Agents");
-    expect(body).toContain("Files");
+    expect(body).toContain("Explorer");
     expect(body).toContain("Console");
   });
 
@@ -602,17 +679,9 @@ describe("TerminalPanel session failures are visible in Shell mode", () => {
     // 1. Docked File Explorer sidebar (never forces a 3rd split pane on toggle) + user-controlled Tab | Split | Code target
     expect(source).toContain('data-testid="terminal-explorer-sidebar-toggle"');
     expect(source).toContain('data-testid="terminal-explorer-sidebar"');
-    // The targets (terminal-explorer-target-{auto,code,tab,split}) come from
-    // the shared docked Explorer; DockedExplorer.test.ts holds their ids.
-    expect(source).toContain('surface="terminal"');
-    // A Files tab opens through the one owner every tab open uses, not a copy
-    // of its "repoint the pane already showing" search.
-    const explorerOpen = source.slice(
-      source.indexOf("function openFromExplorerSidebar("),
-      source.indexOf("function startExplorerResize("),
-    );
-    expect(explorerOpen).toContain("openFileTabFor(filePath, line, column, { focus: true, checkout, keep, activateRepointed: false })");
-    expect(explorerOpen).not.toContain("canRepointFileTab(");
+    // Tab | Split | Code | Auto, through the shared control.
+    expect(source).toContain('testidPrefix: "terminal-explorer"');
+    expect(source).toContain('const DOCK_OPEN_TARGETS_WITH_CODE = ["auto", "tab", "split", "code"]');
     // The same resolver and the same stored setting as the sidebar's explorer.
     expect(source).toContain("resolveFileOpen(");
     expect(source).toContain("$sidebarNavStore.openTarget");
@@ -794,6 +863,42 @@ describe("TerminalPanel reads a failed listing as failed, not empty", () => {
     expect(effect).toMatch(/settled,\s+failed,\s+timedOut,/);
     const bridge = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "SessionNotificationBridge.svelte"), "utf8");
     expect(bridge).toContain("retryListing(() => adoptDetachedSessions(");
+  });
+});
+
+describe("TerminalPanel cross-repo and folderMode split wiring", () => {
+  it("threads folderMode through openFileSplitFor, selectInFilePane, and TerminalFilePane, and routes external Code-view opens via prop", () => {
+    const splitFn = source.slice(
+      source.indexOf("function openFileSplitFor("),
+      source.indexOf("function tabIdForBackendSession("),
+    );
+    expect(splitFn).toContain("folderMode?: boolean;");
+    expect(splitFn).toContain("const folderMode = Boolean(options?.folderMode);");
+    expect(splitFn).toContain("cleanCheckout,\n          folderMode,");
+    expect(splitFn).toContain("{ checkout: cleanCheckout, fallbackPath: options?.fallbackPath, folderMode }");
+
+    const selectFn = source.slice(
+      source.indexOf("function selectInFilePane("),
+      source.indexOf("function openFromExplorerSidebar("),
+    );
+    expect(selectFn).toContain("const folderMode = Boolean(current.folderMode);");
+    expect(selectFn).toContain("fileTabFor(tabState, filePath, current.checkout, folderMode)");
+
+    expect(source).toContain("folderMode={Boolean(tab.folderMode)}");
+    expect(source).toContain("onOpenExternalInCodeView?: (");
+    expect(source).toContain("tab.folderMode || (tab.checkout && repoPath && !sameRepo(tab.checkout, repoPath, pathOpts))");
+    expect(source).toContain("onOpenExternalInCodeView(tab.checkout ?? repoPath ?? \"\", fp, line, Boolean(tab.folderMode))");
+  });
+
+  it("wires 5-arg onOpenFileSplit, onRevealDirectory, and docked ExplorerRail revealRequest to TerminalSession", () => {
+    expect(source).toContain('import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";');
+    expect(source).toContain("revealRequest={$treeRevealRequest}");
+    expect(source).toContain("onOpenFileSplit={(path, line, column, fallbackPath, extra) =>");
+    expect(source).toContain("checkout: extra?.checkout ?? tab.checkout,");
+    expect(source).toContain("folderMode: extra?.folderMode ?? false,");
+    expect(source).toContain("onRevealDirectory={(dirPath) => {");
+    expect(source).toContain("if (!explorerSidebarOpen) terminalExplorerSidebar.setOpen(true);");
+    expect(source).toContain("if (dirPath) requestTreeReveal(dirPath);");
   });
 });
 

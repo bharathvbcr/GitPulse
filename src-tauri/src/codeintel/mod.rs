@@ -3403,6 +3403,200 @@ pub fn preview(
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelEvidenceUnit {
+    #[serde(flatten)]
+    pub hit: CodeintelSymbolHit,
+    pub qualified_name: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub called_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contained_in: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelEvidenceFile {
+    pub file_path: String,
+    pub role: String,
+    pub score: f32,
+    pub units: Vec<CodeintelEvidenceUnit>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeintelEvidencePack {
+    pub available: bool,
+    pub reason: Option<String>,
+    pub source_freshness: SourceFreshness,
+    pub files: Vec<CodeintelEvidenceFile>,
+    pub related_tests: CodeintelResponse<CodeintelAffectedTest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_gap: Option<String>,
+    pub shown: u32,
+    pub hidden: u32,
+    pub total: u32,
+    pub truncated: bool,
+    pub tokens_used: u32,
+    pub resolution: ResolutionAvailability,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub walk_incomplete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<ScopeReport>,
+}
+
+impl CodeintelEvidencePack {
+    fn unavailable(reason: impl Into<String>) -> Self {
+        let reason = reason.into();
+        Self {
+            available: false,
+            reason: Some(reason.clone()),
+            source_freshness: CodeintelResponse::<()>::unverified_freshness(),
+            files: Vec::new(),
+            related_tests: CodeintelResponse::unavailable(reason.clone()),
+            coverage_gap: None,
+            shown: 0,
+            hidden: 0,
+            total: 0,
+            truncated: false,
+            tokens_used: 0,
+            resolution: ResolutionAvailability::Unavailable { reason },
+            walk_incomplete: None,
+            scope: None,
+        }
+    }
+}
+
+/// Answers a plain-language behaviour question by grouping ranked hits by file
+/// with verbatim source, call relations between hits, and reachable tests.
+pub fn ask_evidence_with(
+    repo_path: &str,
+    query: &str,
+    token_budget: Option<u32>,
+    min_confidence: Option<f32>,
+    paths: &[String],
+    languages: &[String],
+    verify_freshness: bool,
+) -> CodeintelEvidencePack {
+    if let Err(e) = require_argument("query", query) {
+        return CodeintelEvidencePack::unavailable(e);
+    }
+    let min_confidence = min_confidence.unwrap_or(devmap_query::ASK_DEFAULT_MIN_CONFIDENCE);
+    if !min_confidence.is_finite() || !(0.0..=1.0).contains(&min_confidence) {
+        return CodeintelEvidencePack::unavailable(format!(
+            "min_confidence must be in [0.0, 1.0]; got {min_confidence}"
+        ));
+    }
+    let scope = match devmap_query::scope::SymbolScope::new(paths, languages) {
+        Ok(scope) => scope,
+        Err(e) => return CodeintelEvidencePack::unavailable(e.to_string()),
+    };
+    let opened = match open_repo_map_checked(repo_path, verify_freshness) {
+        Ok(opened) => opened,
+        Err(e) => return CodeintelEvidencePack::unavailable(e.into_message()),
+    };
+    let hit_ctx = WorktreeHitContext::load(&opened);
+    let engine = StoreQueryEngine::new(&opened.store).with_stacked(opened.stacked.as_ref());
+    let budget = token_budget.unwrap_or(DEFAULT_CODEINTEL_BUDGET);
+
+    match engine.ask_evidence_scoped(query, budget, min_confidence, scope.as_ref()) {
+        Ok(pack) => {
+            let unrun = opened.unrun.as_deref();
+            let freshness_override = opened.freshness_override.as_ref();
+            let (available, reason) = match &pack.resolution {
+                ResolutionAvailability::Available => (true, None),
+                ResolutionAvailability::Unavailable { reason } => (false, Some(reason.clone())),
+            };
+            let mut source_freshness = pack.source_freshness;
+            apply_checked_freshness(&mut source_freshness, freshness_override, unrun);
+
+            let mut related_tests = from_engine(pack.related_tests, |t| CodeintelAffectedTest {
+                path: t.path,
+                depth: t.depth,
+                symbols: t.symbols,
+                reached_symbols: t.reached_symbols,
+            });
+            apply_checked_freshness(
+                &mut related_tests.source_freshness,
+                freshness_override,
+                unrun,
+            );
+
+            let mut removed_units = 0u32;
+            let files: Vec<CodeintelEvidenceFile> = pack
+                .files
+                .into_iter()
+                .filter_map(|file| {
+                    if hit_ctx.is_tombstoned(&file.file_path) {
+                        removed_units = removed_units.saturating_add(file.units.len() as u32);
+                        return None;
+                    }
+                    let units: Vec<CodeintelEvidenceUnit> = file
+                        .units
+                        .into_iter()
+                        .map(|unit| {
+                            let mut source_span = unit.hit.source_span;
+                            let mut source_unavailable_reason = unit.hit.source_unavailable_reason;
+                            let mut source_span_omitted_bytes = unit.hit.source_span_omitted_bytes;
+                            hit_ctx.sanitize_span(
+                                &unit.hit.file_path,
+                                &mut source_span,
+                                &mut source_unavailable_reason,
+                                &mut source_span_omitted_bytes,
+                            );
+                            CodeintelEvidenceUnit {
+                                hit: CodeintelSymbolHit {
+                                    symbol_name: unit.hit.symbol_name,
+                                    file_path: unit.hit.file_path,
+                                    kind: unit.hit.kind,
+                                    span_start_line: unit.hit.span.0,
+                                    span_end_line: unit.hit.span.1,
+                                    source_span,
+                                    source_unavailable_reason,
+                                    source_span_omitted_bytes,
+                                    score: unit.hit.score,
+                                },
+                                qualified_name: unit.qualified_name,
+                                role: unit.role.as_str().to_string(),
+                                calls: unit.calls,
+                                called_by: unit.called_by,
+                                contained_in: unit.contained_in,
+                            }
+                        })
+                        .collect();
+                    Some(CodeintelEvidenceFile {
+                        file_path: file.file_path,
+                        role: file.role.as_str().to_string(),
+                        score: file.score,
+                        units,
+                    })
+                })
+                .collect();
+
+            let shown = pack.shown.saturating_sub(removed_units);
+            let total = pack.total.saturating_sub(removed_units);
+            CodeintelEvidencePack {
+                available,
+                reason,
+                source_freshness,
+                files,
+                related_tests,
+                coverage_gap: pack.coverage_gap,
+                shown,
+                hidden: pack.hidden,
+                total,
+                truncated: pack.truncated,
+                tokens_used: pack.tokens_used,
+                resolution: pack.resolution,
+                walk_incomplete: pack.walk_incomplete,
+                scope: pack.scope,
+            }
+        }
+        Err(e) => CodeintelEvidencePack::unavailable(format!("ask_evidence failed: {e}")),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -5579,5 +5773,214 @@ pub(crate) mod tests {
         let leaf_rank = index.symbol_rank("leaf").expect("leaf rank");
         let reach = reader.bfs_reachability(caller_rank, 2);
         assert!(reach.contains(&leaf_rank));
+    }
+
+    /// Two-commit trusted anchor repo + stacked worktree with `delta.sqlite`
+    /// additions (`src/delta_caller.rs`, `tests/delta_test.rs`) and optional
+    /// tombstones, shared by `blast` and `suspects` stacked-overlay tests.
+    pub(crate) fn stacked_regress_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        PathBuf,
+        String,
+        String,
+        crate::devmap::cli::TestBinaryBinding,
+    ) {
+        let devmap = crate::test_support::bind_real_devmap();
+        let sandbox = tempfile::tempdir().expect("sandbox");
+        let anchor = sandbox.path().join("anchor");
+        std::fs::create_dir_all(anchor.join("src")).unwrap();
+        std::fs::create_dir_all(anchor.join("tests")).unwrap();
+        let lib_v1 = "pub fn target_fn(x: i32) -> i32 {\n    x + 1\n}\n";
+        let lib_v2 = "pub fn target_fn(x: i32) -> i32 {\n    x + 42\n}\n";
+        let base_caller_src =
+            "use crate::lib::target_fn;\npub fn base_caller() -> i32 {\n    target_fn(1)\n}\n";
+        let base_test_src = "use crate::base_caller::base_caller;\n#[test]\nfn base_smoke() {\n    assert_eq!(base_caller(), 2);\n}\n";
+
+        std::fs::write(anchor.join("src/lib.rs"), lib_v1).unwrap();
+        std::fs::write(anchor.join("src/base_caller.rs"), base_caller_src).unwrap();
+        std::fs::write(anchor.join("tests/base_test.rs"), base_test_src).unwrap();
+
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let mut command = std::process::Command::new("git");
+            command
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=f@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(cwd);
+            crate::test_support::pin_git(&mut command);
+            let output = command.output_locked().expect("spawn git");
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        };
+
+        git(&anchor, &["init", "-q", "-b", "main"]);
+        git(&anchor, &["add", "."]);
+        git(&anchor, &["commit", "-q", "-m", "initial"]);
+        let c1 = git(&anchor, &["rev-parse", "HEAD"]);
+
+        std::fs::write(anchor.join("src/lib.rs"), lib_v2).unwrap();
+        git(&anchor, &["add", "src/lib.rs"]);
+        git(&anchor, &["commit", "-q", "-m", "change target_fn"]);
+        let c2 = git(&anchor, &["rev-parse", "HEAD"]);
+        crate::test_support::trust_repo(&anchor);
+
+        let canon_anchor = anchor.canonicalize().unwrap();
+        let store = open_fixture_store(&anchor);
+        store.bind_repo_root(&canon_anchor).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(map_path(&anchor)).unwrap();
+        let files: [(&str, &str, &str, &str); 3] = [
+            ("src/lib.rs", "target_fn", "src/lib.rs::target_fn", lib_v2),
+            (
+                "src/base_caller.rs",
+                "base_caller",
+                "src/base_caller.rs::base_caller",
+                base_caller_src,
+            ),
+            (
+                "tests/base_test.rs",
+                "base_smoke",
+                "tests/base_test.rs::base_smoke",
+                base_test_src,
+            ),
+        ];
+        for (id, (path, _, _, _)) in (1i64..).zip(files) {
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+                .unwrap();
+        }
+        let analysis = r#"{"total_files":3,"total_symbols":3,"total_edges":2,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#;
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (&c2, analysis, canon_anchor.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        for (id, (path, sym, qname, src)) in (1i64..).zip(files) {
+            let content_hash = devmap_extract::source_identity(src) as i64;
+            let span_end = src.len() as i64;
+            let engine_json =
+                serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+                    grammar: "rust".to_string(),
+                    grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+                })
+                .unwrap();
+            let extraction_json = serde_json::json!({
+                "file_path": path,
+                "language": "rust",
+                "content_hash": content_hash as u64,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": sym,
+                    "qualified_name": qname,
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": span_end as usize },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    content_hash,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, sym, qname, span_end),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (id << 24, sym, qname, path),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES (0, 2, 1, 'src/base_caller.rs::base_caller', 'src/lib.rs::target_fn', 'Calls', 0.95, 1, NULL),
+                    (1, 3, 2, 'tests/base_test.rs::base_smoke', 'src/base_caller.rs::base_caller', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, 3, 3, 2, 0, 0, 0, 1, NULL, 0)",
+            [&c2],
+        )
+        .unwrap();
+        drop(conn);
+
+        let _csr = open_repo_csr_graph(canon_anchor.to_str().unwrap()).unwrap();
+
+        let lane = sandbox.path().join("lane");
+        git(
+            &anchor,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lane",
+                lane.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::trust_repo(&lane);
+        provision_worktree_devmap_stacked(&canon_anchor, &lane).unwrap();
+
+        std::fs::write(
+            lane.join("src/delta_caller.rs"),
+            "use crate::lib::target_fn;\npub fn delta_symptom() -> i32 {\n    target_fn(7)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            lane.join("tests/delta_test.rs"),
+            "use crate::lib::target_fn;\n#[test]\nfn test_delta_target() {\n    assert_eq!(target_fn(1), 43);\n}\n",
+        )
+        .unwrap();
+        sync_worktree_overlay(lane.to_str().unwrap()).unwrap();
+
+        (sandbox, anchor, lane, c1, c2, devmap)
     }
 }

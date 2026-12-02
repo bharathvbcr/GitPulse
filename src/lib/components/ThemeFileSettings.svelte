@@ -18,7 +18,7 @@
 
   /**
    * My themes: the reader's shelf of saved and imported themes, and the
-   * `gitpulse-theme/1` file in and out (design language §11).
+   * `waylode-theme/1` file in and out (design language §11).
    *
    * One name serves Save, Export and Copy JSON, and an import fills it in.
    * Import is a file pick whose text goes through the theme validator before

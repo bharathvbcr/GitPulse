@@ -214,6 +214,156 @@ const NO_TS_MIRROR = new Map<string, string>([
     "MountSpec",
     "internal untagged JSONC parser enum in `isolation/devcontainer.rs` (`Str` / `Obj`); never crosses IPC",
   ],
+  // Enums p7b added on the Rust side (runner, campaigns, best-of-N, ACP, session identity, ...):
+  // each was checked to stay off the frontend's branching surface, for the reason given.
+  [
+    "AcpError",
+    "Agent Client Protocol error spoken between Waylode and an ACP agent process (acp/, used by mavi/codex.rs); it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "ContentBlock",
+    "Agent Client Protocol message shape (acp/protocol.rs) exchanged with the agent process over stdio; it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "StopReason",
+    "Agent Client Protocol turn-end reason (acp/protocol.rs) read by mavi/codex.rs; it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "SessionUpdate",
+    "Agent Client Protocol notification shape (acp/protocol.rs) consumed by mavi/codex.rs; it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "PermissionOptionKind",
+    "Agent Client Protocol permission option kind (acp/protocol.rs) answered inside mavi/codex.rs; it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "PermissionOutcome",
+    "Agent Client Protocol permission answer (acp/protocol.rs) sent to the agent process; it never crosses the Tauri IPC boundary",
+  ],
+  [
+    "CampaignDagError",
+    "converted into a CommandError message at the campaign command boundary; the frontend shows the message and never branches on the variant",
+  ],
+  [
+    "CowBackend",
+    "rides in PlatformInfo inside the DiagnosticsBundle that desktop/diagnostics.rs serializes into the receipt's bundle_json string; the frontend copies or downloads that text and never parses it",
+  ],
+  [
+    "PlaybookSkipReason",
+    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
+  ],
+  [
+    "PlaybookEvaluation",
+    "internal to github/ci_watch_playbook.rs: no command or event returns it, so no frontend code can see the variant",
+  ],
+  [
+    "SecretCopyCategory",
+    "produced by leak_scan/worktree_include.rs scan_worktree_include, which only tests call; no command returns it to the frontend",
+  ],
+  [
+    "SandboxBackend",
+    "procguard sandbox support rides in SandboxSupport, which only the CLI (cli/status.rs, cli/doctor.rs) and the daemon socket protocol (daemon/protocol.rs host info) serialize; no Tauri command or event carries it",
+  ],
+  [
+    "Code",
+    "runner refusal code (runner/error.rs): RunnerRefusal is not serde and reaches the frontend only as the `[code]` prefix of a CommandError message; no frontend code parses that prefix or compares the code strings",
+  ],
+  [
+    "RemotePosture",
+    "runner transport internals: carried only by structs inside runner/transport (UnidirectionalTrustBoundary, ExecRequest, RemoteExecSpec, MachineStatusSnapshot), none of which a command or event returns",
+  ],
+  [
+    "ClipboardPolicy",
+    "runner transport setting applied in the backend (runner/transport/mod.rs); no command or event returns the variant",
+  ],
+  [
+    "FileUriResolution",
+    "runner transport setting applied in the backend (runner/transport/mod.rs); no command or event returns the variant",
+  ],
+  [
+    "BootstrapTool",
+    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
+  ],
+  [
+    "LinuxArch",
+    "remote bootstrap internals of runner/transport/remote_ops.rs (target architecture probe); no command or event returns the variant",
+  ],
+  [
+    "BootstrapTrigger",
+    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
+  ],
+  [
+    "BootstrapFallback",
+    "remote bootstrap internals of runner/transport/remote_ops.rs; no command or event returns the variant",
+  ],
+  [
+    "MachineConnectionState",
+    "runner transport supervisor state (runner/transport/supervisor.rs) kept in the backend; no command or event returns the variant",
+  ],
+  [
+    "DisconnectCause",
+    "runner transport supervisor detail (runner/transport/supervisor.rs) kept in the backend; no command or event returns the variant",
+  ],
+  [
+    "ViaTransport",
+    "runner transport selection internal to runner/transport/via.rs; no command or event returns the variant",
+  ],
+  [
+    "AttemptTarget",
+    "declared in runner/types.rs but not carried by any command or event payload, so the frontend cannot see it",
+  ],
+  [
+    "TaskSourceKind",
+    "lives in the task_source module (NormalizedExternalTask, SourceSyncReport), which nothing outside task_source/ references, so no command or event carries it",
+  ],
+  [
+    "Workspace",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend; the TS Workspace interface is unrelated",
+  ],
+  [
+    "Placement",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend; the TS Placement type is unrelated",
+  ],
+  [
+    "SandboxEngine",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "ContainerRuntime",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "Isolation",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "Egress",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "Gate",
+    "session identity gate (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "ProviderSandbox",
+    "session identity field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "GateState",
+    "SessionObserved field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "Connection",
+    "SessionObserved field (terminal/session_identity.rs), held in the in-memory SessionPosture of a terminal record (terminal/orchestrate.rs `posture`); no command or event serializes it to the frontend",
+  ],
+  [
+    "WatchDegradationKind",
+    "rides in watcher RepoWatchDiagnostic, whose only producer watch_diagnostics (watcher/mod.rs) has no caller; no command or event returns it",
+  ],
+  [
+    "RateWaitReason",
+    "rides in workbench RateLimitWait, used only by rate_governor.rs and queue_driver.rs helpers (dead code outside tests); no command or event returns it",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */

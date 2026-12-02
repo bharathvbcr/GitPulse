@@ -1,0 +1,305 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+const invokeMock = vi.fn();
+vi.mock("../ipc/invoke", () => ({
+  invoke: (...args: unknown[]) => invokeMock(...args),
+}));
+
+import {
+  addRunner,
+  bringBackRunnerSession,
+  cleanupRunnerSession,
+  createProvisionedVm,
+  formatCentsUsd,
+  formatRunnerBytes,
+  getCloudVmsConfig,
+  getProvisionStatus,
+  getRunnerStatus,
+  grantRunnerApproval,
+  isValidHostPublicKeyFormat,
+  listRunnerApprovals,
+  parseBudgetCapCents,
+  parseHourlyEstimateCents,
+  parseWholeNumber,
+  probeFindings,
+  probeNotice,
+  tokenSavedLabel,
+  truncationNotice,
+  type ProbeCheck,
+  type RunnerProbe,
+  listRunnerSessions,
+  listRunners,
+  probeRunner,
+  reconnectRunnerSession,
+  removeRunner,
+  removeRunnerMacSigninToken,
+  revokeRunnerApproval,
+  saveCloudVmsConfig,
+  saveRunnerMacSigninToken,
+  setRunnerMacSignin,
+  setProvisionBudget,
+  startRunnerSession,
+  stopRunnerSession,
+  teardownProvisionedVm,
+} from "./client";
+
+describe("runners/client — all 17 Wave-2 runner & cloud_vms IPCs", () => {
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  it("validates pinned host public key format and formatting helpers", () => {
+    expect(isValidHostPublicKeyFormat("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey")).toBe(true);
+    expect(isValidHostPublicKeyFormat("ecdsa-sha2-nistp256 AAAAE2VjZHNh")).toBe(true);
+    expect(isValidHostPublicKeyFormat("")).toBe(false);
+    expect(isValidHostPublicKeyFormat("ssh-ed25519")).toBe(false);
+    expect(isValidHostPublicKeyFormat("rsa-only AAA\nBBB")).toBe(false);
+    expect(formatCentsUsd(0)).toBe("$0.00");
+    expect(formatCentsUsd(2550)).toBe("$25.50");
+    expect(formatRunnerBytes(null)).toBe("unknown");
+    expect(formatRunnerBytes(2 * 1024 ** 3)).toBe("2.0 GiB");
+  });
+
+  it("invokes status, list, add, probe, and remove with exact Rust param names", async () => {
+    invokeMock.mockResolvedValue({});
+    await getRunnerStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_status");
+
+    await listRunners();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_list");
+
+    await addRunner(" devbox ", " Dev Box ", " ssh-ed25519 AAAAC3Nza ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
+      alias: "devbox",
+      label: "Dev Box",
+      hostPublicKey: "ssh-ed25519 AAAAC3Nza",
+      hostCaLine: null,
+    });
+
+    await addRunner("devbox", null, null, " @cert-authority devbox ssh-ed25519 AAAAC3Nza ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_add", {
+      alias: "devbox",
+      label: null,
+      hostPublicKey: null,
+      hostCaLine: "@cert-authority devbox ssh-ed25519 AAAAC3Nza",
+    });
+
+    await probeRunner("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_probe", { runnerId: "r-1" });
+
+    await removeRunner("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_remove", { runnerId: "r-1" });
+  });
+
+  it("binds OutputChannel on cmd_runner_start & cmd_runner_reconnect and releases on error", async () => {
+    const channel = { id: "chan" };
+    const bind = vi.fn();
+    const release = vi.fn();
+    const bus = { openOutput: () => ({ channel, bind, release }) };
+
+    invokeMock.mockResolvedValueOnce({
+      session: { id: "s-1" },
+      terminal: { id: "term-9", shell: "ssh", cwd: "/repo" },
+    });
+    const started = await startRunnerSession({
+      repoPath: "/repo",
+      runnerId: "r-1",
+      launcher: "claude",
+      permissionMode: "ask",
+      acknowledged: false,
+      prompt: " fix tests ",
+      rows: 40,
+      cols: 120,
+      bus,
+    });
+    expect(started.terminal.id).toBe("term-9");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_start", {
+      repoPath: "/repo",
+      runnerId: "r-1",
+      launcher: "claude",
+      permissionMode: "ask",
+      acknowledged: false,
+      prompt: "fix tests",
+      rows: 40,
+      cols: 120,
+      onOutput: channel,
+    });
+    expect(bind).toHaveBeenCalledWith("term-9");
+    expect(release).not.toHaveBeenCalled();
+
+    invokeMock.mockRejectedValueOnce(new Error("ssh failed"));
+    await expect(
+      reconnectRunnerSession({ sessionId: "s-1", rows: 30, cols: 100, bus }),
+    ).rejects.toThrow("ssh failed");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_reconnect", {
+      sessionId: "s-1",
+      rows: 30,
+      cols: 100,
+      onOutput: channel,
+    });
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  it("invokes session lifecycle and Cloud VM provisioning commands with exact payloads", async () => {
+    invokeMock.mockResolvedValue({});
+
+    await listRunnerSessions("/repo");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_sessions", { repoPath: "/repo" });
+
+    await stopRunnerSession("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_stop", { sessionId: "s-1" });
+
+    await bringBackRunnerSession("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_bring_back", { sessionId: "s-1" });
+
+    await cleanupRunnerSession("s-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_cleanup", { sessionId: "s-1" });
+
+    await getProvisionStatus();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_status");
+
+    await setProvisionBudget(5000);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_budget_set", { monthlyCapCents: 5000 });
+
+    const req = {
+      alias: "vm-1",
+      label: "GPU Box",
+      kind: "aws-ec2",
+      size: "g5.xlarge",
+      region: "us-east-1",
+      idle_destroy_after_s: 3600,
+      estimated_hourly_cents: 100,
+    };
+    await createProvisionedVm(req);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_create", { req });
+
+    await teardownProvisionedVm("r-vm", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_provision_teardown", {
+      runnerId: "r-vm",
+      confirmed: true,
+    });
+
+    await getCloudVmsConfig();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_cloud_vms_config");
+
+    const config = {
+      provider: "aws",
+      region: "us-east-1",
+      profile: "byok",
+      owner_tag: "solo",
+      monthly_budget_cap_cents: 5000,
+    };
+    await saveCloudVmsConfig(config);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_save_cloud_vms_config", { config });
+  });
+  it("approves hosts and folders and the Mac sign-in with the exact Rust param names", async () => {
+    invokeMock.mockResolvedValue({});
+    await listRunnerApprovals();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_list", { runnerId: null });
+    await listRunnerApprovals("r-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_list", { runnerId: "r-1" });
+
+    // A folder names its path; a host never does, whatever was passed.
+    await grantRunnerApproval("r-1", "folder", " /home/dev/work ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_grant", {
+      runnerId: "r-1",
+      tier: "folder",
+      remotePath: "/home/dev/work",
+    });
+    await grantRunnerApproval("r-1", "host", "/ignored");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_grant", {
+      runnerId: "r-1",
+      tier: "host",
+      remotePath: null,
+    });
+
+    await revokeRunnerApproval("abc");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_revoke", { approvalId: "abc" });
+    await setRunnerMacSignin("abc", true);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_approval_set_mac_signin", {
+      approvalId: "abc",
+      enabled: true,
+    });
+    await saveRunnerMacSigninToken("  test-token-not-real-0123456789  ");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_save", {
+      token: "test-token-not-real-0123456789",
+    });
+    await removeRunnerMacSigninToken();
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_runner_mac_signin_token_remove");
+  });
+});
+
+describe("runner panel helpers", () => {
+  const probe = (checks: ProbeCheck[], ready = true): RunnerProbe => ({
+    at: "t",
+    ready,
+    checks,
+    os: "Linux",
+    arch: "x86_64",
+    free_bytes: null,
+  });
+
+  it("probeFindings lists non-passing checks and never calls a not_run check a failure", () => {
+    const found = probeFindings(
+      probe([
+        { id: "git", status: "pass", detail: "ok", required: true },
+        { id: "tmux", status: "fail", detail: "x", required: true },
+        { id: "claude_signin", status: "fail", detail: "y", required: false },
+        { id: "load", status: "not_run", detail: "z", required: false },
+        { id: "disk", status: "not_run", detail: "w", required: true },
+      ]),
+    );
+    expect(found.map((f) => [f.id, f.kind])).toEqual([
+      ["tmux", "blocking"],
+      ["claude_signin", "advisory"],
+      ["load", "not_run"],
+      ["disk", "not_run"],
+    ]);
+  });
+
+  it("probeNotice names the required checks that did not pass, and advisory ones on a Ready host", () => {
+    const failing = probeNotice(
+      probe([{ id: "tmux", status: "fail", detail: "x", required: true }, { id: "disk", status: "not_run", detail: "", required: true }], false),
+    );
+    expect(failing).toContain("tmux, disk");
+    const ready = probeNotice(probe([{ id: "claude_signin", status: "fail", detail: "y", required: false }]));
+    expect(ready).toContain("Advisory: claude_signin");
+  });
+
+  it("truncationNotice carries both numbers and the command, and is null for a whole list", () => {
+    const base = { files: [{ path: "a", status: "M", old_mode: "", new_mode: "" }], files_total: 900, merge_base: "m", quarantine_ref: "q" };
+    expect(truncationNotice({ ...base, files_truncated: true })).toBe(
+      "Showing first 1 of 900 files. Inspect the rest with git diff m..q",
+    );
+    expect(truncationNotice({ ...base, files_truncated: false })).toBeNull();
+  });
+
+  it("the hourly estimate takes what a number input hands back: a number, null once cleared, or text", () => {
+    // Svelte binds <input type="number"> to a number, then to null when it is cleared.
+    expect(parseHourlyEstimateCents(null)).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents(undefined)).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents("")).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents("  ")).toEqual({ ok: true, value: 0 });
+    expect(parseHourlyEstimateCents(12)).toEqual({ ok: true, value: 12 });
+    expect(parseHourlyEstimateCents("7")).toEqual({ ok: true, value: 7 });
+    expect(parseHourlyEstimateCents(0)).toMatchObject({ ok: false });
+    expect(parseHourlyEstimateCents(1.5)).toMatchObject({ ok: false });
+    expect(parseHourlyEstimateCents("abc")).toMatchObject({ ok: false });
+  });
+
+  it("numeric input is never substituted: blank, fractional or too small is an error", () => {
+    expect(parseBudgetCapCents("")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("0")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("1.5")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("abc")).toMatchObject({ ok: false });
+    expect(parseBudgetCapCents("50")).toEqual({ ok: true, value: 5000 });
+    expect(parseWholeNumber("59", "an idle time", 60)).toMatchObject({ ok: false });
+    expect(parseWholeNumber(3600, "an idle time", 60)).toEqual({ ok: true, value: 3600 });
+  });
+
+  it("tokenSavedLabel keeps unknown apart from no", () => {
+    expect(tokenSavedLabel(true)).toContain("yes");
+    expect(tokenSavedLabel(false)).toContain("no");
+    expect(tokenSavedLabel(null)).toContain("unknown");
+  });
+});

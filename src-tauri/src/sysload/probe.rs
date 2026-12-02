@@ -10,6 +10,9 @@
 
 use super::sensor::{CpuUsage, Power, Reading, Why};
 
+#[path = "linux_pressure.rs"]
+pub(crate) mod linux_pressure;
+
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
@@ -1494,11 +1497,6 @@ mod imp {
     use super::{cpu_usage_from_deltas, parse_linux_loadavg, parse_proc_stat_cpu};
     use std::ffi::CString;
 
-    /// PSI `avg10` percentages at which the level steps up. Provisional: no
-    /// real Linux host has calibrated these against the macOS levels.
-    const PSI_WARN_SOME_AVG10: f64 = 10.0;
-    const PSI_CRITICAL_FULL_AVG10: f64 = 10.0;
-
     fn read_small(path: &str) -> Result<String, Why> {
         use std::io::Read;
         let mut text = String::new();
@@ -1551,25 +1549,26 @@ mod imp {
     }
 
     /// The `avg10` value of the `some` or `full` line of a PSI file.
+    #[allow(dead_code)]
     pub(crate) fn psi_avg10(text: &str, kind: &str) -> Option<f64> {
-        text.lines()
-            .find(|line| line.split_whitespace().next() == Some(kind))?
-            .split_whitespace()
-            .find_map(|field| field.strip_prefix("avg10="))?
-            .parse()
-            .ok()
+        let res = super::linux_pressure::parse_psi_resource(text)?;
+        match kind {
+            "some" => res.some.map(|m| m.avg10),
+            "full" => res.full.map(|m| m.avg10),
+            _ => None,
+        }
     }
 
     pub(crate) fn psi_level(text: &str) -> Option<Level> {
-        let some = psi_avg10(text, "some")?;
-        let full = psi_avg10(text, "full").unwrap_or(0.0);
-        Some(if full >= PSI_CRITICAL_FULL_AVG10 {
-            Level::Critical
-        } else if some >= PSI_WARN_SOME_AVG10 {
-            Level::Warn
-        } else {
-            Level::Normal
-        })
+        let res = super::linux_pressure::parse_psi_resource(text)?;
+        super::linux_pressure::score_linux_pressure(
+            &super::linux_pressure::PsiSnapshot {
+                memory: Some(res),
+                cpu: None,
+                io: None,
+            },
+            None,
+        )
     }
 
     fn meminfo_kib(text: &str, key: &str) -> Option<u64> {
@@ -1650,12 +1649,10 @@ mod imp {
             };
             let (free_disk, total_disk) = self.disk();
             HostSample {
-                pressure: match read_small("/proc/pressure/memory") {
-                    Ok(text) => {
-                        psi_level(&text).map_or(Reading::Unavailable(Why::Failed), Reading::Value)
-                    }
-                    Err(why) => Reading::Unavailable(why),
-                },
+                pressure: super::linux_pressure::read_linux_pressure_in(
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new("/sys/fs/cgroup"),
+                ),
                 swap_used,
                 swap_total,
                 compressor: Reading::Unavailable(Why::Unsupported),

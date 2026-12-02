@@ -165,7 +165,10 @@ pub enum AutostartMigration {
     Absent,
     /// Migrated enabled state (when target was absent) and removed legacy entry.
     MigratedAndRemoved,
-    /// Target already existed; removed leftover legacy entry.
+    /// Target already existed, or the user had disabled the legacy entry in the
+    /// OS startup settings (launchd `Disabled`, XDG `Hidden`/`X-GNOME-Autostart-enabled`,
+    /// Windows `StartupApproved`); removed the legacy entry without enabling
+    /// Waylode autostart.
     RemovedLeftover,
     /// Legacy entry belonged to something unrelated; left untouched.
     IgnoredForeign,
@@ -635,7 +638,7 @@ pub fn migrate_and_refresh_autostart(name: &str, mut enable: impl FnMut() -> Res
                 log::info!(target: "setup", "migrated legacy GitPulse Windows Run autostart to {name}");
             }
             Ok(AutostartMigration::RemovedLeftover) => {
-                log::info!(target: "setup", "removed leftover GitPulse Windows Run autostart entry");
+                log::info!(target: "setup", "removed leftover or disabled GitPulse Windows Run autostart entry without re-enabling {name}");
             }
             Ok(_) => {}
             Err(error) => {
@@ -1259,5 +1262,118 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("AppImage"), "{err}");
+    }
+
+    /// Ported from the Primary train's StartupApproved tests onto the
+    /// `Option<String>` reg runner: a Task-Manager-disabled legacy entry is
+    /// cleaned up and never re-enabled.
+    #[test]
+    fn windows_task_manager_disabled_autostart_is_preserved_not_re_enabled() {
+        use std::collections::BTreeSet;
+
+        let mut run_values = BTreeSet::from(["GitPulse".to_string()]);
+        let mut approved = BTreeSet::from(["GitPulse".to_string()]);
+        let mut enabled = false;
+        let disabled_stdout = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\r\n    GitPulse    REG_BINARY    030000001122334455667788\r\n";
+
+        let outcome = migrate_windows_autostart_with(
+            "Waylode",
+            || {
+                enabled = true;
+                Ok(())
+            },
+            |args| match args {
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
+                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok(approved.contains(*val).then(|| disabled_stdout.to_string()))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.remove(*val).then(String::new))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok(approved.remove(*val).then(String::new))
+                }
+                other => panic!("unexpected reg args: {other:?}"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AutostartMigration::RemovedLeftover);
+        assert!(
+            !enabled,
+            "Task-Manager-disabled autostart must stay disabled"
+        );
+        assert!(!run_values.contains("GitPulse"));
+        assert!(!approved.contains("GitPulse"));
+    }
+
+    #[test]
+    fn windows_startup_approved_enabled_byte_still_migrates() {
+        use std::collections::BTreeSet;
+
+        let mut run_values = BTreeSet::from(["GitPulse".to_string()]);
+        let mut approved = BTreeSet::from(["GitPulse".to_string()]);
+        let mut enabled = false;
+        let enabled_stdout = "    GitPulse    REG_BINARY    020000000000000000000000\n";
+
+        let outcome = migrate_windows_autostart_with(
+            "Waylode",
+            || {
+                enabled = true;
+                Ok(())
+            },
+            |args| match args {
+                ["query", key, "/v", val] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.contains(*val).then(|| "REG_SZ    x".to_string()))
+                }
+                ["query", key, "/v", val] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok(approved.contains(*val).then(|| enabled_stdout.to_string()))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_RUN_KEY => {
+                    Ok(run_values.remove(*val).then(String::new))
+                }
+                ["delete", key, "/v", val, "/f"] if *key == WIN_STARTUP_APPROVED_KEY => {
+                    Ok(approved.remove(*val).then(String::new))
+                }
+                other => panic!("unexpected reg args: {other:?}"),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(outcome, AutostartMigration::MigratedAndRemoved);
+        assert!(enabled);
+        assert!(!run_values.contains("GitPulse"));
+        assert!(!approved.contains("GitPulse"));
+    }
+
+    #[test]
+    fn parse_startup_approved_binary_flags() {
+        for (stdout, disabled) in [
+            (
+                "    GitPulse    REG_BINARY    03000000AABBCCDDEEFF0011\r\n",
+                true,
+            ),
+            (
+                "    GitPulse    REG_BINARY    07000000AABBCCDDEEFF0011\r\n",
+                true,
+            ),
+            (
+                "    GitPulse    REG_BINARY    020000000000000000000000\r\n",
+                false,
+            ),
+            (
+                "    GitPulse    REG_BINARY    060000000000000000000000\r\n",
+                false,
+            ),
+            ("", false),
+        ] {
+            assert_eq!(
+                is_windows_startup_approved_disabled(stdout),
+                disabled,
+                "{stdout:?}"
+            );
+        }
     }
 }

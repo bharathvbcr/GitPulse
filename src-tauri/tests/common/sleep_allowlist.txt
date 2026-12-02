@@ -180,6 +180,7 @@ site | src/engine/land_queue.rs | hook_rejection_falls_back_to_solo_landing_and_
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 0 | hold
 site | src/engine/land_queue.rs | opposite_order_sqlite_fifo_tickets_are_deadlock_free | 1 | hold
 site | src/engine/land_queue.rs | split_dependents_isolates_failed_member_and_retries_dependent_lane | 0 | race-widen
+site | src/engine/land_queue.rs | acquire_batch_ticket_honors_cancel_while_waiting_for_held_ticket | 0 | race-widen   # lets the lane to be canceled submit first; both outcomes asserted hold in either order
 
 # src/engine/git_writer_commit_graph_adv_tests.rs
 site | src/engine/git_writer_commit_graph_adv_tests.rs | wait_for_flight | 0 | bounded-poll
@@ -261,6 +262,7 @@ site | src/logging/performance.rs | wait_until | 0 | bounded-poll
 
 # src/mavi/session.rs
 site | src/mavi/session.rs | written_answer | 0 | bounded-poll
+site | src/mavi/session.rs | ssh_session_retries_transient_255_disconnect_before_ending | 0 | bounded-poll   # retries send until the processor settles, with a 5 s deadline
 
 # src/mcp/a2a_tests.rs
 site | src/mcp/a2a_tests.rs | a_registration_never_reads_another_tests_session_binding_as_its_own | 0 | hold
@@ -284,6 +286,19 @@ site | src/procguard/mod.rs | locked_spawns_wait_behind_the_inheritance_lock | 0
 site | src/procguard/mod.rs | reap_within | 0 | bounded-poll
 site | src/procguard/mod.rs | spawning_waits_behind_the_inheritance_lock | 0 | hold
 site | src/procguard/mod.rs | the_sweep_asks_before_it_insists | 0 | bounded-poll
+
+# src/runner/launch.rs
+site | src/runner/launch.rs | a_mac_that_aborts_is_told_apart_from_a_timeout | 0 | bounded-poll   # polls try_wait for the script to end, with an 8 s deadline
+site | src/runner/launch.rs | a_mac_that_never_writes_ends_the_wait_and_never_starts_the_agent | 0 | bounded-poll   # polls try_wait for the script to end, with a 15 s deadline
+site | src/runner/launch.rs | drive_mac_signin | 0 | bounded-poll   # polls try_wait for the script to end, with a 20 s deadline
+
+# src/runner/runner_tests.rs
+site | src/runner/runner_tests.rs | RunningTabs::finish | 0 | bounded-poll   # polls try_wait for each tab command, with a 60 s deadline
+
+# src/runner/tunnel.rs
+site | src/runner/tunnel.rs | MockDaemonTransport::open | 0 | fixture-delay   # the mock daemon answers ping late by the configured delay_ping_ms
+site | src/runner/tunnel.rs | MockDaemonTransport::open | 1 | fixture-delay   # the mock daemon answers the "slow" ping late so replies arrive out of order
+site | src/runner/tunnel.rs | mock_transport_multiplexes_out_of_order_requests_by_id | 0 | race-widen   # lets the slow call reach the pipe first; each reply is matched by id whatever the order
 
 # src/storage/hygiene/global/tests.rs
 site | src/remote/tests.rs | ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds | 1 | unbounded-poll   # the fake ptyd listener polls a non-blocking accept; it ends when the test drops the socket
@@ -335,12 +350,17 @@ site | src/terminal/host/client_adversarial_tests.rs | serve | 2 | fixture-delay
 site | src/terminal/host/client_adversarial_tests.rs | serve | 3 | fixture-delay
 site | src/terminal/host/client_adversarial_tests.rs | until | 0 | bounded-poll
 
+# src/terminal/host/client_reconnect_tests.rs
+site | src/terminal/host/client_reconnect_tests.rs | temporary_outage_past_old_2s_window_reconnects_and_revouches | 0 | unbounded-poll   # the fake host accept loop polls a non-blocking listener until the stop flag
+site | src/terminal/host/client_reconnect_tests.rs | temporary_outage_past_old_2s_window_reconnects_and_revouches | 2 | bounded-poll   # waits for the client to re-adopt the session, with a 12 s deadline
+
 # src/terminal/host/client_tests.rs
 site | src/terminal/host/client_tests.rs | FakeHost::start_on | 0 | unbounded-poll
 site | src/terminal/host/client_tests.rs | a_failed_first_listing_is_retried_in_the_background | 0 | bounded-poll
 site | src/terminal/host/client_tests.rs | a_session_that_exited_is_no_longer_known | 0 | bounded-poll
 site | src/terminal/host/client_tests.rs | delivered_exits_are_not_vouched_for_while_their_recording_is_pending | 0 | bounded-poll
 site | src/terminal/host/client_tests.rs | legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host | 0 | unbounded-poll
+site | src/terminal/host/client_tests.rs | legacy_kill_and_transcript_fall_through_when_two_dirs_share_a_protocol | 0 | unbounded-poll   # the fake host accept loop polls a non-blocking listener until the stop flag
 
 # src/terminal/host/legacy_tests.rs
 site | src/terminal/host/legacy_tests.rs | Fake::on | 0 | unbounded-poll
@@ -410,6 +430,14 @@ site | src/workbench/notifications/graft/tests/adv_w3b_graft_differential_tests.
 
 # src/workbench/process_birth.rs
 site | src/workbench/process_birth.rs | an_exited_but_unreaped_child_is_gone | 0 | bounded-poll
+
+# src/workbench/queue_driver.rs
+site | src/workbench/queue_driver.rs | queue_driver_enforces_rate_governor_concurrency_cap_and_429_backoff | 0 | mtime-gap   # waits out the recorded 429 cooldown; a longer wait only leaves it further expired
+
+# src/workbench/rate_governor.rs
+site | src/workbench/rate_governor.rs | cap_enforcement_across_many_parallel_lanes_and_independent_providers | 0 | hold   # each lane holds its permit briefly; a longer hold only widens the overlap the cap is checked against
+site | src/workbench/rate_governor.rs | exponential_jittered_429_backoff_and_decay_behavior | 0 | mtime-gap   # waits out the d3 cooldown; a longer wait only leaves it further expired
+site | src/workbench/rate_governor.rs | exponential_jittered_429_backoff_and_decay_behavior | 1 | mtime-gap   # separates the clock-seeded jitter of successive governors; a longer gap only helps
 
 # src/workbench/reconcile_tests.rs
 site | src/workbench/reconcile_tests.rs | a_worktree_with_any_process_in_it_is_not_removed_even_without_a_profile | 0 | bounded-poll

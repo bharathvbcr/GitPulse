@@ -40,6 +40,7 @@ pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
 mod queue_driver;
+pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
 pub(crate) mod retention;
@@ -402,10 +403,7 @@ impl WorkbenchState {
                     // Fallback to direct board item id lookup if the task belongs to
                     // another linked repo or was specified by raw UUID.
                     let raw = query(store, "items.get", &json!({ "id": task_ref }).to_string())?;
-                    let id = raw["item"]["id"]
-                        .as_str()
-                        .unwrap_or(task_ref)
-                        .to_string();
+                    let id = raw["item"]["id"].as_str().unwrap_or(task_ref).to_string();
                     (id, raw["item"].clone())
                 }
             };
@@ -424,9 +422,9 @@ impl WorkbenchState {
                 "repositories.get",
                 &json!({ "id": repo_id }).to_string(),
             )?;
-            let repo_revision = repo_row["item"]["revision"]
-                .as_u64()
-                .ok_or_else(|| WorkbenchError::new("invalid_state", "repository has no revision"))?;
+            let repo_revision = repo_row["item"]["revision"].as_u64().ok_or_else(|| {
+                WorkbenchError::new("invalid_state", "repository has no revision")
+            })?;
             Ok((item_id, source_revision, repo_id, repo_revision))
         })
     }

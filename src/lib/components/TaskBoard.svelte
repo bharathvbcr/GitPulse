@@ -63,6 +63,7 @@
   import { taskAgentSummaries, type TaskAgentSummary } from "../workbench/taskSessions";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { attemptNotices, taskTerminalRequests } from "../terminal/taskLaunches";
+  import { checkTasksReadiness, type ReadinessCheck } from "../workbench/readiness";
   import { terminalSessionLimit } from "../terminal/sessionLimit";
   import { sessionActivity } from "../terminal/sessionActivity";
   import { DEFERRED_DELETE_MS, TaskBatch, UNDO_OFFER_MS, bounded, defer, describeTaskAction, MAX_TASK_SELECTION, type TaskAction, type TaskChanges, type UndoPlan } from "../workbench/taskActions";
@@ -102,7 +103,18 @@
   import TaskHandoffSheet from "./TaskHandoffSheet.svelte";
   import Skeleton from "./Skeleton.svelte";
   import Checkbox from "./Checkbox.svelte";
+  import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  import LazyMount from "./LazyMount.svelte";
   import { describeFailure, unknownState } from "../ui/copy/describeFailure";
+
+  const loadCampaignsMatrixPanel: ViewLoader = () => import("./campaigns/CampaignsMatrixPanel.svelte");
+  const loadForgeImportModal = () => import("./forge/ForgeImportModal.svelte");
+  let showCampaigns = $state(false);
+  let forgeImportOpen = $state(false);
+  let forgeImportMounted = $state(false);
+  $effect(() => {
+    if (forgeImportOpen) forgeImportMounted = true;
+  });
 
   let { repositoryPath = null, active = true, acceptsOpenRequests = false }: {
     repositoryPath?: string | null;
@@ -128,6 +140,8 @@
   /** Each loaded card's parent and subtask progress, read with the verdicts. A card absent here is unknown, not childless. */
   let lineage = $state<ReadonlyMap<string, CardLineage>>(new Map());
   let lineageError = $state("");
+  /** DAG dependency readiness for loaded cards (`items.readiness`). */
+  let readiness = $state<ReadonlyMap<string, ReadinessCheck>>(new Map());
   let search = $state(""); let initialized = $state(false); let loading = $state(false);
   let error = $state(""); let catalogError = $state(""); let liveNotice = $state(""); let announce = $state("");
   let taskTabs = $state<TaskTabState>(emptyTaskTabs());
@@ -1045,9 +1059,25 @@
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
+  async function loadReadiness(ids: string[], generation: number) {
+    if (ids.length === 0) {
+      if (generation === revision && !disposed) readiness = new Map();
+      return;
+    }
+    try {
+      const read = await checkTasksReadiness(ids);
+      if (generation === revision && !disposed) readiness = new Map(read);
+    } catch {
+      if (generation === revision && !disposed) readiness = new Map();
+    }
+  }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
-    cardRun = Promise.all([loadVerdicts(ids, generation), loadLineage(ids, generation)]).then(() => undefined);
+    cardRun = Promise.all([
+      loadVerdicts(ids, generation),
+      loadLineage(ids, generation),
+      loadReadiness(ids, generation),
+    ]).then(() => undefined);
   }
   /**
    * The latest card reads. The background read awaits them, as it does the fill,
@@ -2713,6 +2743,7 @@
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}><AlertTriangle size={10} aria-hidden="true" /> {flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
+    {@render readinessMark(card)}
     {#if face.repo && cardFields.has("repo")}<div class="card-repos">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</div>{/if}
     {#if (chrome.kind && cardFields.has("type")) || (chrome.owner && cardFields.has("owner")) || (dueLabel(chrome.due) && cardFields.has("due"))}
       <div class="card-extra">
@@ -2753,12 +2784,26 @@
     {#if flag}<span class="gp-chip checkout-note" data-kind="label" data-tone="warn" data-testid="card-checkout" title={flag.detail}>{flag.label}</span>{/if}
     {#if verdicts.get(card.id)}<CardVerdict verdict={verdicts.get(card.id)!} />{/if}
     {@render lineageMarks(card)}
+    {@render readinessMark(card)}
     {#if openCardIds.has(card.id)}<span class="gp-chip open-mark" data-kind="label" data-tone="accent">Open</span>{/if}
     {#if face.repo && cardFields.has("repo")}<span class="muted">{face.repo}{chrome.extraRepos ? ` +${chrome.extraRepos}` : ""}</span>{/if}
     {#if chrome.owner && cardFields.has("owner")}<span class="muted">{chrome.owner}</span>{/if}
     {#if dueLabel(chrome.due) && cardFields.has("due")}<span class="gp-chip due" data-kind="label" data-tone={chrome.due === "overdue" ? "danger" : "warn"} data-due={chrome.due}>{dueLabel(chrome.due)}</span>{/if}
     {@render matchHint(card)}
   </button>
+{/snippet}
+{#snippet readinessMark(card: TaskCard)}
+  {@const check = readiness.get(card.id)}
+  {#if check?.ok && !check.readiness.ready}
+    {@const blockerCount = check.readiness.blocked_by.length}
+    {@const blockerNames = check.readiness.blocked_by.map((b) => b.title || b.id).join(", ")}
+    {@const detail = blockerCount > 0
+      ? `Blocked by ${blockerCount} task${blockerCount === 1 ? "" : "s"}: ${blockerNames}`
+      : `${check.readiness.open_subtask_count} open subtask${check.readiness.open_subtask_count === 1 ? "" : "s"}`}
+    <span class="gp-chip" data-kind="label" data-tone="warn" data-testid="card-blocked" title={detail}>
+      {blockerCount > 0 ? `Blocked (${blockerCount})` : `Subtasks (${check.readiness.open_subtask_count})`}
+    </span>
+  {/if}
 {/snippet}
 {#snippet lineageMarks(card: TaskCard)}
   <!-- Where the card sits in a task tree. A card the lineage read did not name
@@ -3055,6 +3100,8 @@
           <TaskViewMenu disabled={!initialized} board={viewBoard} boardName={title} />
         </div>
         <div class="tool-group tool-group-end" role="group" aria-label="Manvi">
+          <button type="button" class="gp-btn" data-testid="task-import-issues-btn" disabled={!initialized} title="Import Linear or Jira issues onto the Task Board" onclick={() => { forgeImportOpen = true; }}><Import size={12} />Import issues</button>
+          <button type="button" class="gp-btn" data-testid="task-campaigns-toggle" aria-pressed={showCampaigns} disabled={!initialized} title="Campaign DAGs and Best-of-N Worktree Races" onclick={() => { showCampaigns = !showCampaigns; }}>Campaigns &amp; Races</button>
           <button type="button" class="gp-btn" data-testid="task-suggest-toggle" aria-pressed={showSuggest} aria-controls="task-suggest" disabled={!initialized} title="Ask Manvi which tasks to start next, ranked by priority, severity, due date and blockers" onclick={toggleSuggest}><Sparkles size={12} />Suggest next</button>
           <button type="button" class="gp-btn" data-testid="task-organize-toggle" aria-pressed={showOrganize} aria-controls="task-organize" disabled={!initialized} title="Ask Manvi for a reviewable priority proposal. Nothing changes until you accept a row." onclick={toggleOrganize}><ArrowDownWideNarrow size={12} />Organize</button>
           {#if initialized}<AutomaticEnhancements {active} compact />{/if}
@@ -3128,6 +3175,11 @@
         onOpen={(id) => void openTask(id)} onRefresh={() => void askSuggest()} onClose={() => { showSuggest = false; }}
       />
       <WavePanel repositoryId={scope.kind === "repository" ? scope.id : null} maxPriority={suggestPriority} />
+    {/if}
+    {#if initialized && showCampaigns}
+      <div class="px-3.5 pt-2">
+        <LazyView load={loadCampaignsMatrixPanel} name="Campaigns & Best-of-N Races" props={{ active: active && showCampaigns }} />
+      </div>
     {/if}
     {#if initialized && showOrganize}
       {#key organizeEpoch}
@@ -3579,6 +3631,19 @@
     openTabs={openTabRefs}
     onClose={() => { handoff = null; }}
     onLaunched={() => { handoff = null; void loadBoard(); }}
+  />
+{/if}
+{#if forgeImportMounted}
+  <LazyMount
+    load={loadForgeImportModal}
+    name="Import Issues"
+    props={{
+      isOpen: forgeImportOpen,
+      initialTab: "trackers",
+      repositoryId: scope.kind === "repository" ? scope.id : (repositories[0]?.id ?? null),
+      onClose: () => (forgeImportOpen = false),
+      onImported: () => void loadBoard(),
+    }}
   />
 {/if}
 

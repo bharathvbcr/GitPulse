@@ -36,6 +36,12 @@
 //! that limitation and the ledger's location without offering an unsafe second
 //! write path.
 
+pub mod capability;
+pub use capability::{
+    check_grant_match, create_grant, list_active_grants, revoke_grant, CapabilityGrant,
+    CapabilityGrantMatch, CreateGrantRequest,
+};
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

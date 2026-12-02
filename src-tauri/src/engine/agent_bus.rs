@@ -1418,53 +1418,226 @@ fn sanitize_token(label: &str, val: &str, max_len: usize) -> Result<String, Comm
     Ok(trimmed.to_string())
 }
 
+fn lexical_clean_claim_path(raw: &str, label: &str) -> Result<Option<String>, CommandError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Ok(None);
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    // Claims are repo-relative strings. Dropping empty segments would turn
+    // `/etc/passwd` into a plausible `etc/passwd`, so an absolute or
+    // drive-qualified path is refused instead of silently rewritten.
+    let drive_qualified = {
+        let b = slash_norm.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    if slash_norm.starts_with('/') || drive_qualified {
+        return Err(CommandError::from(format!(
+            "{label} must be repo-relative, not absolute or drive-qualified"
+        )));
+    }
+    let mut parts = Vec::new();
+    for seg in slash_norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err(CommandError::from(format!(
+                "{label} must not contain '..' path traversal"
+            )));
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let cleaned = parts.join("/");
+    if cleaned.len() > 512 {
+        return Err(CommandError::from(format!(
+            "{label} entry exceeds 512 bytes"
+        )));
+    }
+    Ok(Some(cleaned))
+}
+
+/// Resolves intra-worktree symlinks along `rel` inside `canon_root`.
+///
+/// Two symlinked paths pointing at the same target file collapse to the same
+/// canonical relative path so they collide cleanly on the radar; any symlink
+/// (including a dangling one or an intermediate directory symlink) that escapes
+/// `canon_root` or loops fails closed.
+fn resolve_claim_path_in_root(
+    rel: &str,
+    label: &str,
+    canon_root: &Path,
+) -> Result<String, CommandError> {
+    use std::collections::VecDeque;
+
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut queue: VecDeque<String> = rel.split('/').map(str::to_string).collect();
+    let mut cur = canon_root.to_path_buf();
+    let mut hops = 0usize;
+    let mut missing_tail = false;
+
+    while let Some(seg) = queue.pop_front() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if cur == canon_root {
+                return Err(CommandError::from(format!(
+                    "{label} entry '{rel}' escapes worktree root via symlink"
+                )));
+            }
+            cur.pop();
+            continue;
+        }
+        if missing_tail {
+            cur.push(&seg);
+            continue;
+        }
+        let candidate = cur.join(&seg);
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    return Err(CommandError::from(format!(
+                        "{label} entry '{rel}' exceeds symlink resolution limit"
+                    )));
+                }
+                match std::fs::canonicalize(&candidate) {
+                    Ok(resolved) => {
+                        let Ok(inside) = resolved.strip_prefix(canon_root) else {
+                            return Err(CommandError::from(format!(
+                                "{label} entry '{rel}' resolves outside worktree root via symlink"
+                            )));
+                        };
+                        cur = canon_root.join(inside);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        let target = std::fs::read_link(&candidate).map_err(|e| {
+                            CommandError::from(format!(
+                                "{label} entry '{rel}' symlink could not be read: {e}"
+                            ))
+                        })?;
+                        if target.is_absolute() {
+                            let Ok(inside) = target.strip_prefix(canon_root) else {
+                                return Err(CommandError::from(format!(
+                                    "{label} entry '{rel}' symlink target escapes worktree root"
+                                )));
+                            };
+                            cur = canon_root.to_path_buf();
+                            let mut prepended = inside
+                                .components()
+                                .filter_map(|c| match c {
+                                    std::path::Component::Normal(s) => {
+                                        Some(s.to_string_lossy().into_owned())
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<VecDeque<_>>();
+                            prepended.extend(queue);
+                            queue = prepended;
+                        } else {
+                            let mut prepended = VecDeque::new();
+                            for comp in target.components() {
+                                match comp {
+                                    std::path::Component::CurDir => {}
+                                    std::path::Component::ParentDir => {
+                                        prepended.push_back("..".to_string());
+                                    }
+                                    std::path::Component::Normal(s) => {
+                                        prepended.push_back(s.to_string_lossy().into_owned());
+                                    }
+                                    std::path::Component::RootDir
+                                    | std::path::Component::Prefix(_) => {
+                                        return Err(CommandError::from(format!(
+                                            "{label} entry '{rel}' symlink target escapes worktree root"
+                                        )));
+                                    }
+                                }
+                            }
+                            prepended.extend(queue);
+                            queue = prepended;
+                        }
+                    }
+                    Err(err) => {
+                        return Err(CommandError::from(format!(
+                            "{label} entry '{rel}' could not be resolved: {err}"
+                        )));
+                    }
+                }
+            }
+            Ok(_) => {
+                cur = candidate;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                missing_tail = true;
+                cur = candidate;
+            }
+            Err(err) => {
+                return Err(CommandError::from(format!(
+                    "{label} entry '{rel}' could not be inspected: {err}"
+                )));
+            }
+        }
+    }
+
+    let Ok(rel_resolved) = cur.strip_prefix(canon_root) else {
+        return Err(CommandError::from(format!(
+            "{label} entry '{rel}' resolves outside worktree root"
+        )));
+    };
+    let normalized = rel_resolved
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if normalized.len() > 512 {
+        return Err(CommandError::from(format!(
+            "{label} entry exceeds 512 bytes"
+        )));
+    }
+    Ok(if normalized.is_empty() {
+        rel.to_string()
+    } else {
+        normalized
+    })
+}
+
+/// Lexically cleaned, repo-relative claim paths with no worktree to resolve
+/// symlinks against (handoff offers and file claims named without a lane).
 fn sanitize_claim_paths(items: &[String], label: &str) -> Result<Vec<String>, CommandError> {
+    sanitize_claim_paths_in_root(items, label, None)
+}
+
+fn sanitize_claim_paths_in_root(
+    items: &[String],
+    label: &str,
+    worktree_root: Option<&Path>,
+) -> Result<Vec<String>, CommandError> {
     if items.len() > MAX_CLAIMED_ITEMS {
         return Err(CommandError::from(format!(
             "{label} exceeds maximum of {MAX_CLAIMED_ITEMS} items"
         )));
     }
+    let canon_root = worktree_root
+        .map(std::fs::canonicalize)
+        .transpose()
+        .map_err(|e| CommandError::from(format!("{label} worktree root unreadable: {e}")))?;
     let mut set = BTreeSet::new();
     for raw in items {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.contains('\0') {
+        let Some(cleaned) = lexical_clean_claim_path(raw, label)? else {
             continue;
-        }
-        let slash_norm = trimmed.replace('\\', "/");
-        // Claims are repo-relative strings. Dropping empty segments would turn
-        // `/etc/passwd` into a plausible `etc/passwd`, so an absolute or
-        // drive-qualified path is refused instead of silently rewritten.
-        let drive_qualified = {
-            let b = slash_norm.as_bytes();
-            b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
         };
-        if slash_norm.starts_with('/') || drive_qualified {
-            return Err(CommandError::from(format!(
-                "{label} must be repo-relative, not absolute or drive-qualified"
-            )));
-        }
-        let mut parts = Vec::new();
-        for seg in slash_norm.split('/') {
-            if seg.is_empty() || seg == "." {
-                continue;
-            }
-            if seg == ".." {
-                return Err(CommandError::from(format!(
-                    "{label} must not contain '..' path traversal"
-                )));
-            }
-            parts.push(seg);
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        let cleaned = parts.join("/");
-        if cleaned.len() > 512 {
-            return Err(CommandError::from(format!(
-                "{label} entry exceeds 512 bytes"
-            )));
-        }
-        set.insert(cleaned);
+        let resolved = match canon_root.as_deref() {
+            Some(root) => resolve_claim_path_in_root(&cleaned, label, root)?,
+            None => cleaned,
+        };
+        set.insert(resolved);
     }
     Ok(set.into_iter().collect())
 }
@@ -1638,8 +1811,16 @@ pub fn register_or_update_lane_with_owner(
     let agent = sanitize_token("agent_id", agent_id, 128)?;
     require_agent_sender(&agent)?;
     let branch_clean = sanitize_token("branch", branch, 256)?;
-    let cone_clean = sanitize_claim_paths(sparse_cone, "sparse_cone")?;
-    let files_clean = sanitize_claim_paths(claimed_files, "claimed_files")?;
+    let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
+    let claim_root = worktree_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or(repo);
+    let cone_clean = sanitize_claim_paths_in_root(sparse_cone, "sparse_cone", Some(&claim_root))?;
+    let files_clean =
+        sanitize_claim_paths_in_root(claimed_files, "claimed_files", Some(&claim_root))?;
     let symbols_clean = sanitize_claim_symbols(claimed_symbols, "claimed_symbols")?;
     let explicit_sid = session_id
         .map(str::trim)
@@ -1653,8 +1834,6 @@ pub fn register_or_update_lane_with_owner(
                 s
             }
         });
-
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
     with_bus_lock(&lanes_dir, true, || {
         let claims_path = lanes_dir.join(CLAIMS_FILE);
         let mut state: ClaimsState = read_json_bounded(&claims_path, 4 * 1024 * 1024)?;
@@ -7606,6 +7785,66 @@ mod tests {
         );
         assert_eq!(conflicts[0].overlapping_files, vec!["src/auth/jwt.rs"]);
         assert_eq!(conflicts[0].overlapping_symbols, vec!["auth::verify"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitize_claim_paths_canonicalizes_intra_worktree_symlinks_and_rejects_escapes() {
+        let outer = tempfile::tempdir().unwrap();
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(&repo);
+        std::fs::write(repo.join("src/target.rs"), "pub fn x() {}\n").unwrap();
+        std::os::unix::fs::symlink(repo.join("src/target.rs"), repo.join("alias.rs")).unwrap();
+
+        let outside = outer.path().join("secret.rs");
+        std::fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, repo.join("escape.rs")).unwrap();
+        std::os::unix::fs::symlink("../missing-outside.rs", repo.join("dangling_escape.rs"))
+            .unwrap();
+
+        let repo_str = repo.to_str().unwrap();
+        let (c1, _) = register_or_update_lane_with_conflicts(
+            repo_str,
+            "agent-1",
+            "feat/1",
+            None,
+            &[],
+            &["alias.rs".into()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(c1.claimed_files, vec!["src/target.rs"]);
+
+        let (_c2, conflicts) = register_or_update_lane_with_conflicts(
+            repo_str,
+            "agent-2",
+            "feat/2",
+            None,
+            &[],
+            &["src/target.rs".into()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].overlapping_files, vec!["src/target.rs"]);
+
+        for bad in ["escape.rs", "dangling_escape.rs"] {
+            assert!(
+                register_or_update_lane_with_conflicts(
+                    repo_str,
+                    "agent-bad",
+                    "feat/bad",
+                    None,
+                    &[],
+                    &[bad.into()],
+                    &[],
+                )
+                .is_err(),
+                "{bad} must fail closed"
+            );
+        }
     }
 
     #[test]

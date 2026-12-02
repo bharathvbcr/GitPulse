@@ -24,8 +24,10 @@
     type RunTimeline,
   } from "../ledger/runTimeline";
   import type { TaskRun } from "../workbench/client";
+  import { currentRepoPath } from "../stores/repoStore";
   import { describeFailure } from "../ui/copy/describeFailure";
   import Skeleton from "./Skeleton.svelte";
+  import LiveSpendHud from "./LiveSpendHud.svelte";
 
   let { run, now, active = true }: { run: TaskRun; now: number; active?: boolean } = $props();
 
@@ -107,13 +109,16 @@
       <p class="meta" data-testid="agent-activity-no-lifecycle">No lifecycle events were recorded for this run, so how its time was spent is not known.</p>
     {/if}
 
-    <p class="meta" data-testid="agent-activity-tokens">
-      {#if timeline.tokens}
-        {formatTokens(timeline.tokens.input)} in · {formatTokens(timeline.tokens.output)} out · {formatTokens(timeline.tokens.cacheRead + timeline.tokens.cacheCreation)} cached · {timeline.tokens.responses} {timeline.tokens.responses === 1 ? "response" : "responses"}
-      {:else}
-        Tokens were not recorded.
-      {/if}
-      {#if timeline.lastActivityMs !== null} · last activity {formatRelativeTime(Math.floor(timeline.lastActivityMs / 1000), Math.floor((readAt || now) / 1000))}{/if}
+    <p class="meta flex flex-wrap items-center gap-2" data-testid="agent-activity-tokens">
+      <span>
+        {#if timeline.tokens}
+          {formatTokens(timeline.tokens.input)} in · {formatTokens(timeline.tokens.output)} out · {formatTokens(timeline.tokens.cacheRead + timeline.tokens.cacheCreation)} cached · {timeline.tokens.responses} {timeline.tokens.responses === 1 ? "response" : "responses"}
+        {:else}
+          Tokens were not recorded.
+        {/if}
+        {#if timeline.lastActivityMs !== null} · last activity {formatRelativeTime(Math.floor(timeline.lastActivityMs / 1000), Math.floor((readAt || now) / 1000))}{/if}
+      </span>
+      <LiveSpendHud variant="run" repoPath={$currentRepoPath} runTokens={timeline.tokens} />
     </p>
 
     {#if timeline.capped}<p class="meta" data-testid="agent-activity-capped">Showing the newest {RUN_ACTIVITY_ROWS} rows; earlier activity is not shown, so the totals above cover only what is.</p>{/if}

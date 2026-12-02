@@ -20,10 +20,12 @@ mod merge_adv_tests;
 pub mod merge_conflicts;
 #[cfg(test)]
 mod merge_conflicts_bench_tests;
+pub mod spend;
 
 pub use crate::engine::worktree::ScanDeadline;
 pub use app_facets::{
-    serve as serve_facets, snapshot_from_app, AppFacets, NotScanned, APP_TTL as APP_FACETS_TTL,
+    serve as serve_facets, snapshot_from_app, snapshot_from_app_partial, AppFacets, NotScanned,
+    APP_TTL as APP_FACETS_TTL,
 };
 pub use collision_memo::{
     collision_for_path_memoized, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
@@ -1284,70 +1286,35 @@ fn read_listing(
 
     // The main checkout is read first (warming the shared status cell so its
     // porcelain read and any mid-snapshot probe finish before linked worktrees
-    // begin). Once warmed, `GitReader::get_status_since` only needs `git diff
-    // --numstat` for line stats and can overlap with `worktree::read_dirty`.
+    // begin). Using the lightweight summary path skips redundant `git diff
+    // --numstat -z` and untracked file line-counting while respecting `clock`.
     let main_began = Instant::now();
-    let main_warmed = listed.is_ok()
-        && validate_repo_git_safe(repo_path)
-            .ok()
-            .and_then(|repo| worktree::read_status_since(&repo, None, clock.started()).ok())
-            .is_some();
-
-    let changes = if main_warmed {
-        let caller = CallerScope::capture();
-        let (changes, wt_cut, wt_ms) = std::thread::scope(|scope| {
-            let wt_handle = scope.spawn(|| {
-                caller.run(|| {
-                    let statuses_began = Instant::now();
-                    let cut = match &mut listed {
-                        Ok(list) => worktree::read_dirty(list, clock),
-                        Err(_) => 0,
-                    };
-                    (cut, elapsed_ms(statuses_began))
-                })
-            });
-            let changes = match GitReader::get_status_since(repo_path, clock.started()) {
-                // The facet carries counts, not rows, and the whole status is
-                // already in memory: count every file. Counting only the first
-                // `MAX_ACTIVE_FILES` made every total a floor on a busy tree.
-                Ok(files) => changes_from_status(&files, false),
-                Err(error) => empty_changes(error.into_message()),
-            };
-            stages.main_status = Some(elapsed_ms(main_began));
-            let (cut, wt_ms) = wt_handle.join().unwrap_or((0, 0));
-            (changes, cut, wt_ms)
-        });
-        if wt_cut > 0 {
-            deadline_expired = true;
-        }
-        stages.worktree_status = Some(wt_ms);
-        changes
-    } else {
-        let changes = match GitReader::get_status_since(repo_path, clock.started()) {
-            // The facet carries counts, not rows, and the whole status is
-            // already in memory: count every file. Counting only the first
-            // `MAX_ACTIVE_FILES` made every total a floor on a busy tree.
-            Ok(files) => changes_from_status(&files, false),
-            Err(error) => empty_changes(error.into_message()),
-        };
-        stages.main_status = Some(elapsed_ms(main_began));
-
-        // The only `git status` of each worktree this snapshot makes, and the
-        // last git read it makes: the rows' dirty counts and the collision
-        // scan's paths come out of it together, so the two facets describe the
-        // same moment, and an edit made before a worktree is read is in both.
-        // The read is bounded by the same clock as everything else; a worktree
-        // it did not reach stays unknown in both facets rather than reading as
-        // clean in either.
-        if let Ok(list) = &mut listed {
-            let statuses_began = Instant::now();
-            if worktree::read_dirty(list, clock) > 0 {
+    let changes = match GitReader::get_status_summary_since(repo_path, Some(clock), clock.started())
+    {
+        Ok(files) => changes_from_status(&files, false),
+        Err(error) => {
+            if clock.expired() {
                 deadline_expired = true;
             }
-            stages.worktree_status = Some(elapsed_ms(statuses_began));
+            empty_changes(error.into_message())
         }
-        changes
     };
+    stages.main_status = Some(elapsed_ms(main_began));
+
+    // The only `git status` of each worktree this snapshot makes, and the
+    // last git read it makes: the rows' dirty counts and the collision
+    // scan's paths come out of it together, so the two facets describe the
+    // same moment, and an edit made before a worktree is read is in both.
+    // The read is bounded by the same clock as everything else; a worktree
+    // it did not reach stays unknown in both facets rather than reading as
+    // clean in either.
+    if let Ok(list) = &mut listed {
+        let statuses_began = Instant::now();
+        if worktree::read_dirty(list, clock) > 0 {
+            deadline_expired = true;
+        }
+        stages.worktree_status = Some(elapsed_ms(statuses_began));
+    }
     ListingRead {
         listed,
         changes,
@@ -5469,15 +5436,19 @@ mod tests {
         assert!(whole.worktrees.items.iter().all(|w| w.operation_ok));
         assert_eq!(whole.worktrees.blocked_unknown, 0);
 
-        // Zero budget: the fixed-cost stages still run, and every stage that
-        // starts a git child per worktree is skipped and says so. The parked-
-        // operation probe starts none (it reads control files), so it still
-        // runs: skipping it cost every row its operation for no time saved.
+        // Zero budget: main_status and per-worktree status reads both respect
+        // the deadline and report partial/expired honestly; the parked-operation
+        // probe starts no process (it reads control files), so it still runs.
         let rushed = snapshot_within(repo, Duration::ZERO, MAX_SNAPSHOT_WORKTREES);
         assert!(rushed.deadline_expired, "{rushed:?}");
         assert!(rushed.worktrees.ok, "{:?}", rushed.worktrees);
         assert_eq!(rushed.worktrees.count, 3);
-        assert!(rushed.changes.ok, "{:?}", rushed.changes);
+        assert!(!rushed.changes.ok, "{:?}", rushed.changes);
+        assert!(
+            rushed.changes.error.contains("deadline"),
+            "{:?}",
+            rushed.changes
+        );
         assert!(
             rushed.worktrees.items.iter().all(|w| w.operation_ok),
             "{:?}",
@@ -6915,6 +6886,57 @@ mod tests {
         fs::write(main.path().join("dirty.txt"), "y").unwrap();
         let dirty_ctx = change_context(repo_str, Some(repo_str));
         assert!(dirty_ctx.collisions.truncated, "{:?}", dirty_ctx.collisions);
+    }
+
+    /// `main_status` in `read_listing` passes `Some(clock)` to
+    /// `read_status_since` and skips `git diff --numstat -z` on summary
+    /// insights snapshots so large dirty trees cannot outrun the snapshot
+    /// deadline.
+    #[test]
+    fn main_status_propagates_deadline_and_skips_numstat() {
+        let (main, _parent, _linked) = repo_with_linked_worktrees(2);
+        let root = main.path().canonicalize().unwrap();
+        // Create both staged and unstaged changes in main checkout; normally
+        // `get_status_since` would spawn `git diff --numstat -z` and
+        // `git diff --cached --numstat -z`.
+        fs::write(root.join("staged.txt"), "staged\n").unwrap();
+        git_text(&root, &["add", "staged.txt"]).unwrap();
+        fs::write(root.join("staged.txt"), "staged+unstaged\n").unwrap();
+        fs::write(root.join("untracked.txt"), "hello\n").unwrap();
+
+        let mark = crate::engine::process::spawn_log::spawns_in(&root).len();
+        let snap = snapshot(root.to_str().unwrap());
+        assert!(snap.changes.ok, "{:?}", snap.changes);
+        assert_eq!(snap.changes.files, 2, "{:?}", snap.changes);
+        assert_eq!(snap.changes.staged, 1, "{:?}", snap.changes);
+        assert_eq!(snap.changes.untracked, 1, "{:?}", snap.changes);
+
+        let diff_spawns: Vec<_> = crate::engine::process::spawn_log::spawns_in(&root)
+            .into_iter()
+            .skip(mark)
+            .filter(|argv| argv.iter().any(|a| a == "diff"))
+            .collect();
+        assert!(
+            diff_spawns.is_empty(),
+            "summary insights snapshot must skip `git diff --numstat`: {diff_spawns:?}"
+        );
+
+        // When the main checkout's status read itself blocks past `deadline`,
+        // `main_status` respects the snapshot deadline instead of hanging.
+        let deadline = Duration::from_millis(250);
+        let started = Instant::now();
+        let slow_snap = crate::engine::worktree::status_probes::with_probe(
+            std::slice::from_ref(&root),
+            |_| std::thread::sleep(Duration::from_millis(400)),
+            || snapshot_within(root.to_str().unwrap(), deadline, MAX_SNAPSHOT_WORKTREES),
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < crate::test_support::coverage_relaxed(Duration::from_secs(2)),
+            "slow main_status should stop near deadline, took {elapsed:?}"
+        );
+        assert!(slow_snap.deadline_expired, "{slow_snap:?}");
+        assert!(!slow_snap.changes.ok, "{:?}", slow_snap.changes);
     }
 }
 

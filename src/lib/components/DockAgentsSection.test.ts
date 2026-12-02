@@ -40,6 +40,13 @@ function html(over: Record<string, unknown> = {}) {
   }).body;
 }
 
+describe("DockAgentsSection: what the lens is", () => {
+  it("says it lists agent sessions and that picking one returns to it in Shell", () => {
+    expect(html({})).toContain('data-testid="dock-agents-hint"');
+    expect(html({})).toContain("Pick one to return to it in Shell.");
+  });
+});
+
 describe("DockAgentsSection", () => {
   it("renders attention tray above repository groups in default auto mode with status, unread and detail", () => {
     const body = html();

@@ -156,4 +156,67 @@ describe("TerminalFilePane contracts", () => {
     expect(source).toContain("matchSvgViewMode(req, repo, target)");
     expect(source).toContain("matched.nonce > lastHandledSvgModeNonce");
   });
+
+  it("supports read-only folderMode by hiding Diff and inline Explorer, skipping Quick-Lens/Diff IPC, and threading folderMode into loadDocument", () => {
+    const { body } = render(TerminalFilePane, {
+      props: {
+        tabId: "file-folder-1",
+        repoPath: "/Users/someone/Code/content/shorts/111-how-i-build",
+        agentRepoPath: "/Users/someone/Code/devtools/GitPulse",
+        filePath: "SHORTS.md",
+        folderMode: true,
+        initialViewMode: "diff",
+      },
+    });
+    expect(body).toContain('data-testid="terminal-file-pane-origin"');
+    expect(body).toContain("111-how-i-build");
+    expect(body).toContain('data-testid="terminal-file-pane-readonly"');
+    expect(body).toContain("Read-only");
+    expect(body).not.toContain('data-testid="terminal-file-code-toggle"');
+    expect(body).not.toContain('data-testid="terminal-file-diff-toggle"');
+    expect(body).not.toContain('data-testid="terminal-file-pane-explorer-toggle"');
+    expect(body).toContain('aria-label="Copy full path"');
+
+    expect(source).toContain("loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode })");
+    expect(source).toContain("loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode })");
+    expect(source).toContain("if (effectiveFolderMode || !repoPath || !targetPath)");
+    expect(source).toContain("if (inFolderMode || !repo || !targetPath");
+    expect(source).toContain("{#if explorerOpen && onscreen && !effectiveFolderMode}");
+    expect(source).toContain("readOnly={isReadOnly}");
+    expect(source).toContain("folderMode={effectiveFolderMode}");
+  });
+
+  it("shows cross-repo origin badge and full-path copy/send for external repos while keeping same-repo files relative", () => {
+    const external = render(TerminalFilePane, {
+      props: {
+        tabId: "file-ext-repo",
+        repoPath: "/Users/someone/Code/devtools/DevCouncil",
+        agentRepoPath: "/Users/someone/Code/devtools/GitPulse",
+        filePath: "rust/devmap-cli/src/main.rs",
+        onSendToAgent: () => {},
+      },
+    }).body;
+    expect(external).toContain('data-testid="terminal-file-pane-origin"');
+    expect(external).toContain("DevCouncil");
+    expect(external).not.toContain('data-testid="terminal-file-pane-readonly"');
+    expect(external).toContain('data-testid="terminal-file-code-toggle"');
+    expect(external).toContain('data-testid="terminal-file-diff-toggle"');
+    expect(external).toContain('aria-label="Copy full path"');
+    expect(external).toContain('title="Insert @full-path into the active agent terminal"');
+
+    const sameRepoRender = render(TerminalFilePane, {
+      props: {
+        tabId: "file-same-repo",
+        repoPath: "/Users/someone/Code/devtools/GitPulse",
+        agentRepoPath: "/Users/someone/Code/devtools/GitPulse",
+        filePath: "src/App.svelte",
+        onSendToAgent: () => {},
+      },
+    }).body;
+    expect(sameRepoRender).not.toContain('data-testid="terminal-file-pane-origin"');
+    expect(sameRepoRender).toContain('aria-label="Copy relative path"');
+    expect(sameRepoRender).toContain('title="Insert @path into the active agent terminal"');
+    expect(source).toContain("filePath: isExternalRoot ? fullDisplayPath : filePath,");
+    expect(source).toContain("isExternalRoot ? (agentRepoPath ?? repoPath) : repoPath");
+  });
 });

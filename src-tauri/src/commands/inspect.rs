@@ -311,11 +311,12 @@ pub async fn cmd_create_file(
     .map_err(|e| e.message)?
 }
 
-/// Tree-sitter syntax highlight spans for one document (UTF-16 offsets).
+/// Syntax highlight spans for one document (UTF-16 offsets).
 ///
-/// Languages MarkDev has no grammar for return an empty list — the frontend
-/// owner then keeps its regex tokenizer. Oversized or malformed input is an
-/// error so a truncated answer cannot look complete.
+/// Uses MarkDev Tree-sitter grammars on the fast path and falls back to
+/// `syntect` for 100+ additional languages/extensions. Unknown languages return
+/// an empty list so the frontend keeps its regex tokenizer; oversized or
+/// malformed input is an error so a truncated answer cannot look complete.
 #[tauri::command(async)]
 pub async fn cmd_syntax_highlight(
     language: String,
@@ -341,6 +342,40 @@ pub async fn cmd_get_file_blame(
 #[tauri::command(async)]
 pub async fn cmd_list_repo_files(repo_path: String) -> Result<Vec<String>, IpcError> {
     off_thread(move || GitReader::list_repo_files(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_resolve_path_target(
+    path: String,
+    base_dir: Option<String>,
+) -> Result<crate::engine::folder_browse::ResolvedPathTarget, IpcError> {
+    off_thread(move || {
+        crate::engine::folder_browse::resolve_path_target(&path, base_dir.as_deref())
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_list_folder_files(
+    folder_path: String,
+) -> Result<crate::engine::folder_browse::FolderFileListing, IpcError> {
+    off_thread(move || crate::engine::folder_browse::list_folder_files(&folder_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_get_folder_file_blob(
+    folder_path: String,
+    file_path: String,
+    with_digest: Option<bool>,
+) -> Result<FileBlob, IpcError> {
+    off_thread(move || {
+        crate::engine::folder_browse::get_folder_file_blob(
+            &folder_path,
+            &file_path,
+            with_digest.unwrap_or(false),
+        )
+    })
+    .await
 }
 
 #[tauri::command(async)]

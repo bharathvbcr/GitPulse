@@ -125,6 +125,22 @@ public final class WaylodeCryptoModule: Module {
             ]
         }
 
+        AsyncFunction("tunnelHandshakeComplete") { (sessionId: String, msg2B64: String) throws -> [String: String] in
+            guard let msg2 = Data(base64Encoded: msg2B64), !msg2.isEmpty else {
+                throw NSError(domain: "WaylodeCrypto", code: 1008, userInfo: [
+                    NSLocalizedDescriptionKey: "Invalid base64 Noise IK msg2 payload",
+                ])
+            }
+            let handshakeHashB64 = try WaylodeRustBridge.shared.tunnelHandshakeComplete(
+                sessionId: sessionId,
+                msg2: msg2
+            )
+            return [
+                "session_id": sessionId,
+                "handshake_hash_b64": handshakeHashB64,
+            ]
+        }
+
         AsyncFunction("tunnelEncrypt") { (sessionId: String, plaintextB64: String) throws -> String in
             guard let plaintext = Data(base64Encoded: plaintextB64) else {
                 throw NSError(domain: "WaylodeCrypto", code: 1005)

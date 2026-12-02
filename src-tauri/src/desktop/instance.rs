@@ -1336,7 +1336,12 @@ pub struct Primary {
 
 impl Primary {
     fn start(mut lock: File, paths: Paths) -> Self {
-        // For the log of a launch that could not reach us, and nothing else.
+        // The pid is read by the log of a launch that could not reach us, and
+        // by profile migration: `tool_config::check_target_locks` exempts a
+        // target lock whose owner pid is this process, so a migration run after
+        // this claim relies on the pid being written here first. A failed write
+        // leaves the lock held but unnamed, and the migration then refuses (the
+        // lock looks foreign) rather than moving a profile another instance owns.
         let _ = lock
             .set_len(0)
             .and_then(|()| write!(lock, "{}", std::process::id()))

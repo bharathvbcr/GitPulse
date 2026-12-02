@@ -2,6 +2,7 @@ import { get, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
 import { currentHeadTip } from "../stores/headTip";
 import { currentRepoPath, repoStore } from "../stores/repoStore";
+import type { FolderFileListing } from "./explorerFolder";
 import { statusPathKey } from "./fileStatus";
 
 /**
@@ -132,3 +133,8 @@ releaseListingsOfClosedTabs(repoListing, repoStore);
 export const listRepoFiles = repoListing.list;
 export const peekRepoListing = repoListing.peek;
 export const invalidateRepoListing = repoListing.invalidate;
+
+/** Lists files inside a non-git folder through the bounded read-only backend command. */
+export function listFolderFiles(folderPath: string): Promise<FolderFileListing> {
+  return invoke<FolderFileListing>("cmd_list_folder_files", { folderPath });
+}

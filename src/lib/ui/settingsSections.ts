@@ -19,6 +19,7 @@ export const SETTINGS_SECTION_IDS = [
   "graph",
   "diff",
   "analysis",
+  "keybindings",
   "agents",
   "permissions",
   "hygiene",
@@ -86,6 +87,11 @@ export const SETTINGS_SECTIONS: readonly SettingsSection[] = [
     id: "analysis",
     label: "Analysis",
     summary: "Work Waylode may run against the repository itself.",
+  },
+  {
+    id: "keybindings",
+    label: "Keybindings",
+    summary: "Custom keymaps, Vim triage preset, tmux leader key, and dotfile config export/import.",
   },
   {
     id: "agents",

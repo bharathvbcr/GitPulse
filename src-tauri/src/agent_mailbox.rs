@@ -618,13 +618,31 @@ pub(crate) fn preview_for_mailbox(body: &str, msg_id: &str) -> (String, bool) {
     (preview, true)
 }
 
-/// A session id as a directory name: a canonical UUID, lower-cased.
+/// Longest session id accepted as a mailbox directory name.
+pub(crate) const MAX_SESSION_KEY_BYTES: usize = 128;
+
+/// Whether `raw` is a safe deterministic non-UUID or UUID session id:
+/// 1..=128 bytes of `[A-Za-z0-9._-]`, strictly rejecting `..`, `/`, `\`, `\0`,
+/// and leading `.` (so it can never collide with `.hw`, `.meta`, `.locks`, etc.
+/// or traverse parent directories).
+pub(crate) fn is_valid_session_key(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= MAX_SESSION_KEY_BYTES
+        && !raw.starts_with('.')
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A session id as a directory name: a canonical UUID or safe deterministic
+/// provider session id (`[A-Za-z0-9._-]`, 1..=128 bytes), lower-cased.
 pub(crate) fn session_key(raw: &str) -> Result<String, MailboxError> {
-    if crate::workbench::terminal_command::is_canonical_uuid(raw) {
+    if crate::workbench::terminal_command::is_canonical_uuid(raw) || is_valid_session_key(raw) {
         Ok(raw.to_ascii_lowercase())
     } else {
         Err(MailboxError::Invalid(
-            "a mailbox is named by a Claude Code session id".into(),
+            "a mailbox session id must be 1..=128 characters of [A-Za-z0-9._-] without '..' or leading '.'".into(),
         ))
     }
 }

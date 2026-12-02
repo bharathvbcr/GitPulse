@@ -66,6 +66,7 @@
 //! that it armed nothing rather than returning the same value as a successful
 //! install.
 
+pub mod sandbox;
 #[cfg(unix)]
 pub mod signal;
 
@@ -758,6 +759,59 @@ impl LockedSpawn for Command {
     fn status_locked(&mut self) -> io::Result<std::process::ExitStatus> {
         self.spawn_locked()?.wait()
     }
+}
+
+/// Runs `program` with inherited stdio under the inheritance lock and returns
+/// its exit status. Used by the unified `waylode worktree` CLI passthrough.
+pub fn run_passthrough(
+    program: &std::path::Path,
+    args: &[std::ffi::OsString],
+) -> io::Result<ExitStatus> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit());
+    cmd.status_locked()
+}
+
+/// Spawns `program` detached (null stdio, unregistered from the quit sweep)
+/// under the inheritance lock and returns its PID. Used by `waylode open`.
+pub fn spawn_detached(program: &std::path::Path, args: &[std::ffi::OsString]) -> io::Result<u32> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let child = cmd.spawn_locked()?;
+    Ok(child.id())
+}
+
+/// Sends SIGTERM to a single external process `pid` through `procguard::signal`,
+/// confirming its start time identity first so PID 0/1/self/reused PIDs are refused.
+#[cfg(unix)]
+pub fn terminate_process(pid: u32, who: &str) -> io::Result<()> {
+    let pid_i32 = i32::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pid {pid} does not fit a pid_t"),
+        )
+    })?;
+    let started_us = identity_of(pid_i32).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("pid {pid} is not running or its start time could not be read"),
+        )
+    })?;
+    signal::signal_process(pid_i32, started_us, &identity_of, libc::SIGTERM, who)
+}
+
+#[cfg(not(unix))]
+pub fn terminate_process(_pid: u32, _who: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "process SIGTERM termination is only supported on Unix",
+    ))
 }
 
 /// The most a secret handed to a child through [`pipe_holding`] may be. The

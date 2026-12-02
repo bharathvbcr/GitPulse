@@ -175,6 +175,31 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run build
 
+      - name: Core Package Typecheck & Tests (waylode-core)
+        if: ${{ !cancelled() }}
+        run: |
+          bun install --frozen-lockfile --cwd packages/waylode-core
+          bun --cwd packages/waylode-core typecheck
+          bun --cwd packages/waylode-core test
+
+      - name: Mobile App Typecheck & Tests (apps/mobile)
+        if: ${{ !cancelled() }}
+        run: |
+          bun install --frozen-lockfile --cwd apps/mobile
+          bun --cwd apps/mobile typecheck
+          bun --cwd apps/mobile test
+
+      # tier1-feature-coverage.test.ts invokes Cargo and assumes sibling local
+      # checkouts (DevCouncil), so hosted CI runs the portable tier2..tier5 E2E suites.
+      - name: E2E Portable Suites (Vitest)
+        if: ${{ !cancelled() }}
+        run: |
+          bun x vitest run --config vitest.e2e.config.ts \
+            tests/e2e/tier2-boundary-corner.test.ts \
+            tests/e2e/tier3-cross-feature.test.ts \
+            tests/e2e/tier4-application-scenarios.test.ts \
+            tests/e2e/tier5-adversarial-hardening.test.ts
+
   # fmt and clippy of both Rust workspaces. Clippy builds `check` artifacts, not
   # the test profile's, so it shares nothing with the test job but dependencies,
   # and the two compile side by side instead of one after the other.
@@ -207,6 +232,7 @@ jobs:
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
+          toolchain: '1.100.0'
           components: clippy, rustfmt
 
       # ImageOS/ImageVersion are runner process env vars. They are not in the
@@ -225,6 +251,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
@@ -295,6 +322,17 @@ jobs:
         if: ${{ !cancelled() && runner.os != 'Windows' }}
         run: cargo clippy --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --all-targets -- -D warnings
 
+      # src-tauri/crates/waylode-vt (the terminal state core, wired into the app
+      # in a later milestone) is a path crate with its own Cargo.lock; nothing
+      # else builds it. Its Windows build is unverified, so it is not run there.
+      - name: Terminal State Crate Format Check
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo fmt --manifest-path src-tauri/crates/waylode-vt/Cargo.toml -- --check
+
+      - name: Terminal State Crate Clippy
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo clippy --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --all-targets -- -D warnings
+
   # All three OSes run the Rust suite as serial `cargo nextest` shards
   # (`--partition hash:M/N`, `--profile ci` in src-tauri/.config/nextest.toml):
   # macOS timed out at 120 minutes unsharded (run 43351016929), Windows hit the
@@ -335,6 +373,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -347,6 +387,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -478,6 +519,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -490,6 +533,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -552,6 +596,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
+      - name: Terminal State Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
       - name: Descriptor inheritance under concurrent spawns
         # The test is #[ignore]d out of the suite above: it is a 12,003-spawn,
         # 16-thread burst. --ignored --exact keeps the run to this one test so a
@@ -592,6 +640,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -745,6 +795,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -815,6 +867,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -831,6 +885,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -967,6 +1022,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -979,6 +1036,7 @@ jobs:
             src-tauri
             crates/waylode-worktree
             crates/waylode-gate-proxy
+            src-tauri/crates/waylode-vt
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           shared-key: rust-test-${{ runner.os }}
           cache-on-failure: true
@@ -1043,6 +1101,10 @@ jobs:
       - name: Gate Proxy Crate Tests
         if: ${{ !cancelled() }}
         run: cargo test --manifest-path crates/waylode-gate-proxy/Cargo.toml --locked --no-fail-fast -- --test-threads=1
+
+      - name: Terminal State Crate Tests
+        if: ${{ !cancelled() }}
+        run: cargo test --manifest-path src-tauri/crates/waylode-vt/Cargo.toml --locked --no-fail-fast -- --test-threads=1
 
       - name: Descriptor inheritance under concurrent spawns
         # As in rust-test-linux-extras: the #[ignore]d burst, run by name,
@@ -1171,6 +1233,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Key the Rust cache to this runner image
         shell: bash
@@ -1266,6 +1330,8 @@ jobs:
 
       - name: Setup Rust Toolchain
         uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: '1.100.0'
 
       - name: Setup Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7

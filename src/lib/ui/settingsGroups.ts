@@ -86,6 +86,9 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "profiles", label: "Workspace presets", settings: ["profiles-presets"] },
   { section: "profiles", label: "Export & import", settings: ["profiles-portable"] },
 
+  { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
+  { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
+
   { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
@@ -102,6 +105,8 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   },
   { section: "agents", label: "Notifications", settings: ["session-alerts", "bell-asks"] },
   { section: "agents", label: "Settings files and models", settings: ["agent-setting-sources", "agent-models"] },
+  { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
+  { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
   { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {

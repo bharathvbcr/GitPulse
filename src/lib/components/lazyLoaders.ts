@@ -20,6 +20,8 @@ export const loadInterruptedAgentsNotice: MountLoader = () => import("./Interrup
 export const loadViewGuideArt: MountLoader = () => import("./ViewGuideArt.svelte");
 export const loadHostLoadSegment: MountLoader = () => import("./HostLoadSegment.svelte");
 export const loadRepoLogoBrowser: MountLoader = () => import("./RepoLogoBrowser.svelte");
+export const loadRepoLogoChoices: MountLoader = () => import("./RepoLogoChoices.svelte");
+export const loadBlastRadiusPanel: MountLoader = () => import("./BlastRadiusPanel.svelte");
 export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.svelte");
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>

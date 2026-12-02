@@ -14,6 +14,11 @@
 //! with no prompt. `/usr/bin/security` is still used for the pre-existing
 //! items under [`LEGACY_SERVICES`], which only it can read without a prompt:
 //! each is read once, copied into the app-owned item, and deleted.
+//!
+//! The `claude setup-token` token Waylode hands to agents on the remote hosts
+//! the person opted in (spec 004 T-54) is kept the same way: its own app-owned
+//! item, under its own service and account, so it can never be read as, or
+//! delete, the API key. Secrets read here are wiped from memory when dropped.
 
 use crate::ipc_error::CommandError;
 use crate::secitem::GenericPasswords;
@@ -22,6 +27,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::engine::process::run_bounded_capped;
 
@@ -42,6 +48,49 @@ const LEGACY_SERVICES: [&str; 3] = [
     "com.gitpulse.desktop.anthropic-api-key",
 ];
 pub(crate) const ACCOUNT: &str = "manvi";
+
+/// The app-owned item for the `claude setup-token` token (spec 004 T-54).
+/// Named apart from the item `/usr/bin/security` made for it before, for the
+/// same reason as [`SERVICE`].
+const SETUP_TOKEN_SERVICE: &str = "dev.vbcr.waylode.claude-setup-token.app";
+/// The token's item as `/usr/bin/security` made it: read once, moved to
+/// [`SETUP_TOKEN_SERVICE`], and deleted, like [`LEGACY_SERVICES`].
+const LEGACY_SETUP_TOKEN_SERVICES: [&str; 1] = ["dev.vbcr.waylode.claude-setup-token"];
+const SETUP_TOKEN_ACCOUNT: &str = "remote-hosts";
+/// The variable Claude Code reads that token from.
+pub(crate) const SETUP_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub(crate) const MIN_TOKEN_LEN: usize = 20;
+const MAX_TOKEN_LEN: usize = 512;
+
+/// One secret kept in the login Keychain: its app-owned item, the items
+/// `security` made for it before, which account it is under, what it is called
+/// in a message, and what it must look like.
+#[derive(Clone, Copy)]
+struct Item {
+    /// Created, read and deleted in-process; never passed to `security`.
+    service: &'static str,
+    /// Items made by `/usr/bin/security`, newest-first; see [`Keychain::load_item`].
+    legacy: &'static [&'static str],
+    account: &'static str,
+    what: &'static str,
+    validate: fn(&str) -> Result<&str, String>,
+}
+
+const API_KEY: Item = Item {
+    service: SERVICE,
+    legacy: &LEGACY_SERVICES,
+    account: ACCOUNT,
+    what: "Claude API key",
+    validate,
+};
+
+const SETUP_TOKEN: Item = Item {
+    service: SETUP_TOKEN_SERVICE,
+    legacy: &LEGACY_SETUP_TOKEN_SERVICES,
+    account: SETUP_TOKEN_ACCOUNT,
+    what: "Claude sign-in token",
+    validate: validate_setup_token,
+};
 /// `security`'s exit status for "no such item".
 const NOT_FOUND: i32 = 44;
 /// Long enough for a person to answer a Keychain unlock prompt; a locked
@@ -74,6 +123,12 @@ pub(crate) fn is_key_owner() -> bool {
     KEY_OWNER.load(Ordering::SeqCst)
 }
 
+/// Moves the text out of a wiping wrapper without copying it. The caller owns
+/// the returned string (the Manvi credential type is a plain `String`).
+fn into_string(mut secret: Zeroizing<String>) -> String {
+    std::mem::take(&mut *secret)
+}
+
 /// Checks that `raw` looks like an Anthropic API key and returns it trimmed.
 ///
 /// Strict on purpose. Only characters that cannot split or quote a command
@@ -97,6 +152,28 @@ pub(crate) fn validate(raw: &str) -> Result<&str, String> {
         return Err("An Anthropic API key contains only letters, digits, `-` and `_`.".into());
     }
     Ok(key)
+}
+
+/// Checks that `raw` can be a `claude setup-token` token and returns it trimmed.
+///
+/// Only what is needed to keep it from splitting a shell word or a line on a
+/// pipe: letters, digits, `-`, `_` and `.`, between [`MIN_TOKEN_LEN`] and
+/// [`MAX_TOKEN_LEN`] characters. Nothing is assumed of its prefix or shape,
+/// which the provider may change.
+pub(crate) fn validate_setup_token(raw: &str) -> Result<&str, String> {
+    let token = raw.trim();
+    if token.len() < MIN_TOKEN_LEN || token.len() > MAX_TOKEN_LEN {
+        return Err(format!(
+            "A sign-in token is between {MIN_TOKEN_LEN} and {MAX_TOKEN_LEN} characters."
+        ));
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("A sign-in token contains only letters, digits, `-`, `_` and `.`.".into());
+    }
+    Ok(token)
 }
 
 /// The program and item store of the login Keychain, or `None` off macOS.
@@ -173,77 +250,111 @@ impl Keychain {
     /// Stores `raw` (validated first), replacing any key already saved.
     pub(crate) fn save(&self, raw: &str) -> Result<(), CommandError> {
         let key = validate(raw)?;
-        self.store(SERVICE, key)?;
-        // The new item wins over old ones on every read, so leftover old items
-        // are stale, not wrong; they are removed so that Remove cannot be
-        // undone by them. Failing to remove one does not fail the save.
-        self.remove_legacy_items();
+        self.save_item(API_KEY, key)
+    }
+
+    /// Writes `secret` as `item`'s app-owned item, then removes the items
+    /// `security` made for it. The new item wins over old ones on every read,
+    /// so leftover old items are stale, not wrong; they are removed so that
+    /// Remove cannot be undone by them. Failing to remove one does not fail
+    /// the save.
+    fn save_item(&self, item: Item, secret: &str) -> Result<(), CommandError> {
+        self.store(item, secret)?;
+        self.remove_legacy_items(item);
         Ok(())
     }
 
-    fn remove_legacy_items(&self) {
-        for legacy in LEGACY_SERVICES {
-            if let Err(error) = self.remove(legacy) {
-                log::warn!(target: "harness", "the pre-rename Claude API key item ({legacy}) was not removed: {error}", error = error.message());
+    fn remove_legacy_items(&self, item: Item) {
+        for legacy in item.legacy {
+            if let Err(error) = self.remove(item, legacy) {
+                log::warn!(target: "harness", "the earlier {what} item ({legacy}) was not removed: {error}", what = item.what, error = error.message());
             }
         }
     }
 
-    /// Writes `key` as the app-owned item and confirms it by reading it back.
-    /// An existing item is deleted and re-added, never updated: an update keeps
-    /// the item's access list, and only an item this app created trusts this app
-    /// alone.
-    fn store(&self, service: &str, key: &str) -> Result<(), CommandError> {
+    /// Writes `secret` as `item`'s app-owned item and confirms it by reading
+    /// it back. An existing item is deleted and re-added, never updated: an
+    /// update keeps the item's access list, and only an item this app created
+    /// trusts this app alone.
+    fn store(&self, item: Item, secret: &str) -> Result<(), CommandError> {
         self.items
-            .delete(service, ACCOUNT)
-            .map_err(|e| format!("The Keychain refused the key: {e}"))?;
+            .delete(item.service, item.account)
+            .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
         self.items
-            .add(service, ACCOUNT, key.as_bytes())
-            .map_err(|e| format!("The Keychain refused the key: {e}"))?;
-        match self.load_service(service)? {
-            Some(stored) if stored == key => Ok(()),
-            _ => Err("The Keychain did not keep the key: reading it back found a different value or none.".into()),
+            .add(item.service, item.account, secret.as_bytes())
+            .map_err(|e| format!("The Keychain refused the {}: {e}", item.what))?;
+        match self.load_service(item, item.service)? {
+            Some(stored) if stored.as_str() == secret => Ok(()),
+            _ => Err(format!(
+                "The Keychain did not keep the {}: reading it back found a different value or none.",
+                item.what
+            )
+            .into()),
         }
     }
 
     /// The saved key, or `None` when there is none. A stored value that is not
     /// a key is an error, not a key: it would only fail later as a 401.
-    ///
-    /// Keys made by `security` live under [`LEGACY_SERVICES`] (ordered
-    /// newest-first). The first tier that holds a key is read once, copied to
-    /// the app-owned [`SERVICE`] item, and legacy items are deleted only once
-    /// the copy reads back. Any step of that move can fail without losing the key.
     pub(crate) fn load(&self) -> Result<Option<String>, CommandError> {
-        if let Some(key) = self.load_service(SERVICE)? {
-            return Ok(Some(key));
+        Ok(self.load_item(API_KEY)?.map(into_string))
+    }
+
+    /// `item`'s secret, or `None` when there is none. The returned value
+    /// wipes itself when dropped.
+    ///
+    /// Secrets made by `security` live under `item.legacy` (ordered
+    /// newest-first). The first tier that holds one is read once, copied to the
+    /// app-owned item, and legacy items are deleted only once the copy reads
+    /// back. Any step of that move can fail without losing the secret.
+    fn load_item(&self, item: Item) -> Result<Option<Zeroizing<String>>, CommandError> {
+        if let Some(secret) = self.load_service(item, item.service)? {
+            return Ok(Some(secret));
         }
-        for legacy in LEGACY_SERVICES {
-            let Some(key) = self.load_service(legacy)? else {
+        for legacy in item.legacy {
+            let Some(secret) = self.load_service(item, legacy)? else {
                 continue;
             };
-            match self.store(SERVICE, &key) {
-                Ok(()) => self.remove_legacy_items(),
+            match self.store(item, &secret) {
+                Ok(()) => self.remove_legacy_items(item),
                 Err(error) => {
-                    log::warn!(target: "harness", "the Claude API key was not moved from {legacy} to its new Keychain item: {error}", error = error.message());
+                    log::warn!(target: "harness", "the {what} was not moved from {legacy} to its new Keychain item: {error}", what = item.what, error = error.message());
                 }
             }
-            return Ok(Some(key));
+            return Ok(Some(secret));
         }
         Ok(None)
     }
 
-    fn load_service(&self, service: &str) -> Result<Option<String>, CommandError> {
+    /// The secret under `service`: the app-owned item in-process, a legacy one
+    /// through `security`. The returned value wipes itself when dropped, and so
+    /// does what it was read from.
+    fn load_service(
+        &self,
+        item: Item,
+        service: &str,
+    ) -> Result<Option<Zeroizing<String>>, CommandError> {
         let stdout =
-            if service == SERVICE {
-                match self.items.read(service, ACCOUNT).map_err(|e| {
-                    format!("Could not read the Claude API key from the Keychain: {e}")
+            if service == item.service {
+                match self.items.read(service, item.account).map_err(|e| {
+                    format!("Could not read the {} from the Keychain: {e}", item.what)
                 })? {
-                    Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    Some(mut bytes) => {
+                        let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+                        bytes.zeroize();
+                        text
+                    }
                     None => return Ok(None),
                 }
             } else {
                 let (ok, stdout, stderr, code) = self.run_with_code(
-                    &["find-generic-password", "-s", service, "-a", ACCOUNT, "-w"],
+                    &[
+                        "find-generic-password",
+                        "-s",
+                        service,
+                        "-a",
+                        item.account,
+                        "-w",
+                    ],
                     None,
                     "",
                 )?;
@@ -252,17 +363,20 @@ impl Keychain {
                 }
                 if !ok {
                     return Err(format!(
-                        "Could not read the Claude API key from the Keychain: {stderr}"
+                        "Could not read the {} from the Keychain: {stderr}",
+                        item.what
                     )
                     .into());
                 }
                 stdout
             };
-        let key = validate(&stdout).map_err(|_| {
-            "The Keychain item for the Claude API key does not hold a valid key; save it again."
-                .to_string()
+        let secret = (item.validate)(&stdout).map_err(|_| {
+            format!(
+                "The Keychain item for the {} does not hold a valid key; save it again.",
+                item.what
+            )
         })?;
-        Ok(Some(key.to_string()))
+        Ok(Some(Zeroizing::new(secret.to_string())))
     }
 
     /// Whether a key is saved, without handing it to the caller.
@@ -275,27 +389,31 @@ impl Keychain {
     /// background checks never decrypt the secret into memory or
     /// trigger a macOS login-Keychain unlock prompt while the screen is locked.
     pub(crate) fn item_exists(&self) -> Result<bool, CommandError> {
-        // Keys not yet moved to the new service still count: the check must
-        // not report a saved key missing just because nothing has read it yet.
-        if self.item_exists_in(SERVICE)? {
+        self.item_exists_for(API_KEY)
+    }
+
+    fn item_exists_for(&self, item: Item) -> Result<bool, CommandError> {
+        // Secrets not yet moved to the app-owned item still count: the check
+        // must not report one missing just because nothing has read it yet.
+        if self.item_exists_in(item, item.service)? {
             return Ok(true);
         }
-        for legacy in LEGACY_SERVICES {
-            if self.item_exists_in(legacy)? {
+        for legacy in item.legacy {
+            if self.item_exists_in(item, legacy)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    fn item_exists_in(&self, service: &str) -> Result<bool, CommandError> {
-        if service == SERVICE {
-            return self.items.exists(service, ACCOUNT).map_err(|e| {
-                format!("Could not check the Claude API key in the Keychain: {e}").into()
+    fn item_exists_in(&self, item: Item, service: &str) -> Result<bool, CommandError> {
+        if service == item.service {
+            return self.items.exists(service, item.account).map_err(|e| {
+                format!("Could not check the {} in the Keychain: {e}", item.what).into()
             });
         }
         let (ok, _, stderr, code) = self.run_with_code(
-            &["find-generic-password", "-s", service, "-a", ACCOUNT],
+            &["find-generic-password", "-s", service, "-a", item.account],
             None,
             "",
         )?;
@@ -303,9 +421,11 @@ impl Keychain {
             return Ok(false);
         }
         if !ok {
-            return Err(
-                format!("Could not check the Claude API key in the Keychain: {stderr}").into(),
-            );
+            return Err(format!(
+                "Could not check the {} in the Keychain: {stderr}",
+                item.what
+            )
+            .into());
         }
         Ok(true)
     }
@@ -314,9 +434,13 @@ impl Keychain {
     /// new item alone would come back from a legacy one. Removing a key that is
     /// not there succeeds.
     pub(crate) fn delete(&self) -> Result<(), CommandError> {
-        let mut first_err = self.remove(SERVICE).err();
-        for legacy in LEGACY_SERVICES {
-            if let Err(err) = self.remove(legacy) {
+        self.delete_item(API_KEY)
+    }
+
+    fn delete_item(&self, item: Item) -> Result<(), CommandError> {
+        let mut first_err = self.remove(item, item.service).err();
+        for legacy in item.legacy {
+            if let Err(err) = self.remove(item, legacy) {
                 if first_err.is_none() {
                     first_err = Some(err);
                 }
@@ -328,22 +452,50 @@ impl Keychain {
         }
     }
 
-    fn remove(&self, service: &str) -> Result<(), CommandError> {
-        if service == SERVICE {
-            return self.items.delete(service, ACCOUNT).map_err(|e| {
-                format!("Could not remove the Claude API key from the Keychain: {e}").into()
+    fn remove(&self, item: Item, service: &str) -> Result<(), CommandError> {
+        if service == item.service {
+            return self.items.delete(service, item.account).map_err(|e| {
+                format!("Could not remove the {} from the Keychain: {e}", item.what).into()
             });
         }
         let (ok, _, stderr, code) = self.run_with_code(
-            &["delete-generic-password", "-s", service, "-a", ACCOUNT],
+            &["delete-generic-password", "-s", service, "-a", item.account],
             None,
             "",
         )?;
         if ok || code == NOT_FOUND {
             Ok(())
         } else {
-            Err(format!("Could not remove the Claude API key from the Keychain: {stderr}").into())
+            Err(format!(
+                "Could not remove the {} from the Keychain: {stderr}",
+                item.what
+            )
+            .into())
         }
+    }
+
+    /// Stores the `claude setup-token` token (validated first), replacing any
+    /// saved one.
+    pub(crate) fn save_setup_token(&self, raw: &str) -> Result<(), CommandError> {
+        let token = validate_setup_token(raw)?;
+        self.save_item(SETUP_TOKEN, token)
+    }
+
+    /// The saved token, or `None` when there is none.
+    pub(crate) fn load_setup_token(&self) -> Result<Option<Zeroizing<String>>, CommandError> {
+        self.load_item(SETUP_TOKEN)
+    }
+
+    /// Whether a token is saved, read from the item's attributes: the secret
+    /// is not decrypted, so asking costs no Keychain prompt.
+    pub(crate) fn setup_token_present(&self) -> Result<bool, CommandError> {
+        self.item_exists_for(SETUP_TOKEN)
+    }
+
+    /// Removes the saved token, under every name it was kept. Removing one
+    /// that is not there succeeds.
+    pub(crate) fn delete_setup_token(&self) -> Result<(), CommandError> {
+        self.delete_item(SETUP_TOKEN)
     }
 
     /// Runs `security` with a minimal environment and returns its success,
@@ -354,7 +506,7 @@ impl Keychain {
         args: &[&str],
         stdin: Option<&[u8]>,
         secret: &str,
-    ) -> Result<(bool, String, String, i32), CommandError> {
+    ) -> Result<(bool, Zeroizing<String>, String, i32), CommandError> {
         let mut command = Command::new(&self.program);
         command.args(args).env_clear();
         // `security` finds the login keychain through the user's home.
@@ -363,8 +515,12 @@ impl Keychain {
                 command.env(name, value);
             }
         }
-        let run = run_bounded_capped(command, "security", KEYCHAIN_TIMEOUT, stdin, OUTPUT_CAP)?
+        let mut run = run_bounded_capped(command, "security", KEYCHAIN_TIMEOUT, stdin, OUTPUT_CAP)?
             .require_complete("security")?;
+        // What `security` printed may be the secret: the text copy wipes itself
+        // and the raw bytes are wiped here, once the copy is made.
+        let stdout = Zeroizing::new(String::from_utf8_lossy(&run.stdout).into_owned());
+        run.stdout.zeroize();
         let scrub = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes).trim().to_string();
             // A tool that echoes its command line on a parse error would echo
@@ -375,12 +531,7 @@ impl Keychain {
                 text.replace(secret, "[redacted]")
             }
         };
-        Ok((
-            run.success,
-            String::from_utf8_lossy(&run.stdout).into_owned(),
-            scrub(&run.stderr),
-            run.status_code,
-        ))
+        Ok((run.success, stdout, scrub(&run.stderr), run.status_code))
     }
 }
 
@@ -411,6 +562,7 @@ mod tests {
         let tier3 = dir.join("item");
         let legacy_v2 = dir.join("item-v2");
         let legacy_v1 = dir.join("item-v1");
+        let setup = dir.join("item-setup");
         let refuse = if protect_legacy {
             r#"[ "$item" = '{legacy_v2}' ] || [ "$item" = '{legacy_v1}' ] && exit 1"#
                 .replace("{legacy_v2}", &legacy_v2.display().to_string())
@@ -424,6 +576,7 @@ printf '%s\n' "$*" >> '{argv}'
 pick() {{
   case "$1" in
     dev.vbcr.waylode.anthropic-api-key) item='{tier3}' ;;
+    dev.vbcr.waylode.claude-setup-token) item='{setup}' ;;
     dev.vbcr.gitpulse*) item='{legacy_v2}' ;;
     com.gitpulse.desktop*) item='{legacy_v1}' ;;
     *) echo "unexpected service $1" >&2; exit 2 ;;
@@ -446,6 +599,7 @@ exit 2
             tier3 = tier3.display(),
             legacy_v2 = legacy_v2.display(),
             legacy_v1 = legacy_v1.display(),
+            setup = setup.display(),
         );
         let program = dir.join("security");
         std::fs::write(&program, script).unwrap();
@@ -810,6 +964,125 @@ exit 2
                 out.push(path);
             }
         }
+    }
+
+    const SETUP_TOKEN_VALUE: &str = "test-token-not-real-0123456789";
+
+    #[test]
+    fn a_setup_token_is_checked_for_what_could_split_a_command_line_and_nothing_more() {
+        assert_eq!(
+            validate_setup_token(&format!(" {SETUP_TOKEN_VALUE}\n")),
+            Ok(SETUP_TOKEN_VALUE)
+        );
+        for bad in [
+            "",
+            "short",
+            "test token with spaces 0123456789",
+            "test-token-0123456789abc\n-w other",
+            "test-token-0123456789abc;rm",
+            "test-token-0123456789abc\"q",
+            "test-token-0123456789abc'q",
+            &"a".repeat(600),
+        ] {
+            assert!(validate_setup_token(bad).is_err(), "accepted {bad:?}");
+        }
+    }
+
+    /// The saved setup token as plain text, for an assertion. `load_setup_token`
+    /// returns a wiping wrapper, which the signature itself pins here.
+    fn saved_token(keychain: &Keychain) -> Option<String> {
+        let loaded: Option<Zeroizing<String>> = keychain.load_setup_token().unwrap();
+        loaded.map(|token| token.to_string())
+    }
+
+    /// The token lives in its own app-owned item, under its own service and
+    /// account: saving, reading and deleting it never touches the Manvi key,
+    /// and the other way round. Like the key, it never reaches `security`.
+    #[test]
+    fn the_setup_token_has_its_own_app_owned_item_and_never_reaches_security() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        keychain.save(KEY).unwrap();
+        assert_eq!(saved_token(&keychain), None, "the key is not the token");
+        assert_eq!(keychain.setup_token_present(), Ok(false));
+
+        keychain
+            .save_setup_token(&format!(" {SETUP_TOKEN_VALUE} "))
+            .unwrap();
+        assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
+        assert_eq!(keychain.setup_token_present(), Ok(true));
+        assert_eq!(
+            mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT).as_deref(),
+            Some(SETUP_TOKEN_VALUE)
+        );
+        assert_eq!(
+            keychain.load(),
+            Ok(Some(KEY.to_string())),
+            "the key is untouched"
+        );
+
+        keychain.delete_setup_token().unwrap();
+        assert_eq!(saved_token(&keychain), None);
+        assert_eq!(mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT), None);
+        assert_eq!(
+            keychain.load(),
+            Ok(Some(KEY.to_string())),
+            "deleting the token kept the key"
+        );
+        keychain.delete_setup_token().unwrap();
+        keychain.delete().unwrap();
+        assert_eq!(keychain.load(), Ok(None));
+
+        let argv = argv(dir.path());
+        assert!(
+            !argv.contains(SETUP_TOKEN_VALUE),
+            "the token must never be on argv:\n{argv}"
+        );
+        assert!(
+            !argv.contains(SETUP_TOKEN_SERVICE),
+            "the app-owned token item must never reach security:\n{argv}"
+        );
+    }
+
+    #[test]
+    fn a_token_the_keychain_did_not_keep_is_refused_not_pretended() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        mem.drop_add.store(true, Ordering::SeqCst);
+        let error = keychain.save_setup_token(SETUP_TOKEN_VALUE).unwrap_err();
+        assert!(
+            error.message().contains("did not keep"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(saved_token(&keychain), None);
+    }
+
+    /// A token in the item `security` made for it before is moved to the
+    /// app-owned item on first read, and the old item deleted once the copy
+    /// reads back; presence counts it before that.
+    #[test]
+    fn a_token_in_the_security_made_item_is_moved_to_the_app_owned_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (keychain, mem) = fake_security(dir.path());
+        let old = dir.path().join("item-setup");
+        std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
+        assert_eq!(keychain.setup_token_present(), Ok(true));
+        assert_eq!(saved_token(&keychain), Some(SETUP_TOKEN_VALUE.to_string()));
+        assert_eq!(
+            mem.get(SETUP_TOKEN_SERVICE, SETUP_TOKEN_ACCOUNT).as_deref(),
+            Some(SETUP_TOKEN_VALUE)
+        );
+        assert!(
+            !old.exists(),
+            "the security-made item is deleted after the move"
+        );
+
+        // Delete removes it under every name, so it cannot come back.
+        std::fs::write(&old, SETUP_TOKEN_VALUE).unwrap();
+        keychain.delete_setup_token().unwrap();
+        assert!(!old.exists());
+        assert_eq!(saved_token(&keychain), None);
     }
 
     /// The owner declaration is made by the app entry point and by nothing

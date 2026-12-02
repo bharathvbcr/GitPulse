@@ -29,6 +29,7 @@ object WaylodeRustBridge {
     private const val PREFS_NAME = "gitpulse_wrapped_identity_keys"
     private const val GCM_TAG_BITS = 128
 
+    private val pendingHandshakes = ConcurrentHashMap<String, Long>()
     private val tunnelHandles = ConcurrentHashMap<String, Long>()
 
     init {
@@ -104,6 +105,8 @@ object WaylodeRustBridge {
         hostEpoch: Long,
     ): Pair<Long, ByteArray>
 
+    external fun nativeTunnelHandshakeComplete(handshakeHandle: Long, msg2: ByteArray): Pair<Long, ByteArray>
+    external fun nativeTunnelHandshakeFree(handshakeHandle: Long)
     external fun nativeTunnelEncrypt(handle: Long, plaintext: ByteArray): ByteArray
     external fun nativeTunnelDecrypt(handle: Long, ciphertext: ByteArray): ByteArray
     external fun nativeTunnelFree(handle: Long)
@@ -173,10 +176,22 @@ object WaylodeRustBridge {
                 hostEpoch,
             )
             val sessionId = UUID.randomUUID().toString()
-            tunnelHandles[sessionId] = handle
+            pendingHandshakes[sessionId] = handle
             sessionId to Base64.encodeToString(firstMessage, Base64.NO_WRAP)
         } finally {
             Arrays.fill(secret, 0.toByte())
+        }
+    }
+
+    fun tunnelHandshakeComplete(sessionId: String, msg2: ByteArray): String {
+        val handshakeHandle = pendingHandshakes.remove(sessionId)
+            ?: throw IllegalStateException("Noise IK pending handshake not found: $sessionId")
+        return try {
+            val (sessionHandle, handshakeHash) = nativeTunnelHandshakeComplete(handshakeHandle, msg2)
+            tunnelHandles[sessionId] = sessionHandle
+            Base64.encodeToString(handshakeHash, Base64.NO_WRAP)
+        } finally {
+            nativeTunnelHandshakeFree(handshakeHandle)
         }
     }
 
@@ -199,6 +214,7 @@ object WaylodeRustBridge {
     }
 
     fun tunnelClose(sessionId: String) {
+        pendingHandshakes.remove(sessionId)?.let { nativeTunnelHandshakeFree(it) }
         val handle = tunnelHandles.remove(sessionId) ?: return
         nativeTunnelFree(handle)
     }

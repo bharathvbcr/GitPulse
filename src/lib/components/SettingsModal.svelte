@@ -34,6 +34,7 @@
     AlertTriangle,
     RotateCcw,
     Search,
+    Keyboard,
     X,
     Puzzle,
     SquareTerminal,
@@ -137,7 +138,12 @@
   import HostLoadInputSetting from "./HostLoadInputSetting.svelte";
   import HostLoadDiskGuardSetting from "./HostLoadDiskGuardSetting.svelte";
   import WatchScopeSetting from "./WatchScopeSetting.svelte";
-  import { EDITOR_CHOICES } from "../desktop/editorChoice";
+  import {
+    EDITOR_SEGMENT_OPTIONS,
+    isCustomEditorChoice,
+    isEditorPreset,
+    type EditorSegmentValue,
+  } from "../desktop/editorChoice";
   import AgentLimitSetting from "./AgentLimitSetting.svelte";
   import { DEFAULT_LIVE_RUNS, MAX_LIVE_RUNS } from "../workbench/vocabulary";
   import { DEFAULT_TERMINAL_SESSIONS, MAX_TERMINAL_SESSIONS } from "../terminal/sessionLimit";
@@ -147,6 +153,16 @@
   import AgentModelSettings from "./AgentModelSettings.svelte";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import HygieneDefaultsPanel from "./HygieneDefaultsPanel.svelte";
+  import KeybindingsSettings from "./KeybindingsSettings.svelte";
+  import CustomLaunchersEditor from "./settings/CustomLaunchersEditor.svelte";
+  import DiagnosticsBundleCard from "./settings/DiagnosticsBundleCard.svelte";
+
+  const loadWorkspaceImporter = () => import("./settings/WorkspaceImportModal.svelte");
+  let workspaceImporterOpen = $state(false);
+  let workspaceImporterMounted = $state(false);
+  $effect(() => {
+    if (workspaceImporterOpen) workspaceImporterMounted = true;
+  });
   import AwakeSettings from "./AwakeSettings.svelte";
 
   let {
@@ -269,6 +285,55 @@
   // Live, not cached with the platform snapshot: a model can finish downloading
   // and Apple Intelligence can be switched off while GitPulse is running.
   let apple = $state<AppleIntelligenceStatus | null>(null);
+  let customEditorSelected = $state(isCustomEditorChoice($interfaceStore.preferredEditor));
+  let customEditorTemplate = $state(
+    isCustomEditorChoice($interfaceStore.preferredEditor)
+      ? $interfaceStore.preferredEditor.custom
+      : "",
+  );
+
+  $effect(() => {
+    const pref = $interfaceStore.preferredEditor;
+    if (isCustomEditorChoice(pref)) {
+      customEditorSelected = true;
+      customEditorTemplate = pref.custom;
+    } else if (!untrack(() => customEditorSelected)) {
+      // Untracked: this effect writes the flag above, so reading it tracked
+      // would make it invalidate itself. Leaving the custom segment clears the
+      // template in `selectEditorSegment`, where the flag changes.
+      customEditorTemplate = "";
+    }
+  });
+
+  const selectedEditorSegment = $derived<EditorSegmentValue>(
+    isCustomEditorChoice($interfaceStore.preferredEditor) || customEditorSelected
+      ? "custom"
+      : $interfaceStore.preferredEditor,
+  );
+
+  function selectEditorSegment(next: EditorSegmentValue) {
+    if (next === "custom") {
+      customEditorSelected = true;
+      if (customEditorTemplate.trim().length > 0) {
+        interfaceStore.setPreferredEditor({ custom: customEditorTemplate.trim() });
+      }
+      return;
+    }
+    customEditorSelected = false;
+    customEditorTemplate = "";
+    if (isEditorPreset(next)) {
+      interfaceStore.setPreferredEditor(next);
+    }
+  }
+
+  function updateCustomEditorTemplate(value: string) {
+    customEditorTemplate = value;
+    customEditorSelected = true;
+    if (value.trim().length > 0) {
+      interfaceStore.setPreferredEditor({ custom: value.trim() });
+    }
+  }
+
   async function loadApple() {
     const status = await appleIntelligenceStatus();
     if (isOpen) apple = status;
@@ -741,6 +806,7 @@
     graph: GitBranch,
     diff: FileCode,
     analysis: FlaskConical,
+    keybindings: Keyboard,
     agents: Plug,
     permissions: Lock,
     hygiene: ShieldCheck,
@@ -1590,16 +1656,37 @@
                   </div>
                   <div data-setting="preferred-editor" hidden={!shown("preferred-editor")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">External editor</div>
-                    <SettingSegment
-                      ariaLabel="External editor"
-                      options={EDITOR_CHOICES}
-                      value={$interfaceStore.preferredEditor}
-                      onselect={(editor) => interfaceStore.setPreferredEditor(editor)}
-                    />
+                    <select
+                      aria-label="External editor"
+                      data-testid="preferred-editor-select"
+                      class="gp-select"
+                      value={selectedEditorSegment}
+                      onchange={(e) => selectEditorSegment((e.currentTarget as HTMLSelectElement).value as EditorSegmentValue)}
+                    >
+                      {#each EDITOR_SEGMENT_OPTIONS as option (option.value)}
+                        <option value={option.value}>{option.label}</option>
+                      {/each}
+                    </select>
+                    {#if selectedEditorSegment === "custom"}
+                      <div class="mt-2 space-y-1">
+                        <input
+                          type="text"
+                          aria-label="Custom editor command template"
+                          data-testid="preferred-editor-custom-input"
+                          class="gp-field w-full font-mono text-meta"
+                          placeholder="nvim --server /tmp/nvim.pipe --remote +&#123;line&#125; &#123;file&#125;"
+                          value={customEditorTemplate}
+                          oninput={(e) => updateCustomEditorTemplate((e.currentTarget as HTMLInputElement).value)}
+                        />
+                        <p class="text-textMuted text-micro">
+                          Supports placeholders for file, line, column, and repository root (<code>&#123;file&#125;</code>, <code>&#123;line&#125;</code>, <code>&#123;col&#125;</code>).
+                        </p>
+                      </div>
+                    {/if}
                     <p class="text-textMuted text-micro mt-1.5">
                       Where Open in editor sends a file, at the selected line when there is
-                      one. Auto takes the first installed of VS Code, Antigravity IDE, Cursor and Zed; a
-                      named editor that is not installed is an error, never a substitute.
+                      one. Auto tries installed editors in order; a chosen editor that is not installed
+                      returns an error rather than substituting another.
                     </p>
                   </div>
                   </section>
@@ -1629,6 +1716,19 @@
                     />
                   </div>
                 </section>
+              {:else if entry.id === "keybindings"}
+                <div class="flex flex-col gap-4">
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["keybindings-editor"])}>
+                    <div data-setting="keybindings-editor" hidden={!shown("keybindings-editor")}>
+                      <KeybindingsSettings mode="editor" />
+                    </div>
+                  </section>
+                  <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["config-portability"])}>
+                    <div data-setting="config-portability" hidden={!shown("config-portability")}>
+                      <KeybindingsSettings mode="portability" />
+                    </div>
+                  </section>
+                </div>
               {:else if entry.id === "agents"}
                 <div class="flex flex-col gap-4">
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["agent-defaults"])}>
@@ -1704,6 +1804,33 @@
                   </div>
                   <div data-setting="agent-models" hidden={!shown("agent-models")}>
                     <AgentModelSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["custom-launchers"])}>
+                  <div data-setting="custom-launchers" hidden={!shown("custom-launchers")}>
+                    <CustomLaunchersEditor active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["workspace-importer", "diagnostics-bundle"])}>
+                  <div data-setting="workspace-importer" hidden={!shown("workspace-importer")} class="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <h4 class="gp-label">Workspace &amp; MCP Importer</h4>
+                      <p class="text-micro text-textMuted">
+                        Preview and import repositories and MCP servers from Cursor, VS Code, GitKraken, Claude Code, or Codex.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      onclick={() => (workspaceImporterOpen = true)}
+                      data-testid="open-workspace-importer-btn"
+                    >
+                      Import from Cursor / VS Code / GitKraken…
+                    </button>
+                  </div>
+                  <div data-setting="diagnostics-bundle" hidden={!shown("diagnostics-bundle")}>
+                    <DiagnosticsBundleCard />
                   </div>
                 </section>
                 <div data-setting="manvi-policy" hidden={!shown("manvi-policy")}>
@@ -2171,4 +2298,11 @@
       </div>
     </div>
   </div>
+  {#if workspaceImporterMounted}
+    <LazyMount
+      load={loadWorkspaceImporter}
+      name="Workspace Importer"
+      props={{ isOpen: workspaceImporterOpen, onClose: () => (workspaceImporterOpen = false) }}
+    />
+  {/if}
 {/if}

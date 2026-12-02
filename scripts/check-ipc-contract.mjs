@@ -474,6 +474,185 @@ export function scanInvokeCallSites(files) {
 }
 
 /**
+ * Parse every string literal member of `export type HostWorkbenchMethod = ...;`
+ * from `src/lib/workbench/hostRequest.ts`.
+ *
+ * @param {string} source
+ * @returns {Set<string>}
+ */
+export function parseHostWorkbenchMethods(source) {
+  const block = /export\s+type\s+HostWorkbenchMethod\s*=([\s\S]*?);/.exec(source);
+  if (!block) return new Set();
+  /** @type {Set<string>} */
+  const methods = new Set();
+  for (const match of block[1].matchAll(/(['"])([A-Za-z0-9_.-]+)\1/g)) {
+    methods.add(match[2]);
+  }
+  return methods;
+}
+
+/**
+ * Scan production files (excluding hostRequest.ts itself) for `hostRequest(...)`
+ * calls over `cmd_workbench_request`.
+ *
+ * @param {string[]} files
+ * @returns {{
+ *   invoked: Map<string, Array<{ file: string, line: number }>>,
+ *   manualReviews: Array<{ file: string, line: number, detail: string }>,
+ *   siteCount: number,
+ * }}
+ */
+export function scanHostRequestCallSites(files) {
+  /** @type {Map<string, Array<{ file: string, line: number }>>} */
+  const invoked = new Map();
+  /** @type {Array<{ file: string, line: number, detail: string }>} */
+  const manualReviews = [];
+  let siteCount = 0;
+  /**
+   * @param {string} name
+   * @param {{ file: string, line: number }} site
+   */
+  const record = (name, site) => {
+    const sites = invoked.get(name);
+    if (sites) sites.push(site);
+    else invoked.set(name, [site]);
+    siteCount += 1;
+  };
+  const literalCall = /\bhostRequest\s*\(\s*(['"`])([^'"`\n]*)\1/g;
+  const dynamicCall = /\bhostRequest\s*\(\s*([A-Za-z_$][\w$]*)\s*[,)\n]/g;
+
+  for (const file of files) {
+    const content = readFileSync(file, "utf8");
+    const relFile = repoRelative(file);
+    const callable = blankGenericParameters(content);
+
+    for (const match of callable.matchAll(literalCall)) {
+      const prefix = callable.slice(Math.max(0, match.index - 24), match.index);
+      if (/\bfunction\s+$/.test(prefix)) continue;
+      const arg = match[2];
+      const line = lineNumber(callable, match.index);
+      if (arg.includes("${")) {
+        manualReviews.push({
+          file: relFile,
+          line,
+          detail: "interpolated template passed to hostRequest()",
+        });
+        continue;
+      }
+      record(arg, { file: relFile, line });
+    }
+
+    for (const match of callable.matchAll(dynamicCall)) {
+      const prefix = callable.slice(Math.max(0, match.index - 24), match.index);
+      if (/\bfunction\s+$/.test(prefix)) continue;
+      const argIdent = match[1];
+      const declRe = new RegExp(
+        `(?:^|[^\\w$.])(?:const|let|var)\\s+${escapeRegex(argIdent)}\\s*(?::[^=;\\n]+)?=\\s*(['"\`])([^'"\\\`\n]+)\\1`,
+      );
+      const decl = declRe.exec(callable);
+      const line = lineNumber(callable, match.index);
+      if (decl && !decl[2].includes("${")) {
+        record(decl[2], { file: relFile, line });
+      } else {
+        manualReviews.push({
+          file: relFile,
+          line,
+          detail: `dynamic hostRequest method ${argIdent} could not be resolved locally`,
+        });
+      }
+    }
+  }
+  return { invoked, manualReviews, siteCount };
+}
+
+/**
+ * Resolve which production modules calling `hostRequest()` have at least one
+ * non-self production importer, so unwired sub-command wrappers are surfaced
+ * explicitly rather than hidden behind `cmd_workbench_request`'s single call.
+ *
+ * @param {string[]} files
+ * @param {Map<string, Array<{ file: string, line: number }>>} invoked
+ * @returns {{
+ *   unwiredConsumerMethods: Array<{ method: string, file: string }>,
+ *   unwiredConsumerModules: string[],
+ * }}
+ */
+export function scanHostRequestConsumerReachability(files, invoked) {
+  const byResolved = new Map(files.map((file) => [path.resolve(file), file]));
+  /** @type {Set<string>} */
+  const importedModules = new Set();
+  const importRe = /(?:from|import)\s+(['"])(\.[^'"\n]+)\1/g;
+
+  for (const importer of files) {
+    const content = readFileSync(importer, "utf8");
+    const dir = path.dirname(importer);
+    for (const match of content.matchAll(importRe)) {
+      const spec = match[2];
+      const base = path.resolve(dir, spec);
+      for (const candidate of [
+        base,
+        `${base}.ts`,
+        `${base}.svelte`,
+        path.join(base, "index.ts"),
+      ]) {
+        const resolved = byResolved.get(candidate);
+        if (resolved && path.resolve(resolved) !== path.resolve(importer)) {
+          importedModules.add(repoRelative(resolved));
+        }
+      }
+    }
+  }
+
+  /** @type {Array<{ method: string, file: string }>} */
+  const unwiredConsumerMethods = [];
+  /** @type {Set<string>} */
+  const unwiredModules = new Set();
+  for (const method of [...invoked.keys()].sort()) {
+    const sites = invoked.get(method) ?? [];
+    const hasWiredSite = sites.some((site) => importedModules.has(site.file));
+    if (!hasWiredSite && sites.length > 0) {
+      unwiredConsumerMethods.push({ method, file: sites[0].file });
+      for (const site of sites) unwiredModules.add(site.file);
+    }
+  }
+  return {
+    unwiredConsumerMethods,
+    unwiredConsumerModules: [...unwiredModules].sort(),
+  };
+}
+
+/**
+ * Verify that each declared `HostWorkbenchMethod` has a Rust dispatch arm in
+ * `workbench.rs` or vendored `dc-store/src/workbench/mod.rs` (when present).
+ *
+ * @param {string} libPath
+ * @param {Set<string>} declaredMethods
+ * @returns {string[] | null} null if workbench.rs is absent beside libPath
+ */
+export function unimplementedHostWorkbenchMethods(libPath, declaredMethods) {
+  const crateSrc = path.dirname(libPath);
+  const workbenchRs = path.join(crateSrc, "workbench.rs");
+  if (!existsSync(workbenchRs)) return null;
+  const sources = [readFileSync(workbenchRs, "utf8")];
+  const dcStoreWorkbench = path.resolve(
+    crateSrc,
+    "..",
+    "vendored",
+    "dc-store",
+    "src",
+    "workbench",
+    "mod.rs",
+  );
+  if (existsSync(dcStoreWorkbench)) {
+    sources.push(readFileSync(dcStoreWorkbench, "utf8"));
+  }
+  const combined = sources.join("\n");
+  return [...declaredMethods]
+    .filter((method) => !combined.includes(`"${method}"`))
+    .sort();
+}
+
+/**
  * Compare both sides of the seam.
  *
  * @param {Map<string, { raw: string, line: number }>} registered
@@ -561,6 +740,76 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     violations.push(`manual-review needed: ${review.file}:${review.line} ${review.detail}`);
   }
 
+  const hostRequestFile = files.find((file) =>
+    file.replace(/\\/g, "/").endsWith("/lib/workbench/hostRequest.ts"),
+  );
+  /** @type {null | {
+   *   source: string,
+   *   declaredCount: number,
+   *   invokedCount: number,
+   *   siteCount: number,
+   *   missing: string[],
+   *   orphans: string[],
+   *   unimplemented: string[] | null,
+   *   manualReviews: Array<{ file: string, line: number, detail: string }>,
+   *   unwiredConsumerMethods: Array<{ method: string, file: string }>,
+   *   unwiredConsumerModules: string[],
+   * }} */
+  let hostWorkbench = null;
+  if (hostRequestFile) {
+    const declaredMethods = parseHostWorkbenchMethods(readFileSync(hostRequestFile, "utf8"));
+    const hostRel = repoRelative(hostRequestFile);
+    if (declaredMethods.size === 0) {
+      violations.push(
+        `workbench: no HostWorkbenchMethod literals found in ${hostRel}`,
+      );
+    }
+    const consumerFiles = files.filter((file) => path.resolve(file) !== path.resolve(hostRequestFile));
+    const hostCalls = scanHostRequestCallSites(consumerFiles);
+    const missingMethods = [...hostCalls.invoked.keys()]
+      .filter((method) => !declaredMethods.has(method))
+      .sort();
+    const orphanMethods = [...declaredMethods]
+      .filter((method) => !hostCalls.invoked.has(method))
+      .sort();
+    const unimplemented = unimplementedHostWorkbenchMethods(libPath, declaredMethods);
+    const { unwiredConsumerMethods, unwiredConsumerModules } =
+      scanHostRequestConsumerReachability(consumerFiles, hostCalls.invoked);
+
+    for (const method of missingMethods) {
+      const sites = hostCalls.invoked.get(method) ?? [];
+      violations.push(
+        `workbench-missing: "${method}" is passed to hostRequest() at ${sites.map((s) => `${s.file}:${s.line}`).join(", ")} but absent from HostWorkbenchMethod`,
+      );
+    }
+    for (const method of orphanMethods) {
+      violations.push(
+        `workbench-orphan: "${method}" is declared in HostWorkbenchMethod (${hostRel}) but no hostRequest() call exists`,
+      );
+    }
+    for (const method of unimplemented ?? []) {
+      violations.push(
+        `workbench-unimplemented: "${method}" is declared in HostWorkbenchMethod (${hostRel}) but has no Rust dispatch arm in workbench.rs/dc-store`,
+      );
+    }
+    for (const review of hostCalls.manualReviews) {
+      violations.push(`workbench-manual-review: ${review.file}:${review.line} ${review.detail}`);
+    }
+
+    hostWorkbench = {
+      source: hostRel,
+      declaredCount: declaredMethods.size,
+      invokedCount: hostCalls.invoked.size,
+      siteCount: hostCalls.siteCount,
+      missing: missingMethods,
+      orphans: orphanMethods,
+      unimplemented,
+      manualReviews: hostCalls.manualReviews,
+      unwiredConsumerMethods,
+      unwiredConsumerModules,
+    };
+  }
+
   return {
     unregistered,
     annotatedCount: annotated.size,
@@ -574,6 +823,7 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     staleAllowlist,
     ungranted,
     manualReviews,
+    hostWorkbench,
     violations,
     ok: violations.length === 0,
   };
@@ -584,45 +834,64 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
  * @param {string} libLabel
  */
 export function formatReport(result, libLabel) {
+  const rows = [
+    { label: "registered handlers", value: String(result.registeredCount), note: libLabel },
+    {
+      label: "invoked commands",
+      value: String(result.invokedCount),
+      note: `${result.siteCount} call sites across ${result.productionFiles} production files`,
+    },
+    {
+      label: "orphaned handlers",
+      value: String(result.orphans.length),
+      note: "registered, never invoked, NOT allowlisted",
+    },
+    { label: "missing commands", value: String(result.missing.length), note: "invoked, never registered" },
+    {
+      label: "allowed Rust-only",
+      value: String(result.allowedOrphans.length),
+      note: "see ORPHAN_ALLOWLIST justifications",
+    },
+    {
+      label: "annotated commands",
+      value: String(result.annotatedCount ?? 0),
+      note: "#[tauri::command] functions found in the Rust crate",
+    },
+    {
+      label: "ungranted commands",
+      value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
+      note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
+    },
+    {
+      label: "manual-review sites",
+      value: String(result.manualReviews.length),
+      note: "dynamic call sites needing human eyes",
+    },
+  ];
+  const hw = result.hostWorkbench;
+  if (hw) {
+    rows.push(
+      {
+        label: "workbench sub-commands",
+        value: String(hw.declaredCount),
+        note: `${hw.invokedCount}/${hw.declaredCount} declared HostWorkbenchMethod values invoked (${hw.siteCount} sites via cmd_workbench_request)`,
+      },
+      {
+        label: "workbench UI-unwired",
+        value: String(hw.unwiredConsumerMethods.length),
+        note:
+          hw.unwiredConsumerModules.length > 0
+            ? `modules with 0 production importers: ${hw.unwiredConsumerModules.map((f) => path.basename(f)).join(", ")}`
+            : "all hostRequest consumer modules have production callers",
+      },
+    );
+  }
   const lines = [
     "IPC contract check (Rust registry <-> frontend invoke)",
     "",
     // Widths come from the labels themselves: adding a metric here needs no
     // space re-counting, and a long label cannot ragged-edge the column.
-    ...alignRows([
-      { label: "registered handlers", value: String(result.registeredCount), note: libLabel },
-      {
-        label: "invoked commands",
-        value: String(result.invokedCount),
-        note: `${result.siteCount} call sites across ${result.productionFiles} production files`,
-      },
-      {
-        label: "orphaned handlers",
-        value: String(result.orphans.length),
-        note: "registered, never invoked, NOT allowlisted",
-      },
-      { label: "missing commands", value: String(result.missing.length), note: "invoked, never registered" },
-      {
-        label: "allowed Rust-only",
-        value: String(result.allowedOrphans.length),
-        note: "see ORPHAN_ALLOWLIST justifications",
-      },
-      {
-        label: "annotated commands",
-        value: String(result.annotatedCount ?? 0),
-        note: "#[tauri::command] functions found in the Rust crate",
-      },
-      {
-        label: "ungranted commands",
-        value: result.ungranted === null || result.ungranted === undefined ? "not checked" : String(result.ungranted.length),
-        note: result.ungranted === null || result.ungranted === undefined ? "no capability file to read" : "invoked, but no allow-* in capabilities/default.json",
-      },
-      {
-        label: "manual-review sites",
-        value: String(result.manualReviews.length),
-        note: "dynamic call sites needing human eyes",
-      },
-    ]),
+    ...alignRows(rows),
   ];
   /**
    * @param {string} title
@@ -638,13 +907,22 @@ export function formatReport(result, libLabel) {
   detail("ungranted commands", result.ungranted ?? []);
   detail("manual-review sites", result.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
   detail("annotated but never registered", result.unregistered ?? []);
+  if (hw) {
+    detail("missing workbench methods", hw.missing);
+    detail("orphaned workbench methods", hw.orphans);
+    detail("unimplemented workbench methods", hw.unimplemented ?? []);
+    detail("workbench manual-review sites", hw.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
+  }
   // Anything else the check objected to. Without this a failing run printed
   // "FAIL: IPC contract violated." and nothing else — the reason was only ever
   // visible in --json, which is not what a person reads.
   detail(
     "other violations",
     (result.violations ?? []).filter(
-      (v) => !/^(missing|orphan|unregistered|ungranted):/.test(v),
+      (v) =>
+        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+          v,
+        ),
     ),
   );
   lines.push("", result.ok ? "OK: IPC contract holds." : "FAIL: IPC contract violated.");

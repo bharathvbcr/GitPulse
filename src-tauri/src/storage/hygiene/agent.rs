@@ -60,7 +60,7 @@ const SEARCH_DEPTH: usize = 3;
 /// states it once as its own issue line, so it never hides in the count of
 /// folders left alone; the UI shows that line as its own sentence.
 pub(crate) const SESSION_UNMATCHED: &str = "cannot be matched to a session folder";
-const MAX_TARGETS_PER_ROOT: usize = 16;
+const MAX_TARGETS_PER_ROOT: usize = 128;
 /// What the strict walk of one Cargo target may spend. A real target has tens
 /// of thousands of entries (measured read-only on this machine: a 48 GiB
 /// build folder held 137,894 and walked in 4 s, a 25 GiB one 65,674 in 1.3 s),
@@ -566,12 +566,23 @@ fn named_like_a_build_folder(name: &str) -> bool {
     name == "target" || name.ends_with("-target") || name.starts_with("target-")
 }
 
+fn target_mtime_secs(path: &Path) -> u64 {
+    std::fs::symlink_metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(u64::MAX, |d| d.as_secs())
+}
+
 /// Cargo targets below `root`, never through a symlink, and the directories
 /// named like build folders that carry no producer evidence.
+///
+/// Discovered targets are sorted oldest-first and truncated to
+/// [`MAX_TARGETS_PER_ROOT`] so large scratch roots still yield a preview of the
+/// oldest reclaimable targets instead of failing closed with zero preview.
 fn find_targets(root: &Path, scan: &mut Scan, scope: &str, ctx: &Context<'_>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut wrappers: Vec<PathBuf> = Vec::new();
-    let mut capped = false;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         if scan.out_of_time(ctx, &root.display().to_string()) {
@@ -622,11 +633,7 @@ fn find_targets(root: &Path, scan: &mut Scan, scope: &str, ctx: &Context<'_>) ->
                     );
                 }
                 Ok(()) => {
-                    if found.len() >= MAX_TARGETS_PER_ROOT {
-                        note_cap(scan, root, &mut capped);
-                    } else {
-                        found.push(path);
-                    }
+                    found.push(path);
                 }
                 Err(why) if named_like_a_build_folder(&name) => {
                     scan.keep(&path, scope, format!("named like a build folder but {why}"));
@@ -681,28 +688,23 @@ fn find_targets(root: &Path, scan: &mut Scan, scope: &str, ctx: &Context<'_>) ->
                 }
                 Err(_) => continue,
             }
-            if found.len() >= MAX_TARGETS_PER_ROOT {
-                note_cap(scan, root, &mut capped);
-                break;
-            }
             found.push(path);
         }
     }
-    found.sort();
-    found
-}
-
-/// The one message for hitting the per-root cap, wherever it is hit: the scan
-/// is incomplete and the issue says what to do. Said once per root.
-fn note_cap(scan: &mut Scan, root: &Path, capped: &mut bool) {
-    if !*capped {
-        *capped = true;
+    found.sort_by(|a, b| {
+        target_mtime_secs(a)
+            .cmp(&target_mtime_secs(b))
+            .then_with(|| a.cmp(b))
+    });
+    if found.len() > MAX_TARGETS_PER_ROOT {
+        let total = found.len();
+        found.truncate(MAX_TARGETS_PER_ROOT);
         scan.issues.push(format!(
-            "{root}: more than {MAX_TARGETS_PER_ROOT} Cargo build folders under one scratch root (the per-root cap), so the rest were not examined. Remove old ones there by hand or move them out of {root}, then preview again.",
+            "{root}: more than {MAX_TARGETS_PER_ROOT} Cargo build folders under one scratch root ({total} found, the per-root cap); previewing the oldest {MAX_TARGETS_PER_ROOT}. Clean these, then preview again for the rest.",
             root = root.display()
         ));
     }
-    scan.complete = false;
+    found
 }
 
 /// Everything a removal must still hold, judged now from the filesystem and

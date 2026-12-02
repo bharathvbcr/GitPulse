@@ -86,4 +86,20 @@ describe("ShortcutsModal", () => {
     const { body } = render(ShortcutsModal, { props: { isOpen: true } });
     expect(body).toContain("Move the focused repository tab left or right");
   });
+
+  it("documents native menu accelerators, every palette mode, Tasks Board, and Fleet shortcuts", () => {
+    const { body } = render(ShortcutsModal, { props: { isOpen: true } });
+    expect(body).toContain("Reopen closed repository tab");
+    expect(body).toContain("Open Settings");
+    expect(body).toContain("Toggle dark / light appearance");
+    expect(body).toContain("Fetch remotes");
+    expect(body).toContain("Pull from remote");
+    expect(body).toContain("Push to remote");
+    expect(body).toContain("Tasks Board");
+    expect(body).toContain("Fleet");
+    expect(body).toContain("::");
+    expect(body).toContain("Repositories — Switch tabs or open a recent repository");
+    expect(body).toContain("Symbols — Search");
+    expect(body).toContain("Files — Search");
+  });
 });

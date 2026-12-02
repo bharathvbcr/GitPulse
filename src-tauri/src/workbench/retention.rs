@@ -100,15 +100,14 @@ fn verify_workbench_schema_compatible(conn: &rusqlite::Connection) -> Result<(),
     if !has_work_meta {
         return Ok(());
     }
-    let version: Option<i64> = match conn.query_row(
-        "SELECT version FROM work_meta WHERE id = 1",
-        [],
-        |r| r.get(0),
-    ) {
-        Ok(v) => Some(v),
-        Err(rusqlite::Error::QueryReturnedNoRows) => None,
-        Err(e) => return Err(format!("cannot read work_meta version: {e}")),
-    };
+    let version: Option<i64> =
+        match conn.query_row("SELECT version FROM work_meta WHERE id = 1", [], |r| {
+            r.get(0)
+        }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(format!("cannot read work_meta version: {e}")),
+        };
     let Some(version) = version else {
         return Ok(());
     };
@@ -379,7 +378,22 @@ impl Retention {
     }
 
     pub(crate) fn tick(&mut self, host: &WorkbenchState) {
+        self.tick_with_shed(host, crate::sysload::shed);
+    }
+
+    pub(crate) fn tick_with_shed(
+        &mut self,
+        host: &WorkbenchState,
+        shed_fn: impl FnOnce() -> crate::sysload::Shed,
+    ) {
         if !self.due_to_check(Instant::now()) {
+            return;
+        }
+        if shed_fn().background {
+            log::debug!(
+                target: "workbench",
+                "retention deferred under host load; will retry next check"
+            );
             return;
         }
         let Ok(profile) = host.profile_path() else {

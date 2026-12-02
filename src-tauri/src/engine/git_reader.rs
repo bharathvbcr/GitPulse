@@ -1250,6 +1250,55 @@ impl GitReader {
         )
     }
 
+    /// Lightweight summary status bounded by `deadline`, skipping `git diff
+    /// --numstat -z` and untracked file line-counting for insights snapshots
+    /// that only need file counts and status classifications.
+    pub(crate) fn get_status_summary_since(
+        repo_path: &str,
+        deadline: Option<&crate::engine::worktree::ScanDeadline>,
+        not_before: Instant,
+    ) -> Result<Vec<FileStatus>, CommandError> {
+        let repo = validate_repo_git_safe(repo_path)?;
+        let stdout = crate::engine::worktree::read_status_since(&repo, deadline, not_before)?.bytes;
+        Ok(Self::status_summary_from_porcelain(stdout.as_bytes()))
+    }
+
+    /// Parses `git status --porcelain=v1 -z` bytes into [`FileStatus`] rows
+    /// without running `numstat` or opening untracked files.
+    pub(crate) fn status_summary_from_porcelain(stdout: &[u8]) -> Vec<FileStatus> {
+        parse_status_records(stdout)
+            .into_iter()
+            .map(|record| {
+                let RawStatusRecord {
+                    index_status,
+                    work_status,
+                    path,
+                    old_path,
+                } = record;
+                let StatusKind {
+                    conflicted: is_conflicted,
+                    staged: is_staged,
+                    ..
+                } = status_kind(index_status, work_status);
+                let warnings = undecodable_path_warning(&path).into_iter().collect();
+                FileStatus {
+                    path,
+                    old_path,
+                    status_code: format!("{index_status}{work_status}"),
+                    is_staged,
+                    is_conflicted,
+                    additions: 0,
+                    deletions: 0,
+                    staged_additions: Some(0),
+                    staged_deletions: Some(0),
+                    unstaged_additions: Some(0),
+                    unstaged_deletions: Some(0),
+                    warnings,
+                }
+            })
+            .collect()
+    }
+
     /// [`Self::get_status`] with `untracked` as the most it may read to count
     /// untracked files' lines; a row past it carries a warning instead.
     #[cfg(test)]
@@ -2031,45 +2080,7 @@ impl GitReader {
             }
         };
 
-        let lang = LanguageDetector::detect_from_bytes(file_path, &bytes);
-        let has_nul = bytes.contains(&0);
-        let is_image_lang = lang.name == "Image";
-        let mime = if is_image_lang {
-            mime_from_path(file_path)
-        } else {
-            "application/octet-stream".into()
-        };
-        let is_svg = mime == "image/svg+xml";
-        let is_image = if is_svg { !has_nul } else { is_image_lang };
-        let is_binary = if is_svg {
-            has_nul
-        } else {
-            is_image_lang || has_nul
-        };
-
-        Ok(FileBlob {
-            path: file_path.to_string(),
-            is_binary,
-            is_image,
-            mime,
-            text: if is_binary {
-                None
-            } else {
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            },
-            base64: if is_binary {
-                Some(b64_encode(&bytes))
-            } else {
-                None
-            },
-            invalid_utf8_bytes: if is_binary {
-                0
-            } else {
-                text_shape::invalid_utf8_bytes(&bytes)
-            },
-            eol: (!is_binary).then(|| text_shape::line_ending(&bytes)),
-            disk_base,
-        })
+        Ok(build_file_blob(file_path, &bytes, disk_base))
     }
 
     /// One commit's metadata and changed files, from a single `git show`.
@@ -8082,6 +8093,55 @@ mod lang_probe {
         let mut n = 0;
         with(repo, |c| n = c.reads);
         n
+    }
+}
+
+/// Constructs a [`FileBlob`] from raw file bytes using the same language,
+/// image/SVG, binary, UTF-8, and line-ending classification shared by
+/// repository and plain-folder file reads.
+pub(crate) fn build_file_blob(
+    file_path: &str,
+    bytes: &[u8],
+    disk_base: Option<String>,
+) -> FileBlob {
+    let lang = LanguageDetector::detect_from_bytes(file_path, bytes);
+    let has_nul = bytes.contains(&0);
+    let is_image_lang = lang.name == "Image";
+    let mime = if is_image_lang {
+        mime_from_path(file_path)
+    } else {
+        "application/octet-stream".into()
+    };
+    let is_svg = mime == "image/svg+xml";
+    let is_image = if is_svg { !has_nul } else { is_image_lang };
+    let is_binary = if is_svg {
+        has_nul
+    } else {
+        is_image_lang || has_nul
+    };
+
+    FileBlob {
+        path: file_path.to_string(),
+        is_binary,
+        is_image,
+        mime,
+        text: if is_binary {
+            None
+        } else {
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        },
+        base64: if is_binary {
+            Some(b64_encode(bytes))
+        } else {
+            None
+        },
+        invalid_utf8_bytes: if is_binary {
+            0
+        } else {
+            text_shape::invalid_utf8_bytes(bytes)
+        },
+        eol: (!is_binary).then(|| text_shape::line_ending(bytes)),
+        disk_base,
     }
 }
 

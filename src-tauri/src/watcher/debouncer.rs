@@ -3,7 +3,8 @@ use super::scope::{self, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
 use crate::supervisor::lock_or_recover;
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
-use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, ErrorKind, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
@@ -52,6 +53,46 @@ impl Forwarder {
     }
 }
 
+/// Explicit diagnostic classification when a native file watcher degrades.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchDegradationKind {
+    InotifyWatchLimit,
+}
+
+/// Explicit diagnostic state surfaced when recursive watching cannot be
+/// sustained (e.g. Linux `inotify` `ENOSPC` / `MaxFilesWatch`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct WatchDegradation {
+    pub kind: WatchDegradationKind,
+    pub fallback_non_recursive: bool,
+    pub message: String,
+}
+
+/// Returns `true` when `err` indicates the OS watch-descriptor ceiling was hit
+/// (Linux `inotify` `ENOSPC` / `notify::ErrorKind::MaxFilesWatch`).
+pub(crate) fn is_inotify_watch_limit_error(err: &notify::Error) -> bool {
+    match &err.kind {
+        ErrorKind::MaxFilesWatch => true,
+        ErrorKind::Io(io_err) => io_err.raw_os_error() == Some(28),
+        _ => {
+            let text = err.to_string();
+            text.contains("MaxFilesWatch") || text.contains("No space left on device")
+        }
+    }
+}
+
+/// Downgrades any `RecursiveMode::Recursive` watch entries to
+/// `RecursiveMode::NonRecursive` for `ENOSPC` fallback.
+pub(crate) fn degrade_paths_non_recursive(
+    paths: &[(PathBuf, RecursiveMode)],
+) -> Vec<(PathBuf, RecursiveMode)> {
+    paths
+        .iter()
+        .map(|(path, _)| (path.clone(), RecursiveMode::NonRecursive))
+        .collect()
+}
+
 /// Where a registration watches, fixed for its life.
 struct Target {
     git_dir: PathBuf,
@@ -83,6 +124,7 @@ struct State {
     /// load to reuse.
     initial_rules: Option<Arc<IgnoreRules>>,
     logged_reason: Option<String>,
+    degradation: Option<WatchDegradation>,
     shut: bool,
     #[cfg(target_os = "macos")]
     ancestors: Option<super::ancestors::AncestorWatch>,
@@ -123,6 +165,12 @@ pub(crate) struct Registration {
     reregistrations: AtomicU64,
 }
 
+struct BuiltWatcher {
+    watcher: RecommendedWatcher,
+    paths: Vec<(PathBuf, RecursiveMode)>,
+    degradation: Option<WatchDegradation>,
+}
+
 impl Registration {
     fn whole_paths(&self) -> Vec<(PathBuf, RecursiveMode)> {
         let target = &self.target;
@@ -138,12 +186,71 @@ impl Registration {
         paths
     }
 
-    /// Builds a new native watcher over `paths` and starts it. The caller
-    /// drops whatever it replaces only after this returns.
-    fn build(&self, paths: &[(PathBuf, RecursiveMode)]) -> Result<RecommendedWatcher, String> {
-        let life = lock_or_recover(&self.lifetime)
-            .clone()
-            .ok_or_else(|| "the watch has been shut down".to_string())?;
+    /// Builds a new native watcher over `paths` and starts it. If recursive
+    /// registration hits Linux's `inotify` watch limit (`MaxFilesWatch` /
+    /// `ENOSPC`), it degrades to non-recursive watches with explicit diagnostic
+    /// state rather than failing silently.
+    fn build_with_fallback(
+        &self,
+        paths: &[(PathBuf, RecursiveMode)],
+    ) -> Result<BuiltWatcher, String> {
+        let mut effective = paths.to_vec();
+
+        match self.try_build_exact(&effective) {
+            Ok(watcher) => Ok(BuiltWatcher {
+                watcher,
+                paths: effective,
+                degradation: None,
+            }),
+            Err((err, detail)) => {
+                let has_recursive = effective
+                    .iter()
+                    .any(|(_, mode)| *mode == RecursiveMode::Recursive);
+                if has_recursive && is_inotify_watch_limit_error(&err) {
+                    effective = degrade_paths_non_recursive(&effective);
+                    let diag = WatchDegradation {
+                        kind: WatchDegradationKind::InotifyWatchLimit,
+                        fallback_non_recursive: true,
+                        message: format!(
+                            "inotify watch limit reached (ENOSPC); degraded to non-recursive watch with poll fallback (raise fs.inotify.max_user_watches): {detail}"
+                        ),
+                    };
+                    log::warn!(target: "watcher", "{}: {}", self.describe(), diag.message);
+                    match self.try_build_exact(&effective) {
+                        Ok(watcher) => Ok(BuiltWatcher {
+                            watcher,
+                            paths: effective,
+                            degradation: Some(diag),
+                        }),
+                        Err((fallback_err, fallback_detail)) => {
+                            if is_inotify_watch_limit_error(&fallback_err) {
+                                Err(format!(
+                                    "inotify watch limit reached (ENOSPC) even after non-recursive fallback; raise fs.inotify.max_user_watches: {fallback_detail}"
+                                ))
+                            } else {
+                                Err(fallback_detail)
+                            }
+                        }
+                    }
+                } else if is_inotify_watch_limit_error(&err) {
+                    Err(format!(
+                        "inotify watch limit reached (ENOSPC); raise fs.inotify.max_user_watches: {detail}"
+                    ))
+                } else {
+                    Err(detail)
+                }
+            }
+        }
+    }
+
+    fn try_build_exact(
+        &self,
+        paths: &[(PathBuf, RecursiveMode)],
+    ) -> Result<RecommendedWatcher, (notify::Error, String)> {
+        let life = lock_or_recover(&self.lifetime).clone().ok_or_else(|| {
+            let msg = "the watch has been shut down".to_string();
+            (notify::Error::generic(&msg), msg)
+        })?;
         let forwarder = Arc::clone(&self.forwarder);
         let mut watcher = RecommendedWatcher::new(
             move |res| {
@@ -156,27 +263,32 @@ impl Registration {
             },
             Config::default().with_poll_interval(Duration::from_millis(150)),
         )
-        .map_err(|e| format!("Failed to create filesystem watcher: {}", e))?;
+        .map_err(|e| {
+            let msg = format!("Failed to create filesystem watcher: {e}");
+            (e, msg)
+        })?;
         let mut registrar = watcher.paths_mut();
         for (path, mode) in paths {
             registrar.add(path, *mode).map_err(|e| {
-                if *path == self.target.git_dir {
-                    format!("Failed to watch git directory: {}", e)
+                let msg = if *path == self.target.git_dir {
+                    format!("Failed to watch git directory: {e}")
                 } else if self.target.common.as_ref() == Some(path) {
-                    format!("Failed to watch common git directory: {}", e)
+                    format!("Failed to watch common git directory: {e}")
                 } else if self.target.root.as_ref() == Some(path) {
-                    format!("Failed to watch work tree root: {}", e)
+                    format!("Failed to watch work tree root: {e}")
                 } else {
-                    format!("Failed to watch {}: {}", path.display(), e)
-                }
+                    format!("Failed to watch {}: {e}", path.display())
+                };
+                (e, msg)
             })?;
         }
         // One stream creation for the whole set. An early `?` above drops the
         // registrar without committing, which leaves the watcher stopped
         // rather than partially armed.
-        registrar
-            .commit()
-            .map_err(|e| format!("Failed to install repository watches: {}", e))?;
+        registrar.commit().map_err(|e| {
+            let msg = format!("Failed to install repository watches: {e}");
+            (e, msg)
+        })?;
         Ok(watcher)
     }
 
@@ -223,6 +335,7 @@ impl Registration {
                 planned_from,
                 initial_rules,
                 logged_reason: None,
+                degradation: None,
                 shut: false,
                 #[cfg(target_os = "macos")]
                 ancestors: None,
@@ -271,7 +384,11 @@ impl Registration {
         };
         #[cfg(target_os = "macos")]
         self.sync_ancestors(state, &plan)?;
-        let watcher = self.build(&paths)?;
+        let BuiltWatcher {
+            watcher,
+            paths: effective_paths,
+            degradation,
+        } = self.build_with_fallback(&paths)?;
         // The new stream is running; only now does the old one stop.
         let old = state.watcher.replace(watcher);
         drop(old);
@@ -279,7 +396,10 @@ impl Registration {
         // event announced, so no read kept before the swap may vouch past it.
         self.forwarder.filter.skip().event();
         let previous = std::mem::replace(&mut state.plan, plan);
-        state.registered = paths;
+        state.registered = effective_paths;
+        if degradation.is_some() {
+            state.degradation = degradation;
+        }
         state.pending = false;
         self.forwarder
             .filter
@@ -655,6 +775,28 @@ impl Registration {
             .map(|(path, _)| path.clone())
             .collect()
     }
+
+    /// Current degradation diagnostic state, if the watch hit an OS ceiling.
+    pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
+        lock_or_recover(&self.state).degradation.clone()
+    }
+
+    /// Records explicit diagnostic state when an `inotify` watch-limit error
+    /// (`MaxFilesWatch` / `ENOSPC`) is observed on the live event stream.
+    pub(crate) fn note_inotify_limit(&self, fallback_non_recursive: bool, detail: &str) {
+        let mut state = lock_or_recover(&self.state);
+        if state.degradation.is_none() {
+            let message = format!(
+                "inotify watch limit reached (ENOSPC); watch degraded (raise fs.inotify.max_user_watches): {detail}"
+            );
+            log::warn!(target: "watcher", "{}: {message}", self.describe());
+            state.degradation = Some(WatchDegradation {
+                kind: WatchDegradationKind::InotifyWatchLimit,
+                fallback_non_recursive,
+                message,
+            });
+        }
+    }
 }
 
 impl RepoFileWatcher {
@@ -915,5 +1057,30 @@ mod tests {
             "the drop is recorded"
         );
         assert!(!overflow.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn detects_inotify_watch_limit_errors_and_downgrades_recursive_paths() {
+        let max_watch = notify::Error::new(ErrorKind::MaxFilesWatch);
+        assert!(is_inotify_watch_limit_error(&max_watch));
+
+        let enospc = notify::Error::io(std::io::Error::from_raw_os_error(28));
+        assert!(is_inotify_watch_limit_error(&enospc));
+
+        let not_limit = notify::Error::new(ErrorKind::PathNotFound);
+        assert!(!is_inotify_watch_limit_error(&not_limit));
+
+        let paths = vec![
+            (PathBuf::from("/repo/.git"), RecursiveMode::Recursive),
+            (PathBuf::from("/repo"), RecursiveMode::NonRecursive),
+        ];
+        let degraded = degrade_paths_non_recursive(&paths);
+        assert_eq!(
+            degraded,
+            vec![
+                (PathBuf::from("/repo/.git"), RecursiveMode::NonRecursive),
+                (PathBuf::from("/repo"), RecursiveMode::NonRecursive),
+            ]
+        );
     }
 }

@@ -7832,8 +7832,27 @@ fn remove_worktree_locked(repo: &Path, target_path: &str, force: bool) -> Result
         args.push("--force");
     }
     args.push(target_path);
-    git_text(repo, &args)?;
-    Ok(())
+    match git_text(repo, &args) {
+        Ok(_) => Ok(()),
+        Err(err) if force && err.message().contains("submodule") => {
+            // Some Git versions (or nested submodule states) refuse `git worktree remove --force`
+            // until submodules inside the linked worktree are deinitialized. Only do this on
+            // forced teardown after cleanliness/hold checks have already succeeded.
+            let has_submodules = target.join(".gitmodules").exists()
+                || find_own_worktree_record(repo, target_path)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|rec| rec.join("modules").exists());
+            if has_submodules
+                && git_text(&target, &["submodule", "deinit", "--all", "--force"]).is_ok()
+            {
+                git_text(repo, &args)?;
+                return Ok(());
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Locks a linked worktree to prevent it from being automatically pruned or removed.
@@ -8652,13 +8671,14 @@ pub fn merge_worktree_pipeline(
     commit_message: Option<&str>,
     remove_wt: bool,
 ) -> Result<WorktreeMergeResult, CommandError> {
-    merge_worktree_pipeline_with_gate(
+    merge_worktree_pipeline_verified(
         repo_path,
         source_branch,
         target_branch,
         squash,
         commit_message,
         remove_wt,
+        None,
         &mut |_| Ok(()),
     )
 }
@@ -8728,6 +8748,20 @@ fn map_pipeline_integrate_error(
     }
 }
 
+fn pipeline_policy_requires_verify(anchor: &Path) -> bool {
+    for key in ["waylode.verifyOnMerge", "gitpulse.verifyOnMerge"] {
+        if let Ok(run) =
+            crate::engine::git_cli::git_captured(anchor, &["config", "--bool", "--get", key])
+        {
+            if run.success && String::from_utf8_lossy(&run.stdout).trim() == "true" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
 fn merge_worktree_pipeline_with_gate(
     repo_path: &str,
     source_branch: &str,
@@ -8735,6 +8769,29 @@ fn merge_worktree_pipeline_with_gate(
     squash: bool,
     commit_message: Option<&str>,
     remove_wt: bool,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<WorktreeMergeResult, CommandError> {
+    merge_worktree_pipeline_verified(
+        repo_path,
+        source_branch,
+        target_branch,
+        squash,
+        commit_message,
+        remove_wt,
+        None,
+        gate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_worktree_pipeline_verified(
+    repo_path: &str,
+    source_branch: &str,
+    target_branch: Option<&str>,
+    squash: bool,
+    commit_message: Option<&str>,
+    remove_wt: bool,
+    verify: Option<&mut crate::engine::merge_tree::CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<WorktreeMergeResult, CommandError> {
     let family = resolve_worktree_family(repo_path, repo_path)?;
@@ -8799,6 +8856,17 @@ fn merge_worktree_pipeline_with_gate(
             .filter(|e| lane_identity(Path::new(&e.path)) != anchor_id)
             .map(|e| e.path.clone());
 
+        let mut policy_verifier = |scratch: &Path, candidate: &str| {
+            crate::engine::land_queue::run_ci_local_verifier(scratch, candidate)
+        };
+        let effective_verify = match verify {
+            Some(v) => Some(v),
+            None if pipeline_policy_requires_verify(&anchor) => {
+                Some(&mut policy_verifier as &mut crate::engine::merge_tree::CandidateVerifier<'_>)
+            }
+            None => None,
+        };
+
         let (integrated, guard) = integrate_branch_locked(
             IntegrateBranchRequest {
                 repo: &anchor,
@@ -8815,7 +8883,7 @@ fn merge_worktree_pipeline_with_gate(
             },
             &repo_lock,
             guard,
-            None,
+            effective_verify,
             gate,
         )
         .map_err(|err| map_pipeline_integrate_error(source_branch, &target, err))?;
@@ -9365,13 +9433,21 @@ fn add_sparse_worktree_zero_copy_optional_branch(
         // `git sparse-checkout init` enables `extensions.worktreeConfig` itself
         // when it must keep the cone per worktree: GitPulse writes no repository
         // config of its own (owner decision ft-7450105d), so there is no
-        // `git config` here. That one key, written by git, is the decision's
-        // only allowance (owner, 2026-11-03). Every write below is judged
-        // before it runs.
+        // `git config` here. When `extensions.worktreeConfig` is already enabled
+        // and `cone_dirs` is non-empty, `sparse-checkout set --cone -- <dirs>`
+        // initializes the per-worktree cone without invoking `sparse-checkout init`
+        // or rewriting shared repo config. Every write below is judged before it runs.
+        let worktree_config_already_enabled = crate::engine::git_cli::git_captured(
+            &anchor,
+            &["config", "--bool", "--get", "extensions.worktreeConfig"],
+        )
+        .is_ok_and(|run| run.success && String::from_utf8_lossy(&run.stdout).trim() == "true");
         let setup = (|| -> Result<String, CommandError> {
-            let init: &[&str] = &["sparse-checkout", "init", "--cone"];
-            gate(init)?;
-            git_text(target, init)?;
+            if !worktree_config_already_enabled || cone_dirs.is_empty() {
+                let init: &[&str] = &["sparse-checkout", "init", "--cone"];
+                gate(init)?;
+                git_text(target, init)?;
+            }
             if !cone_dirs.is_empty() {
                 let mut set_args: Vec<&str> = Vec::with_capacity(4 + cone_dirs.len());
                 set_args.extend_from_slice(&["sparse-checkout", "set", "--cone", "--"]);
@@ -10094,6 +10170,217 @@ mod tests {
         .expect_err("mismatched gitpulse-base must refuse");
         assert!(base_err.message().contains("other-branch"), "{base_err:?}");
         assert!(wt_bad_base.exists());
+    }
+
+    #[test]
+    fn test_merge_worktree_pipeline_verified_blocks_on_failing_check_and_advances_green_ref_on_pass(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Test User"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "user@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "."]);
+        crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+        crate::test_support::trust_repo(repo);
+
+        let repo_str = repo.to_str().unwrap();
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("wt-verify");
+        add_worktree(
+            repo_str,
+            wt_path.to_str().unwrap(),
+            Some("feat/verified-pipe"),
+            Some("main"),
+            false,
+        )
+        .unwrap();
+        crate::test_support::trust_repo(&wt_path);
+        std::fs::write(wt_path.join("feat.txt"), "work\n").unwrap();
+        crate::test_support::git_in(&wt_path, &["add", "feat.txt"]);
+        crate::test_support::git_in(&wt_path, &["commit", "-m", "feat work"]);
+
+        let main_before = rev(repo, "refs/heads/main");
+
+        // 1. Failing verifier must block landing and keep worktree/branch intact.
+        let mut fail_verify = |_scratch: &Path, candidate: &str| {
+            Err(format!("pipeline check failed for {candidate}"))
+        };
+        let fail_err = merge_worktree_pipeline_verified(
+            repo_str,
+            "feat/verified-pipe",
+            Some("main"),
+            true,
+            Some("feat: verified"),
+            true,
+            Some(&mut fail_verify),
+            &mut |_| Ok(()),
+        )
+        .expect_err("failing verifier must abort merge_worktree_pipeline_verified");
+        assert!(
+            fail_err.message().contains("failed verification"),
+            "{}",
+            fail_err.message()
+        );
+        assert_eq!(rev(repo, "refs/heads/main"), main_before);
+        assert!(wt_path.exists(), "worktree must remain on failed verify");
+        assert!(branch_exists(repo, "feat/verified-pipe"));
+        assert!(
+            git_text(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).is_err(),
+            "green ref must not advance on verification failure"
+        );
+
+        // 2. Policy-gated verifyOnMerge without CI manifests must fail closed via default pipeline.
+        crate::test_support::git_in(repo, &["config", "waylode.verifyOnMerge", "true"]);
+        let policy_err = merge_worktree_pipeline(
+            repo_str,
+            "feat/verified-pipe",
+            Some("main"),
+            true,
+            Some("feat: policy"),
+            true,
+        )
+        .expect_err("waylode.verifyOnMerge must fail closed when no CI manifests exist");
+        assert!(
+            policy_err.message().contains("failed verification"),
+            "{}",
+            policy_err.message()
+        );
+        assert_eq!(rev(repo, "refs/heads/main"), main_before);
+        crate::test_support::git_in(repo, &["config", "--unset", "waylode.verifyOnMerge"]);
+
+        // 3. Passing verifier must land and advance refs/gitpulse/green/main.
+        let mut pass_verify = |scratch: &Path, candidate: &str| {
+            assert!(scratch.join("feat.txt").is_file());
+            assert_eq!(
+                git_text(scratch, &["rev-parse", "HEAD"]).unwrap().trim(),
+                candidate
+            );
+            Ok(())
+        };
+        let ok = merge_worktree_pipeline_verified(
+            repo_str,
+            "feat/verified-pipe",
+            Some("main"),
+            true,
+            Some("feat: verified"),
+            true,
+            Some(&mut pass_verify),
+            &mut |_| Ok(()),
+        )
+        .expect("passing verifier must land cleanly");
+        assert!(ok.ok && ok.worktree_removed);
+        let landed_sha = ok.merged_sha.expect("merged_sha");
+        assert_eq!(rev(repo, "refs/heads/main"), landed_sha);
+        assert_eq!(rev(repo, "refs/gitpulse/green/main"), landed_sha);
+    }
+
+    #[test]
+    fn test_merge_worktree_pipeline_and_remove_worktree_with_initialized_submodule() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let sub = sandbox.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        crate::test_support::git_in(&sub, &["init", "-b", "main"]);
+        crate::test_support::git_in(&sub, &["config", "user.name", "Test User"]);
+        crate::test_support::git_in(&sub, &["config", "user.email", "user@example.com"]);
+        std::fs::write(sub.join("lib.txt"), "lib\n").unwrap();
+        crate::test_support::git_in(&sub, &["add", "."]);
+        crate::test_support::git_in(&sub, &["commit", "-m", "sub init"]);
+
+        let repo = sandbox.path().join("super");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test User"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "user@example.com"]);
+        std::fs::write(repo.join("root.txt"), "root\n").unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "root init"]);
+        crate::test_support::git_in(
+            &repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub.to_str().unwrap(),
+                "libs/sub",
+            ],
+        );
+        crate::test_support::git_in(&repo, &["commit", "-m", "add submodule"]);
+        crate::test_support::trust_repo(&repo);
+
+        // Non-forced remove_worktree refuses initialized submodule worktree cleanly.
+        let wt_unforced = sandbox.path().join("wt-sub-unforced");
+        add_worktree(
+            repo.to_str().unwrap(),
+            wt_unforced.to_str().unwrap(),
+            Some("feat/sub-unforced"),
+            Some("main"),
+            false,
+        )
+        .unwrap();
+        crate::test_support::trust_repo(&wt_unforced);
+        crate::test_support::git_in(
+            &wt_unforced,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+            ],
+        );
+        assert!(
+            remove_worktree(repo.to_str().unwrap(), wt_unforced.to_str().unwrap(), false).is_err(),
+            "non-forced removal must still refuse initialized submodule worktree"
+        );
+        remove_worktree(repo.to_str().unwrap(), wt_unforced.to_str().unwrap(), true)
+            .expect("forced removal must tear down initialized submodule worktree");
+        assert!(!wt_unforced.exists());
+
+        // merge_worktree_pipeline with remove_wt = true merges and removes initialized submodule lane.
+        let wt_merge = sandbox.path().join("wt-sub-merge");
+        add_worktree(
+            repo.to_str().unwrap(),
+            wt_merge.to_str().unwrap(),
+            Some("feat/sub-merge"),
+            Some("main"),
+            false,
+        )
+        .unwrap();
+        crate::test_support::trust_repo(&wt_merge);
+        crate::test_support::git_in(
+            &wt_merge,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+            ],
+        );
+        std::fs::write(wt_merge.join("feature.txt"), "sub lane work\n").unwrap();
+        crate::test_support::git_in(&wt_merge, &["add", "feature.txt"]);
+        crate::test_support::git_in(&wt_merge, &["commit", "-m", "sub lane commit"]);
+
+        let merged = merge_worktree_pipeline(
+            repo.to_str().unwrap(),
+            "feat/sub-merge",
+            Some("main"),
+            true,
+            Some("feat: sub lane"),
+            true,
+        )
+        .expect("merge_worktree_pipeline with initialized submodule");
+        assert!(merged.ok);
+        assert!(merged.worktree_removed, "{merged:?}");
+        assert!(!wt_merge.exists());
+        assert!(!branch_exists(&repo, "feat/sub-merge"));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("feature.txt")).unwrap(),
+            "sub lane work\n"
+        );
     }
 
     #[test]
@@ -17427,6 +17714,37 @@ some-future-field whatever
             "{after:?}"
         );
         assert!(removed.is_empty(), "{removed:?}");
+
+        // Creating a second sparse worktree when `extensions.worktreeConfig` is
+        // already enabled must not invoke `sparse-checkout init` or mutate `.git/config`.
+        let config_bytes_before = std::fs::read(&shared).unwrap();
+        let target2 = _sandbox.path().join("lane-sparse-2");
+        let mut judged2: Vec<Vec<String>> = Vec::new();
+        let created2 = add_sparse_worktree_zero_copy(
+            anchor.to_str().unwrap(),
+            target2.to_str().unwrap(),
+            "agent/shared-config-2",
+            None,
+            &["src".to_string()],
+            false,
+            &mut |args| {
+                judged2.push(args.iter().map(|a| a.to_string()).collect());
+                Ok(())
+            },
+        )
+        .expect("second sparse worktree");
+        let heads2: Vec<&str> = judged2.iter().map(|a| a[0].as_str()).collect();
+        assert_eq!(
+            heads2,
+            ["worktree", "sparse-checkout", "checkout"],
+            "second sparse worktree must skip redundant sparse-checkout init: {judged2:?}"
+        );
+        assert_eq!(
+            std::fs::read(&shared).unwrap(),
+            config_bytes_before,
+            "second sparse worktree must leave shared .git/config byte-identical"
+        );
+        assert!(Path::new(&created2.path).join("src/lib.rs").is_file());
     }
 
     /// A refused write stops the sequence, and the undo is judged too: a

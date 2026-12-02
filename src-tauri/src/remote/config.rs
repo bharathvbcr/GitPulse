@@ -660,8 +660,9 @@ pub fn probe_keychain_status(access_group: &str) -> KeychainStatus {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        KeychainStatus::Unlocked {
-            access_group: access_group.to_string(),
+        let _ = access_group;
+        KeychainStatus::Unavailable {
+            reason: "OS Secret Service trust anchor is not provisioned on this platform".into(),
         }
     }
 }

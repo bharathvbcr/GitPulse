@@ -19,11 +19,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-// Bare `Duration` is named by the macOS-only `AskerDeadline::new` and, through
-// `use super::*`, by macOS-only tests; everything else spells the path.
-#[cfg(target_os = "macos")]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const REPO_MUTATION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -6113,7 +6109,7 @@ fn plant_racing_op_refs(repo: &Path, oid: &str) {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) fn inject_next_op_snapshot_failure_for_test(repo_path: &str, reason: &str) {
     let canon = std::fs::canonicalize(repo_path).unwrap_or_else(|_| PathBuf::from(repo_path));
     op_snapshot_test_failures()
@@ -6141,9 +6137,7 @@ pub(crate) struct AskerDeadline {
 }
 
 impl AskerDeadline {
-    /// `budget` from `start`, on the real clock. Only the macOS op-record
-    /// handler builds one.
-    #[cfg(target_os = "macos")]
+    /// `budget` from `start`, on the real clock.
     pub(crate) fn new(start: Instant, budget: Duration) -> Self {
         Self {
             expires_at: start + budget,
@@ -6151,7 +6145,7 @@ impl AskerDeadline {
         }
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn with_clock(expires_at: Instant, now: fn() -> Instant) -> Self {
         Self { expires_at, now }
     }
@@ -6178,9 +6172,7 @@ pub(crate) const OP_DEADLINE_PASSED: &str =
 
 impl GitWriter {
     /// Records an app-side pre-operation snapshot under `refs/gitpulse/ops/<n>`
-    /// using default retention ([`MAX_OPS`], [`OP_EXPIRY_SECS`]). Only the macOS
-    /// op-record handler calls it.
-    #[cfg(target_os = "macos")]
+    /// using default retention ([`MAX_OPS`], [`OP_EXPIRY_SECS`]).
     pub(crate) fn record_op_snapshot(
         repo_path: &str,
         command: &str,
@@ -6660,7 +6652,44 @@ impl GitWriter {
             );
         }
 
-        if !payload.refs.is_empty() {
+        // Validate any recorded pre-op stash before mutating refs so a missing or
+        // corrupt stash object fails closed without leaving half-restored state.
+        if let Some(ref stash_oid) = payload.stash_oid {
+            validate_oid(stash_oid)?;
+            let check = git_captured(
+                &repo,
+                &["cat-file", "-e", &format!("{stash_oid}^{{commit}}")],
+            )?;
+            if !check.success {
+                return Err(format!(
+                    "Cannot undo op snapshot {}: pre-op stash {stash_oid} is missing or invalid.",
+                    plan.seq
+                )
+                .into());
+            }
+            gate(&["git", "stash", "apply", "--index", stash_oid])?;
+        }
+
+        // Identify branches/tags created after the snapshot (never touching
+        // protected/external namespaces like `refs/gitpulse/*` or `refs/remotes/*`).
+        let recorded_set: HashSet<&str> = payload.refs.iter().map(|r| r.refname.as_str()).collect();
+        let mut created_refs: Vec<(&str, &str)> = live_map
+            .iter()
+            .filter(|(refname, _)| {
+                !recorded_set.contains(refname.as_str())
+                    && (refname.starts_with("refs/heads/") || refname.starts_with("refs/tags/"))
+                    && !refname.starts_with(RESERVED_GITPULSE_REF_PREFIX)
+                    && !refname.starts_with("refs/remotes/")
+            })
+            .map(|(refname, oid)| (refname.as_str(), oid.as_str()))
+            .collect();
+        created_refs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        for &(created_ref, created_oid) in &created_refs {
+            validate_agent_ref_name(created_ref)?;
+            validate_oid(created_oid)?;
+        }
+
+        if !payload.refs.is_empty() || !created_refs.is_empty() {
             gate(&["git", "update-ref", "--stdin"])?;
             let mut batch = Vec::new();
             batch.extend_from_slice(b"start\0");
@@ -6675,6 +6704,13 @@ impl GitWriter {
                 batch.extend_from_slice(recorded.oid.as_bytes());
                 batch.push(0);
                 batch.extend_from_slice(old_oid.as_bytes());
+                batch.push(0);
+            }
+            for &(created_ref, live_oid) in &created_refs {
+                batch.extend_from_slice(b"delete ");
+                batch.extend_from_slice(created_ref.as_bytes());
+                batch.push(0);
+                batch.extend_from_slice(live_oid.as_bytes());
                 batch.push(0);
             }
             batch.extend_from_slice(b"prepare\0commit\0");
@@ -6706,9 +6742,34 @@ impl GitWriter {
         }
 
         let head_after = read_head_oid(&repo)?;
-        if (head_before != head_after || head_target_changed) && head_after.is_some() {
+        if (head_before != head_after
+            || head_target_changed
+            || (plan.confirm_dirty && payload.stash_oid.is_some()))
+            && head_after.is_some()
+        {
             git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"])?;
         }
+
+        if let Some(ref stash_oid) = payload.stash_oid {
+            let apply = git_captured(&repo, &["stash", "apply", "--index", stash_oid])?;
+            if !apply.success {
+                // Clear any half-applied conflict markers/unmerged entries without
+                // dropping `stash_oid` (which remains pinned under `op_ref`).
+                if head_after.is_some() {
+                    let _ = git_text(&repo, &["read-tree", "--reset", "-u", "HEAD"]);
+                }
+                let stderr = String::from_utf8_lossy(&apply.stderr).trim().to_string();
+                let stdout = String::from_utf8_lossy(&apply.stdout).trim().to_string();
+                let detail = if stderr.is_empty() { stdout } else { stderr };
+                return Err(format!(
+                    "Restored refs for snapshot {}, but applying pre-op stash {stash_oid} failed ({detail}); the stash remains preserved on {op_ref}.",
+                    plan.seq
+                )
+                .into());
+            }
+        }
+
+        let restored_refs = payload.refs.len() + created_refs.len();
 
         crate::ledger::record_op_undo_event(
             repo_path,
@@ -6716,17 +6777,64 @@ impl GitWriter {
             &op_ref,
             head_before.as_deref(),
             head_after.as_deref(),
-            payload.refs.len(),
+            restored_refs,
             crate::ledger::ids::now_millis(),
         );
 
         Ok(OpUndoOutcome {
             seq: plan.seq,
             op_ref,
-            restored_refs: payload.refs.len(),
+            restored_refs,
             head_before,
             head_after,
         })
+    }
+
+    /// Cross-platform core of [`Self::serve_op_record`]. Records an app-side
+    /// pre-operation snapshot with deadline enforcement and appends `"unsnapshotted"`
+    /// to the ledger on failure so hooks never fail silently.
+    pub fn serve_op_record_fields(
+        id: &str,
+        cwd: &str,
+        command: &str,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        not_after_send: Instant,
+        budget: Duration,
+    ) -> Result<serde_json::Value, String> {
+        let root = crate::engine::git_cli::find_git_root(Path::new(cwd))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| cwd.to_string());
+        let ask = OpAsk {
+            request_id: Some(id),
+            deadline: Some(AskerDeadline::new(not_after_send, budget)),
+        };
+        match Self::record_op_snapshot(&root, command, session_id, task_id, &ask) {
+            Ok(summary) => Ok(serde_json::json!({
+                "snapshotted": true,
+                "seq": summary.seq,
+                "op_ref": summary.op_ref,
+            })),
+            Err(err) => {
+                let head_before = validate_repo(&root)
+                    .ok()
+                    .and_then(|canon| read_head_oid(&canon).ok().flatten());
+                crate::ledger::record_unsnapshotted_git_op(
+                    &root,
+                    command,
+                    session_id,
+                    task_id,
+                    head_before.as_deref(),
+                    err.message(),
+                    Some(id),
+                    crate::ledger::ids::now_millis(),
+                );
+                Ok(serde_json::json!({
+                    "snapshotted": false,
+                    "error": err.message(),
+                }))
+            }
+        }
     }
 
     /// Handles [`crate::desktop::instance::Request::RecordGitOp`] inside the
@@ -6756,48 +6864,37 @@ impl GitWriter {
         else {
             return Err("not an op-record request".into());
         };
-        let root = crate::engine::git_cli::find_git_root(Path::new(cwd))
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| cwd.clone());
-        let ask = OpAsk {
-            request_id: Some(id.as_str()),
-            deadline: Some(AskerDeadline::new(
-                not_after_send,
-                crate::desktop::instance::OP_RECORD_DEADLINE,
-            )),
-        };
-        match Self::record_op_snapshot(
-            &root,
+        Self::serve_op_record_fields(
+            id,
+            cwd,
             command,
             session_id.as_deref(),
             task_id.as_deref(),
-            &ask,
-        ) {
-            Ok(summary) => Ok(serde_json::json!({
-                "snapshotted": true,
-                "seq": summary.seq,
-                "op_ref": summary.op_ref,
-            })),
-            Err(err) => {
-                let head_before = validate_repo(&root)
-                    .ok()
-                    .and_then(|canon| read_head_oid(&canon).ok().flatten());
-                crate::ledger::record_unsnapshotted_git_op(
-                    &root,
-                    command,
-                    session_id.as_deref(),
-                    task_id.as_deref(),
-                    head_before.as_deref(),
-                    err.message(),
-                    Some(id.as_str()),
-                    crate::ledger::ids::now_millis(),
-                );
-                Ok(serde_json::json!({
-                    "snapshotted": false,
-                    "error": err.message(),
-                }))
-            }
-        }
+            not_after_send,
+            crate::desktop::instance::OP_RECORD_DEADLINE,
+        )
+    }
+
+    /// Non-macOS entrypoint for op-record snapshot handling (delegates to
+    /// [`Self::serve_op_record_fields`] with the 2s default op-record budget).
+    #[cfg(not(target_os = "macos"))]
+    pub fn serve_op_record(
+        id: &str,
+        cwd: &str,
+        command: &str,
+        session_id: Option<&str>,
+        task_id: Option<&str>,
+        not_after_send: Instant,
+    ) -> Result<serde_json::Value, String> {
+        Self::serve_op_record_fields(
+            id,
+            cwd,
+            command,
+            session_id,
+            task_id,
+            not_after_send,
+            Duration::from_secs(2),
+        )
     }
 }
 
@@ -11958,6 +12055,216 @@ mod bound_to_checked_state {
             detail.contains("\"kind\":\"undo\""),
             "detail missing kind: {detail}"
         );
+    }
+
+    #[test]
+    fn undo_op_snapshot_restores_pre_op_stash_and_handles_conflicts_fail_closed() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+
+        std::fs::write(p.join("tracked.txt"), "base\n").unwrap();
+        std::fs::write(p.join("staged.txt"), "staged-base\n").unwrap();
+        git_in(p, &["add", "--", "tracked.txt", "staged.txt"]);
+        git_in(p, &["commit", "-q", "-m", "base"]);
+        let base_oid = rev(p, "refs/heads/main");
+
+        // Create both staged and unstaged tracked edits before recording the op snapshot.
+        std::fs::write(p.join("staged.txt"), "pre-op-staged\n").unwrap();
+        git_in(p, &["add", "--", "staged.txt"]);
+        std::fs::write(p.join("tracked.txt"), "pre-op-unstaged\n").unwrap();
+
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+
+        let snap = GitWriter::record_op_snapshot(
+            repo_str,
+            "git reset --hard",
+            Some("sess-stash"),
+            None,
+            &OpAsk::default(),
+        )
+        .expect("record snapshot with stash");
+        let stash_oid = snap
+            .stash_oid
+            .clone()
+            .expect("dirty tracked tree must capture stash_oid");
+
+        // Simulate destructive agent git op wiping dirty edits and advancing branch.
+        git_in(p, &["reset", "--hard", "HEAD"]);
+        std::fs::write(p.join("tracked.txt"), "post-op-committed\n").unwrap();
+        git_in(p, &["add", "--", "tracked.txt"]);
+        git_in(p, &["commit", "-q", "-m", "post-op commit"]);
+        assert_ne!(rev(p, "refs/heads/main"), base_oid);
+
+        let plan = GitWriter::prepare_op_undo(repo_str, snap.seq).expect("prepare undo");
+        let outcome = GitWriter::undo_op_snapshot_with_gate(repo_str, &plan, &mut |_| Ok(()))
+            .expect("undo must restore refs AND pre-op stash");
+        assert_eq!(outcome.head_after.as_deref(), Some(base_oid.as_str()));
+        assert_eq!(rev(p, "refs/heads/main"), base_oid);
+        assert_eq!(
+            std::fs::read_to_string(p.join("tracked.txt")).unwrap(),
+            "pre-op-unstaged\n",
+            "unstaged pre-op worktree edit must be restored"
+        );
+        assert_eq!(
+            std::fs::read_to_string(p.join("staged.txt")).unwrap(),
+            "pre-op-staged\n",
+            "staged pre-op edit must be restored"
+        );
+        let cached = git_text(p, &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(
+            cached.trim(),
+            "staged.txt",
+            "staged index state must be preserved by --index"
+        );
+
+        // Now verify fail-closed conflict handling without dropping the stash:
+        // record a snapshot with a newly staged file `new_staged.txt`, reset,
+        // then create an untracked `new_staged.txt` that collides on stash apply.
+        git_in(p, &["reset", "--hard", "HEAD"]);
+        std::fs::write(p.join("new_staged.txt"), "from-stash\n").unwrap();
+        git_in(p, &["add", "--", "new_staged.txt"]);
+        let snap2 = GitWriter::record_op_snapshot_with_limits(
+            repo_str,
+            "git reset --hard",
+            None,
+            None,
+            1_700_000_020_000,
+            MAX_OPS,
+            OP_EXPIRY_SECS,
+        )
+        .expect("record snapshot 2");
+        let stash2_oid = snap2.stash_oid.clone().expect("stash2");
+        git_in(p, &["reset", "--hard", "HEAD"]);
+        std::fs::write(p.join("new_staged.txt"), "untracked-collision\n").unwrap();
+
+        let mut plan2 = GitWriter::prepare_op_undo(repo_str, snap2.seq).expect("prepare undo 2");
+        plan2.confirm_dirty = true;
+        let err = GitWriter::undo_op_snapshot_with_gate(repo_str, &plan2, &mut |_| Ok(()))
+            .expect_err("colliding untracked file must fail closed on stash apply");
+        assert!(
+            err.message().contains(&stash2_oid),
+            "failure must name preserved stash oid: {}",
+            err.message()
+        );
+        // Stash commit remains pinned in op ref and untracked collision was not clobbered.
+        git_in(p, &["cat-file", "-e", &format!("{stash2_oid}^{{commit}}")]);
+        assert_eq!(
+            std::fs::read_to_string(p.join("new_staged.txt")).unwrap(),
+            "untracked-collision\n"
+        );
+        // Original stash_oid from snap 1 also stays reachable.
+        git_in(p, &["cat-file", "-e", &format!("{stash_oid}^{{commit}}")]);
+    }
+
+    #[test]
+    fn undo_op_snapshot_deletes_post_snapshot_created_branches_and_tags_preserving_gitpulse_and_remotes(
+    ) {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+
+        std::fs::write(p.join("base.txt"), "base\n").unwrap();
+        git_in(p, &["add", "--", "base.txt"]);
+        git_in(p, &["commit", "-q", "-m", "base"]);
+        let main_before = rev(p, "refs/heads/main");
+        git_in(p, &["tag", "v0.1.0", "refs/heads/main"]);
+
+        let repo_canon = p.canonicalize().unwrap();
+        let repo_str = repo_canon.to_str().unwrap();
+
+        let snap = GitWriter::record_op_snapshot(
+            repo_str,
+            "git checkout -b post-snap-branch",
+            None,
+            None,
+            &OpAsk::default(),
+        )
+        .expect("record snapshot");
+
+        // Create branch + tag + protected/external refs AFTER the snapshot.
+        git_in(p, &["checkout", "-q", "-b", "post-snap-branch"]);
+        std::fs::write(p.join("post.txt"), "post\n").unwrap();
+        git_in(p, &["add", "--", "post.txt"]);
+        git_in(p, &["commit", "-q", "-m", "post-snap"]);
+        let post_oid = rev(p, "refs/heads/post-snap-branch");
+        git_in(p, &["tag", "v0.2.0", &post_oid]);
+        git_in(
+            p,
+            &["update-ref", "refs/remotes/origin/keep-me", &main_before],
+        );
+        git_in(p, &["update-ref", "refs/gitpulse/green/main", &main_before]);
+
+        let plan = GitWriter::prepare_op_undo(repo_str, snap.seq).expect("prepare undo");
+        let outcome = GitWriter::undo_op_snapshot_with_gate(repo_str, &plan, &mut |_| Ok(()))
+            .expect("undo must delete post-snapshot branches/tags");
+        assert_eq!(outcome.head_after.as_deref(), Some(main_before.as_str()));
+        assert_eq!(rev(p, "refs/heads/main"), main_before);
+        assert_eq!(rev(p, "refs/tags/v0.1.0"), main_before);
+
+        // Post-snapshot created branch & tag must be deleted.
+        assert!(
+            git_text(p, &["rev-parse", "--verify", "refs/heads/post-snap-branch"]).is_err(),
+            "post-snapshot branch must be deleted on undo"
+        );
+        assert!(
+            git_text(p, &["rev-parse", "--verify", "refs/tags/v0.2.0"]).is_err(),
+            "post-snapshot tag must be deleted on undo"
+        );
+        // Protected / external namespaces must remain untouched.
+        assert_eq!(rev(p, "refs/remotes/origin/keep-me"), main_before);
+        assert_eq!(rev(p, "refs/gitpulse/green/main"), main_before);
+        // HEAD symbolic ref restored to main.
+        let head_sym = git_text(p, &["symbolic-ref", "-q", "HEAD"]).unwrap();
+        assert_eq!(head_sym.trim(), "refs/heads/main");
+    }
+
+    #[test]
+    fn cross_platform_serve_op_record_fields_records_and_enforces_deadline() {
+        let dir = repo_on("main");
+        let p = dir.path();
+        git_in(p, &["config", "user.name", "Ada"]);
+        git_in(p, &["config", "user.email", "ada@gitpulse.dev"]);
+        git_in(p, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(p);
+        std::fs::write(p.join("f.txt"), "1\n").unwrap();
+        git_in(p, &["add", "--", "f.txt"]);
+        git_in(p, &["commit", "-q", "-m", "one"]);
+        let repo_str = p.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let ok = GitWriter::serve_op_record_fields(
+            "xplat-1",
+            &repo_str,
+            "git rebase main",
+            None,
+            None,
+            Instant::now(),
+            Duration::from_secs(5),
+        )
+        .expect("serve_op_record_fields ok");
+        assert_eq!(ok["snapshotted"], true, "{ok}");
+        assert_eq!(ok["seq"], 1);
+
+        let expired_send = Instant::now() - Duration::from_secs(5);
+        let late = GitWriter::serve_op_record_fields(
+            "xplat-2",
+            &repo_str,
+            "git reset --hard",
+            None,
+            None,
+            expired_send,
+            Duration::from_secs(1),
+        )
+        .expect("serve_op_record_fields deadline answer");
+        assert_eq!(late["snapshotted"], false, "{late}");
+        assert!(late["error"].as_str().unwrap_or("").contains("deadline"));
     }
 
     #[test]

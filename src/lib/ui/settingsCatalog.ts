@@ -60,6 +60,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   // and Windows and Linux have no Dock to hide.
   { id: "hide-dock", section: "layout", label: "Hide Dock icon while closed",
     keywords: "dock accessory menu bar hide closed window", requires: "dockHiding" },
+  {
+    id: "keybindings-editor",
+    section: "keybindings",
+    label: "Keybindings editor & presets",
+    keywords: "keybindings shortcuts keymap vim triage leader rebind chord conflict preset",
+  },
+  {
+    id: "config-portability",
+    section: "keybindings",
+    label: "Export / import Waylode config JSON",
+    keywords: "dotfiles export import config json backup keybindings editor notifications recipes",
+  },
   { id: "status-icon-counts", section: "layout", label: "Show counts beside the icon",
     keywords: "tray title counts conflicts changed menu bar" },
   { id: "launch-at-login", section: "layout", label: "Open at login",
@@ -83,6 +95,9 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
   { id: "agent-shell-reads", section: "agents", label: "Allow agents to read repository shell outputs", keywords: "terminal shell output read inspect mcp agent logs errors stdout scrollback user shells opt in" },
   { id: "agent-setting-sources", section: "agents", label: "Claude Code settings files", keywords: "claude settings sources setting-sources project local user settings.json settings.local.json hooks allow list permissions repository trust power advanced" },
   { id: "agent-models", section: "agents", label: "Agent models", keywords: "model models claude antigravity agy codex grok opus sonnet haiku fable opusplan gemini effort reasoning thinking fallback advisor routing --model --effort --fallback-model advisorModel" },
+  { id: "custom-launchers", section: "agents", label: "Custom CLI launchers", keywords: "custom cli launchers tools.json byo acp opencode gemini goose cursor agent harness" },
+  { id: "workspace-importer", section: "agents", label: "Import from Cursor, VS Code, or GitKraken", keywords: "import workspace cursor vscode code-workspace gitkraken mcp claude codex migrate" },
+  { id: "diagnostics-bundle", section: "agents", label: "Redacted diagnostics support bundle", keywords: "diagnostics bundle support export dc-redact redacted logs troubleshooting" },
   { id: "hygiene-defaults", section: "hygiene", label: "Hygiene defaults", keywords: "repository hygiene default retention days inherit override per repository shared cache review weekly all repositories scope storage preview" },
   { id: "global-cleaner", section: "hygiene", label: "Global build cleaner", keywords: "repository hygiene storage disk cache clean cleanup schedule scheduled retention exclusions roots cargo go build artifacts reclaim worktree worktrees stale prune clone clones budget target idle disk space per-project vetoes" },
   {

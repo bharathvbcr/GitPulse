@@ -45,6 +45,52 @@ pub const MAX_PTY_CHUNK_BYTES: usize = MAX_PTY_FRAME_BYTES;
 
 /// Maximum time-box for a Desktop-granted `pty.input` consent token (15 min).
 pub const MAX_PTY_CONSENT_TTL_SECS: i64 = 15 * 60;
+pub(super) const MAX_USED_NONCES: usize = 4096;
+const MAX_PTY_CONSENTS: usize = 1024;
+const MAX_PTY_AUDIT_ENTRIES: usize = 1024;
+
+/// Bounded FIFO replay cache preventing unbounded memory growth across long-lived gates.
+#[derive(Debug)]
+pub(super) struct BoundedNonceSet {
+    order: VecDeque<String>,
+    seen: HashSet<String>,
+    max_entries: usize,
+}
+
+impl BoundedNonceSet {
+    pub(super) fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            seen: HashSet::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub(super) fn insert(&mut self, nonce: String) -> bool {
+        if self.seen.contains(&nonce) {
+            return false;
+        }
+        while self.seen.len() >= self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                self.seen.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(nonce.clone());
+        self.seen.insert(nonce)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, nonce: &str) -> bool {
+        self.seen.contains(nonce)
+    }
+}
 
 /// Lossy drop-oldest buffer for read-only mobile PTY streaming (`<= 16 KiB` per chunk).
 ///
@@ -250,8 +296,8 @@ pub struct PtyInputGate {
     pty_input_entitled: bool,
     enterprise_policy: RemoteApprovalPolicy,
     consents: Mutex<HashMap<String, PtyInputConsentToken>>,
-    used_nonces: Mutex<HashSet<String>>,
-    audit_log: Mutex<Vec<PtyAuditEntry>>,
+    used_nonces: Mutex<BoundedNonceSet>,
+    audit_log: Mutex<VecDeque<PtyAuditEntry>>,
 }
 
 impl PtyInputGate {
@@ -265,8 +311,8 @@ impl PtyInputGate {
             pty_input_entitled,
             enterprise_policy,
             consents: Mutex::new(HashMap::new()),
-            used_nonces: Mutex::new(HashSet::new()),
-            audit_log: Mutex::new(Vec::new()),
+            used_nonces: Mutex::new(BoundedNonceSet::with_capacity(MAX_USED_NONCES)),
+            audit_log: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -303,10 +349,22 @@ impl PtyInputGate {
             granted_at: now_secs,
             expires_at: now_secs + clamped_ttl,
         };
-        self.consents
+        let mut consents = self
+            .consents
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(token_id, token.clone());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        consents.retain(|_, existing| now_secs < existing.expires_at);
+        while consents.len() >= MAX_PTY_CONSENTS {
+            let Some(oldest_key) = consents
+                .iter()
+                .min_by_key(|(k, v)| (v.granted_at, v.expires_at, (*k).clone()))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            consents.remove(&oldest_key);
+        }
+        consents.insert(token_id, token.clone());
         Ok(token)
     }
 
@@ -334,20 +392,24 @@ impl PtyInputGate {
             Ok(bytes) => (true, bytes.len(), None),
             Err(denial) => (false, 0, Some(denial.to_string())),
         };
-        self.audit_log
+        let mut log = self
+            .audit_log
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(PtyAuditEntry {
-                timestamp_secs: now_secs,
-                host_id: self.host_id.clone(),
-                session_id: req.session_id.clone(),
-                device_id: req.step_up.device_id.clone(),
-                consent_token_id: req.consent_token_id.clone(),
-                payload_sha256: req.step_up.input_sha256.clone(),
-                payload_bytes,
-                allowed,
-                denial_reason,
-            });
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while log.len() >= MAX_PTY_AUDIT_ENTRIES {
+            log.pop_front();
+        }
+        log.push_back(PtyAuditEntry {
+            timestamp_secs: now_secs,
+            host_id: self.host_id.clone(),
+            session_id: req.session_id.clone(),
+            device_id: req.step_up.device_id.clone(),
+            consent_token_id: req.consent_token_id.clone(),
+            payload_sha256: req.step_up.input_sha256.clone(),
+            payload_bytes,
+            allowed,
+            denial_reason,
+        });
         result
     }
 
@@ -437,7 +499,9 @@ impl PtyInputGate {
         self.audit_log
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .iter()
+            .cloned()
+            .collect()
     }
 }
 

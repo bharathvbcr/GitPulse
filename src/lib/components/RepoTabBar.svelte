@@ -89,10 +89,9 @@
   import WorkspaceActions from "./WorkspaceActions.svelte";
   import ScrollCue from "./ScrollCue.svelte";
   import RepoLogo from "./RepoLogo.svelte";
-  import RepoLogoChoices from "./RepoLogoChoices.svelte";
   import RepoGroupPicker from "./RepoGroupPicker.svelte";
   import LazyMount from "./LazyMount.svelte";
-  import { loadRepoLogoBrowser } from "./lazyLoaders";
+  import { loadRepoLogoBrowser, loadRepoLogoChoices } from "./lazyLoaders";
   import { taskChrome } from "../workbench/taskTabs";
 
   let {
@@ -2176,15 +2175,19 @@
           : null,
         (color) => repoStore.setTabColor(tab.id, color),
       )}
-      <RepoLogoChoices
-        {tab}
-        color={tabColorInfo(tab).color}
-        onbrowse={() => {
-          // The menu item that opened the browser is gone by the time it
-          // closes, so focus is handed back to the tab behind the menu.
-          logoBrowseReturn = currentOpener();
-          logoBrowseId = tab.id;
-          closeMenu();
+      <LazyMount
+        load={loadRepoLogoChoices}
+        name="Logo choices"
+        props={{
+          tab,
+          color: tabColorInfo(tab).color,
+          onbrowse: () => {
+            // The menu item that opened the browser is gone by the time it
+            // closes, so focus is handed back to the tab behind the menu.
+            logoBrowseReturn = currentOpener();
+            logoBrowseId = tab.id;
+            closeMenu();
+          },
         }}
       />
       <span class="gp-menu-sep" aria-hidden="true"></span>

@@ -437,6 +437,19 @@ pub(crate) mod hermetic {
         // (`default_session_tmp_roots`) adds it as a root to clean, so an
         // inherited value would point a test at the developer's real tmp dir.
         "CLAUDE_CODE_TMPDIR",
+        // The developer's desktop session: the Linux alert fallback reads them
+        // to decide whether it can show a notification, so an inherited value
+        // would put a test's alert on the developer's screen.
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "DBUS_SESSION_BUS_ADDRESS",
+        // A per-user state location (the SSH runner keeps its shared connection
+        // socket under it); without it the runner falls back to the rewritten HOME.
+        "XDG_RUNTIME_DIR",
+        // The developer's own editor choice, which the desktop editor resolver
+        // prefers: a test would otherwise resolve to whatever their shell names.
+        "VISUAL",
+        "EDITOR",
     ];
 
     /// Name prefixes whose inherited values are removed: every variable a

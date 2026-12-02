@@ -277,3 +277,121 @@ pub(super) fn policy_verdict_for(repo_path: &str, command: &str) -> crate::harne
         ),
     }
 }
+
+/// Evaluates policy, active capability grants, and sandbox eligibility for a
+/// command without executing it.
+#[tauri::command(async)]
+pub async fn cmd_policy_dry_run(
+    repo_path: String,
+    command: String,
+    working_dir: Option<String>,
+) -> Result<crate::harness::policy::PolicyDryRunResult, IpcError> {
+    off_thread(move || {
+        Ok(crate::harness::policy::evaluate_policy_dry_run(
+            &repo_path,
+            &command,
+            working_dir.as_deref(),
+        ))
+    })
+    .await
+}
+
+/// Creates a scoped capability grant (`TTL + path-glob + argv-prefix`) in
+/// `<repo>/.waylode/capability-grants.json`.
+#[tauri::command(async)]
+pub async fn cmd_create_capability_grant(
+    repo_path: String,
+    ttl_secs: u64,
+    path_globs: Vec<String>,
+    argv_prefixes: Vec<String>,
+    reason: String,
+    granted_by: Option<String>,
+) -> Result<crate::grants::CapabilityGrant, IpcError> {
+    off_thread(move || {
+        let canon = validate_repo(&repo_path)?;
+        let req = crate::grants::CreateGrantRequest {
+            ttl_secs,
+            path_globs,
+            argv_prefixes,
+            reason,
+            granted_by,
+        };
+        crate::grants::create_grant(&canon.to_string_lossy(), req).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Revokes a scoped capability grant by `grant_id`.
+#[tauri::command(async)]
+pub async fn cmd_revoke_capability_grant(
+    repo_path: String,
+    grant_id: String,
+) -> Result<bool, IpcError> {
+    off_thread(move || {
+        let canon = validate_repo(&repo_path)?;
+        crate::grants::revoke_grant(&canon.to_string_lossy(), &grant_id).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Lists all active (non-expired) scoped capability grants for `repo_path`.
+#[tauri::command(async)]
+pub async fn cmd_list_capability_grants(
+    repo_path: String,
+) -> Result<Vec<crate::grants::CapabilityGrant>, IpcError> {
+    off_thread(move || {
+        let canon =
+            crate::engine::git_cli::validate_repo_path(&repo_path).map_err(CommandError::from)?;
+        crate::grants::list_active_grants(&canon.to_string_lossy()).map_err(CommandError::from)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod policy_command_tests {
+    use crate::procguard::LockedSpawn;
+
+    #[test]
+    fn dry_run_and_capability_grant_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        let repo = dir.path().to_str().unwrap();
+
+        let created = crate::grants::create_grant(
+            repo,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 300,
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: vec!["cargo check".into()],
+                reason: "verify build".into(),
+                granted_by: Some("ui-operator".into()),
+            },
+        )
+        .unwrap();
+
+        let listed = crate::grants::list_active_grants(repo).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, created.id);
+
+        // Outside `src/**` working_dir, the path-scoped grant does not match.
+        let dry_root = crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", None);
+        assert!(dry_root.active_grant.is_none());
+
+        // Inside `src`, both `src/**` and `cargo check` match.
+        let dry_src =
+            crate::harness::policy::evaluate_policy_dry_run(repo, "cargo check", Some("src"));
+        assert_eq!(
+            dry_src.active_grant.as_ref().map(|g| g.grant_id.as_str()),
+            Some(created.id.as_str())
+        );
+
+        assert!(crate::grants::revoke_grant(repo, &created.id).unwrap());
+        assert!(crate::grants::list_active_grants(repo).unwrap().is_empty());
+    }
+}

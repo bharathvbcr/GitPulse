@@ -2502,7 +2502,11 @@ fn a_sender_blocked_in_wait_wakes_with_a_notice_when_its_message_expires_unread(
             handle_tool_call(
                 "waylode_agent_wait",
                 &json!({ "repo_path": repo, "for_peer": sender, "thread_key": "waking-thread",
-                         "timeout_ms": crate::test_support::coverage_relaxed(Duration::from_secs(10)).as_millis() as u64 }),
+                         // The server clamps a wait to MAX_WAIT_TIMEOUT_MS, and the schema refuses
+                         // anything over 60 s, which an instrumented run's eightfold stretch of 10 s is.
+                         "timeout_ms": crate::test_support::coverage_relaxed(Duration::from_secs(10))
+                             .min(Duration::from_millis(MAX_WAIT_TIMEOUT_MS))
+                             .as_millis() as u64 }),
             )
         })
     };

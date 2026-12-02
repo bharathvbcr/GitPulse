@@ -86,8 +86,9 @@ const CHAR_BACKSLASH = 92;
 const CHAR_DOT = 46;
 
 /**
- * Characters that end a bare token. Whitespace and control characters are
- * handled by code point so the set stays small and the test stays a
+ * Characters that end a bare token. Whitespace, control characters, Unicode
+ * box-drawing glyphs (`U+2500..U+257F`), and common agent TUI bullets/prompts
+ * are handled by code point so the set stays small and the test stays a
  * comparison rather than a lookup.
  *
  * The brackets and quotes are here because output quotes and parenthesises
@@ -99,13 +100,34 @@ const TOKEN_DELIMITERS = new Set([
   '"', "'", "`", "<", ">", "|", "(", ")", "[", "]", "{", "}", ",", ";", "*", "?", "=", "&",
 ]);
 
+/** Common TUI chrome bullets/prompts (e.g. Claude Code) that often abut paths. */
+const TUI_DELIMITER_CODES = new Set([
+  0x23bf, // ⎿
+  0x23fa, // ⏺
+  0x2022, // •
+  0x276f, // ❯
+  0x203a, // ›
+  0x2026, // …
+]);
+
+/** True for Unicode Box Drawing characters (`U+2500..U+257F`: `│`, `╭`, `─`, …). */
+function isBoxDrawing(code: number): boolean {
+  return code >= 0x2500 && code <= 0x257f;
+}
+
 /** True for space, tab, and every C0/C1 control code. */
 function isBlankOrControl(code: number): boolean {
   return code <= 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
 }
 
 function isTokenChar(ch: string): boolean {
-  return !isBlankOrControl(ch.charCodeAt(0)) && !TOKEN_DELIMITERS.has(ch);
+  const code = ch.charCodeAt(0);
+  return (
+    !isBlankOrControl(code) &&
+    !isBoxDrawing(code) &&
+    !TUI_DELIMITER_CODES.has(code) &&
+    !TOKEN_DELIMITERS.has(ch)
+  );
 }
 
 /**
@@ -118,8 +140,9 @@ function isTokenChar(ch: string): boolean {
  *
  * What remains are characters that cannot appear unescaped in a URL and do
  * appear around one: the quote forms output wraps links in, the angle
- * brackets of `<https://…>`, the pipe of a shell, and the backslash of a
- * Windows path. The unbalanced tail is the trim's job, not the scan's.
+ * brackets of `<https://…>`, the pipe of a shell, box-drawing borders, and
+ * the backslash of a Windows path. The unbalanced tail is the trim's job, not
+ * the scan's.
  */
 const URL_TERMINATORS = new Set(['"', "'", "`", "<", ">", "|", "\\"]);
 
@@ -132,7 +155,8 @@ const URL_TERMINATORS = new Set(['"', "'", "`", "<", ">", "|", "\\"]);
  * what truncated `https://x/a?b=1` to `https://x/a` before these were split.
  */
 function isUrlChar(ch: string): boolean {
-  return !isBlankOrControl(ch.charCodeAt(0)) && !URL_TERMINATORS.has(ch);
+  const code = ch.charCodeAt(0);
+  return !isBlankOrControl(code) && !isBoxDrawing(code) && !URL_TERMINATORS.has(ch);
 }
 
 /** `a`-`z`, `A`-`Z`, `0`-`9`, `+`, `-`, `.` — RFC 3986 scheme characters. */
@@ -220,17 +244,75 @@ export function isOpenableUrl(url: string): boolean {
   return OPENABLE_URL_SCHEMES.has(parsed.protocol.slice(0, -1));
 }
 
+function parsePositiveLineCol(digits: string): number | null {
+  if (digits.length === 0 || digits.length > 9) return null;
+  for (let i = 0; i < digits.length; i++) {
+    if (!isDigit(digits.charCodeAt(i))) return null;
+  }
+  const value = Number(digits);
+  return value >= 1 ? value : null;
+}
+
 /**
- * Splits a `path:line:column` reference. Returns null when the token is not
- * plausibly a path at all, so callers never have to re-validate.
+ * Parses a GitHub/Claude hash line anchor after `#`:
+ * `L42`, `L42-L50`, `L42-50`, `L42C5`, `L42:5`, `L42C5-L50C10`.
+ * Strictly linear and bounded — zero regex backtracking.
+ */
+function parseHashAnchor(frag: string): { line: number; column: number | null } | null {
+  if (frag.length < 2 || frag.length > 32) return null;
+  if (frag[0] !== "L" && frag[0] !== "l") return null;
+  let pos = 1;
+  while (pos < frag.length && isDigit(frag.charCodeAt(pos))) pos += 1;
+  const line = parsePositiveLineCol(frag.slice(1, pos));
+  if (line === null) return null;
+  if (pos === frag.length) return { line, column: null };
+
+  const consumeRangeEnd = (start: number): boolean => {
+    if (start >= frag.length || frag[start] !== "-") return false;
+    let idx = start + 1;
+    if (idx < frag.length && (frag[idx] === "L" || frag[idx] === "l")) idx += 1;
+    const endLineStart = idx;
+    while (idx < frag.length && isDigit(frag.charCodeAt(idx))) idx += 1;
+    if (parsePositiveLineCol(frag.slice(endLineStart, idx)) === null) return false;
+    if (idx === frag.length) return true;
+    if (frag[idx] === "C" || frag[idx] === "c" || frag[idx] === ":") {
+      const endColStart = idx + 1;
+      let colIdx = endColStart;
+      while (colIdx < frag.length && isDigit(frag.charCodeAt(colIdx))) colIdx += 1;
+      return colIdx === frag.length && parsePositiveLineCol(frag.slice(endColStart, colIdx)) !== null;
+    }
+    return false;
+  };
+
+  const sep = frag[pos];
+  if (sep === "C" || sep === "c" || sep === ":") {
+    const colStart = pos + 1;
+    let colEnd = colStart;
+    while (colEnd < frag.length && isDigit(frag.charCodeAt(colEnd))) colEnd += 1;
+    const column = parsePositiveLineCol(frag.slice(colStart, colEnd));
+    if (column === null) return null;
+    if (colEnd === frag.length) return { line, column };
+    return consumeRangeEnd(colEnd) ? { line, column } : null;
+  }
+  if (sep === "-") {
+    return consumeRangeEnd(pos) ? { line, column: null } : null;
+  }
+  return null;
+}
+
+/**
+ * Splits a `path:line:column`, `path#L<line>(-L<end>|C<col>|:<col>)`, or
+ * `path(line[,col])` reference. Returns null when the token is not plausibly
+ * a path at all, so callers never have to re-validate.
  *
- * A token qualifies when it contains a separator (`src/a.ts`, `.\a.rs`) or
- * when a `:line` suffix makes the intent explicit (`main.rs:42`). A bare word
- * is left alone: linkifying every word in `cargo build` would be noise, and
- * noise in a security-relevant affordance trains people to click past it.
+ * A token qualifies when it contains a separator (`src/a.ts`, `.\a.rs`, `~/a`)
+ * or when a line suffix makes the intent explicit (`main.rs:42`, `main.rs#L42`).
+ * A bare word is left alone: linkifying every word in `cargo build` would be
+ * noise, and noise in a security-relevant affordance trains people to click
+ * past it.
  */
 export function parseFileTarget(token: string): FileTarget | null {
-  if (!token || token.length > MAX_PATH_LENGTH + 24) return null;
+  if (!token || token.length > MAX_PATH_LENGTH + 32) return null;
   // A URL is not a path, even though `https://x/y.ts` looks like one once the
   // scheme is ignored. URLs are claimed by the URL pass before this runs; this
   // is the guard for the case where they are not.
@@ -241,28 +323,60 @@ export function parseFileTarget(token: string): FileTarget | null {
   let line: number | null = null;
   let column: number | null = null;
 
-  // Two trailing `:N` groups at most, taken from the right. Bounded digit
+  // 1. GitHub/Claude hash anchor (`path#L42`, `path#L42-L50`, `path#L42C5`, `path#L42:5`).
+  const hashIdx = path.lastIndexOf("#");
+  if (hashIdx > 0 && hashIdx < path.length - 1) {
+    const anchor = parseHashAnchor(path.slice(hashIdx + 1));
+    if (anchor) {
+      line = anchor.line;
+      column = anchor.column;
+      path = path.slice(0, hashIdx);
+    }
+  }
+
+  // 2. Compiler/TS parenthesized location (`path(12)` or `path(12,5)`).
+  if (line === null && path.endsWith(")")) {
+    const openParen = path.lastIndexOf("(");
+    if (openParen > 0) {
+      const inner = path.slice(openParen + 1, path.length - 1);
+      if (inner.length >= 1 && inner.length <= 20) {
+        const comma = inner.indexOf(",");
+        if (comma === -1) {
+          const parsedLine = parsePositiveLineCol(inner);
+          if (parsedLine !== null) {
+            line = parsedLine;
+            path = path.slice(0, openParen);
+          }
+        } else {
+          const parsedLine = parsePositiveLineCol(inner.slice(0, comma));
+          const parsedCol = parsePositiveLineCol(inner.slice(comma + 1));
+          if (parsedLine !== null && parsedCol !== null) {
+            line = parsedLine;
+            column = parsedCol;
+            path = path.slice(0, openParen);
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Two trailing `:N` groups at most, taken from the right. Bounded digit
   // runs keep an absurd `a.ts:99999999999999` from becoming a line number
   // instead of failing to be one.
-  for (let pass = 0; pass < 2; pass++) {
-    const colon = path.lastIndexOf(":");
-    if (colon <= 0 || colon === path.length - 1) break;
-    const digits = path.slice(colon + 1);
-    if (digits.length > 9) break;
-    let allDigits = true;
-    for (let i = 0; i < digits.length; i++) {
-      if (!isDigit(digits.charCodeAt(i))) { allDigits = false; break; }
+  if (line === null) {
+    for (let pass = 0; pass < 2; pass++) {
+      const colon = path.lastIndexOf(":");
+      if (colon <= 0 || colon === path.length - 1) break;
+      const value = parsePositiveLineCol(path.slice(colon + 1));
+      if (value === null) break;
+      // Groups are consumed right to left, so the first one found is the
+      // rightmost. In `a.ts:12:5` that is the column: the second pass demotes
+      // the value already held into `column` and keeps the newer, leftward one
+      // as the line. One group alone is always a line.
+      if (line === null) line = value;
+      else { column = line; line = value; }
+      path = path.slice(0, colon);
     }
-    if (!allDigits) break;
-    const value = Number(digits);
-    if (value < 1) break;
-    // Groups are consumed right to left, so the first one found is the
-    // rightmost. In `a.ts:12:5` that is the column: the second pass demotes
-    // the value already held into `column` and keeps the newer, leftward one
-    // as the line. One group alone is always a line.
-    if (line === null) line = value;
-    else { column = line; line = value; }
-    path = path.slice(0, colon);
   }
 
   if (!path || path.length > MAX_PATH_LENGTH) return null;
@@ -342,8 +456,63 @@ function isAbsolute(path: string): boolean {
     (path[2] === "/" || path[2] === "\\");
 }
 
+function isHomePath(path: string): boolean {
+  return path.startsWith("~/") || path.startsWith("~\\");
+}
+
 function driveOf(path: string): string | null {
   return isAbsolute(path) && path[1] === ":" ? path[0].toLowerCase() : null;
+}
+
+interface NormalizedAbsPath {
+  drive: string | null;
+  segments: string[];
+  canonical: string;
+}
+
+function normalizeAbsPath(raw: string): NormalizedAbsPath | null {
+  if (!isAbsolute(raw)) return null;
+  const drive = driveOf(raw);
+  const body = drive !== null ? raw.slice(2) : raw;
+  const segments = normalizeSegments(body);
+  if (!segments) return null;
+  const prefix = drive !== null ? `${raw[0].toUpperCase()}:/` : "/";
+  const canonical = segments.length > 0 ? `${prefix}${segments.join("/")}` : prefix;
+  return { drive, segments, canonical };
+}
+
+function joinAbsAndRelative(baseAbs: string, relPath: string): NormalizedAbsPath | null {
+  const base = normalizeAbsPath(baseAbs);
+  if (!base) return null;
+  const combinedBody =
+    base.segments.length > 0 ? `${base.segments.join("/")}/${relPath}` : relPath;
+  const segments = normalizeSegments(combinedBody);
+  if (!segments) return null;
+  const prefix = base.drive !== null ? `${baseAbs[0].toUpperCase()}:/` : "/";
+  const canonical = segments.length > 0 ? `${prefix}${segments.join("/")}` : prefix;
+  return { drive: base.drive, segments, canonical };
+}
+
+/**
+ * Refuses sensitive OS system prefixes and bare filesystem/drive roots even
+ * when `allowExternalPaths` is enabled. Segment-matched and case-insensitive
+ * so `/etcetera/foo` and `/Users/dev/repo` stay allowed while `/etc`,
+ * `/private/etc`, `/proc`, `/sys`, `/dev`, `/`, `C:/`, and `C:\Windows\System32`
+ * are always blocked.
+ */
+export function isBlockedSystemPath(rawPath: string): boolean {
+  if (!isAbsolute(rawPath)) return false;
+  const abs = normalizeAbsPath(rawPath);
+  if (!abs || abs.segments.length === 0) return true;
+  if (abs.drive !== null) {
+    const s0 = abs.segments[0].toLowerCase();
+    const s1 = abs.segments[1]?.toLowerCase();
+    return s0 === "windows" && s1 === "system32";
+  }
+  const s0 = abs.segments[0].toLowerCase();
+  if (s0 === "etc" || s0 === "proc" || s0 === "sys" || s0 === "dev") return true;
+  const s1 = abs.segments[1]?.toLowerCase();
+  return s0 === "private" && s1 === "etc";
 }
 
 /**
@@ -353,7 +522,8 @@ function driveOf(path: string): string | null {
  * segment lists* rather than on strings. A string prefix test says
  * `/repo-evil/x` is inside `/repo`, and says `/repo/../etc/passwd` is too;
  * comparing resolved segments says neither is. An absolute path on a
- * different Windows drive is refused for the same reason.
+ * different Windows drive, or a `~/...` home path, is refused for the same
+ * reason.
  */
 export function resolveRepoFile(
   repoPath: string,
@@ -361,6 +531,7 @@ export function resolveRepoFile(
   cwdSubdir?: string | null,
 ): ResolvedFile | null {
   if (!repoPath) return null;
+  if (isHomePath(target.path)) return null;
   const rootSegments = normalizeSegments(repoPath);
   if (!rootSegments) return null;
 
@@ -377,7 +548,7 @@ export function resolveRepoFile(
     }
     segments = segments.slice(rootSegments.length);
   } else if (cwdSubdir) {
-    if (isAbsolute(cwdSubdir)) return null;
+    if (isAbsolute(cwdSubdir) || isHomePath(cwdSubdir)) return null;
     const subSegments = normalizeSegments(cwdSubdir);
     if (!subSegments) return null;
     const combined =
@@ -600,6 +771,17 @@ export function linksForRow(buffer: LinkBuffer, row: number): PositionedLink[] {
   return positionLinks(line, detectTerminalLinks(line.text));
 }
 
+export interface ResolveLinkOptions {
+  /** Allow resolving exact repo roots, other open repos, `~/` home paths, and non-system external filesystem paths. */
+  allowExternalPaths?: boolean;
+  /** Other open repository paths in Waylode (from `repoStore.openTabs`) for instant cross-repo matching. */
+  openRepoPaths?: readonly string[];
+  /** Actual shell CWD from OSC 7 even when outside `repoPath`. */
+  cwdPath?: string | null;
+  /** Case-insensitive path prefix matching (macOS/Windows). */
+  caseInsensitive?: boolean;
+}
+
 export type LinkAction =
   | { kind: "url"; url: string }
   | {
@@ -608,6 +790,20 @@ export type LinkAction =
       line: number | null;
       column: number | null;
       fallbackPath?: string;
+      /** Matched repository root when resolved into another open repo (omitted for session's own repoPath). */
+      repoPath?: string;
+    }
+  | {
+      /** Repo root, directory, home path, or external filesystem path resolved via `cmd_resolve_path_target` on click. */
+      kind: "external";
+      /** Cleaned path (POSIX, ~/, Windows drive, or joined relative-from-cwd) without :line:col. */
+      rawPath: string;
+      line: number | null;
+      column: number | null;
+      /** Matched open repo root (or current repoPath) when path is that root or inside it. */
+      repoPath?: string;
+      /** Repo-relative path inside `repoPath` (`""` when path IS the repo root itself). */
+      repoRelativePath?: string;
     }
   | { kind: "refused"; reason: string };
 
@@ -621,6 +817,123 @@ function isExplicitCwdRelativePath(rawPath: string): boolean {
 }
 
 /**
+ * Strips `a/` or `b/` git-diff header prefixes to provide a `fallbackPath`
+ * when no other fallback is set, so clicking `a/src/lib/app.ts` or
+ * `b/src/lib/app.ts` in `git diff` output opens `src/lib/app.ts`.
+ */
+function gitDiffFallbackPath(rawTargetPath: string, resolvedPath: string): string | undefined {
+  const normalizedRaw = rawTargetPath.replace(/\\/g, "/");
+  if (!normalizedRaw.startsWith("a/") && !normalizedRaw.startsWith("b/")) return undefined;
+  if (!resolvedPath.startsWith("a/") && !resolvedPath.startsWith("b/")) return undefined;
+  const stripped = resolvedPath.slice(2);
+  return stripped.length > 0 && stripped !== resolvedPath ? stripped : undefined;
+}
+
+interface RepoRootMatch {
+  exact: boolean;
+  relSegments: string[];
+  rootDepth: number;
+}
+
+function matchRepoRoot(
+  abs: NormalizedAbsPath,
+  candidateRoot: string,
+  caseInsensitive: boolean,
+): RepoRootMatch | null {
+  if (!candidateRoot) return null;
+  const root = normalizeAbsPath(candidateRoot);
+  if (!root || root.segments.length === 0) return null;
+  if (abs.drive !== root.drive) return null;
+  if (abs.segments.length < root.segments.length) return null;
+  for (let i = 0; i < root.segments.length; i++) {
+    const a = caseInsensitive ? abs.segments[i].toLowerCase() : abs.segments[i];
+    const b = caseInsensitive ? root.segments[i].toLowerCase() : root.segments[i];
+    if (a !== b) return null;
+  }
+  return {
+    exact: abs.segments.length === root.segments.length,
+    relSegments: abs.segments.slice(root.segments.length),
+    rootDepth: root.segments.length,
+  };
+}
+
+function resolveAbsAgainstRepos(
+  abs: NormalizedAbsPath,
+  target: FileTarget,
+  repoPath: string,
+  openRepoPaths: readonly string[] | undefined,
+  caseInsensitive: boolean,
+  cwdNormForFallback?: NormalizedAbsPath | null,
+): LinkAction {
+  type BestMatch = RepoRootMatch & { matchedRoot: string; isCurrentRepo: boolean };
+  let best: BestMatch | null = null;
+
+  if (repoPath) {
+    const currentMatch = matchRepoRoot(abs, repoPath, caseInsensitive);
+    if (currentMatch) {
+      best = { ...currentMatch, matchedRoot: repoPath, isCurrentRepo: true };
+    }
+  }
+
+  if (openRepoPaths) {
+    for (const openRoot of openRepoPaths) {
+      if (!openRoot) continue;
+      const candidate = matchRepoRoot(abs, openRoot, caseInsensitive);
+      if (!candidate) continue;
+      if (!best || candidate.rootDepth > best.rootDepth) {
+        best = { ...candidate, matchedRoot: openRoot, isCurrentRepo: false };
+      }
+    }
+  }
+
+  if (best) {
+    if (best.exact) {
+      return {
+        kind: "external",
+        rawPath: abs.canonical,
+        line: target.line,
+        column: target.column,
+        repoPath: best.matchedRoot,
+        repoRelativePath: "",
+      };
+    }
+    const rel = best.relSegments.join("/");
+    let fallbackPath: string | undefined;
+    if (!isAbsolute(target.path) && !isHomePath(target.path)) {
+      if (cwdNormForFallback && !isExplicitCwdRelativePath(target.path)) {
+        const cwdInMatched = matchRepoRoot(cwdNormForFallback, best.matchedRoot, caseInsensitive);
+        if (cwdInMatched && cwdInMatched.relSegments.length > 0) {
+          const rootJoined = joinAbsAndRelative(best.matchedRoot, target.path);
+          const rootMatch = rootJoined ? matchRepoRoot(rootJoined, best.matchedRoot, caseInsensitive) : null;
+          if (rootMatch && !rootMatch.exact) {
+            const rootRel = rootMatch.relSegments.join("/");
+            if (rootRel !== rel) fallbackPath = rootRel;
+          }
+        }
+      }
+      if (!fallbackPath) {
+        fallbackPath = gitDiffFallbackPath(target.path, rel);
+      }
+    }
+    return {
+      kind: "file",
+      path: rel,
+      line: target.line,
+      column: target.column,
+      ...(fallbackPath ? { fallbackPath } : {}),
+      ...(best.isCurrentRepo ? {} : { repoPath: best.matchedRoot }),
+    };
+  }
+
+  return {
+    kind: "external",
+    rawPath: abs.canonical,
+    line: target.line,
+    column: target.column,
+  };
+}
+
+/**
  * The single place that decides what clicking a link span is allowed to do.
  *
  * Both routes into activation come here: the spans this module detected, and
@@ -631,6 +944,13 @@ function isExplicitCwdRelativePath(rawPath: string): boolean {
  * else entirely. Judging the target, here, at the moment of activation, is
  * what makes the two paths obey one rule.
  *
+ * When `options?.allowExternalPaths` is omitted or false (the default), file
+ * targets remain strictly confined to `repoPath`. When `allowExternalPaths` is
+ * true, exact repo roots, other open repos, `~/` home paths, and non-system
+ * external paths resolve to `"file"` or `"external"` actions while OS system
+ * paths (`/etc`, `/private/etc`, `/proc`, `/sys`, `/dev`, bare roots,
+ * `C:\Windows\System32`) remain strictly refused.
+ *
  * A refusal carries its reason so the UI can say why nothing happened.
  * Silence would be indistinguishable from a click that missed.
  */
@@ -638,6 +958,7 @@ export function resolveLinkAction(
   text: string,
   repoPath: string,
   cwdSubdir?: string | null,
+  options?: ResolveLinkOptions,
 ): LinkAction {
   const trimmed = text.trim();
   if (!trimmed) return { kind: "refused", reason: "Empty link." };
@@ -645,24 +966,131 @@ export function resolveLinkAction(
   // first costs nothing and keeps the two branches mutually exclusive.
   if (isOpenableUrl(trimmed)) return { kind: "url", url: trimmed };
   const target = parseFileTarget(trimmed);
-  if (target) {
+  if (!target) {
+    return {
+      kind: "refused",
+      reason: "Waylode only opens http and https links, and files inside this repository.",
+    };
+  }
+
+  const allowExternal = Boolean(options?.allowExternalPaths);
+  const caseInsensitive = Boolean(options?.caseInsensitive);
+
+  if (!allowExternal) {
     const resolved = resolveRepoFile(repoPath, target, cwdSubdir);
     if (resolved) {
+      let fallbackPath: string | undefined;
       if (cwdSubdir && !isAbsolute(target.path) && !isExplicitCwdRelativePath(target.path)) {
         const rootCandidate = resolveRepoFile(repoPath, target, null);
         if (rootCandidate && rootCandidate.path !== resolved.path) {
-          return { kind: "file", ...resolved, fallbackPath: rootCandidate.path };
+          fallbackPath = rootCandidate.path;
         }
       }
-      return { kind: "file", ...resolved };
+      if (!fallbackPath && !isAbsolute(target.path)) {
+        fallbackPath = gitDiffFallbackPath(target.path, resolved.path);
+      }
+      return { kind: "file", ...resolved, ...(fallbackPath ? { fallbackPath } : {}) };
     }
     return {
       kind: "refused",
       reason: `${target.path} is outside this repository — Waylode only opens files inside it.`,
     };
   }
-  return {
-    kind: "refused",
-    reason: "Waylode only opens http and https links, and files inside this repository.",
-  };
+
+  // External-aware resolution (`options.allowExternalPaths === true`).
+  if (isHomePath(target.path)) {
+    const suffix = target.path.slice(2);
+    const segments = normalizeSegments(suffix);
+    if (!segments) {
+      return {
+        kind: "refused",
+        reason: `${target.path} escapes the home directory.`,
+      };
+    }
+    const rawPath = segments.length > 0 ? `~/${segments.join("/")}` : "~/";
+    return { kind: "external", rawPath, line: target.line, column: target.column };
+  }
+
+  if (isAbsolute(target.path)) {
+    const abs = normalizeAbsPath(target.path);
+    if (!abs || isBlockedSystemPath(abs.canonical)) {
+      return {
+        kind: "refused",
+        reason: `${target.path} is a protected system path.`,
+      };
+    }
+    return resolveAbsAgainstRepos(abs, target, repoPath, options?.openRepoPaths, caseInsensitive);
+  }
+
+  // Relative path with external-aware resolution:
+  // If OSC 7 reports a live `cwdPath` OUTSIDE `repoPath`, resolve relative to
+  // `cwdPath` first so `cd /other/repo && cat src/foo.rs` lands in `/other/repo`.
+  const normCwd = options?.cwdPath ? normalizeAbsPath(options.cwdPath) : null;
+  const cwdInCurrentRepo =
+    normCwd && repoPath ? matchRepoRoot(normCwd, repoPath, caseInsensitive) : null;
+
+  if (normCwd && !cwdInCurrentRepo) {
+    const joined = joinAbsAndRelative(normCwd.canonical, target.path);
+    if (!joined || isBlockedSystemPath(joined.canonical)) {
+      return {
+        kind: "refused",
+        reason: `${target.path} resolves to a protected system path.`,
+      };
+    }
+    return resolveAbsAgainstRepos(
+      joined,
+      target,
+      repoPath,
+      options?.openRepoPaths,
+      caseInsensitive,
+      normCwd,
+    );
+  }
+
+  const effectiveCwdSubdir =
+    cwdSubdir || (cwdInCurrentRepo && cwdInCurrentRepo.relSegments.length > 0
+      ? cwdInCurrentRepo.relSegments.join("/")
+      : null);
+
+  const resolved = resolveRepoFile(repoPath, target, effectiveCwdSubdir);
+  if (resolved) {
+    let fallbackPath: string | undefined;
+    if (effectiveCwdSubdir && !isExplicitCwdRelativePath(target.path)) {
+      const rootCandidate = resolveRepoFile(repoPath, target, null);
+      if (rootCandidate && rootCandidate.path !== resolved.path) {
+        fallbackPath = rootCandidate.path;
+      }
+    }
+    if (!fallbackPath) {
+      fallbackPath = gitDiffFallbackPath(target.path, resolved.path);
+    }
+    return { kind: "file", ...resolved, ...(fallbackPath ? { fallbackPath } : {}) };
+  }
+
+  // Relative path climbed out of `repoPath` (or landed on `repoPath` itself).
+  let baseDir: string | null = null;
+  if (repoPath) {
+    const repoAbs = normalizeAbsPath(repoPath);
+    if (repoAbs) {
+      if (effectiveCwdSubdir && !isAbsolute(effectiveCwdSubdir) && !isHomePath(effectiveCwdSubdir)) {
+        baseDir = joinAbsAndRelative(repoAbs.canonical, effectiveCwdSubdir)?.canonical ?? repoAbs.canonical;
+      } else {
+        baseDir = repoAbs.canonical;
+      }
+    }
+  }
+  if (!baseDir) {
+    return {
+      kind: "refused",
+      reason: `${target.path} is outside this repository — Waylode only opens files inside it.`,
+    };
+  }
+  const joined = joinAbsAndRelative(baseDir, target.path);
+  if (!joined || isBlockedSystemPath(joined.canonical)) {
+    return {
+      kind: "refused",
+      reason: `${target.path} resolves to a protected system path.`,
+    };
+  }
+  return resolveAbsAgainstRepos(joined, target, repoPath, options?.openRepoPaths, caseInsensitive);
 }

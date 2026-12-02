@@ -374,12 +374,11 @@ describe("Sidebar change lists", () => {
     expect(source).toContain('const loadSidebarExplorer = () => import("./SidebarExplorerPane.svelte")');
     expect(source).not.toContain('from "./files/ExplorerRail.svelte"');
     expect(source).toContain("load={loadSidebarExplorer}");
-    // The header and tree are the one docked Explorer both hosts use, so the
-    // open-target control cannot drift from the terminal's
-    // (DockedExplorer.test.ts holds its shape); 1-click move into the terminal.
-    expect(explorerPaneSource).toContain('<DockedExplorer\n  surface="sidebar"');
-    expect(explorerPaneSource).not.toContain("<ExplorerRail");
-    expect(explorerPaneSource).not.toContain("gp-seg-btn");
+    // Explicit user control over where clicked files open (Auto | Code | Tab |
+    // Split), through the shared control (ExplorerOpenTarget.test.ts renders it
+    // and holds its markup), plus 1-click "Move Explorer to the dock".
+    expect(explorerPaneSource).toContain('testidPrefix: "sidebar-explorer"');
+    expect(explorerPaneSource).toContain('const OPEN_TARGETS = ["auto", "code", "tab", "split"] as const;');
     expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-dock-terminal"');
     // Routing goes through the one shared resolver, `resolveFileOpen` (which
     // lets a double-click follow its own clicks), unit-tested in
@@ -387,13 +386,18 @@ describe("Sidebar change lists", () => {
     expect(explorerPaneSource).toContain("resolveFileOpen(");
     expect(explorerPaneSource).toContain('terminalActive: $lastSurface === "terminal" && $repoStore.terminalOpen');
     expect(explorerPaneSource).not.toMatch(/altKey \? "split"|metaOrCtrlKey \? /);
-    // A double-click arrives as `keep` and asks to keep the file's tab.
-    expect(explorerPaneSource).toContain("keep: pin, altKey, metaOrCtrlKey }: DockedExplorerOpen");
-    expect(explorerPaneSource).toContain("onOpen={(request) => void handleOpenFile(request)}");
-    // The terminal button moves the Explorer (`explorerHome`): it only opens
-    // the terminal's column, never a second copy it would later toggle off.
+    // A double-click (onPinFile) asks to keep the file's tab.
+    expect(explorerPaneSource).toContain("onPinFile={(path) => void handleOpenFile(path, null, null, true)}");
+    // Moving the tree to the dock moves it: one file tree per checkout, so
+    // the sidebar goes back to Git rather than keep a second copy.
     expect(explorerPaneSource).toContain("terminalExplorerSidebar.setOpen(true)");
-    expect(explorerPaneSource).not.toContain("terminalExplorerSidebar.setOpen(false)");
+    expect(explorerPaneSource).toContain('sidebarNavStore.setView("git")');
+    // ...and hands the dock the checkout it moved, so the dock shows that tree.
+    expect(explorerPaneSource).toContain("requestDockExplorer(effectiveRepoPath);");
+    // A focus request made while this lazy pane was loading is still answered.
+    expect(explorerPaneSource).toContain("isFreshExplorerRequest($sidebarExplorerFocusRequest) ? -1");
+    // The dock hands focus to this tree rather than open a second one.
+    expect(explorerPaneSource).toContain("$sidebarExplorerFocusRequest");
     expect(explorerPaneSource).toContain("new AbortController()");
     expect(explorerPaneSource).toContain("TERMINAL_SESSION_CANCELED");
     // Staged & unstaged file rows can also be dragged directly into terminal panes
@@ -450,10 +454,19 @@ describe("Sidebar change lists", () => {
       join(dirname(fileURLToPath(import.meta.url)), "SidebarExplorerPane.svelte"),
       "utf8",
     );
-    // The gesture and its labelled button live in the shared docked Explorer
-    // (DockedExplorer.test.ts); this host only hands it the page owner.
-    expect(explorerPaneSource).toContain("onOpenExplorerPage={openExplorerPage}");
+    const root = explorerPaneSource.slice(
+      explorerPaneSource.indexOf('data-testid="sidebar-explorer-pane"'),
+      explorerPaneSource.indexOf(">", explorerPaneSource.indexOf("onpointerdowncapture")),
+    );
+    // One decision owns which targets count (opensExplorerPage); a row keeps
+    // its own double-click, which pins the file where its click opened it.
+    expect(root).toMatch(/ondblclick=\{\(event\) => \{\s*if \(opensExplorerPage\(event\)\) openExplorerPage\(\);\s*\}\}/);
+    expect(explorerPaneSource).toContain('import { opensExplorerPage } from "../files/explorerPageGesture"');
     // Navigation goes through the page owner every other entry point uses.
     expect(explorerPaneSource).toMatch(/function openExplorerPage\(\) \{\s*repoStore\.setActiveTab\("code", "explorer"\);/);
+    // A gesture alone is mouse-only; the same move is one labelled button.
+    expect(explorerPaneSource).toContain('data-testid="sidebar-explorer-open-page"');
+    expect(explorerPaneSource).toContain('aria-label="Open the Explorer page"');
+    expect(explorerPaneSource).toContain("onclick={openExplorerPage}");
   });
 });

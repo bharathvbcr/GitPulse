@@ -42,15 +42,35 @@ describe("DockHeader section switcher", () => {
     }
   });
 
-  it("marks only the current section pressed", () => {
-    for (const current of ["shell", "agents", "files", "console"] as const) {
-      const body = html({ section: current });
-      for (const id of ["shell", "agents", "files", "console"]) {
-        const tag = tagOf(body, `data-testid="dock-section-${id}"`);
-        expect(tag).toContain(`aria-pressed="${id === current}"`);
-        expect(tag).toContain(`data-active="${id === current}"`);
+  it("marks only the current lens pressed, and the Explorer toggle only while its tree shows", () => {
+    for (const current of ["shell", "agents", "console"] as const) {
+      for (const explorerOpen of [false, true]) {
+        const body = html({ section: current, explorerOpen });
+        for (const id of ["shell", "agents", "console"]) {
+          const tag = tagOf(body, `data-testid="dock-section-${id}"`);
+          expect(tag).toContain(`aria-pressed="${id === current}"`);
+          expect(tag).toContain(`data-active="${id === current}"`);
+        }
+        const toggle = tagOf(body, 'data-testid="dock-section-files"');
+        expect(toggle).toContain(`aria-pressed="${explorerOpen}"`);
+        expect(toggle).toContain(`data-active="${explorerOpen}"`);
       }
     }
+  });
+
+  it("disables the Explorer toggle when there is no checkout to show", () => {
+    expect(tagOf(html({ explorerDisabled: true }), 'data-testid="dock-section-files"')).toContain("disabled");
+    expect(tagOf(html(), 'data-testid="dock-section-files"')).not.toContain("disabled");
+  });
+
+  it("draws Shell, Agents and Console as one track and the Explorer toggle on its own after it", () => {
+    const body = html();
+    const group = body.slice(body.indexOf('aria-label="Dock section"'));
+    const firstTrackEnd = group.indexOf("</div>");
+    const lenses = group.slice(0, firstTrackEnd);
+    for (const id of ["shell", "agents", "console"]) expect(lenses).toContain(`data-testid="dock-section-${id}"`);
+    expect(lenses).not.toContain('data-testid="dock-section-files"');
+    expect(group.indexOf('data-testid="dock-section-files"')).toBeGreaterThan(firstTrackEnd);
   });
 
   it("names the section's chord for the host in its tooltip", () => {
@@ -61,8 +81,7 @@ describe("DockHeader section switcher", () => {
   it("names each section button by its label text and gives its chord as aria-keyshortcuts", () => {
     const mac = html({ os: "macos" });
     const other = html({ os: "linux" });
-    ["Shell", "Agents", "Files", "Console"].forEach((label, i) => {
-      const id = label.toLowerCase();
+    [["shell", "Shell"], ["agents", "Agents"], ["files", "Explorer"], ["console", "Console"]].forEach(([id, label], i) => {
       // Named by its (visually collapsible) label text, never an aria-label,
       // which would drop the Agents button's screen-reader attention count.
       expect(tagOf(mac, `data-testid="dock-section-${id}"`)).not.toContain("aria-label=");
@@ -184,10 +203,10 @@ describe("DockHeader session limit", () => {
 });
 
 describe("DockHeader window controls", () => {
-  it("offers Find where the panes are on screen (Shell and Files)", () => {
+  it("offers Find where the panes are on screen (Shell)", () => {
     expect(html({ section: "shell" })).toContain('aria-label="Find in terminal"');
+    expect(html({ section: "shell", explorerOpen: true })).toContain('aria-label="Find in terminal"');
     expect(html({ section: "console" })).not.toContain('aria-label="Find in terminal"');
-    expect(html({ section: "files" })).toContain('aria-label="Find in terminal"');
     expect(html({ section: "agents" })).not.toContain('aria-label="Find in terminal"');
     expect(tagOf(html({ findDisabled: false }), 'aria-label="Find in terminal"')).not.toContain("disabled");
     expect(tagOf(html({ findDisabled: true }), 'aria-label="Find in terminal"')).toContain("disabled");

@@ -33,8 +33,9 @@ use crate::engine::git_cli::{
 };
 use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::merge_tree::{
-    active_commit_hooks, checkout_holders_for_target, land_verified,
-    verify_in_scratch_with_free_space, HeldReason, IntegrateFailure, ScratchReport,
+    active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
+    verify_in_scratch_with_free_space, CandidateVerifier, HeldReason, IntegrateFailure,
+    ScratchReport,
 };
 use crate::engine::object_quarantine::{
     parse_merge_tree_output, refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
@@ -107,10 +108,12 @@ pub struct LandRequest {
     pub hot_files: Vec<String>,
     /// When `true`, acquire a branch-wide FIFO ticket (`\x00branch_wide`).
     pub branch_wide_ticket: bool,
-    /// When `true`, check the landed candidate out in pooled scratch before CAS.
-    /// No verification command runs, so the landing is NOT recorded as verified
-    /// and `refs/gitpulse/green/<target_branch>` is not advanced; the result's
-    /// `green_ref_note` says so and names any cold-scratch fallback.
+    /// When `true`, check the landed candidate out in pooled scratch before CAS
+    /// and run the scratch verifier against it (`run_ci_local_verifier` by
+    /// default), failing closed: a candidate the verifier rejects, or a repo
+    /// with no CI steps to run, does not land. A passing candidate advances
+    /// `refs/gitpulse/green/<target_branch>`; the result's `green_ref_note`
+    /// names any cold-scratch fallback.
     pub verify_in_scratch: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -256,6 +259,39 @@ pub(crate) enum BatchUpdateDecision {
 pub(crate) type BatchUpdateGate =
     Arc<dyn Fn(&BatchUpdateContext<'_>) -> BatchUpdateDecision + Send + Sync>;
 
+pub(crate) type ScratchVerifier = Arc<dyn Fn(&Path, &str) -> Result<(), String> + Send + Sync>;
+
+/// Default production scratch verifier backed by `ci_local::run_ci_local`.
+/// Fails closed if `ci_local` returns an error (including missing CI manifests),
+/// executes zero steps, or reports any failed step.
+pub(crate) fn run_ci_local_verifier(scratch: &Path, candidate: &str) -> Result<(), String> {
+    let scratch_str = scratch
+        .to_str()
+        .ok_or_else(|| "scratch checkout path is not valid UTF-8".to_string())?;
+    let report = crate::ci_local::run_ci_local(scratch_str).map_err(|e| e.into_message())?;
+    if report.steps.is_empty()
+        || report.failed > 0
+        || crate::ci_local::run_verdict(&report) == "failed"
+    {
+        let detail = report
+            .steps
+            .iter()
+            .find(|s| s.status == "failed")
+            .map(|s| {
+                if s.detail.trim().is_empty() {
+                    format!("{} ({}) failed", s.name, s.command)
+                } else {
+                    format!("{} ({}) failed: {}", s.name, s.command, s.detail)
+                }
+            })
+            .unwrap_or_else(|| "no verification steps executed".to_string());
+        return Err(format!(
+            "CI:local verification failed for candidate {candidate}: {detail}"
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct LaneKey {
     repo_common_dir: PathBuf,
@@ -350,6 +386,7 @@ impl std::ops::Deref for RegistryRef {
 pub struct LandQueueRegistry {
     config: LandQueueConfig,
     batch_gate: Option<BatchUpdateGate>,
+    scratch_verifier: Option<ScratchVerifier>,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
 }
@@ -365,6 +402,7 @@ impl LandQueueRegistry {
         Self {
             config,
             batch_gate: None,
+            scratch_verifier: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -380,6 +418,7 @@ impl LandQueueRegistry {
         Self {
             config,
             batch_gate: Some(gate),
+            scratch_verifier: None,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -387,6 +426,50 @@ impl LandQueueRegistry {
                 closed: false,
                 next_entry_id: 1,
             }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_verifier(config: LandQueueConfig, verifier: ScratchVerifier) -> Self {
+        Self {
+            config,
+            batch_gate: None,
+            scratch_verifier: Some(verifier),
+            closed: AtomicBool::new(false),
+            inner: Mutex::new(RegistryInner {
+                lanes: HashMap::new(),
+                key_states: HashMap::new(),
+                closed: false,
+                next_entry_id: 1,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_batch_gate_and_verifier(
+        config: LandQueueConfig,
+        gate: BatchUpdateGate,
+        verifier: ScratchVerifier,
+    ) -> Self {
+        Self {
+            config,
+            batch_gate: Some(gate),
+            scratch_verifier: Some(verifier),
+            closed: AtomicBool::new(false),
+            inner: Mutex::new(RegistryInner {
+                lanes: HashMap::new(),
+                key_states: HashMap::new(),
+                closed: false,
+                next_entry_id: 1,
+            }),
+        }
+    }
+
+    fn verify_candidate(&self, scratch: &Path, candidate: &str) -> Result<(), String> {
+        if let Some(ref verifier) = self.scratch_verifier {
+            verifier(scratch, candidate)
+        } else {
+            run_ci_local_verifier(scratch, candidate)
         }
     }
 
@@ -552,6 +635,14 @@ impl LandQueueRegistry {
         let mut rebuilds = 0usize;
 
         loop {
+            remaining.retain(|&idx| {
+                if batch[idx].is_canceled() {
+                    final_outcomes[idx] = Some(Err(LandError::Canceled));
+                    false
+                } else {
+                    true
+                }
+            });
             if remaining.is_empty() {
                 break;
             }
@@ -559,6 +650,24 @@ impl LandQueueRegistry {
             // Acquire per-batch hot-file FIFO ticket if any remaining item requests one.
             let ticket_guard = match acquire_batch_ticket(&repo, key, &batch, &remaining) {
                 Ok(guard) => guard,
+                Err(LandError::Canceled) => {
+                    let mut canceled_any = false;
+                    remaining.retain(|&idx| {
+                        if batch[idx].is_canceled() {
+                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                            canceled_any = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if !canceled_any {
+                        for idx in remaining.drain(..) {
+                            final_outcomes[idx] = Some(Err(LandError::Canceled));
+                        }
+                    }
+                    continue;
+                }
                 Err(err) => {
                     for idx in remaining.drain(..) {
                         final_outcomes[idx] = Some(Err(err.clone()));
@@ -659,18 +768,26 @@ impl LandQueueRegistry {
             }
             drop(attempt.quarantine);
 
-            // verify_in_scratch runs no command here, so the candidate is never
-            // a verified tip: only the checkout (and any cold fallback) is reported.
+            // verify_in_scratch runs the scratch verifier (CI:local by default)
+            // against the candidate and fails closed; only a candidate the
+            // verifier passed is a verified tip. Any cold fallback is reported.
+            let mut verified_tip: Option<String> = None;
             let mut scratch_note: Option<String> = None;
             let any_verify = attempt
                 .members
                 .iter()
                 .any(|&idx| batch[idx].req.verify_in_scratch);
             if any_verify {
-                let mut gate = allow_all_gate;
-                match checkout_in_scratch(&repo, &attempt.cur_tip, &mut gate) {
+                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                let mut verifier =
+                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                match verify_candidate_in_scratch(&repo, &attempt.cur_tip, &mut verifier, &mut gate)
+                {
                     Ok(report) => {
-                        scratch_note = Some(unverified_scratch_note(&key.target_branch, report))
+                        if report.verified {
+                            verified_tip = Some(attempt.cur_tip.clone());
+                        }
+                        scratch_note = scratch_report_note(report);
                     }
                     Err(failure) => {
                         drop(ticket_guard);
@@ -702,6 +819,7 @@ impl LandQueueRegistry {
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
                 attempt.members.len(),
+                verified_tip.as_deref(),
                 false,
             );
             drop(ticket_guard);
@@ -739,7 +857,7 @@ impl LandQueueRegistry {
                             flag_unverified(
                                 &repo,
                                 ok,
-                                batch[orig_idx].req.verify_in_scratch,
+                                verified_tip.is_some(),
                                 attempt.cur_tip != tip,
                             );
                         }
@@ -839,6 +957,20 @@ impl LandQueueRegistry {
             let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
                 message: "land batch terminated without an outcome".into(),
             }));
+            match &res {
+                Ok(outcome) if outcome.reverted_by.is_none() => {
+                    drop_proposal_best_effort(&repo, &key.target_branch, &entry.req.source_oid);
+                }
+                Err(LandError::Conflict { .. }) => {
+                    create_conflict_proposal_best_effort(
+                        &repo,
+                        &key.target_branch,
+                        &entry.req.source_oid,
+                        &entry.req.branch,
+                    );
+                }
+                _ => {}
+            }
             entry.deliver(res);
         }
     }
@@ -904,12 +1036,23 @@ impl LandQueueRegistry {
             attempt.quarantine.pack_and_migrate()?;
             drop(attempt.quarantine);
 
+            let mut verified_tip = None;
             let mut scratch_note = None;
             if req.verify_in_scratch {
-                let mut gate = allow_all_gate;
-                let report = checkout_in_scratch(&req.repo, &attempt.cur_tip, &mut gate)
-                    .map_err(map_integrate_failure)?;
-                scratch_note = Some(unverified_scratch_note(&key.target_branch, report));
+                let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
+                let mut verifier =
+                    |scratch: &Path, candidate: &str| self.verify_candidate(scratch, candidate);
+                let report = verify_candidate_in_scratch(
+                    &req.repo,
+                    &attempt.cur_tip,
+                    &mut verifier,
+                    &mut gate,
+                )
+                .map_err(map_integrate_failure)?;
+                if report.verified {
+                    verified_tip = Some(attempt.cur_tip.clone());
+                }
+                scratch_note = scratch_report_note(report);
             }
 
             *cas_attempts += 1;
@@ -920,6 +1063,7 @@ impl LandQueueRegistry {
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
                 1,
+                verified_tip.as_deref(),
                 true,
             );
             drop(ticket_guard);
@@ -949,7 +1093,7 @@ impl LandQueueRegistry {
                         flag_unverified(
                             &req.repo,
                             ok,
-                            req.verify_in_scratch,
+                            verified_tip.is_some(),
                             attempt.cur_tip != tip,
                         );
                     }
@@ -1138,7 +1282,7 @@ impl LandQueueRegistry {
                 ));
                 continue;
             } else {
-                let mut gate = allow_all_gate;
+                let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
                 let hooks =
                     active_commit_hooks(repo, &mut gate).map_err(|e| LandError::Failed {
                         message: e.into_message(),
@@ -1201,6 +1345,7 @@ impl LandQueueRegistry {
         candidate_tip: &str,
         identities: &[(String, String)],
         member_count: usize,
+        verified_tip: Option<&str>,
         is_solo_fallback: bool,
     ) -> PublishOutcome {
         if let Some(ref batch_gate) = self.batch_gate {
@@ -1263,7 +1408,13 @@ impl LandQueueRegistry {
             }
         };
 
-        let mut gate = allow_all_gate;
+        let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+        let is_verified = match verified_tip {
+            Some(vt) => {
+                already_covered(repo, candidate_tip, expected_tip, Some(vt)).unwrap_or(false)
+            }
+            None => false,
+        };
 
         match land_verified(
             repo,
@@ -1272,9 +1423,9 @@ impl LandQueueRegistry {
             expected_tip,
             candidate_tip,
             &touch,
-            // The queue runs no verification command, so no landing here is
-            // a verified one and the green ref is never advanced.
-            false,
+            // Only a candidate the scratch verifier passed (or one whose tree
+            // matches it) is a verified landing that advances the green ref.
+            is_verified,
             &mut gate,
         ) {
             Ok(landed) => {
@@ -1461,25 +1612,34 @@ fn split_dependents_on_failure(
     dependents
 }
 
-/// Checks the candidate out in scratch without running any command. Nothing
-/// is verified by this: the report says so and carries any cold fallback.
-fn checkout_in_scratch(
+/// Checks the candidate out in scratch and runs `verifier` against it. A
+/// failing verifier is an error (nothing lands); the report says whether the
+/// verifier ran and passed, and carries any cold fallback.
+fn verify_candidate_in_scratch(
     repo: &Path,
     candidate: &str,
+    verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
-    verify_in_scratch_with_free_space(repo, candidate, None, gate, crate::sysload::free_bytes)
+    verify_in_scratch_with_free_space(
+        repo,
+        candidate,
+        Some(verifier),
+        gate,
+        crate::sysload::free_bytes,
+    )
 }
 
-fn unverified_scratch_note(target_branch: &str, report: ScratchReport) -> String {
-    let mut note = format!(
-        "verify_in_scratch only checked the candidate out in a scratch worktree; no verification command ran, so it is NOT verified and refs/gitpulse/green/{target_branch} was not advanced"
-    );
-    if let Some(fallback) = report.fallback {
-        note.push_str("; ");
-        note.push_str(&fallback.note());
-    }
-    note
+/// What a scratch check adds to a landing's `green_ref_note`: any cold-scratch
+/// fallback, `None` for a candidate checked in the pooled scratch worktree.
+/// [`verify_candidate_in_scratch`] always hands a verifier over, so a report
+/// that came back `Ok` is one the verifier passed: a candidate the verifier
+/// rejects, or that it cannot check (no CI steps to run), is an error and does
+/// not land, so there is no checked-out-but-unverified landing to describe.
+fn scratch_report_note(report: ScratchReport) -> Option<String> {
+    report
+        .fallback
+        .map(crate::engine::merge_tree::ScratchFallback::note)
 }
 
 /// Why a landing would be refused once landing fails closed.
@@ -1489,36 +1649,31 @@ struct WouldRefuse {
     reason: &'static str,
 }
 
-/// `None` only for a landing a verification command passed. The queue runs
-/// none today, so every landing it makes is unverified; `verify_requested`
-/// says which kind of unverified.
-fn would_refuse_reason(verify_requested: bool, verified: bool) -> Option<WouldRefuse> {
+/// `None` only for a landing a verification command passed (the scratch
+/// verifier, when `verify_in_scratch` was requested). A landing that asked for
+/// verification and was not verified never gets here: verify_in_scratch fails
+/// closed, so the only unverified landing is one that did not ask.
+fn would_refuse_reason(verified: bool) -> Option<WouldRefuse> {
     if verified {
         return None;
     }
-    Some(if verify_requested {
-        WouldRefuse {
-            code: "checkout_only",
-            reason: "verify_in_scratch only checked the candidate out; no verification command ran",
-        }
-    } else {
-        WouldRefuse {
-            code: "not_verified",
-            reason: "no verification ran: verify_in_scratch was not requested",
-        }
+    Some(WouldRefuse {
+        code: "not_verified",
+        reason: "no verification ran: verify_in_scratch was not requested",
     })
 }
 
-/// Phase A of fail-closed landing: a landing that really moved the target and
-/// ran no verification says so in its result, in the log and in the ledger. It
-/// is still allowed.
-fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verify_requested: bool, moved: bool) {
+/// A landing that asked for no verification, really moved the target and so
+/// ran none says so in its result, in the log and in the ledger; it is still
+/// allowed. A landing that asked for `verify_in_scratch` is refused unless the
+/// scratch verifier passed it, and one it passed (`verified`) is not flagged.
+fn flag_unverified(repo: &Path, landed: &mut LandOutcome, verified: bool, moved: bool) {
     // Nothing to verify when nothing landed: an already-landed lane, or a
     // candidate that is the target's own tip.
     if landed.already_landed || !moved {
         return;
     }
-    let Some(why) = would_refuse_reason(verify_requested, false) else {
+    let Some(why) = would_refuse_reason(verified) else {
         return;
     };
     landed.would_refuse = Some(format!("{}: {}", why.code, why.reason));
@@ -1647,8 +1802,110 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-fn allow_all_gate(_: &[&str]) -> Result<(), CommandError> {
-    Ok(())
+fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+    let repo_str = repo
+        .to_str()
+        .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;
+    let argv: Vec<&str> = std::iter::once("git").chain(args.iter().copied()).collect();
+    crate::harness::guard_command(repo_str, &argv)
+        .map(|_| ())
+        .map_err(CommandError::plain)
+}
+
+fn drop_proposal_best_effort(repo: &Path, target_branch: &str, source_oid: &str) {
+    if !crate::engine::land_proposals::is_full_lowercase_oid(source_oid) {
+        return;
+    }
+    if let Err(err) = crate::engine::land_proposals::drop_proposal(repo, target_branch, source_oid)
+    {
+        log::warn!(
+            target: "land_queue",
+            "failed to drop proposal ref for {target_branch}/{source_oid}: {}",
+            err.message()
+        );
+    }
+}
+
+fn create_conflict_proposal_best_effort(
+    repo: &Path,
+    target_branch: &str,
+    source_oid: &str,
+    requested_by: &str,
+) {
+    use crate::engine::land_proposals::{
+        create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
+        CreateProposalRequest, ProposedFileInput, MAX_PROPOSAL_FILES, MAX_PROPOSAL_FILE_BYTES,
+    };
+
+    if !is_full_lowercase_oid(source_oid) {
+        return;
+    }
+    let Ok(tip_oid) = read_target_tip(repo, target_branch) else {
+        return;
+    };
+    if !is_full_lowercase_oid(&tip_oid) {
+        return;
+    }
+    let inspection = match inspect_merge_conflicts_quarantined(repo, &tip_oid, source_oid) {
+        Ok(inspection) => inspection,
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to inspect conflict proposal for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+            return;
+        }
+    };
+    if inspection.clean || inspection.conflicts.is_empty() {
+        return;
+    }
+    let files: Vec<ProposedFileInput> = inspection
+        .conflicts
+        .into_iter()
+        .filter_map(|conflict| {
+            let bytes = conflict.conflict_blob_bytes?;
+            if bytes.len() > MAX_PROPOSAL_FILE_BYTES {
+                return None;
+            }
+            let mode = conflict
+                .conflict_blob_mode
+                .filter(|m| matches!(m.as_str(), "100644" | "100755" | "120000"))
+                .unwrap_or_else(|| "100644".to_string());
+            Some(ProposedFileInput {
+                path: conflict.key.path,
+                mode,
+                bytes,
+            })
+        })
+        .take(MAX_PROPOSAL_FILES)
+        .collect();
+    if files.is_empty() {
+        return;
+    }
+    let requester = if requested_by.trim().is_empty() {
+        "land-queue"
+    } else {
+        requested_by
+    };
+    if let Err(err) = create_proposal(
+        repo,
+        &CreateProposalRequest {
+            branch: target_branch.to_string(),
+            tip_oid,
+            source_commit_oid: source_oid.to_string(),
+            resolver: "land-queue".to_string(),
+            requested_by: requester.to_string(),
+            files,
+            expected_old_oid: None,
+        },
+    ) {
+        log::warn!(
+            target: "land_queue",
+            "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
+            err.message()
+        );
+    }
 }
 
 fn map_integrate_failure(failure: IntegrateFailure) -> LandError {
@@ -2394,6 +2651,28 @@ impl LandTicketStore {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<LandTicketGuard, LandError> {
+        self.acquire_at_key_with(
+            repo_key,
+            target_branch,
+            paths,
+            branch_wide,
+            ttl,
+            timeout,
+            || cancel.is_some_and(|c| c.load(Ordering::Acquire)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_at_key_with(
+        &self,
+        repo_key: &str,
+        target_branch: &str,
+        paths: &[String],
+        branch_wide: bool,
+        ttl: Duration,
+        timeout: Duration,
+        is_canceled: impl Fn() -> bool,
+    ) -> Result<LandTicketGuard, LandError> {
         let sorted_keys = build_sorted_ticket_keys(paths, branch_wide);
         let actual_branch_wide = sorted_keys.len() == 1 && sorted_keys[0] == TICKET_BRANCH_WIDE_KEY;
         let holder_id = format!(
@@ -2448,7 +2727,7 @@ impl LandTicketStore {
         };
 
         loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            if is_canceled() {
                 guard.release();
                 return Err(LandError::Canceled);
             }
@@ -2554,14 +2833,21 @@ fn acquire_batch_ticket(
         return Ok(None);
     }
     let store = LandTicketStore::for_repo(repo)?;
-    let guard = store.acquire(
-        repo,
+    let repo_key = resolve_git_common_dir(repo)
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .or_else(|| repo.canonicalize().ok())
+        .unwrap_or_else(|| repo.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
+    let guard = store.acquire_at_key_with(
+        &repo_key,
         &key.target_branch,
         &paths,
         branch_wide,
         DEFAULT_TICKET_TTL,
         DEFAULT_TICKET_WAIT_TIMEOUT,
-        None,
+        || remaining.iter().any(|&idx| batch[idx].is_canceled()),
     )?;
     Ok(Some(guard))
 }
@@ -2808,6 +3094,16 @@ fn now_epoch_ms() -> i64 {
 }
 
 fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, LandError> {
+    submit_inner_with_spawner(registry, req, |name, body| {
+        crate::supervisor::spawn_one_of_many(name, "land-queue", body).map(|_| ())
+    })
+}
+
+fn submit_inner_with_spawner(
+    registry: RegistryRef,
+    req: LandRequest,
+    spawn_worker_fn: impl FnOnce(String, Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) -> Result<LandOutcome, LandError> {
     if req
         .cancel
         .as_ref()
@@ -2841,12 +3137,12 @@ fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, 
             done_cv: Condvar::new(),
         });
 
-        let (lane, spawn_worker) = if let Some(existing) = inner.lanes.get(&key) {
-            (Arc::clone(existing), false)
+        let (lane, prev_key_state, spawn_worker) = if let Some(existing) = inner.lanes.get(&key) {
+            (Arc::clone(existing), None, false)
         } else {
-            let initial_size = inner
-                .key_states
-                .remove(&key)
+            let prev_key_state = inner.key_states.remove(&key);
+            let initial_size = prev_key_state
+                .as_ref()
                 .map(|ks| ks.max_size)
                 .unwrap_or(registry.config.initial_max_size)
                 .clamp(1, registry.config.hard_cap);
@@ -2857,7 +3153,7 @@ fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, 
                 max_size: Mutex::new(initial_size),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
-            (created, true)
+            (created, prev_key_state, true)
         };
 
         {
@@ -2872,14 +3168,23 @@ fn submit_inner(registry: RegistryRef, req: LandRequest) -> Result<LandOutcome, 
         if spawn_worker {
             let worker_registry = registry.clone();
             let worker_lane = Arc::clone(&lane);
-            crate::supervisor::spawn_one_of_many(
+            if let Err(e) = spawn_worker_fn(
                 format!("land-queue-{}", key.target_branch),
-                "land-queue",
-                move || LandQueueRegistry::run_lane(worker_registry, worker_lane),
-            )
-            .map_err(|e| LandError::Failed {
-                message: format!("failed to spawn land queue worker: {e}"),
-            })?;
+                Box::new(move || LandQueueRegistry::run_lane(worker_registry, worker_lane)),
+            ) {
+                inner.lanes.remove(&key);
+                if let Some(ks) = prev_key_state {
+                    inner.key_states.insert(key.clone(), ks);
+                }
+                let mut q = lane
+                    .queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.retain(|item| item.id != entry.id);
+                return Err(LandError::Failed {
+                    message: format!("failed to spawn land queue worker: {e}"),
+                });
+            }
         }
         (lane, entry)
     };
@@ -3012,11 +3317,12 @@ mod tests {
         oid
     }
 
-    /// `verify_in_scratch` checks the candidate out and runs no command, so a
-    /// landing that asked for it is not a verified landing: the green ref stays
-    /// where it was and the result says so.
+    /// `verify_in_scratch` in a repository with no verification command to run
+    /// is refused, not landed unverified: the target and the green ref stay
+    /// where they were, the error says verification failed, and nothing is
+    /// recorded as a landing that would be refused (nothing landed).
     #[test]
-    fn verify_in_scratch_with_no_command_is_not_recorded_as_verified() {
+    fn verify_in_scratch_with_no_command_is_refused_not_landed_unverified() {
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
@@ -3025,9 +3331,15 @@ mod tests {
         let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
         let mut req = LandRequest::new(repo.to_path_buf(), "lane-v", "main", oid);
         req.verify_in_scratch = true;
-        let outcome = registry.submit(req).expect("the lane lands");
+        let err = registry
+            .submit(req)
+            .expect_err("a candidate nothing could verify does not land");
 
-        assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let LandError::Failed { message } = &err else {
+            panic!("expected a verification failure, got {err:?}");
+        };
+        assert!(message.contains("failed verification"), "{message}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
         let green = git_captured(
             repo,
             &["show-ref", "--verify", "-q", "refs/gitpulse/green/main"],
@@ -3035,12 +3347,9 @@ mod tests {
         .expect("run show-ref");
         assert!(
             !green.success,
-            "a checkout that ran no command must not advance refs/gitpulse/green/main"
+            "a refused candidate must not advance refs/gitpulse/green/main"
         );
-        let note = outcome
-            .green_ref_note
-            .expect("the result says it was not verified");
-        assert!(note.contains("NOT verified"), "{note}");
+        assert!(would_refuse_events(repo).is_empty());
     }
 
     fn would_refuse_events(repo: &Path) -> Vec<String> {
@@ -3063,34 +3372,57 @@ mod tests {
             .collect()
     }
 
-    /// Phase A of fail-closed landing: a landing no command verified still
-    /// lands, and says loudly, in its result and in the ledger, that it would
-    /// be refused once landing fails closed.
+    /// Fail-closed landing: a landing that asked for verification and that the
+    /// verifier rejects is refused. It does not land with a "would be
+    /// refused" flag, it writes no `land.would_refuse` row, and the error
+    /// carries the verifier's own reason. The same lane with a verifier that
+    /// passes it lands verified: green ref advanced, nothing flagged.
     #[test]
-    fn a_checkout_only_landing_records_that_it_would_be_refused_under_fail_closed_landing() {
+    fn a_landing_the_verifier_rejects_is_refused_and_not_flagged_as_would_refuse() {
         let dir = init_repo();
         let repo = dir.path();
         let base = git(repo, &["rev-parse", "refs/heads/main"]);
         let oid = make_branch_commit(repo, "lane-w", "w.txt", "w\n", &base);
+        let allow: BatchUpdateGate = Arc::new(|_| BatchUpdateDecision::Allow);
 
-        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let rejecting: ScratchVerifier =
+            Arc::new(|_, candidate| Err(format!("ci:local rejected {candidate}")));
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig::default(),
+            Arc::clone(&allow),
+            rejecting,
+        ));
+        let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid.clone());
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("a candidate the verifier rejects does not land");
+        let LandError::Failed { message } = &err else {
+            panic!("expected a verification failure, got {err:?}");
+        };
+        assert!(message.contains("ci:local rejected"), "{message}");
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        assert!(
+            would_refuse_events(repo).is_empty(),
+            "a refused landing landed nothing, so it records no would-refuse row"
+        );
+
+        let passing: ScratchVerifier = Arc::new(|_, _| Ok(()));
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig::default(),
+            allow,
+            passing,
+        ));
         let mut req = LandRequest::new(repo.to_path_buf(), "lane-w", "main", oid);
         req.verify_in_scratch = true;
-        let outcome = registry
-            .submit(req)
-            .expect("it still lands: nothing is refused yet");
-
+        let outcome = registry.submit(req).expect("a verified candidate lands");
         assert_ne!(git(repo, &["rev-parse", "refs/heads/main"]), base);
-        let reason = outcome.would_refuse.expect("an unverified landing says so");
-        assert!(reason.starts_with("checkout_only:"), "{reason}");
-        let events = would_refuse_events(repo);
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert!(
-            events[0].contains("\"code\":\"checkout_only\""),
-            "{}",
-            events[0]
+        assert_eq!(outcome.would_refuse, None, "{outcome:?}");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            outcome.landed_oid
         );
-        assert!(events[0].contains("lane-w"), "{}", events[0]);
+        assert!(would_refuse_events(repo).is_empty());
     }
 
     #[test]
@@ -3138,10 +3470,8 @@ mod tests {
 
     #[test]
     fn a_verified_landing_would_not_be_refused() {
-        assert_eq!(would_refuse_reason(true, true), None);
-        assert_eq!(would_refuse_reason(false, true), None);
-        assert!(would_refuse_reason(true, false).is_some_and(|r| r.code == "checkout_only"));
-        assert!(would_refuse_reason(false, false).is_some_and(|r| r.code == "not_verified"));
+        assert_eq!(would_refuse_reason(true), None);
+        assert!(would_refuse_reason(false).is_some_and(|r| r.code == "not_verified"));
     }
 
     /// Required Test 1:
@@ -3801,6 +4131,334 @@ mod tests {
         );
         assert_eq!(git(repo, &["show", "main:a.txt"]), "alpha");
         assert_eq!(git(repo, &["show", "main:b.txt"]), "beta");
+    }
+
+    #[test]
+    fn submit_rolls_back_lane_on_worker_spawn_failure_and_recovers() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "spawn-fail", "sf.txt", "ok\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let err = submit_inner_with_spawner(
+            RegistryRef::Arc(Arc::clone(&registry)),
+            LandRequest::new(repo, "spawn-fail", "main", &oid),
+            |_name, _body| Err(std::io::Error::other("simulated thread spawn failure")),
+        )
+        .expect_err("spawn failure must surface an error");
+        assert!(matches!(err, LandError::Failed { .. }), "{err:?}");
+
+        let key = lane_key(repo, "main");
+        assert!(
+            !registry
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .lanes
+                .contains_key(&key),
+            "failed worker spawn must roll back inner.lanes so the branch is not wedged"
+        );
+
+        let recovered = registry
+            .submit(LandRequest::new(repo, "spawn-fail", "main", oid))
+            .expect("subsequent submit must spawn a fresh worker and succeed");
+        assert!(!recovered.already_landed);
+        assert_eq!(git(repo, &["show", "main:sf.txt"]), "ok");
+    }
+
+    #[test]
+    fn policy_gate_refuses_untrusted_repo_during_land_and_verify() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "untrusted-lane", "u.txt", "blocked\n", &base);
+
+        crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo, "untrusted-lane", "main", oid);
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("harness policy gate must refuse untrusted repo");
+        assert!(
+            matches!(err, LandError::Failed { .. }),
+            "expected Failed from policy gate refusal, got {err:?}"
+        );
+        crate::test_support::trust_repo(repo);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "target branch must not move when policy gate refuses"
+        );
+    }
+
+    #[test]
+    fn acquire_batch_ticket_honors_cancel_while_waiting_for_held_ticket() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_canceled = make_branch_commit(repo, "c-hot", "hot.txt", "c\n", &base);
+        let oid_clean = make_branch_commit(repo, "ok-lane", "ok.txt", "ok\n", &base);
+
+        let store = LandTicketStore::for_repo(repo).unwrap();
+        let mut held = store
+            .acquire(
+                repo,
+                "main",
+                &["hot.txt".into()],
+                false,
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+                None,
+            )
+            .unwrap();
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+            window: Duration::from_millis(80),
+            ..LandQueueConfig::default()
+        }));
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut req_canceled = LandRequest::new(repo, "c-hot", "main", oid_canceled);
+        req_canceled.hot_files = vec!["hot.txt".into()];
+        req_canceled.cancel = Some(Arc::clone(&cancel_flag));
+
+        let req_clean = LandRequest::new(repo, "ok-lane", "main", oid_clean);
+
+        let reg1 = Arc::clone(&registry);
+        let reg2 = Arc::clone(&registry);
+        let h_canceled = std::thread::spawn(move || reg1.submit(req_canceled));
+        let h_clean = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(10));
+            reg2.submit(req_clean)
+        });
+
+        // Wait past the 80ms batch window so the batch enters acquire_batch_ticket,
+        // then cancel the blocked ticket waiter while `held` is still held.
+        std::thread::sleep(Duration::from_millis(160));
+        cancel_flag.store(true, Ordering::Release);
+
+        let canceled_res = h_canceled.join().unwrap();
+        assert!(
+            matches!(canceled_res, Err(LandError::Canceled)),
+            "canceled lane waiting on batch ticket must return Canceled, got {canceled_res:?}"
+        );
+
+        let clean_res = h_clean.join().unwrap().expect("non-canceled sibling lands");
+        assert!(!clean_res.already_landed);
+        held.release();
+    }
+
+    #[test]
+    fn conflict_creates_proposal_and_subsequent_land_drops_proposal() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let oid_ours = make_branch_commit(repo, "ours-lane", "shared.txt", "ours\n", &base);
+        let oid_theirs = make_branch_commit(repo, "theirs-lane", "shared.txt", "theirs\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        registry
+            .submit(LandRequest::new(repo, "ours-lane", "main", oid_ours))
+            .expect("first lane lands cleanly");
+
+        let conflict_res = registry
+            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .expect_err("conflicting lane must return Conflict");
+        assert!(matches!(conflict_res, LandError::Conflict { .. }));
+
+        let proposals = crate::engine::land_proposals::list_proposals(repo, Some("main")).unwrap();
+        assert_eq!(proposals.len(), 1, "conflict must create one proposal ref");
+        assert_eq!(proposals[0].source_commit_oid, oid_theirs);
+        let pkg = crate::engine::land_proposals::read_proposal(repo, "main", &oid_theirs)
+            .unwrap()
+            .expect("proposal readable");
+        assert_eq!(pkg.files.len(), 1);
+        assert_eq!(pkg.files[0].path, "shared.txt");
+
+        // Reset main (and its checked-out tree) back to base so theirs-lane lands cleanly
+        // and verify landing drops the proposal ref for oid_theirs.
+        git(repo, &["reset", "--hard", &base]);
+        let landed = registry
+            .submit(LandRequest::new(repo, "theirs-lane", "main", &oid_theirs))
+            .expect("clean re-submit lands");
+        assert!(!landed.already_landed);
+
+        let after_proposals =
+            crate::engine::land_proposals::list_proposals(repo, Some("main")).unwrap();
+        assert!(
+            after_proposals.is_empty(),
+            "landing must drop proposal ref for {oid_theirs}: {after_proposals:?}"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_failing_check_blocks_landing_and_green_ref_in_batch() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "fail-verify", "fv.txt", "broken\n", &base);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |scratch, candidate| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                assert!(scratch.join("fv.txt").is_file());
+                Err(format!("unit test check failed on {candidate}"))
+            }),
+        ));
+
+        let mut req = LandRequest::new(repo, "fail-verify", "main", &oid);
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("failing scratch check must block landing");
+        assert!(
+            matches!(err, LandError::Failed { .. }),
+            "expected LandError::Failed, got {err:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            base,
+            "target branch must not advance when verification fails"
+        );
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(
+            !green.success,
+            "refs/gitpulse/green/main must NOT advance on failed verification"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_passing_check_advances_target_and_green_ref() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "pass-verify", "pv.txt", "verified\n", &base);
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |scratch, candidate| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                assert!(scratch.join("pv.txt").is_file());
+                assert_eq!(git(scratch, &["rev-parse", "HEAD"]), candidate);
+                Ok(())
+            }),
+        ));
+
+        let mut req = LandRequest::new(repo, "pass-verify", "main", &oid);
+        req.verify_in_scratch = true;
+        let outcome = registry
+            .submit(req)
+            .expect("passing scratch check must land cleanly");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            outcome.landed_oid
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            outcome.landed_oid,
+            "refs/gitpulse/green/main must advance to landed OID after passing verification"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_solo_fallback_blocks_on_failure_and_advances_on_pass() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_fail = make_branch_commit(repo, "solo-fail", "bad_marker.txt", "bad\n", &base);
+        let oid_pass = make_branch_commit(repo, "solo-pass", "good_marker.txt", "good\n", &base);
+
+        // Reject combined multi-member batch to force execute_solo_fallback, and
+        // flip `in_solo_fallback` so the verifier rejects `bad_marker.txt` during
+        // solo verification regardless of thread arrival order into `submit_batch`.
+        let in_solo_fallback = Arc::new(AtomicBool::new(false));
+        let gate_flag = Arc::clone(&in_solo_fallback);
+        let gate: BatchUpdateGate = Arc::new(move |ctx| {
+            if ctx.member_count > 1 {
+                gate_flag.store(true, Ordering::Release);
+                BatchUpdateDecision::RejectHook("force solo fallback".into())
+            } else {
+                BatchUpdateDecision::Allow
+            }
+        });
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            if in_solo_fallback.load(Ordering::Acquire) && scratch.join("bad_marker.txt").exists() {
+                Err(format!("solo check rejected {candidate}"))
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            gate,
+            verifier,
+        ));
+
+        let mut req1 = LandRequest::new(repo, "solo-fail", "main", &oid_fail);
+        req1.verify_in_scratch = true;
+        let mut req2 = LandRequest::new(repo, "solo-pass", "main", &oid_pass);
+        req2.verify_in_scratch = true;
+
+        let outcomes = registry.submit_batch(vec![req1, req2]);
+        assert_eq!(outcomes.len(), 2);
+        assert!(
+            matches!(outcomes[0], Err(LandError::Failed { .. })),
+            "solo fallback must fail closed when verifier rejects: {:?}",
+            outcomes[0]
+        );
+        let ok2 = outcomes[1]
+            .as_ref()
+            .expect("passing solo fallback lane must land");
+        assert!(ok2.telemetry.solo_fallback);
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), ok2.landed_oid);
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            ok2.landed_oid,
+            "green ref must match the passing solo lane only"
+        );
+        assert!(
+            !repo.join("bad_marker.txt").exists(),
+            "failing lane must not be landed into target"
+        );
+    }
+
+    #[test]
+    fn verify_in_scratch_default_runner_fails_closed_without_ci_manifests() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "no-ci", "plain.txt", "hello\n", &base);
+
+        let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig::default()));
+        let mut req = LandRequest::new(repo, "no-ci", "main", &oid);
+        req.verify_in_scratch = true;
+        let err = registry
+            .submit(req)
+            .expect_err("default CI runner must fail closed when repo has no CI manifests");
+        assert!(
+            matches!(err, LandError::Failed { .. }),
+            "expected Failed when no CI manifests exist, got {err:?}"
+        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main"]), base);
+        let green =
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"]).unwrap();
+        assert!(!green.success);
     }
 
     #[test]

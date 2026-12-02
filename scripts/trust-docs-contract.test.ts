@@ -273,8 +273,22 @@ describe("specification 004", () => {
       expect(line(id), id).not.toMatch(/\(blocked:/);
       expect(line(id), id).not.toMatch(/not on `main`|not merged|integrate\/remote-1129|cce033718|\(base:|lane `remote|remote\/p\d/);
     }
-    // Held, owner-blocked or runner tasks stay open: the runner source is absent on main.
+    // Held, owner-blocked or runner tasks stay open until each is re-audited against the landed
+    // runner source: a tick needs the commit that put the task on main.
     for (const id of ["T-12", "T-14", "T-22", "T-27", "T-42", "T-54", "T-55", "T-58"]) expect(line(id), id).toMatch(/^- \[ \]/);
+  });
+
+  it("the index and spec.md say the runner source lands with the train, not that it is absent", () => {
+    for (const file of ["src-tauri/src/runner/mod.rs", "src-tauri/src/commands/runners.rs"]) {
+      expect(existsSync(path.join(root, file)), `${file} moved: update this test`).toBe(true);
+    }
+    const cell = raw("specs/README.md").split("\n").find((l) => l.startsWith("| [004 ")) ?? "";
+    expect(cell).not.toMatch(/SSH runner[^|]*not on main/);
+    expect(cell).toContain("`src-tauri/src/runner/`");
+    const spec = raw("specs/004-remote-agents-and-session-posture/spec.md");
+    const status = spec.split("\n").find((l) => l.startsWith("> **Status")) ?? "";
+    expect(status).not.toMatch(/SSH runner \(`src-tauri\/src\/runner\/\*`\)[^.]*are not on `main`/);
+    expect(status).toMatch(/SSH runner backend \(`src-tauri\/src\/runner\/\*`/);
   });
 
   it("spec.md and the index count what is on main instead of claiming 'Only' a few", () => {

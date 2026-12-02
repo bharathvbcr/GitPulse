@@ -51,7 +51,6 @@
   import HarnessBadge from "./lib/components/HarnessBadge.svelte";
   import Sidebar from "./lib/components/Sidebar.svelte";
   import RepoPaneRecovery from "./lib/components/RepoPaneRecovery.svelte";
-  import InsightsView from "./lib/components/InsightsView.svelte";
   import {
     COMMIT_FILTER_SECTION,
     FOCUS_PAGE_SEARCH_EVENT,
@@ -79,6 +78,19 @@
   // The mods store (and the palette-action table it brings) is not needed for
   // first paint: it loads after mount, and again on demand for the Help menu.
   const loadModsBoot = () => import("./lib/mods/boot");
+  // The action table imports the palette's stores and icons; loading it on first
+  // use keeps it out of the entry chunk (lazyChunks.test.ts).
+  const loadActionRegistry = () => import("./lib/palette/actionRegistry");
+
+  /** Runs a registered action through its spec 005 gate, loading the action table on first use. */
+  function runGatedAction(id: RegisteredActionId) {
+    void loadActionRegistry()
+      .then(({ runRegisteredAction }) => runRegisteredAction(id, get(featureStore).disabled))
+      .catch((error) => {
+        diagnostics.error("keymap:action-registry", error);
+        toastStore.error("That shortcut could not run: part of the app failed to load.");
+      });
+  }
   import { modsFailureMessage } from "./lib/mods/failure";
   const reportMods = (message: string) => toastStore.error(message);
   import DropOverlay from "./lib/components/DropOverlay.svelte";
@@ -141,6 +153,8 @@
   const loadCodeView = () => import("./lib/components/CodeView.svelte");
   const loadHistoryView = () => import("./lib/components/HistoryView.svelte");
   const loadMaviView = () => import("./lib/components/mavi/MaviView.svelte");
+  const loadInsightsView = () => import("./lib/components/InsightsView.svelte");
+  const loadPopoutShell = () => import("./lib/components/PopoutShell.svelte");
 
   // Overlays. None of these is on screen at startup and most sessions open
   // none of them, yet all six were parsed at boot because App mounted them
@@ -202,6 +216,18 @@
   import { showMaviSession } from "./lib/mavi/navigate";
   import { openTaskForRun } from "./lib/workbench/taskOpen";
   import { maviStore } from "./lib/mavi/store.svelte";
+  import { nextNeedsYouThread } from "./lib/mavi/triageJump";
+  import { showMaviThread } from "./lib/mavi/navigate";
+  import { dirtyReviewQueue, stepReviewQueue } from "./lib/worktrees/reviewQueue";
+  import type { WorktreeInfo } from "./lib/branches/types";
+  import {
+    dispatchKeymapSurfaceAction,
+    keymapStore,
+    stepMaviThreadKey,
+  } from "./lib/stores/keymapStore";
+  import { focusModeStore } from "./lib/stores/focusModeStore";
+  import type { RegisteredActionId } from "./lib/palette/actionRegistry";
+  import LeaderHud from "./lib/components/LeaderHud.svelte";
   import type { QuitTerminals } from "./lib/terminal/quitChoice";
   import { listAllLiveRuns } from "./lib/workbench/client";
   import {
@@ -214,6 +240,9 @@
   import "./lib/diff/conflictSession";
   import { flushPendingWrites } from "./lib/async/deferredWrite";
   import { isSettingsSectionId, type SettingsSectionId } from "./lib/ui/settingsSections";
+
+  const isPopoutMode =
+    typeof window !== "undefined" && /[?&]popout=(diff|terminal)\b/.test(window.location.search);
 
   let isRebaseModalOpen = $state(false);
   let isCloneModalOpen = $state(false);
@@ -825,6 +854,161 @@
     void refreshToolsStatus();
     void refreshToolConfig();
 
+    let appBracketPrefix: "[" | "]" | null = null;
+    let appBracketTimer: ReturnType<typeof setTimeout> | null = null;
+    const setAppBracket = (prefix: "[" | "]") => {
+      appBracketPrefix = prefix;
+      if (appBracketTimer !== null) clearTimeout(appBracketTimer);
+      appBracketTimer = setTimeout(() => {
+        appBracketPrefix = null;
+        appBracketTimer = null;
+      }, 800);
+    };
+
+    const escapeBrowserFocus = () => {
+      const target =
+        document.querySelector<HTMLElement>('[data-view-tab], [role="tab"][aria-selected="true"]') ??
+        document.getElementById(VIEW_PANE_ID);
+      target?.focus();
+    };
+    window.addEventListener("gitpulse:escape-browser", escapeBrowserFocus);
+    track(() => window.removeEventListener("gitpulse:escape-browser", escapeBrowserFocus));
+
+    const jumpMaviWaiting = (delta: 1 | -1) => {
+      const target = nextNeedsYouThread(
+        maviStore.records,
+        (record) => maviStore.status(record),
+        maviStore.openKey,
+        delta,
+      );
+      if (target) void showMaviThread(target.key);
+      else toastStore.info("No Mavi approvals or questions waiting.");
+    };
+
+    const stepWorktreeReviewFallback = async (delta: 1 | -1) => {
+      const repo = $repoStore.currentPath;
+      if (!repo) return;
+      try {
+        // Dirty counts are all the review queue reads.
+        const list = await invoke<WorktreeInfo[]>("cmd_list_worktrees", { repoPath: repo, depth: "dirty" });
+        const queue = dirtyReviewQueue(list);
+        const next = stepReviewQueue(queue, repo, delta);
+        if (!next) {
+          toastStore.info("No dirty worktrees in review queue.");
+          return;
+        }
+        const opened = await repoStore.openRepo(next.path);
+        if (opened) void repoStore.previewUncommitted(next.path);
+      } catch {
+        toastStore.info("Could not inspect worktree review queue.");
+      }
+    };
+
+    const dispatchKeyAction = (action: string, fromLeader = false): boolean => {
+      switch (action) {
+        case "focus.toggle":
+          focusModeStore.toggle();
+          return true;
+        case "agent.next":
+        case "agent.prev": {
+          const nextKey = stepMaviThreadKey(
+            maviStore.records,
+            maviStore.openKey,
+            action === "agent.next" ? 1 : -1,
+          );
+          if (nextKey) void showMaviThread(nextKey);
+          else toastStore.info("No agent threads open yet.");
+          return true;
+        }
+        case "agent.next_urgent":
+        case "mavi.next_waiting":
+          jumpMaviWaiting(1);
+          return true;
+        case "mavi.prev_waiting":
+          jumpMaviWaiting(-1);
+          return true;
+        case "worktree.next_review":
+        case "worktree.prev_review":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if ($repoStore.currentPath) {
+            void stepWorktreeReviewFallback(action === "worktree.next_review" ? 1 : -1);
+            return true;
+          }
+          if (fromLeader) {
+            toastStore.info("Open a repository to step worktrees.");
+            return true;
+          }
+          return false;
+        case "mavi.approve":
+        case "mavi.deny":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          if (fromLeader) {
+            toastStore.info("No active Mavi permission request.");
+            return true;
+          }
+          return false;
+        case "diff.next_file":
+        case "diff.prev_file":
+        case "diff.next_hunk":
+        case "diff.prev_hunk":
+        case "diff.stage_line":
+        case "diff.unstage_line":
+        case "code.goto_definition":
+          if (dispatchKeymapSurfaceAction(action)) return true;
+          return fromLeader;
+        // These three go through the action registry, the owner of their
+        // spec 005 gates: a leader stroke must not open a surface or the dock
+        // that Settings turned off or hid.
+        case "agents.open":
+          runGatedAction("surface.agents");
+          return true;
+        case "fleet.open":
+          runGatedAction("surface.fleet");
+          return true;
+        case "palette.open":
+          openCommandPalette();
+          return true;
+        case "shortcuts.open":
+          isShortcutsOpen = true;
+          return true;
+        case "settings.open":
+          isSettingsModalOpen = true;
+          return true;
+        case "terminal.dock":
+          if ($repoStore.currentPath) runGatedAction("dock.toggle");
+          return true;
+        case "zoom.in":
+          interfaceStore.zoomIn();
+          return true;
+        case "zoom.out":
+          interfaceStore.zoomOut();
+          return true;
+        case "zoom.reset":
+          interfaceStore.resetZoom();
+          return true;
+        default:
+          return false;
+      }
+    };
+
+    /**
+     * Actions the app keymap (`resolveKeymap`: Settings overrides, feature
+     * gates) answers. `keymapStore` also binds chords for them by default; the
+     * global handler leaves those to the app keymap so there is one owner per
+     * chord. A leader stroke still dispatches them through `dispatchKeyAction`.
+     */
+    const APP_KEYMAP_ACTIONS: ReadonlySet<string> = new Set([
+      "palette.open",
+      "shortcuts.open",
+      "settings.open",
+      "terminal.dock",
+      "agents.open",
+      "fleet.open",
+      "zoom.in",
+      "zoom.out",
+      "zoom.reset",
+    ]);
+
     const handleGlobalKeydown = (e: KeyboardEvent) => {
       if (shouldSkipWebviewShortcut(e, isTauri())) return;
       const isInput =
@@ -838,6 +1022,61 @@
         if (b.feature && featureReason(b.feature, disabledFeatures) !== undefined) return false;
         return eventMatchesBinding(e, b, os);
       });
+
+      if (!isInput && keymapStore.getState().leaderActive) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        const leaderAction = keymapStore.resolveLeaderStroke(e);
+        if (leaderAction) dispatchKeyAction(leaderAction, true);
+        return;
+      }
+
+      if (!isInput && keymapStore.isLeaderTrigger(e, macos)) {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        keymapStore.enterLeader();
+        return;
+      }
+
+      if (!isInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (appBracketPrefix) {
+          const seqHit = keymapStore.resolveSequence(appBracketPrefix, e, "global");
+          if (seqHit?.kind === "unbound") {
+            appBracketPrefix = null;
+            e.preventDefault();
+            return;
+          }
+          if (seqHit?.kind === "action" && dispatchKeyAction(seqHit.action)) {
+            appBracketPrefix = null;
+            e.preventDefault();
+            return;
+          }
+        }
+        if (e.key === "[" || e.key === "]") {
+          setAppBracket(e.key);
+        } else if (e.key.toLowerCase() === "w" && appBracketPrefix) {
+          const delta = appBracketPrefix === "]" ? 1 : -1;
+          appBracketPrefix = null;
+          e.preventDefault();
+          jumpMaviWaiting(delta);
+          return;
+        } else {
+          appBracketPrefix = null;
+        }
+      } else if (!e.altKey) {
+        appBracketPrefix = null;
+      }
+
+      // A chord the reader unbound in the Keybindings editor stays unbound
+      // even where the app keymap below has a default for it.
+      const keymapHit = isInput ? null : keymapStore.resolve(e, "global", macos);
+      if (keymapHit?.kind === "unbound") {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
 
       if (matched) {
         switch (matched.id) {
@@ -908,6 +1147,17 @@
               return;
             }
             break;
+        }
+      }
+
+      if (keymapHit?.kind === "action") {
+        if (APP_KEYMAP_ACTIONS.has(keymapHit.action)) {
+          // `resolveKeymap` above owns these chords (Settings overrides and
+          // feature gates, palette toggle included); answering them here too
+          // would bypass a hidden feature or a rebinding.
+        } else if (dispatchKeyAction(keymapHit.action)) {
+          e.preventDefault();
+          return;
         }
       }
 
@@ -1522,6 +1772,7 @@
 <div
   class="gp-shell h-screen w-screen flex flex-col bg-background text-textPrimary overflow-hidden font-sans relative"
 >
+  {#if !isPopoutMode}
   <!-- Top App Navigation Bar -->
   <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("header", error)}>
     <!-- Row 1 of the header (HEADER_SPEC section 2): the title bar. The window
@@ -1719,11 +1970,15 @@
                   props={{ loadReflog: loadReflogViewer, loadSuspects: loadSuspectsList }}
                 />
               {:else if $repoStore.activeTab === "insights"}
-                <InsightsView
-                  loadPulse={loadPulseView}
-                  loadCoverage={loadCoverageViewer}
-                  loadHealth={loadHealthPanel}
-                  loadStorage={loadStoragePanel}
+                <LazyView
+                  load={loadInsightsView}
+                  name="Insights"
+                  props={{
+                    loadPulse: loadPulseView,
+                    loadCoverage: loadCoverageViewer,
+                    loadHealth: loadHealthPanel,
+                    loadStorage: loadStoragePanel,
+                  }}
                 />
               {/if}
             </div>
@@ -1886,6 +2141,7 @@
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />
     {/if}
+    <LeaderHud />
     <Tooltip />
   </svelte:boundary>
   <div data-waylode-protected="true" class="contents">
@@ -1899,4 +2155,7 @@
     {/if}
   </svelte:boundary>
   <Splash />
+  {:else}
+    <LazyView load={loadPopoutShell} name="Detached Window" />
+  {/if}
 </div>

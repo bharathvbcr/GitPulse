@@ -11,6 +11,7 @@
 import { listen } from "@tauri-apps/api/event";
 import { get, writable, type Readable } from "svelte/store";
 import { invoke } from "../ipc/invoke";
+import { diagnostics } from "../diagnostics/diagnostics";
 import { isTauri } from "../platform";
 import { isCaseInsensitiveFs, sameRepo, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
@@ -72,6 +73,12 @@ export interface SessionLedgerView {
   reconcile_pending?: boolean;
 }
 
+/** Reactive store state extending the backend wire view with client-side load/subscription error state. */
+export interface SessionLedgerStoreState extends SessionLedgerView {
+  /** Non-empty when initial ledger load or event subscription failed. */
+  error?: string | null;
+}
+
 /** Result of pre-checking whether one ledger row can be reopened right now. */
 export interface SessionReopenCheck {
   offer: SessionLedgerOffer;
@@ -85,9 +92,9 @@ const EMPTY_VIEW: SessionLedgerView = {
   unreadable_count: 0,
 };
 
-const ledgerStore = writable<SessionLedgerView>(EMPTY_VIEW);
+const ledgerStore = writable<SessionLedgerStoreState>(EMPTY_VIEW);
 
-export const sessionLedgerStore: Readable<SessionLedgerView> = {
+export const sessionLedgerStore: Readable<SessionLedgerStoreState> = {
   subscribe: ledgerStore.subscribe,
 };
 
@@ -169,8 +176,18 @@ export function subscribeSessionLedger(): () => void {
         }
         eventStop = unlisten;
       })
-      .catch(() => {});
-    void refreshSessionLedger().catch(() => {});
+      .catch((err) => {
+        if (epoch !== listenEpoch || subscriberCount === 0) return;
+        const message = formatError(err, "session-ledger");
+        diagnostics.warn("session-ledger", `Failed to subscribe to session ledger events: ${message}`);
+        ledgerStore.update((current) => ({ ...current, error: message }));
+      });
+    void refreshSessionLedger().catch((err) => {
+      if (epoch !== listenEpoch || subscriberCount === 0) return;
+      const message = formatError(err, "session-ledger");
+      diagnostics.warn("session-ledger", `Failed to load terminal session ledger: ${message}`);
+      ledgerStore.update((current) => ({ ...current, error: message }));
+    });
   }
   let active = true;
   return () => {

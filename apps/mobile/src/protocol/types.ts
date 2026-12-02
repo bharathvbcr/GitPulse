@@ -6,6 +6,7 @@ import {
   type SignedApprovalDecision,
   type SignedSteeringConfirm,
 } from "@waylode/crypto";
+import { assertSecureRelayUrl } from "../client/noiseRelayTransport";
 
 export {
   assertValidSignedApprovalDecision,
@@ -543,5 +544,6 @@ export function parsePairingQrPayload(raw: string, nowMs: number = Date.now()): 
   if (exp > nowMs + PAIRING_QR_MAX_TTL_MS) {
     throw invalid("expires_at_ms", "is more than 10 minutes in the future");
   }
+  assertSecureRelayUrl(obj.relay_url as string);
   return obj as unknown as PairingQrPayload;
 }

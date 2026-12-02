@@ -211,6 +211,27 @@ fn serve(
                 calls.fetch_add(1, Ordering::AcqRel);
                 serde_json::to_value(Vec::<WireEnded>::new())
             }
+            Request::Transcript { .. } => {
+                calls.fetch_add(1, Ordering::AcqRel);
+                serde_json::to_value(crate::terminal::TranscriptRead::Found(
+                    crate::terminal::TranscriptTail {
+                        data_b64: "aGk=".into(),
+                        bytes: 2,
+                        retained: 2,
+                        total_bytes: 2,
+                        truncated: false,
+                        rotated: false,
+                        clipped: false,
+                        gap_markers: 0,
+                        unrecorded_bytes: 0,
+                        redacted: false,
+                        live: true,
+                        settled: true,
+                        recording_error: None,
+                        run_id: None,
+                    },
+                ))
+            }
             _ => {
                 calls.fetch_add(1, Ordering::AcqRel);
                 Ok(serde_json::Value::Null)
@@ -601,6 +622,183 @@ fn a_probe_from_a_later_protocol_records_what_the_older_host_still_holds() {
 }
 
 #[test]
+fn probing_also_discovers_and_controls_legacy_ptyd_in_legacy_dir() {
+    use crate::terminal::host::legacy::LegacyStatus;
+    const { assert!(PROTOCOL > 4, "this build is the later protocol") };
+    let primary_dir = tempfile::Builder::new()
+        .prefix("ph-primary")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let fake_legacy = FakeHost::start_on(4);
+    let client = HostClient::new(HostConfig {
+        dir: primary_dir.path().to_path_buf(),
+        binary: None,
+        idle_exit: None,
+        log_dir: None,
+    });
+
+    client
+        .inner
+        .probe_other_protocols_in(PROTOCOL, Some(fake_legacy.dir.path()));
+    let hosts = client.legacy_hosts();
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(
+        hosts[0].socket,
+        fake_legacy
+            .dir
+            .path()
+            .join(crate::terminal::host::socket_name(4))
+    );
+    assert!(matches!(
+        &hosts[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1 && sessions[0].id == "term-live"
+    ));
+
+    let rescanned = client.legacy_rescan();
+    assert_eq!(rescanned.len(), 1);
+    assert!(matches!(
+        &rescanned[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1
+    ));
+
+    client.legacy_kill(4, "term-live").unwrap();
+}
+
+#[test]
+fn probing_recovers_and_controls_protocol_5_gitpulse_ptyd_in_legacy_dir() {
+    use crate::terminal::host::legacy::LegacyStatus;
+    let primary_dir = tempfile::Builder::new()
+        .prefix("ph-primary5")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    // A pre-rename `gitpulse-ptyd` speaks protocol 5, which this build (6)
+    // reaches through the legacy dialect it shares with v4.
+    const GITPULSE_PTYD_PROTOCOL: u32 = 5;
+    const { assert!(PROTOCOL != GITPULSE_PTYD_PROTOCOL) };
+    let fake_legacy = FakeHost::start_on(GITPULSE_PTYD_PROTOCOL);
+    let client = HostClient::new(HostConfig {
+        dir: primary_dir.path().to_path_buf(),
+        binary: None,
+        idle_exit: None,
+        log_dir: None,
+    });
+
+    client
+        .inner
+        .probe_other_protocols_in(PROTOCOL, Some(fake_legacy.dir.path()));
+    let hosts = client.legacy_hosts();
+    assert_eq!(hosts.len(), 1, "{hosts:?}");
+    assert_eq!(hosts[0].protocol, GITPULSE_PTYD_PROTOCOL);
+    assert!(matches!(
+        &hosts[0].status,
+        LegacyStatus::Listed { sessions, .. } if sessions.len() == 1 && sessions[0].id == "term-live"
+    ));
+
+    let transcript = client
+        .legacy_transcript(GITPULSE_PTYD_PROTOCOL, "term-live", 1024, true)
+        .unwrap();
+    assert!(matches!(
+        transcript,
+        crate::terminal::TranscriptRead::Found(tail) if tail.data_b64 == "aGk="
+    ));
+    client
+        .legacy_kill(GITPULSE_PTYD_PROTOCOL, "term-live")
+        .unwrap();
+}
+
+#[test]
+fn legacy_kill_and_transcript_fall_through_when_two_dirs_share_a_protocol() {
+    use crate::terminal::host::compat_v4::{read_frame, write_frame, HostFrame};
+    use crate::terminal::host::legacy::LegacyStatus;
+
+    let first = FakeHost::start_on(4);
+    // Replace first's v4 socket with a host holding a different session that
+    // rejects `term-live` with "no such session", so the client must fall
+    // through to `second` instead of being shadowed by `first`.
+    drop(first);
+    let dir1 = tempfile::Builder::new()
+        .prefix("ph-d1")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let dir2 = FakeHost::start_on(4);
+    let listener1 =
+        UnixListener::bind(dir1.path().join(crate::terminal::host::socket_name(4))).unwrap();
+    listener1.set_nonblocking(true).unwrap();
+    let stop1 = Arc::new(AtomicBool::new(false));
+    let stop1_bg = stop1.clone();
+    std::thread::spawn(move || {
+        while !stop1_bg.load(Ordering::Acquire) {
+            let Ok((mut stream, _)) = listener1.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            let stop_conn = stop1_bg.clone();
+            std::thread::spawn(move || {
+                while !stop_conn.load(Ordering::Acquire) {
+                    let Ok(Some((header, _))) = read_frame(&mut stream) else {
+                        return;
+                    };
+                    let header: serde_json::Value = serde_json::from_slice(&header).unwrap();
+                    let id = header["id"].as_u64().unwrap();
+                    let frame = match header["op"].as_str().unwrap() {
+                        "hello" => HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::json!({
+                                "protocol": 4,
+                                "build": "0.1.0",
+                                "pid": 111,
+                                "sessions": 1
+                            })),
+                            error: None,
+                        },
+                        "list" => HostFrame::Reply {
+                            id,
+                            ok: Some(serde_json::json!([])),
+                            error: None,
+                        },
+                        _ => HostFrame::Reply {
+                            id,
+                            ok: None,
+                            error: Some("no such session".into()),
+                        },
+                    };
+                    if write_frame(&mut stream, &frame, &[]).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let client = HostClient::new(HostConfig {
+        dir: dir1.path().to_path_buf(),
+        binary: None,
+        idle_exit: None,
+        log_dir: None,
+    });
+    // Seed both reports directly via `probe_other_protocols_in`.
+    client
+        .inner
+        .probe_other_protocols_in(PROTOCOL, Some(dir2.dir.path()));
+    let hosts = client.legacy_hosts();
+    assert_eq!(hosts.len(), 2, "{hosts:?}");
+    assert!(hosts
+        .iter()
+        .all(|h| h.protocol == 4 && matches!(h.status, LegacyStatus::Listed { .. })));
+
+    let transcript = client
+        .legacy_transcript(4, "term-live", 1024, true)
+        .unwrap();
+    assert!(matches!(
+        transcript,
+        crate::terminal::TranscriptRead::Found(_)
+    ));
+    client.legacy_kill(4, "term-live").unwrap();
+    stop1.store(true, Ordering::Release);
+}
+
+#[test]
 fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
     use crate::terminal::host::legacy::LegacyStatus;
 
@@ -608,7 +806,9 @@ fn legacy_gitpulse_dir_probe_uses_socket_protocol_for_protocol_4_host() {
         .prefix("lg")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
-    let sock_path = legacy_dir.path().join(crate::terminal::host::socket_name(4));
+    let sock_path = legacy_dir
+        .path()
+        .join(crate::terminal::host::socket_name(4));
     let listener = UnixListener::bind(&sock_path).unwrap();
     listener.set_nonblocking(true).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -731,7 +931,9 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         .prefix("ph")
         .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
         .unwrap();
-    let socket = dir.path().join(crate::terminal::host::socket_name(PROTOCOL));
+    let socket = dir
+        .path()
+        .join(crate::terminal::host::socket_name(PROTOCOL));
 
     // The dying host: it takes one connection, refuses its hello as a retiring
     // host does, then lets go of its socket.
@@ -764,9 +966,12 @@ fn a_hello_answered_as_retiring_waits_for_the_host_to_go_and_starts_another() {
         let starts = starts.clone();
         move |config: &HostConfig| {
             starts.fetch_add(1, Ordering::AcqRel);
-            let listener =
-                UnixListener::bind(config.dir.join(crate::terminal::host::socket_name(PROTOCOL)))
-                    .map_err(|e| e.to_string())?;
+            let listener = UnixListener::bind(
+                config
+                    .dir
+                    .join(crate::terminal::host::socket_name(PROTOCOL)),
+            )
+            .map_err(|e| e.to_string())?;
             std::thread::spawn(move || {
                 let Ok((stream, _)) = listener.accept() else {
                     return;

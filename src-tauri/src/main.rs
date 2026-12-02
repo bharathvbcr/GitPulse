@@ -1,15 +1,25 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod cli;
+
 /// Usage text for `--help` / `-h`. Without this the flag falls through to
 /// `waylode_lib::run()`, whose single-instance handoff raises the running
 /// app's window. `--cleaner-due` is deliberately omitted: it is launchd
 /// plumbing, not something a person types.
-const USAGE: &str = "waylode: the Waylode desktop app.\n\
+const USAGE: &str = "waylode: the Waylode desktop app and unified CLI.\n\
 \n\
-Run it with no arguments to open the app; it takes none for normal use.\n\
-The command-line tools are separate binaries: `waylode-mcp` (tools, describe,\n\
-call, read) queries and drives Waylode from a shell, and `waylode-hook` is the\n\
-hook executable agent hosts invoke.\n";
+Run it with no arguments (or a repository path) to open the desktop app.\n\
+\n\
+SUBCOMMANDS:\n\
+    status [--repo <path>] [--json]   Show Waylode, sandbox, harness, and repo status\n\
+    doctor [--fix] [--json]           Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
+    open <path>                       Open a repository in the desktop app\n\
+    worktree <args...>                Delegate to the waylode-worktree engine\n\
+\n\
+COMPANION TOOLS:\n\
+The MCP and hook tools also exist as standalone binaries: `waylode-mcp` (tools,\n\
+describe, call, read) queries and drives Waylode from a shell, and `waylode-hook`\n\
+is the hook executable agent hosts invoke.\n";
 
 /// Arguments that are answered before the app starts: `--help` and `-h`, as
 /// the first argument only. Every other invocation, including none, launchd's
@@ -40,6 +50,17 @@ fn main() {
         write_usage(&mut std::io::stdout().lock(), &text);
         std::process::exit(code);
     }
+    if let Some(parsed) = cli::parse_args(&args) {
+        let code = match parsed {
+            Ok(cmd) => cli::execute(cmd),
+            Err(err) => {
+                use std::io::Write as _;
+                let _ = writeln!(std::io::stderr().lock(), "waylode: {err}");
+                2
+            }
+        };
+        waylode_lib::procguard::exit(code);
+    }
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "--cleaner-due")
@@ -49,8 +70,19 @@ fn main() {
         // limit is routine, and only one that fell short is worth a line.
         waylode_lib::logging::init_for_headless_tick();
         // Carry over legacy GitPulse/ -> Waylode/ profile data before any
-        // headless cleaner policy or store opens in Waylode/.
-        waylode_lib::tool_config::migrate_profile_dir();
+        // headless cleaner policy or store opens in Waylode/. No window here
+        // to ask about a live GitPulse process holding a lock, so a blocked
+        // migration is never retried. The identifier is `None`: on macOS the
+        // bundle's own identifier decides and the argument is ignored; off
+        // macOS `run()` reads it from the Tauri app's config, which this tick
+        // never builds, and `None` leaves the profile alone. A migration that
+        // did not finish ends this tick before the cleaner runs: cleaning an
+        // empty Waylode/ profile is what aborting the migration prevents.
+        // launchd runs the next tick in 60 s.
+        if let Err(reason) = waylode_lib::tool_config::migrate_profile_dir(None, |_| false) {
+            log::error!("Background cleanup skipped, profile migration blocked: {reason}");
+            waylode_lib::procguard::exit(1);
+        }
         let _signals = waylode_lib::procguard::install_signal_handlers();
         let limits = waylode_lib::limits::raise_open_file_limit();
         if !limits.is_sufficient() {

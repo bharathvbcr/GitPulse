@@ -12,6 +12,7 @@ import {
   openTab,
   openAttachedChildTab,
   openFileTab,
+  setTabFile,
   fileTabFor,
   canRepointFileTab,
   keepFileTabFor,
@@ -810,8 +811,9 @@ describe("orchestrated child tabs (openAttachedChildTab)", () => {
       ...mod.LAUNCHERS.map((l) => l.kind),
       "file",
     ]);
+    // "Files" is a tab of opened files; "Explorer" names only the file tree.
     expect(mod.dockTabTypesFor(true).find((t: { kind: string }) => t.kind === "file")?.label).toBe(
-      "Explorer",
+      "Files",
     );
     expect(mod.offeredDockTabKind("file", false)).toBe("file");
     expect(mod.offeredDockTabKind("browser", false)).toBe("shell");
@@ -930,6 +932,82 @@ describe("kept file tabs (a double-click keeps the file)", () => {
     expect(next.id).toBe(bId);
     expect(next.opened).toBe(false);
     expect(next.state.tabs.find((t) => t.id === aId)?.filePath).toBe("src/a.ts");
+  });
+});
+
+describe("folderMode file tabs", () => {
+  const folder = "/Users/someone/Code/content/shorts/111-how-i-build";
+
+  it("opens, matches, and reuses folderMode file tabs separately from git checkout tabs", () => {
+    const start = initialState("claude");
+    const repoFile = openFileTab(start, {
+      filePath: "README.md",
+      checkout: folder,
+      line: 1,
+      focus: false,
+    });
+    expect(repoFile.opened).toBe(true);
+    expect(repoFile.state.tabs.find((t) => t.id === repoFile.id)?.folderMode).toBeUndefined();
+
+    // Same checkout path in folderMode gets its own tab instead of reusing the non-folderMode tab.
+    const folderFile = openFileTab(repoFile.state, {
+      filePath: "SHORTS.md",
+      checkout: folder,
+      folderMode: true,
+      line: 12,
+      focus: false,
+    });
+    expect(folderFile.opened).toBe(true);
+    expect(folderFile.id).not.toBe(repoFile.id);
+    const fTab = folderFile.state.tabs.find((t) => t.id === folderFile.id)!;
+    expect(fTab.folderMode).toBe(true);
+    expect(fTab.checkout).toBe(folder);
+    expect(fTab.filePath).toBe("SHORTS.md");
+
+    // fileTabFor isolates folderMode: true vs false.
+    expect(fileTabFor(folderFile.state, "SHORTS.md", folder, true)?.id).toBe(folderFile.id);
+    expect(fileTabFor(folderFile.state, "SHORTS.md", folder, false)?.id).toBe(repoFile.id);
+    expect(fileTabFor(folderFile.state, "README.md", folder)?.id).toBe(repoFile.id);
+
+    // Subsequent folderMode open in the same folder reuses the folderMode tab.
+    const secondFolderFile = openFileTab(folderFile.state, {
+      filePath: "NOTES.md",
+      checkout: folder,
+      folderMode: true,
+      line: 5,
+      focus: false,
+    });
+    expect(secondFolderFile.opened).toBe(false);
+    expect(secondFolderFile.id).toBe(folderFile.id);
+    const updatedTab = secondFolderFile.state.tabs.find((t) => t.id === folderFile.id)!;
+    expect(updatedTab.filePath).toBe("NOTES.md");
+    expect(updatedTab.folderMode).toBe(true);
+  });
+
+  it("preserves or resets folderMode appropriately when setTabFile retargets a tab", () => {
+    const opened = openFileTab(initialState("claude"), {
+      filePath: "SHORTS.md",
+      checkout: folder,
+      folderMode: true,
+      focus: false,
+    });
+    const id = opened.id!;
+
+    // Staying in the same folder without specifying folderMode keeps folderMode: true.
+    const sameFolder = setTabFile(opened.state, id, "OUTLINE.md", 8);
+    expect(sameFolder.tabs.find((t) => t.id === id)?.folderMode).toBe(true);
+
+    // Explicitly passing folderMode: false clears folderMode.
+    const cleared = setTabFile(sameFolder, id, "OUTLINE.md", 9, null, { folderMode: false });
+    expect(cleared.tabs.find((t) => t.id === id)?.folderMode).toBeUndefined();
+
+    // Retargeting to a different checkout without passing folderMode resets folderMode.
+    const retargeted = setTabFile(sameFolder, id, "src/App.svelte", 3, null, {
+      checkout: "/Users/someone/Code/devtools/GitPulse",
+    });
+    const retargetedTab = retargeted.tabs.find((t) => t.id === id)!;
+    expect(retargetedTab.checkout).toBe("/Users/someone/Code/devtools/GitPulse");
+    expect(retargetedTab.folderMode).toBeUndefined();
   });
 });
 

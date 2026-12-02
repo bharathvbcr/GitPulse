@@ -3,6 +3,8 @@
   // changes, so unrelated store publications cost O(1) and the exact parsed
   // row objects survive (keeping memoized word-diff segments attached).
   import { createParseCache, type AnnotatedDiffLine } from "../diff/wordDiff";
+  import { gitHeaderSides, parseHeaderPath, stripSidePrefix } from "../diff/gitPaths";
+  import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
   import { composeLineSpans, shiftMatches, type DiffSpan, type Range } from "../diff/highlight";
@@ -10,7 +12,8 @@
   import { get } from "svelte/store";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
-  import { rowHeight } from "../ui/density";
+  import { rowHeight, scaledRowHeight } from "../ui/density";
+  import { isSurfaceShortcutEligible, isSurfaceShortcutVisible } from "../ui/shortcutGuards";
 
   const parseCache = createParseCache();
 
@@ -48,6 +51,191 @@
     spanCache.set(line, { sig, spans });
     return spans;
   }
+
+  export const CONTEXT_EXPAND_STEP = 20;
+
+  export interface HunkExpansionMeta {
+    key: string;
+    filePath: string;
+    canExpandAbove: number;
+    canExpandBelow: boolean;
+    canExpandBelowCount: number | null;
+  }
+
+  /**
+   * Splices requested extra context lines from `fileLinesByPath` around `@@`
+   * hunks and computes per-hunk expansion bounds without mutating `baseLines`.
+   */
+  export function expandDiffLinesWithContext(
+    baseLines: readonly AnnotatedDiffLine[],
+    fallbackFilePath: string | null,
+    fileLinesByPath: ReadonlyMap<string, readonly string[]>,
+    expandedAbove: ReadonlyMap<string, number>,
+    expandedBelow: ReadonlyMap<string, number>,
+  ): {
+    lines: AnnotatedDiffLine[];
+    hunkMetaByHeaderLine: Map<AnnotatedDiffLine, HunkExpansionMeta>;
+  } {
+    const hunkMetaByHeaderLine = new Map<AnnotatedDiffLine, HunkExpansionMeta>();
+    const hasExpansions = expandedAbove.size > 0 || expandedBelow.size > 0;
+    const out: AnnotatedDiffLine[] = [];
+
+    let activePath = fallbackFilePath ?? "";
+    let isDeletedFile = false;
+    let hunkIdxInFile = 0;
+    let prevHunkEndNew = 0;
+
+    let i = 0;
+    while (i < baseLines.length) {
+      const line = baseLines[i];
+      if (line.type === "meta" && line.content.startsWith("diff --git ")) {
+        isDeletedFile = false;
+        hunkIdxInFile = 0;
+        prevHunkEndNew = 0;
+        const sides = gitHeaderSides(line.content);
+        if (sides) activePath = sides[1];
+        if (hasExpansions) out.push(line);
+        i += 1;
+        continue;
+      }
+      if (line.type === "meta" && line.content.startsWith("+++ ")) {
+        const parsed = parseHeaderPath(line.content);
+        if (parsed === "/dev/null") {
+          isDeletedFile = true;
+        } else if (parsed) {
+          activePath = stripSidePrefix(parsed, "b");
+        }
+        if (hasExpansions) out.push(line);
+        i += 1;
+        continue;
+      }
+      if (line.type === "hdr" && line.content.startsWith("@@")) {
+        let hunkEnd = i + 1;
+        let hasNextHunkInFile = false;
+        while (hunkEnd < baseLines.length) {
+          const next = baseLines[hunkEnd];
+          if (next.type === "meta" && next.content.startsWith("diff --git ")) break;
+          if (next.type === "hdr" && next.content.startsWith("@@")) {
+            hasNextHunkInFile = true;
+            break;
+          }
+          hunkEnd += 1;
+        }
+
+        const body = baseLines.slice(i + 1, hunkEnd);
+        const nums = parseHunkHeaderNumbers(line.content);
+        const firstBody = body.find((b) => b.type !== "meta");
+        let lastBody: AnnotatedDiffLine | undefined;
+        for (let b = body.length - 1; b >= 0; b -= 1) {
+          if (body[b].type !== "meta") {
+            lastBody = body[b];
+            break;
+          }
+        }
+        const firstNew = firstBody?.newNo ?? nums.new_start;
+        const firstOld = firstBody?.oldNo ?? nums.old_start;
+        const lastNew = lastBody?.newNo ?? (nums.new_start + Math.max(0, nums.new_lines - 1));
+        const lastOld = lastBody?.oldNo ?? (nums.old_start + Math.max(0, nums.old_lines - 1));
+
+        const key = `${activePath}\u0000${hunkIdxInFile}`;
+        const minNewAbove = Math.max(1, prevHunkEndNew + 1);
+        const gapAbove = firstNew > 0 ? Math.max(0, firstNew - minNewAbove) : 0;
+        const fileLines = activePath && !isDeletedFile ? fileLinesByPath.get(activePath) : undefined;
+
+        const gapOld = firstOld > 0 ? firstOld - 1 : 0;
+        const reqAbove = expandedAbove.get(key) ?? 0;
+        const actualAbove = fileLines ? Math.min(reqAbove, gapAbove, gapOld) : 0;
+        const remainingAbove = isDeletedFile || !activePath || firstOld <= 1 ? 0 : Math.max(0, gapAbove - actualAbove);
+
+        const reqBelow = !hasNextHunkInFile ? (expandedBelow.get(key) ?? 0) : 0;
+        const maxBelow = fileLines && lastNew > 0 ? Math.max(0, fileLines.length - lastNew) : 0;
+        const actualBelow = !hasNextHunkInFile && fileLines ? Math.min(reqBelow, maxBelow) : 0;
+        const canExpandBelowCount =
+          !hasNextHunkInFile && fileLines ? Math.max(0, maxBelow - actualBelow) : null;
+        const canExpandBelow =
+          !hasNextHunkInFile &&
+          !isDeletedFile &&
+          activePath.length > 0 &&
+          lastNew > 0 &&
+          (canExpandBelowCount === null || canExpandBelowCount > 0);
+
+        const aboveRows: AnnotatedDiffLine[] = [];
+        if (hasExpansions && fileLines && actualAbove > 0) {
+          for (let offset = actualAbove; offset >= 1; offset -= 1) {
+            const newNo = firstNew - offset;
+            const oldNo = firstOld - offset;
+            if (newNo >= 1 && newNo - 1 < fileLines.length) {
+              aboveRows.push({
+                type: "ctx",
+                content: ` ${fileLines[newNo - 1]}`,
+                oldNo: oldNo >= 1 ? oldNo : undefined,
+                newNo,
+              });
+            }
+          }
+        }
+        const belowRows: AnnotatedDiffLine[] = [];
+        if (hasExpansions && fileLines && actualBelow > 0) {
+          for (let offset = 1; offset <= actualBelow; offset += 1) {
+            const newNo = lastNew + offset;
+            const oldNo = lastOld + offset;
+            if (newNo >= 1 && newNo - 1 < fileLines.length) {
+              belowRows.push({
+                type: "ctx",
+                content: ` ${fileLines[newNo - 1]}`,
+                oldNo: oldNo >= 1 ? oldNo : undefined,
+                newNo,
+              });
+            }
+          }
+        }
+
+        const addedAbove = aboveRows.length;
+        const addedBelow = belowRows.length;
+        let emittedHeader = line;
+        if (hasExpansions && (addedAbove > 0 || addedBelow > 0)) {
+          const suffixMatch = /^@@\s+-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(.*)$/.exec(line.content);
+          const suffix = suffixMatch ? suffixMatch[1] : "";
+          const nextOldStart = Math.max(1, nums.old_start - addedAbove);
+          const nextOldLines = nums.old_lines + addedAbove + addedBelow;
+          const nextNewStart = Math.max(1, nums.new_start - addedAbove);
+          const nextNewLines = nums.new_lines + addedAbove + addedBelow;
+          emittedHeader = {
+            ...line,
+            content: `@@ -${nextOldStart},${nextOldLines} +${nextNewStart},${nextNewLines} @@${suffix}`,
+          };
+        }
+
+        hunkMetaByHeaderLine.set(emittedHeader, {
+          key,
+          filePath: activePath,
+          canExpandAbove: remainingAbove,
+          canExpandBelow,
+          canExpandBelowCount,
+        });
+
+        if (hasExpansions) {
+          out.push(emittedHeader);
+          for (const row of aboveRows) out.push(row);
+          for (const b of body) out.push(b);
+          for (const row of belowRows) out.push(row);
+        }
+
+        prevHunkEndNew = Math.max(prevHunkEndNew, lastNew + addedBelow);
+        hunkIdxInFile += 1;
+        i = hunkEnd;
+        continue;
+      }
+
+      if (hasExpansions) out.push(line);
+      i += 1;
+    }
+
+    return {
+      lines: hasExpansions ? out : (baseLines as AnnotatedDiffLine[]),
+      hunkMetaByHeaderLine,
+    };
+  }
 </script>
 
 <script lang="ts">
@@ -82,15 +270,22 @@
     ChevronUp,
     Code,
     Copy,
+    ExternalLink,
     Eye,
     FileCode,
     GitBranch,
     History,
+    MessageSquare,
+    MessageSquarePlus,
     AlertTriangle,
     Palette,
     PanelLeftOpen,
+    PictureInPicture2,
+    Send,
+    Trash2,
     WrapText,
   } from "@lucide/svelte";
+  import { openPopoutWindow } from "../windowing/popout";
   import LazyMount from "./LazyMount.svelte";
   import FindField from "./FindField.svelte";
   import { pageSearchScope, registerPageSearch } from "../search/pageSearch.svelte";
@@ -161,13 +356,19 @@
   import {
     getImpactAtRung,
     getImpactLayeredMany,
+    getNeighbors,
     cancelCodeintelQuery,
     newCodeintelCancelToken,
     symbolsForFile,
   } from "../codeintel/client";
+  import {
+    extractIdentifierAt,
+    pickIdentifierOnLine,
+    resolveSymbolDefinition,
+  } from "../codeintel/inlineNavigation";
+  import { requestReveal } from "../files/revealRequests";
   import { hunkSymbolLabels, type HunkLineRange } from "../diff/symbolGroups";
   import { openSuspectsFor } from "../codeintel/openSuspects";
-  import { parseHunkHeaderNumbers } from "../diff/patchBuilder";
   import { previewMarkers } from "../codeintel/previewStore";
   import {
     composeLayeredImpacts,
@@ -183,15 +384,28 @@
   import RungFilterControl from "./RungFilterControl.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { copyText } from "../desktop/clipboard";
+  import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
+  import { sendToAgentFromPage } from "../terminal/sendFromPage";
+  import { composeMaviThread } from "../mavi/navigate";
+  import { stepUnviewedFile, viewedFilesStore } from "../diff/viewedFiles";
+  import {
+    dispatchReviewCommentsToAgent,
+    reviewCommentsStore,
+    type AddReviewCommentInput,
+    type ReviewCommentSide,
+  } from "../diff/reviewComments";
   import { toastStore } from "../stores/toastStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { isMacOS } from "../platform";
   import { reportFailure } from "../stores/mutationOutcome";
   import { observeResize } from "../dom/observeResize";
 
   // Fixed row geometry keeps the virtualized window math trivial and lets a
   // half-million-line agent diff render exactly like a twenty-line one.
-  // Row height follows the Compact/Spacious setting like the branch list
-  // and commit table already did; this pane used to ignore it entirely.
-  let ROW_HEIGHT = $derived(rowHeight("diff", $densityStore));
+  // Row height follows both Density and UI font scale so zoomed code never clips.
+  let ROW_HEIGHT = $derived(
+    scaledRowHeight(rowHeight("diff", $densityStore), Math.round(($interfaceStore.uiFontScale || 1) * 100)),
+  );
   /**
    * How many diff lines may be wrapped at once.
    *
@@ -469,7 +683,26 @@
         ? "Partial data — the diff is truncated, so staging would silently stage less than this hunk shows"
         : undefined,
   );
-  let lines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
+  let baseLines = $derived(cutByRenderer ? allLines.slice(0, MAX_RENDER_LINES) : allLines);
+  let fileContextCache = $state<Map<string, readonly string[]>>(new Map());
+  let expandedAbove = $state<Map<string, number>>(new Map());
+  let expandedBelow = $state<Map<string, number>>(new Map());
+  let expandingHunkKey = $state<string | null>(null);
+
+  $effect(() => {
+    void allLines;
+    untrack(() => {
+      if (fileContextCache.size > 0) fileContextCache = new Map();
+      if (expandedAbove.size > 0) expandedAbove = new Map();
+      if (expandedBelow.size > 0) expandedBelow = new Map();
+      expandingHunkKey = null;
+    });
+  });
+
+  let expandedDiff = $derived(
+    expandDiffLinesWithContext(baseLines, currentFilePath, fileContextCache, expandedAbove, expandedBelow),
+  );
+  let lines = $derived(expandedDiff.lines);
   // Only add/del/ctx rows are diff lines: hdr/meta/binary are chrome, so the
   // "N lines" stat means what a diff reader expects it to mean (and an empty
   // parse — no rows at all — reaches the EmptyState branch).
@@ -521,6 +754,7 @@
   );
   const churn = $derived(churnSummary(outline.additions, outline.deletions));
   const singleSection = $derived(outline.files.length === 1 && !outline.headerless ? outline.files[0] : null);
+  const activeViewedPath = $derived(singleSection?.path ?? currentFilePath);
 
   const splitModel = $derived(buildSplitRows(lines));
   const splitRows = $derived(splitModel.rows);
@@ -749,11 +983,13 @@
    * never invent groups from a stale generation.
    */
   let hunkSymbols = $state<Map<string, string>>(new Map());
+  let hunkSymbolCounts = $state<Map<string, { callers: number; callees: number; incomplete: boolean }>>(new Map());
   const currentHunkSymbol = $derived.by(() => {
     if (!currentSection || !currentHunk) return "";
     const key = `${currentSection.path}#${currentHunk.index}`;
     return hunkSymbols.get(key) ?? "";
   });
+  const currentHunkCounts = $derived(currentHunkSymbol ? (hunkSymbolCounts.get(currentHunkSymbol) ?? null) : null);
 
   /**
    * Last (repo, path, commit, hunk headers) the symbol lookup ran for. A plain
@@ -814,12 +1050,45 @@
           const page = await symbolsForFile(repo, path, headSha);
           if (!guard.isLive()) return;
           if (!page.available || !page.head_matches) continue;
-          hunkSymbols = hunkSymbolLabels(hunks, page.items);
+          const labels = hunkSymbolLabels(hunks, page.items);
+          hunkSymbols = labels;
+          const uniqueTargets = [...new Set([...labels.values()].filter(Boolean))].slice(0, 12);
+          if (uniqueTargets.length > 0) {
+            void getNeighbors(repo, uniqueTargets)
+              .then((rows) => {
+                if (!guard.isLive()) return;
+                const nextCounts = new Map<string, { callers: number; callees: number; incomplete: boolean }>();
+                for (const row of rows) {
+                  nextCounts.set(row.target, {
+                    callers: row.callers.total,
+                    callees: row.callees.total,
+                    incomplete: Boolean(
+                      row.callers.walk_incomplete ||
+                        row.callers.truncated ||
+                        row.callees.walk_incomplete ||
+                        row.callees.truncated,
+                    ),
+                  });
+                }
+                hunkSymbolCounts = nextCounts;
+              })
+              .catch(() => {
+                if (guard.isLive()) hunkSymbolCounts = new Map();
+              });
+          } else {
+            hunkSymbolCounts = new Map();
+          }
           return;
         }
-        if (guard.isLive()) hunkSymbols = new Map();
+        if (guard.isLive()) {
+          hunkSymbols = new Map();
+          hunkSymbolCounts = new Map();
+        }
       } catch {
-        if (guard.isLive()) hunkSymbols = new Map();
+        if (guard.isLive()) {
+          hunkSymbols = new Map();
+          hunkSymbolCounts = new Map();
+        }
       }
     })();
   });
@@ -833,6 +1102,219 @@
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
+
+  const viewedScopeKey = $derived(
+    `${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}\u0000${isStaged ? "1" : "0"}`,
+  );
+  const viewedFiles = $derived(new Set($viewedFilesStore[viewedScopeKey] ?? []));
+  let collapseViewed = $state(false);
+
+  function setFileViewed(path: string, viewed: boolean): void {
+    viewedFilesStore.setViewed(viewedScopeKey, path, viewed);
+  }
+
+  const reviewScopeKey = $derived(
+    `diff:${$currentRepoPath ?? ""}\u0000${currentCommitId ?? ""}\u0000${compareBase ?? ""}`,
+  );
+  const reviewComments = $derived($reviewCommentsStore[reviewScopeKey] ?? []);
+  const reviewCommentsByFile = $derived.by(() => {
+    const counts = new Map<string, number>();
+    for (const c of reviewComments) {
+      counts.set(c.filePath, (counts.get(c.filePath) ?? 0) + 1);
+    }
+    return counts;
+  });
+  let commentComposer = $state<{
+    filePath: string;
+    startLine: number;
+    endLine: number;
+    side: ReviewCommentSide;
+    snippet: string;
+  } | null>(null);
+  let commentDraftNote = $state("");
+  let commentsDrawerOpen = $state(false);
+  let sendingReviewComments = $state(false);
+
+  function lineAnchorInfo(index: number): {
+    filePath: string;
+    lineNumber: number;
+    side: ReviewCommentSide;
+    snippet: string;
+  } | null {
+    const line = lines[index];
+    if (!line || line.type === "hdr" || line.type === "meta" || line.type === "binary") return null;
+    const filePath = languagePathForLine(outline, index, activeViewedPath) ?? activeViewedPath ?? "";
+    if (!filePath) return null;
+    const side: ReviewCommentSide = line.type === "del" ? "old" : line.type === "add" ? "new" : "ctx";
+    const lineNumber = side === "old" ? (line.oldNo ?? line.newNo ?? 0) : (line.newNo ?? line.oldNo ?? 0);
+    if (lineNumber <= 0) return null;
+    return { filePath, lineNumber, side, snippet: line.content };
+  }
+
+  function openCommentForLine(index: number): void {
+    const info = lineAnchorInfo(index);
+    if (!info) return;
+    commentComposer = {
+      filePath: info.filePath,
+      startLine: info.lineNumber,
+      endLine: info.lineNumber,
+      side: info.side,
+      snippet: info.snippet,
+    };
+    commentDraftNote = "";
+  }
+
+  function openCommentForSelection(): void {
+    if (selectedLines.size === 0) return;
+    const indices = [...selectedLines].sort((a, b) => a - b);
+    const infos = indices.map((idx) => lineAnchorInfo(idx)).filter((v): v is NonNullable<typeof v> => v !== null);
+    if (infos.length === 0) return;
+    const first = infos[0];
+    const sameFile = infos.filter((i) => i.filePath === first.filePath);
+    const startLine = Math.min(...sameFile.map((i) => i.lineNumber));
+    const endLine = Math.max(...sameFile.map((i) => i.lineNumber));
+    commentComposer = {
+      filePath: first.filePath,
+      startLine,
+      endLine,
+      side: first.side,
+      snippet: sameFile.map((i) => i.snippet).join("\n"),
+    };
+    commentDraftNote = "";
+  }
+
+  function submitReviewComment(): void {
+    if (!commentComposer || !commentDraftNote.trim()) return;
+    const input: AddReviewCommentInput = {
+      scopeKey: reviewScopeKey,
+      filePath: commentComposer.filePath,
+      startLine: commentComposer.startLine,
+      endLine: commentComposer.endLine,
+      side: commentComposer.side,
+      snippet: commentComposer.snippet,
+      note: commentDraftNote.trim(),
+    };
+    reviewCommentsStore.add(input);
+    commentComposer = null;
+    commentDraftNote = "";
+  }
+
+  function lineCommentCount(index: number): number {
+    if (reviewComments.length === 0) return 0;
+    const info = lineAnchorInfo(index);
+    if (!info) return 0;
+    return reviewComments.filter(
+      (c) =>
+        c.filePath === info.filePath &&
+        c.side === info.side &&
+        info.lineNumber >= c.startLine &&
+        info.lineNumber <= c.endLine,
+    ).length;
+  }
+
+  async function sendReviewComments(target: "terminal" | "mavi"): Promise<void> {
+    if (reviewComments.length === 0 || sendingReviewComments) return;
+    sendingReviewComments = true;
+    try {
+      const res = await dispatchReviewCommentsToAgent(
+        reviewComments,
+        {
+          target,
+          checkout: $currentRepoPath ?? undefined,
+          label: changeLabel,
+        },
+        {
+          sendToTerminal: (text, checkout) => sendToAgentFromPage(text, checkout),
+          sendToMavi: (text) => composeMaviThread(text),
+        },
+      );
+      if (res.sent) {
+        toastStore.success(
+          target === "mavi"
+            ? `Opened Mavi composer with ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"}.`
+            : `Sent ${reviewComments.length} review comment${reviewComments.length === 1 ? "" : "s"} to agent.`,
+        );
+      }
+    } finally {
+      sendingReviewComments = false;
+    }
+  }
+
+  async function openActiveInPreferredEditor(): Promise<void> {
+    const repo = $currentRepoPath;
+    const path = activeViewedPath ?? currentSection?.path ?? currentFilePath;
+    if (!repo || !path) return;
+    let line: number | undefined;
+    if (selectedLines.size > 0) {
+      const firstIdx = Math.min(...selectedLines);
+      const selected = lines[firstIdx];
+      line = selected?.newNo ?? selected?.oldNo;
+    } else if (currentHunk) {
+      line = parseHunkHeaderNumbers(currentHunk.header).new_start;
+    } else {
+      const top = lines[topLineIndex];
+      line = top?.newNo ?? top?.oldNo;
+    }
+    try {
+      await openInPreferredEditor(repo, path, { line: line && line > 0 ? line : undefined });
+    } catch (err) {
+      reportEditorFailure(err);
+    }
+  }
+
+  function stepUnviewed(delta: 1 | -1): void {
+    const entry = stepUnviewedFile(
+      rail,
+      $repoStore.selectedFilePath,
+      $repoStore.selectedIsStaged,
+      viewedFiles,
+      delta,
+    );
+    if (!entry) {
+      toastStore.info("All files in this diff are marked viewed.");
+      return;
+    }
+    openRailEntry(entry);
+  }
+
+  let canExpandContext = $derived(
+    Boolean($currentRepoPath && !truncatedSource && !(isWorkingTreeFile && isStaged)),
+  );
+
+  async function expandHunkContext(meta: HunkExpansionMeta, direction: "above" | "below"): Promise<void> {
+    if (!canExpandContext || !meta.filePath || expandingHunkKey === meta.key) return;
+    const repoPath = $currentRepoPath;
+    if (!repoPath) return;
+    expandingHunkKey = meta.key;
+    try {
+      if (!fileContextCache.has(meta.filePath)) {
+        const raw = await invoke<string>("cmd_get_file_content", {
+          repoPath,
+          filePath: meta.filePath,
+          commitId: currentCommitId || null,
+        });
+        const split = raw.split(/\r?\n/);
+        if (split.length > 0 && split[split.length - 1] === "") split.pop();
+        const nextCache = new Map(fileContextCache);
+        nextCache.set(meta.filePath, split);
+        fileContextCache = nextCache;
+      }
+      if (direction === "above") {
+        const next = new Map(expandedAbove);
+        next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
+        expandedAbove = next;
+      } else {
+        const next = new Map(expandedBelow);
+        next.set(meta.key, (next.get(meta.key) ?? 0) + CONTEXT_EXPAND_STEP);
+        expandedBelow = next;
+      }
+      selectedLines = new Set();
+    } catch (err) {
+      toastStore.error(`Couldn't load context for ${meta.filePath}: ${formatError(err)}`);
+    } finally {
+      if (expandingHunkKey === meta.key) expandingHunkKey = null;
+    }
+  }
 
   const details = $derived($graphStore.selectedCommitDetails);
 
@@ -1082,10 +1564,133 @@
    * diff already. Typing targets are excluded so the commit-message box and
    * the search field keep their own arrow behaviour.
    */
+  let bracketPrefix: "[" | "]" | null = null;
+  let bracketTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function setBracketPrefix(prefix: "[" | "]"): void {
+    bracketPrefix = prefix;
+    if (bracketTimer !== null) clearTimeout(bracketTimer);
+    bracketTimer = setTimeout(() => {
+      bracketPrefix = null;
+      bracketTimer = null;
+    }, 800);
+  }
+
+  let pendingDiffGdPrefix = false;
+  let pendingDiffGdTimer: ReturnType<typeof setTimeout> | null = null;
+
+  async function jumpToDiffSymbol(symbolName: string): Promise<void> {
+    const repo = $currentRepoPath;
+    if (!repo || !symbolName) return;
+    const currentPath = activeViewedPath ?? currentSection?.path ?? currentFilePath ?? "";
+    const resolved = await resolveSymbolDefinition(repo, symbolName, currentPath);
+    if (!resolved) {
+      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      return;
+    }
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code");
+  }
+
+  function handleDiffTokenClick(event: MouseEvent, line: AnnotatedDiffLine, spanText: string): void {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const body =
+      line.content.length > 0 && (line.content[0] === "+" || line.content[0] === "-" || line.content[0] === " ")
+        ? line.content.slice(1)
+        : line.content;
+    const ident =
+      pickIdentifierOnLine(spanText, 1) ??
+      extractIdentifierAt(body, 1)?.name ??
+      pickIdentifierOnLine(body, 1);
+    if (!ident) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void jumpToDiffSymbol(ident);
+  }
+
+  function activeDiffIdentifier(): string | null {
+    const firstSelectedIdx = selectedLines.size > 0 ? Math.min(...selectedLines) : -1;
+    if (firstSelectedIdx >= 0 && lines[firstSelectedIdx]) {
+      const text = lines[firstSelectedIdx].content.slice(1);
+      const ident = pickIdentifierOnLine(text, 1);
+      if (ident) return ident;
+    }
+    if (currentHunkSymbol) return currentHunkSymbol;
+    return null;
+  }
+
+  $effect(() => () => {
+    if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
+  });
+
+  const DIFF_OWNED_ACTIONS = new Set([
+    "diff.next_file",
+    "diff.prev_file",
+    "diff.next_hunk",
+    "diff.prev_hunk",
+    "diff.stage_line",
+    "diff.unstage_line",
+    "code.goto_definition",
+  ]);
+
+  function runDiffKeyAction(action: string): boolean {
+    switch (action) {
+      case "diff.next_file":
+        stepUnviewed(1);
+        return true;
+      case "diff.prev_file":
+        stepUnviewed(-1);
+        return true;
+      case "diff.next_hunk":
+        stepChange(1);
+        return true;
+      case "diff.prev_hunk":
+        stepChange(-1);
+        return true;
+      case "diff.stage_line":
+        if (!isWorkingTreeFile || isStaged || stagingBlocked) return false;
+        if (selectedLines.size > 0) void stageSelected(true);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "diff.unstage_line":
+        if (!isWorkingTreeFile || !isStaged || stagingBlocked) return false;
+        if (selectedLines.size > 0) void stageSelected(false);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return true;
+      case "code.goto_definition": {
+        const ident = activeDiffIdentifier();
+        if (ident) {
+          void jumpToDiffSymbol(ident);
+          return true;
+        }
+        return false;
+      }
+      default:
+        return false;
+    }
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(rootEl)) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action && runDiffKeyAction(action)) {
+        rawEvent.preventDefault();
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
+
   function onWindowKeydown(event: KeyboardEvent): void {
     // A handler nearer the key (the find box, a popover, a dialog) has already
     // answered it; this one is on the window and must not answer it twice.
     if (event.defaultPrevented) return;
+    const macos = isMacOS();
+    if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
+    if (!isSurfaceShortcutVisible(rootEl)) return;
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName;
     const typing =
@@ -1128,6 +1733,139 @@
       event.preventDefault();
       stepSearch(event.shiftKey ? -1 : 1);
       return;
+    }
+    if (
+      !typing &&
+      !onControl &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      (nothingFocused || inPane)
+    ) {
+      if (!event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (pendingDiffGdPrefix) {
+          const gdSeqHit =
+            keymapStore.resolveSequence("g", event, "diff") ??
+            keymapStore.resolveSequence("g", event, "view:code");
+          if (gdSeqHit?.kind === "unbound") {
+            pendingDiffGdPrefix = false;
+            if (pendingDiffGdTimer !== null) {
+              clearTimeout(pendingDiffGdTimer);
+              pendingDiffGdTimer = null;
+            }
+            event.preventDefault();
+            return;
+          }
+          if (gdSeqHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(gdSeqHit.action)) {
+            pendingDiffGdPrefix = false;
+            if (pendingDiffGdTimer !== null) {
+              clearTimeout(pendingDiffGdTimer);
+              pendingDiffGdTimer = null;
+            }
+            if (runDiffKeyAction(gdSeqHit.action)) {
+              event.preventDefault();
+            }
+            return;
+          }
+        }
+        if (bracketPrefix) {
+          const seqHit = keymapStore.resolveSequence(bracketPrefix, event, "diff");
+          if (seqHit?.kind === "unbound") {
+            bracketPrefix = null;
+            event.preventDefault();
+            return;
+          }
+          if (seqHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(seqHit.action)) {
+            if (runDiffKeyAction(seqHit.action)) {
+              bracketPrefix = null;
+              event.preventDefault();
+              return;
+            }
+          }
+        }
+      }
+      const keyHit = keymapStore.resolve(event, "diff", macos);
+      if (keyHit?.kind === "unbound") {
+        event.preventDefault();
+        return;
+      }
+      if (keyHit?.kind === "action" && DIFF_OWNED_ACTIONS.has(keyHit.action)) {
+        if (runDiffKeyAction(keyHit.action)) {
+          event.preventDefault();
+          return;
+        }
+      }
+    }
+    if (event.key === "F12" && !typing && !event.metaKey && !event.ctrlKey && !event.altKey && isSurfaceShortcutEligible(rootEl, target) && (nothingFocused || inPane)) {
+      const ident = activeDiffIdentifier();
+      if (ident) {
+        event.preventDefault();
+        void jumpToDiffSymbol(ident);
+      }
+      return;
+    }
+    if (
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !typing &&
+      !onControl &&
+      isSurfaceShortcutEligible(rootEl, target) &&
+      (nothingFocused || inPane)
+    ) {
+      const lower = event.key.toLowerCase();
+      if (lower === "g" && !event.shiftKey && !pendingDiffGdPrefix) {
+        pendingDiffGdPrefix = true;
+        if (pendingDiffGdTimer !== null) clearTimeout(pendingDiffGdTimer);
+        pendingDiffGdTimer = setTimeout(() => {
+          pendingDiffGdPrefix = false;
+          pendingDiffGdTimer = null;
+        }, 600);
+        return;
+      }
+      if (lower === "d" && !event.shiftKey && pendingDiffGdPrefix) {
+        pendingDiffGdPrefix = false;
+        if (pendingDiffGdTimer !== null) {
+          clearTimeout(pendingDiffGdTimer);
+          pendingDiffGdTimer = null;
+        }
+        const ident = activeDiffIdentifier();
+        if (ident) {
+          event.preventDefault();
+          void jumpToDiffSymbol(ident);
+        }
+        return;
+      }
+      pendingDiffGdPrefix = false;
+      if (event.key === "[" || event.key === "]") {
+        setBracketPrefix(event.key);
+        return;
+      }
+      if (lower === "f" && bracketPrefix) {
+        const delta = bracketPrefix === "]" ? 1 : -1;
+        bracketPrefix = null;
+        event.preventDefault();
+        stepUnviewed(delta);
+        return;
+      }
+      bracketPrefix = null;
+      if (lower === "o") {
+        event.preventDefault();
+        void openActiveInPreferredEditor();
+        return;
+      }
+      if (lower === "s" && isWorkingTreeFile && !isStaged && !stagingBlocked) {
+        event.preventDefault();
+        if (selectedLines.size > 0) void stageSelected(true);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return;
+      }
+      if (lower === "u" && isWorkingTreeFile && isStaged && !stagingBlocked) {
+        event.preventDefault();
+        if (selectedLines.size > 0) void stageSelected(false);
+        else if (currentHunk) void stageHunk(currentHunk.index);
+        return;
+      }
+    } else if (!event.altKey) {
+      bracketPrefix = null;
     }
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
     // ⌥H: the rail's History tab, and back. By physical key: on macOS Option+H
@@ -1438,9 +2176,10 @@
    * Counted over whichever list is on screen, because split rows pair lines
    * and are therefore fewer than the unified lines they came from.
    */
+  let forceWrapOverride = $state(false);
   const wrapAvailable = $derived(renderedRowCount <= WRAP_MAX_LINES);
-  /** Wrapping actually in effect — asked for, and permitted. */
-  const wrapping = $derived(wordWrap && wrapAvailable);
+  /** Wrapping actually in effect — asked for, and either under limit or explicitly overridden. */
+  const wrapping = $derived(wordWrap && (wrapAvailable || forceWrapOverride));
 
   const activeImagePath = $derived(singleSection?.path ?? $repoStore.selectedFilePath);
   const isSingleImageCandidate = $derived(
@@ -1490,6 +2229,8 @@
       dragAnchor = null;
       unifiedScroll = 0;
       splitScroll = 0;
+      forceWrapOverride = false;
+      commentComposer = null;
     });
   });
 
@@ -1912,6 +2653,48 @@
       {#if !showingImage}
         <button
           type="button"
+          onclick={() => void openActiveInPreferredEditor()}
+          disabled={!$currentRepoPath || !(activeViewedPath ?? currentSection?.path ?? currentFilePath)}
+          title="Open in preferred editor (O)"
+          class="gp-btn text-textMuted"
+          data-size="sm"
+          data-testid="diff-open-in-editor"
+          aria-label="Open in preferred editor"
+        >
+          <ExternalLink size={13} />
+          <span class="hidden md:inline">Editor</span>
+        </button>
+
+        {#if reviewComments.length > 0}
+          <button
+            type="button"
+            onclick={() => (commentsDrawerOpen = !commentsDrawerOpen)}
+            aria-pressed={commentsDrawerOpen}
+            class="gp-btn {commentsDrawerOpen ? `${PRESSED} font-semibold` : 'border-accent/35 bg-accent/10 text-accent'}"
+            data-size="sm"
+            data-testid="diff-review-comments-count"
+            title="Show or hide anchored review comments"
+          >
+            <MessageSquare size={13} />
+            <span>{reviewComments.length} comment{reviewComments.length === 1 ? "" : "s"}</span>
+          </button>
+          <button
+            type="button"
+            onclick={() => void sendReviewComments("terminal")}
+            disabled={sendingReviewComments}
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            data-testid="diff-send-review-comments"
+            title="Format anchored review comments and send to the active agent"
+          >
+            <Send size={13} />
+            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+          </button>
+        {/if}
+
+        <button
+          type="button"
           onclick={() => (syntaxOn = !syntaxOn)}
           aria-pressed={syntaxActive}
           disabled={!syntaxAvailable}
@@ -1928,12 +2711,20 @@
 
         <button
           type="button"
-          onclick={() => (wordWrap = !wordWrap)}
+          onclick={() => {
+            if (!wrapAvailable) {
+              forceWrapOverride = !forceWrapOverride;
+              if (forceWrapOverride) wordWrap = true;
+            } else {
+              wordWrap = !wordWrap;
+            }
+          }}
           aria-pressed={wrapping}
-          disabled={!wrapAvailable}
           title={wrapAvailable
             ? "Wrap long lines"
-            : `Wrapping is unavailable above ${WRAP_MAX_LINES.toLocaleString()} lines — this diff has ${renderedRowCount.toLocaleString()}. Wrapped rows vary in height and cannot be windowed, so the whole diff would render at once.`}
+            : forceWrapOverride
+              ? `Word wrap enabled above ${WRAP_MAX_LINES.toLocaleString()} lines (${renderedRowCount.toLocaleString()} rows) — click to pause`
+              : `Word wrap paused above ${WRAP_MAX_LINES.toLocaleString()} lines (${renderedRowCount.toLocaleString()} rows) — click to enable anyway`}
           class="gp-btn {wrapping ? `${PRESSED} font-semibold` : 'text-textMuted'}"
           data-size="sm"
           aria-label="Toggle word wrap"
@@ -1950,6 +2741,20 @@
           />
           <span class="hidden lg:inline">Ignore whitespace</span>
         </label>
+
+        {#if activeViewedPath && lines.length > 0}
+          <label
+            class="flex cursor-pointer items-center gap-1.5 text-meta text-textMuted hover:text-textPrimary"
+            data-testid="diff-viewed-toggle"
+          >
+            <Checkbox
+              checked={viewedFiles.has(activeViewedPath)}
+              onchange={(next) => setFileViewed(activeViewedPath, next)}
+              ariaLabel={`Mark ${activeViewedPath} as viewed`}
+            />
+            <span class="hidden lg:inline">Viewed</span>
+          </label>
+        {/if}
 
         <div class="gp-segmented" role="group" aria-label="Diff layout">
           <button
@@ -1969,9 +2774,49 @@
             Split
           </button>
         </div>
+        <button
+          type="button"
+          class="gp-icon-btn text-textMuted"
+          data-size="sm"
+          data-testid="diff-popout-btn"
+          title="Pop out DiffViewer into a separate window"
+          aria-label="Pop out DiffViewer"
+          onclick={() => void openPopoutWindow("diff", $currentRepoPath)}
+        >
+          <PictureInPicture2 size={13} />
+        </button>
       {/if}
     </div>
   </div>
+
+  {#if !wrapAvailable && !showingImage && !showEmpty && !pending && !diffError}
+    <div
+      class="gp-notice flex shrink-0 items-center justify-between gap-2 font-sans"
+      data-tone="unknown"
+      data-testid="diff-wrap-limit-notice"
+      role="status"
+    >
+      <span>
+        {#if wrapping}
+          Word wrap is forced on for {renderedRowCount.toLocaleString()} rows (above the {WRAP_MAX_LINES.toLocaleString()}-line windowing cap); scrolling renders all rows.
+        {:else}
+          Word wrap is paused above {WRAP_MAX_LINES.toLocaleString()} lines ({renderedRowCount.toLocaleString()} rows) to keep virtual scrolling fast.
+        {/if}
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        data-testid="diff-wrap-override-btn"
+        onclick={() => {
+          forceWrapOverride = !forceWrapOverride;
+          if (forceWrapOverride) wordWrap = true;
+        }}
+      >
+        {wrapping ? "Pause wrap" : "Enable wrap anyway"}
+      </button>
+    </div>
+  {/if}
 
   {#if truncatedSource}
     <div class="gp-notice flex shrink-0 items-center gap-2 font-sans" data-tone="warn" role="status">
@@ -2033,6 +2878,9 @@
         comparing={comparingLabel}
         onExitCompare={exitCompare}
         previewMarkers={$previewMarkers}
+        viewedPaths={viewedFiles}
+        bind:collapseViewed
+        commentCounts={reviewCommentsByFile}
         onOpen={openRailEntry}
         onCollapse={() => (railOpen = false)}
         width={railWidth}
@@ -2075,6 +2923,11 @@
             <span class="shrink-0 font-mono opacity-70">{currentHunk.header}</span>
             {#if currentHunkSymbol}
               <span class="min-w-0 truncate font-mono text-accent">{currentHunkSymbol}</span>
+              {#if currentHunkCounts}
+                <span class="gp-chip shrink-0 px-1.5! py-0! text-micro!" data-tone="neutral" data-testid="diff-symbol-pills" title="DevMap callers / callees for {currentHunkSymbol}">
+                  ↓{currentHunkCounts.callers} ↑{currentHunkCounts.callees}{currentHunkCounts.incomplete ? "+" : ""}
+                </span>
+              {/if}
               <!-- The symbol this hunk changes, as a symptom: which commit
                    since the last known good could have broken it. -->
               <button
@@ -2229,8 +3082,130 @@
     </div>
   </div>
 
+  <!-- Anchored comment composer -->
+  {#if commentComposer}
+    <div
+      class="shrink-0 bg-surface px-3 py-2.5 font-sans text-xs space-y-2"
+      data-testid="diff-comment-composer"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-meta text-accent">
+          Review comment · {commentComposer.filePath}:{commentComposer.startLine}{commentComposer.endLine > commentComposer.startLine ? `-${commentComposer.endLine}` : ""}
+        </span>
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="ghost"
+          data-size="sm"
+          onclick={() => (commentComposer = null)}
+        >
+          Cancel
+        </button>
+      </div>
+      {#if commentComposer.snippet}
+        <pre class="max-h-20 overflow-auto rounded border border-edge bg-background px-2 py-1 font-mono text-micro text-textMuted">{commentComposer.snippet}</pre>
+      {/if}
+      <textarea
+        class="gp-field-multi w-full min-h-14 font-sans text-xs"
+        placeholder="Write review feedback for the agent…"
+        aria-label={`Review comment for ${commentComposer.filePath}:${commentComposer.startLine}`}
+        bind:value={commentDraftNote}
+        onkeydown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            submitReviewComment();
+          } else if (e.key === "Escape") {
+            e.preventDefault();
+            commentComposer = null;
+          }
+        }}
+      ></textarea>
+      <div class="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          class="gp-btn"
+          data-variant="primary"
+          data-size="sm"
+          disabled={!commentDraftNote.trim()}
+          data-testid="diff-comment-submit"
+          onclick={submitReviewComment}
+        >
+          Add comment
+        </button>
+      </div>
+    </div>
+  {/if}
+
+  <!-- Review comments drawer across files -->
+  {#if commentsDrawerOpen && reviewComments.length > 0}
+    <div
+      class="shrink-0 max-h-52 overflow-y-auto bg-surface/85 px-3 py-2 font-sans text-xs space-y-1.5"
+      data-testid="diff-review-comments-drawer"
+    >
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold text-textPrimary">
+          Anchored review comments ({reviewComments.length})
+        </span>
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="primary"
+            data-size="sm"
+            disabled={sendingReviewComments}
+            onclick={() => void sendReviewComments("terminal")}
+          >
+            <Send size={12} />
+            <span>Send {reviewComments.length} review comment{reviewComments.length === 1 ? "" : "s"} to agent</span>
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={sendingReviewComments}
+            data-testid="diff-send-review-comments-mavi"
+            onclick={() => void sendReviewComments("mavi")}
+          >
+            Send to Mavi
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-variant="ghost"
+            data-size="sm"
+            onclick={() => {
+              reviewCommentsStore.clearScope(reviewScopeKey);
+              commentsDrawerOpen = false;
+            }}
+          >
+            Clear all
+          </button>
+        </div>
+      </div>
+      {#each reviewComments as comment (comment.id)}
+        <div class="flex items-start justify-between gap-2 rounded-lg border border-edge bg-background px-2.5 py-1.5">
+          <div class="min-w-0 flex-1">
+            <div class="font-mono text-micro text-accent">
+              {comment.filePath}:{comment.startLine}{comment.endLine > comment.startLine ? `-${comment.endLine}` : ""}
+            </div>
+            <p class="mt-0.5 text-meta text-textPrimary whitespace-pre-wrap break-words">{comment.note}</p>
+          </div>
+          <button
+            type="button"
+            class="gp-icon-btn text-textMuted hover:text-danger shrink-0"
+            data-size="sm"
+            aria-label={`Remove comment on ${comment.filePath}:${comment.startLine}`}
+            onclick={() => reviewCommentsStore.remove(reviewScopeKey, comment.id)}
+          >
+            <Trash2 size={11} />
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
+
   <!-- Selection bar: only the action that applies to this side of the index. -->
-  {#if isWorkingTreeFile && selectedLines.size > 0}
+  {#if selectedLines.size > 0 && (isWorkingTreeFile || !showingImage)}
     <div
       class="flex shrink-0 items-center justify-between bg-surface p-2.5 font-sans text-xs shadow-pop"
     >
@@ -2241,20 +3216,33 @@
         <button onclick={() => (selectedLines = new Set())} class="gp-btn" data-size="sm">
           Clear
         </button>
+        <button
+          type="button"
+          onclick={openCommentForSelection}
+          class="gp-btn"
+          data-size="sm"
+          data-testid="diff-selection-comment-btn"
+          title="Add an anchored review comment for the selected lines"
+        >
+          <MessageSquarePlus size={12} />
+          <span>Comment</span>
+        </button>
         <button onclick={copySelectedLines} class="gp-btn" data-size="sm" title="Copy the selected lines without their diff markers">
           <Copy size={12} />
           <span>Copy</span>
         </button>
-        {#if isStaged}
-          <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
-            <Check size={12} />
-            <span>Unstage selected ({selectedLines.size})</span>
-          </button>
-        {:else}
-          <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
-            <Check size={12} />
-            <span>Stage selected ({selectedLines.size})</span>
-          </button>
+        {#if isWorkingTreeFile}
+          {#if isStaged}
+            <button onclick={() => stageSelected(false)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+              <Check size={12} />
+              <span>Unstage selected ({selectedLines.size})</span>
+            </button>
+          {:else}
+            <button onclick={() => stageSelected(true)} class="gp-btn" data-variant="primary" data-size="sm" disabled={stagingBlocked} title={stagingBlockedReason}>
+              <Check size={12} />
+              <span>Stage selected ({selectedLines.size})</span>
+            </button>
+          {/if}
         {/if}
       </div>
     </div>
@@ -2271,7 +3259,7 @@
        drag. Both layouts render through this one snippet, so the marker
        cannot be present on some rows and missing on others. -->
   <span class="gp-diff-text min-w-0 {wrapping ? 'whitespace-pre-wrap wrap-break-word' : 'whitespace-pre'}"
-    >{#each rowSpans(line, index) as span}<span
+    >{#each rowSpans(line, index) as span}<!-- Justified: Cmd/Ctrl+click navigates to symbol definition without adding thousands of tab stops. --><!-- svelte-ignore a11y_no_static_element_interactions --><!-- svelte-ignore a11y_click_events_have_key_events --><span
         class="{syntaxActive ? tokenClass(span.token) : ''} {span.changed
           ? line.type === 'del'
             ? 'rounded-sm bg-danger/35 font-semibold'
@@ -2280,7 +3268,8 @@
           ? activeMatch?.lineIndex === index
             ? 'rounded-sm bg-warn text-onWarn'
             : 'rounded-sm bg-warn/30'
-          : ''}">{span.text}</span
+          : ''} {span.token === 'variable' || span.token === 'property' || span.token === 'type' || span.token === 'function' ? 'hover:underline decoration-accent/50' : ''}"
+        onclick={(e) => handleDiffTokenClick(e, line, span.text)}>{span.text}</span
       >{/each}</span
   >
 {/snippet}
@@ -2320,7 +3309,7 @@
             ? "bg-warn/10"
             : ""}
   <div
-    class="flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
+    class="group/diffrow flex w-full {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
       : ''} {line.type === 'add' ? 'hover:bg-ok/25' : line.type === 'del' ? 'hover:bg-danger/25' : 'hover:bg-surfaceHover/40'}"
     style={wrapping ? `min-height: ${ROW_HEIGHT}px` : `height: ${ROW_HEIGHT}px`}
@@ -2342,6 +3331,29 @@
             <span class="w-3.5 shrink-0"></span>
           {/if}
         {/if}
+        {#if line.type === "add" || line.type === "del" || line.type === "ctx"}
+          {@const rowComments = lineCommentCount(index)}
+          <button
+            type="button"
+            onclick={(e) => {
+              e.stopPropagation();
+              openCommentForLine(index);
+            }}
+            onpointerdown={(e) => e.stopPropagation()}
+            class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+              ? 'bg-accent/20 text-accent opacity-100'
+              : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
+            data-testid="diff-line-comment-btn"
+            aria-label="Add review comment on line"
+            title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
+          >
+            {#if rowComments > 0}
+              <span class="font-mono text-micro leading-none">{rowComments}</span>
+            {:else}
+              <MessageSquarePlus size={10} />
+            {/if}
+          </button>
+        {/if}
         <span
           class="shrink-0 text-right text-micro tabular-nums text-faint"
           style="width: {gutterDigits}ch">{line.oldNo ?? ""}</span
@@ -2362,8 +3374,41 @@
     </span>
 
     {#if line.type === "hdr" && line.content.startsWith("@@")}
+      {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(line)}
       <span class="flex min-w-0 flex-1 items-center gap-2 pr-3 text-meta text-textMuted">
         <span class="truncate font-mono">{line.content}</span>
+        {#if canExpandContext && hunkMeta}
+          {#if hunkMeta.canExpandAbove > 0}
+            <button
+              type="button"
+              onclick={() => void expandHunkContext(hunkMeta, "above")}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-above"
+              aria-label="Expand context above hunk"
+              title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
+            </button>
+          {/if}
+          {#if hunkMeta.canExpandBelow}
+            <button
+              type="button"
+              onclick={() => void expandHunkContext(hunkMeta, "below")}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-below"
+              aria-label="Expand context below hunk"
+              title="Expand context lines below"
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+            </button>
+          {/if}
+        {/if}
         {#if isWorkingTreeFile}
           <button
             onclick={() => stageHunk(index)}
@@ -2385,8 +3430,18 @@
           {#if section.oldPath}
             <span class="shrink-0 text-micro text-textMuted">← {section.oldPath}</span>
           {/if}
-          <span class="ml-auto shrink-0 font-mono text-micro tabular-nums text-textMuted">
-            {churnSummary(section.additions, section.deletions)}
+          <span class="ml-auto flex shrink-0 items-center gap-2">
+            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
+              <Checkbox
+                checked={viewedFiles.has(section.path)}
+                onchange={(next) => setFileViewed(section.path, next)}
+                ariaLabel={`Mark ${section.path} as viewed`}
+              />
+              <span>Viewed</span>
+            </label>
+            <span class="font-mono text-micro tabular-nums text-textMuted">
+              {churnSummary(section.additions, section.deletions)}
+            </span>
           </span>
         {:else}
           <span class="truncate font-mono text-textMuted">{line.content}</span>
@@ -2434,7 +3489,7 @@
           ? "bg-danger/15"
           : ""}
   <div
-    class="flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
+    class="group/diffrow flex min-w-0 flex-1 {wrapping ? 'items-start' : 'items-center'} {tint} {selected
       ? 'ring-1 ring-inset ring-accent/60'
       : ''}"
     role="presentation"
@@ -2449,6 +3504,28 @@
         {:else}
           <span class="w-3.5 shrink-0"></span>
         {/if}
+      {/if}
+      {#if line && (line.type === "add" || line.type === "del" || line.type === "ctx") && index >= 0}
+        {@const rowComments = lineCommentCount(index)}
+        <button
+          type="button"
+          onclick={(e) => {
+            e.stopPropagation();
+            openCommentForLine(index);
+          }}
+          onpointerdown={(e) => e.stopPropagation()}
+          class="flex h-3.5 min-w-3.5 shrink-0 items-center justify-center rounded px-0.5 text-micro {rowComments > 0
+            ? 'bg-accent/20 text-accent opacity-100'
+            : 'opacity-0 group-hover/diffrow:opacity-100 focus:opacity-100 text-accent hover:bg-accent/15'}"
+          aria-label="Add review comment on line"
+          title={rowComments > 0 ? `${rowComments} anchored comment(s) — click to add another` : "Add review comment on this line"}
+        >
+          {#if rowComments > 0}
+            <span class="font-mono text-micro leading-none">{rowComments}</span>
+          {:else}
+            <MessageSquarePlus size={10} />
+          {/if}
+        </button>
       {/if}
       <span
         class="shrink-0 text-right text-micro tabular-nums text-faint"
@@ -2492,14 +3569,57 @@
         {#if section?.path}
           <LanguageLogo filePath={section.path} size={12} class="shrink-0" />
           <span class="truncate font-sans text-meta font-semibold text-textPrimary">{section.path}</span>
-          <span class="ml-auto shrink-0 font-mono text-micro tabular-nums text-textMuted">
-            {churnSummary(section.additions, section.deletions)}
+          <span class="ml-auto flex shrink-0 items-center gap-2">
+            <label class="flex cursor-pointer items-center gap-1 font-sans text-micro text-textMuted hover:text-textPrimary" data-testid="diff-file-viewed-toggle">
+              <Checkbox
+                checked={viewedFiles.has(section.path)}
+                onchange={(next) => setFileViewed(section.path, next)}
+                ariaLabel={`Mark ${section.path} as viewed`}
+              />
+              <span>Viewed</span>
+            </label>
+            <span class="font-mono text-micro tabular-nums text-textMuted">
+              {churnSummary(section.additions, section.deletions)}
+            </span>
           </span>
         {:else}
           <span class="truncate text-meta text-textMuted">{row.line.content}</span>
         {/if}
       {:else if row.line.type === "hdr" && row.line.content.startsWith("@@")}
+        {@const hunkMeta = expandedDiff.hunkMetaByHeaderLine.get(row.line)}
         <span class="truncate text-meta text-textMuted">{row.line.content}</span>
+        {#if canExpandContext && hunkMeta}
+          {#if hunkMeta.canExpandAbove > 0}
+            <button
+              type="button"
+              onclick={() => void expandHunkContext(hunkMeta, "above")}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-above"
+              aria-label="Expand context above hunk"
+              title={`Expand ${Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)} context lines above`}
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              ↑ +{Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandAbove)}
+            </button>
+          {/if}
+          {#if hunkMeta.canExpandBelow}
+            <button
+              type="button"
+              onclick={() => void expandHunkContext(hunkMeta, "below")}
+              disabled={expandingHunkKey === hunkMeta.key}
+              data-testid="diff-expand-below"
+              aria-label="Expand context below hunk"
+              title="Expand context lines below"
+              class="gp-btn shrink-0 px-1.5! font-sans text-micro"
+              data-size="sm"
+              data-variant="ghost"
+            >
+              ↓ +{hunkMeta.canExpandBelowCount !== null ? Math.min(CONTEXT_EXPAND_STEP, hunkMeta.canExpandBelowCount) : CONTEXT_EXPAND_STEP}
+            </button>
+          {/if}
+        {/if}
         {#if isWorkingTreeFile}
           <button
             onclick={() => stageHunk(row.index)}

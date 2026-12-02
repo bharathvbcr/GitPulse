@@ -40,10 +40,14 @@ local-first desktop workspace with 11 specialized sections across 5 views. This 
 | [Waylode Labs](LABS.md) | Hosted cloud & team features: DevMap on cloud, Space Radar, Cloud A2A, device sync, Enterprise governance |
 | [macOS appearance](MACOS_APPEARANCE.md) | Glass surfaces, theme presets, saved themes, window wallpapers, accessibility fallbacks |
 
-## Integrations and trust
+## Integrations, privacy, and trust
 
 - [Security and repository trust](SECURITY.md): execution authority, local state,
-  network boundaries, MCP access, and vulnerability reporting.
+  network boundaries, remote E2EE tunnel guarantees, MCP access, and vulnerability reporting.
+- [Privacy notice](../PRIVACY.md) · [Telemetry notice](../TELEMETRY.md): telemetry posture
+  (no analytics dependency added; full network audit pending), network egress inventory, on-device storage, and user controls.
+- [Legal & licensing checklist](LEGAL_CHECKLIST.md) · [Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md):
+  dual-license posture (`MIT OR Apache-2.0`), DCO 1.1, cryptography notices, and relay separation.
 - [MCP and agents](../wiki/MCP%20and%20Agents.md): installation, compatible hosts,
   repository context, and the read-only plus trust-gated MCP surface.
 - [Module integration](MODULE_INTEGRATION.md): Waylode as host, Manvi as wrapper,

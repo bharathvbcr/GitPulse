@@ -18,6 +18,7 @@
     ListChecks,
     Maximize2,
     Minimize2,
+    PictureInPicture2,
     Pin,
     Check,
     Ellipsis,
@@ -50,6 +51,10 @@
   interface Props {
     section: DockSection;
     onSection: (next: DockSection) => void;
+    /** This checkout's file tree is on screen, beside Shell's panes or in the sidebar (the Explorer toggle's pressed state). */
+    explorerOpen?: boolean;
+    /** No checkout to show a tree for. */
+    explorerDisabled?: boolean;
     os: HostOS;
     /** Agents here that want the reader: drawn as a dot on the Agents button. */
     agentAttention?: number;
@@ -92,6 +97,7 @@
     onFindSession?: () => void;
     expanded?: boolean;
     onToggleExpanded?: () => void;
+    onPopout?: () => void;
     onClose?: () => void;
     /** The ⋯ button: the panel restores focus here when the session list closes. */
     overflowEl?: HTMLButtonElement | null;
@@ -101,6 +107,8 @@
   let {
     section,
     onSection,
+    explorerOpen = false,
+    explorerDisabled = false,
     os,
     agentAttention = 0,
     agentsRunning = 0,
@@ -133,6 +141,7 @@
     onFindSession,
     expanded = false,
     onToggleExpanded,
+    onPopout,
     onClose,
     overflowEl = $bindable(null),
     menuOpen = $bindable(false),
@@ -140,6 +149,11 @@
 
   const FOCUS_RING = "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent";
   const SECTION_ICONS = { shell: SquareTerminal, agents: Bot, files: FolderTree, console: ListChecks } as const;
+
+  /** Lenses are pressed while showing; the Explorer toggle while its tree is on screen. */
+  function pressed(id: DockSection): boolean {
+    return id === "files" ? explorerOpen : section === id;
+  }
 
   function sectionTitle(entry: (typeof DOCK_SECTIONS)[number]): string {
     const chord = dockSectionChordLabel(entry.id, os);
@@ -170,7 +184,7 @@
     return lines.join("\n");
   });
 
-  const hasClearItem = $derived(section === "shell" || section === "files" || (section === "console" && canClearOutput));
+  const hasClearItem = $derived(section === "shell" || (section === "console" && canClearOutput));
   const showReturnChip = $derived(
     Boolean(activeSession) && (section === "console" || (section === "agents" && !activeSessionListed)),
   );
@@ -239,32 +253,53 @@
   }
 </script>
 
+{#snippet sectionButton(entry: (typeof DOCK_SECTIONS)[number], index: number)}
+  {@const Icon = SECTION_ICONS[entry.id]}
+  <button
+    type="button"
+    aria-pressed={pressed(entry.id)}
+    data-active={pressed(entry.id) ? "true" : "false"}
+    data-testid="dock-section-{entry.id}"
+    class="gp-seg-btn text-meta! relative inline-flex items-center gap-1 {FOCUS_RING}"
+    aria-keyshortcuts={os === "macos" ? `Alt+Shift+Meta+${index + 1}` : `Control+Alt+Shift+${index + 1}`}
+    title={sectionTitle(entry)}
+    disabled={entry.id === "files" && explorerDisabled}
+    onclick={() => onSection(entry.id)}
+  >
+    <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
+    {#if entry.id === "agents" && agentAttention > 0}
+      <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
+      <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
+    {:else if entry.id === "agents" && agentsRunning > 0}
+      <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
+      <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
+      <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
+    {/if}
+  </button>
+{/snippet}
+
 <div class="@container px-3 py-1.5 flex flex-wrap gap-2 items-center shrink-0" data-testid="dock-header">
   <div class="flex flex-1 items-center gap-2 min-w-0">
-    <div class="gp-segmented shrink-0" role="group" aria-label="Dock section">
-      {#each DOCK_SECTIONS as entry, index (entry.id)}
-        {@const Icon = SECTION_ICONS[entry.id]}
-        <button
-          type="button"
-          aria-pressed={section === entry.id}
-          data-active={section === entry.id ? "true" : "false"}
-          data-testid="dock-section-{entry.id}"
-          class="gp-seg-btn text-meta! relative inline-flex items-center gap-1 {FOCUS_RING}"
-          aria-keyshortcuts={os === "macos" ? `Alt+Shift+Meta+${index + 1}` : `Control+Alt+Shift+${index + 1}`}
-          title={sectionTitle(entry)}
-          onclick={() => onSection(entry.id)}
-        >
-          <Icon size={13} class="shrink-0" /><span class="@max-[34rem]:sr-only">{entry.label}</span>
-          {#if entry.id === "agents" && agentAttention > 0}
-            <span class="inline-block h-1.5 w-1.5 rounded-full bg-warn shrink-0" aria-hidden="true" data-testid="dock-agents-attention"></span>
-            <span class="sr-only">, {agentAttention} {agentAttention === 1 ? "agent needs" : "agents need"} you{agentsRunning > 0 ? `, ${agentsRunning} running` : ""}</span>
-          {:else if entry.id === "agents" && agentsRunning > 0}
-            <Loader2 size={10} class="animate-spin text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running" />
-            <span class="tabular-nums text-micro text-accent shrink-0" aria-hidden="true" data-testid="dock-agents-running-count">{agentsRunning}</span>
-            <span class="sr-only">, {agentsRunning} {agentsRunning === 1 ? "agent" : "agents"} running</span>
+    <!-- Shell is the workspace and Agents and Console are lenses over it: one
+         pressed-button track for where the dock is. Explorer is not a place
+         the dock goes but the file tree beside Shell's panes, so it is its
+         own toggle after the track; it keeps the third chord. -->
+    <div class="flex items-center gap-1.5 shrink-0" role="group" aria-label="Dock section">
+      <div class="gp-segmented shrink-0">
+        {#each DOCK_SECTIONS as entry, index (entry.id)}
+          {#if entry.id !== "files"}
+            {@render sectionButton(entry, index)}
           {/if}
-        </button>
-      {/each}
+        {/each}
+      </div>
+      <span class="h-4 w-px bg-edge shrink-0" aria-hidden="true"></span>
+      <div class="gp-segmented shrink-0">
+        {#each DOCK_SECTIONS as entry, index (entry.id)}
+          {#if entry.id === "files"}
+            {@render sectionButton(entry, index)}
+          {/if}
+        {/each}
+      </div>
     </div>
 
     <span
@@ -320,7 +355,7 @@
   </div>
 
   <div class="flex items-center gap-1 shrink-0">
-    {#if section === "shell" || section === "files"}
+    {#if section === "shell"}
       <button
         type="button"
         class="gp-icon-btn {FOCUS_RING}"
@@ -342,6 +377,16 @@
       title="Dock options"
       onclick={() => (menuOpen = !menuOpen)}
     ><Ellipsis size={13} /></button>
+    {#if onPopout}
+      <button
+        type="button"
+        class="gp-icon-btn {FOCUS_RING}"
+        aria-label="Pop out terminal"
+        title="Pop out terminal into a separate window"
+        data-testid="dock-popout-btn"
+        onclick={onPopout}
+      ><PictureInPicture2 size={13} /></button>
+    {/if}
     {#if onToggleExpanded}
       <button
         type="button"
@@ -432,7 +477,7 @@
     {/if}
     {#if hasClearItem}
       <div class="gp-menu-sep" role="separator"></div>
-      {#if section === "shell" || section === "files"}
+      {#if section === "shell"}
         <button
           type="button"
           role="menuitem"

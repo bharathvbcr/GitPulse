@@ -1005,12 +1005,18 @@ fn gitpulse_state_nested_repos_and_symlinked_ignores_are_counted_not_captured() 
     let root = dir.path();
     std::fs::create_dir(root.join(".devcouncil")).unwrap();
     std::fs::write(root.join(".devcouncil/ledger.sqlite"), "db").unwrap();
+    std::fs::create_dir(root.join(".devmap")).unwrap();
+    std::fs::write(root.join(".devmap/repo_map.json"), "{}").unwrap();
+    assert!(
+        !super::working_tree_has_user_changes(root).expect("working_tree_has_user_changes"),
+        ".devcouncil and .devmap untracked state must not mark working tree dirty"
+    );
     std::fs::create_dir(root.join("nested")).unwrap();
     git_ok(&root.join("nested"), &["init", "-q"]);
     std::fs::write(root.join("nested/f.txt"), "f\n").unwrap();
     let rig = rig(1_000_000);
     let result = take(&dir, &rig.cfg);
-    assert_eq!(result.omissions.tool_state, 1, "{:?}", result.omissions);
+    assert_eq!(result.omissions.tool_state, 2, "{:?}", result.omissions);
     assert_eq!(result.omissions.nested_repos, 1);
     let names = tree_names(root, &result.commit.unwrap());
     assert_eq!(names, vec!["tracked.txt".to_string()]);

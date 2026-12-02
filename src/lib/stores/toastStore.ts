@@ -1,5 +1,6 @@
 import { get, writable } from "svelte/store";
 import { isDeferredUnderLoad } from "../async/deferral";
+import { severityFromToastKind, type NotificationSeverity } from "../notifications/routing";
 
 export type ToastKind = "success" | "info" | "warning" | "error";
 
@@ -15,6 +16,7 @@ export interface ToastAction {
 export interface ToastItem {
   id: string;
   kind: ToastKind;
+  severity?: NotificationSeverity;
   message: string;
   action?: ToastAction;
   duration?: number;
@@ -23,6 +25,7 @@ export interface ToastItem {
 
 export type ToastInput = {
   kind?: ToastKind;
+  severity?: NotificationSeverity;
   message: string;
   action?: ToastAction;
   duration?: number;
@@ -86,6 +89,7 @@ function createToastStore() {
     const item: ToastItem = {
       id,
       kind,
+      severity: opts.severity ?? severityFromToastKind(kind),
       message: opts.message,
       action: opts.action,
       duration,

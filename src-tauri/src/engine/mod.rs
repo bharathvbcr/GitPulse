@@ -1,4 +1,5 @@
 pub mod agent_bus;
+pub mod best_of_n;
 pub mod budget;
 pub mod campaign_formal;
 pub mod churn_store;
@@ -7,6 +8,7 @@ pub mod content_search;
 pub mod cow_clone;
 pub mod dcgrep;
 pub mod deadbranch;
+pub mod folder_browse;
 pub mod git_cli;
 pub mod git_reader;
 pub mod git_writer;

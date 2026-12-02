@@ -30,3 +30,26 @@
 ## 4. Edition Contract (`contracts/edition-boundary.schema.json`)
 
 JSON Schema 2020-12 document with `schema_version = 1`, `primary_edition` (`requires_sign_in = false`, `paywalled = false`, `byok_compute_allowed = true`), exactly four `wire_tiers`, and four `invariants` all fixed to true: `zero_local_paywalls`, `zero_telemetry_in_primary`, `relay_auth_required_for_labs`, `e2ee_audit_required_before_customer_payloads`.
+
+## 5. Primary BYOK Surfaces (no tier)
+
+These run on the user's machine or on infrastructure the user pays for. None has a wire tier, none consults `RemoteControlConfig` or a relay gate, and each is `requires_sign_in: false`, `paywalled: false`.
+
+| Surface | Code | Credentials and where they stay |
+| --- | --- | --- |
+| SSH runners | `src-tauri/src/runner/` (`ssh.rs`, `registry.rs`, `approval.rs`) | The user's SSH keys stay in `~/.ssh`; host approvals are granted only by a native confirm on the Mac |
+| `cloud_vms` runners | `src-tauri/src/runner/cloud.rs` (`gitpulse-cloud` helper) | The user's own AWS credential chain; `cloud-vms.json` stores a profile name, region, owner tag and key path, no key or token |
+| Multi-forge clients | `src-tauri/src/github/forge/` (GitHub, GitLab, Bitbucket, Linear, Jira) | Keychain or environment tokens, direct HTTPS, no relay |
+| External task sources | `src-tauri/src/task_source/` | As for the forge clients; external text is sanitized and redacted |
+| Solo AI spend and runaway circuit breakers | `src-tauri/src/insights/spend.rs` | No credentials; computed from the local ledger |
+
+**BYOK isolation invariant**: the user's SSH keys, `cloud_vms` configuration, forge tokens and AI provider credentials are never transmitted to `gitpulse-relay` or any Waylode-operated server. The opt-in Claude sign-in token is the one credential that leaves the Mac, and only to a runner host the user approved (`src-tauri/src/runner/mac_signin.rs`; `docs/SECURITY.md`, *Remote Runners: The Mac Sign-In Token*).
+
+## 6. Planned Labs Tier Contents (hosted; not verified here)
+
+From the 2026-11-27 edition draft. The hosted side is not in this checkout, so these are plans, not enforced behavior.
+
+- `free`: the signed-in share-receiving inbox only; every local and BYOK feature stays outside the relay.
+- `pro` (*Labs Geek*): device and settings sync, limited task sharing, a personal remote `devmap` R2 cache, MarkDev vault and agent-config sync, mobile and web steering, a small number of hosted private-repo `DevCouncil PR Gate` repositories.
+- `team` (*Labs Geek Squad*): `pro` plus the team kill switch, team presence, Space task sharing, cross-machine Space collision radar, unlimited private-repo PR gates, a shared cross-repo `devmap` cache and team spend rollups.
+- `enterprise`: `team` plus relay-distributed org-signed policy bundles enforced through `manvi serve`, centralized audit export (SIEM, SOC 2), OIDC/SSO/SCIM, a bring-your-own-cloud relay and signed MDM builds.

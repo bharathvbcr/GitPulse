@@ -19,7 +19,7 @@ use crate::remote::pty_gate::sha256_hex;
 use crate::supervisor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -278,6 +278,41 @@ fn reap(child: &mut Child, registration: &Registration) {
 /// In-flight JSON-RPC calls, keyed by request id, each waiting for its reply.
 type PendingCalls = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, CodexError>>>>>;
 
+const MAX_PENDING_APPROVALS: usize = 256;
+
+#[derive(Debug, Default)]
+struct PendingApprovals {
+    entries: HashMap<String, CodexApprovalRequest>,
+    order: VecDeque<String>,
+}
+
+impl PendingApprovals {
+    fn insert_bounded(&mut self, req: CodexApprovalRequest) {
+        if !self.entries.contains_key(&req.item_id) {
+            while self.entries.len() >= MAX_PENDING_APPROVALS {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.entries.remove(&oldest);
+            }
+            self.order.push_back(req.item_id.clone());
+        }
+        self.entries.insert(req.item_id.clone(), req);
+    }
+
+    fn remove(&mut self, item_id: &str) -> Option<CodexApprovalRequest> {
+        let removed = self.entries.remove(item_id);
+        if removed.is_some() {
+            self.order.retain(|id| id != item_id);
+        }
+        removed
+    }
+
+    fn values_cloned(&self) -> Vec<CodexApprovalRequest> {
+        self.entries.values().cloned().collect()
+    }
+}
+
 /// Active `codex app-server` JSON-RPC stdio client owned by `wayloded`.
 pub struct CodexAppServerClient {
     config: CodexLaunchConfig,
@@ -285,7 +320,7 @@ pub struct CodexAppServerClient {
     stdin: Arc<tokio::sync::Mutex<ChildStdin>>,
     next_id: AtomicU64,
     pending_calls: PendingCalls,
-    pending_approvals: Arc<Mutex<HashMap<String, CodexApprovalRequest>>>,
+    pending_approvals: Arc<Mutex<PendingApprovals>>,
     approvals_rx: tokio::sync::Mutex<mpsc::Receiver<CodexApprovalRequest>>,
     notifications_rx: tokio::sync::Mutex<mpsc::Receiver<CodexNotification>>,
 }
@@ -322,8 +357,8 @@ impl CodexAppServerClient {
         };
 
         let pending_calls: PendingCalls = Arc::new(Mutex::new(HashMap::new()));
-        let pending_approvals: Arc<Mutex<HashMap<String, CodexApprovalRequest>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending_approvals: Arc<Mutex<PendingApprovals>> =
+            Arc::new(Mutex::new(PendingApprovals::default()));
         let (approvals_tx, approvals_rx) = mpsc::channel(128);
         let (notifications_tx, notifications_rx) = mpsc::channel(256);
 
@@ -355,7 +390,7 @@ impl CodexAppServerClient {
                         approvals_reader
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .insert(req.item_id.clone(), req.clone());
+                            .insert_bounded(req.clone());
                         let _ = approvals_tx.blocking_send(req);
                     }
                 } else if has_id {
@@ -452,18 +487,46 @@ impl CodexAppServerClient {
     /// Starts a new Codex thread using ONLY the host-configured, immutable
     /// `approval_policy` and `sandbox_mode`.
     pub async fn thread_start(&self) -> Result<String, CodexError> {
+        self.thread_start_with_options(None).await
+    }
+
+    /// Starts a new Codex thread with an optional host-selected model, keeping
+    /// `approval_policy` and `sandbox_mode` strictly host-owned.
+    pub async fn thread_start_with_options(
+        &self,
+        model: Option<&str>,
+    ) -> Result<String, CodexError> {
+        let mut params = json!({
+            "cwd": self.config.cwd.to_string_lossy(),
+            "approvalPolicy": self.config.approval_policy.as_wire_str(),
+            "sandbox": self.config.sandbox_mode.as_wire_str(),
+        });
+        if let Some(m) = model.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert("model".into(), json!(m));
+            }
+        }
+        let result = self.call("thread/start", params).await?;
+        extract_id(&result, &["threadId", "thread_id", "id"])
+            .ok_or_else(|| CodexError::Io(format!("thread/start missing threadId: {result}")))
+    }
+
+    /// Resumes an existing Codex thread by `thread_id` under the host's
+    /// immutable `approval_policy` and `sandbox_mode`.
+    pub async fn thread_resume(&self, thread_id: &str) -> Result<String, CodexError> {
         let result = self
             .call(
-                "thread/start",
+                "thread/resume",
                 json!({
+                    "threadId": thread_id,
                     "cwd": self.config.cwd.to_string_lossy(),
                     "approvalPolicy": self.config.approval_policy.as_wire_str(),
                     "sandbox": self.config.sandbox_mode.as_wire_str(),
                 }),
             )
             .await?;
-        extract_id(&result, &["threadId", "thread_id", "id"])
-            .ok_or_else(|| CodexError::Io(format!("thread/start missing threadId: {result}")))
+        Ok(extract_id(&result, &["threadId", "thread_id", "id"])
+            .unwrap_or_else(|| thread_id.to_string()))
     }
 
     /// Starts a new turn on `thread_id` — wakes an idle thread cleanly (**true
@@ -525,9 +588,7 @@ impl CodexAppServerClient {
         self.pending_approvals
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect()
+            .values_cloned()
     }
 
     /// Resolves a pending item-ID-bound approval request using ONLY the minimal

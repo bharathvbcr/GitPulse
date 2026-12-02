@@ -12,8 +12,10 @@ import {
   ORPHAN_ALLOWLIST,
   allowPermissionFor,
   formatReport,
+  parseHostWorkbenchMethods,
   runContractCheck,
   scanAnnotatedCommands,
+  scanHostRequestCallSites,
 } from "./check-ipc-contract.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -278,6 +280,7 @@ describe("report alignment (A3)", () => {
       unregistered: [] as string[],
       annotatedCount: 95,
       ungranted: [] as string[] | null,
+      hostWorkbench: null,
       ok: true,
     };
     const long = formatReport(result, "a/very/deeply/nested/path/to/src-tauri/src/lib.rs".repeat(3));
@@ -393,8 +396,22 @@ describe("annotated but unregistered commands", () => {
     // 415 with cmd_terminal_set_split_child_grid (term/lane-i).
     // 416 with cmd_terminal_publish_split_groups (split peers: a panel publishes
     // which terminal sessions share a split, for the A2A `split:mine` scope).
+    // 465 after landing the Primary edition train (land/p7b-audit-fixes) on
+    // top of that: its 49 commands are campaigns (cmd_campaign_list, _create,
+    // _export_replay), the folder/path target commands (cmd_resolve_path_target,
+    // cmd_list_folder_files, cmd_get_folder_file_blob), solo spend
+    // (cmd_spend_summary, cmd_spend_breakers_save), multi-forge and trackers
+    // (cmd_forge_discover, _load_context, _post_note, cmd_tracker_import_linear,
+    // _jira), policy dry runs and capability grants (cmd_policy_dry_run,
+    // cmd_create/revoke/list_capability_grant(s)), the BYOK runners
+    // (cmd_runner_* including the six remote-host approval and Mac sign-in
+    // commands, spec 004 T-17/T-54) and provisioning (cmd_provision_*,
+    // cmd_get/save_cloud_vms_config), cmd_export_diagnostics_bundle, best-of-N
+    // (cmd_best_of_n_list, _start, _promote), cmd_transcript_fts_search,
+    // cmd_mcp_inspector_recent, cmd_custom_launchers_list/_save and
+    // cmd_workspace_import_preview. 416 + 49 = 465.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(416);
+    expect(found.size).toBe(465);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",
@@ -547,5 +564,61 @@ describe("annotated but unregistered commands", () => {
     const granted = runContractCheck({ libPath, srcDirs: [frontend] });
     expect(granted.ungranted).toEqual([]);
     expect(granted.violations.filter((v) => v.startsWith("ungranted:"))).toEqual([]);
+  });
+
+  it("reports multiplexed HostWorkbenchMethod sub-commands over cmd_workbench_request and fails on drift", async () => {
+    const real = runContractCheck({ libPath: DEFAULT_LIB_RS, srcDirs: [DEFAULT_SRC_DIR] });
+    expect(real.hostWorkbench).not.toBeNull();
+    expect(real.hostWorkbench?.declaredCount).toBe(21);
+    expect(real.hostWorkbench?.invokedCount).toBe(21);
+    expect(real.hostWorkbench?.missing).toEqual([]);
+    expect(real.hostWorkbench?.orphans).toEqual([]);
+    expect(real.hostWorkbench?.unimplemented).toEqual([]);
+    expect(real.hostWorkbench?.unwiredConsumerModules).toEqual([
+      "src/lib/workbench/githubSync.ts",
+      "src/lib/workbench/workQueue.ts",
+    ]);
+    expect(real.hostWorkbench?.unwiredConsumerMethods).toHaveLength(20);
+    expect(formatReport(real, "src-tauri/src/lib.rs")).toContain("workbench sub-commands");
+
+    const parsed = parseHostWorkbenchMethods('export type HostWorkbenchMethod = "a.one" | "b.two";');
+    expect([...parsed]).toEqual(["a.one", "b.two"]);
+
+    const dir = await mkdtemp(path.join(tmpdir(), "gp-workbench-drift-"));
+    tempDirs.push(dir);
+    const srcDir = path.join(dir, "src-tauri", "src");
+    const workbenchDir = path.join(dir, "src", "lib", "workbench");
+    await mkdir(srcDir, { recursive: true });
+    await mkdir(workbenchDir, { recursive: true });
+    await writeFile(path.join(srcDir, "lib.rs"), "fn main() {\n  tauri::generate_handler![commands::cmd_workbench_request];\n}\n");
+    await writeFile(
+      path.join(srcDir, "workbench.rs"),
+      '#[tauri::command]\npub fn cmd_workbench_request() {}\nfn dispatch(m: &str) { if m == "a.one" {} }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "hostRequest.ts"),
+      'export type HostWorkbenchMethod = "a.one" | "b.orphan";\nexport async function hostRequest(m: HostWorkbenchMethod) { return m; }\n',
+    );
+    await writeFile(
+      path.join(workbenchDir, "caller.ts"),
+      'import { hostRequest } from "./hostRequest";\nexport async function go(dyn: string) {\n  await hostRequest("a.one");\n  await hostRequest("c.missing");\n  await hostRequest(dyn);\n}\n',
+    );
+    const scanned = scanHostRequestCallSites([path.join(workbenchDir, "caller.ts")]);
+    expect([...scanned.invoked.keys()].sort()).toEqual(["a.one", "c.missing"]);
+    expect(scanned.manualReviews).toHaveLength(1);
+
+    const drift = runContractCheck({
+      libPath: path.join(srcDir, "lib.rs"),
+      srcDirs: [path.join(dir, "src")],
+    });
+    expect(drift.ok).toBe(false);
+    expect(drift.hostWorkbench?.missing).toEqual(["c.missing"]);
+    expect(drift.hostWorkbench?.orphans).toEqual(["b.orphan"]);
+    expect(drift.hostWorkbench?.unimplemented).toEqual(["b.orphan"]);
+    expect(drift.hostWorkbench?.manualReviews).toHaveLength(1);
+    const text = formatReport(drift, "lib.rs");
+    expect(text).toContain("missing workbench methods:");
+    expect(text).toContain("orphaned workbench methods:");
+    expect(text).toContain("unimplemented workbench methods:");
   });
 });

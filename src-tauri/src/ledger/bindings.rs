@@ -410,13 +410,12 @@ pub(crate) const LEGACY_UNCONSOLIDATED_MESSAGE: &str =
     "a sibling worktree still holds its own ledger; open this repository in GitPulse to \
      consolidate. Events recorded there are not included here.";
 
-/// Whether a member of the family other than the anchor still has a ledger of
-/// its own, which the read-only paths do not consolidate.
+/// Whether a member of the family other than the anchor still holds
+/// unconsolidated events in its own ledger, which the read-only paths do not
+/// consolidate. Siblings already imported in `ledger_family_imports` (or empty)
+/// return `false` even when their sqlite file remains on disk.
 fn legacy_unconsolidated(family: &FamilyAddress) -> bool {
-    family.members.iter().any(|member| {
-        member.as_path() != std::path::Path::new(&family.address.anchor)
-            && super::is_initialised(&member.to_string_lossy())
-    })
+    super::has_unconsolidated_legacy_events(&family.address.anchor, &family.members).unwrap_or(true)
 }
 
 /// [`repository_address_readonly`] with the legacy-unconsolidated caveat, from
@@ -2297,6 +2296,22 @@ mod readonly_tests {
         let error = resolve_binding_readonly(&worktree, &worktree)
             .expect_err("a re-read source may hold a binding row within its bound");
         assert_eq!(error.code, "legacy_ledger_unconsolidated", "{error}");
+    }
+
+    #[test]
+    fn a_consolidated_sibling_left_on_disk_does_not_raise_legacy_unconsolidated() {
+        let dir = fresh_repo();
+        let repo = canonical(dir.path());
+        let (_parent, worktree) = linked(dir.path());
+        record(&worktree);
+        record(&worktree);
+        repository_address(&repo).expect("GitPulse consolidates sibling into family store");
+        let legacy_path = crate::ledger::ledger_path(&worktree);
+        assert!(legacy_path.exists(), "sibling legacy ledger stays on disk");
+
+        assert!(resolve_binding_readonly(&worktree, &worktree)
+            .expect("already-imported sibling must not trigger legacy_ledger_unconsolidated")
+            .is_none());
     }
 
     /// The one outcome the zero-spawn shortcut changes, pinned so a later

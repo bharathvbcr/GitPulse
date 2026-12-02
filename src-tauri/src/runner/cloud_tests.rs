@@ -1,0 +1,730 @@
+//! The AWS adapter against a fake `gitpulse-cloud` (`cloud_testdata/`), never a
+//! real AWS call.
+
+use super::*;
+use crate::runner::error::Code;
+use crate::runner::provision::BudgetCapConfig;
+use crate::runner::registry::{self, RunnersFile};
+use crate::runner::service::{Deps, RunnerService};
+use crate::runner::ssh::SshEnv;
+use std::time::Instant;
+use tempfile::TempDir;
+
+const FAKE: &str = include_str!("cloud_testdata/fake-gitpulse-cloud");
+const GOOD_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample";
+const INSTANCE: &str = "i-0abc1234def567890";
+
+struct Fx {
+    dir: TempDir,
+    helper: PathBuf,
+    state: PathBuf,
+}
+
+impl Fx {
+    /// A helper copy, a valid config, a key pair and a budget cap.
+    fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let helper = dir.path().join("gitpulse-cloud");
+        std::fs::write(&helper, FAKE).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let ssh = dir.path().join("ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        std::fs::write(ssh.join("id_ed25519"), "PRIVATE-KEY-MUST-NEVER-BE-SENT\n").unwrap();
+        std::fs::write(
+            ssh.join("id_ed25519.pub"),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlaptop me@laptop\n",
+        )
+        .unwrap();
+        let state = dir.path().join(registry::FILE_NAME);
+        let fx = Self { dir, helper, state };
+        save_config(&config_path(&fx.state), &fx.config()).unwrap();
+        fx.set_budget(Some(500), 10);
+        fx
+    }
+
+    fn config(&self) -> CloudConfig {
+        CloudConfig {
+            version: 1,
+            provider: "aws".into(),
+            profile: Some("byok-test".into()),
+            region: "us-east-1".into(),
+            identity_file: Some(
+                self.dir
+                    .path()
+                    .join("ssh/id_ed25519")
+                    .to_str()
+                    .unwrap()
+                    .into(),
+            ),
+            user: None,
+            owner_tag: "bharath".into(),
+            monthly_budget_cap_cents: 0,
+            arch: None,
+            subnet_id: None,
+            security_group_ids: vec![],
+            instance_type: None,
+            idle_destroy_after_s: None,
+            max_lifetime_s: None,
+        }
+    }
+
+    fn set_budget(&self, cap: Option<u64>, spent: u64) {
+        registry::save(
+            Some(&self.state),
+            &RunnersFile {
+                version: registry::VERSION,
+                runners: vec![],
+                provision_budget: cap.map(|monthly_cap_cents| BudgetCapConfig {
+                    monthly_cap_cents,
+                    current_spend_cents: spent,
+                    hard_stop: Some(true),
+                }),
+            },
+        )
+        .unwrap();
+    }
+
+    fn answer(&self, op: &str, body: &str, exit: i32) {
+        std::fs::write(
+            self.dir.path().join(format!("{op}.out")),
+            format!("{body}\n"),
+        )
+        .unwrap();
+        std::fs::write(self.dir.path().join(format!("{op}.exit")), exit.to_string()).unwrap();
+    }
+
+    fn provisioned(&self, key: &str) {
+        self.answer(
+            "provision",
+            &format!(
+                r#"{{"v":1,"ok":true,"op":"provision","result":{{"alias":"gp-cloud-1","user":"gitpulse","host":"203.0.113.7","host_public_key":"{key}","instance_id":"{INSTANCE}","region":"us-east-1","hourly_cost_cents":2}}}}"#
+            ),
+            0,
+        );
+    }
+
+    fn failed(&self, op: &str, code: &str, message: &str, extra: &str, exit: i32) {
+        self.answer(
+            op,
+            &format!(r#"{{"v":1,"ok":false,"op":"{op}","error":{{"code":"{code}","message":"{message}"{extra}}}}}"#),
+            exit,
+        );
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        std::fs::read_to_string(self.dir.path().join("requests.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn prov(&self) -> CloudProvisioner {
+        CloudProvisioner::new(self.helper.clone(), self.state.clone()).with_timeouts(
+            30,
+            30,
+            Duration::from_secs(5),
+        )
+    }
+}
+
+fn req() -> ProvisionRequest {
+    ProvisionRequest {
+        alias: "gp-cloud-1".into(),
+        label: "Cloud Box".into(),
+        kind: "ephemeral_cloud".into(),
+        size: "small".into(),
+        region: "us-east-1".into(),
+        idle_destroy_after_s: 3600,
+        estimated_hourly_cents: 2,
+    }
+}
+
+#[test]
+fn sizes_map_through_an_allowlist() {
+    assert_eq!(instance_type("small", "arm64").unwrap(), "t4g.small");
+    assert_eq!(instance_type("large", "x86_64").unwrap(), "t3.xlarge");
+    for bad in ["", "huge", "t4g.small", "small; rm", "SMALL"] {
+        assert!(instance_type(bad, "arm64").is_err(), "{bad}");
+    }
+    assert!(instance_type("small", "riscv").is_err());
+}
+
+#[test]
+fn config_is_checked_field_by_field() {
+    let fx = Fx::new();
+    assert!(fx.config().validate().is_ok());
+    let mut cases: Vec<(&str, CloudConfig)> = Vec::new();
+    for (name, edit) in [
+        (
+            "profile",
+            (|c: &mut CloudConfig| c.profile = Some("a b; c".into())) as fn(&mut CloudConfig),
+        ),
+        ("empty profile", |c| c.profile = Some(String::new())),
+        ("region", |c| c.region = "us east".into()),
+        ("region path", |c| c.region = "../x".into()),
+        ("relative key", |c| {
+            c.identity_file = Some("id_ed25519".into())
+        }),
+        ("dotdot key", |c| {
+            c.identity_file = Some("/Users/a/../b/id".into())
+        }),
+        ("quoted key", |c| {
+            c.identity_file = Some("/Users/a/'id".into())
+        }),
+        ("root", |c| c.user = Some("root".into())),
+        ("user", |c| c.user = Some("a;b".into())),
+        ("owner", |c| c.owner_tag = String::new()),
+        ("arch", |c| c.arch = Some("mips".into())),
+        ("subnet", |c| c.subnet_id = Some("default".into())),
+        ("sg", |c| c.security_group_ids = vec!["sg-xyz".into()]),
+        ("version", |c| c.version = 2),
+    ] {
+        let mut c = fx.config();
+        edit(&mut c);
+        cases.push((name, c));
+    }
+    for (name, c) in cases {
+        assert!(c.validate().is_err(), "{name} was accepted");
+    }
+    let mut ok = fx.config();
+    ok.subnet_id = Some("subnet-0123456789abcdef0".into());
+    ok.security_group_ids = vec!["sg-0123456789abcdef0".into()];
+    ok.validate().unwrap();
+}
+
+#[test]
+fn config_round_trips_and_an_unusable_file_is_an_error_not_absence() {
+    let fx = Fx::new();
+    let path = config_path(&fx.state);
+    assert_eq!(load_config(&path).unwrap(), fx.config());
+    std::fs::write(&path, b"{ not json").unwrap();
+    assert!(load_config(&path).unwrap_err().contains(CONFIG_FILE));
+    std::fs::write(&path, vec![b' '; 20_000]).unwrap();
+    assert!(load_config(&path).is_err());
+    let mut bad = fx.config();
+    bad.region = "nope".into();
+    assert!(save_config(&path, &bad).is_err());
+}
+
+#[test]
+fn helper_resolution_prefers_the_explicit_path_and_never_falls_back_from_it() {
+    let fx = Fx::new();
+    assert_eq!(
+        resolve_helper(Some(fx.helper.clone().into()), None),
+        Some(fx.helper.clone())
+    );
+    // Explicitly pointed at a non-executable file: nothing, not the one beside the exe.
+    let plain_file = fx.dir.path().join("data");
+    std::fs::write(&plain_file, "x").unwrap();
+    assert_eq!(
+        resolve_helper(
+            Some(plain_file.into()),
+            Some(&fx.dir.path().join("gitpulse"))
+        ),
+        None
+    );
+    // Beside the executable.
+    assert_eq!(
+        resolve_helper(None, Some(&fx.dir.path().join("gitpulse"))),
+        Some(fx.helper.clone())
+    );
+    assert_eq!(
+        resolve_helper(Some("".into()), Some(&fx.dir.path().join("gitpulse"))),
+        Some(fx.helper.clone())
+    );
+    assert_eq!(
+        resolve_helper(None, Some(Path::new("/nonexistent/gitpulse"))),
+        None
+    );
+    assert_eq!(resolve_helper(None, None), None);
+}
+
+#[test]
+fn it_is_configured_only_with_a_helper_a_state_dir_and_a_valid_config() {
+    let fx = Fx::new();
+    assert!(configured(Some(&fx.state), Some(fx.helper.clone())).is_some());
+    assert!(
+        configured(Some(&fx.state), None).is_none(),
+        "no helper binary"
+    );
+    assert!(
+        configured(None, Some(fx.helper.clone())).is_none(),
+        "no state dir"
+    );
+    std::fs::remove_file(config_path(&fx.state)).unwrap();
+    assert!(
+        configured(Some(&fx.state), Some(fx.helper.clone())).is_none(),
+        "no config"
+    );
+    std::fs::write(config_path(&fx.state), b"{}").unwrap();
+    assert!(
+        configured(Some(&fx.state), Some(fx.helper.clone())).is_none(),
+        "unusable config"
+    );
+    // Configuring after the fact takes effect on the next call, no restart.
+    save_config(&config_path(&fx.state), &fx.config()).unwrap();
+    assert!(configured(Some(&fx.state), Some(fx.helper.clone())).is_some());
+}
+
+#[test]
+fn provision_sends_the_contract_request_and_maps_the_registration() {
+    let fx = Fx::new();
+    fx.provisioned(GOOD_KEY);
+    let outcome = fx.prov().provision(&req()).unwrap();
+    assert_eq!(outcome.resource_id, format!("us-east-1/{INSTANCE}"));
+    assert_eq!(outcome.hourly_cost_cents, 2);
+    let reg = &outcome.registration;
+    assert_eq!(
+        (reg.alias.as_str(), reg.user.as_str(), reg.host.as_str()),
+        ("gp-cloud-1", "gitpulse", "203.0.113.7")
+    );
+    assert_eq!(reg.host_public_key, GOOD_KEY);
+    assert_eq!(
+        reg.identity_file.as_str(),
+        fx.config().identity_file.as_deref().unwrap()
+    );
+    reg.validate().unwrap();
+
+    let sent = fx.requests();
+    assert_eq!(sent.len(), 1);
+    let r = &sent[0];
+    assert_eq!(
+        (
+            r["v"].as_u64(),
+            r["op"].as_str(),
+            r["region"].as_str(),
+            r["profile"].as_str()
+        ),
+        (
+            Some(1),
+            Some("provision"),
+            Some("us-east-1"),
+            Some("byok-test")
+        )
+    );
+    assert_eq!(r["timeout_s"].as_u64(), Some(30));
+    let p = &r["params"];
+    assert_eq!(p["instance_type"], "t4g.small");
+    assert_eq!(p["arch"], "arm64");
+    assert_eq!(p["user"], "gitpulse");
+    assert_eq!(p["owner_tag"], "bharath");
+    assert_eq!(p["idle_destroy_after_s"], 3600);
+    assert_eq!(p["estimated_hourly_cents"], 2);
+    assert_eq!(p["monthly_cap_cents"], 500);
+    assert_eq!(p["current_spend_cents"], 10);
+    assert!(p["client_token"]
+        .as_str()
+        .is_some_and(|t| t.starts_with("gp-") && t.len() == 27));
+    assert_eq!(
+        p["public_key"],
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlaptop me@laptop"
+    );
+    let raw = std::fs::read_to_string(fx.dir.path().join("requests.log")).unwrap();
+    assert!(
+        !raw.contains("PRIVATE-KEY"),
+        "the private key must never be sent"
+    );
+}
+
+#[test]
+fn two_provisions_never_share_a_launch_token() {
+    let fx = Fx::new();
+    fx.provisioned(GOOD_KEY);
+    fx.prov().provision(&req()).unwrap();
+    fx.prov().provision(&req()).unwrap();
+    let sent = fx.requests();
+    assert_ne!(
+        sent[0]["params"]["client_token"],
+        sent[1]["params"]["client_token"]
+    );
+}
+
+#[test]
+fn provision_without_a_cap_or_in_another_region_never_runs_the_helper() {
+    let fx = Fx::new();
+    fx.provisioned(GOOD_KEY);
+    fx.set_budget(None, 0);
+    let error = fx.prov().provision(&req()).unwrap_err();
+    assert!(error.contains("budget cap"), "{error}");
+    fx.set_budget(Some(0), 0);
+    assert!(fx.prov().provision(&req()).is_err());
+    fx.set_budget(Some(500), 0);
+    let mut elsewhere = req();
+    elsewhere.region = "eu-west-2".into();
+    let error = fx.prov().provision(&elsewhere).unwrap_err();
+    assert!(error.contains("configured region"), "{error}");
+    let mut sized = req();
+    sized.size = "t4g.metal".into();
+    assert!(fx.prov().provision(&sized).is_err());
+    let mut aliased = req();
+    aliased.alias = "-oProxyCommand=x".into();
+    assert!(fx.prov().provision(&aliased).is_err());
+    assert!(
+        fx.requests().is_empty(),
+        "the helper must not have been run"
+    );
+}
+
+#[test]
+fn a_missing_public_key_stops_before_the_helper() {
+    let fx = Fx::new();
+    std::fs::remove_file(fx.dir.path().join("ssh/id_ed25519.pub")).unwrap();
+    let error = fx.prov().provision(&req()).unwrap_err();
+    assert!(error.contains("public key"), "{error}");
+    assert!(fx.requests().is_empty());
+}
+
+#[test]
+fn helper_errors_surface_with_the_instance_that_may_still_bill() {
+    let fx = Fx::new();
+    fx.failed("provision", "budget_exceeded", "cap exceeded", "", 3);
+    let error = fx.prov().provision(&req()).unwrap_err();
+    assert!(
+        error.contains("cap exceeded") && error.contains("budget_exceeded"),
+        "{error}"
+    );
+
+    fx.failed(
+        "provision",
+        "host_key_unavailable",
+        "no key",
+        &format!(r#","instance_id":"{INSTANCE}","cleaned_up":true"#),
+        4,
+    );
+    let error = fx.prov().provision(&req()).unwrap_err();
+    assert!(error.contains("has been terminated"), "{error}");
+
+    fx.failed(
+        "provision",
+        "host_key_unavailable",
+        "no key",
+        &format!(r#","instance_id":"{INSTANCE}","cleaned_up":false"#),
+        4,
+    );
+    let error = fx.prov().provision(&req()).unwrap_err();
+    assert!(
+        error.contains("may still be running")
+            && error.contains(INSTANCE)
+            && error.contains("us-east-1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_unusable_helper_answer_is_a_failure_never_a_registration() {
+    let fx = Fx::new();
+    // Not JSON.
+    fx.answer("provision", "boom", 0);
+    assert!(fx
+        .prov()
+        .provision(&req())
+        .unwrap_err()
+        .contains("not JSON"));
+    // Nothing at all.
+    fx.answer("provision", "", 1);
+    assert!(fx.prov().provision(&req()).is_err());
+    // Success claimed with a failing exit status.
+    fx.provisioned(GOOD_KEY);
+    std::fs::write(fx.dir.path().join("provision.exit"), "4").unwrap();
+    assert!(fx
+        .prov()
+        .provision(&req())
+        .unwrap_err()
+        .contains("exited 4"));
+    // A different contract version.
+    fx.answer("provision", r#"{"v":2,"ok":true,"result":{}}"#, 0);
+    assert!(fx
+        .prov()
+        .provision(&req())
+        .unwrap_err()
+        .contains("contract version"));
+    // Success without the fields that matter.
+    fx.answer(
+        "provision",
+        r#"{"v":1,"ok":true,"result":{"alias":"gp-cloud-1"}}"#,
+        0,
+    );
+    assert!(fx
+        .prov()
+        .provision(&req())
+        .unwrap_err()
+        .contains("missing fields"));
+    // An answer about another VM.
+    fx.answer(
+        "provision",
+        &format!(r#"{{"v":1,"ok":true,"result":{{"alias":"other","user":"u","host":"h","host_public_key":"{GOOD_KEY}","instance_id":"{INSTANCE}","region":"us-east-1"}}}}"#),
+        0,
+    );
+    assert!(fx
+        .prov()
+        .provision(&req())
+        .unwrap_err()
+        .contains("different VM"));
+}
+
+#[test]
+fn an_oversized_answer_is_refused() {
+    let fx = Fx::new();
+    std::fs::write(fx.dir.path().join("flood"), "").unwrap();
+    let error = fx.prov().provision(&req()).unwrap_err();
+    assert!(
+        error.contains("refused") || error.contains("larger") || error.contains("exceeded"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_helper_is_killed_at_its_deadline() {
+    let fx = Fx::new();
+    std::fs::write(fx.dir.path().join("provision.sleep"), "20").unwrap();
+    let prov = CloudProvisioner::new(fx.helper.clone(), fx.state.clone()).with_timeouts(
+        1,
+        1,
+        Duration::from_millis(700),
+    );
+    let started = Instant::now();
+    let error = prov.provision(&req()).unwrap_err();
+    assert!(
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(10)),
+        "not bounded: {:?}",
+        started.elapsed()
+    );
+    assert!(error.contains("did not finish"), "{error}");
+}
+
+#[test]
+fn teardown_runs_in_the_region_the_vm_is_in_and_maps_the_answer() {
+    let fx = Fx::new();
+    fx.answer("teardown", &format!(r#"{{"v":1,"ok":true,"op":"teardown","result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#), 0);
+    assert_eq!(
+        fx.prov().teardown(&format!("eu-west-2/{INSTANCE}")),
+        Teardown::Destroyed
+    );
+    let sent = fx.requests();
+    assert_eq!(sent[0]["op"], "teardown");
+    assert_eq!(
+        sent[0]["region"], "eu-west-2",
+        "the region comes from the resource id, not the config"
+    );
+    assert_eq!(sent[0]["params"]["instance_id"], INSTANCE);
+
+    fx.answer("teardown", &format!(r#"{{"v":1,"ok":true,"op":"teardown","result":{{"instance_id":"{INSTANCE}","result":"already_gone"}}}}"#), 0);
+    assert_eq!(
+        fx.prov().teardown(&format!("us-east-1/{INSTANCE}")),
+        Teardown::AlreadyGone
+    );
+
+    fx.failed("teardown", "not_managed", "not tagged", "", 3);
+    assert!(
+        matches!(fx.prov().teardown(&format!("us-east-1/{INSTANCE}")), Teardown::Failed(m) if m.contains("not tagged"))
+    );
+
+    fx.answer(
+        "teardown",
+        r#"{"v":1,"ok":true,"result":{"result":"maybe"}}"#,
+        0,
+    );
+    assert!(matches!(
+        fx.prov().teardown(&format!("us-east-1/{INSTANCE}")),
+        Teardown::Failed(_)
+    ));
+}
+
+#[test]
+fn teardown_of_a_foreign_resource_id_runs_nothing() {
+    let fx = Fx::new();
+    let before = fx.requests().len();
+    for id in [
+        "",
+        INSTANCE,
+        "42",
+        "us-east-1/",
+        "us-east-1/i-1; rm",
+        "../x/i-0abc1234def567890",
+        "us-east-1/vol-0abc1234def567890",
+    ] {
+        assert!(
+            matches!(fx.prov().teardown(id), Teardown::Failed(_)),
+            "{id:?}"
+        );
+    }
+    assert_eq!(fx.requests().len(), before);
+}
+
+#[test]
+fn the_helper_never_sees_gitpulse_variables() {
+    let fx = Fx::new();
+    fx.provisioned(GOOD_KEY);
+    fx.prov().provision(&req()).unwrap();
+    let seen = std::fs::read_to_string(fx.dir.path().join("env.log")).unwrap_or_default();
+    assert!(seen.trim().is_empty(), "the helper inherited {seen:?}");
+}
+
+fn service(fx: &Fx) -> RunnerService {
+    RunnerService::new(Deps {
+        state_path: Some(fx.state.clone()),
+        ssh: SshEnv {
+            ssh: PathBuf::from("/usr/bin/false"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| 1_700_000_000_000),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: Some(Arc::new(fx.prov())),
+        tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+    })
+}
+
+#[test]
+fn provision_and_teardown_through_the_service() {
+    let fx = Fx::new();
+    fx.provisioned(GOOD_KEY);
+    fx.answer(
+        "teardown",
+        &format!(
+            r#"{{"v":1,"ok":true,"result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#
+        ),
+        0,
+    );
+    let svc = service(&fx);
+    let vm = svc.provision_vm(req()).unwrap();
+    let file = registry::load(Some(&fx.state)).unwrap();
+    let record = file.runners[0].provisioner.clone().unwrap();
+    assert_eq!(record.kind, KIND);
+    assert_eq!(record.resource_id, format!("us-east-1/{INSTANCE}"));
+    assert_eq!(file.provision_budget.unwrap().current_spend_cents, 12);
+    assert_eq!(svc.teardown_vm(&vm.id, true).unwrap().result, "destroyed");
+    let sent = fx.requests();
+    assert_eq!(sent.last().unwrap()["op"], "teardown");
+}
+
+#[test]
+fn a_vm_that_cannot_be_registered_is_destroyed_not_left_billing() {
+    let fx = Fx::new();
+    // The helper hands back a VM whose host key is unusable: the registry
+    // refuses it, and the instance that was just created must be torn down.
+    fx.provisioned("garbage");
+    fx.answer(
+        "teardown",
+        &format!(
+            r#"{{"v":1,"ok":true,"result":{{"instance_id":"{INSTANCE}","result":"destroyed"}}}}"#
+        ),
+        0,
+    );
+    let svc = service(&fx);
+    let error = svc.provision_vm(req()).unwrap_err();
+    assert_eq!(error.code(), Some(Code::HostKeyUnknown));
+    let sent = fx.requests();
+    assert_eq!(sent.len(), 2, "provision, then teardown: {sent:?}");
+    assert_eq!(sent[1]["op"], "teardown");
+    assert_eq!(sent[1]["params"]["instance_id"], INSTANCE);
+    assert!(registry::load(Some(&fx.state)).unwrap().runners.is_empty());
+    assert!(!error.message().contains("could not be destroyed"));
+}
+
+#[test]
+fn a_failed_cleanup_is_said_aloud() {
+    let fx = Fx::new();
+    fx.provisioned("garbage");
+    fx.failed("teardown", "aws_error", "throttled", "", 4);
+    let error = service(&fx).provision_vm(req()).unwrap_err();
+    assert_eq!(error.code(), Some(Code::HostKeyUnknown));
+    let message = error.message();
+    assert!(
+        message.contains("could not be destroyed") && message.contains("cloud console"),
+        "{message}"
+    );
+}
+
+#[test]
+fn unified_cloud_vms_config_accepts_both_schemas_and_reconciles_instance_type_with_arch() {
+    // 1. UI-saved schema (with provider, monthly_budget_cap_cents, instance_type, idle_destroy_after_s, max_lifetime_s)
+    //    parses cleanly via cloud::load_config AND reconciles arch = x86_64 from t3.large.
+    let fx = Fx::new();
+    let ui_json = serde_json::json!({
+        "version": 1,
+        "provider": "aws",
+        "region": "us-east-1",
+        "profile": "byok-test",
+        "owner_tag": "bharath",
+        "monthly_budget_cap_cents": 2500,
+        "identity_file": fx.dir.path().join("ssh/id_ed25519"),
+        "instance_type": "t3.large",
+        "idle_destroy_after_s": 1800,
+        "max_lifetime_s": 7200
+    });
+    std::fs::write(
+        config_path(&fx.state),
+        serde_json::to_vec(&ui_json).unwrap(),
+    )
+    .unwrap();
+    let loaded = load_config(&config_path(&fx.state)).unwrap();
+    assert_eq!(
+        loaded.resolved_instance_type_and_arch("small").unwrap(),
+        ("t3.large".into(), "x86_64".into())
+    );
+
+    // 2. Mismatched arch + instance_type is refused.
+    let mut bad = loaded.clone();
+    bad.arch = Some("arm64".into());
+    assert!(bad.validate().is_err());
+    assert!(bad.resolved_instance_type_and_arch("small").is_err());
+
+    // 3. Provision passes reconciled instance_type and max_lifetime_s.
+    fx.provisioned(GOOD_KEY);
+    let _ = fx.prov().provision(&req()).unwrap();
+    let sent = fx.requests();
+    assert_eq!(sent[0]["params"]["instance_type"], "t3.large");
+    assert_eq!(sent[0]["params"]["arch"], "x86_64");
+    assert_eq!(sent[0]["params"]["max_lifetime_s"], 7200);
+}
+
+/// The hourly figure the budget counts comes from the instance type the
+/// request resolves to, not from what the caller typed.
+#[test]
+fn the_hourly_estimate_comes_from_the_resolved_instance_type() {
+    let fx = Fx::new();
+    let mut config = fx.config();
+    config.instance_type = None;
+    save_config(&config_path(&fx.state), &config).unwrap();
+    for (size, cents) in [("small", 2), ("medium", 7), ("large", 14)] {
+        let mut asked = req();
+        asked.size = size.into();
+        asked.estimated_hourly_cents = 1;
+        assert_eq!(fx.prov().hourly_cents(&asked), Ok(cents), "{size}");
+    }
+    // An explicit instance type in the table is priced from it, whatever the size or estimate.
+    config.instance_type = Some("t3.large".into());
+    config.arch = Some("x86_64".into());
+    save_config(&config_path(&fx.state), &config).unwrap();
+    let mut asked = req();
+    asked.estimated_hourly_cents = 1;
+    assert_eq!(fx.prov().hourly_cents(&asked), Ok(9));
+}
+
+/// An instance type outside the table is refused unless the caller supplies an
+/// estimate: it is never priced at a default.
+#[test]
+fn an_unpriced_instance_type_needs_the_callers_estimate() {
+    let fx = Fx::new();
+    let mut config = fx.config();
+    config.instance_type = Some("m7i.4xlarge".into());
+    save_config(&config_path(&fx.state), &config).unwrap();
+    let mut asked = req();
+    asked.estimated_hourly_cents = 0;
+    let refused = fx.prov().hourly_cents(&asked).unwrap_err();
+    assert!(
+        refused.contains("m7i.4xlarge") && refused.contains("no price"),
+        "{refused}"
+    );
+    asked.estimated_hourly_cents = 81;
+    assert_eq!(fx.prov().hourly_cents(&asked), Ok(81));
+}

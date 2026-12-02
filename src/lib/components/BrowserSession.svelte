@@ -25,7 +25,9 @@
    */
   import { onDestroy, onMount, tick } from "svelte";
   import { get } from "svelte/store";
-  import { AlertCircle, ArrowLeft, ArrowRight, Camera, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { AlertCircle, ArrowLeft, ArrowRight, Camera, CornerUpLeft, Crosshair, ExternalLink, FileCode2, Globe, LoaderCircle, RefreshCw, RotateCw, Server } from "@lucide/svelte";
+  import { hostPlatform } from "../stores/platformStore";
+  import { shortcutTextLabel } from "../ui/platformCopy";
   import { openExternal } from "../desktop/openExternal";
   import { invoke } from "../ipc/invoke";
   import { pageZoom } from "../ui/uiScale";
@@ -224,19 +226,22 @@
   let terminated = $state(false);
   let discoveringServers = $state(false);
   let serverDiscovery = $state<LocalServerDiscovery | null>(null);
+  let discoveryError = $state<string | null>(null);
   let discoverySeq = 0;
 
   async function refreshLocalServers(repoPath = $currentRepoPath) {
     const seq = ++discoverySeq;
     discoveringServers = true;
+    discoveryError = null;
     try {
       const result = await browserIpc.discoverLocalServers(repoPath);
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = result;
       }
-    } catch {
+    } catch (cause) {
       if (!disposed && seq === discoverySeq) {
         serverDiscovery = null;
+        discoveryError = `Couldn't detect local servers: ${describeError(cause, "browser")}`;
       }
     } finally {
       if (!disposed && seq === discoverySeq) {
@@ -374,12 +379,28 @@
     pickPreview = null;
   }
 
+  function escapeToWaylode() {
+    editing = false;
+    addressInput?.blur();
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("gitpulse:escape-browser", { detail: { tabId } }));
+    }
+  }
+
   function onAddressKey(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      editing = false;
-      addressInput?.blur();
+      escapeToWaylode();
+    }
+  }
+
+  function onRootKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || picking) return;
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      escapeToWaylode();
     }
   }
 
@@ -516,6 +537,7 @@
     error = null;
     try {
       let imagePath: string | null = null;
+      let cropSaveError: string | null = null;
       if (captureMode !== "none") {
         imagePath = snapshot.path;
         const encoded =
@@ -528,8 +550,9 @@
               tabId,
               pngBase64: encoded,
             });
-          } catch {
+          } catch (cause) {
             imagePath = snapshot.path;
+            cropSaveError = describeError(cause, "browser");
           }
         }
       }
@@ -540,6 +563,9 @@
       });
       if (!disposed) {
         cancelPickElement();
+        if (cropSaveError) {
+          error = `Attached the full snapshot; couldn't save the element screenshot: ${cropSaveError}`;
+        }
         if (prompt) onSendToAgent(prompt);
       }
     } catch (cause) {
@@ -568,7 +594,11 @@
   }
 </script>
 
-<div class="h-full flex flex-col min-h-0" data-browser-session={tabId}>
+<!-- Justified: the root only catches Cmd/Ctrl+Shift+Escape bubbling from the
+     address field and toolbar buttons inside it, to hand focus back to Waylode;
+     it is not a focus stop and every control keeps its own keyboard handling. -->
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="h-full flex flex-col min-h-0" data-browser-session={tabId} onkeydown={onRootKeydown}>
   <form class="shrink-0 flex items-center gap-1 px-2 h-8" onsubmit={submit}>
     <button type="button" class="gp-icon-btn" aria-label="Back" title="Back" disabled={!opened} onclick={() => step("back")}><ArrowLeft size={13} /></button>
     <button type="button" class="gp-icon-btn" aria-label="Forward" title="Forward" disabled={!opened} onclick={() => step("forward")}><ArrowRight size={13} /></button>
@@ -620,6 +650,19 @@
       </button>
     {/if}
     <button type="button" class="gp-icon-btn" aria-label="Open in your browser" title="Open this address in your system browser" onclick={() => void openOutside()}><ExternalLink size={13} /></button>
+    <button
+      type="button"
+      class="gp-btn px-1.5! text-micro! text-textMuted hover:text-textPrimary shrink-0"
+      data-size="sm"
+      data-testid="browser-focus-escape"
+      aria-label="Return focus to Waylode"
+      title="Return focus to Waylode navigation ({shortcutTextLabel('⌃`', $hostPlatform.os)} toggles dock · Esc in address bar)"
+      onclick={escapeToWaylode}
+    >
+      <CornerUpLeft size={11} />
+      <span class="hidden sm:inline">Waylode</span>
+      <span class="gp-keycap text-micro" data-testid="browser-escape-hint">{shortcutTextLabel("⌃`", $hostPlatform.os)}</span>
+    </button>
   </form>
   {#if error && !terminated}
     <div class="shrink-0 px-3 py-1 bg-danger/10 text-danger text-meta flex items-start gap-1.5" role="alert" data-testid="browser-session-error">
@@ -713,6 +756,11 @@
             {/if}
           </div>
         {:else if !terminated}
+          {#if discoveryError}
+            <div class="gp-notice max-w-md text-micro" data-tone="danger" role="alert" data-testid="browser-server-discovery-error" style="overflow-wrap:anywhere">
+              {discoveryError}
+            </div>
+          {/if}
           <button
             type="button"
             class="gp-btn text-micro!"
@@ -721,7 +769,7 @@
             onclick={() => refreshLocalServers()}
           >
             <RefreshCw size={11} class={discoveringServers ? "animate-spin" : ""} />
-            <span>{discoveringServers ? "Scanning ports…" : "Detect local servers"}</span>
+            <span>{discoveringServers ? "Scanning ports…" : discoveryError ? "Retry server detection" : "Detect local servers"}</span>
           </button>
         {/if}
       </div>

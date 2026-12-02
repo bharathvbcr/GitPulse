@@ -51,7 +51,7 @@ Across the agentic workspaces, editors, terminals, Git clients, code-index tools
 Most agent apps are organised around a chat transcript: one agent, one conversation, and you scroll
 to find out what happened. Waylode is organised around the work itself: repositories, worktrees,
 tasks, sessions, code and machine load. It shows that state to you in the UI, and to your agents
-through the same facts over MCP (85 tools: 74 `waylode_*` and 11 `devmap_*`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document). Git-backed read tools work in any MCP client for repositories you have trusted, or whose own Git setup runs nothing (the task board still needs trust; see [Security](docs/SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP binary ships inside the app.
+through the same facts over MCP (86 tools: 74 `waylode_*` and 12 `devmap_*`, plus 4 prompts and 12 resources: 10 facets, a manifest and a health document). Git-backed read tools work in any MCP client for repositories you have trusted, or whose own Git setup runs nothing (the task board still needs trust; see [Security](docs/SECURITY.md); beta.1 answers only repositories you trusted in the desktop app); the MCP binary ships inside the app.
 
 When you run several agents across several repositories, these are the problems Waylode is built for:
 
@@ -85,7 +85,7 @@ Releases come on two channels: betas are tagged `vX.Y.Z-beta.N`, stable releases
 [0.2.0 release notes](docs/RELEASE_NOTES_v0.2.0.md) and [versioning](docs/INSTALLATION.md#versions-and-channels).
 The [feature reference](docs/FEATURES.md) lists every area.
 
-- **Agents (*Whale Song* & *Whale Pod*):** six launchers (Shell, Claude Code, Codex, Manvi, Grok, Antigravity) plus a Browser tab (macOS), live session detection (Claude Code, Codex, Antigravity CLI and IDE, DevCouncil, Manvi and Cursor sessions Waylode did not launch; not Grok), a collapsible agent tree, opt-in worktrees for agents (a task attempt when you choose one or the checkout is busy, the dock's **Isolated Worktree Agent Split…**, or Claude Code's own worktrees through Waylode's `WorktreeCreate` hook; a plain dock launch runs in the current checkout) with APFS copy-on-write dependency caches, a peer bus for Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs (`waylode_agent_register`, `_peers`, `_send`, `_inbox`, `_wait` with file-watch waits up to 45s; Claude Code and Antigravity sessions Waylode launched get messages live; Codex and Cursor sessions get them at hook boundaries (`peer-inbox`, on `main`) and can poll with `waylode_agent_inbox` / `waylode_agent_wait`), structured asks (`waylode_inbox_post`, `_read`, `_withdraw`), worktree lane messages, **Send to agent** (a live Claude Code or Antigravity session, or a Manvi managed run), 3-layer CSR/ODB collision radar, file claims with a Claude Code `PreToolUse` hook, and opt-in turn checkpoints on macOS (`refs/gitpulse/turns/`; Claude Code at turn start and end, Antigravity at turn end; switched on only by hand-editing `turn_checkpoints.enabled` in `tools.json`, with no setting in the app; capture and an MCP tool in beta.1, an in-app list and diff on `main`, no restore button). The `waylode-mcp` server exposes 85 tools (74 `waylode_*`, with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them, plus 11 `devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`), and 12 `waylode://` resources (10 facets, a manifest and a health document).
+- **Agents (*Whale Song* & *Whale Pod*):** six launchers (Shell, Claude Code, Codex, Manvi, Grok, Antigravity) plus a Browser tab (macOS), live session detection (Claude Code, Codex, Antigravity CLI and IDE, DevCouncil, Manvi and Cursor sessions Waylode did not launch; not Grok), a collapsible agent tree, opt-in worktrees for agents (a task attempt when you choose one or the checkout is busy, the dock's **Isolated Worktree Agent Split…**, or Claude Code's own worktrees through Waylode's `WorktreeCreate` hook; a plain dock launch runs in the current checkout) with APFS copy-on-write dependency caches, a peer bus for Claude Code, Antigravity, Codex, Cursor and Manvi-managed runs (`waylode_agent_register`, `_peers`, `_send`, `_inbox`, `_wait` with file-watch waits up to 45s; Claude Code and Antigravity sessions Waylode launched get messages live; Codex and Cursor sessions get them at hook boundaries (`peer-inbox`, on `main`) and can poll with `waylode_agent_inbox` / `waylode_agent_wait`), structured asks (`waylode_inbox_post`, `_read`, `_withdraw`), worktree lane messages, **Send to agent** (a live Claude Code or Antigravity session, or a Manvi managed run), 3-layer CSR/ODB collision radar, file claims with a Claude Code `PreToolUse` hook, and opt-in turn checkpoints on macOS (`refs/gitpulse/turns/`; Claude Code at turn start and end, Antigravity at turn end; switched on only by hand-editing `turn_checkpoints.enabled` in `tools.json`, with no setting in the app; capture and an MCP tool in beta.1, an in-app list and diff on `main`, no restore button). The `waylode-mcp` server exposes 86 tools (74 `waylode_*`, with legacy `gitpulse_*` aliases accepted and `WAYLODE_MCP_EXPOSE_LEGACY=1` to advertise them, plus 12 `devmap_*`, or 74 with `WAYLODE_MCP_NO_DEVMAP=1`), 4 prompts (`waylode_preflight`, `waylode_collision_triage`, `waylode_handoff`, `waylode_session_brief`), and 12 `waylode://` resources (10 facets, a manifest and a health document).
 - **Handoff and merge prediction (*Whale Song*):** `waylode_kickoff_agent` posts a handoff thread, registers file claims and moves the card to In progress (skipped when there is no board) for a `claude`, `agy` or `codex` lane; with its `spawn` argument it also starts the lane in a Waylode terminal (terminal orchestration is macOS only), and without `spawn` it starts no agent. `waylode_terminal_*` lets an agent run scoped child terminals inside the app. `waylode_merge_conflicts` runs `git merge-tree` for each pair of worktrees on different commits, up to 64 (git 2.38+), and `waylode_landed` reports whether and how a commit reached base (merge, fast-forward, squash, rebase). A task run is an attempt in its own worktree when you choose one or the checkout is busy: review it, merge the verified commit, or discard it.
 - **Plugins and skills:** the Claude Code plugin ships MCP, skills and hooks; the Codex plugin ships MCP, skills and, on `main`, a hooks file that delivers peer messages; Waylode's Antigravity plugin delivers peer messages, session briefs and notifications and registers no `PreToolUse` hook (Antigravity supports one, but Antigravity IDE 2.32.1 denied every call a hook did not explicitly allow, per Waylode's plugin notes), so Antigravity runs without Waylode's command gate and edit hook; Cursor gets a manifest plus, on `main`, a hooks file that delivers peer messages (`sessionStart`, `postToolUse`). Claude Code also gets `WorktreeCreate`/`WorktreeRemove` hooks (beta.1 and `main`, Claude Code only: copy-on-write caches, `.worktreeinclude`, a seeded DevMap store) and a load-gate hook that refuses heavy cargo, go and test commands in any Claude Code session whenever the governor would refuse a launch (even in bypass mode). Twelve skills (a2a, collisions, commit-and-merge, insights, load, merge-prs, merge-train, parallel-tasks, tasks, terminal, worktrees, wrap-up); `merge-train` ships a Go `failset` tool that separates failures a batch introduced from ones main already had (nextest, vitest, `go test`, pytest, Playwright).
 - **Pressure relief *(on `main`, not in beta.1; macOS-tested)*:** on sustained memory pressure it lowers the priority of running agent process trees; if pressure keeps rising it pauses (`SIGSTOP`) the heaviest build subtree of a Waylode-launched session in a trusted repository and resumes it when memory recovers. Health → Host load → Memory protection shows it and lets you pause, resume or end a tree.
@@ -119,7 +119,7 @@ The [feature reference](docs/FEATURES.md) lists every area.
 4. Open a repository and review **Trust and Open**. Trust allows its hooks,
    helpers, and project tools to run with your account permissions.
 5. Connect your coding agents via **Settings → Agents → Connect your agent** to link
-   the bundled MCP and hook binaries (`waylode-mcp`, 85 tools, and `waylode-hook` on `main`; `gitpulse-mcp`, 66 tools, and `gitpulse-hook` in beta.1) into `~/.local/bin`
+   the bundled MCP and hook binaries (`waylode-mcp`, 86 tools, and `waylode-hook` on `main`; `gitpulse-mcp`, 66 tools, and `gitpulse-hook` in beta.1) into `~/.local/bin`
    without needing a source checkout or Rust toolchain.
 
 GitHub CLI, DevMap, Manvi, and local model servers are optional; install the
@@ -127,7 +127,7 @@ ones needed for the features you use (**Help → Set Up Optional Tools**). The
 [first repository guide](docs/GETTING_STARTED.md) and [onboarding guide](docs/ONBOARDING.md)
 walk through first launch, permissions, reviews, and multi-agent setup.
 
-> **Headless MCP Wedge:** Already in Claude Code or Codex? Link `waylode-mcp` (85 tools on `main`) and `waylode-hook` in one click for collision radar and *Whale Sonic* code-graph queries before adopting the desktop workspace.
+> **Headless MCP Wedge:** Already in Claude Code or Codex? Link `waylode-mcp` (86 tools on `main`) and `waylode-hook` in one click for collision radar and *Whale Sonic* code-graph queries before adopting the desktop workspace.
 
 ## Quick install & agent setup
 
@@ -237,7 +237,7 @@ file; Overview embeds branch stack hierarchy. **Fleet** compares repositories ac
   redacted secrets scanning (in-process by default, Kingfisher as the deep scan) that locates each finding against Git, storage
   cleanup previews, and Pulse activity summaries distinguish results from scans that did not run.
   Capped results identify their limits.
-- **Work from the desktop.** Native menus, a command palette (`⌘K`), the Dock (shell, agents, files and console)
+- **Work from the desktop.** Native menus, a command palette (`⌘K`), the Dock (Shell, Agents and Console, with the Explorer beside Shell)
   with expanded view isolation, WebGL context caching, DEC 2026 frame synchronization, and configurable bell prompts that reports what each session is running, reflog recovery (`reset --keep`), GitHub pull
   request actions (review, comment, approve, merge pinned to viewed commit), colour-coded repository
   tabs and collapsible inactive groups that survive a restart, and an optional macOS menu-bar status popover keep
@@ -314,7 +314,7 @@ flowchart TB
     end
 
     subgraph IPC["Tauri 2 IPC Seam"]
-        Bridge["invoke('cmd_*') — 416 Handlers<br/>Zero-Drift Pre-Commit & CI Contracts"]
+        Bridge["invoke('cmd_*') — 465 Handlers<br/>Zero-Drift Pre-Commit & CI Contracts"]
     end
 
     subgraph Backend["Rust Backend (Tauri 2 / Rayon)"]
@@ -450,13 +450,13 @@ types.
 | **GitHub Topics** | `code-intelligence`, `commit-graph`, `desktop-app`, `developer-tools`, `devtools`, `git`, `git-client`, `git-gui`, `local-first`, `mcp`, `merge-conflicts`, `reflog`, `rust`, `svelte`, `svelte5`, `terminal`, `test-coverage`, `open-source`, `waylode` |
 | **Tech Stack** | Rust (Tauri 2, Rayon), Svelte 5 (Runes), TypeScript, Tailwind CSS, portable-pty, DevMap, Manvi |
 | **Target Platforms** | Tested on macOS (universal build); beta.1 is macOS only. CI is configured for Linux x64 and arm64 (`.AppImage`, `.deb`) and Windows x64 and arm64 (`.msi`, `.exe`), but nothing for them is published or tested. |
-| **License & Privacy** | Dual-licensed (`MIT OR Apache-2.0`) · Local-first · No analytics dependency added · Network only for git remotes, GitHub, release checks, tool downloads and providers you configure |
+| **License & Privacy** | Dual-licensed (`MIT OR Apache-2.0`) · Local-first · No analytics dependency added · Network only for git remotes, GitHub, release checks, tool downloads and providers you configure ([Privacy](PRIVACY.md) · [Telemetry](TELEMETRY.md)) |
 
 ---
 
 ## License & Acknowledgements
 
-Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option — see [LICENSE](LICENSE). See [NOTICE](NOTICE) for third-party and vendored crate attributions. The Waylode name and logo are not covered by the MIT or Apache-2.0 licenses; see [TRADEMARKS.md](TRADEMARKS.md).
+Dual-licensed under either the [MIT License](LICENSE-MIT) or the [Apache License, Version 2.0](LICENSE-APACHE) (`MIT OR Apache-2.0`), at your option — see [LICENSE](LICENSE). See [NOTICE](NOTICE) for third-party and vendored crate attributions, [PRIVACY.md](PRIVACY.md) and [TELEMETRY.md](TELEMETRY.md) for privacy and telemetry notices, and [docs/LEGAL_CHECKLIST.md](docs/LEGAL_CHECKLIST.md) for legal posture. The Waylode name, its former name `GitPulse`, and their logos are not covered by the MIT or Apache-2.0 licenses; see [TRADEMARKS.md](TRADEMARKS.md).
 
 - **[The Tauri Programme (`tauri-apps`)](https://github.com/tauri-apps/tauri)** (`tauri`, `wry`, `tao`, `muda` — Apache-2.0 OR MIT) — Desktop shell runtime and patched crates under `src-tauri/framework/`.
 - **[webkit2gtk-rs](https://github.com/tauri-apps/webkit2gtk-rs)** (`The Gtk-rs Project Developers` & `Antoni Boucher`, MIT), **[libappindicator-rs](https://github.com/qDot/libappindicator-rs)** (`Kyle Machulis / qDot`), and **[notify](https://github.com/notify-rs/notify)** (`Félix Saparelli & contributors`).

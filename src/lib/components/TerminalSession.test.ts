@@ -3,7 +3,15 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
-import TerminalSession, { hexColor, isTranslucentHexColor, shouldRefit } from "./TerminalSession.svelte";
+import TerminalSession, {
+  MAX_CROSS_REPO_PROBES,
+  formatTerminalLinkTitle,
+  hexColor,
+  isTranslucentHexColor,
+  probeTerminalLinkTarget,
+  shouldRefit,
+} from "./TerminalSession.svelte";
+import type { ResolvedPathTarget } from "../files/explorerFolder";
 
 /**
  * These contracts moved here with the PTY itself when tabs arrived: they were
@@ -673,5 +681,278 @@ describe("TerminalSession bypass prompt and status announcements", () => {
     expect(source).toContain('openContextSvg(target, "split"); }, { focusTerminal: false }');
     expect(source).toContain('openContextSvg(target, "code"); }, { focusTerminal: false }');
     expect(source).toContain("requestSvgViewMode(workPath, target.path, mode, Date.now(), target.fallbackPath)");
+  });
+});
+
+describe("TerminalSession cross-repo, external, and directory links", () => {
+  const missing = (canonicalPath: string, folderPath: string | null = null): ResolvedPathTarget => ({
+    exists: false,
+    targetKind: "missing",
+    canonicalPath,
+    folderPath,
+    fileName: null,
+    gitRoot: null,
+    relativeToGitRoot: null,
+  });
+
+  const foundFile = (
+    canonicalPath: string,
+    folderPath: string,
+    fileName: string,
+    gitRoot: string | null = null,
+    relativeToGitRoot: string | null = null,
+  ): ResolvedPathTarget => ({
+    exists: true,
+    targetKind: "file",
+    canonicalPath,
+    folderPath,
+    fileName,
+    gitRoot,
+    relativeToGitRoot,
+  });
+
+  it("tracks full OSC 7 absolute CWD and passes cross-repo/external options to resolveLinkAction", () => {
+    expect(source).toContain("let activeOsc7Path = $state<string | null>(null);");
+    expect(source).toContain("activeOsc7Path = oscPath;");
+    expect(source).toContain("allowExternalPaths: true,");
+    expect(source).toContain("openRepoPaths: get(repoStore).openTabs.map((t) => t.path).filter(Boolean),");
+    expect(source).toContain("cwdPath: activeOsc7Path,");
+    expect(source).toContain("resolveLinkAction(text, workPath, activeCwdSubdir, opts)");
+    expect(source).toContain("resolveLinkAction(text, workPath, null, opts)");
+  });
+
+  it("probes disk before opening splits, guards concurrent clicks, and dispatches directories, cross-repo files, and non-git folders", () => {
+    const activateBody = source.slice(
+      source.indexOf("async function activateLink("),
+      source.indexOf("function opensInBrowserSession("),
+    );
+    expect(activateBody).toContain("const activationSeq = ++linkActivationSeq;");
+    expect(activateBody).toContain("probeTerminalLinkTarget(resolved,");
+    expect(activateBody).toContain("probe: resolvePathTarget,");
+    expect(activateBody).toContain("Path not found: ${displayTarget}");
+    expect(activateBody).toContain('if (probe.targetKind === "directory")');
+    expect(activateBody).toContain("onRevealDirectory(relDir)");
+    expect(activateBody).toContain("requestTreeReveal(relDir)");
+    expect(activateBody).toContain("repoStore.openRepo(probe.gitRoot)");
+    expect(activateBody).toContain('invoke<TrustPreview>("cmd_repository_trust"');
+    expect(activateBody).toContain("isAdmitted(preview)");
+    expect(activateBody).toContain("const listing = await listFolderFiles(probe.folderPath);");
+    expect(activateBody).toContain("folderMode: true,");
+    expect(activateBody).toContain("openInBrowseFolderCodeView(");
+    const browseHelper = source.slice(
+      source.indexOf("function openInBrowseFolderCodeView("),
+      source.indexOf("async function activateLink("),
+    );
+    expect(browseHelper).toContain("repoStore.selectFilePath(null);");
+    expect(browseHelper).toContain("setExplorerBrowseFolder({");
+    // Clearing stale non-git browse mode before revealing/opening any Git repo file or directory
+    const sessionCodeHelper = source.slice(
+      source.indexOf("async function openInSessionCodeView("),
+      source.indexOf("async function openInExternalRepoCodeView("),
+    );
+    const externalCodeHelper = source.slice(
+      source.indexOf("async function openInExternalRepoCodeView("),
+      source.indexOf("function openInBrowseFolderCodeView("),
+    );
+    expect(sessionCodeHelper).toContain("clearExplorerBrowseFolder();");
+    expect(externalCodeHelper).toContain("clearExplorerBrowseFolder();");
+    expect(activateBody.match(/clearExplorerBrowseFolder\(\);/g)?.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("probes primary base, fallbackPath, activeOsc7Path, and open sibling repos (capped) before reporting missing", async () => {
+    const calls: Array<{ path: string; baseDir: string | null | undefined }> = [];
+    const hit = foundFile(
+      "/Users/someone/Code/devtools/DevCouncil/rust/devmap-cli/src/main.rs",
+      "/Users/someone/Code/devtools/DevCouncil/rust/devmap-cli/src",
+      "main.rs",
+      "/Users/someone/Code/devtools/DevCouncil",
+      "rust/devmap-cli/src/main.rs",
+    );
+
+    const res = await probeTerminalLinkTarget(
+      {
+        kind: "file",
+        path: "packages/sub/rust/devmap-cli/src/main.rs",
+        fallbackPath: "rust/devmap-cli/src/main.rs",
+        line: 42,
+        column: null,
+      },
+      {
+        workPath: "/Users/someone/Code/devtools/GitPulse",
+        activeOsc7Path: "/Users/someone/Code/devtools/Manvi",
+        openRepoPaths: [
+          "/Users/someone/Code/devtools/GitPulse",
+          "/Users/someone/Code/devtools/BrokenRepo",
+          "/Users/someone/Code/devtools/DevCouncil",
+        ],
+        pathOpts: { caseInsensitive: true },
+        probe: async (path, baseDir) => {
+          calls.push({ path, baseDir });
+          if (baseDir === "/Users/someone/Code/devtools/BrokenRepo") {
+            throw new Error("permission denied");
+          }
+          if (
+            baseDir === "/Users/someone/Code/devtools/DevCouncil" &&
+            path === "rust/devmap-cli/src/main.rs"
+          ) {
+            return hit;
+          }
+          return missing(`${baseDir}/${path}`, baseDir ?? null);
+        },
+      },
+    );
+
+    expect(res.target).toEqual(hit);
+    expect(res.error).toBeNull();
+    expect(calls).toEqual([
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/GitPulse" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/GitPulse" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/Manvi" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/Manvi" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/BrokenRepo" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/BrokenRepo" },
+      { path: "packages/sub/rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/DevCouncil" },
+      { path: "rust/devmap-cli/src/main.rs", baseDir: "/Users/someone/Code/devtools/DevCouncil" },
+    ]);
+  });
+
+  it("probes external paths against activeOsc7Path ?? workPath and preserves nearest ancestor when missing", async () => {
+    const calls: Array<{ path: string; baseDir: string | null | undefined }> = [];
+    const missed = missing(
+      "/Users/someone/Code/content/shorts/111-how-i-build/NOPE.md",
+      "/Users/someone/Code/content/shorts/111-how-i-build",
+    );
+    const res = await probeTerminalLinkTarget(
+      {
+        kind: "external",
+        rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/NOPE.md",
+        line: null,
+        column: null,
+      },
+      {
+        workPath: "/Users/someone/Code/devtools/GitPulse",
+        activeOsc7Path: "/Users/someone/Code/devtools/DevCouncil",
+        openRepoPaths: [],
+        pathOpts: { caseInsensitive: true },
+        probe: async (path, baseDir) => {
+          calls.push({ path, baseDir });
+          return missed;
+        },
+      },
+    );
+
+    expect(calls).toEqual([
+      {
+        path: "/Users/someone/Code/content/shorts/111-how-i-build/NOPE.md",
+        baseDir: "/Users/someone/Code/devtools/DevCouncil",
+      },
+    ]);
+    expect(res.target).toEqual(missed);
+    expect(res.target?.exists).toBe(false);
+    expect(res.target?.folderPath).toBe("/Users/someone/Code/content/shorts/111-how-i-build");
+  });
+
+  it("caps cross-repo fallback probes and stops immediately when superseded by a newer click", async () => {
+    const manyRepos = Array.from({ length: MAX_CROSS_REPO_PROBES + 5 }, (_, i) => `/repos/r${i}`);
+    let count = 0;
+    const capped = await probeTerminalLinkTarget(
+      { kind: "file", path: "src/missing.ts", line: null, column: null },
+      {
+        workPath: "/repos/main",
+        activeOsc7Path: null,
+        openRepoPaths: manyRepos,
+        pathOpts: { caseInsensitive: false },
+        probe: async (path, baseDir) => {
+          count += 1;
+          return missing(`${baseDir}/${path}`, baseDir ?? null);
+        },
+      },
+    );
+    expect(capped.target?.exists).toBe(false);
+    expect(count).toBe(1 + MAX_CROSS_REPO_PROBES);
+
+    let live = true;
+    let callsAfterCancel = 0;
+    const cancelled = await probeTerminalLinkTarget(
+      { kind: "file", path: "src/missing.ts", line: null, column: null },
+      {
+        workPath: "/repos/main",
+        activeOsc7Path: "/repos/other",
+        openRepoPaths: ["/repos/a", "/repos/b"],
+        pathOpts: { caseInsensitive: false },
+        isCurrent: () => live,
+        probe: async (path, baseDir) => {
+          callsAfterCancel += 1;
+          live = false;
+          return missing(`${baseDir}/${path}`, baseDir ?? null);
+        },
+      },
+    );
+    expect(callsAfterCancel).toBe(1);
+    expect(cancelled.target).toBeNull();
+  });
+
+  it("formats rich hover tooltips for current repo, cross-repo, repo root, external paths, and refusals", () => {
+    expect(
+      formatTerminalLinkTitle(
+        { kind: "file", path: "src/app.ts", line: 12, column: 4 },
+        { os: "macos", canSplit: true },
+      ),
+    ).toBe("Open src/app.ts (line 12, column 4) beside terminal (⌘-click for Code view)");
+
+    expect(
+      formatTerminalLinkTitle(
+        {
+          kind: "file",
+          path: "rust/devmap-cli/src/main.rs",
+          line: 88,
+          column: null,
+          repoPath: "/Users/someone/Code/devtools/DevCouncil",
+        },
+        { os: "macos", canSplit: true },
+      ),
+    ).toBe("Open rust/devmap-cli/src/main.rs in DevCouncil (line 88) beside terminal (⌘-click to open repo)");
+
+    expect(
+      formatTerminalLinkTitle(
+        {
+          kind: "external",
+          rawPath: "/Users/someone/Code/devtools/GitPulse",
+          line: null,
+          column: null,
+          repoPath: "/Users/someone/Code/devtools/GitPulse",
+          repoRelativePath: "",
+        },
+        { os: "macos", canSplit: true },
+      ),
+    ).toBe("Open GitPulse in Explorer");
+
+    expect(
+      formatTerminalLinkTitle(
+        {
+          kind: "external",
+          rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
+          line: 5,
+          column: null,
+        },
+        { os: "linux", canSplit: true },
+      ),
+    ).toBe(
+      "Open /Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md (line 5) beside terminal (Ctrl+click for Code view)",
+    );
+
+    expect(
+      formatTerminalLinkTitle(
+        { kind: "external", rawPath: "/tmp/demo/index.html", line: null, column: null },
+        { os: "macos", canSplit: true },
+      ),
+    ).toBe("Preview /tmp/demo/index.html beside terminal (⌘-click for Code view)");
+
+    expect(
+      formatTerminalLinkTitle(
+        { kind: "refused", reason: "/etc/passwd is a protected system path." },
+        { os: "macos", canSplit: true },
+      ),
+    ).toBe("/etc/passwd is a protected system path.");
   });
 });

@@ -514,6 +514,97 @@ pub fn insights_document(repo: &str) -> Value {
     }
 }
 
+/// Like [`insights_document`], but when the running app returns partial
+/// [`crate::insights::AppFacets`] (e.g. one timed-out or missing facet),
+/// reuses every healthy app facet via [`crate::insights::snapshot_from_app_partial`]
+/// and scans only the missing/partial facet locally under deadline instead of
+/// discarding the entire app snapshot.
+pub fn insights_document_partial(repo: &str) -> Value {
+    let asking = std::time::Instant::now();
+    let facets = ask_app_facets(repo);
+    insights_document_from_facets(repo, asking, facets)
+}
+
+pub(crate) fn insights_document_from_facets(
+    repo: &str,
+    started: std::time::Instant,
+    facets_result: Result<crate::insights::AppFacets, String>,
+) -> Value {
+    let fallback = |why: String| {
+        let asked_ms = started.elapsed().as_millis() as u64;
+        log::debug!(target: "mcp", "insights: scanning here, the app did not: {why}");
+        let mut snapshot = crate::insights::snapshot(repo);
+        snapshot.stages_ms.app_ask = Some(asked_ms);
+        snapshot.duration_ms = snapshot.duration_ms.saturating_add(asked_ms);
+        unserved_document(&snapshot, &why)
+    };
+    let facets = match facets_result {
+        Ok(facets) => facets,
+        Err(why) => return fallback(why),
+    };
+    let age_ms = facets.age_ms;
+    match crate::insights::snapshot_from_app_partial(
+        repo,
+        started,
+        crate::insights::SNAPSHOT_DEADLINE,
+        facets,
+    ) {
+        Ok(snapshot) => served_document(&snapshot, age_ms),
+        Err(why) => fallback(why),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ask_app_facets(repo: &str) -> Result<crate::insights::AppFacets, String> {
+    let profile = crate::browser::profile_dir()
+        .ok_or_else(|| "no profile directory to find the app in".to_string())?;
+    ask_app_facets_in(&profile, repo, std::time::Duration::from_secs(2))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn ask_app_facets(_repo: &str) -> Result<crate::insights::AppFacets, String> {
+    Err("only the macOS app answers an insights read".into())
+}
+
+#[cfg(target_os = "macos")]
+fn ask_app_facets_in(
+    profile: &std::path::Path,
+    repo: &str,
+    deadline: std::time::Duration,
+) -> Result<crate::insights::AppFacets, String> {
+    use crate::desktop::instance::{reach_owner, Request};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_REQ: AtomicU64 = AtomicU64::new(1);
+    let owner =
+        reach_owner(profile, deadline).ok_or_else(|| "no GitPulse is answering".to_string())?;
+    let seq = NEXT_REQ.fetch_add(1, Ordering::Relaxed);
+    let request = Request::InsightsRead {
+        id: format!("mcp-insights-{}-{seq}", std::process::id()),
+        repo: repo.to_string(),
+    };
+    let answer = owner.insights(&request, deadline)?;
+    let facets: crate::insights::AppFacets = serde_json::from_value(answer)
+        .map_err(|error| format!("the answer is malformed: {error}"))?;
+    let asked_about =
+        std::fs::canonicalize(repo).map_err(|error| format!("cannot resolve {repo}: {error}"))?;
+    if std::path::Path::new(&facets.repo) != asked_about {
+        return Err(format!(
+            "the app answered about {}, not {}",
+            facets.repo,
+            asked_about.display()
+        ));
+    }
+    let max_age_ms = 2 * crate::insights::APP_FACETS_TTL.as_millis() as u64;
+    if facets.age_ms > max_age_ms {
+        return Err(format!(
+            "the app's answer is {} ms old; {max_age_ms} is the most believed",
+            facets.age_ms
+        ));
+    }
+    Ok(facets)
+}
+
 /// The most of the app's refusal the document carries: enough for the reason,
 /// not a payload of its own.
 const APP_UNSERVED_MAX_CHARS: usize = 300;
@@ -1160,5 +1251,69 @@ mod tests {
         assert_eq!(ledger["dropped_scope"], "this_process", "{ledger}");
         assert!(ledger["as_of"].is_string(), "{ledger}");
         assert_eq!(ledger["stale"], false, "{ledger}");
+    }
+
+    #[test]
+    fn insights_document_from_facets_reuses_healthy_facets_and_scans_only_missing_one() {
+        let (_dir, repo) = trusted_repo();
+        let full = crate::insights::snapshot(&repo);
+        let partial_facets = crate::insights::AppFacets {
+            repo: std::fs::canonicalize(&repo)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            age_ms: 42,
+            worktrees: Some(full.worktrees.clone()),
+            agents: Some(full.agents.clone()),
+            changes: None,
+            collisions: Some(full.collisions.clone()),
+            deadline_expired: false,
+            not_scanned: vec![crate::insights::NotScanned {
+                facet: "changes".into(),
+                reason: "app facet timed out".into(),
+            }],
+        };
+
+        let doc =
+            insights_document_from_facets(&repo, std::time::Instant::now(), Ok(partial_facets));
+        assert_eq!(
+            doc["served_by"],
+            json!({ "source": "app", "age_ms": 42 }),
+            "{doc}"
+        );
+        assert!(doc.get("app_unserved").is_none(), "{doc}");
+        assert_eq!(doc["changes"]["ok"], true, "{doc}");
+        assert!(
+            doc["stages_ms"]["main_status"].is_u64(),
+            "missing changes facet should be scanned locally: {doc}"
+        );
+        assert!(
+            doc["stages_ms"].get("worktree_status").is_none(),
+            "healthy worktrees/collisions facets should be reused without rescanning: {doc}"
+        );
+
+        let all_missing = crate::insights::AppFacets {
+            repo: repo.clone(),
+            age_ms: 10,
+            worktrees: None,
+            agents: None,
+            changes: None,
+            collisions: None,
+            deadline_expired: true,
+            not_scanned: vec![crate::insights::NotScanned {
+                facet: "all".into(),
+                reason: "busy".into(),
+            }],
+        };
+        let fallback =
+            insights_document_from_facets(&repo, std::time::Instant::now(), Ok(all_missing));
+        assert!(fallback.get("served_by").is_none(), "{fallback}");
+        assert!(
+            fallback["app_unserved"]
+                .as_str()
+                .is_some_and(|why| why.contains("busy")),
+            "{fallback}"
+        );
+        assert_eq!(fallback["worktrees"]["ok"], true, "{fallback}");
     }
 }

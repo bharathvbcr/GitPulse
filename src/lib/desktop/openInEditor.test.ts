@@ -48,25 +48,60 @@ describe("openInEditor (the invoke wrapper)", () => {
 });
 
 describe("the editor choice", () => {
-  it("is exactly the four names Rust accepts, and nothing else parses", () => {
-    expect(EDITOR_CHOICES.map((choice) => choice.value)).toEqual(["auto", "vscode", "antigravity", "cursor", "zed"]);
+  it("supports all 11 Rust preset names plus { custom } templates, and rejects anything else", () => {
+    expect(EDITOR_CHOICES.map((choice) => choice.value)).toEqual([
+      "auto",
+      "vscode",
+      "antigravity",
+      "cursor",
+      "zed",
+      "neovim",
+      "helix",
+      "emacs",
+      "jetbrains",
+      "sublime",
+      "windsurf",
+    ]);
     expect(isEditorChoice(DEFAULT_EDITOR_CHOICE)).toBe(true);
-    for (const other of ["code", "/usr/bin/vim", "VSCODE", "", null, undefined, 1, ["zed"]]) {
+    expect(isEditorChoice({ custom: "nvim --server /tmp/nvim.pipe --remote +{line} {file}" })).toBe(true);
+    for (const other of [
+      "code",
+      "/usr/bin/vim",
+      "VSCODE",
+      "",
+      null,
+      undefined,
+      1,
+      ["zed"],
+      { custom: "" },
+      { custom: "   " },
+      { custom: "vim", extra: true },
+    ]) {
       expect(isEditorChoice(other), String(other)).toBe(false);
     }
   });
 });
 
 describe("openInPreferredEditor", () => {
-  it("sends the editor the user chose in Settings", async () => {
-    interfaceStore.setPreferredEditor("cursor");
+  it("sends the editor the user chose in Settings, including expanded presets and custom templates", async () => {
+    interfaceStore.setPreferredEditor("neovim");
     await openInPreferredEditor("/repos/gitpulse", "src/main.rs", { line: 7 });
     expect(invoke).toHaveBeenCalledWith("cmd_open_in_editor", {
       repo: "/repos/gitpulse",
       relative: "src/main.rs",
       line: 7,
       column: undefined,
-      editor: "cursor",
+      editor: "neovim",
+    });
+
+    interfaceStore.setPreferredEditor({ custom: "hx +{line} {file}" });
+    await openInPreferredEditor("/repos/gitpulse", "src/main.rs", { line: 9 });
+    expect(invoke).toHaveBeenLastCalledWith("cmd_open_in_editor", {
+      repo: "/repos/gitpulse",
+      relative: "src/main.rs",
+      line: 9,
+      column: undefined,
+      editor: { custom: "hx +{line} {file}" },
     });
   });
 
@@ -75,8 +110,10 @@ describe("openInPreferredEditor", () => {
     expect(vi.mocked(invoke).mock.calls[0]?.[1]).toMatchObject({ editor: "auto" });
   });
 
-  it("refuses to store a name that is not one of the four", () => {
+  it("refuses to store an unknown editor name or blank custom template", () => {
     interfaceStore.setPreferredEditor("vim" as never);
+    expect(get(interfaceStore).preferredEditor).toBe("auto");
+    interfaceStore.setPreferredEditor({ custom: "   " });
     expect(get(interfaceStore).preferredEditor).toBe("auto");
   });
 });

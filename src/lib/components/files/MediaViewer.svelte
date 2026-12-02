@@ -26,6 +26,8 @@
     filePath,
     blob,
     repoPath = null,
+    readOnly = false,
+    folderMode = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -48,6 +50,8 @@
       eol?: LineEnding | null;
     };
     repoPath?: string | null;
+    readOnly?: boolean;
+    folderMode?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -127,6 +131,8 @@
       filePath,
       blob,
       repoPathOverride: effectiveRepoPath,
+      readOnly,
+      folderMode,
       draftContent,
       dirty,
       onSave,
@@ -227,6 +233,7 @@
       filePath,
       blob,
       repoPathOverride: effectiveRepoPath,
+      readOnly,
       draftContent,
       dirty,
       onSave,
@@ -246,6 +253,8 @@
       filePath,
       blob,
       repoPathOverride: effectiveRepoPath,
+      readOnly,
+      folderMode,
       draftContent,
       dirty,
       onSave,
@@ -267,6 +276,7 @@
         <span class="text-faint">•</span>
         <span class="font-mono text-textMuted">{blob.mime}</span>
       </div>
+      {#if !readOnly}
       <div class="flex items-center gap-2 shrink-0">
         <button
           type="button"
@@ -278,6 +288,7 @@
           <span>Open in external app</span>
         </button>
       </div>
+      {/if}
         </div>
       </div>
       <ScrollCue target={binaryBar} axis="x" />
@@ -310,6 +321,7 @@
     eol={blob.eol ?? null}
     invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
     diskBase={blob.disk_base ?? null}
+    {readOnly}
     {draftContent}
     {dirty}
     {onSave}

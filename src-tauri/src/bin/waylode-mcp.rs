@@ -105,6 +105,161 @@ const DRAIN_GRACE: Duration = Duration::from_millis(100);
 /// drain, and the concurrency ceiling. Both are off the hot path.
 const SLOT_POLL: Duration = Duration::from_millis(2);
 
+/// How often an idle server checks whether its binary on disk was replaced or
+/// its parent process died so stale `waylode-mcp` PIDs do not accumulate.
+const DEFAULT_IDLE_POLL: Duration = Duration::from_secs(2);
+const IDLE_POLL_ENV: &str = "WAYLODE_MCP_IDLE_POLL_MS";
+
+fn idle_poll_interval() -> Duration {
+    millis_from_env(IDLE_POLL_ENV, "GITPULSE_MCP_IDLE_POLL_MS")
+        .map(|d| d.max(Duration::from_millis(50)))
+        .unwrap_or(DEFAULT_IDLE_POLL)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BinaryIdentity {
+    path: std::path::PathBuf,
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl BinaryIdentity {
+    fn from_path(path: std::path::PathBuf) -> Option<Self> {
+        let meta = std::fs::metadata(&path).ok()?;
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Some(Self {
+            path,
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+        })
+    }
+
+    fn current() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        Self::from_path(exe)
+    }
+
+    fn changed_on_disk(&self) -> bool {
+        let Ok(meta) = std::fs::metadata(&self.path) else {
+            return true;
+        };
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let same_mtime = meta.modified().ok() == self.modified;
+        let same_len = meta.len() == self.len;
+        #[cfg(unix)]
+        let same_inode = meta.dev() == self.dev && meta.ino() == self.ino;
+        #[cfg(not(unix))]
+        let same_inode = true;
+        !(same_mtime && same_len && same_inode)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_parent_start_us(pid: i32) -> Option<u64> {
+    let size = std::mem::size_of::<libc::proc_bsdinfo>();
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size as i32,
+        )
+    };
+    if usize::try_from(written).ok() != Some(size) {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    Some(
+        info.pbi_start_tvsec
+            .saturating_mul(1_000_000)
+            .saturating_add(info.pbi_start_tvusec),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn probe_parent_start_us(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(") ")?.1;
+    after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn probe_parent_start_us(_pid: i32) -> Option<u64> {
+    None
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ParentWatcher {
+    #[cfg(unix)]
+    initial_ppid: i32,
+    #[cfg(unix)]
+    initial_start_us: Option<u64>,
+}
+
+impl ParentWatcher {
+    fn current() -> Self {
+        #[cfg(unix)]
+        {
+            let initial_ppid = unsafe { libc::getppid() };
+            let initial_start_us = if initial_ppid > 1 {
+                probe_parent_start_us(initial_ppid)
+            } else {
+                None
+            };
+            Self {
+                initial_ppid,
+                initial_start_us,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    fn parent_died(&self) -> bool {
+        #[cfg(unix)]
+        {
+            if self.initial_ppid <= 1 {
+                return false;
+            }
+            let now_ppid = unsafe { libc::getppid() };
+            if now_ppid != self.initial_ppid {
+                return true;
+            }
+            let alive = unsafe { libc::kill(self.initial_ppid, 0) } == 0
+                || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+            if !alive {
+                return true;
+            }
+            if let Some(expected_start) = self.initial_start_us {
+                if let Some(now_start) = probe_parent_start_us(self.initial_ppid) {
+                    if now_start != expected_start {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+}
+
 fn call_budget() -> Duration {
     millis_from_env(CALL_BUDGET_ENV, mcp::LEGACY_CALL_BUDGET_ENV).unwrap_or(DEFAULT_CALL_BUDGET)
 }
@@ -535,26 +690,96 @@ fn malformed(line: &str) -> Option<JsonRpcResponse> {
 /// Why the read loop stopped. Reported through the exit code so a supervisor
 /// can tell a clean shutdown from a fault — the distinction the old loop lost
 /// by exiting 0 on a bad byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Stop {
     /// stdin reached end of file: the client's documented shutdown signal.
     EndOfInput,
     /// stdout could not be written: the client is gone.
     ClientGone,
+    /// Executable on disk changed (replaced/upgraded); retiring cleanly so the
+    /// host respawns the new binary.
+    BinaryReplaced,
+    /// Parent process exited (reparented or PID gone); retiring cleanly so
+    /// stale `waylode-mcp` PIDs do not accumulate.
+    ParentGone,
     /// stdin itself failed.
     StreamFault(String),
 }
 
+const RETIRE_NONE: u8 = 0;
+const RETIRE_BINARY_REPLACED: u8 = 1;
+const RETIRE_PARENT_GONE: u8 = 2;
+
+#[derive(Clone)]
+struct LifecycleGuard {
+    retire_check: Arc<dyn Fn() -> Option<Stop> + Send + Sync>,
+    at_frame_boundary: Arc<AtomicBool>,
+    retire_reason: Arc<std::sync::atomic::AtomicU8>,
+    poll_interval: Duration,
+}
+
+impl LifecycleGuard {
+    fn with_check(
+        poll_interval: Duration,
+        retire_check: impl Fn() -> Option<Stop> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            retire_check: Arc::new(retire_check),
+            at_frame_boundary: Arc::new(AtomicBool::new(true)),
+            retire_reason: Arc::new(std::sync::atomic::AtomicU8::new(RETIRE_NONE)),
+            poll_interval,
+        }
+    }
+
+    fn live() -> Self {
+        let bin = BinaryIdentity::current();
+        let parent = ParentWatcher::current();
+        Self::with_check(idle_poll_interval(), move || {
+            if parent.parent_died() {
+                return Some(Stop::ParentGone);
+            }
+            if bin.as_ref().is_some_and(BinaryIdentity::changed_on_disk) {
+                return Some(Stop::BinaryReplaced);
+            }
+            None
+        })
+    }
+
+    fn check_now(&self) -> Option<Stop> {
+        (self.retire_check)()
+    }
+
+    fn note_retire(&self, stop: &Stop) {
+        let code = match stop {
+            Stop::BinaryReplaced => RETIRE_BINARY_REPLACED,
+            Stop::ParentGone => RETIRE_PARENT_GONE,
+            _ => return,
+        };
+        self.retire_reason.store(code, Ordering::Release);
+    }
+
+    fn take_retire(&self) -> Option<Stop> {
+        match self.retire_reason.load(Ordering::Acquire) {
+            RETIRE_BINARY_REPLACED => Some(Stop::BinaryReplaced),
+            RETIRE_PARENT_GONE => Some(Stop::ParentGone),
+            _ => None,
+        }
+    }
+}
+
 /// One bounded reader worker lets a failed output cancel the main input loop
-/// even when the host never closes stdin. Healthy idle sessions have no idle
-/// deadline; cancellation is polled between bounded waits for input chunks.
+/// even when the host never closes stdin. Between frames (`at_frame_boundary`)
+/// it checks parent liveness and binary identity on each bounded idle poll so
+/// stale or replaced `waylode-mcp` processes retire cleanly.
 struct HostInput {
     receiver: mpsc::Receiver<io::Result<Vec<u8>>>,
     buffered: io::Cursor<Vec<u8>>,
     wire: Arc<Wire>,
+    lifecycle: LifecycleGuard,
 }
 
 impl HostInput {
-    fn new(wire: Arc<Wire>) -> io::Result<Self> {
+    fn new(wire: Arc<Wire>, lifecycle: LifecycleGuard) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(2);
         if let Ok(mut wake) = wire.input_wake.lock() {
             *wake = Some(sender.clone());
@@ -605,6 +830,7 @@ impl HostInput {
             receiver,
             buffered: io::Cursor::new(Vec::new()),
             wire,
+            lifecycle,
         })
     }
 }
@@ -623,16 +849,29 @@ impl Read for HostInput {
             }
             let count = self.buffered.read(bytes)?;
             if count > 0 {
+                self.lifecycle
+                    .at_frame_boundary
+                    .store(false, Ordering::Release);
                 return Ok(count);
             }
-            // Blocks until the host sends something or the wire breaks:
-            // `Wire::mark_broken` sends into this same channel. The flag check
-            // above covers the poke it could not deliver to a full channel.
-            match self.receiver.recv() {
+            // Wait up to `poll_interval` so idle sessions still notice parent
+            // death or an on-disk binary upgrade without tight polling.
+            match self.receiver.recv_timeout(self.lifecycle.poll_interval) {
                 Ok(Ok(chunk)) if chunk.is_empty() => return Ok(0),
                 Ok(Ok(chunk)) => self.buffered = io::Cursor::new(chunk),
                 Ok(Err(error)) => return Err(error),
-                Err(mpsc::RecvError) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if self.lifecycle.at_frame_boundary.load(Ordering::Acquire) {
+                        if let Some(stop) = self.lifecycle.check_now() {
+                            self.lifecycle.note_retire(&stop);
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "server retiring cleanly",
+                            ));
+                        }
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "stdin worker stopped without EOF",
@@ -648,22 +887,32 @@ fn serve(wire: Arc<Wire>) -> Stop {
     let budget = call_budget();
     let watchlist = Arc::new(Watchlist::default());
     let in_flight = Arc::new(AtomicUsize::new(0));
+    let lifecycle = LifecycleGuard::live();
     spawn_watchdog(Arc::clone(&watchlist), Arc::clone(&wire));
 
-    let input = match HostInput::new(Arc::clone(&wire)) {
+    let input = match HostInput::new(Arc::clone(&wire), lifecycle.clone()) {
         Ok(input) => input,
         Err(error) => return Stop::StreamFault(format!("stdin worker could not start: {error}")),
     };
     let mut reader = BufReader::new(input);
 
-    let stop = read_loop(&mut reader, &wire, &mut era, &watchlist, &in_flight, budget);
+    let stop = read_loop(
+        &mut reader,
+        &wire,
+        &mut era,
+        &watchlist,
+        &in_flight,
+        budget,
+        &lifecycle,
+    );
     if wire.broken.load(Ordering::Relaxed) {
         return Stop::ClientGone;
     }
-    // Closing stdin means "no more requests", not "discard the ones you took".
-    // Exiting straight away killed every worker mid-flight, so a client that
-    // pipelined a request and closed the pipe never got its answer — which the
-    // stress suite caught as fourteen missing responses.
+    // Closing stdin (or retiring cleanly) means "no more requests", not
+    // "discard the ones you took". Exiting straight away killed every worker
+    // mid-flight, so a client that pipelined a request and closed the pipe
+    // never got its answer — which the stress suite caught as fourteen missing
+    // responses.
     drain_in_flight(&in_flight, budget);
     stop
 }
@@ -706,8 +955,13 @@ fn read_loop<R: std::io::BufRead>(
     watchlist: &Arc<Watchlist>,
     in_flight: &Arc<AtomicUsize>,
     budget: Duration,
+    lifecycle: &LifecycleGuard,
 ) -> Stop {
     loop {
+        if let Some(stop) = lifecycle.check_now() {
+            return stop;
+        }
+        lifecycle.at_frame_boundary.store(true, Ordering::Release);
         let line = match ndjson::read_frame(reader, MAX_FRAME_BYTES) {
             Ok(Some(line)) => line,
             Ok(None) => return Stop::EndOfInput,
@@ -725,7 +979,12 @@ fn read_loop<R: std::io::BufRead>(
                 }
                 continue;
             }
-            Err(error) => return Stop::StreamFault(error.message()),
+            Err(error) => {
+                if let Some(stop) = lifecycle.take_retire() {
+                    return stop;
+                }
+                return Stop::StreamFault(error.message());
+            }
         };
 
         if line.trim().is_empty() {
@@ -1059,6 +1318,14 @@ fn main() {
         }
         Stop::ClientGone => {
             log::warn!(target: "mcp", "stdout is closed; the client went away");
+            0
+        }
+        Stop::BinaryReplaced => {
+            log::info!(target: "mcp", "waylode-mcp binary changed on disk; retiring cleanly");
+            0
+        }
+        Stop::ParentGone => {
+            log::info!(target: "mcp", "parent process exited; retiring cleanly");
             0
         }
         Stop::StreamFault(why) => {
@@ -3225,5 +3492,118 @@ mod cli_tests {
             .find(|l| l.starts_with("waylode_add_task "))
             .unwrap();
         assert!(add.contains(" write "), "{add}");
+    }
+
+    #[test]
+    fn binary_identity_detects_replacement_and_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("waylode-mcp");
+        std::fs::write(&bin, b"v1").unwrap();
+        let id = BinaryIdentity::from_path(bin.clone()).unwrap();
+        assert!(!id.changed_on_disk());
+
+        // Atomic replace via temp + rename changes inode and/or size/mtime.
+        let next = dir.path().join("waylode-mcp.next");
+        std::fs::write(&next, b"v2-newer-binary").unwrap();
+        std::fs::rename(&next, &bin).unwrap();
+        assert!(id.changed_on_disk());
+
+        std::fs::remove_file(&bin).unwrap();
+        assert!(id.changed_on_disk());
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CaptureBuf {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_loop_retires_cleanly_at_request_boundary_when_binary_replaced_or_parent_gone() {
+        let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#;
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_check = Arc::clone(&count);
+        let lifecycle = LifecycleGuard::with_check(Duration::from_millis(50), move || {
+            let n = count_check.fetch_add(1, Ordering::AcqRel);
+            if n >= 1 {
+                Some(Stop::BinaryReplaced)
+            } else {
+                None
+            }
+        });
+        let captured = CaptureBuf::default();
+        let wire = Arc::new(Wire::to(captured.clone()));
+        let watchlist = Arc::new(Watchlist::default());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let mut era = Era::Legacy;
+        let mut cursor = io::Cursor::new(&req[..]);
+        let stop = read_loop(
+            &mut cursor,
+            &wire,
+            &mut era,
+            &watchlist,
+            &in_flight,
+            Duration::from_secs(5),
+            &lifecycle,
+        );
+        assert_eq!(stop, Stop::BinaryReplaced);
+        drain_in_flight(&in_flight, Duration::from_secs(5));
+        let out = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.lines().count(), 1, "only first request answered: {out}");
+
+        // Parent death also triggers clean Stop::ParentGone.
+        let parent_gone =
+            LifecycleGuard::with_check(Duration::from_millis(50), || Some(Stop::ParentGone));
+        let mut empty = io::Cursor::new(&b""[..]);
+        let stop2 = read_loop(
+            &mut empty,
+            &wire,
+            &mut era,
+            &watchlist,
+            &in_flight,
+            Duration::from_secs(5),
+            &parent_gone,
+        );
+        assert_eq!(stop2, Stop::ParentGone);
+    }
+
+    #[test]
+    fn host_input_retires_promptly_when_idle_and_eof_terminates() {
+        let captured = CaptureBuf::default();
+        let wire = Arc::new(Wire::to(captured));
+        let (sender, receiver) = mpsc::sync_channel(2);
+        let lifecycle =
+            LifecycleGuard::with_check(Duration::from_millis(20), || Some(Stop::BinaryReplaced));
+        let mut input = HostInput {
+            receiver,
+            buffered: io::Cursor::new(Vec::new()),
+            wire: Arc::clone(&wire),
+            lifecycle: lifecycle.clone(),
+        };
+        let mut buf = [0u8; 64];
+        let err = input.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(lifecycle.take_retire(), Some(Stop::BinaryReplaced));
+
+        // EOF chunk terminates immediately with Ok(0).
+        let (eof_tx, eof_rx) = mpsc::sync_channel(2);
+        eof_tx.send(Ok(Vec::new())).unwrap();
+        let mut eof_input = HostInput {
+            receiver: eof_rx,
+            buffered: io::Cursor::new(Vec::new()),
+            wire,
+            lifecycle,
+        };
+        assert_eq!(eof_input.read(&mut buf).unwrap(), 0);
+        drop(sender);
     }
 }

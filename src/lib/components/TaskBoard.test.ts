@@ -53,6 +53,18 @@ describe("TaskBoard source contracts", () => {
     expect(source).not.toContain("<VirtualList");
   });
 
+  it("draws every loaded card (a column past 200 cards is not capped) and surfaces DAG blocked badges", () => {
+    // The harness (harness/tasks.html) proves the 200+ column draws all of its cards;
+    // these pin the source shape that would cap it: any render limit, slice of the drawn cards, or Show more.
+    expect(source).not.toMatch(/RENDER_CAP|RenderLimit|renderCap|showMoreRendered|showMoreListRendered/);
+    expect(source).not.toContain("task-column-show-more");
+    expect(source).not.toMatch(/(?:drawn|drawnList|allVisible|allDrawn|listCards)\w*\.slice\(0,/);
+    expect(source).toContain("{@const drawn = visibleIn(status)}");
+    expect(source).toContain("{#each listCards as card (card.id)}");
+    expect(source).toContain("checkTasksReadiness");
+    expect(source).toContain('data-testid="card-blocked"');
+  });
+
   it("keeps its controls on the shared owners instead of scoped widget classes", () => {
     expect(source).toContain('import Checkbox from "./Checkbox.svelte"');
     for (const dialect of ["archive-toggle", "hint-action", "chip-remove", "class=\"tab-close\"", "agents-chip", "gp-pill", "gp-btn-primary", "gp-btn-danger", 'class="link"']) {

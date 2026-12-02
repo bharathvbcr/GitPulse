@@ -12,8 +12,11 @@
    * keeps its folds, filter and scroll position, and a search still running
    * keeps running while the tree is up.
    */
+  import type { Snippet } from "svelte";
   import ContentSearch from "../ContentSearch.svelte";
+  import ExplorerOpenTarget from "./ExplorerOpenTarget.svelte";
   import FileTreePanel from "./FileTreePanel.svelte";
+  import type { SidebarFileOpenTarget } from "../../sidebar/layoutStore";
   import { explorerLens } from "../../files/explorerLens";
 
   let {
@@ -23,6 +26,10 @@
     onSelectFile,
     onPinFile,
     onSelectMatch,
+    onOpenRepo,
+    supportsBrowseFolder = false,
+    openTarget = null,
+    headerActions,
   }: {
     repoPath?: string | null;
     selectedFile?: string | null;
@@ -30,6 +37,21 @@
     onSelectFile?: (path: string) => void;
     onPinFile?: (path: string) => void;
     onSelectMatch?: (path: string, line: number | null, column: number | null) => void;
+    onOpenRepo?: (repoRoot: string, relativePath: string | null) => Promise<void> | void;
+    /** True when the host handles opening files from `$explorerBrowseFolder` (e.g. FileViewer / SidebarExplorerPane). */
+    supportsBrowseFolder?: boolean;
+    /**
+     * A host whose clicks can go to more than one place (the sidebar, the
+     * dock) gets the shared "Open in" row; the Explorer page and file panes,
+     * which open in place, pass nothing and get no row.
+     */
+    openTarget?: {
+      testidPrefix: string;
+      targets: readonly SidebarFileOpenTarget[];
+      titles?: Partial<Record<SidebarFileOpenTarget, string>>;
+    } | null;
+    /** The host's own buttons, drawn at the end of the Explorer title row. */
+    headerActions?: Snippet;
   } = $props();
 
   const rail = $derived($explorerLens.rail);
@@ -43,6 +65,16 @@
   let contentSearch: ContentSearch | undefined = $state();
 </script>
 
+{#snippet openTargetRow()}
+  {#if openTarget}
+    <ExplorerOpenTarget
+      testidPrefix={openTarget.testidPrefix}
+      targets={openTarget.targets}
+      titles={openTarget.titles}
+    />
+  {/if}
+{/snippet}
+
 <div class="h-full flex flex-col min-h-0 overflow-hidden" data-explorer-rail={rail}>
   <FileTreePanel
     {repoPath}
@@ -50,8 +82,12 @@
     {revealRequest}
     {onSelectFile}
     {onPinFile}
+    {onOpenRepo}
+    {supportsBrowseFolder}
     bind:contentQuery={contentPattern}
     onContentSubmit={() => void contentSearch?.run()}
+    {headerActions}
+    toolbarRow={openTarget ? openTargetRow : undefined}
   >
     {#snippet contents()}
       {#if searchMounted}

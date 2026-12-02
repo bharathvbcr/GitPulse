@@ -1,6 +1,6 @@
 # Security
 
-Waylode is a **local-first** desktop app (no analytics dependency added — full network audit pending). It has no Waylode backend. Inspect live permissions and trust anytime in **Settings → Privacy & Permissions** (or **Help → Privacy & Permissions…**); see [docs/ONBOARDING.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md).
+Waylode is a **local-first** desktop app (no analytics dependency added — full network audit pending). It has no Waylode backend. Opt-in remote mobile control is off by default and is built to connect only to a user-configured relay over Noise `IK` end-to-end encryption and TLS/WSS (cleartext only on loopback); its relay runtime is not yet wired into a running daemon. See the [Privacy Notice](https://github.com/bharathvbcr/GitPulse/blob/main/PRIVACY.md) and [Telemetry Notice](https://github.com/bharathvbcr/GitPulse/blob/main/TELEMETRY.md). Inspect live permissions and trust anytime in **Settings → Privacy & Permissions** (or **Help → Privacy & Permissions…**); see [docs/ONBOARDING.md](https://github.com/bharathvbcr/GitPulse/blob/main/docs/ONBOARDING.md).
 
 ## 3-layer permission & trust model
 

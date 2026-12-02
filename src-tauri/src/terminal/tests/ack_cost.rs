@@ -335,7 +335,10 @@ fn what_an_output_acknowledgement_costs() {
         report(name, BLOCK, wall, since(before, counters()), each)
     };
 
-    eprintln!("\nACKCOST start: load1={:.2} sets={sets} gap={gap:?}", load1());
+    eprintln!(
+        "\nACKCOST start: load1={:.2} sets={sets} gap={gap:?}",
+        load1()
+    );
     let before = counters();
     let started = Instant::now();
     std::thread::park_timeout(Duration::from_secs(2));

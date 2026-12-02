@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { hostPlatform } from "../../stores/platformStore";
   import { shortcutTextLabel } from "../../ui/platformCopy";
-  import { repoStore } from "../../stores/repoStore";
+  import { currentRepoPath, repoStore } from "../../stores/repoStore";
   import { densityStore } from "../../stores/densityStore";
   import { CODE_ZOOM_MAX, CODE_ZOOM_MIN, rowHeight, scaledRowHeight } from "../../ui/density";
   import { invoke } from "../../ipc/invoke";
@@ -33,12 +33,25 @@
     Send,
     ChevronDown,
     ListPlus,
+    ListTree,
+    ArrowUpRight,
+    ArrowDownLeft,
+    X,
   } from "@lucide/svelte";
+  import {
+    extractIdentifierAt,
+    loadFileSymbolIntelligence,
+    pickIdentifierOnLine,
+    resolveSymbolDefinition,
+    type FileSymbolIntelligence,
+  } from "../../codeintel/inlineNavigation";
+  import { requestReveal, consumeReveal, goToLineTarget, revealRequest } from "../../files/revealRequests";
   import { portal } from "../../dom/portal";
   import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "../../ui/popover";
   import { LAYERS } from "../../ui/layers";
   import { displayName } from "../../repos/paths";
   import { toastStore } from "../../stores/toastStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../../stores/keymapStore";
   import { chooseRecipient, recipientChoice, recipientDirectory, recipientLabel, recipientOptionLabel, recipientView } from "../../terminal/recipient";
   import { addToTray, MAX_TRAY_ENTRIES } from "../../terminal/contextTray";
   import { composeSelectionContent, formatSelectionRef } from "../../terminal/selectionContent";
@@ -58,7 +71,6 @@
   import { extractSelectionSeed } from "../../files/fileSearchTarget";
   import { debounce } from "../../async/debounce";
   import { SEARCH_DEBOUNCE_MS } from "../../files/searchLimits";
-  import { consumeReveal, goToLineTarget, revealRequest } from "../../files/revealRequests";
   import type { LineEnding } from "../../files/types";
 
   let {
@@ -133,6 +145,76 @@
   let selectedLineEnd = $state<number | null>(null);
   let selectedColumn = $state<number>(1);
   let codeViewerRoot: HTMLDivElement | undefined = $state();
+
+  // DevMap inline intelligence: symbol outline rail, caller/callee counts, and Go-to-Definition.
+  let outlineOpen = $state(false);
+  let symbolIntel = $state<FileSymbolIntelligence | null>(null);
+  let symbolIntelGuard: ReturnType<typeof createAsyncGuard> | null = null;
+  let pendingGdPrefix = false;
+  let pendingGdTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    // The repository key alone: `$repoStore` would re-run this on every publish.
+    const repo = $currentRepoPath;
+    const path = filePath;
+    symbolIntelGuard?.cancel();
+    if (!repo || !path || isEditing) {
+      symbolIntel = null;
+      return;
+    }
+    const guard = createAsyncGuard();
+    symbolIntelGuard = guard;
+    void loadFileSymbolIntelligence(repo, path, "HEAD")
+      .then((intel) => {
+        if (!guard.isLive()) return;
+        symbolIntel = intel;
+      })
+      .catch(() => {
+        if (!guard.isLive()) return;
+        symbolIntel = null;
+      });
+  });
+
+  $effect(() => () => {
+    symbolIntelGuard?.cancel();
+    if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);
+  });
+
+  async function jumpToSymbolDefinition(symbolName: string) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !symbolName) return;
+    const resolved = await resolveSymbolDefinition(repo, symbolName, filePath);
+    if (!resolved) {
+      toastStore.info(`No DevMap definition found for "${symbolName}".`);
+      return;
+    }
+    if (resolved.filePath === filePath) {
+      handleGoToLine(resolved.line, 1);
+      toastStore.info(`${resolved.symbolName} · line ${resolved.line}`);
+      return;
+    }
+    requestReveal(resolved.filePath, resolved.line, 1);
+    repoStore.selectFilePath(resolved.filePath);
+    repoStore.setActiveTab("code");
+  }
+
+  function handleTokenClick(event: MouseEvent, lineText: string, clickedText: string, tokenStartOffset: number) {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const direct = extractIdentifierAt(lineText, tokenStartOffset + 1);
+    const symbolName = direct?.name ?? pickIdentifierOnLine(clickedText, 1);
+    if (!symbolName) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void jumpToSymbolDefinition(symbolName);
+  }
+
+  function tokenOffsetInLine(tokens: readonly SyntaxToken[], tokenIndex: number): number {
+    let offset = 0;
+    for (let i = 0; i < tokenIndex; i += 1) {
+      offset += tokens[i]?.text.length ?? 0;
+    }
+    return offset;
+  }
 
   // Unified inline find & go-to-line state
   let isSearchOpen = $state(false);
@@ -568,7 +650,37 @@
     return () => clearActiveSelection(selectionOwner);
   });
 
+  function jumpActiveSymbolDefinition(): void {
+    const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+    const ident = pickIdentifierOnLine(lineText, selectedColumn);
+    if (ident) void jumpToSymbolDefinition(ident);
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || isEditing) return;
+      if (!codeViewerRoot || codeViewerRoot.getClientRects().length === 0) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "code.goto_definition") {
+        rawEvent.preventDefault();
+        jumpActiveSymbolDefinition();
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
+
   function handleKeydown(e: KeyboardEvent) {
+    const macos = $hostPlatform.os === "macos";
+    const targetTag = (e.target as HTMLElement | null)?.tagName;
+    const inTextInput = targetTag === "INPUT" || targetTag === "TEXTAREA";
+    if (keymapStore.getState().leaderActive) {
+      return;
+    }
+    if (!inTextInput && keymapStore.isLeaderTrigger(e, macos)) {
+      return;
+    }
     const sendChord = (e.metaKey || e.ctrlKey) && onSendSelectionToAgent;
     // ⌥ changes `key` on macOS, so the chord with it is matched by the physical key.
     // Ctrl+Alt is AltGr on some Windows layouts, where it types a character instead.
@@ -615,6 +727,83 @@
         void saveChanges();
       }
       return;
+    }
+    if (!isEditing && !inTextInput) {
+      const codeKeyHit = keymapStore.resolve(e, "view:code", macos);
+      if (codeKeyHit?.kind === "unbound") {
+        e.preventDefault();
+        return;
+      }
+      if (codeKeyHit?.kind === "action" && codeKeyHit.action === "code.goto_definition") {
+        const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+        const ident = pickIdentifierOnLine(lineText, selectedColumn);
+        if (ident) {
+          e.preventDefault();
+          e.stopPropagation();
+          void jumpToSymbolDefinition(ident);
+        }
+        return;
+      }
+    }
+    if (e.key === "F12" && !isEditing && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+      const ident = pickIdentifierOnLine(lineText, selectedColumn);
+      if (ident) {
+        e.preventDefault();
+        e.stopPropagation();
+        void jumpToSymbolDefinition(ident);
+      }
+      return;
+    }
+    if (!isEditing && !isSearchOpen && !inTextInput && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const lower = e.key.toLowerCase();
+      if (pendingGdPrefix) {
+        pendingGdPrefix = false;
+        if (pendingGdTimer !== null) {
+          clearTimeout(pendingGdTimer);
+          pendingGdTimer = null;
+        }
+        const seqHit = keymapStore.resolveSequence("g", e, "view:code");
+        if (seqHit?.kind === "unbound") {
+          e.preventDefault();
+          return;
+        }
+        if (seqHit?.kind === "action" && seqHit.action === "code.goto_definition") {
+          const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+          const ident = pickIdentifierOnLine(lineText, selectedColumn);
+          if (ident) {
+            e.preventDefault();
+            e.stopPropagation();
+            void jumpToSymbolDefinition(ident);
+          }
+          return;
+        }
+      }
+      if (lower === "g" && !pendingGdPrefix) {
+        pendingGdPrefix = true;
+        if (pendingGdTimer !== null) clearTimeout(pendingGdTimer);
+        pendingGdTimer = setTimeout(() => {
+          pendingGdPrefix = false;
+          pendingGdTimer = null;
+        }, 600);
+        return;
+      }
+      if (lower === "d" && pendingGdPrefix) {
+        pendingGdPrefix = false;
+        if (pendingGdTimer !== null) {
+          clearTimeout(pendingGdTimer);
+          pendingGdTimer = null;
+        }
+        const lineText = rawLines[(selectedLine ?? 1) - 1] ?? "";
+        const ident = pickIdentifierOnLine(lineText, selectedColumn);
+        if (ident) {
+          e.preventDefault();
+          e.stopPropagation();
+          void jumpToSymbolDefinition(ident);
+        }
+        return;
+      }
+      pendingGdPrefix = false;
     }
     if (e.key === "Escape") {
       if (isSearchOpen) {
@@ -903,6 +1092,18 @@
     <div class="flex items-center gap-1.5 shrink-0">
       <button
         type="button"
+        onclick={() => (outlineOpen = !outlineOpen)}
+        aria-pressed={outlineOpen}
+        data-testid="code-outline-toggle"
+        class="gp-btn py-0.5! px-2! flex items-center gap-1 text-meta {outlineOpen ? 'text-accent bg-accent/15 border-accent/35' : 'text-textMuted hover:text-textPrimary'}"
+        title="Toggle DevMap symbol outline rail ({symbolIntel?.entries.length ?? 0} symbols)"
+      >
+        <ListTree size={12} />
+        <span>Outline{#if symbolIntel && symbolIntel.entries.length > 0} ({symbolIntel.entries.length}){/if}</span>
+      </button>
+
+      <button
+        type="button"
         onclick={() => (wordWrap = !wordWrap)}
         class="gp-icon-btn {wordWrap ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
         title="Word wrap (edit mode)"
@@ -1014,7 +1215,8 @@
       ></textarea>
     {:else}
       <!-- Read-Only Syntax Highlighted View -->
-      <div class="relative flex-1 w-full min-h-0">
+      <div class="relative flex-1 w-full min-h-0 flex">
+        <div class="relative flex-1 min-w-0 min-h-0">
         <div
           class="font-mono text-xs min-w-full h-full"
           style="font-size: {0.75 * (zoomPercent / 100)}rem;"
@@ -1039,6 +1241,7 @@
               {@const spans = lineMatches.length > 0
                 ? sliceTokensWithMatches(lineText, tokens, lineMatches, (text) => ({ text, type: "text" as const }))
                 : null}
+              {@const symEntry = symbolIntel?.byStartLine.get(lineNum) ?? null}
               <div
                 class="relative flex items-center w-max min-w-full overflow-hidden {isHighlighted
                   ? 'bg-accent/15'
@@ -1057,7 +1260,7 @@
                   {lineNum}
                 </button>
 
-                <div class="pr-4 whitespace-pre">
+                <div class="pr-4 whitespace-pre flex items-center">
                   {#if tokens.length === 0}
                     <span>&nbsp;</span>
                   {:else if spans}
@@ -1077,8 +1280,15 @@
                       </span>
                     {/each}
                   {:else}
-                    {#each tokens as token}
-                      <span class={tokenClass(token.type)}>
+                    {#each tokens as token, tokIdx}
+                      <!-- Justified: Cmd/Ctrl+click navigates to symbol definition without altering keyboard tab order on thousands of inline tokens. -->
+                      <!-- svelte-ignore a11y_no_static_element_interactions -->
+                      <!-- svelte-ignore a11y_click_events_have_key_events -->
+                      <span
+                        class="{tokenClass(token.type)} {token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function' ? 'hover:underline decoration-accent/50' : ''}"
+                        title={token.type === 'variable' || token.type === 'property' || token.type === 'type' || token.type === 'function' ? `${shortcutTextLabel('⌘', $hostPlatform.os)}-click or F12 / gd for definition` : undefined}
+                        onclick={(e) => handleTokenClick(e, lineText, token.text, tokenOffsetInLine(tokens, tokIdx))}
+                      >
                         {#if showWhitespace}
                           {token.text.replace(/ /g, '·').replace(/\t/g, '→   ')}
                         {:else}
@@ -1086,6 +1296,31 @@
                         {/if}
                       </span>
                     {/each}
+                  {/if}
+                  {#if symEntry}
+                    <span
+                      class="ml-3 inline-flex items-center gap-1 select-none font-sans text-micro"
+                      data-testid="code-symbol-pills"
+                    >
+                      <span
+                        class="gp-chip px-1.5! py-0! text-micro!"
+                        data-tone={symEntry.callerCount > 0 ? "accent" : "neutral"}
+                        title={symEntry.sampleCallers.length > 0
+                          ? `Callers:\n${symEntry.sampleCallers.map((c) => `• ${c.source_symbol} (${c.source_file})`).join("\n")}`
+                          : "No known callers"}
+                      >
+                        <ArrowDownLeft size={9} />{symEntry.callerCount}{symEntry.callersWalkIncomplete ? "+" : ""}
+                      </span>
+                      <span
+                        class="gp-chip px-1.5! py-0! text-micro!"
+                        data-tone="neutral"
+                        title={symEntry.sampleCallees.length > 0
+                          ? `Callees:\n${symEntry.sampleCallees.map((c) => `• ${c.target_symbol} (${c.target_file})`).join("\n")}`
+                          : "No known callees"}
+                      >
+                        <ArrowUpRight size={9} />{symEntry.calleeCount}{symEntry.calleesWalkIncomplete ? "+" : ""}
+                      </span>
+                    </span>
                   {/if}
                 </div>
               </div>
@@ -1101,6 +1336,52 @@
               ></span>
             {/each}
           </div>
+        {/if}
+        </div>
+        {#if outlineOpen}
+          <aside
+            data-testid="code-symbol-outline"
+            aria-label="Symbol outline"
+            class="w-60 shrink-0 bg-surface/60 flex flex-col min-h-0 overflow-hidden select-none"
+          >
+            <div class="px-2.5 py-1.5 flex items-center justify-between gap-2 bg-surface/80">
+              <span class="gp-label">Symbols ({symbolIntel?.entries.length ?? 0})</span>
+              <button
+                type="button"
+                class="gp-icon-btn"
+                data-size="sm"
+                aria-label="Close symbol outline"
+                onclick={() => (outlineOpen = false)}
+              >
+                <X size={12} />
+              </button>
+            </div>
+            <div class="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+              {#if !symbolIntel || !symbolIntel.available}
+                <p class="px-2 py-2 text-micro text-textMuted">
+                  {symbolIntel?.reason ?? "No DevMap symbols indexed for this file yet."}
+                </p>
+              {:else if symbolIntel.entries.length === 0}
+                <p class="px-2 py-2 text-micro text-textMuted">No top-level symbols in this file.</p>
+              {:else}
+                {#each symbolIntel.entries as entry (`${entry.symbol.qualified_name}:${entry.symbol.span_start_line}`)}
+                  <button
+                    type="button"
+                    class="w-full text-left px-2 py-1 rounded-lg hover:bg-surfaceHover flex items-center gap-1.5 text-meta {selectedLine === entry.symbol.span_start_line ? 'bg-accent/15 text-accent' : 'text-textPrimary'}"
+                    onclick={() => handleGoToLine(entry.symbol.span_start_line, 1)}
+                    title={`${entry.symbol.qualified_name} · line ${entry.symbol.span_start_line} (${entry.callerCount} callers, ${entry.calleeCount} callees)`}
+                  >
+                    <span class="font-mono text-micro text-textMuted shrink-0 w-7 truncate">{entry.symbol.kind.slice(0, 3)}</span>
+                    <span class="truncate font-mono text-micro flex-1">{entry.symbol.symbol_name}</span>
+                    <span class="font-mono text-micro text-textMuted shrink-0">:{entry.symbol.span_start_line}</span>
+                    {#if entry.callerCount > 0 || entry.calleeCount > 0}
+                      <span class="font-mono text-micro text-accent shrink-0">↓{entry.callerCount}↑{entry.calleeCount}</span>
+                    {/if}
+                  </button>
+                {/each}
+              {/if}
+            </div>
+          </aside>
         {/if}
       </div>
     {/if}

@@ -1,13 +1,49 @@
 //! Idle memory trimming pass run when the main WebView hibernates.
 //!
 //! Releases cold in-process caches (`engine::ref_cache`, `docs::vault_cache`),
-//! performs non-blocking `PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);`
+//! performs bounded `PRAGMA shrink_memory; PRAGMA wal_checkpoint(TRUNCATE);`
+//! (falling back to `PASSIVE` when active readers block)
 //! on existing idle SQLite connections (`workbench`, `churn_store`, `ledger`)
 //! without opening any new connections, and asks the OS allocator to release
 //! unused heap pages back to the system.
 
 use serde::Serialize;
+#[cfg(feature = "gui")]
 use tauri::Manager as _;
+
+/// Maximum time a `PRAGMA wal_checkpoint(TRUNCATE)` pass waits on active
+/// readers before falling back to a non-blocking `PASSIVE` checkpoint.
+const WAL_CHECKPOINT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Best-effort bounded idle trim on an already-open SQLite connection.
+///
+/// Releases page-cache memory (`PRAGMA shrink_memory`) and attempts a bounded
+/// `PRAGMA wal_checkpoint(TRUNCATE)` so `-wal` files cannot grow without bound.
+/// If active readers hold a WAL snapshot past [`WAL_CHECKPOINT_BUSY_TIMEOUT`],
+/// falls back cleanly to `PRAGMA wal_checkpoint(PASSIVE)` and always restores
+/// the connection's prior `busy_timeout`.
+pub(crate) fn trim_sqlite_connection(conn: &rusqlite::Connection) -> bool {
+    let shrink_ok = conn.execute_batch("PRAGMA shrink_memory;").is_ok();
+    let prev_timeout_ms: i64 = conn
+        .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+        .unwrap_or(0);
+    let _ = conn.busy_timeout(WAL_CHECKPOINT_BUSY_TIMEOUT);
+
+    let checkpoint_ok = match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    }) {
+        Ok(0) => true,
+        Ok(_) | Err(_) => conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_ok(),
+    };
+
+    let restore_ms = u64::try_from(prev_timeout_ms).unwrap_or(0);
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(restore_ms));
+    shrink_ok && checkpoint_ok
+}
 
 /// Summary of work performed during an idle memory trim pass.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -20,6 +56,7 @@ pub struct IdleTrimReport {
 
 /// Runs a best-effort, non-blocking idle memory trim pass across caches,
 /// already-open idle SQLite connections, and the OS heap allocator.
+#[cfg(feature = "gui")]
 pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimReport {
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
@@ -33,6 +70,7 @@ pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimRe
     }
 }
 
+#[cfg(feature = "gui")]
 fn trim_idle_sqlite_stores<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
     let mut trimmed = 0usize;
 
@@ -118,5 +156,53 @@ mod tests {
     fn workbench_trim_idle_is_nonblocking_when_unopened() {
         let wb = crate::workbench::WorkbenchState::default();
         assert!(!wb.trim_idle());
+    }
+
+    #[test]
+    fn trim_sqlite_connection_truncates_wal_and_falls_back_when_reader_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("wal-test.sqlite");
+        let wal_path = dir.path().join("wal-test.sqlite-wal");
+
+        let writer = rusqlite::Connection::open(&db_path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA wal_autocheckpoint = 0;
+                 PRAGMA busy_timeout = 250;
+                 CREATE TABLE items (id INTEGER PRIMARY KEY, payload TEXT);",
+            )
+            .unwrap();
+        for i in 0..200 {
+            writer
+                .execute(
+                    "INSERT INTO items (payload) VALUES (?1)",
+                    [format!("row-{i}-{}", "x".repeat(256))],
+                )
+                .unwrap();
+        }
+        assert!(
+            wal_path.metadata().map(|m| m.len()).unwrap_or(0) > 0,
+            "WAL should have uncheckpointed frames before trim"
+        );
+
+        // Hold an active read snapshot on a second connection so TRUNCATE sees
+        // a busy reader and must fall back cleanly to PASSIVE.
+        let reader = rusqlite::Connection::open(&db_path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT count(*) FROM items;")
+            .unwrap();
+        assert!(trim_sqlite_connection(&writer));
+        let restored: i64 = writer
+            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+            .unwrap();
+        assert_eq!(restored, 250, "busy_timeout must be restored");
+
+        // Release the active reader; the next trim truncates the WAL to 0 bytes.
+        reader.execute_batch("COMMIT;").unwrap();
+        drop(reader);
+        assert!(trim_sqlite_connection(&writer));
+        let wal_len_after = wal_path.metadata().map(|m| m.len()).unwrap_or(0);
+        assert_eq!(wal_len_after, 0, "WAL should be truncated to 0 bytes");
     }
 }

@@ -21,9 +21,12 @@
    */
   import { onMount, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { Bot, FileDiff, RefreshCw } from "@lucide/svelte";
+  import { Bot, FileDiff, Focus, RefreshCw } from "@lucide/svelte";
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { focusModeStore } from "../stores/focusModeStore";
+  import { hostPlatform } from "../stores/platformStore";
+  import { shortcutTextLabel } from "../ui/platformCopy";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { headerAgentPlane } from "../agents/headerPlane";
   import { plural } from "../agents/plane";
@@ -251,6 +254,26 @@
         {/if}
       </button>
     {/if}
+
+    <button
+      type="button"
+      class="gp-chip shrink-0 cursor-pointer"
+      data-tone={$focusModeStore.active ? "accent" : "neutral"}
+      data-testid="agent-focus-toggle"
+      aria-label={$focusModeStore.active ? "Exit Agent Focus" : "Agent Focus"}
+      aria-pressed={$focusModeStore.active}
+      title={$focusModeStore.active
+        ? `Exit Agent Focus mode and restore hidden views (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`
+        : `Enter Agent Focus mode: keep Work, Mavi, and Terminal dock front and center (${shortcutTextLabel("⌘⇧Z", $hostPlatform.os)})`}
+      onclick={() => focusModeStore.toggle()}
+    >
+      <Focus size={12} aria-hidden="true" />
+      <!-- Worded only from 1600px, with the view's own toolbar: below that the
+           search field needs the width (its copy degrades to "Search" at
+           1400px once a worded chip takes it), and the icon, aria-label and
+           tooltip still name the toggle. -->
+      <span class="hidden @min-[1600px]:inline">{$focusModeStore.active ? "Exit Focus" : "Focus"}</span>
+    </button>
 
     <TerminalPill />
 

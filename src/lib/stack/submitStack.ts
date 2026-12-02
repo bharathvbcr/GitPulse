@@ -1,0 +1,156 @@
+import type { BranchInfo } from "../branches/types";
+import type { PullRequestInfo } from "../github/types";
+import type { StackedBranchNode } from "./types";
+
+export type StackPrSyncAction = "create" | "update_base" | "in_sync";
+
+export interface StackPrPlanItem {
+  readonly branch: string;
+  readonly baseBranch: string;
+  readonly depth: number;
+  readonly commitCountAhead: number;
+  readonly existingPr: PullRequestInfo | null;
+  readonly action: StackPrSyncAction;
+  readonly needsPush: boolean;
+  readonly suggestedTitle: string;
+}
+
+export interface StackPrPlan {
+  readonly rootBranch: string;
+  readonly items: readonly StackPrPlanItem[];
+}
+
+export const STACK_NAV_START = "<!-- waylode:stack-nav:start -->";
+export const STACK_NAV_END = "<!-- waylode:stack-nav:end -->";
+
+function humanizeBranchTitle(branch: string): string {
+  const leaf = branch.split("/").pop() ?? branch;
+  const spaced = leaf.replace(/[-_]+/g, " ").trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : branch;
+}
+
+/**
+ * Computes a deterministic ordered branch chain (`base <- b1 <- b2 <- b3`) for
+ * `Submit / Sync Stack` from `nodes`, matching existing open PRs and tracking
+ * ahead status.
+ */
+export function planStackPrChain(
+  nodes: readonly StackedBranchNode[],
+  defaultBranch: string,
+  branches: readonly BranchInfo[],
+  existingPrs: readonly PullRequestInfo[],
+  targetBranch?: string | null,
+): StackPrPlan {
+  const byName = new Map(nodes.map((n) => [n.branch_name, n]));
+  const branchInfoByName = new Map(branches.map((b) => [b.name, b]));
+  const prByHead = new Map(
+    existingPrs
+      .filter((pr) => pr.state.toUpperCase() === "OPEN")
+      .map((pr) => [pr.head_ref, pr]),
+  );
+
+  // Determine the ordered chain from root downward.
+  const orderedNodes: StackedBranchNode[] = [];
+  if (targetBranch && byName.has(targetBranch)) {
+    const chain: StackedBranchNode[] = [];
+    const seen = new Set<string>();
+    let cur: StackedBranchNode | undefined = byName.get(targetBranch);
+    while (cur && !seen.has(cur.branch_name)) {
+      seen.add(cur.branch_name);
+      if (cur.parent_branch_name !== null || cur.branch_name !== defaultBranch) {
+        chain.push(cur);
+      }
+      cur = cur.parent_branch_name ? byName.get(cur.parent_branch_name) : undefined;
+    }
+    chain.reverse();
+    orderedNodes.push(...chain);
+  } else {
+    // Topological BFS from roots so parent branches always precede children.
+    const roots = nodes.filter((n) => !n.parent_branch_name || !byName.has(n.parent_branch_name));
+    const visited = new Set<string>();
+    const queue = [...roots];
+    while (queue.length > 0) {
+      const node = queue.shift()!;
+      if (visited.has(node.branch_name)) continue;
+      visited.add(node.branch_name);
+      if (node.parent_branch_name !== null || node.branch_name !== defaultBranch) {
+        orderedNodes.push(node);
+      }
+      for (const childName of node.child_branch_names) {
+        const child = byName.get(childName);
+        if (child && !visited.has(child.branch_name)) queue.push(child);
+      }
+    }
+  }
+
+  const rootBranch =
+    orderedNodes[0]?.parent_branch_name || defaultBranch || "main";
+
+  const items: StackPrPlanItem[] = orderedNodes.map((node, index) => {
+    const baseBranch = node.parent_branch_name || rootBranch;
+    const existingPr = prByHead.get(node.branch_name) ?? null;
+    const info = branchInfoByName.get(node.branch_name);
+    const needsPush = !info?.upstream || info.is_gone || info.ahead_count > 0;
+    const action: StackPrSyncAction = !existingPr
+      ? "create"
+      : existingPr.base_ref !== baseBranch
+        ? "update_base"
+        : "in_sync";
+    return {
+      branch: node.branch_name,
+      baseBranch,
+      depth: index + 1,
+      commitCountAhead: node.commit_count_ahead_of_parent,
+      existingPr,
+      action,
+      needsPush,
+      suggestedTitle: existingPr?.title ?? humanizeBranchTitle(node.branch_name),
+    };
+  });
+
+  return { rootBranch, items };
+}
+
+/** Builds a Markdown stack navigation table for PR bodies. */
+export function buildStackNavigationTable(
+  plan: StackPrPlan,
+  currentBranch: string,
+  prLinksByBranch: ReadonlyMap<string, { number?: number; url?: string }> = new Map(),
+): string {
+  const lines = [
+    STACK_NAV_START,
+    `**Stack** (base: \`${plan.rootBranch}\`):`,
+    "",
+    "| # | Branch | Base | PR |",
+    "| --- | --- | --- | --- |",
+  ];
+  for (const item of plan.items) {
+    const marker = item.branch === currentBranch ? "**→** " : "";
+    const linked = prLinksByBranch.get(item.branch) ?? item.existingPr ?? undefined;
+    const prCell = linked?.number
+      ? linked.url
+        ? `[#${linked.number}](${linked.url})`
+        : `#${linked.number}`
+      : item.branch === currentBranch
+        ? "_this PR_"
+        : "_pending_";
+    lines.push(
+      `| ${item.depth} | ${marker}\`${item.branch}\` | \`${item.baseBranch}\` | ${prCell} |`,
+    );
+  }
+  lines.push(STACK_NAV_END);
+  return lines.join("\n");
+}
+
+/** Inserts or updates the stack navigation block inside an existing PR description. */
+export function upsertStackNavigationBody(existingBody: string, navBlock: string): string {
+  const trimmed = existingBody.trim();
+  const startIdx = trimmed.indexOf(STACK_NAV_START);
+  const endIdx = trimmed.indexOf(STACK_NAV_END);
+  if (startIdx >= 0 && endIdx > startIdx) {
+    const before = trimmed.slice(0, startIdx).trimEnd();
+    const after = trimmed.slice(endIdx + STACK_NAV_END.length).trimStart();
+    return [before, navBlock, after].filter(Boolean).join("\n\n");
+  }
+  return trimmed ? `${trimmed}\n\n${navBlock}` : navBlock;
+}

@@ -39,6 +39,7 @@ pub mod ids;
 pub mod land_identity;
 pub mod lifecycle;
 pub mod redact;
+pub mod transcript_fts;
 
 #[cfg(test)]
 pub(crate) use anchor::forget as forget_identity_state;
@@ -1290,8 +1291,9 @@ pub(crate) fn registry() -> &'static Registry {
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Best-effort, non-blocking idle trim across already-open repository ledger
-/// connections (`PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);`).
+/// Best-effort bounded idle trim across already-open repository ledger
+/// connections (`PRAGMA shrink_memory` + bounded `TRUNCATE` WAL checkpoint
+/// with `PASSIVE` fallback).
 pub(crate) fn trim_idle() -> usize {
     let slots: Vec<std::sync::Arc<Slot>> = {
         let Ok(reg) = registry().try_lock() else {
@@ -1307,11 +1309,7 @@ pub(crate) fn trim_idle() -> usize {
         let Some(live) = guard.as_ref() else {
             continue;
         };
-        if live
-            .conn
-            .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")
-            .is_ok()
-        {
+        if crate::idle_trim::trim_sqlite_connection(&live.conn) {
             trimmed += 1;
         }
     }
@@ -5045,6 +5043,24 @@ pub(crate) fn unconsolidated_legacy_ledger(
     anchor: &str,
     members: &[PathBuf],
 ) -> Result<Option<PathBuf>, LedgerError> {
+    find_unconsolidated_legacy_source(anchor, members, true)
+}
+
+/// Whether any sibling ledger holds events [`consolidate_worktree_ledgers`]
+/// has not yet imported into `anchor` (empty ledgers and ledgers whose
+/// `ledger_family_imports` cursor matches `MAX(id)` return `false`).
+pub(crate) fn has_unconsolidated_legacy_events(
+    anchor: &str,
+    members: &[PathBuf],
+) -> Result<bool, LedgerError> {
+    Ok(find_unconsolidated_legacy_source(anchor, members, false)?.is_some())
+}
+
+fn find_unconsolidated_legacy_source(
+    anchor: &str,
+    members: &[PathBuf],
+    bindings_only: bool,
+) -> Result<Option<PathBuf>, LedgerError> {
     let anchor_path = std::fs::canonicalize(anchor).map_err(|error| {
         LedgerError::new(
             "legacy_anchor_invalid",
@@ -5121,6 +5137,9 @@ pub(crate) fn unconsolidated_legacy_ledger(
         let marker = stored.as_ref().map_or(0, |(cursor, _)| *cursor);
         if marker == source_max {
             continue;
+        }
+        if !bindings_only {
+            return Ok(Some(source.clone()));
         }
         // Where the import would resume: a source that shrank below its
         // marker was replaced and is re-read from the start.
@@ -6721,6 +6740,52 @@ pub fn record_turn_checkpoint_event(
         after_ref: ref_name
             .filter(|_| checkpoint == "captured")
             .map(str::to_string),
+        detail_json,
+        event_stamp: Some(stamp),
+        ..Default::default()
+    })
+}
+
+/// The action recorded by [`record_turn_checkpoint_restore_event`].
+pub const TURN_CHECKPOINT_RESTORE_ACTION: &str = "turn.checkpoint.restore";
+
+/// Appends one row when a turn checkpoint is restored into a worktree.
+#[allow(clippy::too_many_arguments)]
+pub fn record_turn_checkpoint_restore_event(
+    repo_path: &str,
+    checkpoint_ref: &str,
+    commit: &str,
+    tree: &str,
+    head_before: Option<&str>,
+    head_after: Option<&str>,
+    op_snapshot_ref: &str,
+    op_snapshot_seq: u64,
+    forced: bool,
+    now_ms: u64,
+) -> Option<i64> {
+    let (anchor, worktree, resolved_task, stamp) = op_log_context(repo_path, None, now_ms);
+    let detail_json = serde_json::to_string(&serde_json::json!({
+        "source": "turn_checkpoint",
+        "kind": "restore",
+        "checkpoint_ref": checkpoint_ref,
+        "commit": commit,
+        "tree": tree,
+        "op_snapshot_ref": op_snapshot_ref,
+        "op_snapshot_seq": op_snapshot_seq,
+        "forced": forced,
+    }))
+    .ok();
+    record(Draft {
+        repo_path: anchor,
+        worktree_path: worktree,
+        actor_kind: Some(ActorKind::Human),
+        actor_id: Some("waylode-turn-checkpoint-restore".to_string()),
+        task_id: resolved_task,
+        action: TURN_CHECKPOINT_RESTORE_ACTION.to_string(),
+        object: Some(checkpoint_ref.to_string()),
+        outcome: Some(Outcome::Ok),
+        before_ref: head_before.map(str::to_string),
+        after_ref: head_after.map(str::to_string),
         detail_json,
         event_stamp: Some(stamp),
         ..Default::default()

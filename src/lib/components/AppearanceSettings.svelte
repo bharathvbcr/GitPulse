@@ -91,7 +91,7 @@
   ] as const;
 
   const TERMINAL_SCROLLBACK_OPTIONS: readonly { value: string; label: string; title: string }[] =
-    [500, 1000, 2000, 5000, 10000, 20000].map((rows) => ({
+    [500, 1000, 2000, 4000, 5000, 10000, 20000].map((rows) => ({
       value: String(rows),
       label: rows.toLocaleString("en-US"),
       title: `Keep ${rows.toLocaleString("en-US")} rows of history`,
@@ -832,7 +832,7 @@
       <p class="text-micro text-textMuted">
         Rows of history each terminal keeps. Every terminal holds about twelve bytes per column per row whether or
         not the row has text (roughly 12 MB for 5,000 rows at 200 columns), and the terminals of every repository
-        tab you have visited stay open, so agents default to 1,000. Lowering a value trims open terminals at once.
+        tab you have visited stay open, so agents default to 4,000. Lowering a value trims open terminals at once.
       </p>
     </div>
   </section>

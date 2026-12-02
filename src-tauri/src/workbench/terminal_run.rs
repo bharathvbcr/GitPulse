@@ -426,12 +426,17 @@ fn start<R: tauri::Runtime>(
         owner,
         _brief: Some(brief),
     });
+    // The attempt's provider is the launcher it was prepared for (checked by
+    // `terminal_command::check` above); the program is only where it lives.
+    let launcher = terminal::session_identity::Launcher::from_name(&source.provider)
+        .ok_or_else(|| WorkbenchError::new("launch_error", "That provider is not a launcher."))?;
     terminal::spawn_tracked_session_isolated(
         app,
         terminals,
         &source.cwd,
         launch.rows,
         launch.cols,
+        launcher,
         program,
         args,
         output,

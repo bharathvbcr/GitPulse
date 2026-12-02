@@ -30,6 +30,8 @@
     type SessionAlertSettings,
   } from "../stores/sessionAlertsStore";
   import { loadOnce } from "../settings/loadOnce";
+  import { currentRepoPath } from "../stores/repoStore";
+  import { notificationRoutingStore } from "../notifications/routing";
   import Checkbox from "./Checkbox.svelte";
 
   let { active = true }: { active?: boolean } = $props();
@@ -249,4 +251,55 @@
   {#if !draft && (error || $sessionAlertsLoadError)}
     <button type="button" class="gp-btn text-meta px-2 py-0.5" onclick={load} disabled={busy}>Try again</button>
   {/if}
+
+  <div class="pt-3 mt-2 space-y-2" data-testid="session-alerts-routing">
+    <div class="flex items-center justify-between gap-2">
+      <h5 class="gp-label">Focus / DND &amp; severity routing</h5>
+      <button
+        type="button"
+        class="gp-btn text-micro px-2 py-0.5 {$notificationRoutingStore.focusDnd ? 'border-accent bg-accent/15 text-accent' : ''}"
+        aria-pressed={$notificationRoutingStore.focusDnd}
+        data-testid="session-alerts-dnd-toggle"
+        onclick={() => notificationRoutingStore.toggleFocusDnd()}
+      >
+        {$notificationRoutingStore.focusDnd ? "Focus / DND on" : "Focus / DND off"}
+      </button>
+    </div>
+    <p class="text-textMuted leading-snug">
+      Routes Mavi alerts by severity (<strong>Blocking Permission/Conflict</strong>, <strong>Error</strong>, <strong>Turn Complete</strong>) and honors quiet hours and muted scopes.
+    </p>
+    <Checkbox
+      label="Allow Blocking Permission/Conflict alerts during Focus / DND and quiet hours"
+      checked={$notificationRoutingStore.allowBlockingInFocus}
+      onchange={(next) => notificationRoutingStore.setAllowBlockingInFocus(next)}
+    />
+    {#if $currentRepoPath}
+      {@const repoMuted = $notificationRoutingStore.mutedRepos.includes($currentRepoPath.replace(/\/+$/, ""))}
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-micro text-textMuted truncate">{$currentRepoPath}</span>
+        <button
+          type="button"
+          class="gp-btn text-micro px-2 py-0.5 shrink-0"
+          data-testid="session-alerts-mute-repo"
+          onclick={() => $currentRepoPath && notificationRoutingStore.toggleMuteRepo($currentRepoPath)}
+        >
+          {repoMuted ? "Unmute repository" : "Mute repository"}
+        </button>
+      </div>
+    {/if}
+    {#if $notificationRoutingStore.mutedRepos.length > 0 || $notificationRoutingStore.mutedLanes.length > 0}
+      <div class="flex items-center justify-between gap-2 text-micro text-textMuted">
+        <span>
+          {$notificationRoutingStore.mutedRepos.length} muted repositories, {$notificationRoutingStore.mutedLanes.length} muted worktrees
+        </span>
+        <button
+          type="button"
+          class="gp-btn text-micro px-2 py-0.5"
+          onclick={() => notificationRoutingStore.clearMutes()}
+        >
+          Clear mutes
+        </button>
+      </div>
+    {/if}
+  </div>
 </div>

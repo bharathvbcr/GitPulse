@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   WaylodeCrypto,
   type DevicePublicKeys,
@@ -8,8 +8,12 @@ import {
 import {
   ControlPlaneClient,
   type ControlPlaneState,
-  type WebSocketLike,
 } from "../client/ControlPlaneClient";
+import {
+  assertSecureRelayUrl,
+  createNoiseRelayTransport,
+  type PairedRelayHost,
+} from "../client/noiseRelayTransport";
 import {
   type ApprovalTicket,
   type SessionSnapshot,
@@ -54,41 +58,53 @@ export interface ControlPlaneContextValue {
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
-function createBrowserOrRnWebSocket(url: string): WebSocketLike {
-  const GlobalWs = (globalThis as unknown as {
-    WebSocket?: new (u: string) => WebSocketLike;
-  }).WebSocket;
-  if (!GlobalWs) {
-    throw new Error("Global WebSocket unavailable in current runtime.");
-  }
-  return new GlobalWs(url);
-}
-
 export function ControlPlaneProvider({
   relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
+  pairedHost = null,
   children,
 }: {
   relayWsBaseUrl?: string;
+  pairedHost?: PairedRelayHost | null;
   children: ReactNode;
 }) {
+  assertSecureRelayUrl(relayWsBaseUrl);
+
   const [deviceKeys, setDeviceKeys] = useState<DevicePublicKeys | null>(null);
+  const deviceIdRef = useRef("mobile-pending");
+  const pairedHostRef = useRef<PairedRelayHost | null>(pairedHost);
+  const hostEpochRef = useRef(0);
+
+  pairedHostRef.current = pairedHost;
+
+  const relayTransport = useMemo(
+    () =>
+      createNoiseRelayTransport({
+        relayBaseUrl: relayWsBaseUrl,
+        getDeviceId: () => deviceIdRef.current,
+        getPairedHost: () => pairedHostRef.current,
+        getHostEpoch: () => hostEpochRef.current,
+      }),
+    [relayWsBaseUrl],
+  );
 
   const client = useMemo(
     () =>
       new ControlPlaneClient({
         relayWsBaseUrl,
         deviceId: deviceKeys?.device_id ?? "mobile-pending",
-        transport: {
-          connect: createBrowserOrRnWebSocket,
-        },
+        transport: relayTransport,
       }),
-    [relayWsBaseUrl, deviceKeys?.device_id],
+    [relayWsBaseUrl, deviceKeys?.device_id, relayTransport],
   );
 
   const [state, setState] = useState<ControlPlaneState>(() => client.getState());
 
   useEffect(() => {
-    const unsub = client.subscribe(setState);
+    hostEpochRef.current = client.getState().hostEpoch;
+    const unsub = client.subscribe((next) => {
+      hostEpochRef.current = next.hostEpoch;
+      setState(next);
+    });
     return unsub;
   }, [client]);
 
@@ -97,10 +113,14 @@ export function ControlPlaneProvider({
     let active = true;
     WaylodeCrypto.ensureDeviceKeys()
       .then((keys) => {
-        if (active) setDeviceKeys(keys);
+        if (active) {
+          deviceIdRef.current = keys.device_id;
+          setDeviceKeys(keys);
+        }
       })
       .catch(() => {
-        // Native module unavailable in non-dev-client preview environment
+        // Native module unavailable in non-dev-client preview environment;
+        // Noise IK transport fails closed if connect() is attempted without native crypto.
       });
     return () => {
       active = false;

@@ -176,10 +176,26 @@ pub(crate) fn classify(line: &str) -> (Signal, Option<Value>) {
             }
         }
         "system" if value.get("subtype").and_then(Value::as_str) == Some("init") => {
+            let is_structured_backend = matches!(
+                value.get("backend").and_then(Value::as_str),
+                Some("codex" | "acp")
+            );
             match value.get("session_id").and_then(Value::as_str) {
                 Some(id) if super::ssh::is_uuid(id) => Signal::Init {
                     session_id: id.to_ascii_lowercase(),
                 },
+                Some(id)
+                    if is_structured_backend
+                        && !id.is_empty()
+                        && id.len() <= 128
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':')) =>
+                {
+                    Signal::Init {
+                        session_id: id.to_owned(),
+                    }
+                }
                 _ => Signal::None,
             }
         }

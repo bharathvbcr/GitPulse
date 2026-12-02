@@ -20,6 +20,7 @@ htmlcov/
 .nyc_output/
 lcov.info
 *.profraw
+src-tauri/*.profraw
 *.profdata
 .env
 .env.*
@@ -83,6 +84,7 @@ rust-coverage-summary.txt
 /docs/FILE_CLAIM_CWD_EXPERIMENT.md
 /docs/QUALIFICATION.md
 /docs/GAPS.md
+/docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md
 
 # Session audit, build, wave, branch, test, and release reports, and idea dumps
 /AUDIT_REPORT*.md
@@ -285,6 +287,7 @@ dump/
 *_results.txt
 *_log.txt
 *_output.txt
+transcript-*.txt
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

@@ -78,6 +78,8 @@ const CARGO_MANIFEST = "src-tauri/Cargo.toml";
 const WORKTREE_MANIFEST = "crates/waylode-worktree/Cargo.toml";
 // Likewise its own workspace, Cargo.lock and target dir.
 const GATE_PROXY_MANIFEST = "crates/waylode-gate-proxy/Cargo.toml";
+// A path crate under src-tauri/crates with its own Cargo.lock and target dir; not a src-tauri member.
+const VT_MANIFEST = "src-tauri/crates/waylode-vt/Cargo.toml";
 
 /**
  * The gates, in the order CI runs them.
@@ -335,6 +337,28 @@ export const GATES = [
     program: "cargo",
     args: ["test", "--manifest-path", GATE_PROXY_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
     covers: [`cargo test --manifest-path ${GATE_PROXY_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+  },
+  {
+    id: "vt-fmt",
+    name: "Terminal state crate format check",
+    program: "cargo",
+    args: ["fmt", "--manifest-path", VT_MANIFEST, "--", "--check"],
+    covers: [`cargo fmt --manifest-path ${VT_MANIFEST} -- --check`],
+  },
+  {
+    id: "vt-clippy",
+    name: "Terminal state crate lint (clippy)",
+    program: "cargo",
+    args: ["clippy", "--manifest-path", VT_MANIFEST, "--locked", "--all-targets", "--", "-D", "warnings"],
+    covers: [`cargo clippy --manifest-path ${VT_MANIFEST} --locked --all-targets -- -D warnings`],
+  },
+  {
+    id: "vt-tests",
+    name: "Terminal state crate tests",
+    program: "cargo",
+    args: ["test", "--manifest-path", VT_MANIFEST, "--locked", "--no-fail-fast", "--", "--test-threads=1"],
+    covers: [`cargo test --manifest-path ${VT_MANIFEST} --locked --no-fail-fast -- --test-threads=1`],
+    why: "the forwarding contract reads vte's source from the cargo registry, so it needs the crate's dependencies fetched; CI and a normal local build have them",
   },
   {
     // ci.yml's Gusset engine job. It needs DevCouncil and gusset checked out

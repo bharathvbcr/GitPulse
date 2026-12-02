@@ -31,12 +31,15 @@
     editDocument,
     hasDraft,
     holdDocument,
+    isDocumentReadOnly,
     isHeldElsewhere,
     loadDocument,
     openDocuments,
     saveDocument,
   } from "../files/openDocuments";
   import { overwriteNote } from "../files/overwriteNote";
+  import { explorerBrowseFolder, isExplorerBrowseFolder } from "../files/explorerFolder";
+  import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { CONTEXT_UNKNOWN, type ContextRead } from "../terminal/sessionContext";
   import { getNeighbors, symbolsForFile } from "../codeintel/client";
   import type { CodeintelFileSymbol } from "../codeintel/types";
@@ -67,6 +70,7 @@
     revealSeq = 0,
     initialViewMode = "code",
     defaultExplorerOpen = undefined,
+    folderMode = false,
     onscreen = false,
     onSelectFile,
     onKeepFile,
@@ -87,6 +91,7 @@
     revealSeq?: number;
     initialViewMode?: "code" | "diff";
     defaultExplorerOpen?: boolean;
+    folderMode?: boolean;
     onscreen?: boolean;
     onSelectFile?: (path: string, line?: number | null, column?: number | null) => void;
     /** A double-click in this pane's explorer: keep the pane on `path`. */
@@ -130,7 +135,7 @@
       if (explorerOpen !== desired) explorerOpen = desired;
     });
   });
-  let viewMode = $state<"code" | "diff">(untrack(() => initialViewMode));
+  let viewMode = $state<"code" | "diff">(untrack(() => (folderMode ? "code" : initialViewMode)));
   // The read this pane asked for, including a retry on `fallbackPath`; the
   // document itself knows only its own read.
   let reading = $state(false);
@@ -157,6 +162,25 @@
 
   const doc = $derived(documentIn($openDocuments, repoPath, filePath));
   const activeBlob = $derived(doc?.blob ?? null);
+  const effectiveFolderMode = $derived(
+    Boolean(folderMode || ($explorerBrowseFolder !== null && isExplorerBrowseFolder(repoPath))),
+  );
+  const isReadOnly = $derived(
+    effectiveFolderMode || Boolean(doc?.readOnly) || isDocumentReadOnly(repoPath, filePath),
+  );
+  const isExternalRoot = $derived(
+    Boolean(
+      repoPath &&
+        agentRepoPath &&
+        !sameRepo(repoPath, agentRepoPath, { caseInsensitive: isCaseInsensitiveFs() }),
+    ),
+  );
+  const externalRootLabel = $derived(
+    repoPath ? repoPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || repoPath : "",
+  );
+  const fullDisplayPath = $derived(
+    filePath && repoPath ? `${repoPath.replace(/[\\/]+$/, "")}/${filePath}` : (filePath ?? ""),
+  );
   const isLoading = $derived(reading || Boolean(doc?.loading));
   const currentDraft = $derived(doc?.draft ?? null);
   const isDirty = $derived(Boolean(currentDraft));
@@ -219,11 +243,12 @@
     inflight = guard;
     reading = true;
     loadError = null;
+    const useFolderMode = effectiveFolderMode;
     try {
-      const result = await loadDocument(repoPath, target, { force, remount });
+      const result = await loadDocument(repoPath, target, { force, remount, folderMode: useFolderMode });
       if (!guard.isLive() || result.status !== "failed") return;
       if (fallbackPath && fallbackPath !== target) {
-        const fallback = await loadDocument(repoPath, fallbackPath, { force });
+        const fallback = await loadDocument(repoPath, fallbackPath, { force, folderMode: useFolderMode });
         if (!guard.isLive()) return;
         if (fallback.status === "loaded") {
           onResolvedPath?.(fallbackPath);
@@ -244,7 +269,7 @@
   }
 
   async function loadDiff(targetPath: string | undefined, force = false) {
-    if (!repoPath || !targetPath) {
+    if (effectiveFolderMode || !repoPath || !targetPath) {
       diffInflight?.cancel();
       diffPayload = null;
       diffError = null;
@@ -296,10 +321,14 @@
     const target = filePath;
     const repo = repoPath;
     const mode = viewMode;
+    const inFolderMode = effectiveFolderMode;
     void repo;
     untrack(() => {
+      if (inFolderMode && mode === "diff") {
+        viewMode = "code";
+      }
       void loadFile(target);
-      if (mode === "diff" && target) {
+      if (!inFolderMode && mode === "diff" && target) {
         void loadDiff(target);
       }
     });
@@ -347,9 +376,10 @@
     targetPath: string | undefined,
     line: number | null,
     mode: "code" | "diff",
+    inFolderMode: boolean,
   ) {
     lensInflight?.cancel();
-    if (!repo || !targetPath || mode !== "code" || typeof line !== "number" || line < 1) {
+    if (inFolderMode || !repo || !targetPath || mode !== "code" || typeof line !== "number" || line < 1) {
       quickLensSymbol = null;
       quickLensCallers = [];
       quickLensTotalCallers = 0;
@@ -395,8 +425,9 @@
     const target = filePath;
     const line = revealLine;
     const mode = viewMode;
+    const inFolderMode = effectiveFolderMode;
     untrack(() => {
-      void loadQuickLens(repo, target, line, mode);
+      void loadQuickLens(repo, target, line, mode, inFolderMode);
     });
   });
 
@@ -406,7 +437,7 @@
   }
 
   function handleDraftChange(newContent: string, sourceContent: string) {
-    if (!repoPath || !filePath) return;
+    if (isReadOnly || !repoPath || !filePath) return;
     editDocument(repoPath, filePath, newContent, sourceContent);
   }
 
@@ -415,6 +446,7 @@
     overrideBase?: string | null,
     overwrite = false,
   ): Promise<void> {
+    if (isReadOnly) throw new Error("This file is read-only");
     if (!repoPath || !filePath) throw new Error("No active file to save");
     await saveDocument(repoPath, filePath, newContent, { overrideBase, overwrite });
   }
@@ -440,12 +472,25 @@
     if (!filePath) return;
     if (!(await requestDiscardCurrent())) return;
     await loadFile(filePath, true, true);
-    if (viewMode === "diff") {
+    if (viewMode === "diff" && !effectiveFolderMode) {
       await loadDiff(filePath, true);
     }
   }
 
+  /**
+   * A file tree outside this pane just came on screen for this checkout (the
+   * dock's Explorer opened): fold this pane's own rail, so one tree shows.
+   */
+  export function yieldExplorer(): void {
+    explorerTouchedByUser = false;
+    if (explorerOpen) explorerOpen = false;
+  }
+
   export function setViewMode(mode: "code" | "diff") {
+    if (effectiveFolderMode && mode === "diff") {
+      viewMode = "code";
+      return;
+    }
     viewMode = mode;
     if (mode === "diff" && filePath) {
       void loadDiff(filePath, true);
@@ -461,7 +506,7 @@
     if (!hasDraft(repoPath, filePath)) {
       void loadFile(filePath, true);
     }
-    if (viewMode === "diff") {
+    if (viewMode === "diff" && !effectiveFolderMode) {
       void loadDiff(filePath, true);
     }
   }
@@ -491,7 +536,9 @@
   }
 
   async function handleCopyPath() {
-    const toCopy = filePath ?? snippet?.content;
+    const toCopy = filePath
+      ? (isExternalRoot ? fullDisplayPath : filePath)
+      : snippet?.content;
     if (!toCopy) return;
     if (await copyText(toCopy)) {
       copiedPath = true;
@@ -583,23 +630,42 @@
 >
   <div class="shrink-0 flex items-center justify-between gap-1.5 px-2 h-8 select-none">
     <div class="flex items-center gap-1.5 min-w-0">
-      <button
-        type="button"
-        class="gp-icon-btn p-1! {explorerOpen ? 'text-accent bg-accent/15' : ''}"
-        aria-label={explorerOpen ? "Hide file explorer" : "Show file explorer"}
-        aria-pressed={explorerOpen}
-        title={explorerOpen ? "Hide file tree" : "Browse repository files"}
-        data-testid="terminal-file-pane-explorer-toggle"
-        onclick={() => {
-          explorerTouchedByUser = true;
-          explorerOpen = !explorerOpen;
-        }}
-      >
-        {#if explorerOpen}<PanelLeftClose size={13} />{:else}<PanelLeftOpen size={13} />{/if}
-      </button>
+      {#if !effectiveFolderMode}
+        <button
+          type="button"
+          class="gp-icon-btn p-1! {explorerOpen ? 'text-accent bg-accent/15' : ''}"
+          aria-label={explorerOpen ? "Hide file explorer" : "Show file explorer"}
+          aria-pressed={explorerOpen}
+          title={explorerOpen ? "Hide file tree" : "Browse repository files"}
+          data-testid="terminal-file-pane-explorer-toggle"
+          onclick={() => {
+            explorerTouchedByUser = true;
+            explorerOpen = !explorerOpen;
+          }}
+        >
+          {#if explorerOpen}<PanelLeftClose size={13} />{:else}<PanelLeftOpen size={13} />{/if}
+        </button>
+      {/if}
       {#if filePath}
         <LanguageLogo filePath={filePath} size={13} />
-        <span class="font-mono text-meta text-textPrimary truncate" title={filePath}>{filePath}</span>
+        {#if isExternalRoot}
+          <span
+            class="px-1.5 py-0.5 rounded bg-surface border border-border/65 font-mono text-micro text-textMuted shrink-0 max-w-32 truncate"
+            title={repoPath}
+            data-testid="terminal-file-pane-origin"
+          >
+            {externalRootLabel}
+          </span>
+        {/if}
+        <span class="font-mono text-meta text-textPrimary truncate" title={isExternalRoot ? fullDisplayPath : filePath}>{filePath}</span>
+        {#if effectiveFolderMode}
+          <span
+            class="px-1.5 py-0.5 rounded bg-surface border border-border/65 text-micro text-textMuted shrink-0"
+            data-testid="terminal-file-pane-readonly"
+          >
+            Read-only
+          </span>
+        {/if}
         {#if isDirty}
           <span class="text-micro font-semibold text-warn shrink-0" role="status">Unsaved</span>
         {/if}
@@ -614,7 +680,7 @@
     </div>
 
     <div class="flex items-center gap-1 shrink-0">
-      {#if filePath}
+      {#if filePath && !effectiveFolderMode}
         <div
           class="inline-flex items-center rounded border border-border/65 bg-background/70 p-0.5 text-micro"
           role="group"
@@ -648,9 +714,13 @@
         <button
           type="button"
           class="gp-btn py-0! px-1.5! text-micro! flex items-center gap-1"
-          title="Insert @path into the active agent terminal"
+          title={isExternalRoot ? "Insert @full-path into the active agent terminal" : "Insert @path into the active agent terminal"}
           data-testid="terminal-file-send-path"
-          onclick={() => filePath && onSendToAgent(`@${filePath} `, repoPath)}
+          onclick={() => {
+            if (!filePath) return;
+            const refPath = isExternalRoot ? fullDisplayPath : filePath;
+            onSendToAgent(`@${refPath} `, isExternalRoot ? (agentRepoPath ?? repoPath) : repoPath);
+          }}
         >
           <Send size={10} />
           <span>@file</span>
@@ -671,8 +741,9 @@
         <button
           type="button"
           class="gp-icon-btn p-1!"
-          aria-label="Copy relative path"
-          title="Copy relative path"
+          aria-label={isExternalRoot ? "Copy full path" : "Copy relative path"}
+          title={isExternalRoot ? "Copy full path" : "Copy relative path"}
+          data-testid="terminal-file-copy-path"
           onclick={() => void handleCopyPath()}
         >
           {#if copiedPath}<Check size={12} class="text-ok" />{:else}<Copy size={12} />{/if}
@@ -755,7 +826,7 @@
   {/if}
 
   <div class="flex-1 min-h-0 flex overflow-hidden">
-    {#if explorerOpen && onscreen}
+    {#if explorerOpen && onscreen && !effectiveFolderMode}
       <!-- Justified: the double-click is a mouse shortcut for the toolbar's
            "Open the Explorer page" button; opensExplorerPage leaves the
            rail's rows, fields and controls their own double-click. -->
@@ -786,6 +857,7 @@
           filePath={snippet.title}
           blob={snippetBlob}
           {repoPath}
+          readOnly={true}
           {revealTarget}
           onSendSelectionToAgent={onSendToAgent}
         />
@@ -929,12 +1001,12 @@
                     quickLensSymbol &&
                     onSendToAgent(
                       formatSymbolLensForAgent({
-                        filePath,
+                        filePath: isExternalRoot ? fullDisplayPath : filePath,
                         symbol: quickLensSymbol,
                         callers: quickLensCallers,
                         totalCallers: quickLensTotalCallers,
                       }),
-                      repoPath,
+                      isExternalRoot ? (agentRepoPath ?? repoPath) : repoPath,
                     )}
                 >
                   @symbol
@@ -947,6 +1019,8 @@
               {filePath}
               blob={activeBlob}
               {repoPath}
+              readOnly={isReadOnly}
+              folderMode={effectiveFolderMode}
               draftContent={currentDraft?.content ?? null}
               dirty={isDirty}
               onSave={(content) => saveFile(content)}

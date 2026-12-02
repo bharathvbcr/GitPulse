@@ -322,6 +322,10 @@ const ALLOWED_ENV_NAMES: &[(&str, &str)] = &[
         "COMPUTERNAME",
         "set by Windows; read-only host name for the alert scanner's local-host check, no state location",
     ),
+    (
+        "HOSTNAME",
+        "read-only host name the daemon's status report shows (falling back to /etc/hostname), no state location",
+    ),
 ];
 
 /// Every `const NAME: &str = "literal"` under `src`, by name. A name may be

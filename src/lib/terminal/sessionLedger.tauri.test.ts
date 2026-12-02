@@ -116,13 +116,19 @@ describe("subscribeSessionLedger", () => {
     await vi.waitFor(() => expect(unlisten).toHaveBeenCalledTimes(1));
   });
 
-  it("survives a listener that cannot be registered and a snapshot that cannot be read", async () => {
+  it("survives a listener that cannot be registered and a snapshot that cannot be read, surfacing the error", async () => {
     mocks.listen.mockRejectedValue(new Error("no events"));
     mocks.invoke.mockRejectedValue(new Error("no ledger"));
     const stop = subscribeSessionLedger();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(get(sessionLedgerStore).offers).toEqual([]);
+    expect(get(sessionLedgerStore).error).toBeTruthy();
     expect(() => stop()).not.toThrow();
+    stop();
+
+    mocks.invoke.mockResolvedValue(view([]));
+    await refreshSessionLedger();
+    expect(get(sessionLedgerStore).error).toBeUndefined();
   });
 
   it("does not listen outside the desktop shell", () => {

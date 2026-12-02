@@ -32,10 +32,11 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(15);
 const STDERR_TAIL_BYTES: usize = 2048;
 
 /// Which editor to hand a file to. Spelled `auto`, `vscode`, `antigravity`,
-/// `cursor`, `zed` on the wire; `src/lib/desktop/editorChoice.ts` mirrors it.
+/// `cursor`, `zed`, `neovim`, `helix`, `emacs`, `jetbrains`, `sublime`,
+/// `windsurf`, or `{"custom": "..."}` on the wire.
 /// `antigravity` is the Antigravity IDE (a VS Code fork), not the separate
 /// Antigravity agent app, which has no file-open launcher.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditorChoice {
     /// The first installed of VS Code, Antigravity IDE, Cursor, Zed, in that order.
@@ -45,6 +46,14 @@ pub enum EditorChoice {
     Antigravity,
     Cursor,
     Zed,
+    Neovim,
+    Helix,
+    Emacs,
+    Jetbrains,
+    Sublime,
+    Windsurf,
+    /// User-configured command template supporting `{file}`, `{line}`, `{col}`, `{repo}`.
+    Custom(String),
 }
 
 /// One concrete editor: everything about launching it is a constant here.
@@ -54,9 +63,15 @@ enum Editor {
     Antigravity,
     Cursor,
     Zed,
+    Neovim,
+    Helix,
+    Emacs,
+    Jetbrains,
+    Sublime,
+    Windsurf,
 }
 
-/// What `Auto` tries, in order.
+/// What `Auto` tries, in order (kept compatible with the 4 primary desktop IDEs).
 const AUTO_ORDER: [Editor; 4] = [
     Editor::VsCode,
     Editor::Antigravity,
@@ -65,13 +80,19 @@ const AUTO_ORDER: [Editor; 4] = [
 ];
 
 impl Editor {
-    fn from_choice(choice: EditorChoice) -> Option<Self> {
+    fn from_choice(choice: &EditorChoice) -> Option<Self> {
         match choice {
-            EditorChoice::Auto => None,
+            EditorChoice::Auto | EditorChoice::Custom(_) => None,
             EditorChoice::Vscode => Some(Self::VsCode),
             EditorChoice::Antigravity => Some(Self::Antigravity),
             EditorChoice::Cursor => Some(Self::Cursor),
             EditorChoice::Zed => Some(Self::Zed),
+            EditorChoice::Neovim => Some(Self::Neovim),
+            EditorChoice::Helix => Some(Self::Helix),
+            EditorChoice::Emacs => Some(Self::Emacs),
+            EditorChoice::Jetbrains => Some(Self::Jetbrains),
+            EditorChoice::Sublime => Some(Self::Sublime),
+            EditorChoice::Windsurf => Some(Self::Windsurf),
         }
     }
 
@@ -81,44 +102,80 @@ impl Editor {
             Self::Antigravity => "Antigravity IDE",
             Self::Cursor => "Cursor",
             Self::Zed => "Zed",
+            Self::Neovim => "Neovim",
+            Self::Helix => "Helix",
+            Self::Emacs => "Emacs",
+            Self::Jetbrains => "JetBrains IDE",
+            Self::Sublime => "Sublime Text",
+            Self::Windsurf => "Windsurf",
         }
     }
 
-    /// The command name looked up on the GUI-launch `PATH`.
+    /// The primary command name looked up on the GUI-launch `PATH`.
     fn program(self) -> &'static str {
+        self.programs()[0]
+    }
+
+    /// Candidate CLI command names on `PATH` in preference order.
+    fn programs(self) -> &'static [&'static str] {
         match self {
-            Self::VsCode => "code",
-            Self::Antigravity => "antigravity-ide",
-            Self::Cursor => "cursor",
-            Self::Zed => "zed",
+            Self::VsCode => &["code"],
+            Self::Antigravity => &["antigravity-ide"],
+            Self::Cursor => &["cursor"],
+            Self::Zed => &["zed"],
+            Self::Neovim => &["nvim"],
+            Self::Helix => &["hx"],
+            Self::Emacs => &["emacsclient", "emacs"],
+            Self::Jetbrains => &[
+                "idea",
+                "rustrover",
+                "webstorm",
+                "pycharm",
+                "goland",
+                "clion",
+                "rubymine",
+                "phpstorm",
+            ],
+            Self::Sublime => &["subl"],
+            Self::Windsurf => &["windsurf"],
         }
     }
 
     /// Where the app bundle keeps its command-line launcher on macOS, as the
     /// directory and the file in it. Checked before `PATH`: the shell command
     /// is an optional install step, the bundle is where the app already is.
-    fn bundle_cli(self) -> (&'static str, &'static str) {
+    fn bundle_cli(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Self::VsCode => (
+            Self::VsCode => Some((
                 "/Applications/Visual Studio Code.app/Contents/Resources/app/bin",
                 "code",
-            ),
-            Self::Antigravity => (
+            )),
+            Self::Antigravity => Some((
                 "/Applications/Antigravity IDE.app/Contents/Resources/app/bin",
                 "antigravity-ide",
-            ),
-            Self::Cursor => (
+            )),
+            Self::Cursor => Some((
                 "/Applications/Cursor.app/Contents/Resources/app/bin",
                 "cursor",
-            ),
-            Self::Zed => ("/Applications/Zed.app/Contents/MacOS", "cli"),
+            )),
+            Self::Zed => Some(("/Applications/Zed.app/Contents/MacOS", "cli")),
+            Self::Neovim => None,
+            Self::Helix => None,
+            Self::Emacs => Some(("/Applications/Emacs.app/Contents/MacOS/bin", "emacsclient")),
+            Self::Jetbrains => Some(("/Applications/IntelliJ IDEA.app/Contents/MacOS", "idea")),
+            Self::Sublime => Some((
+                "/Applications/Sublime Text.app/Contents/SharedSupport/bin",
+                "subl",
+            )),
+            Self::Windsurf => Some((
+                "/Applications/Windsurf.app/Contents/Resources/app/bin",
+                "windsurf",
+            )),
         }
     }
 
     /// The arguments that open `target` (an absolute path), at `line` and
-    /// `column` when given. VS Code, Antigravity IDE and Cursor take
-    /// `-g path:line[:col]`; Zed
-    /// takes the bare `path:line[:col]`. No line is a plain path.
+    /// `column` when given.
     fn args(self, target: &str, line: Option<u32>, column: Option<u32>) -> Vec<String> {
         let Some(line) = line else {
             return vec![target.to_string()];
@@ -128,16 +185,37 @@ impl Editor {
             None => format!("{target}:{line}"),
         };
         match self {
-            Self::VsCode | Self::Antigravity | Self::Cursor => vec!["-g".to_string(), spec],
-            Self::Zed => vec![spec],
+            Self::VsCode | Self::Antigravity | Self::Cursor | Self::Windsurf => {
+                vec!["-g".to_string(), spec]
+            }
+            Self::Zed | Self::Helix | Self::Sublime => vec![spec],
+            Self::Neovim => match column {
+                Some(column) => vec![format!("+call cursor({line},{column})"), target.to_string()],
+                None => vec![format!("+{line}"), target.to_string()],
+            },
+            Self::Emacs => {
+                let pos = match column {
+                    Some(column) => format!("+{line}:{column}"),
+                    None => format!("+{line}"),
+                };
+                vec![pos, target.to_string()]
+            }
+            Self::Jetbrains => {
+                let mut out = vec!["--line".to_string(), line.to_string()];
+                if let Some(column) = column {
+                    out.push("--column".to_string());
+                    out.push(column.to_string());
+                }
+                out.push(target.to_string());
+                out
+            }
         }
     }
 
     /// Whether this editor would read a trailing `:<digits>` of a plain path
-    /// as a position. Zed's bare path form does; `-g` is the only form VS Code,
-    /// Antigravity IDE and Cursor read it from.
+    /// as a position.
     fn reads_position_from_bare_path(self) -> bool {
-        matches!(self, Self::Zed)
+        matches!(self, Self::Zed | Self::Helix | Self::Sublime)
     }
 }
 
@@ -161,27 +239,290 @@ fn locate(
     find_on_path: &dyn Fn(&str) -> Option<String>,
 ) -> Option<PathBuf> {
     if macos {
-        let (dir, file) = editor.bundle_cli();
-        if let Some(found) = find_in_dir(file, Path::new(dir)) {
-            return Some(found);
+        if let Some((dir, file)) = editor.bundle_cli() {
+            if let Some(found) = find_in_dir(file, Path::new(dir)) {
+                return Some(found);
+            }
         }
     }
-    find_on_path(editor.program()).map(PathBuf::from)
+    editor
+        .programs()
+        .iter()
+        .find_map(|prog| find_on_path(prog).map(PathBuf::from))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedTemplate {
+    program: String,
+    args: Vec<String>,
+}
+
+fn split_template_words(template: &str) -> Result<Vec<String>, CommandError> {
+    let trimmed = template.trim();
+    if trimmed.is_empty() {
+        return Err("Custom editor template cannot be empty".into());
+    }
+    if trimmed.contains(['\0', '\r', '\n']) {
+        return Err("Custom editor template cannot contain control characters".into());
+    }
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    let Some(next) = chars.next() else {
+                        return Err("Custom editor template has a trailing backslash".into());
+                    };
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(next);
+                    } else {
+                        cur.push('\\');
+                        cur.push(next);
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                ' ' | '\t' => {
+                    if in_token {
+                        words.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                '\'' | '"' => {
+                    in_token = true;
+                    quote = Some(ch);
+                }
+                '\\' => {
+                    let Some(next) = chars.next() else {
+                        return Err("Custom editor template has a trailing backslash".into());
+                    };
+                    in_token = true;
+                    cur.push(next);
+                }
+                other => {
+                    in_token = true;
+                    cur.push(other);
+                }
+            },
+            Some(_) => {}
+        }
+    }
+    if quote.is_some() {
+        return Err("Custom editor template has an unclosed quote".into());
+    }
+    if in_token {
+        words.push(cur);
+    }
+    if words.is_empty() || words[0].is_empty() {
+        return Err("Custom editor template must name a program".into());
+    }
+    if words[0].contains("{file}")
+        || words[0].contains("{line}")
+        || words[0].contains("{col}")
+        || words[0].contains("{repo}")
+    {
+        return Err("Custom editor template program cannot be a placeholder".into());
+    }
+    Ok(words)
+}
+
+fn parse_custom_template(template: &str) -> Result<ParsedTemplate, CommandError> {
+    let mut words = split_template_words(template)?;
+    let program = words.remove(0);
+    if !words.iter().any(|w| w.contains("{file}")) {
+        words.push("{file}".to_string());
+    }
+    Ok(ParsedTemplate {
+        program,
+        args: words,
+    })
+}
+
+fn expand_custom_args(
+    args: &[String],
+    file: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    repo: Option<&str>,
+) -> Vec<String> {
+    let repo_val = repo.unwrap_or_else(|| {
+        Path::new(file)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+    });
+    let mut out = Vec::new();
+    for raw in args {
+        let has_line = raw.contains("{line}");
+        let has_col = raw.contains("{col}");
+        if has_line && line.is_none() && !raw.contains("{file}") {
+            // Drop preceding standalone option flag (e.g. `--line {line}`).
+            if out
+                .last()
+                .is_some_and(|prev: &String| prev.starts_with('-') && !prev.contains('='))
+            {
+                out.pop();
+            }
+            continue;
+        }
+        if has_col && column.is_none() && !raw.contains("{file}") && !has_line {
+            if out
+                .last()
+                .is_some_and(|prev: &String| prev.starts_with('-') && !prev.contains('='))
+            {
+                out.pop();
+            }
+            continue;
+        }
+        let mut s = raw.clone();
+        if let Some(col) = column {
+            s = s.replace("{col}", &col.to_string());
+        } else if has_col {
+            s = s.replace(":{col}", "").replace("{col}", "");
+        }
+        if let Some(ln) = line {
+            s = s.replace("{line}", &ln.to_string());
+        } else if has_line {
+            s = s.replace(":{line}", "").replace("{line}", "");
+        }
+        s = s.replace("{file}", file).replace("{repo}", repo_val);
+        out.push(s);
+    }
+    out
+}
+
+/// Parses `$VISUAL` / `$EDITOR` style strings into an [`EditorChoice`].
+pub fn from_env_editor_value(value: &str) -> Option<EditorChoice> {
+    let words = split_template_words(value).ok()?;
+    if words.len() == 1 && !words[0].contains('/') && !words[0].contains('\\') {
+        let base = words[0].to_ascii_lowercase();
+        return Some(match base.as_str() {
+            "code" => EditorChoice::Vscode,
+            "antigravity-ide" => EditorChoice::Antigravity,
+            "cursor" => EditorChoice::Cursor,
+            "zed" => EditorChoice::Zed,
+            "nvim" | "neovim" => EditorChoice::Neovim,
+            "hx" | "helix" => EditorChoice::Helix,
+            "emacs" | "emacsclient" => EditorChoice::Emacs,
+            "idea" | "rustrover" | "webstorm" | "pycharm" | "goland" | "clion" => {
+                EditorChoice::Jetbrains
+            }
+            "subl" => EditorChoice::Sublime,
+            "windsurf" => EditorChoice::Windsurf,
+            _ => EditorChoice::Custom(value.trim().to_string()),
+        });
+    }
+    Some(EditorChoice::Custom(value.trim().to_string()))
+}
+
+/// Reads `$VISUAL` then `$EDITOR` to resolve a user-preferred editor choice.
+pub fn from_env_editor() -> Option<EditorChoice> {
+    std::env::var("VISUAL")
+        .ok()
+        .or_else(|| std::env::var("EDITOR").ok())
+        .and_then(|v| from_env_editor_value(&v))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedEditor {
+    Builtin(Editor),
+    Custom { program: String, args: Vec<String> },
+}
+
+impl ResolvedEditor {
+    fn label(&self) -> &str {
+        match self {
+            Self::Builtin(e) => e.label(),
+            Self::Custom { program, .. } => program.as_str(),
+        }
+    }
+
+    fn reads_position_from_bare_path(&self) -> bool {
+        match self {
+            Self::Builtin(e) => e.reads_position_from_bare_path(),
+            Self::Custom { args, .. } => args.iter().any(|a| a.contains("{file}:{line}")),
+        }
+    }
+
+    fn args(
+        &self,
+        target: &str,
+        line: Option<u32>,
+        column: Option<u32>,
+        repo: Option<&str>,
+    ) -> Vec<String> {
+        match self {
+            Self::Builtin(e) => e.args(target, line, column),
+            Self::Custom { args, .. } => expand_custom_args(args, target, line, column, repo),
+        }
+    }
+}
+
+fn locate_custom(
+    program: &str,
+    find_in_dir: &dyn Fn(&str, &Path) -> Option<PathBuf>,
+    find_on_path: &dyn Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    let p = Path::new(program);
+    if program.contains('/') || program.contains('\\') {
+        if let (Some(parent), Some(file)) = (p.parent(), p.file_name()) {
+            if let Some(found) = find_in_dir(&file.to_string_lossy(), parent) {
+                return Some(found);
+            }
+        }
+        return p.is_file().then(|| p.to_path_buf());
+    }
+    find_on_path(program).map(PathBuf::from)
 }
 
 /// The editor to run and where its launcher is.
 fn resolve_editor(
-    choice: EditorChoice,
+    choice: &EditorChoice,
     macos: bool,
     find_in_dir: &dyn Fn(&str, &Path) -> Option<PathBuf>,
     find_on_path: &dyn Fn(&str) -> Option<String>,
-) -> Result<(Editor, PathBuf), CommandError> {
+) -> Result<(ResolvedEditor, PathBuf), CommandError> {
+    if let EditorChoice::Custom(template) = choice {
+        let parsed = parse_custom_template(template)?;
+        let launcher =
+            locate_custom(&parsed.program, find_in_dir, find_on_path).ok_or_else(|| {
+                not_found(
+                    choice.clone(),
+                    format!(
+                        "Custom editor `{}` is not installed: no `{}` command was found.",
+                        parsed.program, parsed.program
+                    ),
+                )
+            })?;
+        return Ok((
+            ResolvedEditor::Custom {
+                program: parsed.program,
+                args: parsed.args,
+            },
+            launcher,
+        ));
+    }
     if let Some(editor) = Editor::from_choice(choice) {
         return locate(editor, macos, find_in_dir, find_on_path)
-            .map(|launcher| (editor, launcher))
+            .map(|launcher| (ResolvedEditor::Builtin(editor), launcher))
             .ok_or_else(|| {
                 not_found(
-                    choice,
+                    choice.clone(),
                     format!(
                         "{} is not installed: no `{}` command was found. Install it, or choose \
                          another editor in Settings.",
@@ -194,11 +535,12 @@ fn resolve_editor(
     AUTO_ORDER
         .iter()
         .find_map(|&editor| {
-            locate(editor, macos, find_in_dir, find_on_path).map(|launcher| (editor, launcher))
+            locate(editor, macos, find_in_dir, find_on_path)
+                .map(|launcher| (ResolvedEditor::Builtin(editor), launcher))
         })
         .ok_or_else(|| {
             not_found(
-                choice,
+                choice.clone(),
                 "No supported editor was found: looked for VS Code (`code`), Antigravity IDE \
                  (`antigravity-ide`), Cursor (`cursor`) and Zed (`zed`). Install one, or open the file another way."
                     .to_string(),
@@ -208,7 +550,7 @@ fn resolve_editor(
 
 /// Refuses a position the editor would read as something else.
 fn check_position(
-    editor: Editor,
+    editor: &ResolvedEditor,
     target: &Path,
     line: Option<u32>,
     column: Option<u32>,
@@ -270,6 +612,7 @@ enum Launch {
 type RunLauncher<'a> = dyn Fn(&Path, &[String]) -> Result<Launch, CommandError> + 'a;
 
 /// The whole operation with every outside effect injected.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn open_with(
     target: &Path,
@@ -282,11 +625,38 @@ fn open_with(
     find_on_path: &dyn Fn(&str) -> Option<String>,
     run: &RunLauncher<'_>,
 ) -> Result<(), CommandError> {
-    let (editor, launcher) = resolve_editor(choice, macos, find_in_dir, find_on_path)?;
-    check_position(editor, target, line, column)?;
+    open_with_repo(
+        target,
+        relative,
+        None,
+        choice,
+        line,
+        column,
+        macos,
+        find_in_dir,
+        find_on_path,
+        run,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_repo(
+    target: &Path,
+    relative: &str,
+    repo_root: Option<&str>,
+    choice: EditorChoice,
+    line: Option<u32>,
+    column: Option<u32>,
+    macos: bool,
+    find_in_dir: &dyn Fn(&str, &Path) -> Option<PathBuf>,
+    find_on_path: &dyn Fn(&str) -> Option<String>,
+    run: &RunLauncher<'_>,
+) -> Result<(), CommandError> {
+    let (editor, launcher) = resolve_editor(&choice, macos, find_in_dir, find_on_path)?;
+    check_position(&editor, target, line, column)?;
     // The absolute path the gate built, so no argument can begin with `-`.
     let path = process::plain_path_text(&target.to_string_lossy());
-    let args = editor.args(&path, line, column);
+    let args = editor.args(&path, line, column, repo_root);
     match run(&launcher, &args)? {
         Launch::Finished { success: true, .. } => Ok(()),
         Launch::Finished {
@@ -336,17 +706,19 @@ fn run_launcher(launcher: &Path, args: &[String]) -> Result<Launch, CommandError
     }
 }
 
-/// The production wiring of [`open_with`].
+/// The production wiring of [`open_with_repo`].
 fn open_in_editor(
+    repo: Option<&str>,
     target: &Path,
     relative: &str,
     choice: EditorChoice,
     line: Option<u32>,
     column: Option<u32>,
 ) -> Result<(), CommandError> {
-    open_with(
+    open_with_repo(
         target,
         relative,
+        repo,
         choice,
         line,
         column,
@@ -373,7 +745,14 @@ pub async fn cmd_open_in_editor(
     crate::commands::off_thread(move || {
         let target = super::shell::resolve_trusted(&repo, &relative)?;
         process::mark_user_action(&repo);
-        open_in_editor(&target, &relative, editor.unwrap_or_default(), line, column)
+        open_in_editor(
+            Some(&repo),
+            &target,
+            &relative,
+            editor.unwrap_or_default(),
+            line,
+            column,
+        )
     })
     .await
 }
@@ -1024,5 +1403,133 @@ mod tests {
             super::super::shell::resolve_trusted(&root, escape)
                 .expect_err(&format!("{escape:?} must be refused"));
         }
+    }
+
+    #[test]
+    fn new_builtin_editors_serialize_and_format_positions() {
+        for (wire, choice, expected_with_pos) in [
+            (
+                "neovim",
+                EditorChoice::Neovim,
+                vec!["+call cursor(12,3)", "/r/a.rs"],
+            ),
+            ("helix", EditorChoice::Helix, vec!["/r/a.rs:12:3"]),
+            ("emacs", EditorChoice::Emacs, vec!["+12:3", "/r/a.rs"]),
+            (
+                "jetbrains",
+                EditorChoice::Jetbrains,
+                vec!["--line", "12", "--column", "3", "/r/a.rs"],
+            ),
+            ("sublime", EditorChoice::Sublime, vec!["/r/a.rs:12:3"]),
+            (
+                "windsurf",
+                EditorChoice::Windsurf,
+                vec!["-g", "/r/a.rs:12:3"],
+            ),
+        ] {
+            let parsed: EditorChoice = serde_json::from_str(&format!("\"{wire}\"")).expect(wire);
+            assert_eq!(parsed, choice);
+            assert_eq!(
+                serde_json::to_string(&choice).unwrap(),
+                format!("\"{wire}\"")
+            );
+            let editor = Editor::from_choice(&choice).expect("builtin");
+            let expected: Vec<String> = expected_with_pos.into_iter().map(str::to_string).collect();
+            assert_eq!(editor.args("/r/a.rs", Some(12), Some(3)), expected);
+            assert_eq!(editor.args("/r/a.rs", None, None), vec!["/r/a.rs"]);
+        }
+    }
+
+    #[test]
+    fn custom_editor_templates_serialize_and_expand_placeholders_safely() {
+        let choice =
+            EditorChoice::Custom("my-ed --repo {repo} --line {line} --col {col} {file}".into());
+        let wire = serde_json::to_string(&choice).unwrap();
+        let back: EditorChoice = serde_json::from_str(&wire).unwrap();
+        assert_eq!(back, choice);
+
+        let (_dir, target) = file_in_temp("a.rs");
+        let (calls, run) = recording();
+        open_with_repo(
+            &target,
+            "src/a.rs",
+            Some("/repo"),
+            choice.clone(),
+            Some(42),
+            Some(7),
+            false,
+            &|_, _| None,
+            &|name| (name == "my-ed").then(|| "/usr/local/bin/my-ed".to_string()),
+            &run,
+        )
+        .expect("custom template runs");
+        let recorded = calls.borrow();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, PathBuf::from("/usr/local/bin/my-ed"));
+        assert_eq!(
+            recorded[0].1,
+            vec![
+                "--repo",
+                "/repo",
+                "--line",
+                "42",
+                "--col",
+                "7",
+                &target.to_string_lossy()
+            ]
+        );
+
+        // When line and column are None, optional flags drop cleanly.
+        let (calls2, run2) = recording();
+        open_with_repo(
+            &target,
+            "src/a.rs",
+            Some("/repo"),
+            choice,
+            None,
+            None,
+            false,
+            &|_, _| None,
+            &|name| (name == "my-ed").then(|| "/usr/local/bin/my-ed".to_string()),
+            &run2,
+        )
+        .expect("custom template without line runs");
+        assert_eq!(
+            calls2.borrow()[0].1,
+            vec!["--repo", "/repo", &target.to_string_lossy()]
+        );
+
+        // Bare `{file}:{line}:{col}` template drops `:{line}:{col}` when None, and `:{col}` when col is None.
+        let compact = EditorChoice::Custom("hx {file}:{line}:{col}".into());
+        let (calls3, run3) = recording();
+        open_with_repo(
+            &target,
+            "src/a.rs",
+            Some("/repo"),
+            compact.clone(),
+            Some(9),
+            None,
+            false,
+            &|_, _| None,
+            &|name| (name == "hx").then(|| "/usr/bin/hx".to_string()),
+            &run3,
+        )
+        .unwrap();
+        assert_eq!(
+            calls3.borrow()[0].1,
+            vec![format!("{}:9", target.to_string_lossy())]
+        );
+
+        // Invalid custom templates are rejected.
+        for bad in ["", "   ", "ed 'unclosed", "{file} arg", "ed\narg"] {
+            assert!(parse_custom_template(bad).is_err(), "{bad:?} must fail");
+        }
+
+        // $EDITOR mapping works cleanly.
+        assert_eq!(from_env_editor_value("nvim"), Some(EditorChoice::Neovim));
+        assert_eq!(
+            from_env_editor_value("wezterm cli -- {file}:{line}"),
+            Some(EditorChoice::Custom("wezterm cli -- {file}:{line}".into()))
+        );
     }
 }

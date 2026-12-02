@@ -3,9 +3,11 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  classifyExplorerPathInput,
   filterPathsByFileQuery,
   globToRegExp,
   matchesFileQuery,
+  normalizeFilterRelativePath,
   parseFileQuery,
 } from "./fileQuery";
 import { wallClockBudget } from "../testing/wallClock";
@@ -190,5 +192,238 @@ describe("globToRegExp", () => {
       regex.test("a".repeat(40) + "!");
       expect(performance.now() - started, glob).toBeLessThan(wallClockBudget(100));
     }
+  });
+});
+
+describe("normalizeFilterRelativePath", () => {
+  it("normalizes slashes, leading ./, quotes, duplicate separators, and :line:col", () => {
+    expect(normalizeFilterRelativePath("./src/lib/files/fileQuery.ts")).toBe(
+      "src/lib/files/fileQuery.ts",
+    );
+    expect(normalizeFilterRelativePath(".\\src\\lib\\files\\fileQuery.ts")).toBe(
+      "src/lib/files/fileQuery.ts",
+    );
+    expect(normalizeFilterRelativePath("src\\lib//./main.ts:42:10")).toBe("src/lib/main.ts");
+    expect(normalizeFilterRelativePath('"./src/lib/main.ts"')).toBe("src/lib/main.ts");
+    expect(normalizeFilterRelativePath("'src/lib/main.ts':9")).toBe("src/lib/main.ts");
+    expect(normalizeFilterRelativePath("./")).toBe("");
+  });
+});
+
+describe("classifyExplorerPathInput & path vs regex/fuzzy disambiguation", () => {
+  const ROOT = "/Users/someone/Code/devtools/GitPulse";
+
+  it("keeps single-segment /body/flags as regex and ~query as fuzzy", () => {
+    for (const regexInput of ["/test/i", "/^src\\/lib\\/.+\\.ts$/i", "/foo/ms", "/[a/b]/i"]) {
+      expect(classifyExplorerPathInput(regexInput, ROOT), regexInput).toBeNull();
+      const parsed = parseFileQuery(regexInput, ROOT);
+      expect(parsed.kind, regexInput).toBe("regex");
+      expect(parsed.error, regexInput).toBeNull();
+    }
+
+    for (const fuzzyInput of ["~", "~sml", "~query", "~main"]) {
+      expect(classifyExplorerPathInput(fuzzyInput, ROOT), fuzzyInput).toBeNull();
+      expect(parseFileQuery(fuzzyInput, ROOT).kind, fuzzyInput).toBe("fuzzy");
+    }
+
+    expect(classifyExplorerPathInput("*.ts", ROOT)).toBeNull();
+    expect(classifyExplorerPathInput("src/**/*.md", ROOT)).toBeNull();
+    expect(classifyExplorerPathInput("is:staged ext:ts main", ROOT)).toBeNull();
+    expect(classifyExplorerPathInput("main", ROOT)).toBeNull();
+    expect(classifyExplorerPathInput("/App", ROOT)).toBeNull();
+  });
+
+  it("classifies external POSIX paths (including /etc/hosts and /tmp/notes.md) as filesystem paths, not regex", () => {
+    const shorts = "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md";
+    expect(classifyExplorerPathInput(shorts, ROOT)).toEqual({
+      kind: "external",
+      rawPath: shorts,
+      relativePath: null,
+      displayFolder: "/Users/someone/Code/content/shorts/111-how-i-build",
+      displayName: "SHORTS.md",
+      line: null,
+      column: null,
+    });
+    const parsedShorts = parseFileQuery(shorts, ROOT);
+    expect(parsedShorts.kind).toBe("substring");
+    expect(parsedShorts.error).toBeNull();
+
+    expect(classifyExplorerPathInput("/Users/someone/Code/", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "/Users/someone/Code",
+      relativePath: null,
+      displayFolder: "/Users/someone",
+      displayName: "Code",
+      line: null,
+      column: null,
+    });
+
+    expect(classifyExplorerPathInput("/etc/hosts", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "/etc/hosts",
+      relativePath: null,
+      displayFolder: "/etc",
+      displayName: "hosts",
+      line: null,
+      column: null,
+    });
+    expect(parseFileQuery("/etc/hosts", ROOT).kind).toBe("substring");
+
+    expect(classifyExplorerPathInput("/tmp/notes.md:12:4", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "/tmp/notes.md",
+      relativePath: null,
+      displayFolder: "/tmp",
+      displayName: "notes.md",
+      line: 12,
+      column: 4,
+    });
+  });
+
+  it("classifies home paths (~/ and ~\\) as external paths rather than fuzzy queries", () => {
+    expect(classifyExplorerPathInput("~/Code/content/shorts/SHORTS.md", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "~/Code/content/shorts/SHORTS.md",
+      relativePath: null,
+      displayFolder: "~/Code/content/shorts",
+      displayName: "SHORTS.md",
+      line: null,
+      column: null,
+    });
+    expect(parseFileQuery("~/Code/content/shorts/SHORTS.md", ROOT).kind).toBe("substring");
+
+    expect(classifyExplorerPathInput("~\\Code\\notes.md", ROOT)?.rawPath).toBe("~/Code/notes.md");
+    expect(classifyExplorerPathInput("~/", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "~",
+      relativePath: null,
+      displayFolder: "~",
+      displayName: "~",
+      line: null,
+      column: null,
+    });
+    expect(classifyExplorerPathInput("~\\", ROOT)?.rawPath).toBe("~");
+  });
+
+  it("handles outer quotes, spaces in paths, file:// URIs, Windows drives, and UNC paths", () => {
+    expect(
+      classifyExplorerPathInput('"/Users/someone/Code/My Shorts/SHORTS.md":42:8', ROOT),
+    ).toEqual({
+      kind: "external",
+      rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
+      relativePath: null,
+      displayFolder: "/Users/someone/Code/My Shorts",
+      displayName: "SHORTS.md",
+      line: 42,
+      column: 8,
+    });
+
+    expect(
+      classifyExplorerPathInput(
+        "file:///Users/someone/Code/My%20Shorts/SHORTS.md:15",
+        ROOT,
+      ),
+    ).toEqual({
+      kind: "external",
+      rawPath: "/Users/someone/Code/My Shorts/SHORTS.md",
+      relativePath: null,
+      displayFolder: "/Users/someone/Code/My Shorts",
+      displayName: "SHORTS.md",
+      line: 15,
+      column: null,
+    });
+
+    expect(classifyExplorerPathInput("file:///C:/Users/me/doc.md", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "C:/Users/me/doc.md",
+      relativePath: null,
+      displayFolder: "C:/Users/me",
+      displayName: "doc.md",
+      line: null,
+      column: null,
+    });
+
+    expect(classifyExplorerPathInput("C:\\Users\\me\\doc.md:7", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "C:/Users/me/doc.md",
+      relativePath: null,
+      displayFolder: "C:/Users/me",
+      displayName: "doc.md",
+      line: 7,
+      column: null,
+    });
+
+    expect(classifyExplorerPathInput("\\\\server\\share\\dir\\file.ts", ROOT)).toEqual({
+      kind: "external",
+      rawPath: "//server/share/dir/file.ts",
+      relativePath: null,
+      displayFolder: "//server/share/dir",
+      displayName: "file.ts",
+      line: null,
+      column: null,
+    });
+  });
+
+  it("detects in-root absolute and relative paths without prefix-collision bugs", () => {
+    const absInRepo = `${ROOT}/src/lib/main.ts:24:3`;
+    expect(classifyExplorerPathInput(absInRepo, `${ROOT}/`)).toEqual({
+      kind: "in-root",
+      rawPath: `${ROOT}/src/lib/main.ts`,
+      relativePath: "src/lib/main.ts",
+      displayFolder: "src/lib",
+      displayName: "main.ts",
+      line: 24,
+      column: 3,
+    });
+
+    const filtered = filterPathsByFileQuery(paths, parseFileQuery(absInRepo, ROOT));
+    expect(filtered.paths).toEqual(["src/lib/main.ts"]);
+
+    // Exact current root matches all files.
+    expect(classifyExplorerPathInput(ROOT, ROOT)?.relativePath).toBe("");
+    expect(parseFileQuery(ROOT, ROOT).kind).toBe("all");
+
+    // Sibling prefix must NOT be mistaken for in-root.
+    expect(classifyExplorerPathInput(`${ROOT}-extra/src/lib/main.ts`, ROOT)?.kind).toBe("external");
+
+    // `..` escape must resolve externally via backend.
+    expect(classifyExplorerPathInput(`${ROOT}/../other/README.md`, ROOT)?.kind).toBe("external");
+    expect(classifyExplorerPathInput("../other/README.md", ROOT)?.kind).toBe("external");
+
+    // Relative `./` and Windows `\` paths filter cleanly inside the repo.
+    expect(filterPathsByFileQuery(paths, parseFileQuery("./src/lib/main.ts", ROOT)).paths).toEqual([
+      "src/lib/main.ts",
+    ]);
+    expect(
+      filterPathsByFileQuery(paths, parseFileQuery(".\\src\\lib\\main.ts", ROOT)).paths,
+    ).toEqual(["src/lib/main.ts"]);
+    expect(filterPathsByFileQuery(paths, parseFileQuery("is:staged ./src/lib/main.ts", ROOT)).paths).toEqual([
+      "src/lib/main.ts",
+    ]);
+
+    // Windows root prefix matches case-insensitively on drive letter.
+    expect(classifyExplorerPathInput("c:\\work\\repo\\src\\a.ts", "C:\\work\\repo")).toMatchObject({
+      kind: "in-root",
+      relativePath: "src/a.ts",
+    });
+  });
+
+  it("allows long filesystem paths (>200 chars) and regex metacharacters in paths without erroring", () => {
+    const deepExternal = `/Users/someone/${"nested-directory-segment/".repeat(12)}Meeting (1)/[draft] SHORTS.md`;
+    expect(deepExternal.length).toBeGreaterThan(200);
+    expect(classifyExplorerPathInput(deepExternal, ROOT)?.kind).toBe("external");
+    const parsed = parseFileQuery(deepExternal, ROOT);
+    expect(parsed.error).toBeNull();
+    expect(parsed.kind).toBe("substring");
+
+    const deepInRoot = `${ROOT}/${"deep/".repeat(50)}file.ts`;
+    expect(deepInRoot.length).toBeGreaterThan(200);
+    const inRootParsed = parseFileQuery(deepInRoot, ROOT);
+    expect(inRootParsed.error).toBeNull();
+    expect(inRootParsed.needle).toBe(`${"deep/".repeat(50)}file.ts`);
+
+    const absurd = `/Users/someone/${"a/".repeat(2100)}file.ts`;
+    expect(classifyExplorerPathInput(absurd, ROOT)).toBeNull();
+    expect(parseFileQuery(absurd, ROOT).error).toMatch(/longer than 4096/);
   });
 });

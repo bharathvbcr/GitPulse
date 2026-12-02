@@ -22,6 +22,7 @@
   import { isModalOccupied } from "../keyboard/modalOccupied";
   import type { HostOS } from "../platform";
   import { hostPlatform } from "../stores/platformStore";
+  import { PALETTE_MODES } from "../palette/modes";
   import { shortcutKeyLabels, shortcutTextLabel } from "../ui/platformCopy";
 
   let {
@@ -92,6 +93,8 @@
         { keys: ["⌘", "T"], description: "Open Repository… (new tab)" },
         { keys: ["⌘", "⇧", "O"], description: "Clone repository…" },
         { keys: ["⌘", "⇧", "W"], description: "Close active repository tab" },
+        { keys: ["⌘", "⇧", "Y"], description: "Reopen closed repository tab" },
+        { keys: ["⌘", ","], description: "Open Settings" },
         { keys: ["Ctrl", "Tab"], description: "Cycle to next repository tab" },
         { keys: ["Ctrl", "⇧", "Tab"], description: "Cycle to previous repository tab" },
         { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" },
@@ -121,6 +124,7 @@
         { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
         { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
         { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
+        { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },
         { keys: ["⌘", "+"], description: "Zoom in — scales the whole interface" },
         { keys: ["⌘", "-"], description: "Zoom out — scales the whole interface" },
         { keys: ["⌘", "0"], description: "Reset the interface scale to 100%" },
@@ -131,6 +135,9 @@
       icon: GitBranch,
       shortcuts: [
         { keys: ["⌘", "R"], description: "Refresh repository status" },
+        { keys: ["⌘", "⇧", "K"], description: "Fetch remotes" },
+        { keys: ["⌘", "⇧", "P"], description: "Pull from remote" },
+        { keys: ["⌘", "⇧", "U"], description: "Push to remote" },
         { keys: ["⌘", "Enter"], description: "Quick commit in composer" },
         { keys: ["Esc"], description: "Close modal / dismiss overlay" },
         { keys: ["↑", "↓"], description: "Navigate commits or branches in list" },
@@ -150,14 +157,47 @@
       ],
     },
     {
-      title: "Palette Modes",
+      title: "Tasks Board",
+      icon: LayoutGrid,
+      shortcuts: [
+        { keys: ["X"], description: "Select or deselect the focused card" },
+        { keys: ["Space"], description: "Toggle card selection when cards are selected (or with ⌘)" },
+        { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards" },
+        { keys: ["⌘", "A"], description: "Select all visible cards" },
+        { keys: ["← / →"], description: "Move focused card to previous / next status column" },
+        { keys: ["Alt", "↑ / ↓"], description: "Nudge focused card priority higher or lower" },
+        { keys: ["E"], description: "Quick-enhance focused card" },
+        { keys: ["O"], description: "Open single selected task" },
+        { keys: ["/"], description: "Focus task search filter" },
+        { keys: ["N"], description: "Create a new task" },
+        { keys: ["A"], description: "Focus quick-add field" },
+        { keys: ["⌘", "⇧", "C"], description: "Copy selected cards for agent" },
+        { keys: ["⌘", "Z"], description: "Undo last card deletion" },
+        { keys: ["Del / Backspace"], description: "Delete selected card(s)" },
+      ],
+    },
+    {
+      title: "Fleet",
       icon: Layers,
       shortcuts: [
-        { keys: [">"], description: "Commands mode (default)" },
-        { keys: ["#"], description: "Jump to commit by SHA or message" },
-        { keys: ["@"], description: "Jump to branch and checkout" },
-        { keys: ["?"], description: "Help and shortcuts preview" },
+        { keys: ["/"], description: "Focus Fleet filter input" },
+        { keys: ["Esc"], description: "Clear Fleet filter or active inspector" },
+        { keys: ["S"], description: "Open Fleet Summary inspector" },
+        { keys: ["P"], description: "Open Fleet Problems inspector" },
+        { keys: ["R"], description: "Rescan all Fleet repositories" },
+        { keys: ["1–9"], description: "Jump to Fleet repository row 1–9" },
+        { keys: ["↑ / ↓"], description: "Navigate Fleet repository rows (Home / End for first / last)" },
+        { keys: ["Enter / Space"], description: "Open selected Fleet repository tab" },
+        { keys: ["Del / Backspace"], description: "Remove selected repository from Fleet" },
       ],
+    },
+    {
+      title: "Palette Modes",
+      icon: Layers,
+      shortcuts: PALETTE_MODES.map((mode) => ({
+        keys: [mode.prefix],
+        description: `${mode.label} — ${mode.hint}`,
+      })),
     },
     ];
   }

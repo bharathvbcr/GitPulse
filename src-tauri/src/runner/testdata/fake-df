@@ -1,0 +1,4 @@
+#!/bin/sh
+# Test double for `df -Pk`: a runner with 50 GiB free, whatever the CI disk has.
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf 'fake 100000000 1000 52428800 1%% /\n'

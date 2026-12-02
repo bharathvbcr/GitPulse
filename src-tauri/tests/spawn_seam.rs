@@ -154,6 +154,11 @@ const ALLOWED: &[(&str, &str)] = &[
          helpers cannot express, then hands it to `process::run_bounded_capped` \
          with the scan and version deadlines and a stdout cap",
     ),
+    (
+        "src/runner/ssh.rs",
+        "the canonical SSH seam: scrubs GITPULSE_* env vars and hands every \
+         Command to process::run_bounded_capped with strict timeouts and output caps",
+    ),
 ];
 
 #[test]

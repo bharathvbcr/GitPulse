@@ -671,8 +671,7 @@ fn readonly_opens_refuse_newer_writer_generation_with_writer_too_old() {
     assert_eq!(status.error_code, "writer_too_old", "{status:?}");
     assert!(status.error.contains("Update Waylode"), "{status:?}");
 
-    let tail_err = tail_readonly(&repo, 0, 10)
-        .expect_err("tail_readonly must refuse newer ledger");
+    let tail_err = tail_readonly(&repo, 0, 10).expect_err("tail_readonly must refuse newer ledger");
     assert_eq!(tail_err.code, "writer_too_old", "{tail_err:?}");
 }
 

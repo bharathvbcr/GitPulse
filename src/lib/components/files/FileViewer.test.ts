@@ -54,7 +54,7 @@ describe("FileViewer", () => {
   });
 
   it("reads per-path drafts from the open-file store and keeps a repository's tabs while it owes one", () => {
-    expect(source).toContain("documentIn($openDocuments, $currentRepoPath, activeTabPath)");
+    expect(source).toContain("documentIn($openDocuments, activeRoot, activeTabPath)");
     expect(source).toContain("let activeDraft = $derived(activeDoc?.draft ?? undefined)");
     expect(source).toContain("canEvict: (_cached, repo) => draftPaths(repo).length === 0");
     expect(source).toContain("draftContent={activeDraft?.content ?? null}");
@@ -383,6 +383,11 @@ describe("FileViewer", () => {
     expect(source).toContain("explorerRequested: effectiveExplorerOpen");
   });
 
+  it("also yields to a dock rail showing this checkout, and only this checkout (sidebar > dock > page)", () => {
+    expect(source).toContain("$dockExplorerRepos.some((checkout) =>");
+    expect(source).toContain("const outerExplorerDocked = $derived($sidebarExplorerDocked || dockShowsThisTree);");
+  });
+
   it("exits Blame lens once per HTML preview or split open request nonce without locking Blame out", () => {
     expect(source).toContain("htmlViewModeRequest");
     expect(source).toContain("matchHtmlViewMode(req, repo, path)");
@@ -394,5 +399,21 @@ describe("FileViewer", () => {
     expect(source).toContain("svgViewModeRequest");
     expect(source).toContain("matchSvgViewMode(req, repo, path)");
     expect(source).toContain("matched.nonce > lastHandledSvgModeNonce");
+  });
+
+  it("supports read-only plain-folder browsing via explorerBrowseFolder and syncs on repository switch", () => {
+    expect(source).toContain("explorerBrowseFolder");
+    expect(source).toContain("syncBrowseFolderWithRepo(repo)");
+    expect(source).toContain("repoPath={activeRoot}");
+    expect(source).toContain("readOnly={isBrowseFolder}");
+    expect(source).toContain('data-testid="file-viewer-readonly-badge"');
+    expect(source).toContain('throw new Error("Browsed folders are read-only")');
+    expect(source).toContain("onOpenRepo={openOtherRepo}");
+    expect(source).toContain("supportsBrowseFolder={true}");
+    expect(source).toContain('isBrowseFolder ? "clean" : classifyFileChange');
+    expect(source).toContain("if (browsingNow && prevRepo !== null)");
+    // Browsed folders must not persist into repository localStorage editor tabs.
+    const persist = source.slice(source.indexOf("function persistTabs"), source.indexOf("function previewFile"));
+    expect(persist).toContain("if (isExplorerBrowseFolder(repo)) return;");
   });
 });

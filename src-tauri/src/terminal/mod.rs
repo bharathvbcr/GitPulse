@@ -33,6 +33,7 @@ mod readiness;
 mod ring;
 pub mod scratch_media;
 mod screen_feed;
+pub mod session_identity;
 pub mod session_ledger;
 pub mod shell_integration;
 mod sink;
@@ -54,9 +55,9 @@ pub use session_ledger::{
     SessionEndState, SessionLedger, SessionLedgerOffer, SessionLedgerView, SessionReopenCheck,
     TerminalResume, SESSION_LEDGER_EVENT,
 };
-use sink::OutputSlot;
 #[cfg(feature = "gui")]
 pub use sink::OutputChannel;
+use sink::OutputSlot;
 pub use sink::{OutputSink, END_OF_OUTPUT};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -4508,6 +4509,7 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     cwd: &str,
     rows: u16,
     cols: u16,
+    launcher: session_identity::Launcher,
     program: String,
     args: Vec<String>,
     output: OutputSink,
@@ -4533,7 +4535,10 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
         events,
         Some(observer),
         None,
-        session_ledger::SpawnHints::default(),
+        session_ledger::SpawnHints {
+            launcher: Some(launcher),
+            ..Default::default()
+        },
         isolation,
     )
 }
@@ -4783,11 +4788,25 @@ pub(crate) fn spawn_at_with_isolation(
             .map_err(|refused| refused.message())?;
     }
     let session_id = next_session_id();
-    let launcher_label = program
-        .as_deref()
-        .and_then(launcher_kind)
-        .unwrap_or("shell");
-    let row_launcher = launcher_label.to_owned();
+    // The session's identity is minted here, once. Its launcher comes from the
+    // caller (the hints, or the orchestrated child's own record), never from
+    // the program's file name: an ssh tab for a remote agent is that agent, and
+    // a program called `claude` that the caller started as a shell is a shell.
+    let identity = mint_identity(
+        &state.orchestration,
+        &session_id,
+        &hints,
+        orchestrated.as_ref(),
+    )?;
+    let launcher_label = identity.launcher.as_str();
+    // The ledger's row reopens as a local agent, so a session that does not run
+    // on this Mac keeps the row it always had (a shell) until `v: 2` rows can
+    // say where it ran (spec 004 T-15).
+    let row_launcher = match identity.placement {
+        session_identity::Placement::Local => launcher_label,
+        session_identity::Placement::Ssh { .. } => session_identity::Launcher::Shell.as_str(),
+    }
+    .to_owned();
     // The ledger names the repository as the caller gave it, the same string
     // a reopen sends back; a task attempt has only its checkout.
     let (row_repo, row_start) = match &place {
@@ -4821,6 +4840,7 @@ pub(crate) fn spawn_at_with_isolation(
         new_shared_telemetry(),
         orchestrated,
     )?;
+    state.orchestration.bind_identity(&session_id, identity);
     state
         .orchestration
         .set_session_isolation_posture(&session_id, posture);
@@ -4896,6 +4916,65 @@ pub(crate) fn spawn_at_with_isolation(
         });
     recorded_events.session_recorded();
     Ok(spawned)
+}
+
+/// Mints the identity of a session that is about to spawn (spec 004 T-14).
+///
+/// An orchestrated child inherits its parent's placement exactly, can only
+/// narrow its isolation and egress, and cannot have a better gate than its
+/// parent: a parent whose identity is known decides, and one that is not (a
+/// session restored from the terminal host carries none until T-15) leaves the
+/// child to be minted from its own hints, as a session on this Mac.
+fn mint_identity(
+    orchestration: &orchestrate::OrchestrationRegistry,
+    session_id: &str,
+    hints: &session_ledger::SpawnHints,
+    orchestrated: Option<&orchestrate::ChildSpawnMeta>,
+) -> Result<session_identity::SessionIdentity, CommandError> {
+    use session_identity::{Launcher, Placement, SessionIdentity};
+    let minted_at = clock_ms();
+    match orchestrated {
+        Some(meta) => {
+            let launcher = Launcher::from_name(&meta.launcher).ok_or_else(|| {
+                CommandError::plain(format!("'{}' is not a launcher", meta.launcher))
+            })?;
+            Ok(match orchestration.identity_of(&meta.parent_session_id) {
+                Some(parent) => {
+                    let gate = launch_gate(launcher, &parent.placement);
+                    SessionIdentity::child_of(&parent, session_id, launcher, gate, minted_at)
+                }
+                None => SessionIdentity::mint(
+                    session_id,
+                    launcher,
+                    Placement::Local,
+                    launch_gate(launcher, &Placement::Local),
+                    minted_at,
+                ),
+            })
+        }
+        None => {
+            let launcher = hints.launcher.unwrap_or(Launcher::Shell);
+            let placement = hints.placement.clone().unwrap_or(Placement::Local);
+            let gate = launch_gate(launcher, &placement);
+            Ok(SessionIdentity::mint(
+                session_id, launcher, placement, gate, minted_at,
+            ))
+        }
+    }
+}
+
+/// The gate Waylode can vouch for at spawn. Local Claude runs behind the
+/// advisory command gate; everything else has none, and a remote host has none
+/// until the remote gate exists (the weaker value until evidence says more).
+fn launch_gate(
+    launcher: session_identity::Launcher,
+    placement: &session_identity::Placement,
+) -> session_identity::Gate {
+    use session_identity::{Gate, Launcher, Placement};
+    match (launcher, placement) {
+        (Launcher::Claude, Placement::Local) => Gate::Advisory,
+        _ => Gate::None,
+    }
 }
 
 /// Starts one session in `engine`. Everything here runs where the PTY will live

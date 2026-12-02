@@ -13,7 +13,7 @@ use dc_regress::{BlastReport, TestSignal, UnattributedReason, Unavailable};
 use serde::{Deserialize, Serialize};
 
 use super::suspects::MAX_CONE_DEPTH;
-use super::{open_repo_map, resolve_repo, CodeintelResponse};
+use super::{open_repo_map_with_stacked, resolve_repo, CodeintelResponse};
 
 /// Deepest inbound walk this surface permits (matches `suspects::MAX_CONE_DEPTH`).
 pub const MAX_BLAST_DEPTH: u32 = MAX_CONE_DEPTH;
@@ -165,7 +165,11 @@ fn refused(change: impl Into<String>, reason: impl Into<String>) -> CodeintelBla
 }
 
 fn to_payload(report: BlastReport, indexed_head: &str) -> CodeintelBlastPayload {
-    let refusals: Vec<String> = report.unavailable.iter().map(Unavailable::describe).collect();
+    let refusals: Vec<String> = report
+        .unavailable
+        .iter()
+        .map(Unavailable::describe)
+        .collect();
     let scope = CodeintelBlastScope {
         indexed_head: indexed_head.to_string(),
         change: report.change.clone(),
@@ -321,10 +325,7 @@ pub fn blast_report(
             );
         }
         (Some(_), Some(_)) => {
-            return refused(
-                "",
-                "provide either `since` or `at`, not both",
-            );
+            return refused("", "provide either `since` or `at`, not both");
         }
         _ => {}
     }
@@ -355,8 +356,8 @@ pub fn blast_report(
             );
         }
     };
-    let store = match open_repo_map(repo_path) {
-        Ok(store) => store,
+    let (store, stacked) = match open_repo_map_with_stacked(repo_path) {
+        Ok(pair) => pair,
         Err(reason) => {
             return refused(
                 since_trimmed.or(at_trimmed).unwrap_or_default(),
@@ -364,15 +365,16 @@ pub fn blast_report(
             );
         }
     };
-    let graph = match dc_regress_store::StoreGraph::new(&store, &repo) {
-        Ok(graph) => graph,
-        Err(error) => {
-            return refused(
-                since_trimmed.or(at_trimmed).unwrap_or_default(),
-                format!("Could not read the code graph: {error}"),
-            );
-        }
-    };
+    let graph =
+        match dc_regress_store::StoreGraph::new_with_stacked(&store, stacked.as_ref(), &repo) {
+            Ok(graph) => graph,
+            Err(error) => {
+                return refused(
+                    since_trimmed.or(at_trimmed).unwrap_or_default(),
+                    format!("Could not read the code graph: {error}"),
+                );
+            }
+        };
 
     let Some(until) = graph.indexed_head().map(str::to_string) else {
         return refused(
@@ -610,9 +612,19 @@ mod tests {
         assert!(!missing.response.available);
         assert!(missing.scope.is_none());
 
-        let both = blast_report("/nonexistent-repo", Some("main"), Some("src/lib.rs:1"), None);
+        let both = blast_report(
+            "/nonexistent-repo",
+            Some("main"),
+            Some("src/lib.rs:1"),
+            None,
+        );
         assert!(!both.response.available);
-        assert!(both.response.reason.as_deref().unwrap().contains("not both"));
+        assert!(both
+            .response
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("not both"));
 
         let zero_depth = blast_since("/nonexistent-repo", "main", Some(0));
         assert!(!zero_depth.response.available);
@@ -634,6 +646,55 @@ mod tests {
 
         let bad_at = blast_report("/nonexistent-repo", None, Some("src/lib.rs:0"), None);
         assert!(!bad_at.response.available);
-        assert!(bad_at.response.reason.as_deref().unwrap().contains("line 0"));
+        assert!(bad_at
+            .response
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("line 0"));
+    }
+
+    #[test]
+    fn blast_since_reflects_stacked_delta_overlay_edits() {
+        let (_sandbox, _anchor, lane, c1, _c2, _devmap) =
+            super::super::tests::stacked_regress_fixture();
+        let lane_str = lane.to_str().unwrap();
+
+        let added = blast_since(lane_str, &c1, None);
+        assert!(added.response.available, "{:?}", added.response.reason);
+        assert!(
+            added
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/delta_caller.rs::delta_symptom"),
+            "delta_symptom missing from blast impacted: {:?}",
+            added.impacted
+        );
+        assert!(
+            added
+                .affected_tests
+                .iter()
+                .any(|t| t.path == "tests/delta_test.rs"),
+            "tests/delta_test.rs missing from blast affected_tests: {:?}",
+            added.affected_tests
+        );
+
+        std::fs::remove_file(lane.join("src/base_caller.rs")).unwrap();
+        super::super::sync_worktree_overlay(lane_str).unwrap();
+
+        let tombstoned = blast_since(lane_str, &c1, None);
+        assert!(
+            tombstoned.response.available,
+            "{:?}",
+            tombstoned.response.reason
+        );
+        assert!(
+            !tombstoned
+                .impacted
+                .iter()
+                .any(|s| s.qualified_name == "src/base_caller.rs::base_caller"),
+            "tombstoned base_caller should not appear in blast impacted: {:?}",
+            tombstoned.impacted
+        );
     }
 }

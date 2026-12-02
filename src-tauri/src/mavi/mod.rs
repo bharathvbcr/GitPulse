@@ -26,6 +26,7 @@
 //! for the same worktree is refused until the first ends; use a worktree.
 
 pub(crate) mod alerts;
+pub mod codex;
 pub mod history;
 pub mod session;
 pub mod ssh;
@@ -38,6 +39,7 @@ pub use wire::{MaviAttachmentInfo, MaviAttachmentInput};
 use crate::commands::off_thread;
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
+pub use session::MaviBackend;
 use session::{MaviSummary, MaviTarget, Session};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -139,7 +141,7 @@ pub fn stop_all(state: &MaviState) {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct StartRequest {
     /// Local: the repository or worktree to run in.
@@ -162,6 +164,12 @@ pub struct StartRequest {
     /// it becomes the agent's orchestrate owner key.
     #[serde(default)]
     thread_key: Option<String>,
+    /// Backend runtime (`claude` default, `codex`, or `acp`).
+    #[serde(default)]
+    backend: MaviBackend,
+    /// Custom BYO ACP launcher profile id in `tools.json` when `backend == Acp`.
+    #[serde(default)]
+    launcher_id: Option<String>,
 }
 
 /// The owner key a local agent orchestrates as, from the page's thread key:
@@ -204,6 +212,26 @@ fn check_mode_for(target: &MaviTarget, mode: &str) -> Result<(), String> {
         MaviTarget::Local { .. } => Ok(()),
         MaviTarget::Ssh { .. } => refuse_unattended_remote(mode),
     }
+}
+
+/// The agent's arguments for re-establishing a dropped ssh thread. The mode is
+/// the one the thread is in now, not the one it started in: a live
+/// `set_mode` may have tightened it (edit to inspect, say), and a transport
+/// drop is not the person choosing the looser start mode again. The remote
+/// refusal runs again here, so a reconnect can never carry a mode an ssh
+/// thread may not use.
+fn reconnect_args(
+    base: &StartRequest,
+    observed_conv_id: Option<&str>,
+    current_mode: &str,
+) -> Result<Vec<String>, String> {
+    let mut req = base.clone();
+    if let Some(id) = observed_conv_id {
+        req.resume = Some(id.to_owned());
+    }
+    req.mode = current_mode.to_owned();
+    refuse_unattended_remote(&req.mode)?;
+    claude_args(&req)
 }
 
 fn claude_args(request: &StartRequest) -> Result<Vec<String>, String> {
@@ -336,11 +364,20 @@ fn start(
     request: StartRequest,
     emit: session::Emit,
 ) -> Result<MaviSummary, CommandError> {
+    if request.backend != MaviBackend::Claude && request.host.is_some() {
+        return Err(CommandError::plain(
+            "Codex and ACP Mavi threads currently run only in a local worktree.",
+        ));
+    }
     if request.host.is_some() {
         refuse_unattended_remote(&request.mode)?;
     }
-    let args = claude_args(&request)?;
-    let (target, command) = match (&request.repo_path, &request.host) {
+    let claude_command_args = if request.backend == MaviBackend::Claude {
+        Some(claude_args(&request)?)
+    } else {
+        None
+    };
+    let (target, claude_command) = match (&request.repo_path, &request.host) {
         (Some(repo), None) => {
             let root = worktree_root(repo)?;
             crate::repository_trust::require(&root)?;
@@ -348,15 +385,23 @@ fn start(
             // reports use the ordinary one (no `\\?\` prefix on Windows),
             // so that is the root its paths are matched against.
             let root_text = crate::engine::process::plain_path_text(&root.to_string_lossy());
-            let (program, path) = resolve("claude")?;
-            let mut command = command_for(&program, path);
-            command.args(&args).current_dir(&root_text);
-            if let Some(owner) = owner_key_for(&request) {
-                command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
-            }
-            (MaviTarget::Local { root: root_text }, command)
+            let cmd = if let Some(args) = &claude_command_args {
+                let (program, path) = resolve("claude")?;
+                let mut command = command_for(&program, path);
+                command.args(args).current_dir(&root_text);
+                if let Some(owner) = owner_key_for(&request) {
+                    command.env(crate::terminal::orchestrate::ORCHESTRATE_CALLER_ENV, owner);
+                }
+                Some(command)
+            } else {
+                None
+            };
+            (MaviTarget::Local { root: root_text }, cmd)
         }
         (None, Some(host)) => {
+            let args = claude_command_args.as_ref().ok_or_else(|| {
+                CommandError::plain("SSH is supported only for Claude Mavi threads.")
+            })?;
             let dir = request.dir.as_deref().unwrap_or("~").trim().to_owned();
             if !ssh::valid_host(host) {
                 return Err(CommandError::plain(
@@ -372,14 +417,14 @@ fn start(
             let mut command = ssh_command(&program, path);
             command.args(ssh::ssh_args(
                 host,
-                &ssh::remote_command(&dir, "claude", &args),
+                &ssh::remote_command(&dir, "claude", args),
             ));
             (
                 MaviTarget::Ssh {
                     host: host.clone(),
                     dir,
                 },
-                command,
+                Some(command),
             )
         }
         _ => {
@@ -461,17 +506,93 @@ fn start(
     );
     let mode = request.mode.trim().to_owned();
     let model = request.model.clone().filter(|m| !m.trim().is_empty());
-    let mut history = earlier_turns(&request, &target)?;
-    history.resumed = resume_id;
-    let session = Session::spawn(
-        id.clone(),
-        target,
-        mode,
-        model,
-        command,
-        emit,
-        history,
-    )?;
+    if let Some(m) = model.as_deref() {
+        crate::workbench::terminal_command::validate_model_id("model", m)?;
+    }
+
+    let session = match request.backend {
+        MaviBackend::Claude => {
+            let args = claude_command_args.expect("claude args built");
+            let command = claude_command.expect("claude command built");
+            let mut history = earlier_turns(&request, &target)?;
+            history.resumed = resume_id;
+            let reconnect = match &target {
+                MaviTarget::Local { .. } => None,
+                MaviTarget::Ssh { host, dir } => {
+                    let host = host.clone();
+                    let dir = dir.clone();
+                    let base_request = request.clone();
+                    let _ = args;
+                    let factory: session::ReconnectFactory =
+                        Arc::new(move |observed_conv_id, current_mode| {
+                            let args =
+                                reconnect_args(&base_request, observed_conv_id, current_mode)?;
+                            let (program, path) = resolve("ssh")?;
+                            let mut command = ssh_command(&program, path);
+                            command.args(ssh::ssh_args(
+                                &host,
+                                &ssh::remote_command(&dir, "claude", &args),
+                            ));
+                            Ok(command)
+                        });
+                    Some(session::ReconnectPolicy {
+                        delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                        factory,
+                    })
+                }
+            };
+            Session::spawn_with_reconnect(
+                id.clone(),
+                target,
+                mode,
+                model,
+                command,
+                emit,
+                history,
+                reconnect,
+            )?
+        }
+        MaviBackend::Codex => {
+            let (approval_policy, sandbox_mode) =
+                codex::codex_policy_for_mode(&mode, request.acknowledged)?;
+            let (program, _) = resolve("codex")?;
+            let MaviTarget::Local { root } = &target else {
+                return Err(CommandError::plain("Codex requires a local worktree."));
+            };
+            let mut cfg =
+                crate::remote::codex_app_server::CodexLaunchConfig::default_for_repo(root);
+            cfg.program = PathBuf::from(program);
+            cfg.approval_policy = approval_policy;
+            cfg.sandbox_mode = sandbox_mode;
+            Session::spawn_codex(id.clone(), target, mode, model, cfg, emit, resume_id)?
+        }
+        MaviBackend::Acp => {
+            let launcher_id = request
+                .launcher_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    CommandError::plain("Select an ACP custom launcher profile first.")
+                })?;
+            let profile = crate::tool_config::custom_launcher(launcher_id).ok_or_else(|| {
+                CommandError::plain(format!("Unknown custom launcher '{launcher_id}'."))
+            })?;
+            if profile.mode != crate::tool_config::CustomLauncherMode::Acp {
+                return Err(CommandError::plain(format!(
+                    "Custom launcher '{launcher_id}' is configured for Terminal mode, not ACP."
+                )));
+            }
+            let MaviTarget::Local { root } = &target else {
+                return Err(CommandError::plain("ACP requires a local worktree."));
+            };
+            let cwd = root.clone();
+            let mut cfg = crate::acp::AcpLaunchConfig::new(profile.binary, &cwd);
+            cfg.args = profile.args;
+            cfg.env = profile.env;
+            Session::spawn_acp(id.clone(), target, mode, model, cfg, cwd, emit)?
+        }
+    };
     let summary = session.summary();
     let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
     sessions.insert(id, session);
@@ -833,6 +954,8 @@ mod tests {
             model: None,
             resume: None,
             thread_key: None,
+            backend: MaviBackend::Claude,
+            launcher_id: None,
         }
     }
 
@@ -894,7 +1017,9 @@ mod tests {
     fn the_mode_comes_from_the_shared_policy_table() {
         let args = claude_args(&request("ask", false)).unwrap();
         assert_eq!(&args[..2], ["--permission-mode", "manual"]);
-        assert!(args.iter().any(|a| a == "--allow-dangerously-skip-permissions"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--allow-dangerously-skip-permissions"));
         assert!(args.ends_with(&["--permission-prompt-tool".to_string(), "stdio".to_string()]));
         assert!(
             claude_args(&request("bypass", false)).is_err(),
@@ -909,6 +1034,44 @@ mod tests {
         assert!(claude_args(&request("   ", false)).is_err());
         let trimmed = claude_args(&request(" ask ", false)).unwrap();
         assert_eq!(&trimmed[..2], ["--permission-mode", "manual"]);
+    }
+
+    #[test]
+    fn a_reconnect_runs_in_the_threads_current_mode_not_its_start_mode() {
+        let mut start = request("edit", false);
+        start.host = Some("devbox".into());
+        start.dir = Some("/srv/app".into());
+        let start_args = claude_args(&start).unwrap();
+        let mut tightened = start.clone();
+        tightened.mode = "inspect".into();
+        let inspect_args = claude_args(&tightened).unwrap();
+        assert_ne!(
+            start_args, inspect_args,
+            "the two modes must differ on the command line for this test to mean anything"
+        );
+        // The person moved the thread from edit to inspect; the ssh link then
+        // dropped. The relaunched agent runs in inspect, not edit.
+        assert_eq!(
+            reconnect_args(&start, None, "inspect").unwrap(),
+            inspect_args
+        );
+        // The observed conversation is resumed in the current mode.
+        let conv = "0d235a3d-03cf-44a9-ad04-effb59321456";
+        let resumed = reconnect_args(&start, Some(conv), "inspect").unwrap();
+        assert!(resumed.iter().any(|a| a == conv), "{resumed:?}");
+        let flag = |args: &[String]| {
+            let at = args.iter().position(|a| a == "--permission-mode").unwrap();
+            args[at + 1].clone()
+        };
+        assert_eq!(flag(&resumed), flag(&inspect_args));
+        // A mode an ssh thread may not use is refused on reconnect too.
+        for mode in ["bypass", "auto_review", "preapproved"] {
+            assert_eq!(
+                reconnect_args(&start, None, mode).unwrap_err(),
+                SSH_UNGATED_REFUSAL,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

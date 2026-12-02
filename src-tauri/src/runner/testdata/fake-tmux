@@ -1,0 +1,119 @@
+#!/bin/sh
+# Test double for tmux, enough for GitPulse's runner scripts. Used only by the
+# runner tests.
+#
+# State is one pid file per session under $HOME/.fake-tmux. A session is live
+# while the pid in its file is. `new-session -A` attaches (prints a line) to a
+# live session, else runs its command to completion in the foreground and then
+# forgets it, as a tmux session ends when its command does. A test makes a
+# session "live" by writing the pid of a process it started itself.
+
+state="$HOME/.fake-tmux"
+mkdir -p "$state"
+
+if [ "$1" = "-V" ]; then
+  echo "tmux 3.4"
+  exit 0
+fi
+sock=''
+if [ "$1" = "-L" ]; then
+  sock=$2
+  shift 2
+fi
+# The leading commands of a list (`start-server ; set-option ... ; new-session`)
+# are logged with the socket they were sent to, one line each, and the list
+# goes on with its last command.
+while [ "$1" = start-server ] || [ "$1" = set-option ]; do
+  seg=''
+  while [ $# -gt 0 ] && [ "$1" != ";" ]; do
+    seg="$seg $1"
+    shift
+  done
+  printf '%s\t%s\n' "$sock" "${seg# }" >> "$state/commands.log"
+  [ "$1" = ";" ] && shift
+done
+cmd=$1
+shift
+
+alive() {
+  [ -f "$state/$1.pid" ] && kill -0 "$(cat "$state/$1.pid")" 2>/dev/null
+}
+
+case "$cmd" in
+  new-session)
+    name=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -A|-d) shift ;;
+        -s) name=$2; shift 2 ;;
+        *) break ;;
+      esac
+    done
+    if alive "$name"; then
+      echo "attached $name"
+      exit 0
+    fi
+    echo $$ > "$state/$name.pid"
+    "$@"
+    rc=$?
+    rm -f "$state/$name.pid"
+    exit $rc
+    ;;
+  attach-session)
+    # Attaches to a live session and does nothing else: it never creates one,
+    # never runs a command, and says so when there is nothing to attach to.
+    name=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) name=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if alive "$name"; then
+      echo "attached $name"
+      exit 0
+    fi
+    echo "can't find session: $name" >&2
+    exit 1
+    ;;
+  list-sessions)
+    # A test makes tmux fail to connect by writing the message it prints.
+    if [ -f "$HOME/.fake-tmux-error" ]; then
+      cat "$HOME/.fake-tmux-error" >&2
+      exit 1
+    fi
+    found=0
+    for f in "$state"/*.pid; do
+      [ -e "$f" ] || continue
+      name=$(basename "$f" .pid)
+      if alive "$name"; then
+        echo "$name: 1 windows (created Sun Nov 15 00:00:00 2026)"
+        found=1
+      fi
+    done
+    if [ "$found" = 0 ]; then
+      echo "no server running on /tmp/tmux-501/waylode" >&2
+      exit 1
+    fi
+    ;;
+  kill-session)
+    name=''
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        -t) name=$2; shift 2 ;;
+        *) shift ;;
+      esac
+    done
+    if alive "$name"; then
+      kill "$(cat "$state/$name.pid")"
+      rm -f "$state/$name.pid"
+      exit 0
+    fi
+    echo "can't find session: $name" >&2
+    exit 1
+    ;;
+  *)
+    echo "fake-tmux: unsupported command $cmd" >&2
+    exit 2
+    ;;
+esac

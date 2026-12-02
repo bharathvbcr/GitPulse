@@ -1,5 +1,4 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -59,7 +58,6 @@ function sandbox() {
 }
 
 const PIN = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(readFileSync(path.join(root, ".github/workflows/ci.yml"), "utf8"))?.[1] ?? "";
-const RELEASE_SHA = "d3e36e56efbec1841846af50b431ecebd5b78b6a8c2a521fa664a06f62b99f7b";
 
 /** The additional context, whether emitted as hook JSON or as plain stdout. */
 function context(stdout: string): string {
@@ -81,7 +79,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
     }
   });
 
-  it("says DevMap and GitPulse are unavailable when devmap is not installed", () => {
+  it("says DevMap and Waylode are unavailable when devmap is not installed", () => {
     const s = sandbox();
     const r = s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" });
     expect(r.status).toBe(0);
@@ -116,31 +114,26 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
     }
   });
 
-  it("keeps warning about the stale release, which is never the repo's pin", () => {
-    const s = sandbox();
-    s.installDevmap("true", `release v0.2.3 ${RELEASE_SHA}`);
-    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true" }).stdout);
-    expect(text).toMatch(/STALE v0\.2\.3 release/);
-    expect(text).not.toMatch(/DevMap is available/);
+  it("finds a devmap and stamp installed under the root layout (waylode-devmap and legacy gitpulse-devmap)", () => {
+    for (const dirName of ["waylode-devmap", "gitpulse-devmap"]) {
+      const s = sandbox();
+      const bin = path.join(s.dir, "sysroot/usr/local/bin");
+      const state = path.join(s.dir, `sysroot/usr/local/share/${dirName}`);
+      mkdirSync(bin, { recursive: true });
+      mkdirSync(state, { recursive: true });
+      writeFileSync(path.join(bin, "devmap"), '#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; fi\n');
+      chmodSync(path.join(bin, "devmap"), 0o755);
+      writeFileSync(path.join(state, "stamp"), `source ${PIN}\n`);
+      const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" }).stdout);
+      expect(text).toMatch(/at the repo's pin/);
+    }
   });
 
-  it("finds a devmap and stamp installed under the root layout", () => {
-    const s = sandbox();
-    const bin = path.join(s.dir, "sysroot/usr/local/bin");
-    const state = path.join(s.dir, "sysroot/usr/local/share/gitpulse-devmap");
-    mkdirSync(bin, { recursive: true });
-    mkdirSync(state, { recursive: true });
-    writeFileSync(path.join(bin, "devmap"), '#!/bin/bash\nif [ "$1" = --version ]; then echo "devmap 9.9.9"; fi\n');
-    chmodSync(path.join(bin, "devmap"), 0o755);
-    writeFileSync(path.join(state, "stamp"), `source ${PIN}\n`);
-    const text = context(s.run(hook, [], { CLAUDE_CODE_REMOTE: "true", DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" }).stdout);
-    expect(text).toMatch(/at the repo's pin/);
-  });
-
-  it("an opt-in env var enables it on an SSH host, but SSH_CONNECTION alone does not", () => {
+  it("supports WAYLODE_SESSION_BOOTSTRAP and legacy GITPULSE_SESSION_BOOTSTRAP on SSH, while SSH_CONNECTION alone stays silent", () => {
     const s = sandbox();
     s.installDevmap("true", `source ${PIN}`);
     expect(s.run(hook, [], { SSH_CONNECTION: "1.2.3.4 22 5.6.7.8 22" }).stdout).toBe("");
+    expect(context(s.run(hook, [], { WAYLODE_SESSION_BOOTSTRAP: "1" }).stdout)).toMatch(/DevMap is available/);
     expect(context(s.run(hook, [], { GITPULSE_SESSION_BOOTSTRAP: "1" }).stdout)).toMatch(/DevMap is available/);
   });
 
@@ -170,9 +163,6 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/session-start.sh", 
     expect(settings.attribution).toEqual({ commit: "", pr: "", sessionUrl: false });
     const commands = settings.hooks.SessionStart.flatMap((g: { hooks: { command: string }[] }) => g.hooks.map((h) => h.command));
     expect(commands.join("\n")).toContain("scripts/cloud/session-start.sh");
-    // Not on clear/compact. `resume` stays: reopening a session whose cloud VM was reclaimed
-    // starts a fresh VM with no index, and the cloud-environments docs use this same matcher.
-    // 180 s leaves margin over the 120 s build bound.
     const group = settings.hooks.SessionStart[0];
     expect(group.matcher).toBe("startup|resume");
     expect(group.hooks[0].timeout).toBe(180);
@@ -323,10 +313,13 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(s.run(setup, ["--strict"], {}, false).status).toBe(1);
   });
 
-  it("does not use the stale release without the opt-in", () => {
+  it("does not carry a stale v0.2.3 release fallback", () => {
+    const content = readFileSync(setup, "utf8");
+    expect(content).not.toContain("v0.2.3");
+    expect(content).not.toContain("schema 22");
     const s = sandbox();
-    const r = s.run(setup, [], {}, false);
-    expect(r.stdout).toMatch(/not used unless --allow-stale-release/);
+    const r = s.run(setup, ["--allow-stale-release"], {}, false);
+    expect(r.status).toBe(2);
   });
 
   it("installs from the ci.yml pin with --locked, and a second run does not rebuild", () => {
@@ -349,6 +342,23 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(1);
   });
 
+  it("reuses a matching legacy gitpulse-devmap stamp when waylode-devmap stamp does not yet exist", () => {
+    const s = sandbox();
+    const log = path.join(s.dir, "cargo.log");
+    s.stub("cargo", `echo "$*" >> "${log}"\nexit 1`);
+    const binDir = path.join(s.home, ".local/bin");
+    const legacyState = path.join(s.home, ".local/share/gitpulse-devmap");
+    mkdirSync(binDir, { recursive: true });
+    mkdirSync(legacyState, { recursive: true });
+    writeFileSync(path.join(binDir, "devmap"), '#!/bin/bash\necho "devmap 9.9.9"\n');
+    chmodSync(path.join(binDir, "devmap"), 0o755);
+    writeFileSync(path.join(legacyState, "stamp"), `source ${PIN}\n`);
+    const r = s.run(setup, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
+    expect(r.status).toBe(0);
+    expect(r.stdout.trim().split("\n").at(-1)).toMatch(/already installed at pinned rev/);
+    expect(existsSync(log)).toBe(false);
+  });
+
   it("reports UNAVAILABLE when the cargo build fails", () => {
     const s = sandbox();
     s.stub("cargo", "echo 'segfault in rustc' >&2\nexit 101");
@@ -356,7 +366,6 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(r.status).toBe(0);
     const last = r.stdout.trim().split("\n").at(-1) ?? "";
     expect(last).toMatch(/^devmap: UNAVAILABLE: cargo install .* failed with exit status 101/);
-    // What happened, not a guess: no timeout claim, no network guess, the real stderr tail.
     expect(last).not.toMatch(/timed out/);
     expect(last).not.toMatch(/network|github\.com/i);
     expect(last).toContain("segfault in rustc");
@@ -367,7 +376,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const s = sandbox();
     s.stub("cargo", `for i in 1 2 3 4 5 6 7 8; do echo "line$i ${"x".repeat(200)}" >&2; done\nexit 1`);
     const last = (s.run(setup, []).stdout.trim().split("\n").at(-1) ?? "");
-    const tail = (last.split("last output: ")[1] ?? "").split("; the stale")[0];
+    const tail = last.split("last output: ")[1] ?? "";
     expect(tail.length).toBeLessThanOrEqual(600);
     expect(last).not.toContain("line1 ");
     expect(last).toContain("line");
@@ -385,35 +394,6 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     const r = s.run(setup, [], { DEVMAP_INSTALL_TIMEOUT: "1" });
     expect(r.status).toBe(0);
     expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: UNAVAILABLE: cargo install .* timed out after 1s \(exit 124\)/);
-  });
-
-  it("a second --allow-stale-release run with the release already stamped downloads nothing", () => {
-    const s = sandbox();
-    const log = path.join(s.dir, "curl.log");
-    s.stub("curl", `echo "$*" >> "${log}"\nexit 22`);
-    mkdirSync(path.join(s.home, "bin"));
-    mkdirSync(path.join(s.home, "state"));
-    const bin = path.join(s.home, "bin/devmap");
-    writeFileSync(bin, '#!/bin/bash\necho "devmap 0.2.3"\n');
-    chmodSync(bin, 0o755);
-    writeFileSync(path.join(s.home, "state/stamp"), `release v0.2.3 ${RELEASE_SHA}\n`);
-    const r = s.run(setup, ["--allow-stale-release"]);
-    expect(r.status).toBe(0);
-    expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: AVAILABLE devmap 0\.2\.3 .*STALE release v0\.2\.3 already installed/);
-    expect(existsSync(log), "curl must not be called").toBe(false);
-    expect(r.stderr).not.toMatch(/downloading/);
-  });
-
-  it("a stamped stale release is not reused without the opt-in", () => {
-    const s = sandbox();
-    mkdirSync(path.join(s.home, "bin"));
-    mkdirSync(path.join(s.home, "state"));
-    const bin = path.join(s.home, "bin/devmap");
-    writeFileSync(bin, '#!/bin/bash\necho "devmap 0.2.3"\n');
-    chmodSync(bin, 0o755);
-    writeFileSync(path.join(s.home, "state/stamp"), `release v0.2.3 ${RELEASE_SHA}\n`);
-    const r = s.run(setup, []);
-    expect(r.stdout.trim().split("\n").at(-1)).toMatch(/^devmap: UNAVAILABLE/);
   });
 
   it("rebuilds when the pin changes", () => {
@@ -453,14 +433,14 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(s.run(setup, ["--strict"], env).status).toBe(1);
   });
 
-  it("as root installs a real 0755 copy and a world-readable stamp, not a symlink into root's home", () => {
+  it("as root installs a real 0755 copy and a world-readable stamp in waylode-devmap, not a symlink into root's home", () => {
     const s = sandbox();
     s.stub("cargo", cargoOk);
     s.stub("id", 'echo 0');
     const r = s.run(setup, [], { DEVMAP_BIN_DIR: "", DEVMAP_STATE_DIR: "" });
     expect(r.status).toBe(0);
     const bin = path.join(s.dir, "sysroot/usr/local/bin/devmap");
-    const stamp = path.join(s.dir, "sysroot/usr/local/share/gitpulse-devmap/stamp");
+    const stamp = path.join(s.dir, "sysroot/usr/local/share/waylode-devmap/stamp");
     expect(lastLine(r.stdout)).toMatch(/^devmap: AVAILABLE/);
     expect(lstatSync(bin).isSymbolicLink()).toBe(false);
     expect(lstatSync(bin).mode & 0o777).toBe(0o755);
@@ -478,7 +458,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     expect(lastLine(s2.run(setup, [], { DEVMAP_REV: "e".repeat(40) }).stdout)).toContain("pin eeeeeeeeeeee from env DEVMAP_REV");
   });
 
-  it("labels a pin fetched from GitHub main when the repo is not present", () => {
+  it("labels a pin fetched from GitHub main when the repo is not present (WAYLODE_RAW_BASE and legacy GITPULSE_RAW_BASE)", () => {
     const s = sandbox();
     s.stub("cargo", cargoOk);
     s.stub("curl", `echo "  DEVMAP_REV: ${"d".repeat(40)}"`);
@@ -486,39 +466,6 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/setup.sh", () => {
     mkdirSync(path.dirname(pasted));
     copyFileSync(setup, pasted);
     expect(lastLine(s.run(pasted, []).stdout)).toContain("pin dddddddddddd from github main ci.yml");
-  });
-
-  describe("the stale release", () => {
-    const linuxX64 = (s: ReturnType<typeof sandbox>, payload: string) => {
-      s.stub("uname", 'case "$1" in -s) echo Linux;; -m) echo x86_64;; *) echo Linux;; esac');
-      s.stub("xz", "exit 0");
-      s.stub("curl", `while [ $# -gt 0 ]; do [ "$1" = -o ] && out="$2"; shift; done\nprintf '%s' '${payload}' > "$out"`);
-      s.stub("tar", `while [ $# -gt 0 ]; do [ "$1" = -C ] && d="$2"; shift; done\nprintf '#!/bin/bash\\necho "devmap 0.2.3"\\n' > "$d/devmap"`);
-    };
-
-    it("refuses a download whose sha256 is not the pinned value, and installs nothing", () => {
-      const s = sandbox();
-      linuxX64(s, "tampered");
-      const r = s.run(setup, ["--allow-stale-release"]);
-      expect(r.status).toBe(0);
-      expect(lastLine(r.stdout)).toMatch(/^devmap: UNAVAILABLE: release sha256 does not match the pinned value/);
-      expect(existsSync(path.join(s.home, "bin/devmap"))).toBe(false);
-    });
-
-    it("installs when the sha256 matches the pinned value", () => {
-      const s = sandbox();
-      linuxX64(s, "payload");
-      const sha = createHash("sha256").update("payload").digest("hex");
-      const r = s.run(setup, ["--allow-stale-release"], { DEVMAP_RELEASE_URL: "https://example.invalid/x.tar.xz", DEVMAP_RELEASE_SHA256: sha });
-      expect(lastLine(r.stdout)).toMatch(/^devmap: AVAILABLE .*sha256 matches the pinned value/);
-    });
-
-    it("will not repoint the URL without an explicit hash", () => {
-      const s = sandbox();
-      linuxX64(s, "payload");
-      const r = s.run(setup, ["--allow-stale-release"], { DEVMAP_RELEASE_URL: "https://example.invalid/x.tar.xz" });
-      expect(lastLine(r.stdout)).toMatch(/UNAVAILABLE: DEVMAP_RELEASE_URL is refused without an explicit DEVMAP_RELEASE_SHA256/);
-    });
   });
 
   it("kills the build's children, not just cargo, when it overruns", () => {

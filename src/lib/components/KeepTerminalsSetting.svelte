@@ -1,19 +1,22 @@
 <script lang="ts">
   /**
    * Whether managed agent runs (Codex and Claude driven by Manvi) are kept
-   * running in a hosted Manvi server when GitPulse quits or crashes, plus
-   * read-only status of the terminal host (`gitpulse-ptyd`).
+   * running in a hosted Manvi server when Waylode quits or crashes, plus
+   * read-only status of the terminal host (`waylode-ptyd`).
    *
-   * On Unix, PTY terminal sessions always live in `gitpulse-ptyd`, so
+   * On Unix, PTY terminal sessions normally live in `waylode-ptyd`, so
    * quitting or crashing does not end them; Cmd-Q asks whether to stop them
-   * or leave them running. The stored `keep_terminals_running` toggle (default
-   * on when absent) governs hosted Manvi for managed runs; whether Manvi can
-   * host them is shown below the note, as reported by `cmd_terminal_backend`,
-   * along with any `trouble` reported by the terminal host.
+   * or leave them running. On Windows (or when falling back to in-process),
+   * terminals run inside Waylode and end when Waylode quits. The stored
+   * `keep_terminals_running` toggle (default on when absent) governs hosted
+   * Manvi for managed runs; whether Manvi can host them is shown below the
+   * note, as reported by `cmd_terminal_backend`, along with any `trouble`
+   * reported by the terminal host.
    */
   import { onMount } from "svelte";
   import { AlertTriangle } from "@lucide/svelte";
   import { agentDefaultsStore, loadAgentDefaults, saveAgentDefaults } from "../stores/agentDefaultsStore";
+  import { hostPlatform } from "../stores/platformStore";
   import { keepsTerminalsRunning, withKeepTerminalsRunning } from "../terminal/agentDefaults";
   import { readTerminalBackend, type TerminalBackendStatus } from "../terminal/quitChoice";
   import { formatError } from "../ui/formatError";
@@ -96,9 +99,16 @@
     onchange={(next) => void choose(next)}
   />
   <p class="text-textMuted text-micro leading-snug mt-1" data-testid="keep-terminals-note">
-    Terminal sessions run in a separate host process (<code>gitpulse-ptyd</code>), so quitting Waylode — or Waylode crashing — does
-    not end them. The next launch lists them, replays buffered output, and reconciles any that finished; quitting asks whether
-    to stop them or leave them running.
+    {#if $hostPlatform.os === "windows" && !runningInHost}
+      On Windows, terminal sessions run inside Waylode and end when Waylode quits.
+    {:else if backend && !runningInHost}
+      The terminal host (<code>waylode-ptyd</code>) is not active for this session, so terminal sessions run inside
+      Waylode and end when Waylode quits.
+    {:else}
+      Terminal sessions run in a separate host process (<code>waylode-ptyd</code>), so quitting Waylode — or Waylode
+      crashing — does not end them. The next launch lists them, replays buffered output, and reconciles any that
+      finished; quitting asks whether to stop them or leave them running.
+    {/if}
     {#if backend}
       Terminals now: {runningInHost ? "held by the terminal host (survive quit and crash)" : "held in-process (end when Waylode quits)"}.
     {/if}

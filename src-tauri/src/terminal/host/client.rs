@@ -27,7 +27,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -63,12 +63,36 @@ const REMEMBERED_EXITS: usize = 1024;
 /// read. The reply normally follows within milliseconds; a host that never
 /// answers is not vouched for past this, though the call waits `SPAWN_DEADLINE`.
 const STARTING_GRACE: Duration = Duration::from_secs(1);
-/// The waits before each reconnect attempt after a connection is lost.
-const RECONNECT_DELAYS: [Duration; 3] = [
+/// Base waits before each reconnect attempt after a connection is lost
+/// (exponential backoff totaling ~30s before jitter so a macOS sleep/wake
+/// cycle does not permanently drop terminal vouching).
+const RECONNECT_DELAYS: [Duration; 7] = [
     Duration::ZERO,
+    Duration::from_millis(500),
     Duration::from_secs(1),
-    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
 ];
+
+/// Bounded +/-20% jitter applied to non-zero reconnect delays.
+fn jittered_reconnect_delay(base: Duration, attempt: usize) -> Duration {
+    if base.is_zero() {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    // Deterministic mix of subsec nanos and attempt index in [800, 1200] permille.
+    let mixed = nanos ^ ((attempt as u32).wrapping_mul(2_654_435_761));
+    let permille = 800 + u64::from(mixed % 401);
+    let ms = (base.as_millis() as u64)
+        .saturating_mul(permille)
+        .saturating_div(1000)
+        .max(1);
+    Duration::from_millis(ms)
+}
 /// The waits before each attempt to adopt again after a listing failed.
 const ADOPTION_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(1),
@@ -704,19 +728,34 @@ impl HostClient {
         let after: Vec<_> = before
             .into_iter()
             .filter_map(|report| {
-                let dir = report
-                    .socket
-                    .parent()
-                    .unwrap_or(&self.inner.config.dir);
-                let status = report.status.after_rescan(super::legacy::inspect(
-                    dir,
-                    report.protocol,
-                ))?;
+                let dir = report.socket.parent().unwrap_or(&self.inner.config.dir);
+                let status = report
+                    .status
+                    .after_rescan(super::legacy::inspect(dir, report.protocol))?;
                 Some(super::legacy::LegacyHostReport { status, ..report })
             })
             .collect();
         *lock(&self.inner.legacy) = after.clone();
         after
+    }
+
+    fn legacy_dirs_for(&self, protocol: u32) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        for report in lock(&self.inner.legacy)
+            .iter()
+            .filter(|report| report.protocol == protocol)
+        {
+            if let Some(parent) = report.socket.parent() {
+                let path = parent.to_path_buf();
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(self.inner.config.dir.clone());
+        }
+        dirs
     }
 
     /// Stops `session` on the host of the earlier `protocol`, then drops the
@@ -727,8 +766,25 @@ impl HostClient {
         protocol: u32,
         session: &str,
     ) -> Result<(), super::legacy::LegacyError> {
-        let dir = self.legacy_dir_for(protocol);
-        super::legacy::LegacyHost::connect(&dir, protocol)?.kill(session)
+        let dirs = self.legacy_dirs_for(protocol);
+        let mut last_err = None;
+        for dir in dirs {
+            match super::legacy::LegacyHost::connect(&dir, protocol)
+                .and_then(|mut host| host.kill(session))
+            {
+                Ok(()) => return Ok(()),
+                Err(
+                    err @ (super::legacy::LegacyError::Host(_)
+                    | super::legacy::LegacyError::Unreachable(_)),
+                ) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            super::legacy::LegacyError::Unreachable("no matching legacy host directory".into())
+        }))
     }
 
     /// The newest `max_bytes` of `session`'s saved output on the host of the
@@ -740,17 +796,25 @@ impl HostClient {
         max_bytes: usize,
         redact: bool,
     ) -> Result<crate::terminal::TranscriptRead, super::legacy::LegacyError> {
-        let dir = self.legacy_dir_for(protocol);
-        super::legacy::LegacyHost::connect(&dir, protocol)?
-            .transcript_tail(session, max_bytes, redact)
-    }
-
-    fn legacy_dir_for(&self, protocol: u32) -> PathBuf {
-        lock(&self.inner.legacy)
-            .iter()
-            .find(|report| report.protocol == protocol)
-            .and_then(|report| report.socket.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| self.inner.config.dir.clone())
+        let dirs = self.legacy_dirs_for(protocol);
+        let mut last_err = None;
+        for dir in dirs {
+            match super::legacy::LegacyHost::connect(&dir, protocol)
+                .and_then(|mut host| host.transcript_tail(session, max_bytes, redact))
+            {
+                Ok(read) => return Ok(read),
+                Err(
+                    err @ (super::legacy::LegacyError::Host(_)
+                    | super::legacy::LegacyError::Unreachable(_)),
+                ) => {
+                    last_err = Some(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            super::legacy::LegacyError::Unreachable("no matching legacy host directory".into())
+        }))
     }
 
     /// Connects (starting the host if nothing answers), adopts what it holds
@@ -943,7 +1007,11 @@ impl HostClient {
     /// `HostClient::ack` sent without waiting for the host's answer: the
     /// price of the one-way form, for `terminal/tests/ack_cost.rs` to read.
     #[cfg(test)]
-    pub(in crate::terminal) fn ack_one_way(&self, session: &str, bytes: usize) -> Result<(), String> {
+    pub(in crate::terminal) fn ack_one_way(
+        &self,
+        session: &str,
+        bytes: usize,
+    ) -> Result<(), String> {
         let Some(conn) = self.inner.current() else {
             return Ok(());
         };
@@ -1503,7 +1571,8 @@ impl Inner {
                         Err(error)
                             if matches!(
                                 error.kind(),
-                                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                                std::io::ErrorKind::NotFound
+                                    | std::io::ErrorKind::ConnectionRefused
                             ) =>
                         {
                             self.start_host()
@@ -2180,11 +2249,13 @@ impl Inner {
     /// One attempt after each of `delays`, until one connects and adopts.
     /// `retry`: an attempt whose listing fails starts the adoption retry.
     fn reconnect(self: &Arc<Self>, delays: &[Duration], retry: bool) {
-        for delay in delays {
-            if !delay.is_zero() {
-                std::thread::sleep(*delay);
-            }
-            if self.leaving.load(Ordering::Acquire) {
+        for (attempt, delay) in delays.iter().enumerate() {
+            let wait = if retry {
+                jittered_reconnect_delay(*delay, attempt)
+            } else {
+                *delay
+            };
+            if !self.sleep_unless_leaving(wait) {
                 return;
             }
             match self.connect(retry) {
@@ -2193,6 +2264,29 @@ impl Inner {
                     log::warn!(target: "terminal", "terminal host reconnect failed: {error}")
                 }
             }
+        }
+    }
+
+    /// Sleeps for `total` in short slices so app quit (`leaving`) exits
+    /// promptly instead of blocking on a long wake backoff. Returns `false` if
+    /// `leaving` was set.
+    fn sleep_unless_leaving(&self, total: Duration) -> bool {
+        if self.leaving.load(Ordering::Acquire) {
+            return false;
+        }
+        if total.is_zero() {
+            return true;
+        }
+        let until = Instant::now() + total;
+        loop {
+            if self.leaving.load(Ordering::Acquire) {
+                return false;
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
         }
     }
 
@@ -2341,69 +2435,79 @@ impl Inner {
     /// is a parameter so a test can be the app of a later protocol without
     /// this build bumping its own.
     fn probe_other_protocols_for(&self, current: u32) {
-        let Ok(entries) = std::fs::read_dir(&self.config.dir) else {
-            return;
+        let legacy_dir = if super::default_dir().as_ref() == Some(&self.config.dir) {
+            super::legacy_dir().filter(|dir| *dir != self.config.dir)
+        } else {
+            None
         };
+        self.probe_other_protocols_in(current, legacy_dir.as_deref());
+    }
+
+    fn probe_other_protocols_in(&self, current: u32, legacy_dir: Option<&std::path::Path>) {
         let mut legacy = Vec::new();
-        for entry in entries.flatten().take(64) {
-            let name = entry.file_name();
-            let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
-                continue;
-            };
-            if protocol == current {
-                continue;
-            }
-            let path = entry.path();
-            let mut holds = |hello_build: &str, pid: u32, sessions: usize| {
-                // Asked first: what the message promises depends on whether
-                // the sessions could be listed (and so are in Sessions).
-                let status = super::legacy::inspect(&self.config.dir, protocol);
-                let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
-                self.note_trouble(skew(current, protocol, hello_build, pid, sessions, listed));
-                legacy.push(super::legacy::LegacyHostReport {
-                    protocol,
-                    socket: path.clone(),
-                    status,
-                });
-            };
-            match probe(
-                &path,
-                Request::Hello {
-                    protocol: current,
-                    build: crate::updates::CURRENT_VERSION.to_owned(),
-                },
-            )
-            .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
-            {
-                Ok(hello) if hello.sessions == 0 => {
-                    match probe(&path, Request::Retire).and_then(|value| {
-                        serde_json::from_value::<Retired>(value).map_err(|e| e.to_string())
-                    }) {
-                        Ok(Retired { retired: true, .. }) => {
-                            log::info!(target: "terminal", "an idle terminal host of protocol {protocol} (build {}) was asked to exit", hello.build)
-                        }
-                        Ok(Retired { sessions, .. }) => holds(&hello.build, hello.pid, sessions),
-                        Err(error) => {
-                            log::warn!(target: "terminal", "an idle terminal host of protocol {protocol} did not retire: {error}")
+        let dir = self.config.dir.as_path();
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten().take(64) {
+                let name = entry.file_name();
+                let Some(protocol) = name.to_str().and_then(super::socket_protocol) else {
+                    continue;
+                };
+                if protocol == current {
+                    continue;
+                }
+                let path = entry.path();
+                let mut holds = |hello_build: &str, pid: u32, sessions: usize| {
+                    // Asked first: what the message promises depends on whether
+                    // the sessions could be listed (and so are in Sessions).
+                    let status = super::legacy::inspect(dir, protocol);
+                    let listed = matches!(status, super::legacy::LegacyStatus::Listed { .. });
+                    self.note_trouble(skew(current, protocol, hello_build, pid, sessions, listed));
+                    legacy.push(super::legacy::LegacyHostReport {
+                        protocol,
+                        socket: path.clone(),
+                        status,
+                    });
+                };
+                match probe(
+                    &path,
+                    Request::Hello {
+                        protocol: current,
+                        build: crate::updates::CURRENT_VERSION.to_owned(),
+                    },
+                )
+                .and_then(|value| serde_json::from_value::<Hello>(value).map_err(|e| e.to_string()))
+                {
+                    Ok(hello) if hello.sessions == 0 => {
+                        match probe(&path, Request::Retire).and_then(|value| {
+                            serde_json::from_value::<Retired>(value).map_err(|e| e.to_string())
+                        }) {
+                            Ok(Retired { retired: true, .. }) => {
+                                log::info!(target: "terminal", "an idle terminal host of protocol {protocol} (build {}) was asked to exit", hello.build)
+                            }
+                            Ok(Retired { sessions, .. }) => {
+                                holds(&hello.build, hello.pid, sessions)
+                            }
+                            Err(error) => {
+                                log::warn!(target: "terminal", "an idle terminal host of protocol {protocol} did not retire: {error}")
+                            }
                         }
                     }
-                }
-                Ok(hello) => holds(&hello.build, hello.pid, hello.sessions),
-                // Nothing listening: a socket a dead host left. Not ours to
-                // delete; its own next start replaces it.
-                Err(error) => {
-                    log::debug!(target: "terminal", "no terminal host answers at {}: {error}", path.display())
+                    Ok(hello) => holds(&hello.build, hello.pid, hello.sessions),
+                    // Nothing listening: a socket a dead host left. Not ours to
+                    // delete; its own next start replaces it.
+                    Err(error) => {
+                        log::debug!(target: "terminal", "no terminal host answers at {}: {error}", path.display())
+                    }
                 }
             }
         }
-        // Also probe legacy `GitPulse/pty-host/` read-only when distinct from
-        // `self.config.dir`, so live sessions started before the GitPulse ->
-        // Waylode rename remain discoverable under Legacy Sessions.
-        if let Some(legacy_dir) = crate::tool_config::legacy_config_dir()
-            .map(|d| d.join("pty-host"))
-            .filter(|d| d != &self.config.dir && d.is_dir())
-        {
-            self.probe_legacy_dir_for(&legacy_dir, current, &mut legacy);
+        // The pre-rename `GitPulse/pty-host/` directory, when it is not this
+        // app's own: live sessions started before the GitPulse -> Waylode
+        // rename stay discoverable under Legacy Sessions. Every socket there is
+        // looked at, the current protocol's too, each greeted in its own
+        // protocol (`probe_legacy_dir_for`).
+        if let Some(legacy_dir) = legacy_dir.filter(|dir| *dir != self.config.dir) {
+            self.probe_legacy_dir_for(legacy_dir, current, &mut legacy);
         }
         *lock(&self.legacy) = legacy;
     }
@@ -2650,6 +2754,10 @@ mod tests;
 mod adversarial;
 
 #[cfg(test)]
+#[path = "client_reconnect_tests.rs"]
+mod reconnect_tests;
+
+#[cfg(test)]
 #[path = "client_upgrade_tests.rs"]
 mod upgrade_tests;
 
@@ -2679,7 +2787,10 @@ mod sweep_tests {
         std::thread::sleep(Duration::from_millis(1200));
         let laps = conn.sweeps.load(Ordering::Relaxed);
         conn.close();
-        assert!(laps <= 2, "the sweeper looked {laps} times in 1.2 s of idling");
+        assert!(
+            laps <= 2,
+            "the sweeper looked {laps} times in 1.2 s of idling"
+        );
     }
 
     /// What the quiet must not cost: a call still fails when it is due, though
@@ -2689,11 +2800,24 @@ mod sweep_tests {
         let (conn, _peer) = silent_connection();
         std::thread::sleep(Duration::from_millis(100));
         let started = Instant::now();
-        let outcome = conn.call(Request::Hello { protocol: PROTOCOL, build: String::new() }, &[], Duration::from_millis(300));
+        let outcome = conn.call(
+            Request::Hello {
+                protocol: PROTOCOL,
+                build: String::new(),
+            },
+            &[],
+            Duration::from_millis(300),
+        );
         let waited = started.elapsed();
         conn.close();
-        assert_eq!(outcome, Err("The terminal host did not answer in time.".to_string()));
-        assert!(waited >= Duration::from_millis(300), "failed early: {waited:?}");
+        assert_eq!(
+            outcome,
+            Err("The terminal host did not answer in time.".to_string())
+        );
+        assert!(
+            waited >= Duration::from_millis(300),
+            "failed early: {waited:?}"
+        );
         assert!(
             waited < crate::test_support::coverage_relaxed(Duration::from_millis(550)),
             "failed late: {waited:?}"

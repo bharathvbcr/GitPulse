@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Claude Code SessionStart hook for cloud / remote sessions. Never downloads or
 # installs anything (scripts/cloud/setup.sh does that, before the session).
-# Silent unless CLAUDE_CODE_REMOTE=true. Always exits 0.
+# Silent unless CLAUDE_CODE_REMOTE=true or WAYLODE_SESSION_BOOTSTRAP=1
+# (legacy GITPULSE_SESSION_BOOTSTRAP=1 fallback). Always exits 0.
 # Output: SessionStart JSON with hookSpecificOutput.additionalContext (plain
 # stdout is also added as context, used when jq is missing).
 set -uo pipefail
 
 # Cloud sessions set CLAUDE_CODE_REMOTE=true. SSH hosts opt in explicitly with
-# GITPULSE_SESSION_BOOTSTRAP=1 (deliberately not keyed off SSH_CONNECTION).
-[ "${CLAUDE_CODE_REMOTE:-}" = "true" ] || [ "${GITPULSE_SESSION_BOOTSTRAP:-}" = "1" ] || exit 0
+# WAYLODE_SESSION_BOOTSTRAP=1 (legacy GITPULSE_SESSION_BOOTSTRAP=1 fallback;
+# deliberately not keyed off SSH_CONNECTION).
+BOOTSTRAP_OPT_IN="${WAYLODE_SESSION_BOOTSTRAP:-${GITPULSE_SESSION_BOOTSTRAP:-}}"
+[ "${CLAUDE_CODE_REMOTE:-}" = "true" ] || [ "$BOOTSTRAP_OPT_IN" = "1" ] || exit 0
 
 emit() {
   local msg="${1:0:6000}"
@@ -48,17 +51,25 @@ bound() {
 SYSROOT="${DEVMAP_SYSROOT:-}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-# Where setup.sh may have put devmap, each with its stamp directory.
+# Where setup.sh may have put devmap, each with its stamp directory
+# (checking waylode-devmap first, then legacy gitpulse-devmap fallback).
 BINS=(); STATES=()
 if [ -n "${DEVMAP_BIN_DIR:-}" ] || [ -n "${DEVMAP_STATE_DIR:-}" ]; then
   BINS+=("${DEVMAP_BIN_DIR:-${HOME:-}/.local/bin}")
-  STATES+=("${DEVMAP_STATE_DIR:-${HOME:-}/.local/share/gitpulse-devmap}")
+  STATES+=("${DEVMAP_STATE_DIR:-${HOME:-}/.local/share/waylode-devmap}")
 fi
 if [ -n "${HOME:-}" ]; then
+  BINS+=("$HOME/.local/bin"); STATES+=("$HOME/.local/share/waylode-devmap")
   BINS+=("$HOME/.local/bin"); STATES+=("$HOME/.local/share/gitpulse-devmap")
 fi
+BINS+=("$SYSROOT/usr/local/bin"); STATES+=("$SYSROOT/usr/local/share/waylode-devmap")
 BINS+=("$SYSROOT/usr/local/bin"); STATES+=("$SYSROOT/usr/local/share/gitpulse-devmap")
-for b in "${BINS[@]}"; do PATH="$PATH:$b"; done
+for b in "${BINS[@]}"; do
+  case ":$PATH:" in
+    *":$b:"*) ;;
+    *) PATH="$PATH:$b" ;;
+  esac
+done
 
 # What waylode-mcp is on this host, from what is on PATH and what one bounded
 # read-only probe of this repository really did. The hook never runs `trust`
@@ -115,7 +126,6 @@ done
 
 provenance=""
 case "$stamp" in
-  "release "*) provenance=" WARNING: devmap is the STALE v0.2.3 release (store schema 22, current is 29), NOT the repo's pin; graph answers may be incomplete." ;;
   "source "*)
     built="${stamp#source }"
     if [ -z "$pin" ]; then provenance=" Could not read the repo's pin from .github/workflows/ci.yml, so whether this build matches it is UNVERIFIED."

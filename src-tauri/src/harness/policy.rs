@@ -384,9 +384,39 @@ pub(crate) fn check_command_on(
             serde_json::to_value(allowed).unwrap_or(serde_json::Value::Null);
     }
     match sidecar::call_policy_on::<RawDecision>(lane, OP_POLICY_CHECK_COMMAND, params, timeout) {
-        Ok(d) => PolicyVerdict::from_decision(command, d),
+        Ok(d) => {
+            let mut verdict = PolicyVerdict::from_decision(command, d);
+            let wd = scope.map(|s| s.worktree.as_str()).filter(|w| !w.is_empty());
+            apply_capability_grant(root, command, wd, &mut verdict);
+            verdict
+        }
         Err(e) => PolicyVerdict::unchecked(command, &e),
     }
+}
+
+/// Applies an active local scoped capability grant to `verdict` when the
+/// decision is not a hard refusal. Soft denials are upgraded to
+/// [`PolicyStatus::Granted`] with `grant_id` / `granted_by` populated; hard
+/// blocks are never waived.
+pub(crate) fn apply_capability_grant(
+    repo_path: &str,
+    command: &str,
+    working_dir: Option<&str>,
+    verdict: &mut PolicyVerdict,
+) -> Option<crate::grants::CapabilityGrantMatch> {
+    let is_hard_block = verdict.blocks() && verdict.severity == "hard";
+    if is_hard_block {
+        return None;
+    }
+    let matched = crate::grants::check_grant_match(repo_path, command, working_dir)
+        .ok()
+        .flatten()?;
+    if verdict.blocks() {
+        verdict.status = PolicyStatus::Granted;
+        verdict.grant_id = matched.grant_id.clone();
+        verdict.granted_by = matched.granted_by.clone();
+    }
+    Some(matched)
 }
 
 /// Evaluates one file write against the write gate.
@@ -429,6 +459,178 @@ pub fn shell_quote(arg: &str) -> String {
         return arg.to_string();
     }
     format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Result of a non-executing policy dry-run evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyDryRunResult {
+    pub repo_path: String,
+    pub working_dir: String,
+    pub command: String,
+    pub status: PolicyStatus,
+    pub matched_rule: String,
+    pub severity: String,
+    pub reason: String,
+    pub verdict: PolicyVerdict,
+    pub active_grant: Option<crate::grants::CapabilityGrantMatch>,
+    pub sandbox_eligible: bool,
+    pub sandbox_backend: String,
+    pub sandbox_detail: String,
+}
+
+fn working_dir_inside_repo(
+    repo_root: &std::path::Path,
+    working_dir: Option<&str>,
+) -> (String, bool) {
+    let Some(raw) = working_dir.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (repo_root.to_string_lossy().into_owned(), true);
+    };
+    let p = std::path::Path::new(raw);
+    let candidate = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        repo_root.join(p)
+    };
+    if let Ok(canon) = candidate.canonicalize() {
+        let inside = canon.starts_with(repo_root);
+        return (canon.to_string_lossy().into_owned(), inside);
+    }
+    // Check lexical normalization when directory does not exist yet.
+    let mut stack = Vec::new();
+    let rel_or_abs = if p.is_absolute() {
+        match candidate.strip_prefix(repo_root) {
+            Ok(rel) => rel,
+            Err(_) => return (candidate.to_string_lossy().into_owned(), false),
+        }
+    } else {
+        p
+    };
+    for comp in rel_or_abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if stack.pop().is_none() {
+                    return (candidate.to_string_lossy().into_owned(), false);
+                }
+            }
+            std::path::Component::Normal(seg) => stack.push(seg.to_os_string()),
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return (candidate.to_string_lossy().into_owned(), false);
+            }
+        }
+    }
+    let mut resolved = repo_root.to_path_buf();
+    for seg in stack {
+        resolved.push(seg);
+    }
+    (resolved.to_string_lossy().into_owned(), true)
+}
+
+/// Evaluates policy, active capability grants, and OS sandbox eligibility for
+/// `(repo_path, command, working_dir)` without executing anything.
+pub fn evaluate_policy_dry_run(
+    repo_path: &str,
+    command: &str,
+    working_dir: Option<&str>,
+) -> PolicyDryRunResult {
+    let support = crate::procguard::sandbox::probe_sandbox_support();
+    let sandbox_backend = support.backend.as_str().to_string();
+
+    let canon_repo = match crate::engine::git_cli::validate_repo_path(repo_path) {
+        Ok(p) => p,
+        Err(reason) => {
+            let verdict =
+                PolicyVerdict::unchecked(command, &HarnessError::Unavailable(reason.clone()));
+            return PolicyDryRunResult {
+                repo_path: repo_path.to_string(),
+                working_dir: working_dir.unwrap_or_default().to_string(),
+                command: command.to_string(),
+                status: verdict.status,
+                matched_rule: String::new(),
+                severity: String::new(),
+                reason,
+                verdict,
+                active_grant: None,
+                sandbox_eligible: false,
+                sandbox_backend,
+                sandbox_detail: "invalid repository path".into(),
+            };
+        }
+    };
+    let canon_repo_str = canon_repo.to_string_lossy().into_owned();
+    let (resolved_wd, wd_inside_repo) = working_dir_inside_repo(&canon_repo, working_dir);
+
+    if command.trim().is_empty() {
+        let verdict = PolicyVerdict {
+            status: PolicyStatus::Blocked,
+            checked: true,
+            target: command.to_string(),
+            rule: "command.empty".into(),
+            severity: "hard".into(),
+            reason: "Command cannot be empty.".into(),
+            demoted: String::new(),
+            grant_id: String::new(),
+            granted_by: String::new(),
+            widened: String::new(),
+            degraded: Vec::new(),
+            task_id: String::new(),
+            detail: String::new(),
+            detail_code: "empty_command".into(),
+        };
+        return PolicyDryRunResult {
+            repo_path: canon_repo_str,
+            working_dir: resolved_wd,
+            command: command.to_string(),
+            status: verdict.status,
+            matched_rule: verdict.rule.clone(),
+            severity: verdict.severity.clone(),
+            reason: verdict.reason.clone(),
+            verdict,
+            active_grant: None,
+            sandbox_eligible: false,
+            sandbox_backend,
+            sandbox_detail: "empty command is not sandbox-eligible".into(),
+        };
+    }
+
+    let mut verdict = super::check_command_in_scope(Lane::Shared, &canon_repo_str, command).verdict;
+    let is_hard_block = verdict.blocks() && verdict.severity == "hard";
+    let active_grant =
+        apply_capability_grant(&canon_repo_str, command, Some(&resolved_wd), &mut verdict);
+
+    let sandbox_eligible = support.available && wd_inside_repo && !is_hard_block;
+    let sandbox_detail = if !support.available {
+        support.detail
+    } else if !wd_inside_repo {
+        format!("working_dir `{resolved_wd}` is outside repository root")
+    } else if is_hard_block {
+        format!("blocked by hard rule `{}`", verdict.rule)
+    } else {
+        support.detail
+    };
+
+    let reason = if !verdict.reason.is_empty() {
+        verdict.reason.clone()
+    } else if !verdict.detail.is_empty() {
+        verdict.detail.clone()
+    } else {
+        String::new()
+    };
+
+    PolicyDryRunResult {
+        repo_path: canon_repo_str,
+        working_dir: resolved_wd,
+        command: command.to_string(),
+        status: verdict.status,
+        matched_rule: verdict.rule.clone(),
+        severity: verdict.severity.clone(),
+        reason,
+        verdict,
+        active_grant,
+        sandbox_eligible,
+        sandbox_backend,
+        sandbox_detail,
+    }
 }
 
 #[cfg(test)]
@@ -583,6 +785,157 @@ mod tests {
             render_command(&["git", "commit", "-m", "it's"]),
             "git commit -m 'it'\\''s'"
         );
+    }
+
+    #[test]
+    fn dry_run_blocks_protected_paths_even_with_wildcard_grant() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let repo = dir.path().to_str().unwrap();
+
+        crate::grants::create_grant(
+            repo,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 60,
+                path_globs: vec!["**/*".into()],
+                argv_prefixes: vec!["touch".into()],
+                reason: "wildcard test".into(),
+                granted_by: None,
+            },
+        )
+        .unwrap();
+
+        let res = evaluate_policy_dry_run(repo, "touch .git/hooks/pre-commit", None);
+        assert_eq!(res.status, PolicyStatus::Blocked);
+        assert_eq!(res.matched_rule, crate::harness::SECURITY_PROTECTED_PATH);
+        assert!(res.active_grant.is_none());
+        assert!(!res.sandbox_eligible);
+    }
+
+    #[test]
+    fn dry_run_surfaces_matching_grant_and_sandbox_eligibility() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let sub = dir.path().join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        let repo = dir.path().to_str().unwrap();
+
+        let grant = crate::grants::create_grant(
+            repo,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 120,
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: vec!["cargo test".into()],
+                reason: "allow tests".into(),
+                granted_by: Some("tester".into()),
+            },
+        )
+        .unwrap();
+
+        let res = evaluate_policy_dry_run(repo, "cargo test --lib", Some("src"));
+        assert_eq!(
+            res.active_grant.as_ref().map(|m| m.grant_id.as_str()),
+            Some(grant.id.as_str())
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(res.sandbox_backend, "seatbelt");
+            assert!(res.sandbox_eligible);
+        }
+
+        let outside = evaluate_policy_dry_run(repo, "cargo test --lib", Some("/tmp"));
+        assert!(!outside.sandbox_eligible);
+    }
+
+    #[test]
+    fn dry_run_rejects_empty_command() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+
+        let res = evaluate_policy_dry_run(dir.path().to_str().unwrap(), "   ", None);
+        assert_eq!(res.status, PolicyStatus::Blocked);
+        assert_eq!(res.matched_rule, "command.empty");
+        assert!(!res.sandbox_eligible);
+    }
+
+    #[test]
+    fn apply_capability_grant_upgrades_soft_denial_and_never_upgrades_hard_denial() {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(dir.path())
+            .status_locked()
+            .unwrap();
+        assert!(status.success());
+        let repo = dir.path().to_str().unwrap();
+
+        let grant = crate::grants::create_grant(
+            repo,
+            crate::grants::CreateGrantRequest {
+                ttl_secs: 120,
+                path_globs: vec!["**/*".into()],
+                argv_prefixes: vec!["git".into()],
+                reason: "allow git push".into(),
+                granted_by: Some("operator".into()),
+            },
+        )
+        .unwrap();
+
+        let mut soft = PolicyVerdict::from_decision(
+            "git status",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.not_allowed".into(),
+                severity: "soft".into(),
+                reason: "not in allowlist".into(),
+                target: "git status".into(),
+                task_id: "TASK-1".into(),
+                ..Default::default()
+            },
+        );
+        let matched = apply_capability_grant(repo, "git status", None, &mut soft);
+        assert_eq!(
+            matched.as_ref().map(|m| m.grant_id.as_str()),
+            Some(grant.id.as_str())
+        );
+        assert_eq!(soft.status, PolicyStatus::Granted);
+        assert_eq!(soft.grant_id, grant.id);
+        assert_eq!(soft.granted_by, "operator");
+
+        let mut hard = PolicyVerdict::from_decision(
+            "git push --force",
+            RawDecision {
+                action: "deny".into(),
+                rule: "command.force_push".into(),
+                severity: "hard".into(),
+                reason: "force push forbidden".into(),
+                target: "git push --force".into(),
+                task_id: "TASK-1".into(),
+                ..Default::default()
+            },
+        );
+        assert!(apply_capability_grant(repo, "git push --force", None, &mut hard).is_none());
+        assert_eq!(hard.status, PolicyStatus::Blocked);
+        assert!(hard.grant_id.is_empty());
     }
 }
 

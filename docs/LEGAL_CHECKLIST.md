@@ -1,9 +1,10 @@
-# Ecosystem Open-Source Legal & Contribution Checklist
+# Ecosystem Open-Source Legal, Privacy & Contribution Checklist
 
-This document summarizes the unified licensing and contribution posture across
-the public ecosystem repositories (`GitPulse`, `DevCouncil`, `Manvi`, `Jarvis`,
-`gusset`, and `MarkDev`) and how it separates cleanly from hosted/source-available
-services such as `gitpulse-relay`.
+This document summarizes the unified licensing, privacy, telemetry, and
+contribution posture across the public ecosystem repositories (**Waylode**
+(`GitPulse`), `DevCouncil`, `Manvi`, `Jarvis`, `gusset`, and `MarkDev`) and
+how it separates cleanly from hosted/source-available services such as
+`gitpulse-relay`.
 
 ## 1. Dual License (`MIT OR Apache-2.0`)
 
@@ -58,15 +59,26 @@ contributors with legal forms:
 2. Keep the remediation commands in `CONTRIBUTING.md` (`git commit --amend -s`
    and `git rebase --signoff main`).
 
-## 3. Open-Core & Trademark Boundaries
+## 3. Open-Core, Privacy, Cryptography & Trademark Boundaries
 
 - **Code vs. Brand:** Permissive code licenses (`MIT OR Apache-2.0`) do not
   grant trademark rights. Keep [TRADEMARKS.md](../TRADEMARKS.md) explicit about
-  the `GitPulse` name and logo.
+  both the **Waylode** and historical **`GitPulse`** names and logos.
 - **Public OSS vs. Hosted Relay:** Hosted/commercial relay services (such as
   `gitpulse-relay`, licensed under `FCL-1.0-MIT`) live in separate repositories
-  with their own license files. Never mix FCL/proprietary files into the public
-  `MIT OR Apache-2.0` repositories.
+  with their own `LICENSE`, `SECURITY.md`, `PRIVACY.md`, and `NOTICE` files.
+  Never mix FCL/proprietary files into the public `MIT OR Apache-2.0`
+  repositories.
+- **Privacy & Telemetry Disclosures:** Maintain root [PRIVACY.md](../PRIVACY.md)
+  and [TELEMETRY.md](../TELEMETRY.md) accurately scoped to each branch/product
+  (`Waylode Primary` on `main` vs. opt-in `Waylode Labs` features).
+- **Cryptographic Software Notice:** Waylode uses standard open-source
+  cryptographic primitives (Noise `IK`, ChaCha20-Poly1305, Ed25519, X25519,
+  P-256, HKDF-SHA256, TLS 1.2+) solely for end-to-end encryption and
+  authentication of user-controlled developer sessions. Keep distribution and
+  export-classification notes updated before commercial app-store releases, and
+  do not claim an external third-party cryptographic audit has completed until a
+  signed third-party report is published.
 - **Vendored & Pinned Sub-Workspaces:** Third-party vendored crates
   (`src-tauri/framework/`, `src-tauri/vendored/`) retain their upstream licenses
   documented in [NOTICE](../NOTICE). Cross-repo mirrored manifests (such as

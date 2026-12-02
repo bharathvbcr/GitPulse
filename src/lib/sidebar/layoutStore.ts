@@ -1,5 +1,4 @@
 import { writable, type Readable } from "svelte/store";
-import { claimExplorer } from "../files/explorerHome";
 import { handleTablistKeydown } from "../dom/tablist";
 import {
   SIDEBAR_DEFAULT_WIDTH,
@@ -342,12 +341,11 @@ export function createSidebarNavStore(): SidebarNavStore {
 
   return {
     subscribe,
-    setView: (view) => {
-      const nextView = normalizeSidebarView(view);
-      update((current) => (current.view === nextView ? current : commit({ ...current, view: nextView })));
-      // Choosing the Explorer view is the reader moving the Explorer here.
-      if (nextView === "files") claimExplorer("sidebar");
-    },
+    setView: (view) =>
+      update((current) => {
+        const nextView = normalizeSidebarView(view);
+        return current.view === nextView ? current : commit({ ...current, view: nextView });
+      }),
     setOpenTarget: (openTarget) =>
       update((current) => {
         const nextTarget = normalizeSidebarOpenTarget(openTarget);
@@ -369,9 +367,92 @@ export const sidebarExplorerDocked: Readable<boolean> = {
   subscribe: sidebarExplorerDockedStore.subscribe,
 };
 
-export function setSidebarExplorerDocked(active: boolean): void {
+const sidebarExplorerRepoStore = writable<string | null>(null);
+
+/**
+ * The checkout the sidebar's Explorer is showing, or null while it shows no
+ * tree. Published by the sidebar so the dock can tell "the sidebar already
+ * shows this checkout" without reading the repository store itself (a dock
+ * panel is bound to the path it was given, never to the live current path).
+ */
+export const sidebarExplorerRepo: Readable<string | null> = {
+  subscribe: sidebarExplorerRepoStore.subscribe,
+};
+
+export function setSidebarExplorerDocked(active: boolean, repoPath: string | null = null): void {
   const next = Boolean(active);
+  sidebarExplorerRepoStore.set(next ? repoPath : null);
   if (currentSidebarExplorerDocked === next) return;
   currentSidebarExplorerDocked = next;
   sidebarExplorerDockedStore.set(next);
+}
+
+/**
+ * One file tree per checkout: while the sidebar shows the Explorer, the dock's
+ * Explorer control does not open a second tree. It asks the sidebar's tree to
+ * take the keyboard instead, through this counter (each request is a new
+ * number, so asking twice is two requests).
+ */
+export interface ExplorerRequest {
+  /** Each request is a new number, so asking twice is two requests. */
+  readonly n: number;
+  /** When it was asked (ms); a pane still loading answers a fresh one on mount. */
+  readonly at: number;
+}
+
+const sidebarExplorerFocusStore = writable<ExplorerRequest>({ n: 0, at: 0 });
+
+export const sidebarExplorerFocusRequest: Readable<ExplorerRequest> = {
+  subscribe: sidebarExplorerFocusStore.subscribe,
+};
+
+export function requestSidebarExplorerFocus(now: number = Date.now()): void {
+  sidebarExplorerFocusStore.update((req) => ({ n: req.n + 1, at: now }));
+}
+
+/**
+ * "Move Explorer to the dock": the sidebar hands the dock the checkout its
+ * tree was showing, so the dock's rail shows that same tree (not whatever
+ * worktree the dock's active tab happens to be in) until the rail closes or
+ * another tab is picked.
+ */
+export interface DockExplorerMove extends ExplorerRequest {
+  readonly checkout: string;
+}
+
+const dockExplorerMoveStore = writable<DockExplorerMove>({ n: 0, at: 0, checkout: "" });
+
+export const dockExplorerMove: Readable<DockExplorerMove> = {
+  subscribe: dockExplorerMoveStore.subscribe,
+};
+
+export function requestDockExplorer(checkout: string, now: number = Date.now()): void {
+  dockExplorerMoveStore.update((req) => ({ n: req.n + 1, at: now, checkout }));
+}
+
+/**
+ * The checkouts whose tree a visible dock rail is showing, one entry per dock
+ * panel (keyed by the panel, so a hidden panel clearing its own entry cannot
+ * clear another's). The Explorer page's rail yields to these the way it
+ * yields to the sidebar's: one file tree per checkout, sidebar > dock > page.
+ */
+const dockExplorerShownMap = new Map<symbol, string>();
+const dockExplorerReposStore = writable<readonly string[]>([]);
+
+export const dockExplorerRepos: Readable<readonly string[]> = {
+  subscribe: dockExplorerReposStore.subscribe,
+};
+
+export function setDockExplorerShown(panel: symbol, checkout: string | null): void {
+  const had = dockExplorerShownMap.get(panel) ?? null;
+  if (had === checkout) return;
+  if (checkout) dockExplorerShownMap.set(panel, checkout);
+  else dockExplorerShownMap.delete(panel);
+  dockExplorerReposStore.set([...dockExplorerShownMap.values()]);
+}
+
+/** A request young enough that a pane mounting now should still answer it. */
+export const EXPLORER_REQUEST_FRESH_MS = 2000;
+export function isFreshExplorerRequest(req: ExplorerRequest, now: number = Date.now()): boolean {
+  return req.n > 0 && now - req.at >= 0 && now - req.at <= EXPLORER_REQUEST_FRESH_MS;
 }

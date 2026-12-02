@@ -967,6 +967,10 @@ fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
     let preset = vec![
         (OsString::from("CARGO_BUILD_JOBS"), OsString::from("8")),
         (OsString::from("GOMAXPROCS"), OsString::from("1")),
+        (
+            OsString::from("CMAKE_BUILD_PARALLEL_LEVEL"),
+            OsString::from("6"),
+        ),
         (OsString::from("OTHER"), OsString::from("x")),
     ];
     let (set, note) = overflow_env(&preset);
@@ -974,16 +978,25 @@ fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
         set,
         vec![
             ("CARGO_BUILD_JOBS", "1".to_string()),
-            ("GOMAXPROCS", "1".to_string())
+            ("GOMAXPROCS", "1".to_string()),
+            ("CMAKE_BUILD_PARALLEL_LEVEL", "1".to_string())
         ]
     );
     let note = note.expect("overriding a preset value is said");
     assert!(note.contains("CARGO_BUILD_JOBS=8"), "{note}");
+    assert!(note.contains("CMAKE_BUILD_PARALLEL_LEVEL=6"), "{note}");
     assert!(
         !note.contains("GOMAXPROCS"),
         "already 1, nothing overridden: {note}"
     );
-    let env = exec_env(preset, &set, &[("CARGO_BUILD_JOBS", "16".into())]);
+    let env = exec_env(
+        preset,
+        &set,
+        &[
+            ("CARGO_BUILD_JOBS", "16".into()),
+            ("CMAKE_BUILD_PARALLEL_LEVEL", "16".into()),
+        ],
+    );
     let get = |k: &str| {
         env.iter()
             .find(|(n, _)| n == k)
@@ -991,6 +1004,7 @@ fn an_overflow_build_runs_with_one_job_even_over_a_preset_value() {
     };
     assert_eq!(get("CARGO_BUILD_JOBS").as_deref(), Some("1"));
     assert_eq!(get("GOMAXPROCS").as_deref(), Some("1"));
+    assert_eq!(get("CMAKE_BUILD_PARALLEL_LEVEL").as_deref(), Some("1"));
     assert_eq!(get("OTHER").as_deref(), Some("x"));
 
     let (_, quiet) = overflow_env(&[]);

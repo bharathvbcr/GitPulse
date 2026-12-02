@@ -11,14 +11,22 @@
    *   saw are announced (`maviNotices`), so a reload is quiet.
    */
   import { onMount, untrack } from "svelte";
+  import { get } from "svelte/store";
   import { maviStore } from "../../mavi/store.svelte";
   import { childTabNotice, maviNotices, moveMaviAttendance } from "../../mavi/notify";
   import { childTabs } from "../../mavi/childTabs.svelte";
   import { showMaviThread } from "../../mavi/navigate";
-  import type { ThreadStatus } from "../../mavi/threads";
+  import type { ThreadRecord, ThreadStatus } from "../../mavi/threads";
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
+  import { sessionAlerts, loadSessionAlerts } from "../../stores/sessionAlertsStore";
+  import {
+    notificationRoutingStore,
+    routeNotification,
+    type NotificationSeverity,
+  } from "../../notifications/routing";
+  import { getNotificationSettings } from "../../workbench/client";
   import { agentEvents } from "../../terminal/agentEvents";
   import { terminalAttendance } from "../../stores/sessionAlertsStore";
 
@@ -29,8 +37,34 @@
   const maviTabActive = $derived($repoStore.activeTab === "mavi");
   const seen = new Map<string, ThreadStatus>();
   const announced = new Map<string, number>();
+  let profileMutedRepos = $state<string[]>([]);
+
+  function recordRepoPath(record: ThreadRecord): string | null {
+    return record.target.kind === "local" ? record.target.root : record.target.dir;
+  }
+
+  function allowNotification(record: ThreadRecord, severity: NotificationSeverity): boolean {
+    const alerts = get(sessionAlerts).settings;
+    const prefs = get(notificationRoutingStore);
+    return routeNotification({
+      severity,
+      repoPath: recordRepoPath(record),
+      laneId: record.key,
+      enabled: alerts.enabled,
+      quietStart: alerts.quiet_start,
+      quietEnd: alerts.quiet_end,
+      prefs,
+      profileMutedRepos,
+    }).deliver;
+  }
 
   onMount(() => {
+    void loadSessionAlerts().catch(() => {});
+    void getNotificationSettings()
+      .then((settings) => {
+        profileMutedRepos = settings.muted_repository_ids;
+      })
+      .catch(() => {});
     // After first paint: starting Mavi must never delay opening a repository.
     const start = () => {
       void maviStore
@@ -63,7 +97,17 @@
       if (!announce || onScreen(threadKey)) return;
       const record = maviStore.record(threadKey);
       if (!record) return;
-      toastStore.warning(childTabNotice(card, record.title), { label: "Open", onClick: () => void showMaviThread(threadKey) });
+      const severity: NotificationSeverity =
+        card.state === "needs_input" ? "blocking" : card.state === "done" ? "complete" : "error";
+      if (!allowNotification(record, severity)) return;
+      const open = { label: "Open", onClick: () => void showMaviThread(threadKey) };
+      if (severity === "complete") {
+        toastStore.add({ kind: "info", severity, message: childTabNotice(card, record.title), action: open });
+      } else if (severity === "error") {
+        toastStore.add({ kind: "error", severity, message: childTabNotice(card, record.title), action: open });
+      } else {
+        toastStore.add({ kind: "warning", severity, message: childTabNotice(card, record.title), action: open });
+      }
     });
   });
 
@@ -110,9 +154,24 @@
         if (onScreen(notice.key)) continue;
         const record = maviStore.record(notice.key);
         if (!record) continue;
+        const severity: NotificationSeverity = notice.kind === "needs_you" ? "blocking" : "error";
+        if (!allowNotification(record, severity)) continue;
         const open = { label: "Open", onClick: () => void showMaviThread(notice.key) };
-        if (notice.kind === "needs_you") toastStore.warning(`“${record.title}” is waiting for your answer.`, open);
-        else toastStore.warning(`“${record.title}” stopped with an error.`, open);
+        if (notice.kind === "needs_you") {
+          toastStore.add({
+            kind: "warning",
+            severity: "blocking",
+            message: `“${record.title}” is waiting for your answer.`,
+            action: open,
+          });
+        } else {
+          toastStore.add({
+            kind: "error",
+            severity: "error",
+            message: `“${record.title}” stopped with an error.`,
+            action: open,
+          });
+        }
       }
     });
   });

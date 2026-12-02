@@ -13,6 +13,12 @@
    - `bun run vitest run scripts/update-privacy-contract.test.ts`
 4. **Contract parity** (after `[T-08]` and `[T-09]` land)
    - `cargo test --manifest-path src-tauri/Cargo.toml edition_contract`
+5. **Primary BYOK separation** (SC-007; a test after `[T-12]` lands)
+   - `rg -n "RelayCapability|is_primary_offline|evaluate_capability_gate|RemoteControlConfig" src-tauri/src/runner src-tauri/src/github/forge src-tauri/src/task_source src-tauri/src/insights/spend.rs` prints nothing
+6. **Public hygiene**
+   - `devmap doc-drift --json` (no findings, and no link to a private or ignored Labs document)
+   - `bun run vitest run scripts/owner-home-path-contract.test.ts scripts/brand-rename-contract.test.ts scripts/architecture-docs-contract.test.ts scripts/documented-counts-contract.test.ts scripts/archive-separation-contract.test.ts`
+   - Cross-check `contracts/edition-boundary.schema.json` against the sibling `DevCouncil/specs/003-stack-boundaries-and-non-overlap/contracts/ownership-matrix.json` and Manvi `specs/001`-`002` when those checkouts are present.
 
 ## Manual Review
 

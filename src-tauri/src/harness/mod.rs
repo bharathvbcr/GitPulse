@@ -211,6 +211,13 @@ fn judge_command_allowing(
 /// `hooks::serve_gate`). It is the one body both run, so they cannot disagree
 /// about what a scope is.
 pub(crate) fn check_command_in_scope(lane: Lane, repo_path: &str, command: &str) -> ScopedVerdict {
+    if let Some(protected) = command_protected_write_target(repo_path, command) {
+        return ScopedVerdict {
+            bound: false,
+            unscoped: None,
+            verdict: protected_agent_write_verdict(command, &protected),
+        };
+    }
     let ask =
         |scope: Option<&HostScope>| policy::check_command_on(lane, repo_path, command, scope, &[]);
     let caller = match hook_scope(repo_path) {
@@ -299,6 +306,7 @@ struct ShellToken<'a> {
 struct GitInvocation<'a> {
     tokens: Vec<ShellToken<'a>>,
     c_args: Vec<(usize, Option<usize>, String, bool)>,
+    dir_overrides: bool,
 }
 
 fn split_shell_clauses(command: &str) -> Vec<&str> {
@@ -618,20 +626,50 @@ fn is_git_command_word(tok: &ShellToken<'_>) -> bool {
     !tok.expands && (tok.text == "git" || tok.text.ends_with("/git"))
 }
 
+fn is_git_dir_env_assignment(word: &str) -> bool {
+    word.starts_with("GIT_DIR=") || word.starts_with("GIT_WORK_TREE=")
+}
+
+fn is_core_worktree_config(spec: &str) -> bool {
+    let key = spec.split('=').next().unwrap_or("");
+    key.eq_ignore_ascii_case("core.worktree")
+}
+
 fn parse_git_invocation(clause: &str) -> Option<GitInvocation<'_>> {
     let tokens = scan_shell_tokens(clause);
     let at = locate_git(&tokens)?;
-    let c_args = git_c_args(&tokens, at);
-    if c_args.is_empty() {
+    let (c_args, dir_overrides) = git_c_args_and_overrides(&tokens, at);
+    if c_args.is_empty() && !dir_overrides {
         return None;
     }
-    Some(GitInvocation { tokens, c_args })
+    Some(GitInvocation {
+        tokens,
+        c_args,
+        dir_overrides,
+    })
 }
 
+/// `(flag index, value index when separate, value, value expands)` for one `-C` flag.
+type GitCArgTuple = (usize, Option<usize>, String, bool);
+
 /// The `-C` global options of the git word at `at`: (flag index, value index
-/// when separate, value, value expands).
-fn git_c_args(tokens: &[ShellToken<'_>], at: usize) -> Vec<(usize, Option<usize>, String, bool)> {
+/// when separate, value, value expands), plus whether `--git-dir`,
+/// `--work-tree`, `GIT_DIR=`, `GIT_WORK_TREE=`, or `-c core.worktree=`
+/// overrides are present.
+fn git_c_args_and_overrides(tokens: &[ShellToken<'_>], at: usize) -> (Vec<GitCArgTuple>, bool) {
     let mut c_args = Vec::new();
+    let mut dir_overrides = tokens[..at].iter().any(|tok| {
+        !tok.is_redirect
+            && !tok.raw.starts_with(['\'', '"', '\\'])
+            && is_git_dir_env_assignment(&tok.text)
+    }) || {
+        // Also catch `env "GIT_DIR=..." git ...` where a wrapper passes the env assignment.
+        let pos = command_position(tokens);
+        pos < at
+            && tokens[pos..at]
+                .iter()
+                .any(|tok| !tok.is_redirect && is_git_dir_env_assignment(&tok.text))
+    };
     let mut i = at + 1;
     while i < tokens.len() {
         let tok = &tokens[i];
@@ -660,8 +698,43 @@ fn git_c_args(tokens: &[ShellToken<'_>], at: usize) -> Vec<(usize, Option<usize>
                 c_args.push((i, None, opt[2..].to_string(), tok.expands));
                 i + 1
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
-            | "--config-env" | "--attr-source" => {
+            "--git-dir" | "--work-tree" => {
+                dir_overrides = true;
+                if i + 1 < tokens.len() {
+                    i + 2
+                } else {
+                    i + 1
+                }
+            }
+            opt if opt.starts_with("--git-dir=") || opt.starts_with("--work-tree=") => {
+                dir_overrides = true;
+                i + 1
+            }
+            "-c" | "--config-env" => {
+                if i + 1 < tokens.len() {
+                    if is_core_worktree_config(&tokens[i + 1].text) {
+                        dir_overrides = true;
+                    }
+                    i + 2
+                } else {
+                    i + 1
+                }
+            }
+            opt if opt.starts_with("-c") && opt.len() > 2 => {
+                if is_core_worktree_config(&opt[2..]) {
+                    dir_overrides = true;
+                }
+                i + 1
+            }
+            opt if opt.starts_with("--config-env=") => {
+                if let Some(rest) = opt.strip_prefix("--config-env=") {
+                    if is_core_worktree_config(rest) {
+                        dir_overrides = true;
+                    }
+                }
+                i + 1
+            }
+            "--namespace" | "--super-prefix" | "--attr-source" => {
                 if i + 1 < tokens.len() {
                     i + 2
                 } else {
@@ -672,7 +745,7 @@ fn git_c_args(tokens: &[ShellToken<'_>], at: usize) -> Vec<(usize, Option<usize>
         };
         i = next;
     }
-    c_args
+    (c_args, dir_overrides)
 }
 
 /// The rule a `-C` that cannot be attributed to a git invocation is refused under.
@@ -790,7 +863,8 @@ fn locate_git(tokens: &[ShellToken<'_>]) -> Option<usize> {
             continue;
         }
         if is_git_command_word(&tokens[j]) {
-            if !git_c_args(tokens, j).is_empty() {
+            let (c_args, dir_overrides) = git_c_args_and_overrides(tokens, j);
+            if !c_args.is_empty() || dir_overrides {
                 return Some(j);
             }
             first.get_or_insert(j);
@@ -905,37 +979,77 @@ fn script_of(tokens: &[ShellToken<'_>], at: usize, kind: Evaluator) -> Option<St
 fn clause_has_unresolved_git_c(clause: &str, in_script: bool, depth: usize) -> bool {
     let tokens = scan_shell_tokens(clause);
     if locate_git(&tokens).is_some() {
-        return in_script && parse_git_invocation(clause).is_some();
+        return parse_git_invocation(clause).is_some_and(|inv| in_script || inv.dir_overrides);
     }
     // Unquoted words only: a quoted "git -C" is text being searched for or
     // printed, not a command.
     let mut seen_git = false;
+    let mut seen_dir_env = false;
     // A bare `-C` was read after git; the next word says whether it is a
     // search's context flag (`-C 3`) or git's -C aimed at a directory.
     let mut bare_c = false;
+    let mut bare_small_c = false;
     for tok in tokens.iter().filter(|tok| !tok.is_redirect) {
         if tok.quoted {
             if bare_c {
                 return true;
             }
+            if bare_small_c && is_core_worktree_config(&tok.text) {
+                return true;
+            }
+            bare_small_c = false;
             continue;
         }
         for word in tok.text.split_whitespace() {
+            if std::mem::take(&mut bare_small_c) {
+                if is_core_worktree_config(word) {
+                    return true;
+                }
+                continue;
+            }
             if std::mem::take(&mut bare_c) {
                 if is_context_count(word) {
                     continue;
                 }
                 return true;
             }
-            if seen_git && is_dash_c_text(word) {
-                match word.strip_prefix("-C") {
-                    Some("") => bare_c = true,
-                    Some(rest) if is_context_count(rest) => {}
-                    _ => return true,
-                }
+            if !seen_git && is_git_dir_env_assignment(word) {
+                seen_dir_env = true;
                 continue;
             }
+            if seen_git {
+                if is_dash_c_text(word) {
+                    match word.strip_prefix("-C") {
+                        Some("") => bare_c = true,
+                        Some(rest) if is_context_count(rest) => {}
+                        _ => return true,
+                    }
+                    continue;
+                }
+                if word == "--git-dir"
+                    || word == "--work-tree"
+                    || word.starts_with("--git-dir=")
+                    || word.starts_with("--work-tree=")
+                {
+                    return true;
+                }
+                if word == "-c" || word == "--config-env" {
+                    bare_small_c = true;
+                    continue;
+                }
+                if let Some(rest) = word
+                    .strip_prefix("-c")
+                    .or_else(|| word.strip_prefix("--config-env="))
+                {
+                    if is_core_worktree_config(rest) {
+                        return true;
+                    }
+                }
+            }
             if is_git_text(word) {
+                if seen_dir_env {
+                    return true;
+                }
                 seen_git = true;
             }
         }
@@ -1014,6 +1128,9 @@ pub(crate) fn has_divergent_relative_git_c(cwd: &Path, repo_root: &Path, command
         let Some(inv) = parse_git_invocation(clause) else {
             continue;
         };
+        if inv.dir_overrides {
+            continue;
+        }
         let mut cur_root = canon_root.clone();
         let mut cur_cwd = canon_cwd.clone();
         for (_, _, val, expands) in inv.c_args {
@@ -1059,6 +1176,9 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
         let Some(inv) = parse_git_invocation(clause) else {
             continue;
         };
+        if inv.dir_overrides {
+            continue;
+        }
         let mut cur = canon_caller.clone();
         let mut omit = vec![false; inv.tokens.len()];
         let mut resolved_all = true;
@@ -1118,7 +1238,409 @@ fn sibling_git_clauses(caller_root: &Path, command: &str) -> Vec<(PathBuf, Strin
 /// fence, and the file tools run far more often than anything else an agent
 /// does; asking would add a sidecar round trip to every edit for an answer
 /// (`task.absent`, demoted) that cannot change what the hook says.
+/// The rule an agent write to `.git/hooks/*`, `.mcp.json`, or
+/// `.claude/settings*.json` is refused under.
+pub(crate) const SECURITY_PROTECTED_PATH: &str = "security.protected_path";
+
+fn normalize_slash_components(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !parts.is_empty() {
+                    parts.pop();
+                }
+            }
+            std::path::Component::Normal(s) => {
+                parts.push(s.to_string_lossy().replace('\\', "/"));
+            }
+            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+        }
+    }
+    parts
+}
+
+fn resolve_existing_prefix_and_tail(path: &Path) -> PathBuf {
+    // Follow symlinks (including dangling symlinks) component-by-component up to 40 hops,
+    // then canonicalize the deepest existing ancestor so `/var` vs `/private/var` matches.
+    let mut cur = PathBuf::new();
+    let mut remaining: Vec<std::ffi::OsString> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::RootDir => {
+                cur.push(std::path::MAIN_SEPARATOR_STR);
+                None
+            }
+            std::path::Component::Prefix(p) => {
+                cur.push(p.as_os_str());
+                None
+            }
+            std::path::Component::CurDir => None,
+            std::path::Component::ParentDir => Some(std::ffi::OsString::from("..")),
+            std::path::Component::Normal(s) => Some(s.to_os_string()),
+        })
+        .collect();
+    remaining.reverse();
+
+    let mut hops = 0usize;
+    while let Some(seg) = remaining.pop() {
+        if seg == ".." {
+            cur.pop();
+            continue;
+        }
+        cur.push(&seg);
+        if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                if hops >= 40 {
+                    break;
+                }
+                if let Ok(target) = std::fs::read_link(&cur) {
+                    hops += 1;
+                    if target.is_absolute() {
+                        cur = PathBuf::new();
+                    } else {
+                        cur.pop();
+                    }
+                    let mut expanded: Vec<std::ffi::OsString> = target
+                        .components()
+                        .filter_map(|c| match c {
+                            std::path::Component::RootDir => {
+                                cur.push(std::path::MAIN_SEPARATOR_STR);
+                                None
+                            }
+                            std::path::Component::Prefix(p) => {
+                                cur.push(p.as_os_str());
+                                None
+                            }
+                            std::path::Component::CurDir => None,
+                            std::path::Component::ParentDir => Some(std::ffi::OsString::from("..")),
+                            std::path::Component::Normal(s) => Some(s.to_os_string()),
+                        })
+                        .collect();
+                    expanded.reverse();
+                    remaining.extend(expanded);
+                }
+            }
+        }
+    }
+
+    let mut tail = Vec::new();
+    let mut probe = cur.clone();
+    loop {
+        if let Ok(canon) = probe.canonicalize() {
+            let mut resolved = canon;
+            for seg in tail.into_iter().rev() {
+                resolved.push(seg);
+            }
+            return resolved;
+        }
+        let Some(name) = probe.file_name().map(|s| s.to_os_string()) else {
+            return cur;
+        };
+        tail.push(name);
+        if !probe.pop() {
+            return cur;
+        }
+    }
+}
+
+fn components_match_protected_target(
+    parts: &[String],
+    repo_relative: bool,
+) -> Option<&'static str> {
+    if parts.is_empty() {
+        return None;
+    }
+    // `.git/hooks` or `.git/hooks/*` anywhere in path (covers repo, submodules, linked worktree hooks).
+    for win in parts.windows(2) {
+        if win[0].eq_ignore_ascii_case(".git") && win[1].eq_ignore_ascii_case("hooks") {
+            return Some(".git/hooks/*");
+        }
+    }
+    // `.claude/settings*.json` in `.claude` directory.
+    for win in parts.windows(2) {
+        if win[0].eq_ignore_ascii_case(".claude") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower.starts_with("settings") && lower.ends_with(".json") {
+                return Some(".claude/settings*.json");
+            }
+        }
+    }
+    // `.mcp.json` at repository root (avoid blocking e.g. `plugins/waylode/.mcp.json`).
+    if repo_relative && parts.len() == 1 && parts[0].eq_ignore_ascii_case(".mcp.json") {
+        return Some(".mcp.json");
+    }
+    // `.waylode/ci.toml`, `.waylode/hooks.*`, `.waylode/capability-grants.json`,
+    // `.gitpulse/hooks.toml`, `.gitpulse/hooks.json`, `.devcouncil/harness-grants.json`
+    // (declarative CI / hook / grant-ledger configs must not be modified by agents).
+    for win in parts.windows(2) {
+        if win[0].eq_ignore_ascii_case(".waylode") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower == "capability-grants.json" {
+                return Some(".waylode/capability-grants.json");
+            }
+            if lower == "ci.toml" || lower.starts_with("hooks.") {
+                return Some(".waylode/ci.toml");
+            }
+        }
+        if win[0].eq_ignore_ascii_case(".gitpulse") {
+            let lower = win[1].to_ascii_lowercase();
+            if lower == "ci.toml" || lower.starts_with("hooks.") {
+                return Some(".gitpulse/hooks.*");
+            }
+        }
+        if win[0].eq_ignore_ascii_case(".devcouncil")
+            && win[1].eq_ignore_ascii_case("harness-grants.json")
+        {
+            return Some(".devcouncil/harness-grants.json");
+        }
+    }
+    None
+}
+
+fn is_protected_agent_write_path(repo_path: &str, file_path: &str) -> Option<&'static str> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized_raw = trimmed.replace('\\', "/");
+    let raw_path = Path::new(&normalized_raw);
+    let repo = Path::new(repo_path);
+
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        repo.join(raw_path)
+    };
+
+    // 1. Lexical check relative to repo_path when inside repo_path (or already relative).
+    if !raw_path.is_absolute() {
+        let mut stack: Vec<String> = Vec::new();
+        let mut escaped = false;
+        for comp in raw_path.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if stack.pop().is_none() {
+                        escaped = true;
+                        break;
+                    }
+                }
+                std::path::Component::Normal(s) => {
+                    stack.push(s.to_string_lossy().into_owned());
+                }
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
+            }
+        }
+        if !escaped {
+            if let Some(hit) = components_match_protected_target(&stack, true) {
+                return Some(hit);
+            }
+        }
+    } else if let Ok(rel) = raw_path.strip_prefix(repo) {
+        let rel_parts = normalize_slash_components(rel);
+        if let Some(hit) = components_match_protected_target(&rel_parts, true) {
+            return Some(hit);
+        }
+    } else {
+        let abs_parts = normalize_slash_components(raw_path);
+        if let Some(hit) = components_match_protected_target(&abs_parts, false) {
+            return Some(hit);
+        }
+    }
+
+    // 2. Symlink-resolved check against canonicalized repo_path when available on disk.
+    let resolved_target = resolve_existing_prefix_and_tail(&joined);
+    if let Ok(canon_repo) = repo.canonicalize() {
+        if let Ok(rel) = resolved_target.strip_prefix(&canon_repo) {
+            let rel_parts = normalize_slash_components(rel);
+            if let Some(hit) = components_match_protected_target(&rel_parts, true) {
+                return Some(hit);
+            }
+        }
+    }
+    let resolved_parts = normalize_slash_components(&resolved_target);
+    components_match_protected_target(&resolved_parts, false)
+}
+
+fn protected_agent_write_verdict(target: &str, kind: &str) -> PolicyVerdict {
+    PolicyVerdict {
+        status: PolicyStatus::Blocked,
+        checked: true,
+        target: target.to_string(),
+        rule: SECURITY_PROTECTED_PATH.to_string(),
+        severity: "hard".to_string(),
+        reason: format!(
+            "Refusing agent write to protected configuration/hook surface ({kind}): `{target}`"
+        ),
+        demoted: String::new(),
+        grant_id: String::new(),
+        granted_by: String::new(),
+        widened: String::new(),
+        degraded: Vec::new(),
+        task_id: String::new(),
+        detail: format!(
+            "GitPulse blocks automated writes to `{kind}` to prevent hook or MCP/settings escalation."
+        ),
+        detail_code: "protected_path".to_string(),
+    }
+}
+
+fn clause_protected_write_target(repo_path: &str, clause: &str, depth: usize) -> Option<String> {
+    let tokens = scan_shell_tokens(clause);
+
+    // 1. Output redirections (`>`, `>>`, `>|`, `&>`, `&>>`, `1>`, `2>`, ...; exclude `2>&1`).
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = &tokens[idx];
+        if tok.is_redirect && !tok.text.ends_with('&') && tok.text.contains('>') {
+            if let Some(next) = tokens.get(idx + 1) {
+                if is_protected_agent_write_path(repo_path, &next.text).is_some() {
+                    return Some(next.text.clone());
+                }
+            }
+            idx += 2;
+            continue;
+        }
+        idx += 1;
+    }
+
+    // 2. File-mutating commands in command position (past assignments & COMMAND_WRAPPERS).
+    let mut at = command_position(&tokens);
+    while at < tokens.len() && is_command_wrapper(&tokens[at]) {
+        at += 1;
+        while at < tokens.len() && (tokens[at].is_redirect || tokens[at].text.starts_with('-')) {
+            if tokens[at].is_redirect {
+                at += 2;
+            } else {
+                at += 1;
+            }
+        }
+    }
+    if at < tokens.len() {
+        let cmd_name = tokens[at]
+            .text
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let args: Vec<&str> = tokens[at + 1..]
+            .iter()
+            .filter(|t| !t.is_redirect)
+            .map(|t| t.text.as_str())
+            .collect();
+        let candidate = match cmd_name.as_str() {
+            "tee" | "touch" | "truncate" | "rm" | "rmdir" => args
+                .iter()
+                .copied()
+                .find(|a| {
+                    !a.starts_with('-') && is_protected_agent_write_path(repo_path, a).is_some()
+                })
+                .map(str::to_string),
+            "chmod" | "chown" => args
+                .iter()
+                .copied()
+                .filter(|a| !a.starts_with('-'))
+                .skip(1)
+                .find(|a| is_protected_agent_write_path(repo_path, a).is_some())
+                .map(str::to_string),
+            "cp" | "mv" | "ln" | "install" => {
+                // Destination can be last positional arg or `-t <dir>` / `--target-directory=<dir>`.
+                let mut target_dir: Option<&str> = None;
+                let mut pos_args = Vec::new();
+                let mut k = 0usize;
+                while k < args.len() {
+                    if args[k] == "-t" || args[k] == "--target-directory" {
+                        target_dir = args.get(k + 1).copied();
+                        k += 2;
+                        continue;
+                    }
+                    if let Some(dir) = args[k].strip_prefix("--target-directory=") {
+                        target_dir = Some(dir);
+                        k += 1;
+                        continue;
+                    }
+                    if !args[k].starts_with('-') {
+                        pos_args.push(args[k]);
+                    }
+                    k += 1;
+                }
+                if let Some(dir) = target_dir {
+                    pos_args
+                        .iter()
+                        .filter_map(|src| Path::new(src).file_name())
+                        .map(|name| Path::new(dir).join(name).to_string_lossy().into_owned())
+                        .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                } else {
+                    pos_args
+                        .last()
+                        .copied()
+                        .filter(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                        .map(str::to_string)
+                }
+            }
+            "dd" => args
+                .iter()
+                .filter_map(|a| a.strip_prefix("of="))
+                .find(|dest| is_protected_agent_write_path(repo_path, dest).is_some())
+                .map(str::to_string),
+            "sed"
+                if args.iter().any(|a| {
+                    *a == "-i"
+                        || a.starts_with("-i")
+                        || *a == "--in-place"
+                        || a.starts_with("--in-place=")
+                }) =>
+            {
+                args.iter()
+                    .copied()
+                    .find(|a| {
+                        !a.starts_with('-') && is_protected_agent_write_path(repo_path, a).is_some()
+                    })
+                    .map(str::to_string)
+            }
+            _ => None,
+        };
+        if candidate.is_some() {
+            return candidate;
+        }
+    }
+
+    // 3. Recurse into evaluated scripts (`bash -c '...'`, `sh -c "..."`, `eval "..."`).
+    if depth < MAX_SCRIPT_DEPTH {
+        if let Some((eval_at, kind)) = locate_evaluator(&tokens) {
+            if let Some(script) = script_of(&tokens, eval_at, kind) {
+                for inner in split_shell_clauses(&script) {
+                    if let Some(hit) = clause_protected_write_target(repo_path, inner, depth + 1) {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn command_protected_write_target(repo_path: &str, command: &str) -> Option<String> {
+    for clause in split_shell_clauses(command) {
+        if let Some(hit) = clause_protected_write_target(repo_path, clause, 0) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 pub(crate) fn check_file_in_scope(repo_path: &str, file_path: &str, op: &str) -> FileScopeCheck {
+    if op != "read" {
+        if let Some(kind) = is_protected_agent_write_path(repo_path, file_path) {
+            return FileScopeCheck::Judged(Box::new(ScopedVerdict {
+                bound: false,
+                unscoped: None,
+                verdict: protected_agent_write_verdict(file_path, kind),
+            }));
+        }
+    }
     match hook_scope(repo_path) {
         HookScope::Declared(scope) => FileScopeCheck::Judged(Box::new(ScopedVerdict {
             bound: true,
@@ -1162,6 +1684,15 @@ pub(crate) fn check_file_in_other_checkout(
     nested_in_session: Option<&str>,
     op: &str,
 ) -> FileScopeCheck {
+    if op != "read" {
+        if let Some(kind) = is_protected_agent_write_path(owner_root, owner_target) {
+            return FileScopeCheck::Judged(Box::new(ScopedVerdict {
+                bound: false,
+                unscoped: None,
+                verdict: protected_agent_write_verdict(owner_target, kind),
+            }));
+        }
+    }
     // A repository nested under the session's checkout (a submodule or an
     // independent clone) used to be judged by the session's own plan at its
     // path there. It still is, first, so owning it separately can only add a
@@ -2971,13 +3502,16 @@ done
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "pre-existing on main: lane C attack: --git-dir/--work-tree, GIT_DIR/GIT_WORK_TREE and -c core.worktree aim git at the sibling with no -C; parse_git_invocation skips the values and nothing judges them (pre-existing: main skips them identically)"]
     fn lane_c_git_dir_and_work_tree_spellings_are_judged_or_refused() {
         lane_c_assert_covered(&[
             "git --git-dir=../{R}/.git --work-tree=../{R} checkout -- x",
+            "git --git-dir=../{R}/.git checkout -- x",
             "git --work-tree=../{R} checkout -- x",
+            "git --work-tree ../{R} checkout -- x",
             "GIT_DIR=../{R}/.git GIT_WORK_TREE=../{R} git checkout -- x",
+            "env GIT_DIR=../{R}/.git git checkout -- x",
             "git -c core.worktree=../{R} checkout -- x",
+            "git -ccore.worktree=../{R} checkout -- x",
         ]);
     }
 
@@ -3398,5 +3932,132 @@ mod settle_tests {
         let (result, calls, slept) = run(vec![Err(deferred())], Duration::ZERO);
         assert_eq!(result.expect_err("refused").code, DEFERRED_WORKTREE);
         assert_eq!((calls, slept), (1, 0));
+    }
+}
+
+#[cfg(test)]
+mod security_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn benign_git_dash_c_config_is_not_treated_as_dir_override() {
+        for command in [
+            "git -c user.name=Alice status",
+            "git -c diff.color=always diff",
+            "git -c core.autocrlf=false status",
+            "echo \"git --git-dir=../other/.git status\"",
+        ] {
+            assert!(
+                unresolved_git_c(command).is_none(),
+                "{command:?} should not be flagged as dir override"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_git_dir_overrides_without_command_position_still_block() {
+        for command in [
+            "strace git --git-dir=../other/.git checkout -- x",
+            "strace GIT_DIR=../other/.git git checkout -- x",
+            "strace git -c core.worktree=../other checkout -- x",
+            "bash -c 'git --work-tree=../other checkout -- x'",
+        ] {
+            assert!(
+                unresolved_git_c(command).is_some(),
+                "{command:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn check_file_and_command_block_protected_agent_write_surfaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::test_support::git_in(root, &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(root);
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join(".claude")).unwrap();
+        let root_str = root.to_str().unwrap();
+
+        for target in [
+            ".git/hooks/pre-commit",
+            "./.git/hooks/post-checkout",
+            ".mcp.json",
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".waylode/ci.toml",
+            ".waylode/hooks.toml",
+            ".waylode/capability-grants.json",
+            ".devcouncil/harness-grants.json",
+            ".gitpulse/hooks.toml",
+            ".gitpulse/hooks.json",
+        ] {
+            match check_file_in_scope(root_str, target, "modify") {
+                FileScopeCheck::Judged(j) => {
+                    assert!(j.verdict.blocks(), "expected block for {target}");
+                    assert_eq!(j.verdict.rule, SECURITY_PROTECTED_PATH);
+                }
+                FileScopeCheck::Unbound { .. } => {
+                    panic!("expected protected path guard for {target}, got Unbound")
+                }
+            }
+        }
+
+        // Symlink inside repo pointing into .git/hooks must also be blocked.
+        #[cfg(unix)]
+        {
+            let link = root.join("sneaky-hook");
+            std::os::unix::fs::symlink(root.join(".git/hooks/pre-commit"), &link).unwrap();
+            match check_file_in_scope(root_str, "sneaky-hook", "create") {
+                FileScopeCheck::Judged(j) => {
+                    assert!(j.verdict.blocks(), "expected symlinked hook write to block");
+                    assert_eq!(j.verdict.rule, SECURITY_PROTECTED_PATH);
+                }
+                FileScopeCheck::Unbound { .. } => panic!("symlink into .git/hooks bypassed guard"),
+            }
+        }
+
+        // Subdirectory .mcp.json (like plugins/waylode/.mcp.json) and reads are not blocked.
+        assert!(matches!(
+            check_file_in_scope(root_str, "plugins/waylode/.mcp.json", "modify"),
+            FileScopeCheck::Unbound { .. }
+        ));
+        assert!(matches!(
+            check_file_in_scope(root_str, ".mcp.json", "read"),
+            FileScopeCheck::Unbound { .. }
+        ));
+
+        // Bash command write guard (including redirections, tee, cp, and bash -c).
+        for cmd in [
+            "echo '#!/bin/sh' > .git/hooks/pre-commit",
+            "tee .mcp.json <<< '{}'",
+            "cp /tmp/evil.json .claude/settings.local.json",
+            "bash -c 'cat > .claude/settings.json'",
+            "echo 'replace_auto = true' > .waylode/ci.toml",
+            "echo '[]' > .waylode/capability-grants.json",
+            "cp /tmp/evil.json .waylode/capability-grants.json",
+            "tee .devcouncil/harness-grants.json <<< '[]'",
+            "tee .gitpulse/hooks.toml <<< 'bad = 1'",
+            "cp /tmp/evil.json .gitpulse/hooks.json",
+        ] {
+            let v = check_command_in_scope(Lane::Shared, root_str, cmd);
+            assert!(
+                v.verdict.blocks(),
+                "expected bash command block for {cmd:?}"
+            );
+            assert_eq!(v.verdict.rule, SECURITY_PROTECTED_PATH);
+        }
+
+        // Read-only commands inspecting `.mcp.json` / `.claude/settings.json` are allowed.
+        for read_cmd in [
+            "cat .mcp.json",
+            "jq . .claude/settings.json",
+            "sed -n '1,10p' .claude/settings.local.json",
+        ] {
+            assert!(
+                command_protected_write_target(root_str, read_cmd).is_none(),
+                "read command {read_cmd:?} must not be treated as protected write"
+            );
+        }
     }
 }

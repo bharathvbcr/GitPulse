@@ -50,7 +50,10 @@
   import { untrack } from "svelte";
   import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
   import GlobalCleaner from "./GlobalCleaner.svelte";
+  import LazyView, { type ViewLoader } from "./LazyView.svelte";
+  const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
   let cleanerOpen = $state(false);
+  let runnersOpen = $state(false);
   /**
    * The Fleet dashboard: every open repository, and every recent one, on a
    * single grid.
@@ -742,9 +745,15 @@
     <FleetTotals totals={totalStrip} />
   </header>
 
-  <div class="shrink-0 px-4 py-2">
+  <div class="shrink-0 px-4 py-2 flex flex-wrap items-center gap-2">
     <button class="gp-btn" data-size="sm" aria-expanded={cleanerOpen} onclick={() => cleanerOpen = !cleanerOpen}>Global build cleaner</button>
-    {#if cleanerOpen}<div class="max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
+    <button class="gp-btn" data-size="sm" aria-expanded={runnersOpen} data-testid="fleet-runners-toggle" onclick={() => runnersOpen = !runnersOpen}>SSH Runners &amp; Cloud VMs</button>
+    {#if cleanerOpen}<div class="w-full max-h-[60vh] overflow-auto py-4"><GlobalCleaner /></div>{/if}
+    {#if runnersOpen}
+      <div class="w-full max-h-[70vh] overflow-auto py-2">
+        <LazyView load={loadRunnersPanel} name="Remote SSH Runners" props={{ active: active && runnersOpen }} />
+      </div>
+    {/if}
   </div>
 
   <!-- Fleet Pulse: the workspace's rhythm, from what the cheap sweep already read. -->

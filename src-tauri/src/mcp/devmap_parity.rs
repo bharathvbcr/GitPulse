@@ -3,7 +3,7 @@
 //! Upstream `devmap_serve::mcp::TOOL_NAMES` is the published surface of the
 //! standalone `devmap mcp` server. Waylode does not vendor that crate (it
 //! pulls `hyper` / HTTP transport crates Waylode does not otherwise need);
-//! instead this module serves a subset of it (11 of upstream's tools) with
+//! instead this module serves a subset of it (12 of upstream's tools) with
 //! in-process dispatch through [`crate::codeintel`]. That every name served
 //! here is one upstream publishes is checked by `scripts/check-schema-parity.mjs`
 //! against `TOOL_NAMES` at the DevCouncil commit vendored in VENDOR.json.
@@ -41,6 +41,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "devmap_preview",
     "devmap_explore",
     "devmap_affected_tests",
+    "devmap_ask_evidence",
 ];
 
 fn depth_spec() -> Spec {
@@ -218,6 +219,17 @@ tool_args! {
         budget: Option<u32> = budget_spec(),
         depth: Option<usize> = depth_spec(),
         min_confidence: Option<f32> = confidence_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct AskEvidenceArgs {
+        repo_path: String = repo_spec(),
+        query: String = path_spec("A plain-language question or description of behaviour."),
+        budget: Option<u32> = budget_spec(),
+        min_confidence: Option<f32> = confidence_spec(),
+        paths: Option<Vec<String>> = paths_spec(),
+        languages: Option<Vec<String>> = languages_spec(),
     }
 }
 
@@ -399,25 +411,103 @@ fn explore_output_schema() -> Value {
     )
 }
 
+fn affected_test_item_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": { "type": "string" },
+            "depth": { "type": "integer", "minimum": 0 },
+            "symbols": { "type": "array", "items": { "type": "string" } },
+            "reached_symbols": { "type": "integer", "minimum": 0 }
+        },
+        "required": ["path", "depth", "symbols", "reached_symbols"]
+    })
+}
+
 fn affected_tests_output_schema() -> Value {
     composite_schema(
         json!({
             "targets": { "type": "array", "items": { "type": "string" } },
-            "tests": envelope_schema(json!({
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "depth": { "type": "integer", "minimum": 0 },
-                    "symbols": { "type": "array", "items": { "type": "string" } },
-                    "reached_symbols": { "type": "integer", "minimum": 0 }
-                },
-                "required": ["path", "depth", "symbols", "reached_symbols"]
-            })),
+            "tests": envelope_schema(affected_test_item_schema()),
             "blast_radius": blast_radius_schema(),
             "fail_closed": { "type": "boolean" },
             "fail_closed_reason": { "type": ["string", "null"] }
         }),
         &["targets", "tests", "blast_radius", "fail_closed"],
+    )
+}
+
+fn ask_evidence_output_schema() -> Value {
+    composite_schema(
+        json!({
+            "source_freshness": { "type": "object" },
+            "files": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string" },
+                        "role": { "type": "string", "enum": ["implementation", "test"] },
+                        "score": { "type": "number" },
+                        "units": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "symbol_name": { "type": "string" },
+                                    "file_path": { "type": "string" },
+                                    "kind": { "type": "string" },
+                                    "span_start_line": { "type": "integer" },
+                                    "span_end_line": { "type": "integer" },
+                                    "source_span": { "type": "string" },
+                                    "source_unavailable_reason": { "type": ["string", "null"] },
+                                    "source_span_omitted_bytes": { "type": ["integer", "null"] },
+                                    "score": { "type": "number" },
+                                    "qualified_name": { "type": "string" },
+                                    "role": { "type": "string", "enum": ["implementation", "test"] },
+                                    "calls": { "type": "array", "items": { "type": "string" } },
+                                    "called_by": { "type": "array", "items": { "type": "string" } },
+                                    "contained_in": { "type": ["string", "null"] }
+                                },
+                                "required": [
+                                    "symbol_name",
+                                    "file_path",
+                                    "kind",
+                                    "span_start_line",
+                                    "span_end_line",
+                                    "source_span",
+                                    "score",
+                                    "qualified_name",
+                                    "role"
+                                ]
+                            }
+                        }
+                    },
+                    "required": ["file_path", "role", "score", "units"]
+                }
+            },
+            "related_tests": envelope_schema(affected_test_item_schema()),
+            "coverage_gap": { "type": ["string", "null"] },
+            "shown": { "type": "integer", "minimum": 0 },
+            "hidden": { "type": "integer", "minimum": 0 },
+            "total": { "type": "integer", "minimum": 0 },
+            "truncated": { "type": "boolean" },
+            "tokens_used": { "type": "integer", "minimum": 0 },
+            "resolution": { "type": ["string", "object"] },
+            "walk_incomplete": { "type": ["string", "null"] },
+            "scope": { "type": ["object", "null"] }
+        }),
+        &[
+            "source_freshness",
+            "files",
+            "related_tests",
+            "shown",
+            "hidden",
+            "total",
+            "truncated",
+            "tokens_used",
+            "resolution",
+        ],
     )
 }
 
@@ -491,7 +581,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "devmap_preview",
             "DevMap preview",
-            "Speculative edit preview. GitPulse's in-process path is parser-free; this tool reports unavailable and points at `devmap preview` / global `devmap mcp` when parse is required.",
+            "Speculative edit preview: proxies to `devmap preview --json` in a repository a person approved when `devmap` is available on PATH, and otherwise answers `available: false` with the reason (the binary is missing, or the repository is readable without an approval but running devmap in it needs one).",
             PreviewArgs::properties(),
             &PreviewArgs::required(),
             preview_output_schema(),
@@ -511,6 +601,14 @@ pub fn tool_definitions() -> Vec<Value> {
             AffectedTestsArgs::properties(),
             &AffectedTestsArgs::required(),
             affected_tests_output_schema(),
+        ),
+        tool(
+            "devmap_ask_evidence",
+            "DevMap ask evidence",
+            "Plain-language behaviour query returning ranked files with verbatim source, call relations between hits, and reachable test files.",
+            AskEvidenceArgs::properties(),
+            &AskEvidenceArgs::required(),
+            ask_evidence_output_schema(),
         ),
     ]
 }
@@ -610,12 +708,12 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
         }
         "devmap_preview" => {
             let a: PreviewArgs = parse(name, arguments)?;
-            Ok(json!(crate::codeintel::preview(
+            Ok(proxy_devmap_preview(
                 &a.repo_path,
                 &a.file,
                 &a.content,
-                a.budget
-            )))
+                a.budget,
+            ))
         }
         "devmap_explore" => {
             let a: ExploreArgs = parse(name, arguments)?;
@@ -646,8 +744,162 @@ pub fn handle(name: &str, arguments: &Value) -> Result<Value, CommandError> {
                 bounds(a.depth, a.min_confidence)
             )))
         }
+        "devmap_ask_evidence" => {
+            let a: AskEvidenceArgs = parse(name, arguments)?;
+            let paths = a.paths.unwrap_or_default();
+            let languages = a.languages.unwrap_or_default();
+            Ok(json!(crate::codeintel::ask_evidence_with(
+                &a.repo_path,
+                &a.query,
+                a.budget,
+                a.min_confidence,
+                &paths,
+                &languages,
+                true,
+            )))
+        }
         _ => Err(format!("Unknown tool: {name}").into()),
     }
+}
+
+fn preview_unavailable(file: &str, reason: impl Into<String>) -> Value {
+    json!({
+        "available": false,
+        "reason": reason.into(),
+        "file_path": file,
+        "delta_available": false,
+    })
+}
+
+fn proxy_devmap_preview(repo_path: &str, file: &str, content: &str, budget: Option<u32>) -> Value {
+    // Trust is decided before anything else, so the answer for a repository
+    // does not depend on whether `devmap` happens to be on this host's PATH.
+    // A repository that names a program is refused, as every other devmap_*
+    // read refuses it.
+    let repo = match crate::engine::git_cli::validate_repo_git_safe(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => return preview_unavailable(file, e.into_message()),
+    };
+    // An inert repository is readable without an approval, but the preview runs
+    // the `devmap` program in it, which only an approval allows.
+    if crate::repository_trust::require(&repo).is_err() {
+        return preview_unavailable(
+            file,
+            format!(
+                "devmap_preview runs the devmap program, which Waylode starts only in a repository a person approved; \
+                 this one is readable without an approval, so the other devmap_* reads answer here. Approve it in Waylode \
+                 or with {}, or run `devmap preview` yourself",
+                crate::repository_trust::trust_command(&repo)
+            ),
+        );
+    }
+    let binary = match crate::devmap::cli::resolve_binary() {
+        Ok(b) => b,
+        Err(_) => {
+            return json!(crate::codeintel::preview(repo_path, file, content, budget));
+        }
+    };
+    proxy_devmap_preview_with(
+        &binary.path,
+        repo_path,
+        file,
+        content,
+        budget,
+        |bin, repo, args, stdin| {
+            let cmd = crate::engine::process::build_capture_command(
+                bin,
+                args,
+                Some(repo),
+                &[],
+                None,
+                None,
+            );
+            crate::engine::process::run_bounded_capped(
+                cmd,
+                "devmap",
+                crate::devmap::cli::PREVIEW_DEADLINE,
+                Some(stdin),
+                crate::devmap::cli::STDOUT_CAP,
+            )?
+            .require_complete("devmap")
+            .map(|run| (run.success, run.status_code, run.stdout, run.stderr))
+        },
+    )
+}
+
+fn proxy_devmap_preview_with<F>(
+    binary_path: &str,
+    repo_path: &str,
+    file: &str,
+    content: &str,
+    budget: Option<u32>,
+    runner: F,
+) -> Value
+where
+    F: FnOnce(
+        &str,
+        &std::path::Path,
+        &[&str],
+        &[u8],
+    ) -> Result<(bool, i32, Vec<u8>, Vec<u8>), CommandError>,
+{
+    if file.trim().is_empty() {
+        return preview_unavailable(file, "file must not be blank");
+    }
+    let repo = match crate::engine::git_cli::validate_repo(repo_path) {
+        Ok(repo) => repo,
+        Err(e) => return preview_unavailable(file, e.into_message()),
+    };
+    let repo_str = repo.to_string_lossy().into_owned();
+    let budget_str = budget.map(|b| b.to_string());
+    let mut args: Vec<&str> = vec![
+        "preview",
+        "--file",
+        file,
+        "--content",
+        "-",
+        "--root",
+        &repo_str,
+        "--json",
+        "--progress",
+        "never",
+    ];
+    if let Some(b) = budget_str.as_deref() {
+        args.push("--budget");
+        args.push(b);
+    }
+    let (success, status_code, stdout, stderr) =
+        match runner(binary_path, &repo, &args, content.as_bytes()) {
+            Ok(out) => out,
+            Err(e) => return preview_unavailable(file, e.into_message()),
+        };
+    let stdout_str = String::from_utf8_lossy(&stdout);
+    let stderr_str = String::from_utf8_lossy(&stderr);
+    if !success {
+        let msg = stderr_str.trim();
+        let detail = if msg.is_empty() {
+            stdout_str.trim()
+        } else {
+            msg
+        };
+        let reason = if detail.is_empty() {
+            format!("devmap preview exited {status_code}")
+        } else {
+            detail.chars().take(512).collect()
+        };
+        return preview_unavailable(file, reason);
+    }
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(stdout_str.trim()) else {
+        return preview_unavailable(file, "devmap preview returned non-JSON stdout");
+    };
+    if let Some(err) = obj.get("error").and_then(Value::as_str) {
+        return preview_unavailable(file, err);
+    }
+    obj.insert("available".into(), json!(true));
+    obj.insert("reason".into(), Value::Null);
+    obj.entry("file_path").or_insert_with(|| json!(file));
+    obj.entry("delta_available").or_insert_with(|| json!(false));
+    Value::Object(obj)
 }
 
 #[cfg(test)]
@@ -655,7 +907,7 @@ mod tests {
     use super::*;
 
     // Checks only that `tool_definitions()` advertises exactly this module's
-    // `TOOL_NAMES`, in order, and that there are 11. It cannot see upstream's
+    // `TOOL_NAMES`, in order, and that there are 12. It cannot see upstream's
     // list; that comparison is in `scripts/check-schema-parity.mjs`.
     #[test]
     fn advertised_names_match_upstream_tool_names() {
@@ -665,7 +917,7 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(advertised, TOOL_NAMES);
-        assert_eq!(TOOL_NAMES.len(), 11);
+        assert_eq!(TOOL_NAMES.len(), 12);
     }
 
     /// A two-hop chain behind one indexed generation: `probe_caller` calls
@@ -1296,5 +1548,104 @@ mod tests {
                 .contains("queued"),
             "{search}"
         );
+    }
+
+    #[test]
+    fn preview_proxies_to_devmap_cli_when_present_and_falls_back_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
+        let repo = dir.path().to_string_lossy().into_owned();
+
+        let ok = proxy_devmap_preview_with(
+            "/fake/bin/devmap",
+            &repo,
+            "src/lib.rs",
+            "pub fn f() {}",
+            Some(500),
+            |bin, _, args, stdin| {
+                assert_eq!(bin, "/fake/bin/devmap");
+                assert!(args.contains(&"--json"));
+                assert!(args.contains(&"preview"));
+                assert!(args.windows(2).any(|w| w == ["--budget", "500"]));
+                assert_eq!(stdin, b"pub fn f() {}");
+                Ok((
+                    true,
+                    0,
+                    br#"{"delta_available":true,"file_path":"src/lib.rs","broken_callers":{"items":[]}}"#.to_vec(),
+                    Vec::new(),
+                ))
+            },
+        );
+        assert_eq!(ok["available"], true);
+        assert_eq!(ok["reason"], Value::Null);
+        assert_eq!(ok["delta_available"], true);
+        assert_eq!(ok["file_path"], "src/lib.rs");
+        assert!(ok["broken_callers"].is_object());
+
+        let failed = proxy_devmap_preview_with(
+            "/fake/bin/devmap",
+            &repo,
+            "src/lib.rs",
+            "pub fn f() {}",
+            None,
+            |_, _, _, _| Ok((false, 1, Vec::new(), b"no devmap index".to_vec())),
+        );
+        assert_eq!(failed["available"], false);
+        assert_eq!(failed["delta_available"], false);
+        assert!(failed["reason"]
+            .as_str()
+            .unwrap()
+            .contains("no devmap index"));
+
+        // Missing binary fallback via codeintel::preview.
+        let fallback = json!(crate::codeintel::preview(&repo, "src/lib.rs", "x", None));
+        assert_eq!(fallback["available"], false);
+        assert_eq!(fallback["delta_available"], false);
+        assert!(fallback["reason"]
+            .as_str()
+            .unwrap()
+            .contains("devmap preview"));
+
+        // Untrusted repo is refused before spawning devmap.
+        let untrusted = tempfile::tempdir().unwrap();
+        let refused = proxy_devmap_preview_with(
+            "/fake/bin/devmap",
+            untrusted.path().to_str().unwrap(),
+            "src/lib.rs",
+            "x",
+            None,
+            |_, _, _, _| panic!("must not spawn devmap on untrusted repo"),
+        );
+        assert_eq!(refused["available"], false);
+        assert_eq!(refused["delta_available"], false);
+    }
+
+    #[test]
+    fn ask_evidence_schema_matches_upstream_required_fields() {
+        let schema = AskEvidenceArgs::object_schema();
+        assert_eq!(schema["required"], json!(["repo_path", "query"]));
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert!(schema["properties"]["paths"].is_object());
+        assert!(schema["properties"]["languages"].is_object());
+    }
+
+    #[test]
+    fn devmap_ask_evidence_returns_file_grouped_evidence_on_indexed_fixture() {
+        let (_sandbox, _anchor, lane, _c1, _c2, _devmap) =
+            crate::codeintel::tests::stacked_regress_fixture();
+        let root = lane.to_string_lossy().into_owned();
+        let out = ask(
+            "devmap_ask_evidence",
+            json!({ "repo_path": root, "query": "delta_symptom", "min_confidence": 0.0 }),
+        );
+        assert_eq!(out["available"], true, "{out}");
+        assert!(
+            out["files"].as_array().is_some_and(|files| files
+                .iter()
+                .any(|f| f["file_path"] == "src/delta_caller.rs")),
+            "expected delta_caller.rs in ask_evidence files: {out}"
+        );
+        assert!(out["related_tests"]["available"].is_boolean(), "{out}");
     }
 }

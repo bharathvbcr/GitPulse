@@ -2,8 +2,8 @@
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same
 //! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 74 legacy aliases alongside the 85 canonical tools, and
-//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 11 embedded `devmap_*` tools.
+//! listing all 74 legacy aliases alongside the 86 canonical tools, and
+//! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 12 embedded `devmap_*` tools.
 
 use super::*;
 
@@ -65,7 +65,13 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    assert_eq!(names.len(), 85, "expected 74 waylode_* + 11 devmap_*");
+    let expected_canonical = 74 + devmap_parity::TOOL_NAMES.len();
+    assert_eq!(
+        names.len(),
+        expected_canonical,
+        "expected 74 waylode_* + {} devmap_*",
+        devmap_parity::TOOL_NAMES.len()
+    );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
@@ -84,7 +90,7 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
 }
 
 #[test]
-fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_85() {
+fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_86() {
     let serial = crate::test_support::env::env_serial();
     let guard = crate::test_support::env::bind_env(&serial)
         .remove(NO_DEVMAP_ENV)
@@ -92,7 +98,12 @@ fn expose_legacy_lists_all_74_deprecated_aliases_beside_canonical_85() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    assert_eq!(names.len(), 159, "expected 85 canonical + 74 legacy tools");
+    let expected_canonical = 74 + devmap_parity::TOOL_NAMES.len();
+    assert_eq!(
+        names.len(),
+        expected_canonical + 74,
+        "expected {expected_canonical} canonical + 74 legacy tools"
+    );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
     assert!(names.contains(&"devmap_search".to_string()));

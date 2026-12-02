@@ -60,6 +60,33 @@ pub(crate) const SSH_OPTIONS: [&str; 19] = [
     "ConnectTimeout=10",
 ];
 
+/// Bounded exponential backoff delays before auto-reconnecting a Mavi SSH
+/// transport after a transient network or VPN flap (~17.5s total).
+pub(crate) const SSH_RECONNECT_DELAYS: [Duration; 4] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// Returns `true` when an SSH process exit looks like a transient transport,
+/// network, or VPN drop rather than a remote agent exit or permanent auth/host-key
+/// refusal.
+pub(crate) fn is_transient_ssh_disconnect(exit_code: Option<i32>, stderr_tail: &[String]) -> bool {
+    if exit_code != Some(255) {
+        return false;
+    }
+    let combined = stderr_tail.join("\n").to_ascii_lowercase();
+    let permanent = [
+        "host key verification failed",
+        "remote host identification has changed",
+        "permission denied",
+        "too many authentication failures",
+        "authentication failed",
+    ];
+    !permanent.iter().any(|needle| combined.contains(needle))
+}
+
 /// A non-interactive ssh command does not read the person's login profile,
 /// so `claude` installed under `~/.local/bin`, nvm or npm-global is often not
 /// on its PATH. The script reads `~/.profile` quietly, then adds the usual
@@ -653,6 +680,30 @@ mod tests {
         assert!(is_uuid("0d235a3d-03cf-44a9-ad04-effb59321456"));
         assert!(!is_uuid("0d235a3d-03cf-44a9-ad04-effb5932145"));
         assert!(!is_uuid("0d235a3d_03cf-44a9-ad04-effb59321456"));
+    }
+
+    #[test]
+    fn transient_ssh_disconnect_classification() {
+        assert!(is_transient_ssh_disconnect(
+            Some(255),
+            &["Connection closed by remote host".into()]
+        ));
+        assert!(is_transient_ssh_disconnect(
+            Some(255),
+            &["client_loop: send disconnect: Broken pipe".into()]
+        ));
+        assert!(is_transient_ssh_disconnect(Some(255), &[]));
+        assert!(!is_transient_ssh_disconnect(
+            Some(255),
+            &["Permission denied (publickey).".into()]
+        ));
+        assert!(!is_transient_ssh_disconnect(
+            Some(255),
+            &["Host key verification failed.".into()]
+        ));
+        assert!(!is_transient_ssh_disconnect(Some(1), &[]));
+        assert!(!is_transient_ssh_disconnect(Some(0), &[]));
+        assert!(!is_transient_ssh_disconnect(None, &[]));
     }
 
     #[test]

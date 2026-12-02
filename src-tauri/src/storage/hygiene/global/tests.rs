@@ -4457,3 +4457,156 @@ fn a_run_inspection_does_not_build_the_long_lived_list() {
     assert!(run_view.long_lived.is_empty(), "{:?}", run_view.long_lived);
     assert!(!cleaner.inventory().unwrap().long_lived.is_empty());
 }
+
+/// A linked worktree whose directory was removed on disk (Git reports it
+/// prunable) is surfaced in `prune-worktree` and cleaned with `git worktree
+/// prune` instead of being silently skipped.
+#[cfg(unix)]
+#[test]
+fn the_prune_scope_surfaces_and_prunes_missing_prunable_worktrees() {
+    let _serial = crate::storage::hygiene::tests::serial();
+    let (temp, _old, root) = fixture();
+    let mut service = Cleaner::new(
+        crate::engine::process::canonicalize_plain(temp.path())
+            .unwrap()
+            .join("prunable-state"),
+    );
+    service.activity_override = Some(|_| Ok(()));
+    let cleaner = Arc::new(service);
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    crate::engine::git_cli::git_global(&["init", "-q", "-b", "main", repo.to_str().unwrap()])
+        .unwrap();
+    crate::test_support::trust_repo(&repo);
+    fs::write(repo.join("a.txt"), "a\n").unwrap();
+    crate::engine::git_cli::git_text(
+        &repo,
+        &["-c", "user.name=Test", "-c", "user.email=t@t", "add", "."],
+    )
+    .unwrap();
+    crate::engine::git_cli::git_text(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    )
+    .unwrap();
+
+    let missing_wt = repo.join(".claude/worktrees/prunable-lane");
+    crate::engine::git_cli::git_text(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "prunable-lane",
+            missing_wt.to_str().unwrap(),
+        ],
+    )
+    .unwrap();
+    fs::remove_dir_all(&missing_wt).unwrap();
+
+    scoped(
+        &cleaner,
+        &root,
+        super::ReclaimScopes {
+            prune_worktrees: true,
+            ..Default::default()
+        },
+    );
+    let preview = cleaner.inventory().unwrap();
+    let prunable_candidates: Vec<_> = preview
+        .candidates
+        .iter()
+        .filter(|c| c.scope == "prune-worktree")
+        .collect();
+    assert_eq!(prunable_candidates.len(), 1, "{preview:?}");
+    assert!(
+        prunable_candidates[0]
+            .evidence
+            .iter()
+            .any(|e| e.contains("git worktree prune")),
+        "{:?}",
+        prunable_candidates[0]
+    );
+
+    let saved = cleaner.state().unwrap().config;
+    let mut gated = vec![];
+    cleaner
+        .cancel
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let mut run = journaled_run(&cleaner, "prunable-run");
+    {
+        let _run_lock = cleaner.lock("run.lock").unwrap();
+        cleaner
+            .perform_with_gate(&saved, &mut run, |_, argv, _| {
+                gated.push(argv.map(<[String]>::to_vec));
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert_eq!(run.items[0].status, "completed", "{run:?}");
+    assert!(
+        run.items[0].message.contains("git worktree prune"),
+        "{:?}",
+        run.items[0]
+    );
+    assert!(
+        gated
+            .iter()
+            .flatten()
+            .any(|argv| argv.iter().any(|a| a == "prune")),
+        "expected git worktree prune gate call: {gated:?}"
+    );
+    let after = crate::engine::worktree::list_worktrees_lite(repo.to_str().unwrap()).unwrap();
+    assert!(
+        !after.iter().any(|w| w.is_prunable),
+        "prunable worktree record should be pruned: {after:?}"
+    );
+}
+
+/// Oversized unstacked `.devcouncil/` DB copies inside worktrees are detected
+/// in hygiene diagnostics, while stacked overlays (`stack_lease.json`) are not.
+#[cfg(unix)]
+#[test]
+fn oversized_unstacked_devcouncil_in_worktree_is_reported() {
+    let (_temp, _cleaner, root) = fixture();
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+
+    let unstacked = repo.join(".claude/worktrees/lane-a/.devcouncil/codeintel");
+    fs::create_dir_all(&unstacked).unwrap();
+    let big_db = unstacked.join("devmap.sqlite");
+    let f = fs::File::create(&big_db).unwrap();
+    f.set_len(super::OVERSIZED_UNSTACKED_DEVCOUNCIL_BYTES + 1024)
+        .unwrap();
+
+    let stacked = repo.join(".gitpulse/worktrees/lane-b/.devcouncil/codeintel");
+    fs::create_dir_all(&stacked).unwrap();
+    fs::write(stacked.join("stack_lease.json"), "{}").unwrap();
+    let stacked_db = stacked.join("devmap.sqlite");
+    let f2 = fs::File::create(&stacked_db).unwrap();
+    f2.set_len(super::OVERSIZED_UNSTACKED_DEVCOUNCIL_BYTES + 1024)
+        .unwrap();
+
+    let mut issues = Vec::new();
+    let found = super::detect_oversized_unstacked_devcouncil_for_repo(
+        &repo,
+        None,
+        &[],
+        super::OVERSIZED_UNSTACKED_DEVCOUNCIL_BYTES,
+        &mut issues,
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].path.contains("lane-a"), "{found:?}");
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(issues[0].contains("lane-a"), "{issues:?}");
+    assert!(issues[0].contains("devmap build --stacked"), "{issues:?}");
+}

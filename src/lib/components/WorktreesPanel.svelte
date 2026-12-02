@@ -39,8 +39,20 @@
     GitFork,
     Globe,
     RefreshCw,
+    ChevronLeft,
+    ChevronRight,
+    Layers,
   } from "@lucide/svelte";
+  import {
+    buildBatchMergeLanes,
+    dirtyReviewQueue,
+    eligibleLandWorktrees,
+    stepReviewQueue,
+  } from "../worktrees/reviewQueue";
+  import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
   import { openExternal } from "../desktop/openExternal";
+  import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
@@ -156,7 +168,19 @@
   let mergeTimer: ReturnType<typeof setTimeout> | null = null;
   let aiSummaries = $state<Record<string, string>>({});
   let loadingSummaries = $state<Record<string, boolean>>({});
+  let batchSelected = $state<Set<string>>(new Set());
+  let batchRemoveWorktrees = $state(true);
+  let batchVerifyInScratch = $state(true);
+  let batchBusy = $state(false);
+  let batchConfirm = $state(false);
+  let batchResult = $state<WorktreeMergeBatchResult | null>(null);
   let inflight: AsyncGuard | null = null;
+
+  const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
+  const dirtyQueueIndex = $derived(
+    dirtyQueue.findIndex((wt) => wt.path === $currentRepoPath),
+  );
+  const eligibleLand = $derived(eligibleLandWorktrees(worktrees));
   /**
    * Live task attempts, read once per load when this repository has a
    * GitPulse task worktree (the host's own attempt worktrees), so its row can say
@@ -174,6 +198,8 @@
   // than in this panel — so the grant arrives as an announcement, and a new
   // count is a reason to reload for the same repository and generation.
   const generation = $derived($repoStore.generation);
+  // The open tabs alone, a field store that notifies only when the list is replaced.
+  const openTabsStore = repoStore.openTabs;
   $effect(() => {
     void $currentRepoPath;
     void generation;
@@ -246,6 +272,10 @@
       forkTimer = null;
       forkConfirmPath = null;
       forkingPath = null;
+      batchSelected = new Set();
+      batchConfirm = false;
+      batchBusy = false;
+      batchResult = null;
     },
   );
 
@@ -817,9 +847,149 @@
       error = reportPanelError("worktrees", err);
     }
   }
+
+  async function stepDirtyWorktree(delta: 1 | -1) {
+    const next = stepReviewQueue(dirtyQueue, $currentRepoPath, delta);
+    if (!next) {
+      toastStore.info("No dirty worktrees in review queue.");
+      return;
+    }
+    const opened = await repoStore.openRepo(next.path);
+    if (opened) {
+      void repoStore.previewUncommitted(next.path);
+    }
+  }
+
+  function toggleBatchSelect(path: string, checked: boolean) {
+    const next = new Set(batchSelected);
+    if (checked) next.add(path);
+    else next.delete(path);
+    batchSelected = next;
+    batchConfirm = false;
+  }
+
+  async function runBatchLand() {
+    if (batchBusy || batchSelected.size === 0) return;
+    if (!batchConfirm) {
+      batchConfirm = true;
+      return;
+    }
+    batchConfirm = false;
+    const target = repoStore.captureTarget();
+    if (!target) return;
+    const epoch = tabScope.epoch;
+    batchBusy = true;
+    error = null;
+    batchResult = null;
+    try {
+      const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+      if (lanes.length === 0) return;
+      for (const lane of lanes) {
+        if (!lane.worktree_path) continue;
+        const trusted = await repoStore.trustRepo(lane.worktree_path);
+        if (!trusted) return;
+      }
+      if (!repoStore.targetIsActive(target)) {
+        toastStore.error("Repository changed while confirming batch merge; nothing was run.");
+        return;
+      }
+      const res = await invoke<WorktreeMergeBatchResult>("cmd_worktree_merge_batch", {
+        repoPath: target.path,
+        targetBranch: null,
+        lanes,
+        removeWorktrees: batchRemoveWorktrees,
+      });
+      if (tabScope.isCurrent(epoch)) batchResult = res;
+      const landedCount = res.outcomes.filter((o) => o.ok).length;
+      const failedCount = res.outcomes.length - landedCount;
+      for (const outcome of res.outcomes) {
+        if (outcome.worktree_removed && outcome.worktree_path) {
+          const stranded = $openTabsStore.find((t) => t.path === outcome.worktree_path);
+          if (stranded) await repoStore.closeTab(stranded.id);
+        }
+      }
+      if (failedCount === 0) {
+        toastStore.success(`Landed ${landedCount} worktree${landedCount === 1 ? "" : "s"} into ${res.target_branch}.`);
+      } else {
+        toastStore.warning(`Land Queue: ${landedCount} landed, ${failedCount} held/failed.`);
+      }
+      if (tabScope.isCurrent(epoch)) {
+        batchSelected = new Set();
+        await load();
+      }
+    } catch (err: unknown) {
+      const msg = reportPanelError("worktrees", err);
+      if (tabScope.isCurrent(epoch)) error = msg;
+      else toastStore.error(`Land Queue failed: ${msg}`);
+    } finally {
+      if (tabScope.isCurrent(epoch)) batchBusy = false;
+    }
+  }
+
+  let wtBracketPrefix: "[" | "]" | null = null;
+  let wtBracketTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let panelRoot: HTMLDivElement | undefined = $state();
+
+  function onWorktreeWindowKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event)) return;
+    if (!isSurfaceShortcutEligible(panelRoot, event.target)) return;
+    if (wtBracketPrefix) {
+      const seqHit = keymapStore.resolveSequence(wtBracketPrefix, event, "global");
+      if (seqHit?.kind === "unbound") {
+        wtBracketPrefix = null;
+        event.preventDefault();
+        return;
+      }
+      if (seqHit?.kind === "action") {
+        if (seqHit.action === "worktree.next_review" || seqHit.action === "worktree.prev_review") {
+          wtBracketPrefix = null;
+          if (dirtyQueue.length > 0) {
+            event.preventDefault();
+            void stepDirtyWorktree(seqHit.action === "worktree.next_review" ? 1 : -1);
+          }
+          return;
+        }
+      }
+    }
+    if (event.key === "[" || event.key === "]") {
+      wtBracketPrefix = event.key;
+      if (wtBracketTimer !== null) clearTimeout(wtBracketTimer);
+      wtBracketTimer = setTimeout(() => {
+        wtBracketPrefix = null;
+        wtBracketTimer = null;
+      }, 800);
+      return;
+    }
+    if (event.key.toLowerCase() === "l" && wtBracketPrefix && dirtyQueue.length > 0) {
+      const delta = wtBracketPrefix === "]" ? 1 : -1;
+      wtBracketPrefix = null;
+      event.preventDefault();
+      void stepDirtyWorktree(delta);
+      return;
+    }
+    wtBracketPrefix = null;
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "worktree.next_review" || action === "worktree.prev_review") {
+        rawEvent.preventDefault();
+        void stepDirtyWorktree(action === "worktree.next_review" ? 1 : -1);
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    return () => window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+  });
 </script>
 
-<div>
+<svelte:window onkeydown={onWorktreeWindowKeydown} />
+
+<div bind:this={panelRoot}>
   <div class="gp-label flex items-center justify-between px-2 mb-1">
     <span class="flex items-center gap-1.5">
       <FolderGit2 size={11} />
@@ -935,6 +1105,106 @@
     <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
+  {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
+    <div class="mx-1 mb-1.5 rounded-xl bg-surface/65 border border-edge-soft px-2 py-1.5 space-y-1.5 text-micro" data-testid="worktrees-queue-bar">
+      {#if dirtyQueue.length > 0}
+        <div class="flex items-center justify-between gap-1.5">
+          <span class="text-textMuted font-medium" data-testid="worktrees-review-queue-label">
+            Review queue: {dirtyQueueIndex >= 0 ? `${dirtyQueueIndex + 1}/` : ""}{dirtyQueue.length} dirty
+          </span>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              data-testid="worktree-queue-prev"
+              title="Previous dirty worktree ([l)"
+              aria-label="Previous dirty worktree"
+              onclick={() => void stepDirtyWorktree(-1)}
+            >
+              <ChevronLeft size={11} />
+            </button>
+            <button
+              type="button"
+              class="gp-icon-btn"
+              data-size="sm"
+              data-testid="worktree-queue-next"
+              title="Next dirty worktree (]l)"
+              aria-label="Next dirty worktree"
+              onclick={() => void stepDirtyWorktree(1)}
+            >
+              <ChevronRight size={11} />
+            </button>
+          </div>
+        </div>
+      {/if}
+      {#if eligibleLand.length > 0}
+        <div class="flex flex-wrap items-center justify-between gap-1.5 pt-0.5">
+          <button
+            type="button"
+            class="gp-btn px-1.5! text-micro"
+            data-size="sm"
+            data-variant="ghost"
+            onclick={() => {
+              if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
+              else batchSelected = new Set(eligibleLand.map((w) => w.path));
+              batchConfirm = false;
+            }}
+          >
+            {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
+          </button>
+          <button
+            type="button"
+            class="gp-btn px-2! text-micro flex items-center gap-1"
+            data-size="sm"
+            data-variant={batchConfirm ? "danger" : "primary"}
+            disabled={batchBusy || batchSelected.size === 0}
+            data-testid="worktrees-land-queue-btn"
+            onclick={() => void runBatchLand()}
+          >
+            <Layers size={11} />
+            <span>
+              {batchBusy
+                ? "Landing…"
+                : batchConfirm
+                  ? `Confirm Land (${batchSelected.size})`
+                  : `Land Queue (${batchSelected.size})`}
+            </span>
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
+          <Checkbox
+            label="Verify in scratch"
+            checked={batchVerifyInScratch}
+            onchange={(next) => (batchVerifyInScratch = next)}
+          />
+          <Checkbox
+            label="Remove worktrees after land"
+            checked={batchRemoveWorktrees}
+            onchange={(next) => (batchRemoveWorktrees = next)}
+          />
+        </div>
+        {#if batchConfirm}
+          <p class="text-warn" role="status">
+            Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
+          </p>
+        {/if}
+      {/if}
+      {#if batchResult}
+        <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+          {#each batchResult.outcomes as out (out.branch)}
+            <div class="flex items-center justify-between gap-1 font-mono">
+              <span class="truncate">{out.branch}</span>
+              <span class={out.ok ? "text-ok" : "text-danger"}>
+                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+              </span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
   {#if isLoading && worktrees.length === 0}
     <div class="px-2 py-1"><Skeleton variant="tree-row" count={2} /></div>
   {:else}
@@ -972,6 +1242,13 @@
            reasoning is written up in `sidebar/metrics.ts`.
          -->
          <div class="relative flex items-center gap-1.5 min-w-0">
+          {#if !wt.is_main && !wt.is_bare && !wt.is_locked && wt.branch && wt.dirty_files === 0}
+            <Checkbox
+              ariaLabel={`Select ${wt.name} for Land Queue`}
+              checked={batchSelected.has(wt.path)}
+              onchange={(next) => toggleBatchSelect(wt.path, next)}
+            />
+          {/if}
           <button
             class="flex items-center gap-1.5 min-w-0 flex-1 text-left"
             onclick={() => open(wt)}

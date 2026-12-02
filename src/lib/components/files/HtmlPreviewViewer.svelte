@@ -27,6 +27,7 @@
     AlertTriangle,
   } from "@lucide/svelte";
   import { invoke } from "../../ipc/invoke";
+  import { getFolderFileBlob, isExplorerBrowseFolder } from "../../files/explorerFolder";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { observeResize } from "../../dom/observeResize";
   import { openInDefaultApp } from "../../desktop/openInShell";
@@ -69,6 +70,8 @@
     filePath,
     blob,
     repoPathOverride = null,
+    readOnly = false,
+    folderMode = false,
     draftContent = null,
     dirty = false,
     onSave,
@@ -90,6 +93,8 @@
       eol?: LineEnding | null;
     };
     repoPathOverride?: string | null;
+    readOnly?: boolean;
+    folderMode?: boolean;
     draftContent?: string | null;
     dirty?: boolean;
     onSave?: (newContent: string) => Promise<void>;
@@ -283,7 +288,7 @@
   // Include `blob.disk_base` so saves and disk reloads (e.g. Follow Agent)
   // re-read local CSS & images automatically without re-fetching per keystroke.
   const assetSignature = $derived(
-    `${repoPath ?? ""}\0${filePath}\0${blob.disk_base ?? ""}\0${refreshNonce}\0${prepared.stats.localStylesheetRefs.join("|")}\0${prepared.stats.localImageRefs.join("|")}`,
+    `${repoPath ?? ""}\0${filePath}\0${folderMode ? "1" : "0"}\0${blob.disk_base ?? ""}\0${refreshNonce}\0${prepared.stats.localStylesheetRefs.join("|")}\0${prepared.stats.localImageRefs.join("|")}`,
   );
 
   // Resolve repo-local CSS and images only when their reference set, file, disk revision, or Refresh changes.
@@ -292,6 +297,7 @@
     const repo = repoPath;
     const file = filePath;
     const html = previewedContent;
+    const useFolderBlob = folderMode;
     const hasLocalRefs =
       prepared.stats.localStylesheetRefs.length > 0 || prepared.stats.localImageRefs.length > 0;
     if (!hasLocalRefs || !repo || !file || prepared.tooLarge) {
@@ -314,6 +320,9 @@
       { repoPath: repo, filePath: file },
       async (r, p) => {
         try {
+          if (useFolderBlob || isExplorerBrowseFolder(r)) {
+            return await getFolderFileBlob(r, p, false);
+          }
           return await invoke<FileBlob>("cmd_get_file_blob", {
             repoPath: r,
             filePath: p,
@@ -785,10 +794,12 @@
             <Code size={12} />
             <span>Open Code</span>
           </button>
+          {#if !readOnly}
           <button type="button" class="gp-btn text-meta" data-variant="primary" data-size="sm" onclick={openInBrowser}>
             <ExternalLink size={12} />
             <span>Open in browser</span>
           </button>
+          {/if}
         </div>
       </div>
     {:else if !frameDimensions && zoom === 100}
@@ -993,6 +1004,7 @@
             {/if}
           </button>
 
+          {#if !readOnly}
           <button
             type="button"
             onclick={openInBrowser}
@@ -1006,6 +1018,7 @@
             <ExternalLink size={11} />
             <span class="hidden @3xl/htmlview:inline">Open in browser</span>
           </button>
+          {/if}
         </div>
       </div>
     </div>
@@ -1086,6 +1099,7 @@
           eol={blob.eol ?? null}
           invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
           diskBase={blob.disk_base ?? null}
+          {readOnly}
           {draftContent}
           {dirty}
           {onSave}
@@ -1119,6 +1133,7 @@
             eol={blob.eol ?? null}
             invalidUtf8Bytes={blob.invalid_utf8_bytes ?? 0}
             diskBase={blob.disk_base ?? null}
+            {readOnly}
             {draftContent}
             {dirty}
             {onSave}

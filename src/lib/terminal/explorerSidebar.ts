@@ -10,7 +10,6 @@
  */
 
 import { writable, type Readable } from "svelte/store";
-import { claimExplorer } from "../files/explorerHome";
 
 export const TERMINAL_EXPLORER_WIDTH_DEFAULT = 248;
 export const TERMINAL_EXPLORER_WIDTH_MIN = 180;
@@ -98,20 +97,12 @@ export function createTerminalExplorerSidebarStore(
 
   return {
     subscribe,
-    // Opening the column is the reader moving the Explorer into the terminal.
-    setOpen: (open) => {
-      const nextOpen = Boolean(open);
-      update((current) => (current.open === nextOpen ? current : commit({ ...current, open: nextOpen })));
-      if (nextOpen) claimExplorer("terminal");
-    },
-    toggle: () => {
-      let opened = false;
+    setOpen: (open) =>
       update((current) => {
-        opened = !current.open;
-        return commit({ ...current, open: opened });
-      });
-      if (opened) claimExplorer("terminal");
-    },
+        const nextOpen = Boolean(open);
+        return current.open === nextOpen ? current : commit({ ...current, open: nextOpen });
+      }),
+    toggle: () => update((current) => commit({ ...current, open: !current.open })),
     setWidthLive: (width) =>
       update((current) => ({ ...current, width: clampExplorerSidebarWidth(width) })),
     setWidth: (width) =>
@@ -120,3 +111,26 @@ export function createTerminalExplorerSidebarStore(
 }
 
 export const terminalExplorerSidebar = createTerminalExplorerSidebarStore();
+
+/**
+ * Which checkout the dock's rail shows. A tree the sidebar moved here
+ * (`pin`) wins over the active tab's checkout, so "Move Explorer to the dock"
+ * shows the tree that was moved even when the dock's active tab is hosted in
+ * another worktree. `tabCheckout` is the same checkout spelled the way tabs
+ * store it: `undefined` for the panel's own repository.
+ */
+export function resolveDockRail(opts: {
+  pin: string | null;
+  activeCheckout: string | null | undefined;
+  repoPath: string | null;
+  same: (a: string, b: string) => boolean;
+}): { path: string | null; tabCheckout: string | undefined } {
+  const path = opts.pin ?? (opts.activeCheckout || null) ?? opts.repoPath;
+  const tabCheckout = path && opts.repoPath && !opts.same(path, opts.repoPath) ? path : undefined;
+  return { path, tabCheckout };
+}
+
+/** A moved tree stays pinned until the rail is closed or another tab is picked. */
+export function keepsRailPin(opts: { open: boolean; activeId: string | null; pinnedFor: string | null }): boolean {
+  return opts.open && opts.activeId === opts.pinnedFor;
+}

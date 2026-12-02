@@ -9,6 +9,7 @@
 5. **Enterprise bundles.** `config.rs:200-320` verifies an Ed25519 signature over a domain-separated payload (`ORG_BUNDLE_DOMAIN`), requires `tier == enterprise`, and applies `CLOCK_SKEW_SECS = 300` and `MAX_ORG_BUNDLE_TTL_SECS = 365 * 24 * 3600`.
 6. **The schema is referenced by comment only.** `src-tauri/src/remote/config.rs:106` and `src-tauri/src/commands/labs.rs:3` name `edition-boundary.schema.json`. A search outside `specs/003-*` finds no test, script or build step that reads the schema file. This is the basis for US5 and `[T-08]`.
 7. **Contract versus code differences.** `RelayCapability` has 13 variants. The schema example lists 15 capability strings across 4 tiers (10 shared with code). `team_presence`, `team_blast` and `cloud_a2a` exist only in code. `unlimited_private_pr_gates`, `team_spend_rollups`, `siem_soc2_audit_export`, `oidc_scim` and `mdm` exist only in the schema.8. **Disclosure.** `TELEMETRY.md` states there is no analytics or crash SDK and `PRIVACY.md` lists each network path. `PRIVACY.md` records that sign-in and account code (24 files matched) was not fully read, so the "no sign-in on `main`" statement is partly audited.
+9. **Primary BYOK surfaces carry their edition in code.** `src-tauri/src/insights/spend.rs:1-6`, `src-tauri/src/task_source/mod.rs:1-7` and `src-tauri/src/github/forge/mod.rs:1-5` state that solo spend, external task sources and the multi-forge clients run locally with no sign-in, paywall or relay dependency, and `src-tauri/src/runner/cloud.rs` records that `cloud_vms` uses only the user's own AWS credential chain. A search of those paths and `src-tauri/src/runner/` for `RelayCapability`, `is_primary_offline`, `evaluate_capability_gate` and `RemoteControlConfig` finds no match (SC-007). No test pins this yet (`[T-12]`).
 
 ## 2. Alternatives Considered
 
@@ -17,6 +18,9 @@
 | Where the boundary is enforced | One predicate plus per-capability gate in the host (`config.rs`) | Per-feature checks scattered across commands | A single owner means a new Labs command inherits the offline guarantee. |
 | Wire tier IDs | Keep `free`, `pro`, `team`, `enterprise` and map display names in the contract | Rename IDs to the Labs product names | Renaming would touch relay tables and shipped clients (`plan.md` Complexity Tracking). |
 | Free inbox requires sign-in | Sign-in required on relay routes only | Anonymous inbox | Prevents anonymous abuse of relay storage; local use is unaffected. |
+| Paywall rule | Charge only for hosted relay, R2 cache, private-repo PR Gate, team Space coordination and org governance; keep every local, BYOK, multi-forge and solo-spend feature free | Gate SSH runners, `cloud_vms`, local audit export or local Manvi features behind `pro` | A local paywall breaks local-first trust and forces sign-in onto offline workflows. |
+| Ecosystem billing | One Waylode Labs subscription in `gitpulse-relay`, no billing code in DevCouncil or Manvi | Separate account and entitlement modules in DevCouncil and Manvi | Billing in core modules breaks single ownership and burdens open-source contributors; users adopt the tools as one stack, so separate subscriptions would sprawl. |
+| Public and private split | Keep the public repository free of Labs modules; Labs code lives in `GitPulse-labs` and `gitpulse-relay` | Proprietary server code in the public repository behind runtime flags | Mixing it in risks license confusion and leaking private configuration. |
 
 ## 3. Unverified
 
@@ -25,3 +29,5 @@
 - **Relay end-to-end test.** `src-tauri/tests/remote_relay_e2e.rs` builds the relay from a sibling directory (`locate_relay_dir`) and needs a Go toolchain. Whether it ran here was not checked.
 - **Licensing of the relay.** The `FCL-1.0-MIT` license for `gitpulse-relay` is taken from `plan.md` and `docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md`, not from the relay repository.
 - **Planned tier pricing and margin figures** in `docs/SUBSCRIPTION_IMPLEMENTATION_PLAN.md` are plans and are not asserted by this spec.
+- **Zero billing in DevCouncil and Manvi.** The 2026-11-27 edition draft recorded that DevCouncil (`devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`, `dc-glob`, Go `policy`/`gate`/`grants`) and Manvi (`manvi serve`, local turn loop, Gusset enforcement, local audit export, `CostNanoUSD`/`StallCost`) contain no account, sign-in or billing logic. Those repositories are not in this checkout and the claim was not re-checked here.
+- **Private Labs feature registry.** The same draft audited the private Labs feature registry and found local and BYOK rows still marked as Labs. That audit and its follow-up tasks belong to the private Labs repository and are not recorded in this public specification.

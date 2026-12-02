@@ -201,6 +201,15 @@
           };
         },
         cmd_devmap_integration_survey: () => [],
+        // Settings -> Features as the backend reads an untouched tools.json: nothing turned off,
+        // and the background features this build knows (tool_config::KNOWN_BACKGROUND_FEATURES).
+        cmd_features: () => ({ disabled: [], unreadable: false, error: null, knownBackground: ["bg:ci-watch", "bg:devmap-live-refresh"] }),
+        // No mods installed, Safe Mode off (mods::registry::ModsSnapshot, camelCase on the wire).
+        cmd_mods_list: () => ({ safeMode: false, safeModeReason: null, modsDir: "/fixture/home/.waylode/mods", stateError: null, mods: [] }),
+        // The terminal dock and the agents surface read the A2A peer listing: no peers, no handoffs.
+        cmd_agent_peers: (a) => ({ ok: true, repo_path: a.repoPath ?? "", peers: [], handoffs: [] }),
+        // The status bar's and dock's spend HUD: this fixture's ledger holds no usage.
+        cmd_spend_summary: async (a) => (await import("./spendFixture.ts")).spendSummaryFixture(a.repoPath),
         cmd_session_alerts: () => ({
           settings: { enabled: true, sound: false, shell_bell: false, configure_agents: true, hook_bridge: true, quiet_start: null, quiet_end: null },
           status: {

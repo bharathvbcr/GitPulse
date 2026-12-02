@@ -8,6 +8,7 @@
   import OnboardingHost from "./OnboardingHost.svelte";
   import { createChecks } from "./checks.ts";
   import { createProductTour, TOUR_STEPS } from "../src/lib/tools/productTour";
+  import { AGENT_TOOL_HIGHLIGHTS } from "../src/lib/tools/productTourContent";
   import { loadProductTour } from "../src/lib/components/lazyLoaders";
   import { resetHostPlatformForTests } from "../src/lib/stores/platformStore";
   const params = new URLSearchParams(location.search);
@@ -66,7 +67,9 @@
       if (!button || button.disabled) throw Error(`Unavailable button ${label}`);
       button.click(); await settle();
     };
-    const next = () => click(get(tour).step === 0 ? "Start tour" : [...body().querySelectorAll("button")].find(b => b.classList.contains("gp-btn-primary")).textContent.trim());
+    // The step's own forward button lives in the tour's footer; a step body can hold primary
+    // buttons of its own (the Tools step's "Install DevCouncil & Manvi").
+    const next = () => click(get(tour).step === 0 ? "Start tour" : body().querySelector("footer .gp-btn-primary").textContent.trim());
     const spot = () => document.querySelector('.tour-spotlight');
     try {
       check("first launch opens", () => body());
@@ -161,7 +164,10 @@
       check("reopen resumes", () => text().includes("Turn an idea into a task"));
 
       await next();
-      check("agents-setup step", () => text().includes("Connect agents and tools") && text().includes("waylode-mcp (77 tools)"));
+      // The tool count is the content module's to state (it changes with the MCP catalog); the
+      // step must show the bundled server with it, not a number pinned here.
+      const mcpCount = AGENT_TOOL_HIGHLIGHTS.find((tool) => tool.id === "mcp")?.summary.match(/waylode-mcp \(\d+ tools\)/)?.[0];
+      check("agents-setup step", () => text().includes("Connect agents and tools") && !!mcpCount && text().includes(mcpCount));
       await click("Open Agent Settings");
       check("Open Agent Settings callback fires", () => agentSettings === 1 && get(workspace).settings);
       await click("Close Settings");

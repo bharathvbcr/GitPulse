@@ -11,8 +11,8 @@ use super::codex_app_server::{
 };
 use super::config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, relay_running,
-    OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig, Tier,
-    DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
+    KeychainStatus, OrgPolicyBundle, RelayGateError, RemoteApprovalPolicy, RemoteControlConfig,
+    Tier, DEFAULT_CLOUD_RELAY_URL, EXIT_CODE_FREE_OR_DISABLED,
 };
 use super::manvi_tickets::{
     compute_manvi_action_sha256, ManviDecisionOutcome, ManviMobileDecision, ManviTicketBridge,
@@ -1630,6 +1630,92 @@ fn drain_race_matches_both_the_current_and_the_pre_rename_ptyd_refusal() {
         "Another GitPulse window is connected to this terminal host."
     ));
     assert!(!is_drain_race_error("protocol version mismatch"));
+}
+
+#[test]
+fn bounded_nonce_set_and_gates_cap_in_memory_collections() {
+    use super::pty_gate::BoundedNonceSet;
+
+    let mut set = BoundedNonceSet::with_capacity(3);
+    assert!(set.insert("n1".into()));
+    assert!(!set.insert("n1".into()));
+    assert!(set.insert("n2".into()));
+    assert!(set.insert("n3".into()));
+    assert!(set.insert("n4".into()));
+    assert_eq!(set.len(), 3);
+    assert!(!set.contains("n1"));
+    assert!(set.contains("n2") && set.contains("n3") && set.contains("n4"));
+
+    let now = now_secs();
+    let (_, _, mob_p256_secret, _, mob_cert, rev_cache) =
+        build_verified_mobile_fixture(now, vec![]);
+    let pty_gate = PtyInputGate::new("host-mac-1", true, RemoteApprovalPolicy::Allow);
+    let mut last_token = None;
+    for idx in 0..1030 {
+        let tok = pty_gate
+            .grant_desktop_consent(format!("sess-{idx}"), "mob-iphone-1", 60, now)
+            .expect("consent granted");
+        last_token = Some(tok);
+    }
+    let last_token = last_token.unwrap();
+    let payload = b"ls\n";
+    let payload_b64 = base64::engine::general_purpose::STANDARD.encode(payload);
+    let payload_hash = sha256_hex(payload);
+    for idx in 0..1030 {
+        let step_up = sign_approval_decision_software(
+            &mob_p256_secret,
+            "mob-iphone-1",
+            "host-mac-1",
+            &last_token.token_id,
+            &payload_hash,
+            ApprovalDecisionKind::AllowOnce,
+            &format!("nonce-{idx}"),
+            now - 5,
+            now + 60,
+        )
+        .unwrap();
+        let req = SignedPtyInputRequest {
+            session_id: last_token.session_id.clone(),
+            consent_token_id: last_token.token_id.clone(),
+            payload_b64: payload_b64.clone(),
+            step_up,
+        };
+        let _ = pty_gate.authorize_input(&req, &mob_cert, &rev_cache, now);
+    }
+    assert_eq!(pty_gate.audit_entries().len(), 1024);
+
+    let bridge = ManviTicketBridge::new("host-mac-1", RemoteApprovalPolicy::Allow);
+    for idx in 0..520 {
+        bridge
+            .open_ticket(
+                "/repo",
+                format!("task-{idx}"),
+                "scope.unplanned",
+                "src/lib.rs",
+                "reason",
+                60,
+                now,
+            )
+            .expect("open ticket");
+    }
+    assert_eq!(bridge.open_tickets().len(), 512);
+    assert_eq!(bridge.audit_export().len(), 520);
+}
+
+#[test]
+fn probe_keychain_status_matches_platform_trust_anchor_availability() {
+    use super::config::probe_keychain_status;
+    let status = probe_keychain_status("com.gitpulse.remote.signing");
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        matches!(status, KeychainStatus::Unavailable { .. }),
+        "non-macOS platforms have no provisioned OS Secret Service trust anchor: {status:?}"
+    );
+    #[cfg(target_os = "macos")]
+    assert!(
+        !matches!(status, KeychainStatus::Unavailable { ref reason } if reason.contains("empty")),
+        "unexpected empty access group error: {status:?}"
+    );
 }
 
 #[test]

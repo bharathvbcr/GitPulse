@@ -381,6 +381,12 @@
   onkeydown={onSectionKeydown}
 >
   <div class="shrink-0 px-3 pt-3 pb-2" data-testid="dock-agents-pinned-header">
+    <!-- What this lens is: the agent sessions themselves live in Shell's tabs;
+         this is a list over them (and other repositories'), and picking one
+         goes back to it there. -->
+    <p class="text-micro text-textMuted pb-2" data-testid="dock-agents-hint">
+      Every agent session, here and in other repositories. Pick one to return to it in Shell.
+    </p>
     <div class="flex flex-wrap items-center gap-1.5 pb-2.5">
       <span class="text-micro text-textMuted">Start an agent</span>
       {#each launchers as launcher (launcher.kind)}

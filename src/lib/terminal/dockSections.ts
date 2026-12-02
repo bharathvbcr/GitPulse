@@ -4,8 +4,11 @@
  * The dock houses more than a shell — agents, files and the policy console
  * sit beside it — but the tabs themselves are never partitioned by kind: a
  * split pair deliberately mixes a shell and an agent side by side. So Shell
- * is the workspace (every tab, every split) and the other three are lenses
- * that hand back to it.
+ * is the workspace (every tab, every split), Agents and Console are lenses
+ * that take its place and hand back to it, and Explorer is not a place at
+ * all: it is the file tree beside Shell's panes, a toggle that keeps the
+ * third chord slot (and its stored id, "files") so muscle memory and saved
+ * state carry over.
  *
  * Pure data and one small persisted store; `TerminalPanel.svelte` owns the
  * per-panel state and `DockHeader.svelte` draws the switcher.
@@ -25,10 +28,10 @@ export interface DockSectionInfo {
 }
 
 export const DOCK_SECTIONS: readonly DockSectionInfo[] = [
-  { id: "shell", label: "Shell", hint: "Sessions in this repository — shells, agents, files and splits" },
-  { id: "agents", label: "Agents", hint: "Agent sessions here and in other repositories, and launchers for new ones" },
-  { id: "files", label: "Files", hint: "Browse this checkout and open files beside your sessions" },
-  { id: "console", label: "Console", hint: "Run single commands with capped output and per-run policy verdicts" },
+  { id: "shell", label: "Shell", hint: "The workspace: every session in this repository — shells, agents, files and splits" },
+  { id: "agents", label: "Agents", hint: "Every agent session, here and in other repositories; pick one to return to it in Shell" },
+  { id: "files", label: "Explorer", hint: "Show or hide the file tree beside your sessions (goes to the sidebar's tree when it is open there)" },
+  { id: "console", label: "Console", hint: "Policy-checked single commands with capped output — not a terminal; use Shell for an interactive one" },
 ];
 
 export const DOCK_SECTION_STORAGE_KEY = "gitpulse.dock.section";

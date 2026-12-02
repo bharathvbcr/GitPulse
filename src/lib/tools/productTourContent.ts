@@ -144,7 +144,7 @@ export const AGENT_TOOL_HIGHLIGHTS: readonly OptionalToolHighlight[] = [
     id: "mcp",
     name: "Connect your agent",
     badge: "Bundled · No Rust needed",
-    summary: "Links bundled waylode-mcp (85 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
+    summary: "Links bundled waylode-mcp (86 tools) and waylode-hook for Claude Code, Codex, and Cursor.",
   },
   {
     id: "devmap",

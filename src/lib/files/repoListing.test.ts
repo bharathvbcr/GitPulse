@@ -1,10 +1,25 @@
 import { readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
-import { filesUnder } from "../stores/sourceScan";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { writable } from "svelte/store";
-import { createRepoListing, MAX_CACHED_LISTINGS, releaseListingsOfClosedTabs } from "./repoListing";
+
+vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
+
+import { invoke } from "../ipc/invoke";
+import { filesUnder } from "../stores/sourceScan";
+import {
+  createRepoListing,
+  listFolderFiles,
+  MAX_CACHED_LISTINGS,
+  releaseListingsOfClosedTabs,
+} from "./repoListing";
+
+const invokeMock = vi.mocked(invoke);
+
+beforeEach(() => {
+  invokeMock.mockReset();
+});
 
 function rig(initialKey: string | null = "k1") {
   const calls: string[] = [];
@@ -123,5 +138,22 @@ describe("one owner for cmd_list_repo_files", () => {
       .filter((file) => readFileSync(file, "utf8").includes("cmd_list_repo_files"))
       .map((file) => relative(src, file));
     expect(askers).toEqual([join("files", "repoListing.ts")]);
+  });
+});
+
+describe("listFolderFiles", () => {
+  it("invokes cmd_list_folder_files and returns the folder listing", async () => {
+    const listing = {
+      folderPath: "/Users/someone/Code/content/shorts/111-how-i-build",
+      files: ["SHORTS.md", "notes/outline.md"],
+      truncated: false,
+    };
+    invokeMock.mockResolvedValueOnce(listing);
+
+    const result = await listFolderFiles(listing.folderPath);
+    expect(result).toEqual(listing);
+    expect(invokeMock).toHaveBeenCalledWith("cmd_list_folder_files", {
+      folderPath: listing.folderPath,
+    });
   });
 });

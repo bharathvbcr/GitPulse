@@ -230,15 +230,26 @@ fn a_retried_request_writes_once_and_a_reused_id_with_other_text_is_refused() {
 }
 
 #[test]
-fn only_a_canonical_session_id_names_a_mailbox() {
+fn session_key_accepts_uuids_and_safe_non_uuid_ids_while_blocking_traversal() {
     let (_dir, mailbox) = mailbox();
     let now = SystemTime::now();
+    let too_long = "a".repeat(MAX_SESSION_KEY_BYTES + 1);
     for bad in [
         "",
+        ".",
+        "..",
+        ".hidden",
+        ".hw",
+        ".locks",
         "../../etc",
-        "6f1c2a7e",
-        "6f1c2a7e-0d4b-4c1e-9a55-3b0e8f2d9c1g",
+        "foo..bar",
+        "a..b",
         "6f1c2a7e/0d4b-4c1e-9a55-3b0e8f2d9c11",
+        "codex\\session-1",
+        "codex\0session",
+        "codex session",
+        "codex:session",
+        too_long.as_str(),
     ] {
         assert!(
             matches!(
@@ -254,6 +265,39 @@ fn only_a_canonical_session_id_names_a_mailbox() {
         .deposit(&SESSION.to_ascii_uppercase(), "r", "text", now)
         .unwrap();
     assert!(mailbox.claim_next(SESSION, now).unwrap().is_some());
+
+    // Safe deterministic non-UUID session IDs across vendors.
+    let max_len_id = "x".repeat(MAX_SESSION_KEY_BYTES);
+    for (idx, good) in [
+        "codex-thread-01",
+        "manvi_run_42",
+        "grok.session-9",
+        "opencode_sess_abc.1",
+        "agy-conv-7",
+        max_len_id.as_str(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let req = format!("req-{idx}");
+        let body = format!("wake {good}");
+        mailbox.deposit(good, &req, &body, now).unwrap();
+        let claimed = mailbox.claim_next(good, now).unwrap().unwrap();
+        assert_eq!(claimed.text, body);
+    }
+
+    // Non-UUID case-folding shares the same mailbox.
+    mailbox
+        .deposit("Codex_Session.Alpha-1", "case-1", "folded", now)
+        .unwrap();
+    assert_eq!(
+        mailbox
+            .claim_next("codex_session.alpha-1", now)
+            .unwrap()
+            .unwrap()
+            .text,
+        "folded"
+    );
 }
 
 #[test]

@@ -5,6 +5,10 @@ vi.mock("../ipc/invoke", () => ({ invoke: vi.fn() }));
 
 import { invoke } from "../ipc/invoke";
 import { clearEditorDraftRegistryForTests, unsavedEditorDrafts } from "./editorDraftRegistry";
+import {
+  clearExplorerBrowseFolder,
+  setExplorerBrowseFolder,
+} from "./explorerFolder";
 import { UnbasedDraft } from "./fileWrite";
 import {
   claimDocuments,
@@ -17,6 +21,7 @@ import {
   editDocument,
   getDocument,
   holdDocument,
+  isDocumentReadOnly,
   isHeldElsewhere,
   loadDocument,
   normalizeDocumentPath,
@@ -105,11 +110,13 @@ const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 beforeEach(() => {
   invokeMock.mockReset();
+  clearExplorerBrowseFolder();
   clearOpenDocumentsForTests();
   clearEditorDraftRegistryForTests();
 });
 
 afterEach(() => {
+  clearExplorerBrowseFolder();
   clearOpenDocumentsForTests();
 });
 
@@ -513,5 +520,82 @@ describe("unloading", () => {
     code();
     expect(isHeldElsewhere(REPO, "a.ts", "code")).toBe(true);
     expect(isHeldElsewhere(REPO, "a.ts", "terminal-file:1")).toBe(false);
+  });
+});
+
+describe("read-only browse folder mode", () => {
+  const FOLDER = "/Users/someone/Code/content/shorts/111-how-i-build";
+
+  it("routes reads through cmd_get_folder_file_blob and blocks edits/saves while browse folder is active", async () => {
+    const folderBlob: FileBlob = {
+      path: "SHORTS.md",
+      is_binary: false,
+      is_image: false,
+      mime: "text/markdown",
+      text: "# How I Build\n",
+      invalid_utf8_bytes: 0,
+      eol: "lf",
+      disk_base: null,
+    };
+    invokeMock.mockResolvedValueOnce(folderBlob);
+
+    setExplorerBrowseFolder({
+      folderPath: FOLDER,
+      sourceRepoPath: REPO,
+      truncated: false,
+    });
+
+    holdDocument(FOLDER, "SHORTS.md", "code");
+    const loaded = await loadDocument(FOLDER, "SHORTS.md");
+    expect(loaded).toEqual({ status: "loaded", blob: folderBlob });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_get_folder_file_blob", {
+      folderPath: FOLDER,
+      filePath: "SHORTS.md",
+      withDigest: null,
+    });
+    expect(getDocument(FOLDER, "SHORTS.md")?.readOnly).toBe(true);
+    expect(isDocumentReadOnly(FOLDER, "SHORTS.md")).toBe(true);
+
+    // Edits are ignored so no draft or quit-guard entry is created.
+    editDocument(FOLDER, "SHORTS.md", "# Modified\n", "# How I Build\n");
+    expect(getDocument(FOLDER, "SHORTS.md")?.draft).toBeNull();
+    expect(unsavedEditorDrafts()).toEqual([]);
+
+    // Saves fail closed without touching cmd_write_file_content.
+    await expect(saveDocument(FOLDER, "SHORTS.md", "# Modified\n")).rejects.toThrow(/read-only/i);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports explicit folderMode option even when explorerBrowseFolder is not set", async () => {
+    const folderBlob: FileBlob = {
+      path: "notes.md",
+      is_binary: false,
+      is_image: false,
+      mime: "text/markdown",
+      text: "hello\n",
+      invalid_utf8_bytes: 0,
+      eol: "lf",
+      disk_base: "1:xyz",
+    };
+    invokeMock.mockResolvedValueOnce(folderBlob);
+
+    holdDocument(FOLDER, "notes.md", "code");
+    const loaded = await loadDocument(FOLDER, "notes.md", { folderMode: true, withDigest: true });
+    expect(loaded).toEqual({ status: "loaded", blob: folderBlob });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_get_folder_file_blob", {
+      folderPath: FOLDER,
+      filePath: "notes.md",
+      withDigest: true,
+    });
+    expect(isDocumentReadOnly(FOLDER, "notes.md")).toBe(true);
+
+    editDocument(FOLDER, "notes.md", "changed\n", "hello\n");
+    expect(getDocument(FOLDER, "notes.md")?.draft).toBeNull();
+
+    await expect(saveDocument(FOLDER, "notes.md", "changed\n")).rejects.toThrow(/read-only/i);
+    await expect(
+      saveDocument(REPO, "a.ts", "changed\n", { folderMode: true }),
+    ).rejects.toThrow(/read-only/i);
+    expect(invokeMock).toHaveBeenCalledTimes(1);
   });
 });

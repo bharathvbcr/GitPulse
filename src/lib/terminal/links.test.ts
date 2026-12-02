@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   detectTerminalLinks,
+  isBlockedSystemPath,
   isOpenableUrl,
   resolveLinkAction,
   linksForRow,
@@ -613,5 +614,357 @@ describe("logicalLineAt / linksForRow", () => {
       line: 2,
       column: null,
     });
+  });
+});
+
+describe("Claude TUI / box-drawing delimiters and rich file targets", () => {
+  it("treats Unicode box-drawing borders and Claude TUI bullets/prompts as token boundaries", () => {
+    expect(files("│/Users/someone/Code/devtools/GitPulse│")).toEqual([
+      "/Users/someone/Code/devtools/GitPulse",
+    ]);
+    expect(files("╭─/Users/someone/Code/devtools/GitPulse/src/App.svelte:42─╮")).toEqual([
+      "/Users/someone/Code/devtools/GitPulse/src/App.svelte:42",
+    ]);
+    expect(files("├src/lib/terminal/links.ts#L12-L20┤")).toEqual([
+      "src/lib/terminal/links.ts#L12-L20",
+    ]);
+    expect(files("⎿/Users/someone/Code/devtools/GitPulse ⏺~/notes/todo.md:5")).toEqual([
+      "/Users/someone/Code/devtools/GitPulse",
+      "~/notes/todo.md:5",
+    ]);
+    expect(files("❯src/a.ts:1 •src/b.ts:2 ›src/c.ts:3 …src/d.ts:4")).toEqual([
+      "src/a.ts:1",
+      "src/b.ts:2",
+      "src/c.ts:3",
+      "src/d.ts:4",
+    ]);
+    expect(urls("│https://example.com/docs│")).toEqual(["https://example.com/docs"]);
+  });
+
+  it("parses GitHub/Claude hash anchors and compiler paren locations in parseFileTarget", () => {
+    expect(parseFileTarget("src/lib/links.ts#L42")).toEqual({
+      path: "src/lib/links.ts",
+      line: 42,
+      column: null,
+    });
+    expect(parseFileTarget("src/lib/links.ts#L42-L50")).toEqual({
+      path: "src/lib/links.ts",
+      line: 42,
+      column: null,
+    });
+    expect(parseFileTarget("src/lib/links.ts#L42C5")).toEqual({
+      path: "src/lib/links.ts",
+      line: 42,
+      column: 5,
+    });
+    expect(parseFileTarget("src/lib/links.ts#L42:5")).toEqual({
+      path: "src/lib/links.ts",
+      line: 42,
+      column: 5,
+    });
+    expect(parseFileTarget("src/lib/links.ts#L42C5-L50C10")).toEqual({
+      path: "src/lib/links.ts",
+      line: 42,
+      column: 5,
+    });
+    expect(parseFileTarget("main.rs#L42")).toEqual({
+      path: "main.rs",
+      line: 42,
+      column: null,
+    });
+    expect(parseFileTarget("src/a.ts(12,5)")).toEqual({
+      path: "src/a.ts",
+      line: 12,
+      column: 5,
+    });
+    expect(parseFileTarget("src/a.ts(12)")).toEqual({
+      path: "src/a.ts",
+      line: 12,
+      column: null,
+    });
+    expect(parseFileTarget("~/Code/devtools/GitPulse")).toEqual({
+      path: "~/Code/devtools/GitPulse",
+      line: null,
+      column: null,
+    });
+    expect(parseFileTarget("~\\Code\\notes.md:8")).toEqual({
+      path: "~\\Code\\notes.md",
+      line: 8,
+      column: null,
+    });
+    // Refused URI schemes stay refused even with hash/paren suffixes.
+    expect(parseFileTarget("javascript:alert(1)")).toBeNull();
+    expect(parseFileTarget("data:text/html#L42")).toBeNull();
+    // Parenthesized paths in prose still strip surrounding parens cleanly.
+    expect(files("at (src/a.ts:3) and (src/b.ts#L9-L12)")).toEqual([
+      "src/a.ts:3",
+      "src/b.ts#L9-L12",
+    ]);
+  });
+
+  it("refuses home paths in resolveRepoFile so ~/... is never treated as repo-relative", () => {
+    const root = "/Users/someone/Code/devtools/GitPulse";
+    expect(resolveRepoFile(root, { path: "~/notes.md", line: null, column: null })).toBeNull();
+    expect(resolveRepoFile(root, { path: "~\\notes.md", line: 4, column: null })).toBeNull();
+    expect(resolveRepoFile(root, { path: "~/.claude/plans/foo.md", line: null, column: null })).toBeNull();
+    expect(resolveLinkAction("~/notes.md", root).kind).toBe("refused");
+  });
+
+  it("attaches git diff a/ and b/ fallbackPath when no fallbackPath is already set", () => {
+    const root = "/Users/someone/Code/devtools/GitPulse";
+    expect(resolveLinkAction("a/src/lib/app.ts:12", root)).toEqual({
+      kind: "file",
+      path: "a/src/lib/app.ts",
+      line: 12,
+      column: null,
+      fallbackPath: "src/lib/app.ts",
+    });
+    expect(resolveLinkAction("b/src/lib/app.ts", root)).toEqual({
+      kind: "file",
+      path: "b/src/lib/app.ts",
+      line: null,
+      column: null,
+      fallbackPath: "src/lib/app.ts",
+    });
+    expect(resolveLinkAction("a/src/lib/app.ts", root, null, { allowExternalPaths: true })).toEqual({
+      kind: "file",
+      path: "a/src/lib/app.ts",
+      line: null,
+      column: null,
+      fallbackPath: "src/lib/app.ts",
+    });
+  });
+});
+
+describe("isBlockedSystemPath", () => {
+  it("blocks sensitive OS system prefixes and bare roots while allowing user paths", () => {
+    for (const blocked of [
+      "/",
+      "/etc",
+      "/etc/passwd",
+      "/ETC/shadow",
+      "/private/etc",
+      "/private/etc/hosts",
+      "/PRIVATE/ETC/passwd",
+      "/proc",
+      "/proc/self/environ",
+      "/sys",
+      "/sys/kernel/notes",
+      "/dev",
+      "/dev/null",
+      "/Users/someone/../../etc/passwd",
+      "C:/",
+      "C:\\",
+      "C:\\Windows\\System32",
+      "c:/windows/system32/drivers/etc/hosts",
+      "C:/../Windows/System32",
+    ]) {
+      expect(isBlockedSystemPath(blocked), blocked).toBe(true);
+    }
+
+    for (const allowed of [
+      "/Users/someone/Code/devtools/GitPulse",
+      "/Users/dev/repo/src/main.rs",
+      "/etcetera/config.toml",
+      "/private/tmp/output.log",
+      "/var/folders/ab/test.txt",
+      "C:/Code/GitPulse/src/a.ts",
+      "C:\\Windows\\Temp\\log.txt",
+      "relative/etc/passwd",
+    ]) {
+      expect(isBlockedSystemPath(allowed), allowed).toBe(false);
+    }
+  });
+});
+
+describe("resolveLinkAction — allowExternalPaths (cross-repo, repo-root, home, external)", () => {
+  const gitpulse = "/Users/someone/Code/devtools/GitPulse";
+  const manvi = "/Users/someone/Code/devtools/Manvi";
+  const nestedWorktree = "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane-a";
+
+  it("registers the exact repoPath root (with or without trailing slash and case-insensitively)", () => {
+    expect(
+      resolveLinkAction(gitpulse, gitpulse, null, { allowExternalPaths: true }),
+    ).toEqual({
+      kind: "external",
+      rawPath: gitpulse,
+      line: null,
+      column: null,
+      repoPath: gitpulse,
+      repoRelativePath: "",
+    });
+    expect(
+      resolveLinkAction(`${gitpulse}/`, gitpulse, null, { allowExternalPaths: true }),
+    ).toEqual({
+      kind: "external",
+      rawPath: gitpulse,
+      line: null,
+      column: null,
+      repoPath: gitpulse,
+      repoRelativePath: "",
+    });
+    expect(
+      resolveLinkAction("/users/someone/code/devtools/gitpulse", gitpulse, null, {
+        allowExternalPaths: true,
+        caseInsensitive: true,
+      }),
+    ).toEqual({
+      kind: "external",
+      rawPath: "/users/someone/code/devtools/gitpulse",
+      line: null,
+      column: null,
+      repoPath: gitpulse,
+      repoRelativePath: "",
+    });
+    // Still refused when allowExternalPaths is omitted.
+    expect(resolveLinkAction(gitpulse, gitpulse).kind).toBe("refused");
+  });
+
+  it("resolves files and exact roots in other open repos, preferring the most specific nested root", () => {
+    expect(
+      resolveLinkAction(`${gitpulse}/src/App.svelte:42`, manvi, null, {
+        allowExternalPaths: true,
+        openRepoPaths: [manvi, gitpulse],
+      }),
+    ).toEqual({
+      kind: "file",
+      path: "src/App.svelte",
+      line: 42,
+      column: null,
+      repoPath: gitpulse,
+    });
+
+    expect(
+      resolveLinkAction(gitpulse, manvi, null, {
+        allowExternalPaths: true,
+        openRepoPaths: [manvi, gitpulse],
+      }),
+    ).toEqual({
+      kind: "external",
+      rawPath: gitpulse,
+      line: null,
+      column: null,
+      repoPath: gitpulse,
+      repoRelativePath: "",
+    });
+
+    // Nested worktree inside GitPulse wins over the outer GitPulse root.
+    expect(
+      resolveLinkAction(`${nestedWorktree}/src/lib/links.ts#L10:3`, gitpulse, null, {
+        allowExternalPaths: true,
+        openRepoPaths: [gitpulse, nestedWorktree],
+      }),
+    ).toEqual({
+      kind: "file",
+      path: "src/lib/links.ts",
+      line: 10,
+      column: 3,
+      repoPath: nestedWorktree,
+    });
+  });
+
+  it("resolves home paths, non-git external paths, and ../ climbing out of repoPath", () => {
+    expect(
+      resolveLinkAction("~/.claude/plans/foo.md:14", gitpulse, null, { allowExternalPaths: true }),
+    ).toEqual({
+      kind: "external",
+      rawPath: "~/.claude/plans/foo.md",
+      line: 14,
+      column: null,
+    });
+
+    expect(
+      resolveLinkAction(
+        "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md#L12-L20",
+        gitpulse,
+        null,
+        { allowExternalPaths: true },
+      ),
+    ).toEqual({
+      kind: "external",
+      rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
+      line: 12,
+      column: null,
+    });
+
+    // Relative climb into another open repo matches that repo.
+    expect(
+      resolveLinkAction("../Manvi/src/main.rs:9", gitpulse, null, {
+        allowExternalPaths: true,
+        openRepoPaths: [gitpulse, manvi],
+      }),
+    ).toEqual({
+      kind: "file",
+      path: "src/main.rs",
+      line: 9,
+      column: null,
+      repoPath: manvi,
+    });
+
+    // Relative climb into a non-git external directory resolves to joined external path.
+    expect(
+      resolveLinkAction(
+        "../../content/shorts/111-how-i-build/SHORTS.md",
+        gitpulse,
+        null,
+        { allowExternalPaths: true },
+      ),
+    ).toEqual({
+      kind: "external",
+      rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
+      line: null,
+      column: null,
+    });
+  });
+
+  it("resolves relative paths against OSC 7 cwdPath when the shell has cd'd outside repoPath", () => {
+    // Shell cd'd into another open repo
+    expect(
+      resolveLinkAction("src/foo.rs:42", gitpulse, null, {
+        allowExternalPaths: true,
+        openRepoPaths: [gitpulse, manvi],
+        cwdPath: manvi,
+      }),
+    ).toEqual({
+      kind: "file",
+      path: "src/foo.rs",
+      line: 42,
+      column: null,
+      repoPath: manvi,
+    });
+
+    // Shell cd'd into a non-git external directory
+    expect(
+      resolveLinkAction("./SHORTS.md:3", gitpulse, null, {
+        allowExternalPaths: true,
+        cwdPath: "/Users/someone/Code/content/shorts/111-how-i-build",
+      }),
+    ).toEqual({
+      kind: "external",
+      rawPath: "/Users/someone/Code/content/shorts/111-how-i-build/SHORTS.md",
+      line: 3,
+      column: null,
+    });
+  });
+
+  it("still refuses blocked OS system paths, root climbs, home escapes, and non-http schemes even with allowExternalPaths", () => {
+    const opts = { allowExternalPaths: true, openRepoPaths: [gitpulse, manvi] };
+    expect(resolveLinkAction("/etc/passwd", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("/etc/shadow:1", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("/private/etc/hosts", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("/proc/self/environ", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("/sys/kernel/debug", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("/dev/null", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("C:\\Windows\\System32\\cmd.exe", gitpulse, null, opts).kind).toBe("refused");
+    // 3-segment repoPath: `../../../etc/passwd` lands directly on `/etc/passwd`.
+    expect(resolveLinkAction("../../../etc/passwd:1", "/Users/dev/repo", null, opts).kind).toBe("refused");
+    // Deeper climb above root is also refused.
+    expect(resolveLinkAction("../../../../../../etc/passwd:1", gitpulse, null, opts).kind).toBe("refused");
+    // Escaping home directory is refused.
+    expect(resolveLinkAction("~/../etc/passwd", gitpulse, null, opts).kind).toBe("refused");
+    // Refused URI schemes remain strictly refused.
+    expect(resolveLinkAction("file:///etc/passwd", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("javascript:alert(1)", gitpulse, null, opts).kind).toBe("refused");
+    expect(resolveLinkAction("vscode://file/Users/someone/Code/devtools/GitPulse", gitpulse, null, opts).kind).toBe("refused");
   });
 });

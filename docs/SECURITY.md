@@ -1,8 +1,11 @@
 # Waylode Security Model & Policy
 
+> **Related notices:** [Privacy Notice](../PRIVACY.md) · [Telemetry Notice](../TELEMETRY.md) · [Legal Checklist](LEGAL_CHECKLIST.md) · [Third-Party Notices](../NOTICE) · [Trademarks](../TRADEMARKS.md)
+
 Waylode is a **local-first** developer desktop application (no analytics dependency added — full network audit pending).
 Repository and task state stay in local stores. Git remotes, GitHub operations,
-optional tool installation and configured agent providers can use the network.
+optional tool installation, configured agent providers, and opt-in remote mobile
+control can use the network.
 
 **Product stack.** DevCouncil is components and modules. Manvi wraps them.
 Waylode uses Manvi for policy, workbench, and agent hosting, and selected
@@ -14,7 +17,7 @@ flowchart TD
     subgraph Boundary["Security & Isolation Boundary"]
         direction TB
         Webview["Tauri Webview<br/>(Strict CSP: default-src 'self')"]
-        IPCBoundary["Tauri IPC Seam<br/>(388 Registered cmd_* Handlers)"]
+        IPCBoundary["Tauri IPC Seam<br/>(465 Registered cmd_* Handlers)"]
         LocalEngine["Rust Core Engine<br/>(Validated paths, git sandbox & policy gates)"]
         
         Webview -->|Typed IPC Only| IPCBoundary
@@ -48,7 +51,7 @@ flowchart TD
 ## 1. Core Security Guarantees
 
 ### Telemetry Posture & Network Behavior
-- Waylode is local-first with no centralized backend and no analytics dependency added (a full network audit is pending).
+- Waylode is local-first with no centralized backend and no analytics dependency added (a full network audit is pending). Opt-in remote mobile control is off by default and is built to connect only to a user-configured relay over end-to-end encrypted Noise `IK` tunnels (`GPTF` v1) and `https://`/`wss://` (loopback-only cleartext for local testing); its relay runtime is not yet wired into a running daemon (see *Remote Control & Mobile Transport Hardening* below). See [PRIVACY.md](../PRIVACY.md) and [TELEMETRY.md](../TELEMETRY.md).
 - Network-capable features run through user actions or explicitly enabled settings,
   including scheduled release checks, automatic task suggestions, and the
   default-on GitHub alert scan (Dependabot and code scanning via the local `gh`
@@ -1011,6 +1014,37 @@ is built to have no way back in:
 
 Once the page has keyboard focus it receives keystrokes, as any browser does;
 nothing typed there reaches Waylode.
+
+### Remote Runners: The Mac Sign-In Token
+
+A remote runner can use the Mac's Claude sign-in, per approved host, behind a switch that is off by default.
+Turning it on is a grant and asks in a native dialog.
+
+- **Where the token lives:** `claude setup-token` produces it and it is saved as an app-owned login-Keychain item
+  (`src-tauri/src/harness/claude_key.rs`, service `dev.vbcr.waylode.claude-setup-token.app`), created and read
+  in-process through `Security.framework` (`src-tauri/src/secitem.rs`), never through `/usr/bin/security`, the same
+  way as the Claude API key (see *Stored Keys, Archives, Opened Files and Temporary Directories*). Its access list
+  trusts only the signed Waylode app, so another process asking for it meets the Keychain's own prompt, and only the
+  app may use it (`Keychain::system()` refuses a process that has not called `declare_key_owner()`). A token an
+  older build saved in the `security`-made item `dev.vbcr.waylode.claude-setup-token` is read once through
+  `security`, copied into the app-owned item, and that item deleted only after the copy reads back. Storage is
+  unchanged by the switch.
+- **How it travels:** once, through a pipe to the agent Waylode starts on that host, never on a command line and
+  never in a file. Waylode's own Rust buffers for it are wiped on a best-effort basis; the page, the IPC argument and
+  the pipe of that one-time `security` read of an older item are not.
+- **What it does not do:** it is not hidden from the host. Other processes running as that user, or a compromised
+  host, can take it. Claude Code can strip it from the commands the agent runs (its subprocess scrub, one layer and
+  not a guarantee), so a start is refused when the host's Claude Code is older than the version that has the scrub or
+  its version is unknown. The token lasts a year and the provider documents no way to revoke it.
+
+### Remote Control & Mobile Transport Hardening (`main`)
+
+Waylode Primary (`main`) includes an opt-in remote mobile control plane that is **off by default** and has zero Waylode-operated backend servers:
+
+- **Mandatory Noise `IK` E2EE + Ed25519 signing:** `apps/mobile/src/client/noiseRelayTransport.ts` and `@waylode/core` (`ControlPlaneClient`) wrap all relay frames in `Noise_IK_25519_ChaChaPoly_SHA256` (`noise_ik_gptf_v1`, `GPTF` v1) ciphertext and sign every relay HTTP/WebSocket request with per-device Ed25519 headers (`X-GitPulse-Device`, `X-GitPulse-Ts`, `X-GitPulse-Nonce`, `X-GitPulse-Sig`). There is no plaintext WebSocket transport fallback on remote relays.
+- **Desktop Stream Binding (`src-tauri/src/remote/tunnel.rs`):** The desktop remote tunnel checks `frame.stream_id == self.stream_id()` on incoming encrypted tunnel frames and fails closed on mismatched or replayed stream identifiers.
+- **Loopback-Only Cleartext URL Guard:** Both desktop remote clients and mobile/core relay clients enforce `https://` / `wss://` for any non-loopback host, admitting cleartext `http://` / `ws://` strictly for local loopback testing (`127.0.0.1`, `localhost`, `[::1]`).
+- **Two-Key Mobile Hardware Isolation (Planned / Unshipped Native Binding):** The design places non-exportable P-256 hardware approval/steering keys in iOS Secure Enclave / Android StrongBox requiring biometric verification, and Ed25519/X25519 identity keys in native Keychain/Keystore behind `src-tauri/crates/waylode-protocol`. Native UniFFI/JNI bindings and `wayloded --relay` runtime wiring remain unshipped and gated off in the current build (the mobile app tests run against JS transport/keystore mocks). See [apps/mobile/README.md](../apps/mobile/README.md).
 
 ---
 

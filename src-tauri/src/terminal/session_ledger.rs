@@ -36,7 +36,8 @@ pub const UNVERIFIED_HOST_REASON: &str =
     "Could not check an older terminal host for this session; it may still be running there.";
 
 /// Maximum rows kept on disk and in memory so the ledger stays strictly bounded.
-pub const MAX_LEDGER_ROWS: usize = 64;
+/// Must be at least `super::MAX_PTY_SESSIONS` so live sessions are never squeezed.
+pub const MAX_LEDGER_ROWS: usize = 256;
 /// Maximum byte length accepted for one JSONL line before treating it as corrupt.
 const MAX_LINE_BYTES: usize = 16 * 1024;
 /// Maximum length retained when preserving a corrupt raw line across unrelated writes.
@@ -305,6 +306,14 @@ pub struct SpawnHints {
     pub native_id: Option<String>,
     pub mode: Option<String>,
     pub reopen_row_id: Option<String>,
+    /// The logical launcher, named by the caller that chose it. It is never
+    /// read back from the spawned program, whose name says nothing about what
+    /// the caller meant it to be (an ssh tab for a remote agent is a Claude
+    /// session, and a program called `claude` started as a shell is a shell).
+    /// Absent means a shell, so a caller that starts an agent must say so.
+    pub launcher: Option<super::session_identity::Launcher>,
+    /// Where the session runs. Absent means this Mac.
+    pub placement: Option<super::session_identity::Placement>,
 }
 
 struct LedgerState {
@@ -1828,16 +1837,19 @@ fn enforce_bound(entries: &mut Vec<Entry>) -> Vec<Entry> {
             evicted.push(entries.remove(pos));
             continue;
         }
-        // Never evict newer-version rows (`Entry::UnsupportedVersion`) while
-        // any current-schema row can still be evicted first.
+        // Past this point only live `Running` rows and newer-version rows
+        // (`Entry::UnsupportedVersion`) remain. A newer-version row is spared
+        // while any current-schema row could still be evicted first (the passes
+        // above), so it goes next, oldest first.
         if let Some(pos) = entries
             .iter()
-            .position(|e| !matches!(e, Entry::UnsupportedVersion { .. }))
+            .position(|e| matches!(e, Entry::UnsupportedVersion { .. }))
         {
             evicted.push(entries.remove(pos));
             continue;
         }
-        evicted.push(entries.remove(0));
+        // Never evict live `Running` sessions even if active count exceeds MAX_LEDGER_ROWS.
+        break;
     }
     evicted
 }
@@ -1990,7 +2002,10 @@ fn load_entries(path: &Path) -> Result<(Vec<Entry>, Vec<Entry>), String> {
                 entries.push(Entry::Corrupt {
                     row_id,
                     raw_line: sanitize_raw_line(trimmed),
-                    detail: format!("unsupported or malformed ledger row on line {}: {detail}", idx + 1),
+                    detail: format!(
+                        "unsupported or malformed ledger row on line {}: {detail}",
+                        idx + 1
+                    ),
                 });
                 continue;
             }
@@ -2314,15 +2329,11 @@ mod tests {
             0
         );
 
-        // Exceeding MAX_LEDGER_ROWS never lets stored line count surpass MAX_LEDGER_ROWS.
+        // Exceeding MAX_LEDGER_ROWS evicts finished rows so stored line count stays at MAX_LEDGER_ROWS.
         for i in 0..(MAX_LEDGER_ROWS + 15) {
-            reloaded.record_spawn(spawn_spec(
-                &format!("term-bound-{i}"),
-                "claude",
-                Some(UUID_1),
-                &repo,
-                None,
-            ));
+            let id = format!("term-bound-{i}");
+            reloaded.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), &repo, None));
+            exit_facts(&reloaded, &id, false, Some(0), None, None, true);
         }
         let line_count = fs::read_to_string(&ledger_path).unwrap().lines().count();
         assert_eq!(line_count, MAX_LEDGER_ROWS);
@@ -2452,13 +2463,9 @@ mod tests {
         let ledger = SessionLedger::open(&ledger_path);
         let extra = 7;
         for i in 0..(MAX_LEDGER_ROWS + extra) {
-            ledger.record_spawn(spawn_spec(
-                &format!("term-arch-{i}"),
-                "claude",
-                Some(UUID_1),
-                dir.path(),
-                None,
-            ));
+            let id = format!("term-arch-{i}");
+            ledger.record_spawn(spawn_spec(&id, "claude", Some(UUID_1), dir.path(), None));
+            exit_facts(&ledger, &id, false, Some(0), None, None, true);
         }
         assert_eq!(
             fs::read_to_string(&ledger_path).unwrap().lines().count(),
@@ -2862,6 +2869,34 @@ mod tests {
                 .all(|(_, s, _)| *s != SessionEndState::Unreadable),
             "the corrupt line went first"
         );
+    }
+
+    #[test]
+    fn ledger_bound_exceeds_max_pty_sessions_and_never_evicts_running_rows() {
+        const { assert!(MAX_LEDGER_ROWS >= crate::terminal::MAX_PTY_SESSIONS) };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = SessionLedger::open(dir.path().join(SESSION_LEDGER_FILE));
+        let mut running_ids = Vec::new();
+        for i in 0..(MAX_LEDGER_ROWS + 5) {
+            let term_id = format!("running-{i}");
+            let row_id = ledger.record_spawn(spawn_spec(
+                &term_id,
+                "claude",
+                Some(UUID_1),
+                dir.path(),
+                None,
+            ));
+            running_ids.push(row_id);
+        }
+        for row_id in &running_ids {
+            assert_eq!(
+                state_of(&ledger, row_id),
+                (SessionEndState::Running, false),
+                "Running row {row_id} must never be evicted"
+            );
+        }
+        assert_eq!(ledger.raw_states().len(), MAX_LEDGER_ROWS + 5);
     }
 
     #[test]
@@ -3417,6 +3452,95 @@ mod tests {
         write_entries_atomically(&path, &entries).unwrap();
         let persisted = fs::read_to_string(&path).unwrap();
         assert!(persisted.lines().any(|l| l == future_line));
+    }
+
+    /// With only live `Running` rows and newer-schema rows left, the bound
+    /// evicts the newer-schema rows, oldest first, and never a `Running` row,
+    /// even when the `Running` rows alone are over the bound.
+    #[test]
+    fn only_running_and_newer_schema_rows_left_evicts_newer_oldest_first_never_running() {
+        let running = |i: usize| StoredRow {
+            v: LEDGER_SCHEMA_VERSION,
+            row_id: format!("row-run-{i}"),
+            terminal_id: Some(format!("term-{i}")),
+            launcher: "claude".into(),
+            native_id: None,
+            repo_path: "/repo".into(),
+            start_dir: None,
+            cwd: "/repo".into(),
+            mode: None,
+            started_at: 100 + i as u64,
+            ended_at: None,
+            end_state: SessionEndState::Running,
+            signal: None,
+            exit_code: None,
+            last_error: None,
+            title: None,
+            title_pinned: false,
+            withdrawn: false,
+            closed_by: None,
+            protected: false,
+            resume_unconfirmed: false,
+            resumes_row_id: None,
+            parent_row_id: None,
+        };
+        let future = |n: usize| {
+            format!(
+                r#"{{"v":2,"row_id":"row-future-{n}","launcher":"claude","repo_path":"/repo","cwd":"/repo","started_at":1,"end_state":"app_quit"}}"#
+            )
+        };
+        let future_ids = |entries: &[Entry]| -> Vec<String> {
+            entries
+                .iter()
+                .filter_map(|e| match e {
+                    Entry::UnsupportedVersion { raw_line, .. } => Some(raw_line.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        let running_count = |entries: &[Entry]| {
+            entries
+                .iter()
+                .filter(|e| matches!(e, Entry::Valid(r) if r.end_state == SessionEndState::Running))
+                .count()
+        };
+
+        // Three newer-schema rows spread among MAX_LEDGER_ROWS - 1 running
+        // rows: two over the bound, so the two oldest newer rows go.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let mut lines = vec![future(0)];
+        for i in 0..MAX_LEDGER_ROWS - 1 {
+            lines.push(serde_json::to_string(&running(i)).unwrap());
+            if i == 10 {
+                lines.push(future(1));
+            }
+            if i == 20 {
+                lines.push(future(2));
+            }
+        }
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let (entries, evicted) = load_entries(&path).unwrap();
+        assert_eq!(future_ids(&evicted), vec![future(0), future(1)]);
+        assert_eq!(evicted.len(), 2, "only newer-schema rows are evicted");
+        assert_eq!(future_ids(&entries), vec![future(2)]);
+        assert_eq!(running_count(&entries), MAX_LEDGER_ROWS - 1);
+        assert_eq!(entries.len(), MAX_LEDGER_ROWS);
+
+        // Running rows alone over the bound: every newer row goes, no running
+        // row does, and the ledger stays over the bound rather than drop one.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SESSION_LEDGER_FILE);
+        let mut lines = vec![future(3)];
+        for i in 0..MAX_LEDGER_ROWS + 1 {
+            lines.push(serde_json::to_string(&running(i)).unwrap());
+        }
+        fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let (entries, evicted) = load_entries(&path).unwrap();
+        assert_eq!(future_ids(&evicted), vec![future(3)]);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(running_count(&entries), MAX_LEDGER_ROWS + 1);
+        assert!(future_ids(&entries).is_empty());
     }
 
     #[test]
