@@ -2012,6 +2012,27 @@ pub enum PageEvent {
     Refused { url: String },
     /// The OS web content process crashed or was terminated.
     Terminated,
+    /// Nothing accepted a connection at the address a load was asked for.
+    /// Checked before the load (`local_servers::loopback_answers`): wry
+    /// reports no failed navigation, so a refused one is otherwise silent.
+    Unreachable { url: String },
+}
+
+/// The event telling pane `id` that nothing answers at `url`, or `None` when
+/// something does or the URL is not one a pane loads. Sent before the load,
+/// since wry reports no failed navigation (`PageEvent::Unreachable`). Blocks
+/// for up to two loopback connect timeouts: call it off the async runtime.
+pub fn unreachable_event(id: &str, url: &str) -> Option<PaneEvent> {
+    let parsed = policy::check_loopback(url).ok()?;
+    if local_servers::loopback_answers(&parsed) {
+        return None;
+    }
+    Some(PaneEvent {
+        id: id.to_owned(),
+        event: PageEvent::Unreachable {
+            url: cap(url, MAX_URL_CHARS),
+        },
+    })
 }
 
 /// A [`PageEvent`] and the pane it came from.
@@ -2115,6 +2136,39 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&event).unwrap(),
             serde_json::json!({ "id": "t1", "kind": "title", "title": "Home" })
+        );
+    }
+
+    #[test]
+    fn a_load_where_nothing_listens_is_reported_and_one_that_answers_is_not() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://localhost:{port}/app");
+        assert_eq!(unreachable_event("t1", &url), None);
+        drop(listener);
+        assert_eq!(
+            unreachable_event("t1", &url),
+            Some(PaneEvent {
+                id: "t1".into(),
+                event: PageEvent::Unreachable { url: url.clone() },
+            })
+        );
+        // Not a page a pane loads: the policy answers it, not this check.
+        assert_eq!(unreachable_event("t1", "https://example.com/"), None);
+        assert_eq!(unreachable_event("t1", "about:blank"), None);
+    }
+
+    #[test]
+    fn an_unreachable_page_serializes_with_its_url() {
+        let event = PaneEvent {
+            id: "t1".into(),
+            event: PageEvent::Unreachable {
+                url: "http://localhost:5173/".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(&event).unwrap(),
+            serde_json::json!({ "id": "t1", "kind": "unreachable", "url": "http://localhost:5173/" })
         );
     }
 

@@ -259,6 +259,26 @@ fn run_lsof_bounded() -> Option<String> {
     None
 }
 
+/// Whether anything accepts a connection where `url` points, for a page that
+/// the policy already allows (`policy::check_loopback`). A pane is asked to
+/// load before this answers, and wry reports no failed navigation, so without
+/// it a refused connection leaves the pane blank and silent. `localhost` is
+/// tried on both loopback families, as a dev server may bind either; an IP
+/// literal only on itself. A URL with no host or port (`about:blank`) has
+/// nothing to connect to and answers `true`: there is nothing to warn about.
+pub fn loopback_answers(url: &url::Url) -> bool {
+    use std::net::IpAddr;
+    let Some(port) = url.port_or_known_default() else {
+        return true;
+    };
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => crate::engine::portless::is_listening_at(IpAddr::V4(ip), port),
+        Some(url::Host::Ipv6(ip)) => crate::engine::portless::is_listening_at(IpAddr::V6(ip), port),
+        Some(url::Host::Domain(_)) => crate::engine::portless::is_port_listening(port),
+        None => true,
+    }
+}
+
 fn port_from_url(url: &str) -> Option<u16> {
     super::policy::check_loopback(url)
         .ok()?
@@ -380,6 +400,41 @@ mod tests {
             parse_run_script_preview("# gitpulse-preview: http://evil.localhost:3000\n"),
             None
         );
+    }
+
+    fn answers(raw: &str) -> bool {
+        loopback_answers(&super::super::policy::check_loopback(raw).expect("a loopback URL"))
+    }
+
+    /// A port nothing listens on: bound, read, and released.
+    fn closed_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_loopback_url_answers_only_while_something_listens_there() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(answers(&format!("http://localhost:{port}/app")));
+        assert!(answers(&format!("http://127.0.0.1:{port}/")));
+        drop(listener);
+        assert!(!answers(&format!("http://localhost:{port}/app")));
+        let closed = closed_port();
+        assert!(!answers(&format!("http://127.0.0.1:{closed}/")));
+    }
+
+    #[test]
+    fn an_ip_literal_is_tried_only_on_itself() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // The server is on IPv4 loopback; asking for IPv6 loopback finds nothing.
+        assert!(!answers(&format!("http://[::1]:{port}/")));
+    }
+
+    #[test]
+    fn a_page_with_nothing_to_connect_to_is_not_reported() {
+        assert!(answers("about:blank"));
     }
 
     #[test]
