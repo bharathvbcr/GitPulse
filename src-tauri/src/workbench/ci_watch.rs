@@ -1092,37 +1092,41 @@ mod watcher_store_tests {
             .unwrap();
         let mut held = None;
         assert!(watcher_store(&host, &mut held).is_some());
-        let first_id = held.as_ref().unwrap().1;
+        assert!(held.is_some());
 
-        // Replace profile on disk with a freshly created database (distinct inode).
-        let replacement = dir.path().join("replacement.sqlite");
-        let replacement_host = WorkbenchState::for_profile(&replacement);
-        replacement_host
-            .board_request("items.list", r#"{"limit":1,"query":""}"#)
-            .unwrap();
-        drop(replacement_host);
-        for suffix in ["-wal", "-shm"] {
-            let mut companion = path.clone().into_os_string();
-            companion.push(suffix);
-            let _ = std::fs::remove_file(companion);
-        }
-        if cfg!(windows) {
-            held = None;
-        }
-        std::fs::rename(&replacement, &path).unwrap();
-
-        assert!(watcher_store(&host, &mut held).is_some());
-        let second_id = held.as_ref().unwrap().1;
+        // Replacing or removing the profile on disk while `host` holds it open
+        // is a Unix move: Windows refuses to rename over or delete an open
+        // SQLite file (Access is denied), so the profile cannot change under a
+        // live host there and there is nothing to reopen.
         #[cfg(unix)]
-        assert!(
-            first_id.replaced_by(&second_id),
-            "watcher_store must track and reopen the replacement inode"
-        );
-        let _ = (first_id, second_id);
+        {
+            let first_id = held.as_ref().unwrap().1;
 
-        // Removing the profile drops the held handle cleanly.
-        std::fs::remove_file(&path).unwrap();
-        assert!(watcher_store(&host, &mut held).is_none());
-        assert!(held.is_none());
+            // Replace profile on disk with a freshly created database (distinct inode).
+            let replacement = dir.path().join("replacement.sqlite");
+            let replacement_host = WorkbenchState::for_profile(&replacement);
+            replacement_host
+                .board_request("items.list", r#"{"limit":1,"query":""}"#)
+                .unwrap();
+            drop(replacement_host);
+            for suffix in ["-wal", "-shm"] {
+                let mut companion = path.clone().into_os_string();
+                companion.push(suffix);
+                let _ = std::fs::remove_file(companion);
+            }
+            std::fs::rename(&replacement, &path).unwrap();
+
+            assert!(watcher_store(&host, &mut held).is_some());
+            let second_id = held.as_ref().unwrap().1;
+            assert!(
+                first_id.replaced_by(&second_id),
+                "watcher_store must track and reopen the replacement inode"
+            );
+
+            // Removing the profile drops the held handle cleanly.
+            std::fs::remove_file(&path).unwrap();
+            assert!(watcher_store(&host, &mut held).is_none());
+            assert!(held.is_none());
+        }
     }
 }

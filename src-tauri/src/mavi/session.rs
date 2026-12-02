@@ -264,8 +264,9 @@ pub(crate) fn now_ms() -> u64 {
 }
 
 impl Session {
-    /// Starts `command` and the threads that serve it.
-    #[cfg(test)]
+    /// Starts `command` and the threads that serve it. Its tests drive a
+    /// shell script, so they run on unix only.
+    #[cfg(all(test, unix))]
     pub(crate) fn spawn(
         id: String,
         target: MaviTarget,

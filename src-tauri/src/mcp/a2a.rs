@@ -108,19 +108,40 @@ impl Drop for TestAncestor {
 }
 
 /// A live process that is not the test's own, for a peer record another agent's process owns.
-#[cfg(all(test, unix))]
+///
+/// One process, not a shell around one, so `Drop`'s kill ends what the pid names: `sleep` on
+/// Unix, and on Windows the system's own `PING.EXE` (`-n 301` waits about 300 s), named by its
+/// path under `%SystemRoot%\System32` so a `ping` earlier on `PATH` (Git for Windows ships a
+/// Unix one, where `-n` means numeric output) cannot stand in for it.
+#[cfg(test)]
 pub(crate) struct StandInProcess(std::process::Child);
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl StandInProcess {
     pub(crate) fn spawn() -> Self {
         use crate::procguard::LockedSpawn;
-        Self(
-            std::process::Command::new("sleep")
-                .arg("300")
-                .spawn_locked()
-                .expect("spawn a stand-in process"),
-        )
+        #[cfg(not(windows))]
+        let mut command = {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("300");
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let system_root =
+                std::env::var_os("SystemRoot").expect("SystemRoot names the Windows directory");
+            let ping = std::path::Path::new(&system_root)
+                .join("System32")
+                .join("PING.EXE");
+            let mut command = std::process::Command::new(ping);
+            command.args(["-n", "301", "127.0.0.1"]);
+            command
+        };
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        Self(command.spawn_locked().expect("spawn a stand-in process"))
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -128,7 +149,7 @@ impl StandInProcess {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 impl Drop for StandInProcess {
     fn drop(&mut self) {
         let _ = self.0.kill();

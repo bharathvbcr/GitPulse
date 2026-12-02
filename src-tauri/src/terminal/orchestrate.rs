@@ -1777,7 +1777,7 @@ impl OrchestrationRegistry {
     /// Keystrokes written to `session_id`'s PTY by a human. Production callers
     /// name their origin through [`Self::note_input_with_origin`]; this is the
     /// human-typed shorthand the unit tests drive.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn note_input(&self, session_id: &str, bytes: &[u8]) {
         self.note_input_with_origin(session_id, bytes, InputOrigin::Human);
     }
@@ -1808,7 +1808,8 @@ impl OrchestrationRegistry {
     }
 
     /// Records the agent's canonical conversation UUID (e.g. Claude/Agy session
-    /// UUID) when emitted via hook/meta.
+    /// UUID) when emitted via hook/meta. Only the Unix terminal host records it.
+    #[cfg(unix)]
     pub(crate) fn note_agent_meta(
         &self,
         session_id: &str,
@@ -2034,7 +2035,7 @@ impl OrchestrationRegistry {
     /// off its screen is no longer open. Live hook traffic reaches
     /// [`Self::clear_prompt`] through [`Self::note_hook_lifecycle`]'s
     /// `prompt_submitted` arm; this names the banner-resolving form for tests.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn note_hook_resolution(&self, session_id: &str) {
         self.clear_prompt(session_id, true);
     }
@@ -9716,9 +9717,14 @@ pub(crate) mod tests {
             None,
             false,
         );
+        // Hosted sessions feed their output through the host path; the in-process
+        // sessions Windows runs feed the same screen through observe_output.
+        #[cfg(unix)]
         state
             .orchestration
             .observe_output_from_host(&cid, b"\x1b[?2004h");
+        #[cfg(not(unix))]
+        state.orchestration.observe_output(&cid, b"\x1b[?2004h");
         let _ = settle_screen(&state, &cid, Duration::from_millis(200));
         {
             let tel = state.orchestration.telemetry_for(&cid).unwrap();
@@ -10114,30 +10120,34 @@ pub(crate) mod tests {
                 .is_err()
         );
 
-        // Hosted adoption preserves isolation_posture.
-        let adopted_tok = mint_session_token().unwrap();
-        let adopted_hash = token_hash_hex(&adopted_tok).unwrap();
-        state
-            .orchestration
-            .adopt_hosted_sessions(&[crate::terminal::HostedSessionMeta {
-                session_id: "term-100-2".into(),
-                repo: repo_str.clone(),
-                cwd: repo_str,
-                rows: 24,
-                cols: 80,
-                launcher: "codex".into(),
-                token_hash_hex: Some(adopted_hash),
-                parent_session_id: None,
-                child_launcher: None,
-                child_title: None,
-                agent_meta: None,
-                isolation_posture: IsolationPosture::Container,
-                telemetry: crate::terminal::SessionTelemetry::default(),
-            }]);
-        assert_eq!(
-            state.orchestration.session_isolation_posture("term-100-2"),
-            Some(IsolationPosture::Container)
-        );
+        // Hosted adoption preserves isolation_posture. Only the Unix terminal
+        // host adopts sessions.
+        #[cfg(unix)]
+        {
+            let adopted_tok = mint_session_token().unwrap();
+            let adopted_hash = token_hash_hex(&adopted_tok).unwrap();
+            state
+                .orchestration
+                .adopt_hosted_sessions(&[crate::terminal::HostedSessionMeta {
+                    session_id: "term-100-2".into(),
+                    repo: repo_str.clone(),
+                    cwd: repo_str,
+                    rows: 24,
+                    cols: 80,
+                    launcher: "codex".into(),
+                    token_hash_hex: Some(adopted_hash),
+                    parent_session_id: None,
+                    child_launcher: None,
+                    child_title: None,
+                    agent_meta: None,
+                    isolation_posture: IsolationPosture::Container,
+                    telemetry: crate::terminal::SessionTelemetry::default(),
+                }]);
+            assert_eq!(
+                state.orchestration.session_isolation_posture("term-100-2"),
+                Some(IsolationPosture::Container)
+            );
+        }
     }
 
     #[test]

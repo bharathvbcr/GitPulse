@@ -349,15 +349,6 @@ fn attach_never_speaks_on_a_tool_event() {
 #[test]
 fn a_store_that_cannot_record_the_notice_says_nothing() {
     let (_repo_dir, repo) = trusted_repo();
-    // Not private: the mailbox refuses to write there, so the notice must not be said.
-    let open_dir = tempfile::tempdir().expect("open");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(open_dir.path(), std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-    }
-    let mailbox = Mailbox::new(open_dir.path().to_path_buf());
     crate::engine::agent_bus::split_groups::publish(
         &repo,
         "panel-test",
@@ -374,8 +365,42 @@ fn a_store_that_cannot_record_the_notice_says_nothing() {
         cwd: repo,
         ..HookInput::default()
     };
+
+    // On every platform: the lock directory the write takes is a regular
+    // file, so the signature can be read (none yet) but not recorded.
+    let (blocked_dir, blocked) = private_mailbox();
+    let obstacle = blocked_dir.path().join(".locks");
+    std::fs::write(&obstacle, b"").expect("obstacle");
     assert_eq!(
-        attach_with(HookOutput::silent(), &input, mailbox, "term-a".into()),
+        attach_with(
+            HookOutput::silent(),
+            &input,
+            blocked.clone(),
+            "term-a".into()
+        ),
         HookOutput::silent()
     );
+    // The same store with the obstacle gone records it and says it, so the
+    // silence above is the refusal, not a notice that was never due.
+    std::fs::remove_file(&obstacle).expect("clear obstacle");
+    assert_ne!(
+        attach_with(HookOutput::silent(), &input, blocked, "term-a".into()),
+        HookOutput::silent()
+    );
+
+    // Not private: on Unix the mailbox refuses to write there, so the notice
+    // must not be said. (Windows makes a directory it owns private in place
+    // instead, agent_mailbox::private_dir, so there it records and says it.)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let open_dir = tempfile::tempdir().expect("open");
+        std::fs::set_permissions(open_dir.path(), std::fs::Permissions::from_mode(0o755))
+            .expect("chmod");
+        let mailbox = Mailbox::new(open_dir.path().to_path_buf());
+        assert_eq!(
+            attach_with(HookOutput::silent(), &input, mailbox, "term-a".into()),
+            HookOutput::silent()
+        );
+    }
 }

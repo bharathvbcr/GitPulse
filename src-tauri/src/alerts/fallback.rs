@@ -193,6 +193,8 @@ pub fn deliver_desktop_fallback(payload: &DesktopAlertPayload) -> FallbackDelive
         ],
         None,
         &[("WAYLODE_TOAST_XML", &xml)],
+        None,
+        None,
     );
     match crate::engine::process::run_bounded_capped(
         cmd,

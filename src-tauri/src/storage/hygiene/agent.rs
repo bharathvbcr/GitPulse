@@ -1106,6 +1106,7 @@ pub(crate) fn read_owner_marker(target: &Path) -> Option<OwnerMarker> {
 /// cannot be read are replaced, so a live target is never reported as owned by
 /// a worktree that is not the one building in it. The replacement is a rename
 /// of a fresh file, so a symlink in the marker's place is never followed.
+#[cfg(any(unix, test))]
 pub(crate) fn write_owner_marker(target: &Path, marker: &OwnerMarker) -> std::io::Result<bool> {
     if read_owner_marker(target).is_some_and(|held| held.worktree == marker.worktree) {
         return Ok(false);

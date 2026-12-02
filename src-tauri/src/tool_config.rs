@@ -2426,7 +2426,10 @@ fn check_pty_host_locks(base_dir: &Path, label: &str) -> Result<Option<String>, 
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
         if name_str.starts_with("ptyd-v") && name_str.ends_with(".lock") {
-            if let Some(mut owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+            if let Some(owner) = crate::daemon_lock::running_named(&pty_host_dir, &name_str)? {
+                // Only the Unix retire below can clear its pid.
+                #[cfg(unix)]
+                let mut owner = owner;
                 // An idle ptyd can be asked to retire cleanly so it does not
                 // permanently block first-run profile migration.
                 #[cfg(unix)]

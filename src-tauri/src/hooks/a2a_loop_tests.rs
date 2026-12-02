@@ -21,10 +21,9 @@ fn peer_ids() -> (String, String) {
     (format!("claude:{CLAUDE_SID}"), format!("agy:{AGY_SID}"))
 }
 
-#[cfg(unix)]
 thread_local! {
     /// One stand-in agent process per peer, per test thread: a caller is who its ancestor
-    /// process says it is, so two peers must be two processes.
+    /// process says it is, so two peers must be two processes, on every platform.
     static AGENT_PROCESSES: [crate::mcp::a2a::StandInProcess; 2] = [
         crate::mcp::a2a::StandInProcess::spawn(),
         crate::mcp::a2a::StandInProcess::spawn(),
@@ -32,7 +31,6 @@ thread_local! {
 }
 
 /// The pid of the process standing in for the peer with session `sid`.
-#[cfg(unix)]
 fn agent_pid(sid: &str) -> Option<u32> {
     let index = match sid {
         CLAUDE_SID => 0,
@@ -42,18 +40,13 @@ fn agent_pid(sid: &str) -> Option<u32> {
     Some(AGENT_PROCESSES.with(|procs| procs[index].pid()))
 }
 
-#[cfg(not(unix))]
-fn agent_pid(_sid: &str) -> Option<u32> {
-    None
-}
-
 fn register(repo: &str, provider: &str, sid: &str) {
     let args = json!({
         "repo_path": repo,
         "provider": provider,
         "surface": "terminal",
         "provider_session_id": sid,
-        "pid": agent_pid(sid).unwrap_or_else(std::process::id),
+        "pid": agent_pid(sid).expect("every peer has a stand-in process"),
     });
     crate::mcp::parse::<crate::mcp::AgentRegisterArgs>("waylode_agent_register", &args)
         .and_then(crate::mcp::a2a::handle_agent_register)

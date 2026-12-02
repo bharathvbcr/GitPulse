@@ -2,7 +2,6 @@ use super::a2a::{
     clamp_wait_timeout_ms, deposit_outcome_for_liveness, handle_agent_wait_with_counter,
     WaitCallSlot, MAX_WAIT_CALLS, MAX_WAIT_TIMEOUT_MS,
 };
-#[cfg(unix)]
 use super::a2a::{StandInProcess, TestAncestor};
 use super::{handle_tool_call, AgentWaitArgs};
 use crate::agent_mailbox::{Delivery, Mailbox};
@@ -2496,17 +2495,20 @@ fn expire_pending(session: &str) {
 fn a_sender_blocked_in_wait_wakes_with_a_notice_when_its_message_expires_unread() {
     let (_dir, repo) = trusted_git_repo();
     let (sender, target_sid, msg_id) = send_one_unread(&repo, "waking");
+    // The wait is scaled like every test limit, but it is also a tool argument
+    // the schema caps: under coverage the scaling (x8, 80 s) took it past that
+    // cap and the call was refused before it waited. The handler never waits
+    // longer than MAX_WAIT_TIMEOUT_MS anyway, so asking for more buys nothing.
+    let wait_ms = (crate::test_support::coverage_relaxed(Duration::from_secs(10)).as_millis()
+        as u64)
+        .min(MAX_WAIT_TIMEOUT_MS);
     let waiter = {
         let (repo, sender) = (repo.clone(), sender.clone());
         std::thread::spawn(move || {
             handle_tool_call(
                 "waylode_agent_wait",
                 &json!({ "repo_path": repo, "for_peer": sender, "thread_key": "waking-thread",
-                         // The server clamps a wait to MAX_WAIT_TIMEOUT_MS, and the schema refuses
-                         // anything over 60 s, which an instrumented run's eightfold stretch of 10 s is.
-                         "timeout_ms": crate::test_support::coverage_relaxed(Duration::from_secs(10))
-                             .min(Duration::from_millis(MAX_WAIT_TIMEOUT_MS))
-                             .as_millis() as u64 }),
+                         "timeout_ms": wait_ms }),
             )
         })
     };
@@ -3616,7 +3618,6 @@ fn a_registration_never_reads_another_tests_session_binding_as_its_own() {
 ///
 /// Each session is its own process (a stand-in for the agent), and a caller is who its ancestor
 /// process says it is: the environment is only a claim.
-#[cfg(unix)]
 #[test]
 fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
     let (_dir, repo) = trusted_git_repo();
@@ -3712,7 +3713,6 @@ fn an_agent_cannot_claim_or_acknowledge_another_peers_inbox() {
 /// The same peers, but the caller has no agent process above it and only writes the victim's
 /// session id (listed by `waylode_agent_peers` to anyone) into its own environment. That is no
 /// evidence: it can neither consume the victim's inbox nor send as the victim.
-#[cfg(unix)]
 #[test]
 fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
     let (_dir, repo) = trusted_git_repo();
@@ -3766,4 +3766,40 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         "{sent:?}"
     );
     assert_eq!(pending(), 1, "the forger must not consume the message");
+    drop(_env);
+
+    // Positive control: the victim's own process, with no environment claim at
+    // all, consumes its inbox and sends as itself, so the refusals above are
+    // the forged claim being refused, not every caller.
+    let _env = crate::test_support::env::bind_env(&serial)
+        .remove("WAYLODE_SESSION_ID")
+        .remove("GITPULSE_SESSION_ID")
+        .remove("WAYLODE_TERMINAL_SESSION")
+        .remove("GITPULSE_TERMINAL_SESSION");
+    let _ancestor = TestAncestor::bind(victim_process.pid());
+    let owned = handle_tool_call(
+        "waylode_agent_inbox",
+        &json!({ "repo_path": repo, "for_peer": "forge-victim", "ack": true }),
+    )
+    .expect("the owner acknowledges its own inbox");
+    assert_eq!(
+        owned["messages"].as_array().map(Vec::len),
+        Some(1),
+        "{owned}"
+    );
+    assert_eq!(
+        pending(),
+        0,
+        "the owner's acknowledgement claims the message"
+    );
+    handle_tool_call(
+        "waylode_agent_send",
+        &json!({
+            "repo_path": repo,
+            "from_peer": "forge-victim",
+            "to_peer": "agy:lead",
+            "body": "from the owner",
+        }),
+    )
+    .expect("the owner sends as itself");
 }

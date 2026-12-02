@@ -107,19 +107,22 @@ fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String
 }
 
 /// Builds Claude Code's `--settings` JSON object (`sandbox` + `permissions`).
+///
+/// Fails when a protected path has no deny-rule spelling Claude Code matches
+/// (see [`build_claude_permissions_value`]).
 pub fn build_claude_sandbox_settings(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
-) -> Value {
+) -> Result<Value, String> {
     let sandbox_value = build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
     let permissions_value =
-        build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir);
-    json!({
+        build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
+    Ok(json!({
         "sandbox": sandbox_value,
         "permissions": permissions_value,
-    })
+    }))
 }
 
 /// Builds only the `"sandbox"` sub-object for Claude Code's `--settings`.
@@ -171,7 +174,87 @@ fn claude_permission_path_pattern(path: &str) -> String {
     }
 }
 
-fn looks_like_file_path(norm: &str) -> bool {
+/// `path` in the form Claude Code matches a permission rule against.
+///
+/// Claude Code's permissions documentation (code.claude.com/docs/en/permissions,
+/// "How path patterns match"): "On Windows, paths are normalized to POSIX form
+/// before matching. `C:\Users\alice` becomes `/c/Users/alice`". A rule written in
+/// the native spelling does not start with `/`, so Claude Code reads it as
+/// relative to the current directory: `Edit(C:\repo\.git\hooks/**)` denied
+/// nothing at `C:\repo\.git\hooks`. Elsewhere the path is only trimmed, because
+/// a `\\` is a filename character there.
+///
+/// An `Err` names a path that has no rule spelling Claude Code is documented to
+/// match (see [`windows_rule_path`]); the caller refuses the lane rather than
+/// emit a rule that protects nothing.
+fn claude_rule_path(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    #[cfg(windows)]
+    {
+        windows_rule_path(trimmed)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(trimmed.to_owned())
+    }
+}
+
+/// A Windows path in Claude Code's POSIX form: separators as `/`, and a drive
+/// `C:` as `/c`. Anything without a drive (`~/.ssh`, a relative rule a policy
+/// names) keeps its shape with `/` separators.
+///
+/// A verbatim `\\?\C:\...` (what `canonicalize` answers on Windows) is the same
+/// drive path, so it loses the prefix whatever its length: a rule is text
+/// Claude Code matches, not a path anything opens, so the legacy length limit
+/// that keeps [`plain_path_text`](crate::engine::process::plain_path_text) from
+/// dropping it does not apply.
+///
+/// Refused, because no documented rule spelling reaches them: a network share
+/// (`\\server\share`, `\\?\UNC\...`), any other verbatim or device path
+/// (`\\?\Volume{...}`, `\\.\...`), and a drive-relative `C:dir`, which names a
+/// directory under that drive's current directory. Written as they are, each
+/// would be a deny rule that matches nothing, so the lane would run believing
+/// it was protected.
+///
+/// String logic, so the rules are tested on every host.
+#[cfg(any(windows, test))]
+fn windows_rule_path(path: &str) -> Result<String, String> {
+    let slashed = path.replace('\\', "/");
+    let slashed = match slashed.strip_prefix("//?/") {
+        Some(rest)
+            if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                && rest.as_bytes().get(1) == Some(&b':')
+                && matches!(rest.as_bytes().get(2), None | Some(b'/')) =>
+        {
+            rest.to_owned()
+        }
+        _ => slashed,
+    };
+    match slashed.as_bytes() {
+        [drive, b':'] if drive.is_ascii_alphabetic() => {
+            Ok(format!("/{}", drive.to_ascii_lowercase() as char))
+        }
+        [drive, b':', b'/', ..] if drive.is_ascii_alphabetic() => Ok(format!(
+            "/{}{}",
+            drive.to_ascii_lowercase() as char,
+            &slashed[2..]
+        )),
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => Err(format!(
+            "{path} is relative to the current directory of drive {}:, which a Claude Code rule cannot name",
+            drive.to_ascii_uppercase() as char
+        )),
+        [b'/', b'/', ..] => Err(format!(
+            "{path} is a network or device path, which a Claude Code rule cannot name; \
+             map it to a drive letter"
+        )),
+        _ => Ok(slashed),
+    }
+}
+
+/// Whether a deny rule also names `norm` itself (a file), not only what is
+/// under it. `norm` is the rule's spelling; `native` is the path as the host
+/// spells it, the one a filesystem check can open.
+fn looks_like_file_path(norm: &str, native: &str) -> bool {
     norm.ends_with("/config")
         || norm.ends_with("/.git")
         || norm.ends_with("/commondir")
@@ -183,7 +266,7 @@ fn looks_like_file_path(norm: &str) -> bool {
         || norm.ends_with("/config.json")
         || norm.ends_with("/credentials.toml")
         || norm.ends_with("/auth.json")
-        || Path::new(norm).is_file()
+        || Path::new(native.trim().trim_end_matches('/')).is_file()
 }
 
 /// Builds the `"permissions"` sub-object for Claude Code's `--settings` so built-in
@@ -192,18 +275,30 @@ fn looks_like_file_path(norm: &str) -> bool {
 ///
 /// Absolute filesystem paths use `//` prefix per Claude Code's permissions rule syntax
 /// (whereas `sandbox.filesystem` uses single-slash absolute paths).
+///
+/// Fails closed: a protected path with no rule spelling Claude Code matches
+/// (a network share on Windows, say) refuses the whole object, because a lane
+/// started with that rule written anyway would be reported as contained while
+/// the path stayed open.
 pub fn build_claude_permissions_value(
     repo_root: &Path,
     git_common_dir: Option<&Path>,
     policy: &IsolationPolicy,
     home_dir: Option<&Path>,
-) -> Value {
+) -> Result<Value, String> {
+    let unspellable = |why: String| {
+        format!(
+            "Contained isolation cannot write a Claude Code deny rule: {why}. \
+             The lane is refused rather than started with a rule that protects nothing."
+        )
+    };
     let deny_read = collect_deny_read(policy, home_dir);
     let deny_write = collect_deny_write(repo_root, git_common_dir, policy);
     let mut deny_rules = Vec::new();
 
     for path in &deny_read {
-        let norm = path.trim().trim_end_matches('/');
+        let rule_path = claude_rule_path(path).map_err(unspellable)?;
+        let norm = rule_path.trim_end_matches('/');
         if norm.is_empty() {
             continue;
         }
@@ -211,7 +306,7 @@ pub fn build_claude_permissions_value(
         deny_rules.push(format!("Read({pat}/**)"));
         deny_rules.push(format!("Edit({pat}/**)"));
         deny_rules.push(format!("Write({pat}/**)"));
-        if looks_like_file_path(norm) {
+        if looks_like_file_path(norm, path) {
             deny_rules.push(format!("Read({pat})"));
             deny_rules.push(format!("Edit({pat})"));
             deny_rules.push(format!("Write({pat})"));
@@ -219,14 +314,15 @@ pub fn build_claude_permissions_value(
     }
 
     for path in &deny_write {
-        let norm = path.trim().trim_end_matches('/');
+        let rule_path = claude_rule_path(path).map_err(unspellable)?;
+        let norm = rule_path.trim_end_matches('/');
         if norm.is_empty() {
             continue;
         }
         let pat = claude_permission_path_pattern(norm);
         deny_rules.push(format!("Edit({pat}/**)"));
         deny_rules.push(format!("Write({pat}/**)"));
-        if looks_like_file_path(norm) {
+        if looks_like_file_path(norm, path) {
             deny_rules.push(format!("Edit({pat})"));
             deny_rules.push(format!("Write({pat})"));
         }
@@ -238,10 +334,10 @@ pub fn build_claude_permissions_value(
 
     dedup_strings(&mut deny_rules);
 
-    json!({
+    Ok(json!({
         "deny": deny_rules,
         "disableBypassPermissionsMode": "disable",
-    })
+    }))
 }
 
 /// Scans raw caller-supplied CLI arguments for permission/sandbox bypass flags
@@ -346,6 +442,9 @@ pub fn resolve_contained_strategy(
             "Permission mode 'bypass' cannot be combined with Contained isolation posture.".into(),
         );
     }
+    if let Some(refusal) = claude_sandbox_unavailable(cfg!(windows), &norm) {
+        return Err(refusal);
+    }
 
     let effective_root = resolve_git_toplevel(repo_root).unwrap_or_else(|| repo_root.to_path_buf());
     let repo_root = effective_root.as_path();
@@ -442,7 +541,7 @@ pub fn resolve_contained_strategy(
             let sandbox_value =
                 build_claude_sandbox_value(repo_root, git_common_dir, policy, home_dir);
             let permissions_value =
-                build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir);
+                build_claude_permissions_value(repo_root, git_common_dir, policy, home_dir)?;
             let settings_obj = json!({
                 "sandbox": sandbox_value.clone(),
                 "permissions": permissions_value.clone(),
@@ -513,6 +612,47 @@ pub fn resolve_contained_strategy(
     }
 }
 
+/// Why Waylode refuses a Contained Claude lane on native Windows, said before
+/// Claude Code starts.
+///
+/// The Claude strategy hands Claude Code `sandbox.failIfUnavailable: true`
+/// ([`build_claude_sandbox_value`]), and Claude Code's sandboxing page says
+/// "The sandbox runs on macOS, Linux, and WSL2. On native Windows, Claude Code
+/// runs commands unsandboxed." and "with `failIfUnavailable` set, Claude Code
+/// exits at startup on those machines". Launching it there only moved the
+/// refusal into Claude Code's own exit. Waylode keeps the setting and does not
+/// fall back to an unsandboxed Claude: it refuses here, so the lane is never
+/// started and the person reads why.
+pub(crate) const NATIVE_WINDOWS_CLAUDE_REFUSAL: &str =
+    "Claude Code's sandbox does not run on native Windows (it runs only on macOS, Linux \
+     and WSL2), and this lane's Contained isolation posture requires it, so Waylode did \
+     not start the lane. To run it, start Waylode inside WSL2, where Claude Code's \
+     sandbox is available, or change Waylode's isolation posture to Container (the lane \
+     runs in a local container runtime such as Docker) or Native (no containment: only \
+     Waylode's command and hook gates apply).";
+
+/// The refusal for a Contained `provider` (as [`normalize_provider_name`]
+/// spells it) when Claude Code's sandbox cannot run: on native Windows, for
+/// Claude Code under any of the names Windows launches it by (`claude`, or
+/// `claude.exe` / `.cmd` / `.bat` / `.ps1` from a full program path).
+///
+/// `native_windows` is a parameter so the decision is tested on every host;
+/// production passes `cfg!(windows)` (a Linux build under WSL2 is not native
+/// Windows, and its Claude Code sandbox runs).
+fn claude_sandbox_unavailable(native_windows: bool, provider: &str) -> Option<String> {
+    if !native_windows {
+        return None;
+    }
+    let path = Path::new(provider);
+    let is_claude = provider == "claude"
+        || (path.file_stem().and_then(|s| s.to_str()) == Some("claude")
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| matches!(e, "exe" | "cmd" | "bat" | "ps1")));
+    is_claude.then(|| NATIVE_WINDOWS_CLAUDE_REFUSAL.to_owned())
+}
+
 fn platform_os_sandbox_owner() -> Result<SandboxOwner, String> {
     if cfg!(target_os = "macos") {
         Ok(SandboxOwner::WaylodeSeatbelt)
@@ -553,7 +693,7 @@ pub fn detect_git_common_dir_best_effort(repo_root: &Path) -> Option<PathBuf> {
             } else {
                 gitdir.join(rel)
             };
-            return Some(joined.canonicalize().unwrap_or(joined));
+            return Some(crate::engine::process::canonicalize_plain(&joined).unwrap_or(joined));
         }
         return Some(gitdir);
     }
@@ -575,15 +715,24 @@ mod tests {
         };
 
         for provider in ["codex", "claude", "agy", "/usr/local/bin/codex"] {
-            let strategy = resolve_contained_strategy(
+            let resolved = resolve_contained_strategy(
                 Some(provider),
                 Some("edit"),
                 repo,
                 Some(common),
                 &policy,
                 Some(Path::new("/Users/test")),
-            )
-            .expect("provider strategy");
+            );
+            // Native Windows refuses Claude before any strategy exists: its
+            // sandbox does not run there.
+            if cfg!(windows) && provider == "claude" {
+                assert_eq!(
+                    resolved.err().as_deref(),
+                    Some(NATIVE_WINDOWS_CLAUDE_REFUSAL)
+                );
+                continue;
+            }
+            let strategy = resolved.expect("provider strategy");
             assert!(
                 strategy.owner.is_provider_owned(),
                 "{provider} should be provider-owned, got {:?}",
@@ -661,22 +810,36 @@ mod tests {
             ..Default::default()
         };
 
-        let strategy = resolve_contained_strategy(
+        let resolved = resolve_contained_strategy(
             Some("claude"),
             Some("edit"),
             repo,
             Some(common),
             &policy,
             Some(home),
-        )
-        .expect("claude strategy");
-
-        assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
-        let raw = strategy
-            .claude_settings_json
-            .as_deref()
-            .expect("settings json");
-        let parsed: Value = serde_json::from_str(raw).expect("valid json");
+        );
+        #[cfg(not(windows))]
+        let parsed: Value = {
+            let strategy = resolved.expect("claude strategy");
+            assert_eq!(strategy.owner, SandboxOwner::ProviderClaude);
+            let raw = strategy
+                .claude_settings_json
+                .as_deref()
+                .expect("settings json");
+            serde_json::from_str(raw).expect("valid json")
+        };
+        // Native Windows refuses the lane before Claude Code starts. The
+        // settings it would carry are still built by the same function, so the
+        // rule spelling below is checked there too.
+        #[cfg(windows)]
+        let parsed: Value = {
+            assert_eq!(
+                resolved.err().as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL)
+            );
+            build_claude_sandbox_settings(repo, Some(common), &policy, Some(home))
+                .expect("settings")
+        };
         assert_eq!(parsed["sandbox"]["enabled"], true);
         assert_eq!(parsed["sandbox"]["failIfUnavailable"], true);
         assert_eq!(parsed["sandbox"]["allowUnsandboxedCommands"], false);
@@ -709,16 +872,37 @@ mod tests {
             "single-slash absolute paths must never be emitted in permissions.deny: {perm_deny:?}"
         );
 
+        // The sandbox block keeps the host's own spelling. Claude Code's
+        // sandboxing page: "The sandbox runs on macOS, Linux, and WSL2. On native
+        // Windows, Claude Code runs commands unsandboxed." So there is no
+        // Windows form to write; these Unix-shaped fixture paths gain a `\\`
+        // wherever Windows joins a component onto them.
+        #[cfg(not(windows))]
+        let (wt_hooks, wt_config, main_hooks, main_config, ssh) = (
+            "/tmp/wt-lane/.git/hooks",
+            "/tmp/wt-lane/.git/config",
+            "/tmp/main-repo/.git/hooks",
+            "/tmp/main-repo/.git/config",
+            "/Users/alice/.ssh",
+        );
+        #[cfg(windows)]
+        let (wt_hooks, wt_config, main_hooks, main_config, ssh) = (
+            r"/tmp/wt-lane\.git\hooks",
+            r"/tmp/wt-lane\.git\config",
+            r"/tmp/main-repo/.git\hooks",
+            r"/tmp/main-repo/.git\config",
+            r"/Users/alice\.ssh",
+        );
         let deny_write: Vec<&str> = parsed["sandbox"]["filesystem"]["denyWrite"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(deny_write.contains(&"/tmp/wt-lane/.git/hooks"));
-        assert!(deny_write.contains(&"/tmp/wt-lane/.git/config"));
-        assert!(deny_write.contains(&"/tmp/main-repo/.git/hooks"));
-        assert!(deny_write.contains(&"/tmp/main-repo/.git/config"));
+        assert!(deny_write.contains(&wt_hooks), "{deny_write:?}");
+        assert!(deny_write.contains(&wt_config), "{deny_write:?}");
+        assert!(deny_write.contains(&main_hooks), "{deny_write:?}");
+        assert!(deny_write.contains(&main_config), "{deny_write:?}");
 
         let deny_read: Vec<&str> = parsed["sandbox"]["filesystem"]["denyRead"]
             .as_array()
@@ -726,7 +910,7 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(deny_read.contains(&"/Users/alice/.ssh"));
+        assert!(deny_read.contains(&ssh), "{deny_read:?}");
         assert!(!deny_read.iter().any(|p| p.contains("Keychain")));
 
         let domains: Vec<&str> = parsed["sandbox"]["network"]["allowedDomains"]
@@ -736,6 +920,163 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(domains, vec!["api.anthropic.com", "crates.io"]);
+    }
+
+    /// Claude Code matches a permission rule against a POSIX form of the path
+    /// on Windows (`C:\Users\alice` becomes `/c/Users/alice`). Before this, the
+    /// deny rules carried `C:\Users\alice\.ssh/**`, which Claude Code reads as
+    /// relative to the current directory, so they denied nothing.
+    #[test]
+    fn a_windows_path_is_written_in_the_form_claude_code_matches() {
+        let rule = |path: &str| windows_rule_path(path).unwrap();
+        assert_eq!(rule(r"C:\Users\alice\.ssh"), "/c/Users/alice/.ssh");
+        assert_eq!(
+            claude_permission_path_pattern(&rule(r"D:\repo\.git\hooks")),
+            "//d/repo/.git/hooks"
+        );
+        assert_eq!(rule("C:"), "/c");
+        assert_eq!(rule(r"c:\"), "/c/");
+        // Paths without a drive keep their shape, with `/` separators.
+        assert_eq!(rule(r"/Users/alice\.ssh"), "/Users/alice/.ssh");
+        assert_eq!(rule("~/.aws"), "~/.aws");
+        assert_eq!(rule("secrets"), "secrets");
+        // The spelling `canonicalize` answers is the same drive path, at any
+        // length.
+        assert_eq!(rule(r"\\?\C:\Users\alice\.ssh"), "/c/Users/alice/.ssh");
+        let long = format!(r"\\?\C:\{}", "d".repeat(300));
+        assert_eq!(rule(&long), format!("/c/{}", "d".repeat(300)));
+    }
+
+    /// A path no documented rule spelling reaches is refused, not written as a
+    /// rule that matches nothing. Before this, `\\?\Volume{...}` became the dead
+    /// rule `//?/Volume{...}` and a share `\\server\share` became `///server/share`.
+    #[test]
+    fn a_windows_path_no_rule_can_name_is_refused() {
+        for path in [
+            r"\\server\share\repo\.git\hooks",
+            r"\\?\UNC\server\share\repo",
+            r"\\?\Volume{0123}\repo",
+            r"\\.\pipe\x",
+            "//server/share/repo",
+            "C:repo",
+        ] {
+            let refused = windows_rule_path(path).unwrap_err();
+            assert!(refused.contains(path), "{path}: {refused}");
+        }
+    }
+
+    /// On Windows, settings whose protected paths have no rule spelling are
+    /// refused whole: their deny rules could protect nothing. A volume-GUID path
+    /// stands in for a share, so the test never waits on a network lookup.
+    #[cfg(windows)]
+    #[test]
+    fn claude_settings_with_a_path_no_rule_can_name_are_refused() {
+        let repo = r"\\?\Volume{00000000-0000-0000-0000-000000000000}\repo";
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let refused = build_claude_permissions_value(
+            Path::new(repo),
+            None,
+            &policy,
+            Some(Path::new(r"C:\Users\alice")),
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("cannot write a Claude Code deny rule"),
+            "{refused}"
+        );
+        assert!(refused.contains(repo), "{refused}");
+    }
+
+    /// Claude Code's sandbox does not run on native Windows and the Claude
+    /// strategy requires it (`failIfUnavailable`), so Waylode refuses there,
+    /// under every name Windows launches Claude Code by, and nowhere else.
+    #[test]
+    fn a_contained_claude_lane_is_refused_by_waylode_on_native_windows_only() {
+        for name in [
+            "claude",
+            "claude.exe",
+            "claude.cmd",
+            "claude.bat",
+            "claude.ps1",
+        ] {
+            assert_eq!(
+                claude_sandbox_unavailable(true, name).as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL),
+                "{name}"
+            );
+            assert_eq!(claude_sandbox_unavailable(false, name), None, "{name}");
+        }
+        for other in [
+            "codex",
+            "codex.exe",
+            "agy",
+            "grok",
+            "shell",
+            "claude-dev",
+            "claude.sh",
+        ] {
+            assert_eq!(claude_sandbox_unavailable(true, other), None, "{other}");
+        }
+        for said in [
+            "Claude Code's sandbox does not run on native Windows",
+            "only on macOS, Linux and WSL2",
+            "Contained isolation posture requires it",
+            "Waylode did not start the lane",
+            "start Waylode inside WSL2",
+            "Container",
+            "Native (no containment",
+        ] {
+            assert!(NATIVE_WINDOWS_CLAUDE_REFUSAL.contains(said), "{said}");
+        }
+    }
+
+    /// On native Windows the refusal comes from Waylode, before Claude Code is
+    /// launched, whether the provider is named or given as a program path.
+    /// Before this the strategy was built with `failIfUnavailable` and Claude
+    /// Code exited at startup.
+    #[cfg(windows)]
+    #[test]
+    fn a_contained_claude_lane_is_not_started_on_native_windows() {
+        let policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..Default::default()
+        };
+        for provider in ["claude", r"C:\Users\alice\.local\bin\claude.exe"] {
+            let refused = resolve_contained_strategy(
+                Some(provider),
+                Some("edit"),
+                Path::new(r"C:\repo"),
+                None,
+                &policy,
+                Some(Path::new(r"C:\Users\alice")),
+            )
+            .err();
+            assert_eq!(
+                refused.as_deref(),
+                Some(NATIVE_WINDOWS_CLAUDE_REFUSAL),
+                "{provider}"
+            );
+        }
+    }
+
+    /// Off Windows a rule path is the policy's path, trimmed: a `\\` there is a
+    /// filename character and `C:` a directory name.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_rule_path_is_the_host_path_off_windows() {
+        for path in [
+            "/Users/alice/.ssh",
+            r"/tmp/odd\name",
+            "C:/x",
+            "~/.aws",
+            "//net/x",
+        ] {
+            assert_eq!(claude_rule_path(path).unwrap(), path);
+        }
+        assert_eq!(claude_rule_path("  /tmp/x  ").unwrap(), "/tmp/x");
     }
 
     #[test]

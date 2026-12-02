@@ -1,11 +1,13 @@
 //! RPC method handlers, fail-closed repository validation, and host probes
 //! for `waylode daemon --serve-stdio`.
 
+#[cfg(unix)]
+use super::protocol::LegacyPtydSummary;
 use super::protocol::{
     clamp_timeout_ms, CodeintelImpactParams, CodeintelSearchParams, DaemonCapabilities,
-    HandshakeParams, HandshakeResult, HostPressureSummary, LegacyPtydSummary, PingResult,
-    PtydAvailability, PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse,
-    ToolAvailability, WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
+    HandshakeParams, HandshakeResult, HostPressureSummary, PingResult, PtydAvailability,
+    PtydSessionsResult, RepoParams, RpcError, RpcRequest, RpcResponse, ToolAvailability,
+    WorktreesResult, PROTOCOL_VERSION, SUPPORTED_METHODS,
 };
 use super::DaemonConfig;
 use crate::codeintel::{self, NameQueryOptions, WalkBounds};

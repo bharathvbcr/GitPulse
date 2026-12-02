@@ -64,6 +64,12 @@ export async function runHealthChecks(ctx) {
     confidence: "high", location: "tracked", secret_group: i + 1,
   });
   const runButton = () => agentBar().querySelector('button[aria-label^="Run "]');
+  // Run asks for repository trust (cmd_repository_trust, terminal/launchRequests.ts
+  // `ensureTrusted`) before it files its request on the launch channel (d6ee10745),
+  // so the request lands after that round trip, not on the click's own tick. Wait
+  // for it (bounded); a launch that never arrives leaves the check after it to fail
+  // and say so, rather than ending the page.
+  const startLaunch = async () => { runButton().click(); await until(() => get(terminalLaunchRequests) !== null).catch(() => {}); };
 
   try {
     // The page leaves the GitPulse tab active in its last findings state.
@@ -139,13 +145,8 @@ export async function runHealthChecks(ctx) {
     check("a rescan supersedes the plan it was written against", () => !section("plan"));
 
     // ---- Coding-agent launch: the shared channel, the dock, and cancellation ---
-    // Every session start first asks whether the checkout is trusted
-    // (terminal/launchRequests.ts `ensureTrusted`, one IPC round trip), so a launch
-    // reaches the channel a turn after the click, not on it. Wait for it (bounded);
-    // a launch that never arrives leaves the check below to fail and say so.
-    const launchFiled = () => until(() => get(terminalLaunchRequests) !== null).catch(() => {});
     repoStore.setTerminalOpen(false);
-    runButton().click(); await tick(); await launchFiled();
+    await startLaunch();
     check("Run files one request on the shared launch channel for this checkout", () => {
       const request = get(terminalLaunchRequests);
       return !!request && request.repoPath === REPO && request.launcher === "claude" && request.prompt.includes(REPO);
@@ -154,20 +155,20 @@ export async function runHealthChecks(ctx) {
     terminalLaunchRequests.take(REPO).complete(); await wait();
     check("a claimed launch reports the session as opened", () =>
       has(agentBar(), `${PROVIDER_LABELS.claude} session opened in the terminal. Rescan health after it finishes.`));
-    runButton().click(); await tick(); await launchFiled();
+    await startLaunch();
     terminalLaunchRequests.take(REPO).complete("Fixture launch refused"); await wait();
     check("a refused launch says why", () => has(agentBar().querySelector('[role="alert"]'), "Fixture launch refused"));
-    runButton().click(); await tick(); await launchFiled();
+    await startLaunch();
     check("a launch is pending before the repository changes", () => get(terminalLaunchRequests) !== null);
     await switchTo("/fixture/Other");
     check("a repository switch aborts the pending launch", () => get(terminalLaunchRequests) === null && !has(root, "Opening agent terminal…"));
     await switchTo(REPO);
     // A host that keeps the panel mounted: the panel itself aborts on a switch.
-    runButton().click(); await tick(); await launchFiled();
+    await startLaunch();
     await repoStore.openRepo("/fixture/Other"); await wait();
     check("an unkeyed panel aborts the pending launch itself on a repository switch", () => get(terminalLaunchRequests) === null && !has(root, "Opening agent terminal…"));
     await switchTo(REPO);
-    runButton().click(); await tick(); await launchFiled();
+    await startLaunch();
     check("the channel is free for the next launch after an aborted one", () => get(terminalLaunchRequests) !== null);
     terminalLaunchRequests.take(REPO).complete(); await wait();
     button("Copy health agent prompt").click(); await wait();
@@ -406,7 +407,7 @@ export async function runHealthChecks(ctx) {
         && has(agentBar(), "Attaches the secrets scan shown below")
         && document.activeElement === runButton());
     check("Fix with agent launches nothing on its own", () => get(terminalLaunchRequests) === null);
-    runButton().click(); await tick(); await launchFiled();
+    await startLaunch();
     check("Run sends the secrets scan on screen, by rule, path and line", () => {
       const request = get(terminalLaunchRequests);
       return !!request && request.repoPath === REPO

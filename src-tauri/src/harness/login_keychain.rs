@@ -46,7 +46,6 @@ pub(crate) fn default_keychain_refusal(
 
 /// The current user's home directory from the password database, independent
 /// of `HOME`.
-#[cfg(unix)]
 pub(crate) fn account_home() -> Option<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
@@ -81,11 +80,6 @@ pub(crate) fn account_home() -> Option<PathBuf> {
         let dir = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
         return (!dir.as_os_str().is_empty()).then_some(dir);
     }
-}
-
-#[cfg(not(unix))]
-pub(crate) fn account_home() -> Option<PathBuf> {
-    None
 }
 
 #[cfg(all(test, unix))]

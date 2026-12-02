@@ -1063,19 +1063,22 @@ mod tests {
             staged.staged && staged.marker_present && staged.hooks_present,
             "{staged:?}"
         );
+        // Compared as a path: on Windows `plugin_dir` is spelled with `\\`.
         assert!(
-            staged
-                .plugin_dir
-                .ends_with(".gemini/config/plugins/waylode"),
+            Path::new(&staged.plugin_dir).ends_with(".gemini/config/plugins/waylode"),
             "{staged:?}"
         );
 
-        // A hooks file that is a symlink does not count as staged.
-        let hooks = Path::new(&staged.plugin_dir).join("hooks.json");
-        std::fs::remove_file(&hooks).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("elsewhere.json"), &hooks).unwrap();
-        let tampered = staged_plugin_status_under_home(&home);
-        assert!(!tampered.staged && !tampered.hooks_present, "{tampered:?}");
+        // A hooks file that is a symlink does not count as staged. (Planting
+        // one needs Unix; the rest of this test runs everywhere.)
+        #[cfg(unix)]
+        {
+            let hooks = Path::new(&staged.plugin_dir).join("hooks.json");
+            std::fs::remove_file(&hooks).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("elsewhere.json"), &hooks).unwrap();
+            let tampered = staged_plugin_status_under_home(&home);
+            assert!(!tampered.staged && !tampered.hooks_present, "{tampered:?}");
+        }
     }
 
     #[test]
@@ -1169,18 +1172,23 @@ mod tests {
             "Antigravity must get no PreToolUse hook: {hooks_json}"
         );
         let quote_end = if cfg!(windows) { "\"" } else { "'" };
+        // The hook commands name the wrapper by its absolute path, spelled
+        // with the host's separator.
+        let hook_in_cmd = hook_wrap.replace('/', std::path::MAIN_SEPARATOR_STR);
         let brief_cmd = hooks_json["waylode"]["SessionStart"][0]["command"]
             .as_str()
             .unwrap();
         assert!(
-            brief_cmd.contains(&format!("{hook_wrap}{quote_end} --host=agy session-brief")),
+            brief_cmd.contains(&format!(
+                "{hook_in_cmd}{quote_end} --host=agy session-brief"
+            )),
             "unexpected hook command: {brief_cmd}"
         );
         let session_inbox_cmd = hooks_json["waylode"]["SessionStart"][1]["command"]
             .as_str()
             .unwrap();
         assert!(
-            session_inbox_cmd.contains(&format!("{hook_wrap}{quote_end} --host=agy peer-inbox")),
+            session_inbox_cmd.contains(&format!("{hook_in_cmd}{quote_end} --host=agy peer-inbox")),
             "missing SessionStart peer-inbox: {session_inbox_cmd}"
         );
         assert_eq!(hooks_json["waylode"]["PostToolUse"][0]["matcher"], "*");
@@ -1189,21 +1197,23 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains(&format!(
-                    "{hook_wrap}{quote_end} --host=agy notify tool_finished"
+                    "{hook_in_cmd}{quote_end} --host=agy notify tool_finished"
                 ))
         );
         assert!(hooks_json["waylode"]["PreInvocation"][0]["command"]
             .as_str()
             .unwrap()
-            .contains(&format!("{hook_wrap}{quote_end} --host=agy peer-inbox")));
+            .contains(&format!("{hook_in_cmd}{quote_end} --host=agy peer-inbox")));
         assert!(hooks_json["waylode"]["PostInvocation"][0]["command"]
             .as_str()
             .unwrap()
-            .contains(&format!("{hook_wrap}{quote_end} --host=agy peer-inbox")));
+            .contains(&format!("{hook_in_cmd}{quote_end} --host=agy peer-inbox")));
         assert!(hooks_json["waylode"]["Stop"][0]["command"]
             .as_str()
             .unwrap()
-            .contains(&format!("{hook_wrap}{quote_end} --host=agy stop-or-notify")));
+            .contains(&format!(
+                "{hook_in_cmd}{quote_end} --host=agy stop-or-notify"
+            )));
 
         // If `agy` is installed on the host, run `agy plugin validate --strict --json`.
         use crate::procguard::LockedSpawn;
@@ -1369,9 +1379,18 @@ mod tests {
         .expect("PATH fallback must locate waylode-mcp");
         assert_eq!(found, path_mcp);
 
-        let wrapper = build_mcp_wrapper(&path_mcp);
-        assert!(wrapper.contains("command -v waylode-mcp"), "{wrapper}");
-        assert!(wrapper.contains("command -v gitpulse-mcp"), "{wrapper}");
+        // Both wrapper shapes fall back to PATH for either name, whichever
+        // host builds them; the host's own shape is the one it writes.
+        let posix = build_mcp_wrapper_for(&path_mcp, false);
+        assert!(posix.contains("command -v waylode-mcp"), "{posix}");
+        assert!(posix.contains("command -v gitpulse-mcp"), "{posix}");
+        let cmd = build_mcp_wrapper_for(&path_mcp, true);
+        assert!(cmd.contains("where waylode-mcp.exe"), "{cmd}");
+        assert!(cmd.contains("where gitpulse-mcp.exe"), "{cmd}");
+        assert_eq!(
+            build_mcp_wrapper(&path_mcp),
+            build_mcp_wrapper_for(&path_mcp, cfg!(windows))
+        );
     }
 
     #[test]

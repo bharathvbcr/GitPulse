@@ -971,6 +971,8 @@ fn the_session_override_is_for_one_repository_and_ends_a_minute_after_it_was_use
     );
 }
 
+// Reaches the repository through a Unix symlink.
+#[cfg(unix)]
 #[test]
 fn the_session_override_names_a_repository_by_its_real_path() {
     let temp = tempfile::tempdir().unwrap();

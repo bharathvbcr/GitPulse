@@ -4340,61 +4340,80 @@ mod hook_launch_tests {
             "--".to_owned(),
             "hello".to_owned(),
         ]);
-        let (args, spec) = super::apply_isolation_posture(
-            Some("claude"),
-            Some("edit"),
-            dir.path(),
-            &policy,
-            initial,
-        )
-        .unwrap();
-        let args = args.unwrap();
-        let settings_count = args.iter().filter(|a| a.as_str() == "--settings").count();
-        assert_eq!(settings_count, 1, "must merge into existing --settings");
-        let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
-        assert_eq!(parsed["model"], "claude-sonnet-4-6");
-        assert_eq!(parsed["sandbox"]["enabled"], true);
+        // Native Windows: Claude Code's sandbox does not run there, so the
+        // Contained Claude lane is refused by Waylode and the error is what
+        // every launcher of this function returns to its caller.
+        #[cfg(windows)]
         assert_eq!(
-            parsed["permissions"]["disableBypassPermissionsMode"],
-            "disable"
+            super::apply_isolation_posture(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                initial
+            )
+            .err()
+            .as_deref(),
+            Some(crate::isolation::provider_sandbox::NATIVE_WINDOWS_CLAUDE_REFUSAL)
         );
-        let spec = spec.unwrap();
-        assert_eq!(spec.owner, SandboxOwner::ProviderClaude);
-        assert!(!spec.owner.is_waylode_os_sandbox());
+        #[cfg(not(windows))]
+        {
+            let (args, spec) = super::apply_isolation_posture(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                initial,
+            )
+            .unwrap();
+            let args = args.unwrap();
+            let settings_count = args.iter().filter(|a| a.as_str() == "--settings").count();
+            assert_eq!(settings_count, 1, "must merge into existing --settings");
+            let parsed: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
+            assert_eq!(parsed["model"], "claude-sonnet-4-6");
+            assert_eq!(parsed["sandbox"]["enabled"], true);
+            assert_eq!(
+                parsed["permissions"]["disableBypassPermissionsMode"],
+                "disable"
+            );
+            let spec = spec.unwrap();
+            assert_eq!(spec.owner, SandboxOwner::ProviderClaude);
+            assert!(!spec.owner.is_waylode_os_sandbox());
 
-        // Non-object --settings path, --settings=path, and duplicate --settings MUST fail closed under Contained posture (#13).
-        assert!(super::apply_isolation_posture(
-            Some("claude"),
-            Some("edit"),
-            dir.path(),
-            &policy,
-            Some(vec![
-                "--settings".to_owned(),
-                "/tmp/user-settings.json".to_owned()
-            ]),
-        )
-        .is_err());
-        assert!(super::apply_isolation_posture(
-            Some("claude"),
-            Some("edit"),
-            dir.path(),
-            &policy,
-            Some(vec!["--settings=/tmp/user-settings.json".to_owned()]),
-        )
-        .is_err());
-        assert!(super::apply_isolation_posture(
-            Some("claude"),
-            Some("edit"),
-            dir.path(),
-            &policy,
-            Some(vec![
-                "--settings".to_owned(),
-                "{}".to_owned(),
-                "--settings".to_owned(),
-                "/tmp/override.json".to_owned(),
-            ]),
-        )
-        .is_err());
+            // Non-object --settings path, --settings=path, and duplicate --settings MUST fail closed under Contained posture (#13).
+            assert!(super::apply_isolation_posture(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                Some(vec![
+                    "--settings".to_owned(),
+                    "/tmp/user-settings.json".to_owned()
+                ]),
+            )
+            .is_err());
+            assert!(super::apply_isolation_posture(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                Some(vec!["--settings=/tmp/user-settings.json".to_owned()]),
+            )
+            .is_err());
+            assert!(super::apply_isolation_posture(
+                Some("claude"),
+                Some("edit"),
+                dir.path(),
+                &policy,
+                Some(vec![
+                    "--settings".to_owned(),
+                    "{}".to_owned(),
+                    "--settings".to_owned(),
+                    "/tmp/override.json".to_owned(),
+                ]),
+            )
+            .is_err());
+        }
 
         // Raw bypass flags MUST be refused under Contained and Container (#20).
         assert!(super::apply_isolation_posture(
