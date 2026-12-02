@@ -869,7 +869,8 @@ struct Resolution {
 /// Both of the last two require the checkout to be a member of the repository,
 /// as [`covers`] does, so a directory whose `.git` file merely names a folder-
 /// trusted or inert common directory is not admitted on its say-so — its own
-/// `config.worktree` lives outside anything examined here.
+/// `config.worktree` lives outside anything examined here. Membership is read
+/// where each of them admits, not once ahead of both (see [`resolve_in_with`]).
 fn resolve(current: &Identity) -> Result<Resolution, CommandError> {
     let session = sessions()
         .lock()
@@ -898,6 +899,26 @@ fn resolve_in(
     root: &Path,
     legacy: Option<&Path>,
     current: &Identity,
+) -> Result<Resolution, CommandError> {
+    resolve_in_with(root, legacy, current, &member_of_repository)
+}
+
+/// [`resolve_in`] with the membership read passed in, so a test can move the
+/// filesystem between two of its reads.
+///
+/// Membership is read at each rung that admits on it: by [`folder::covering`]
+/// (on entry, and again when a folder admits) and once more after the inert
+/// test, whose own reads take time a rename can use. The last read is the
+/// answer. A checkout that stops being a member after that last read is outside
+/// what this can see; changing it needs write access to the checkout's own
+/// `.git`, which a trusted folder requires to be this user's alone
+/// (`folder::admits`), and the spawn re-checks against its pinned directory
+/// where the path could be substituted by anyone else (`pin_and_admit`).
+fn resolve_in_with(
+    root: &Path,
+    legacy: Option<&Path>,
+    current: &Identity,
+    member: &dyn Fn(&Identity) -> bool,
 ) -> Result<Resolution, CommandError> {
     let done = |scope| Resolution {
         scope,
@@ -936,18 +957,20 @@ fn resolve_in(
             not_inert: None,
         });
     }
-    if !member_of_repository(current) {
-        return Ok(done(TrustScope::None));
-    }
-    if folder::covering(root, current)?.is_some() {
-        return Ok(done(TrustScope::Folder));
+    match folder::covering(root, current, member)? {
+        folder::Cover::Folder => return Ok(done(TrustScope::Folder)),
+        folder::Cover::NotMember => return Ok(done(TrustScope::None)),
+        folder::Cover::Uncovered => {}
     }
     match inert::assess_repository(
         &current.common_dir.path,
         &current.git_dir.path,
         &current.checkout.path,
     ) {
-        Ok(()) => Ok(done(TrustScope::Inert)),
+        Ok(()) if member(current) => Ok(done(TrustScope::Inert)),
+        // Inert when it was read, and no longer a member of the repository it
+        // names now that the reads are done: refused, as it is before them.
+        Ok(()) => Ok(done(TrustScope::None)),
         Err(reason) => Ok(Resolution {
             scope: TrustScope::None,
             always_ask: false,
