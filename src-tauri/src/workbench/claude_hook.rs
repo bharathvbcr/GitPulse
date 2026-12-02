@@ -860,7 +860,13 @@ mod tests {
         // words in `args`, so a `command` match found no notify there and
         // could never have seen a bridge.
         let runs = |handler: &Value, words: &str| invocation(handler).ends_with(words);
-        let is_bridge = |handler: &Value| runs(handler, " permission-bridge");
+        // A bridge is any handler that runs the `permission-bridge` word,
+        // wherever it sits: arguments after it must not hide it.
+        let is_bridge = |handler: &Value| {
+            invocation(handler)
+                .split_whitespace()
+                .any(|word| word == "permission-bridge")
+        };
         let binary = Path::new("/Applications/Git Pulse.app/gitpulse-hook");
         // The bridge check sees a bridge in either shape before it is trusted
         // to report that there is none.
@@ -873,17 +879,40 @@ mod tests {
             "command": "C:\\x\\gitpulse-hook.exe",
             "args": ["permission-bridge"],
         });
-        assert!(is_bridge(&planted_unix) && is_bridge(&planted_windows));
+        let planted_unix_with_args = json!({
+            "type": "command",
+            "command": "'/x/gitpulse-hook' permission-bridge --broker approval-broker.sock",
+        });
+        let planted_windows_with_args = json!({
+            "type": "command",
+            "command": "C:\\x\\gitpulse-hook.exe",
+            "args": ["permission-bridge", "--broker", "approval-broker.sock"],
+        });
+        for planted in [
+            &planted_unix,
+            &planted_windows,
+            &planted_unix_with_args,
+            &planted_windows_with_args,
+        ] {
+            assert!(is_bridge(planted), "the bridge check misses {planted}");
+        }
 
         let manifest: Value = serde_json::from_str(PLUGIN_HOOKS).unwrap();
         let injected = settings_hooks(binary).unwrap();
         let injected_unix = settings_hooks_for_launch(binary, false, false).unwrap();
         let injected_windows = settings_hooks_for_launch(binary, true, false).unwrap();
+        let plugin_unix = settings_hooks_for_launch(binary, false, true).unwrap();
+        let plugin_windows = settings_hooks_for_launch(binary, true, true).unwrap();
         for (label, event_val) in [
             ("manifest", &manifest["hooks"]["PermissionRequest"]),
             ("injected", &injected["PermissionRequest"]),
             ("injected (unix)", &injected_unix["PermissionRequest"]),
             ("injected (windows)", &injected_windows["PermissionRequest"]),
+            ("plugin enabled (unix)", &plugin_unix["PermissionRequest"]),
+            (
+                "plugin enabled (windows)",
+                &plugin_windows["PermissionRequest"],
+            ),
         ] {
             let handlers: Vec<&Value> = event_val
                 .as_array()
