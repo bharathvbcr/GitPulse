@@ -13,6 +13,7 @@
 //!   dropping the parent handle never strips the lock from a still-running child.
 
 use std::fmt;
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 

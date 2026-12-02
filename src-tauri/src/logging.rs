@@ -2773,6 +2773,7 @@ mod tests {
     fn the_default_log_dir_ignores_a_relative_or_empty_base() {
         use crate::test_support::env::{bind_env, env_serial};
         let serial = env_serial();
+        #[cfg_attr(target_os = "windows", allow(unused_variables))]
         let home = tempfile::tempdir().expect("home");
 
         #[cfg(target_os = "macos")]

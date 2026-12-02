@@ -11184,6 +11184,7 @@ mod tests {
         assert_eq!(stored_peers(anchor_str).len(), 1);
 
         // Enforce 0700 + !is_symlink on lanes_dir.
+        #[cfg_attr(not(unix), allow(unused_variables))]
         let (_repo, lanes_dir) = lanes_dir_for_repo(anchor_str).unwrap();
         #[cfg(unix)]
         {

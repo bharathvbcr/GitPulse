@@ -231,7 +231,8 @@ describe("release version gate", () => {
     expect(stdout).toMatch(/crates\/waylode-gate-proxy\/Cargo\.lock \(waylode-gate-proxy\) = "1\.5\.0"/);
   });
 
-  it.skipIf(process.getuid?.() === 0)(
+  // Root reads past mode 000, and Windows ignores it, so neither can make the manifest unreadable.
+  it.skipIf(process.getuid?.() === 0 || process.platform === "win32")(
     "fails, rather than skipping the crate, when a crates/<name>/Cargo.toml exists but cannot be read",
     async () => {
       const dir = await scratchTree("unreadable-manifest");

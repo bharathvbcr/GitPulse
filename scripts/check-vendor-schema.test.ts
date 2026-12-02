@@ -39,6 +39,9 @@ function runScript(args: string[], pathEnv: string) {
   });
 }
 
+// The fake devmap is a shell script with no extension, which Windows cannot spawn.
+const FAKE_BIN_UNSUPPORTED = process.platform === "win32";
+
 describe("check-vendor-schema", () => {
   test("readVendoredSchema reads CURRENT_SCHEMA_VERSION from vendored devmap-store", () => {
     const v = readVendoredSchema();
@@ -59,7 +62,7 @@ describe("check-vendor-schema", () => {
     expect(versionToken("extract schema 102, extract schema 102", "extract schema")).toBe(102);
   });
 
-  test("readCliSchema prefers doctor --json and augments extract/lease from --version", () => {
+  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema prefers doctor --json and augments extract/lease from --version", () => {
     const { bin } = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
   echo '{"expected_schema_version": 29, "code_graph_schema_version": 4, "version": "0.9.1"}'
@@ -79,7 +82,7 @@ exit 1
     expect(cli.source).toBe("doctor");
   });
 
-  test("readCliSchema falls back to --version when doctor fails", () => {
+  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema falls back to --version when doctor fails", () => {
     const { bin } = makeFakeDevmap(`
 if [ "$1" = "doctor" ]; then
   exit 2
@@ -98,10 +101,12 @@ exit 1
     expect(cli.source).toBe("version");
   });
 
-  test("readCliSchema reports unavailable when binary is missing or output is unparseable", () => {
+  test("readCliSchema reports unavailable when the binary is missing", () => {
     const missing = readCliSchema("/nonexistent/path/to/devmap-missing");
     expect(missing.available).toBe(false);
+  });
 
+  test.skipIf(FAKE_BIN_UNSUPPORTED)("readCliSchema reports unavailable when the output is unparseable", () => {
     const { bin } = makeFakeDevmap(`
 if [ "$1" = "--version" ]; then
   echo 'devmap unknown'
@@ -114,7 +119,7 @@ exit 1
     expect(bad.reason).toContain("could not parse schema");
   });
 
-  test("CLI exits 0 on schema match and 1 on schema mismatch", () => {
+  test.skipIf(FAKE_BIN_UNSUPPORTED)("CLI exits 0 on schema match and 1 on schema mismatch", () => {
     const vendored = readVendoredSchema();
 
     const matching = makeFakeDevmap(`

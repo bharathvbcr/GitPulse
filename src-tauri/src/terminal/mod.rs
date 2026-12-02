@@ -515,6 +515,8 @@ impl OutputMessageCounters {
 pub(crate) enum InputOrigin {
     Human,
     Orchestrator,
+    // A peer wake is delivered through the Unix terminal host.
+    #[cfg_attr(not(unix), allow(dead_code))]
     PeerWake,
 }
 
@@ -1464,16 +1466,11 @@ impl TerminalSessions {
             .then(|| self.reconcile_session_ledger())
     }
 
+    /// The hosted session's input lane. Windows runs sessions in process and
+    /// takes its lane from the engine (the `cfg(not(unix))` impl below).
+    #[cfg(unix)]
     pub(crate) fn input_lane(&self, session_id: &str) -> Result<Executor, String> {
-        #[cfg(unix)]
-        {
-            self.host.input_lane(session_id)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = session_id;
-            Err("input lane unavailable".into())
-        }
+        self.host.input_lane(session_id)
     }
 }
 
@@ -6329,6 +6326,7 @@ fn note_erase_input(data: &[u8]) {
     }
 }
 
+#[cfg(unix)]
 pub(in crate::terminal) fn engine_write_pty_bytes(
     engine: &Engine,
     session_id: &str,
@@ -6922,13 +6920,13 @@ pub(in crate::terminal) mod engine {
         engine_resize_session as resize_session, engine_session_context as session_context,
         engine_session_listening_ports as session_listening_ports,
         engine_set_background_sessions as set_background_sessions,
-        engine_shutdown_sessions as shutdown_sessions, engine_write_pty_bytes as write_pty_bytes,
-        MasterHold,
+        engine_shutdown_sessions as shutdown_sessions, MasterHold,
     };
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
         engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
+        engine_write_pty_bytes as write_pty_bytes,
     };
 }
 
@@ -8759,6 +8757,7 @@ mod tests {
         assert_eq!(detach_all(&state), 0);
     }
 
+    #[cfg(unix)]
     fn allowlist_spawn_spec(
         owner: crate::isolation::policy::SandboxOwner,
         repo: &std::path::Path,

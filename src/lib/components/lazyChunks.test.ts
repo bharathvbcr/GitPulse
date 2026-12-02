@@ -182,7 +182,8 @@ describe("entry-chunk budget: quit and menu code load when asked for", () => {
     const staticImport =
       /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*(?:\/quitChoice|\/quitGuard|mavi\/quit|\/menuCommands)["']/m;
     const importers = files
-      .map((file) => file.path.slice(src.length + 1))
+      // Forward slashes on every OS, as the allowed set is written.
+      .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
       .filter((path, index) => staticImport.test(files[index].text) && !allowed.has(path));
     expect(importers).toEqual([]);
   });

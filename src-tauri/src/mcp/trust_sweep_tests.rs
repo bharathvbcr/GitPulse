@@ -8,6 +8,7 @@
 //! check, or dies on a placeholder argument first, is "not refused" on both and
 //! passes. These close that, and add the sweep the write tools never had.
 
+use super::REPOSITORY_INDEPENDENT_WRITES;
 use crate::procguard::LockedSpawn;
 use crate::repository_trust::{inspect, refused, TrustScope};
 use serde_json::{json, Value};
@@ -167,17 +168,6 @@ const REPOSITORY_INDEPENDENT_READS: &[(&str, &str)] = &[
         "reports this host's load; nothing about any repository",
     ),
 ];
-
-/// Write tools that act on the host and never on a repository, so there is no
-/// repository for a trust check to refuse. Each is a decision, and each must sit
-/// behind a tool family the person turns on (checked below): without that gate
-/// an agent in an untrusted repository could drive the host with nothing at all
-/// standing in the way.
-pub(super) const REPOSITORY_INDEPENDENT_WRITES: &[(&str, &str)] = &[(
-    "waylode_awake_session",
-    "holds or releases this Mac's Keep Awake session; repo_path is documented as ignored, and the call is \
-     refused until the person enables the `awake` family in tools.json",
-)];
 
 #[test]
 fn every_read_tool_the_control_does_not_refuse_is_declared_repository_independent() {

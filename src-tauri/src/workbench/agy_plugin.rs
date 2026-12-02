@@ -1070,12 +1070,16 @@ mod tests {
             "{staged:?}"
         );
 
-        // A hooks file that is a symlink does not count as staged.
-        let hooks = Path::new(&staged.plugin_dir).join("hooks.json");
-        std::fs::remove_file(&hooks).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("elsewhere.json"), &hooks).unwrap();
-        let tampered = staged_plugin_status_under_home(&home);
-        assert!(!tampered.staged && !tampered.hooks_present, "{tampered:?}");
+        // A hooks file that is a symlink does not count as staged. (Planting
+        // one needs Unix; the rest of this test runs everywhere.)
+        #[cfg(unix)]
+        {
+            let hooks = Path::new(&staged.plugin_dir).join("hooks.json");
+            std::fs::remove_file(&hooks).unwrap();
+            std::os::unix::fs::symlink(tmp.path().join("elsewhere.json"), &hooks).unwrap();
+            let tampered = staged_plugin_status_under_home(&home);
+            assert!(!tampered.staged && !tampered.hooks_present, "{tampered:?}");
+        }
     }
 
     #[test]

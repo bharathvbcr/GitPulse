@@ -105,18 +105,22 @@ run_bounded() {
     echo "setup: no timeout available: this step is NOT time-bounded" >&2
     "$@"; return
   fi
+  # Looks every tenth of a second: a quick step returns as soon as it ends,
+  # and an overrun gets up to a second after SIGTERM before the group is killed.
   "$@" &
-  local pid=$! waited=0 rc=0
+  local pid=$! ticks=0 limit=$((secs * 10)) grace=0 rc=0
   set +m
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$waited" -ge "$secs" ]; then
+    if [ "$ticks" -ge "$limit" ]; then
       kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-      sleep 1
+      while kill -0 "$pid" 2>/dev/null && [ "$grace" -lt 10 ]; do
+        sleep 0.1; grace=$((grace + 1))
+      done
       kill -KILL -- "-$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
       return 124
     fi
-    sleep 1; waited=$((waited + 1))
+    sleep 0.1; ticks=$((ticks + 1))
   done
   wait "$pid" || rc=$?
   return "$rc"

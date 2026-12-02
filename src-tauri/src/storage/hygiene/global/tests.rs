@@ -2300,7 +2300,6 @@ fn worktree_with_cargo_target(root: &std::path::Path) -> (std::path::PathBuf, st
     (r, wt)
 }
 
-#[cfg(unix)]
 fn scoped(
     cleaner: &Arc<Cleaner>,
     root: &std::path::Path,

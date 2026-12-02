@@ -291,7 +291,9 @@ describe("bump-release-version", () => {
     expect(after.replace(/\r\n/g, "")).not.toContain("\n");
   });
 
-  it("rolls back all earlier edits and cleans up temp files if a later write fails", async () => {
+  // A read-only mode bit does not stop a write on Windows, so the failure this
+  // test needs cannot be made there.
+  it.skipIf(process.platform === "win32")("rolls back all earlier edits and cleans up temp files if a later write fails", async () => {
     const dir = await scratchRepo("rollback", "0.4.0-beta.1");
     const pkgBefore = await readFile(path.join(dir, "package.json"), "utf8");
     const tauriBefore = await readFile(path.join(dir, "src-tauri", "tauri.conf.json"), "utf8");

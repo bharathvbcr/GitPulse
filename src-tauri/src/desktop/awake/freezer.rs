@@ -21,6 +21,7 @@
 //!   `boot_session`.
 
 use super::model::{AwakeConfig, FrozenProcess, RunningAppInfo};
+#[cfg(unix)]
 use crate::procguard::signal::Me;
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -284,6 +285,7 @@ pub fn is_builtin_protected(bundle_id: Option<&str>, name: &str, exec_name: Opti
     check_bin(name) || exec_name.is_some_and(check_bin)
 }
 
+#[cfg(unix)]
 fn matches_user_list(entry_list: &[String], candidate: &ProcessCandidate) -> bool {
     for raw in entry_list {
         let item = raw.trim();
@@ -308,9 +310,13 @@ fn matches_user_list(entry_list: &[String], candidate: &ProcessCandidate) -> boo
     false
 }
 
-/// Pure candidate planner for Keep Awake app freezing.
+/// Pure candidate planner for Keep Awake app freezing. Unix only: it reasons
+/// about process groups and sessions, which Windows does not have, and only
+/// the macOS freezer calls it.
+#[cfg(unix)]
 pub struct FreezePlanner;
 
+#[cfg(unix)]
 impl FreezePlanner {
     /// Selects which candidates should receive `SIGSTOP` given `config`,
     /// `relief_pids`, our own process tree `me`, `own_bundle_id`, and
@@ -920,7 +926,7 @@ pub type PlatformFreezer = AppFreezer;
 #[cfg(not(target_os = "macos"))]
 pub type PlatformFreezer = NoopFreezer;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};

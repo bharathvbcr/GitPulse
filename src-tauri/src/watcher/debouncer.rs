@@ -629,7 +629,11 @@ impl Registration {
     }
 
     /// The scope last asked for.
-    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
+    // Its tests watch through FSEvents, so they run on macOS only.
+    #[cfg_attr(
+        any(not(test), not(target_os = "macos")),
+        allow(dead_code, reason = "an accessor for tests and logs")
+    )]
     pub(crate) fn scope(&self) -> WatchScope {
         lock_or_recover(&self.state).requested
     }
@@ -641,7 +645,11 @@ impl Registration {
     }
 
     /// The directories left out, worktree-relative.
-    #[cfg_attr(not(test), allow(dead_code, reason = "an accessor for tests and logs"))]
+    // Its tests watch through FSEvents, so they run on macOS only.
+    #[cfg_attr(
+        any(not(test), not(target_os = "macos")),
+        allow(dead_code, reason = "an accessor for tests and logs")
+    )]
     pub(crate) fn excluded(&self) -> Vec<String> {
         lock_or_recover(&self.state).plan.excluded().to_vec()
     }
