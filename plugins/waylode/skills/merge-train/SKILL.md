@@ -127,6 +127,7 @@ Otherwise run it again. A base log from a different main, from different tools o
 - **Read the quarantine from main, never from the batch.** A batch that edits the list could quarantine its own failures. Write main's copy beside the logs and pass that:
   `git show main:.gitpulse/quarantine.json > "$LOGS/quarantine-<main-sha12>.json"`. When the batch changes the file, say so in the report: its entries only take effect once it lands.
 - When the repository has no quarantine file, leave the flag off. Never pass an empty or made-up file to get a clean verdict.
+- **Quarantine only a failure main shows in the logs failset reads.** failset reads ci-local and standalone-runner logs, not GitHub Actions logs, and an entry covers its test in every log it reads, on every machine. A failure only some environments have (CI that cannot build a tool, one platform) needs no entry: where it fails, the base log fails it too, so it is not new. An entry for it hides a real regression wherever the test passes on main, and while the base passes it the entry is reported as not checked, never as stale, so nothing asks for its removal.
 
 Run `"$LOGS/failset" compare --quarantine "$LOGS/quarantine-<main-sha12>.json" <base-log> <batch-log>`, and read every section, not just the verdict:
 
