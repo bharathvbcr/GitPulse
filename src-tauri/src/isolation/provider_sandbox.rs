@@ -553,7 +553,7 @@ pub fn detect_git_common_dir_best_effort(repo_root: &Path) -> Option<PathBuf> {
             } else {
                 gitdir.join(rel)
             };
-            return Some(joined.canonicalize().unwrap_or(joined));
+            return Some(crate::engine::process::canonicalize_plain(&joined).unwrap_or(joined));
         }
         return Some(gitdir);
     }
