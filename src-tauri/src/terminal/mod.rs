@@ -9993,18 +9993,20 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         let asked_cursor = seen.windows(4).any(|w| w == b"\x1b[6n");
-        let state_of = state.engine.lock_sessions().get(id).map(|session| {
-            let shell = session
-                .child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .try_wait();
-            let console_open = session
-                .master
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .is_some();
-            format!("shell exit status {shell:?}, console open {console_open}")
+        // The handles are cloned out and the registry lock let go before either
+        // is taken, and each is taken within a budget: a reader or console
+        // watcher that holds one must make this answer "busy", never hang the
+        // test it is explaining.
+        let handles = state
+            .engine
+            .lock_sessions()
+            .get(id)
+            .map(|session| (session.child.clone(), session.master.clone()));
+        let state_of = handles.map(|(child, master)| {
+            let budget = Duration::from_secs(1);
+            let shell = lock_within(&*child, budget).map(|mut child| child.try_wait());
+            let console_open = lock_within(&*master, budget).map(|master| master.is_some());
+            format!("shell exit status {shell:?}, console open {console_open:?}")
         });
         format!(
             "session still listed: {}; cursor position requested {asked_cursor}; output {:?}",
