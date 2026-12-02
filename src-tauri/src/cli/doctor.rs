@@ -3,7 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::SystemTime;
+use std::time::{Duration, UNIX_EPOCH};
 use waylode_lib::engine::process::{capture_command, find_external_tool_with};
 use waylode_lib::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
 
@@ -60,6 +62,7 @@ pub struct DoctorReport {
     pub warnings: Vec<String>,
 }
 
+#[cfg(unix)]
 fn current_epoch_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -229,6 +232,7 @@ fn collect_binary_checks() -> Vec<BinaryCheck> {
 }
 
 /// Parses `ps` `etime=` (`MM:SS`, `HH:MM:SS`, or `DD-HH:MM:SS`) into seconds.
+#[cfg(any(unix, test))]
 pub fn parse_ps_etime_secs(raw: &str) -> Option<u64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -253,6 +257,7 @@ pub fn parse_ps_etime_secs(raw: &str) -> Option<u64> {
     Some(days.saturating_mul(86_400).saturating_add(secs))
 }
 
+#[cfg(any(unix, test))]
 fn command_matches_mcp_target(cmd: &str, binary_id: &str) -> bool {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     let Some(first) = tokens.first() else {
@@ -273,6 +278,7 @@ fn command_matches_mcp_target(cmd: &str, binary_id: &str) -> bool {
 
 /// Parses `ps -ax -o pid=,etime=,args=` output and returns processes whose
 /// start time predates the installed binary's mtime (with a 2-second grace).
+#[cfg(any(unix, test))]
 pub fn detect_stale_processes(
     ps_output: &str,
     now_epoch_secs: u64,
@@ -334,7 +340,7 @@ fn check_and_fix_stale_processes(binaries: &[BinaryCheck], fix: bool) -> Vec<Sta
     #[cfg(not(unix))]
     {
         let _ = (binaries, fix);
-        return Vec::new();
+        Vec::new()
     }
     #[cfg(unix)]
     {

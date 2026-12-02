@@ -269,14 +269,6 @@ fn verify_private_link_dir(link_dir: &Path) -> Result<(), RunnerRefusal> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn verify_private_link_dir(_link_dir: &Path) -> Result<(), RunnerRefusal> {
-    Err(RunnerRefusal::new(
-        Code::InvalidConfig,
-        "Unix auth-sock indirection is unavailable on this platform.",
-    ))
-}
-
 /// Atomically swaps `link_dir/agent.sock` to point at `target` by creating a
 /// unique temporary symlink in `link_dir` and renaming it over `agent.sock`.
 #[cfg(unix)]

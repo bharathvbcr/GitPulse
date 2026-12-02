@@ -2344,6 +2344,7 @@ fn no_gitpulse_name_reaches_ssh_from_the_tab_or_from_gits_transport() {
 /// under the real tmux through the fake ssh, lists it, and stops it. Run with
 /// `cargo test --manifest-path src-tauri/Cargo.toml --lib real_tmux_round_trip -- --ignored`.
 /// With no tmux installed it fails loudly; it never passes by returning early.
+#[cfg(unix)]
 #[test]
 #[ignore = "needs a real tmux on PATH"]
 fn real_tmux_round_trip() {

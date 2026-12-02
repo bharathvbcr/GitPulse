@@ -8488,13 +8488,14 @@ mod fail_closed_tests {
         }
     }
 
+    // The fake CLI is a shell script, so the premise only holds where one runs.
+    #[cfg(unix)]
     #[test]
     fn run_json_cli_empty_stdout_with_exit_zero_returns_error() {
         let dir = tempfile::tempdir().unwrap();
         let bin_dir = dir.path().join("bin");
         std::fs::create_dir_all(&bin_dir).unwrap();
         let script = bin_dir.join("fake-json-cli");
-        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
