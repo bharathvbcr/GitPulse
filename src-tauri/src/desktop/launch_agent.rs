@@ -788,6 +788,22 @@ pub fn refresh_autostart(name: &str, enable: impl FnOnce() -> Result<(), String>
 mod tests {
     use super::*;
 
+    /// `path` as a quoted `Exec=` argument. Inside quotes the Desktop Entry
+    /// spec reserves the double quote, backtick, dollar sign and backslash, so
+    /// each is backslash-escaped, as `registered_desktop_executable` reads it
+    /// back. A Windows test host's paths are full of backslashes.
+    fn desktop_exec_arg(path: &Path) -> String {
+        let mut quoted = String::from('"');
+        for c in path.display().to_string().chars() {
+            if matches!(c, '"' | '`' | '$' | '\\') {
+                quoted.push('\\');
+            }
+            quoted.push(c);
+        }
+        quoted.push('"');
+        quoted
+    }
+
     fn plist(executable: &str) -> String {
         format!("<plist><dict><key>Label</key><string>x</string>\n<key>ProgramArguments</key><array><string>{executable}</string><string>--background</string></array></dict></plist>")
     }
@@ -1045,8 +1061,8 @@ mod tests {
             std::fs::write(
                 xdg.path().join("waylode.desktop"),
                 format!(
-                    "[Desktop Entry]\nName=waylode\nExec=\"{}\" --background\n",
-                    current.display()
+                    "[Desktop Entry]\nName=waylode\nExec={} --background\n",
+                    desktop_exec_arg(&current)
                 ),
             )
             .unwrap();
@@ -1241,8 +1257,8 @@ mod tests {
         std::fs::write(
             xdg.path().join("Waylode.desktop"),
             format!(
-                "[Desktop Entry]\nName=Waylode\nExec=\"{}\" --background\n",
-                appimage_file.display()
+                "[Desktop Entry]\nName=Waylode\nExec={} --background\n",
+                desktop_exec_arg(&appimage_file)
             ),
         )
         .unwrap();
