@@ -1158,6 +1158,7 @@ mod tests {
             scanned_worktrees: 2,
             unscanned_worktrees: 0,
             failed_worktrees: 0,
+            missing_worktrees: Vec::new(),
             truncated: false,
             items: paths
                 .iter()

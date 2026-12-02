@@ -549,18 +549,24 @@ impl<'a> StoreQueryEngine<'a> {
             }
             // The corpus half, then the sites written in this file that the
             // resolver could not bind — what this file's own list cannot show.
+            let this_file =
+                BTreeSet::from([(snapshot.file.path.clone(), snapshot.file.path.clone())]);
             let file_sites = self.radius_attribution_gap(
                 Some(snapshot.generation),
                 snapshot.analysis.as_ref(),
-                &BTreeSet::from([(snapshot.file.path.clone(), snapshot.file.path.clone())]),
+                &this_file,
                 RadiusSide::FileCallees,
+            )?;
+            let corpus = self.radius_corpus_gap(
+                Some(snapshot.generation),
+                snapshot.analysis.as_ref(),
+                &this_file,
+                RadiusSide::FileCallees,
+                analysis_status_gap(snapshot.analysis.as_ref()),
             )?;
             let coverage_gap = devmap_analyze::combine_reasons(
                 file_edge_coverage_gap(&snapshot.file.parse_outcome),
-                devmap_analyze::combine_reasons(
-                    analysis_status_gap(snapshot.analysis.as_ref()),
-                    file_sites,
-                ),
+                devmap_analyze::combine_reasons(corpus, file_sites),
             );
             self.cancel.check()?;
             let edges = snapshot
@@ -689,7 +695,13 @@ impl<'a> StoreQueryEngine<'a> {
         let (mut edges, rungs) = crate::rung::narrow(edges, min_rung);
         edges.sort_by(dependency_order);
         let coverage_gap = devmap_analyze::combine_reasons(
-            analysis_status_gap(index.analysis()),
+            self.radius_corpus_gap(
+                index.generation(),
+                index.analysis(),
+                &named,
+                RadiusSide::Callees,
+                analysis_status_gap(index.analysis()),
+            )?,
             self.radius_attribution_gap(
                 index.generation(),
                 index.analysis(),
@@ -1237,8 +1249,15 @@ impl<'a> StoreQueryEngine<'a> {
                     .chain(query_file(to))
                     .chain(walked.iter().map(|(_, file)| file.as_str())),
             )?;
+            let corpus = self.radius_corpus_gap(
+                index.generation(),
+                index.analysis(),
+                &walked,
+                radius_side,
+                analysis_status_gap(index.analysis()),
+            )?;
             let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(analysis_status_gap(index.analysis()), attribution),
+                devmap_analyze::combine_reasons(corpus, attribution),
                 call_blind.reason(),
             );
             let unavailable = |reason: String| {
@@ -1702,8 +1721,8 @@ impl<'a> StoreQueryEngine<'a> {
             // are exactly what this answer cannot show. Ask about the resolved
             // symbol(s) when known, falling back to the query text. (Toward
             // callers, `attach_unresolved_namesakes` asks.)
-            let coverage_gap = if reverse {
-                coverage_gap
+            let start_gap = if reverse {
+                None
             } else {
                 let named: Option<(RadiusSide, BTreeSet<(String, String)>)> =
                     if !indexed_in.is_empty() {
@@ -1723,18 +1742,20 @@ impl<'a> StoreQueryEngine<'a> {
                         }
                     };
                 match named {
-                    Some((side, keys)) => devmap_analyze::combine_reasons(
-                        coverage_gap,
-                        self.radius_attribution_gap(
-                            index.generation(),
-                            index.analysis(),
-                            &keys,
-                            side,
-                        )?,
-                    ),
-                    None => coverage_gap,
+                    Some((side, keys)) => self.radius_attribution_gap(
+                        index.generation(),
+                        index.analysis(),
+                        &keys,
+                        side,
+                    )?,
+                    None => None,
                 }
             };
+            // A leaf read whole reached only itself, so the corpus half is
+            // scoped to it as any walk's is; a target that could not be looked
+            // at keeps the corpus half whole.
+            let unscoped_gap =
+                devmap_analyze::combine_reasons(coverage_gap.clone(), start_gap.clone());
             let files: BTreeSet<&str> = indexed_in.iter().map(|(_, file)| file.as_str()).collect();
             // The files `call_blind` already read, when the target named its
             // file; a bare name is resolved to files only now, and read once.
@@ -1745,6 +1766,21 @@ impl<'a> StoreQueryEngine<'a> {
             };
             let read_whole = !files.is_empty() && files.iter().all(|file| checked.contains(*file));
             if read_whole {
+                let leaf: BTreeSet<(String, String)> = indexed_in.iter().cloned().collect();
+                let coverage_gap = devmap_analyze::combine_reasons(
+                    self.radius_corpus_gap(
+                        index.generation(),
+                        index.analysis(),
+                        &leaf,
+                        if reverse {
+                            RadiusSide::Callers
+                        } else {
+                            RadiusSide::Callees
+                        },
+                        coverage_gap,
+                    )?,
+                    start_gap,
+                );
                 let (edges, rungs) = crate::rung::narrow(Vec::new(), min_rung);
                 let mut response = budget_take(edges, req.token_budget, |_| EDGE_TOKENS);
                 response.rungs = Some(rungs);
@@ -1765,6 +1801,7 @@ impl<'a> StoreQueryEngine<'a> {
                 Some(blind) => format!("{target} has no indexed traversal start: {blind}"),
                 None => format!("{target} has no indexed traversal start"),
             };
+            let coverage_gap = unscoped_gap;
             let mut response = unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
             });
@@ -1816,18 +1853,23 @@ impl<'a> StoreQueryEngine<'a> {
         // would report a distribution of whatever happened to fit, and would
         // spend the budget on edges it was about to discard.
         let (traversed, rungs) = crate::rung::narrow(traversed, min_rung);
+        let reached = reached_by(starts.into_iter().collect(), &traversed);
+        let side = if reverse {
+            RadiusSide::Callers
+        } else {
+            RadiusSide::Callees
+        };
+        // Up to here `coverage_gap` is the corpus half alone (the start-less
+        // exits above returned), so it is scoped to what this walk reached.
         let coverage_gap = devmap_analyze::combine_reasons(
-            coverage_gap,
-            self.radius_attribution_gap(
+            self.radius_corpus_gap(
                 index.generation(),
                 index.analysis(),
-                &reached_by(starts.into_iter().collect(), &traversed),
-                if reverse {
-                    RadiusSide::Callers
-                } else {
-                    RadiusSide::Callees
-                },
+                &reached,
+                side,
+                coverage_gap,
             )?,
+            self.radius_attribution_gap(index.generation(), index.analysis(), &reached, side)?,
         );
         // Also before the budget, and for the same reason: the bands describe
         // the population the walk reached, not the slice that fitted. They are
@@ -2457,7 +2499,15 @@ impl<'a> StoreQueryEngine<'a> {
             &reached,
             RadiusSide::Callers,
         )?;
-        walk.coverage_gap = devmap_analyze::combine_reasons(walk.coverage_gap.take(), radius);
+        // `walk.coverage_gap` holds the corpus half alone until here.
+        let corpus = self.radius_corpus_gap(
+            index.generation(),
+            index.analysis(),
+            &reached,
+            RadiusSide::Callers,
+            walk.coverage_gap.take(),
+        )?;
+        walk.coverage_gap = devmap_analyze::combine_reasons(corpus, radius);
         Ok(walk)
     }
 
@@ -2616,11 +2666,20 @@ impl<'a> StoreQueryEngine<'a> {
     /// subset would be returned as a complete answer. Measured on this
     /// repository: `--kind exact --min-nodes 100` under a 900-token budget
     /// reported "2 groups, not truncated" where the true answer was 29.
+    ///
+    /// `under` keeps only the groups holding a symbol from that repository-
+    /// relative file or directory, and lists every member of each, so the
+    /// copy elsewhere is in the answer. It exists because the report is
+    /// ranked by body size across the whole corpus: on ojas (2026-10-06) the
+    /// default budget showed 48 of 396 groups, and the two copies of a
+    /// `step.rs` an auditor asked about were in none of them, with no way to
+    /// ask for that file's groups short of paging through all of them.
     pub fn clones(
         &self,
         token_budget: u32,
         kind: Option<devmap_analyze::CloneKind>,
         min_nodes: u32,
+        under: Option<&str>,
     ) -> anyhow::Result<CloneReport> {
         self.exit(|| {
             if self.store.latest_generation_id()?.is_none() {
@@ -2641,12 +2700,54 @@ impl<'a> StoreQueryEngine<'a> {
                 self.store.latest_clone_candidates()?
             };
             self.cancel.check()?;
+            let under = match under {
+                None => None,
+                Some(raw) => {
+                    let root = self.latest_repo_root()?;
+                    let scope = clone_path_scope(raw, root.as_deref())
+                        .map_err(|message| anyhow::Error::new(InvalidParameter { message }))?;
+                    // Asked of the candidates first, then of every indexed file:
+                    // a file with no signed body is still a path the caller may
+                    // name, and its answer is "no groups" rather than a refusal.
+                    let indexed = candidates.iter().any(|candidate| {
+                        devmap_analyze::path_is_under(&candidate.file_path, &scope)
+                    }) || self.latest_scope_inputs()?.is_some_and(|(_, _, files)| {
+                        files
+                            .iter()
+                            .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                    });
+                    if !indexed {
+                        return Err(anyhow::Error::new(InvalidParameter {
+                            message: format!(
+                                "clone path {raw:?}: no indexed file is under {scope:?}, so a \
+                                 report narrowed to it would be empty for want of a file, not for \
+                                 want of duplicates; name a repository-relative file or directory \
+                                 the index holds"
+                            ),
+                        }));
+                    }
+                    Some(scope)
+                }
+            };
             let summary = group_clones(&candidates, unsigned);
+            let touched = under
+                .as_deref()
+                .map(|under| devmap_analyze::clone_signatures_under(&candidates, under));
             let matching: Vec<_> = summary
                 .groups
                 .into_iter()
                 .filter(|group| kind.is_none_or(|wanted| group.kind == wanted))
                 .filter(|group| group.min_nodes >= min_nodes)
+                .filter(|group| {
+                    touched
+                        .as_ref()
+                        .is_none_or(|(exact, structural)| match group.kind {
+                            devmap_analyze::CloneKind::Exact => exact.contains(&group.signature),
+                            devmap_analyze::CloneKind::Structural => {
+                                structural.contains(&group.signature)
+                            }
+                        })
+                })
                 .collect();
             Ok(CloneReport {
                 groups: budget_take(matching, token_budget, clone_group_tokens),
@@ -4121,6 +4222,67 @@ pub fn parse_clone_kind(name: &str) -> Option<devmap_analyze::CloneKind> {
     }
 }
 
+/// The repository-relative path a `clones` report is narrowed to, or why the
+/// one asked for cannot narrow it.
+///
+/// The one owner of the rule, so the CLI, the IPC validator and the engine
+/// cannot refuse different paths. A leading `./` and a trailing `/` are
+/// spelling. Refused: a path naming the whole repository (empty, `.`, `/`),
+/// which would keep every group while the caller reads the answer as
+/// narrowed; a `..` component, which a repository-relative path never needs;
+/// and an absolute path, unless `repo_root` is given and it lies under it, in
+/// which case it is the relative path it denotes — the convention
+/// `contained_repo_path` follows for the other path-taking commands.
+pub fn clone_path_scope(raw: &str, repo_root: Option<&str>) -> Result<String, String> {
+    let whole = || {
+        format!(
+            "clone path {raw:?} names the whole repository; omit it to see every group, or name a \
+             repository-relative file or directory"
+        )
+    };
+    let relative = if Path::new(raw).is_absolute() {
+        let Some(root) = repo_root else {
+            return Err(format!(
+                "clone path {raw:?} is absolute, and this index records no repository root to \
+                 place it under; name a repository-relative file or directory"
+            ));
+        };
+        match Path::new(raw).strip_prefix(root) {
+            Ok(rest) if rest.as_os_str().is_empty() => return Err(whole()),
+            Ok(rest) => rest.to_string_lossy().into_owned(),
+            Err(_) => {
+                return Err(format!(
+                    "clone path {raw:?} is absolute and outside the indexed repository ({root})"
+                ))
+            }
+        }
+    } else {
+        raw.to_string()
+    };
+    if Path::new(&relative)
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "clone path {raw:?} has a `..` component; name a repository-relative file or \
+             directory without one"
+        ));
+    }
+    // `./a`, `a/./b`, `a//b` and `a/` are spellings of the path the index
+    // stores as `a` and `a/b`.
+    let parts: Vec<String> = Path::new(&relative)
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return Err(whole());
+    }
+    Ok(parts.join("/"))
+}
+
 /// Token cost of one clone group: a header line plus one line per member.
 ///
 /// Public because a caller that filters groups has to re-take the budget over
@@ -4186,6 +4348,24 @@ impl std::fmt::Display for PathOutsideRepoRoot {
 }
 
 impl std::error::Error for PathOutsideRepoRoot {}
+
+/// A parameter value the engine refused after reading the index: a transport
+/// reports it as a rejected parameter, as it does [`PathOutsideRepoRoot`],
+/// not as a query that broke. For the checks only the index can make — a
+/// `clones` path no indexed file is under — which a request validator
+/// cannot run before the store is open.
+#[derive(Debug)]
+pub struct InvalidParameter {
+    pub message: String,
+}
+
+impl std::fmt::Display for InvalidParameter {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for InvalidParameter {}
 
 /// Resolve a caller-supplied path against the indexed repository root, or
 /// refuse it.

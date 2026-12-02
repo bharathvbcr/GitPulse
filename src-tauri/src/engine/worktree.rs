@@ -720,10 +720,11 @@ pub struct WorktreeInfo {
 
 /// What reading one worktree's status produced, beside its count.
 ///
-/// Three states, because they mean three different things to a collision
+/// Four states, because they mean four different things to a collision
 /// scan: a worktree that was never read must be read (or reported unread), one
 /// whose read failed must be reported failed and not asked again inside the
-/// same pass, and one that was read is not asked at all.
+/// same pass, one that was read is not asked at all, and one whose directory
+/// is gone has nothing to read and nothing to contend with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum StatusRead {
     /// No status read of this worktree is attached to the listing.
@@ -734,6 +735,13 @@ pub enum StatusRead {
     Read { paths: Vec<String>, truncated: bool },
     /// The read ran and failed, or was refused; the reason is the scan note.
     Failed(CommandError),
+    /// The listing names a directory that does not exist and the worktree is
+    /// not locked (a registered worktree whose checkout was deleted, which
+    /// `git worktree prune` would remove). It has no files, so it is neither a
+    /// read nor a failed read: a scan reports it by path and it does not make
+    /// the answer partial. A locked worktree with no directory is `Failed`:
+    /// the lock says it may live on a volume that is not mounted.
+    Missing,
 }
 
 /// One point in time past which a scan stops starting work and stops waiting
@@ -2986,7 +2994,22 @@ fn scan_listing(
         return Ok(parsed
             .into_iter()
             .enumerate()
-            .map(|(idx, entry)| info_from(idx, entry, WorktreeScan::default()))
+            .map(|(idx, entry)| {
+                // A stat, not a spawn: the listing already knows a deleted
+                // checkout has nothing to read, so no caller has to ask.
+                // A locked one is left to the scan, which reports it failed: a
+                // lock is how git keeps a worktree on removable media from being
+                // pruned, so its files may exist on a volume that is not mounted.
+                let scan = if !entry.is_bare
+                    && !entry.is_locked
+                    && directory_is_gone(Path::new(&entry.path))
+                {
+                    WorktreeScan::missing()
+                } else {
+                    WorktreeScan::default()
+                };
+                info_from(idx, entry, scan)
+            })
             .collect());
     }
 
@@ -3263,7 +3286,24 @@ struct WorktreeScan {
     cut: bool,
 }
 
+/// Only a path the filesystem says does not exist is gone. One that exists
+/// but is not a directory, or that cannot be stat'ed (permissions, an I/O
+/// error), may still hold a checkout's files, so it is a failed read and not a
+/// missing worktree.
+fn directory_is_gone(path: &Path) -> bool {
+    matches!(std::fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+}
+
 impl WorktreeScan {
+    /// The directory is gone: nothing to measure, and it is said so.
+    fn missing() -> Self {
+        Self {
+            note: Some("the worktree directory is missing".to_string()),
+            status_read: StatusRead::Missing,
+            ..Self::default()
+        }
+    }
+
     fn cut_off() -> Self {
         Self {
             note: Some(format!("not scanned: {DEADLINE_PASSED}")),
@@ -3660,8 +3700,24 @@ fn scan_worktree(
     pass: &ScanPass,
 ) -> WorktreeScan {
     let dir = Path::new(&entry.path);
+    if directory_is_gone(dir) {
+        if !entry.is_locked {
+            return WorktreeScan::missing();
+        }
+        // `git worktree lock` is how a worktree on removable media is kept from
+        // being pruned: its files may be on a volume that is not mounted, so it
+        // is a read that could not be made, not a checkout that is gone.
+        let note = "the worktree directory is missing and the worktree is locked: it may be on a volume that is not mounted".to_string();
+        return WorktreeScan {
+            status_read: StatusRead::Failed(note.clone().into()),
+            note: Some(note),
+            ..WorktreeScan::default()
+        };
+    }
     if !dir.is_dir() {
-        let note = "the worktree directory is missing".to_string();
+        // There is something at the path, and it cannot be read as a checkout
+        // (a file, or a directory this process may not stat): a failed read.
+        let note = "the worktree path is not a readable directory".to_string();
         return WorktreeScan {
             status_read: StatusRead::Failed(note.clone().into()),
             note: Some(note),

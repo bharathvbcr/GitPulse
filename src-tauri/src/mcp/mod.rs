@@ -2834,6 +2834,11 @@ fn collision_risk_output() -> Value {
             "scanned_worktrees": { "type": "integer" },
             "unscanned_worktrees": { "type": "integer" },
             "failed_worktrees": { "type": "integer" },
+            "missing_worktrees": {
+                "type": "array",
+                "items": { "type": "string" },
+                "description": "Registered, unlocked worktrees whose directory no longer exists (git lists them as prunable). They hold no files, so they cannot collide: they are neither failed nor unscanned and do not set `truncated`. `git worktree prune` clears them. A locked worktree whose directory is gone may be on a volume that is not mounted, so it counts in `failed_worktrees` instead."
+            },
             "truncated": { "type": "boolean" },
             "items": { "type": "array" },
             "shared_worktree_files": { "type": "integer" },
@@ -10602,10 +10607,6 @@ mod tests {
             "no evidence or gap rows on the fixture board; the row cut is held by the ledger cap tests",
         ),
         (
-            "waylode_collision_risk",
-            "no overlapping dirty files on the fixture repositories",
-        ),
-        (
             "waylode_merge_conflicts",
             "no two fixture worktrees sit on different commits, so there are no pairs",
         ),
@@ -10747,6 +10748,19 @@ mod tests {
         ]);
         crate::test_support::trust_repo(&doomed);
         std::fs::remove_dir_all(&doomed).expect("remove worktree");
+        // And one that exists but cannot be read: its `.git` link points nowhere.
+        let unreadable = doomed_parent.path().join("unreadable");
+        git(&[
+            "-C",
+            &broken,
+            "worktree",
+            "add",
+            "-q",
+            unreadable.to_str().unwrap(),
+        ]);
+        crate::test_support::trust_repo(&unreadable);
+        std::fs::write(unreadable.join(".git"), "gitdir: /nonexistent/worktree\n")
+            .expect("break the worktree link");
 
         // A ledger that exists and holds no events: `waylode_ledger_events`
         // answers an empty page, whose `next_cursor` has nothing to point at.
@@ -11888,12 +11902,13 @@ mod tests {
             );
         }
 
-        // Type-correct is not enough: the scan that could not read the deleted
-        // worktree must say so, not render as a clean empty list.
+        // Type-correct is not enough: the scan that could not read the broken
+        // worktree must say so, not render as a clean empty list, and the
+        // deleted one (no files to read) is named without failing the facet.
         for name in ["waylode_change_context", "waylode_insights"] {
             let payload = handle_tool_call(name, &json!({ "repo_path": broken })).expect(name);
             assert_eq!(payload["collisions"]["ok"], false, "{name}: {payload}");
-            // The scan ran and failed on the deleted worktree, rather than
+            // The scan ran and failed on the unreadable worktree, rather than
             // being refused before it started.
             assert_eq!(
                 payload["collisions"]["failed_worktrees"], 1,
@@ -11904,6 +11919,13 @@ mod tests {
                     .as_str()
                     .unwrap_or_default()
                     .is_empty(),
+                "{name}: {payload}"
+            );
+            assert_eq!(
+                payload["collisions"]["missing_worktrees"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(1),
                 "{name}: {payload}"
             );
         }

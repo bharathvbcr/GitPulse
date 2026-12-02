@@ -313,12 +313,51 @@ fn forty_two_worktrees_scan_completely_without_truncation_and_fail_closed_when_b
     assert_eq!(risk_json["unscanned_worktrees"], 0);
     assert_eq!(risk_json["overlapping_files"], OVERLAPPING_FILES);
 
-    // 4. Fail-closed invariant: breaking one worktree must surface `ok: false`,
-    //    `failed_worktrees: 1`, `truncated: true`, and exit code 3 from CLI.
-    fs::remove_dir_all(farm.worktrees.last().expect("last worktree")).expect("remove wt");
+    // 4. A deleted, unlocked checkout is set aside, not a failed scan: git
+    //    lists it as prunable, it holds no files and cannot contend for any.
+    //    Every facet stays whole and the collision answer names it.
+    let gone = farm.worktrees.last().expect("last worktree");
+    fs::remove_dir_all(gone).expect("remove wt");
+    let gone_path = gone.to_string_lossy().into_owned();
+
+    let gone_snap = insights::snapshot(&repo_str);
+    assert_eq!(gone_snap.worktrees.dirty_unknown, 1);
+    assert!(gone_snap.collisions.ok, "{}", gone_snap.collisions.error);
+    assert_eq!(gone_snap.collisions.failed_worktrees, 0);
+    assert!(
+        !gone_snap.collisions.truncated,
+        "{:?}",
+        gone_snap.collisions
+    );
+    assert_eq!(
+        gone_snap.collisions.missing_worktrees,
+        vec![gone_path.clone()]
+    );
+    assert_eq!(
+        gone_snap.collisions.overlapping_files,
+        OVERLAPPING_FILES as u32
+    );
+
+    let gone_risk = insights::collision_risk(&repo_str);
+    assert!(gone_risk.ok, "{}", gone_risk.error);
+    assert_eq!(gone_risk.failed_worktrees, 0);
+    assert!(!gone_risk.truncated, "{gone_risk:?}");
+    assert_eq!(gone_risk.missing_worktrees, vec![gone_path.clone()]);
+
+    let (gone_code, gone_json, gone_err) = call_mcp_cli("gitpulse_collision_risk", &farm.repo);
+    assert_eq!(gone_code, 0, "stderr={gone_err}\npayload={gone_json}");
+    assert_eq!(gone_json["ok"], true);
+    assert_eq!(gone_json["missing_worktrees"][0], gone_path.as_str());
+
+    // 5. Fail-closed invariant: a worktree that is still registered and cannot
+    //    be read (its path is now a file, not a checkout) must surface
+    //    `ok: false`, `failed_worktrees: 1`, `truncated: true`, and exit code 3.
+    let broken = &farm.worktrees[farm.worktrees.len() - 2];
+    fs::remove_dir_all(broken).expect("remove wt");
+    fs::write(broken, "not a checkout\n").expect("replace wt with a file");
 
     let broken_snap = insights::snapshot(&repo_str);
-    assert_eq!(broken_snap.worktrees.dirty_unknown, 1);
+    assert_eq!(broken_snap.worktrees.dirty_unknown, 2);
     assert!(!broken_snap.collisions.ok);
     assert_eq!(broken_snap.collisions.failed_worktrees, 1);
     assert!(broken_snap.collisions.truncated);

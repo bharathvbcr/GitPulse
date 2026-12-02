@@ -37,7 +37,14 @@ use super::*;
 /// (`R-use-scope`, `R-inline`, `R-cfg`, `R-inherent`), `dyn Trait` dispatch
 /// filtering via `method_impls`, and path-qualified tuple-struct constructors,
 /// merged onto 7.
-pub const RESOLUTION_REUSE_EPOCH: &str = "8";
+/// 9: the ojas/tessl audit's Rust rules (2026-12-01): a receiver bound by an
+/// unwrapped `Weak<T>::upgrade()` (`?`, `unwrap`, `expect`, through
+/// `ok_or`/`ok_or_else`) is a `T`, and a field chain reads the field's type
+/// from the owner's struct when it is declared in another file; a receiver
+/// held through `Arc`/`Rc`/`Box` no longer binds the operand's method for a
+/// call the wrapper answers itself (`Arc::clone`), and a local bound by a
+/// clone has the type of what it cloned.
+pub const RESOLUTION_REUSE_EPOCH: &str = "9";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -606,6 +613,9 @@ impl Resolver {
                     // member of this name (set by the typed-receiver rung).
                     let mut rust_member_miss = false;
                     let mut typed_member_absent = false;
+                    // A Rust call the receiver's wrapper answers itself
+                    // (`Arc::clone`): the module declaring that wrapper.
+                    let mut wrapper_answers: Option<&'static str> = None;
                     if resolution.is_none() {
                         if let Some(index) = &go_index {
                             match self.go_call(ext, index, call) {
@@ -653,6 +663,33 @@ impl Resolver {
                                     ));
                                 }
                                 GoCall::Pass => {}
+                            }
+                        }
+                    }
+
+                    // 0b. A Rust receiver held through `Arc`/`Rc`/`Box` whose wrapper
+                    // answers the method itself: `rt.clone()` on an `Arc<T>` is
+                    // `Arc::clone`, and `T::clone` does not run. Every receiver
+                    // rung below sees through the wrapper (correctly, for every
+                    // other method), so this stops the ladder before them.
+                    if family == LangFamily::Rust && resolution.is_none() {
+                        if let Some(recv) = call.receiver_expr.as_deref() {
+                            let binding = ext
+                                .local_binding_at(call.span.start_byte, Self::path_root(recv))
+                                .or_else(|| ext.local_binding_at(call.span.start_byte, recv));
+                            if let Some((wrapper, module)) = self
+                                .rust_held_by(&ext.file_path, call.caller_symbol.as_deref(), recv, binding, 0)
+                                .and_then(|held_by| {
+                                    devmap_extract::deref::rust_wrapper_answers(&held_by, &call.callee_name)
+                                })
+                            {
+                                resolution = Some(Arc::new(Resolution::Unresolved {
+                                    reason: format!(
+                                        "the receiver is held through {module}::{wrapper}, whose own {:?} answers this call",
+                                        call.callee_name
+                                    ),
+                                }));
+                                wrapper_answers = Some(module);
                             }
                         }
                     }
@@ -2392,7 +2429,11 @@ impl Resolver {
                         // D17 / R5: a call the ladder could not resolve is recorded,
                         // never dropped. Silence here is indistinguishable from
                         // "there was no call", which is the failure R5 forbids.
-                        let class = if typed_member_absent {
+                        let class = if let Some(module) = wrapper_answers {
+                            UnresolvedClass::External {
+                                module: module.to_string(),
+                            }
+                        } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else {
                             cpp_class.or(csharp_class).or(go_class).unwrap_or_else(|| {
@@ -2526,6 +2567,15 @@ impl Resolver {
                 }
 
                 for reference in &ext.references {
+                    // A Rust field's wrapper slot (`model::RUST_HELD_BY`) or
+                    // `Weak` upgrade slot (`model::RUST_UPGRADE_SLOT`) is a fact
+                    // `index_extractions` already filed for receiver typing, not
+                    // a use of a type: the field's own reference names the type
+                    // it holds. Read here it ledgered `Arc` and `Box` and drew a
+                    // second edge from the same span.
+                    if devmap_extract::model::is_receiver_slot(reference) {
+                        continue;
+                    }
                     if matches!(
                         reference.kind,
                         ReferenceKind::Call | ReferenceKind::Constructor | ReferenceKind::JsxTag

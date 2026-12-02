@@ -758,6 +758,7 @@ pub(super) fn collect_site_bindings(
                             }),
                             initializer,
                             scope: scope_name,
+                            held_by: None,
                         });
                         break;
                     }
@@ -849,12 +850,14 @@ pub(super) fn collect_site_bindings(
                             // `T::f(..)?`, a closure's parameter — it hands the
                             // resolver as an initializer shape, in place of the
                             // facts' guess at the same binding.
+                            let mut held_by = None;
                             if lang == "rust" {
                                 if let Some(stated) = binders.binder_type(node, name, scope) {
                                     declared_type = Some(stated);
                                 } else if let Some(hint) = binders.binder_hint(node, name, scope) {
                                     initializer = Some(hint);
                                 }
+                                held_by = binders.binder_wrapper(node, name, scope);
                             }
                             sites.insert(LocalBinding {
                                 start_byte: span.start_byte,
@@ -862,6 +865,7 @@ pub(super) fn collect_site_bindings(
                                 scope: scope_name,
                                 declared_type,
                                 initializer,
+                                held_by,
                             });
                         }
                         break;
@@ -892,6 +896,7 @@ pub(super) fn collect_site_bindings(
                     scope: call.caller_symbol.clone(),
                     declared_type: Some(class),
                     initializer: None,
+                    held_by: None,
                 });
             }
         }

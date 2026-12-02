@@ -239,6 +239,48 @@ pub fn group_clones(candidates: &[CloneCandidate], unsigned_symbols: usize) -> C
     }
 }
 
+/// The signatures of every group that would hold a symbol from a file under
+/// `under` — a repository-relative file or directory — as `(exact,
+/// structural)`.
+///
+/// Answered from the candidates, not from the grouped report, because a
+/// group's member list is capped at [`MAX_GROUP_MEMBERS`]: a group whose copy
+/// under the path sorted past the cap would otherwise be filtered out while
+/// it is exactly the one asked about. Structural signatures are collected
+/// only for kinds [`group_clones`] compares structurally, so a coincident
+/// hash on anything else cannot keep a group that holds no member there.
+pub fn clone_signatures_under(
+    candidates: &[CloneCandidate],
+    under: &str,
+) -> (
+    std::collections::HashSet<u64>,
+    std::collections::HashSet<u64>,
+) {
+    let mut exact = std::collections::HashSet::new();
+    let mut structural = std::collections::HashSet::new();
+    for candidate in candidates
+        .iter()
+        .filter(|candidate| path_is_under(&candidate.file_path, under))
+    {
+        exact.insert(candidate.exact);
+        if structurally_comparable(candidate.kind) {
+            structural.insert(candidate.structural);
+        }
+    }
+    (exact, structural)
+}
+
+/// Whether `file` is `under` itself or inside it, as repository-relative
+/// paths: `src/a` holds `src/a/b.rs` and `src/a`, never `src/ab.rs`.
+pub fn path_is_under(file: &str, under: &str) -> bool {
+    let under = under.trim_start_matches("./").trim_end_matches('/');
+    !under.is_empty()
+        && (file == under
+            || file
+                .strip_prefix(under)
+                .is_some_and(|rest| rest.starts_with('/')))
+}
+
 fn build_group(
     kind: CloneKind,
     signature: u64,

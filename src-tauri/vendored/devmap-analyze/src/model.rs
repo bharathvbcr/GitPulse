@@ -162,6 +162,10 @@ pub struct AnalysisDisclosure {
     pub total_symbols: usize,
     pub total_edges: usize,
     pub status: AnalysisStatus,
+    /// See [`AnalysisSummary::partial_causes`]. Missing in older summaries is
+    /// not recorded, which a reader must treat as "causes unknown".
+    #[serde(default)]
+    pub partial_causes: Option<PartialCauses>,
     /// Missing in older summaries is unmeasured, not zero.
     #[serde(default)]
     pub unresolved_calls: Option<usize>,
@@ -178,6 +182,36 @@ pub struct AttributionCoverage {
     pub explained_sites: usize,
 }
 
+/// What a `Partial` status is made of, counted rather than worded.
+///
+/// The status's reason is prose, and other causes are appended to it
+/// (`AnalysisStatus::qualified_by`), so a reader that needs to know whether
+/// every cause is a file it can name cannot get that from the sentence. A walk
+/// scoping "the analysis is partial" to the holes it could cross
+/// (`devmap-query`'s `radius_corpus_gap`) reconciles these counts against the
+/// generation's own coverage-gap rows, and keeps the sentence whole when
+/// `corpus_wide` is set or any count does not match.
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialCauses {
+    /// [`crate::liveness::ExtractionCoverage`]'s file counts, the ones its
+    /// `blind_files` sums.
+    pub parse_failed: usize,
+    pub pattern_recovered: usize,
+    pub call_blind: usize,
+    pub over_limit: usize,
+    /// Partially parsed files whose unread region can hide a declaration or a
+    /// call (`ExtractionCoverage::partial_parse_files`): the coverage-gap
+    /// rows whose reason [`crate::partial_parse_severity`] reads as charged.
+    pub partial_charged: usize,
+    /// `None` when discovery's refusals were not measured for this generation.
+    pub discovery_refused: Option<usize>,
+    /// A cause no file accounts for: community detection that did not
+    /// converge, a resolution budget that cut candidate lists, or a
+    /// qualification the resolver added (a rung switched off, payloads older
+    /// than the facts it reads).
+    pub corpus_wide: bool,
+}
+
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisSummary {
     pub total_files: usize,
@@ -186,6 +220,11 @@ pub struct AnalysisSummary {
     pub dead_symbols: Vec<DeadSymbolReport>,
     pub communities: Vec<CommunityReport>,
     pub status: AnalysisStatus,
+    /// The counted causes of a `Partial` `status`; `None` when it is `Ok`,
+    /// or for a summary written before this was recorded. See
+    /// [`PartialCauses`].
+    #[serde(default)]
+    pub partial_causes: Option<PartialCauses>,
     /// Calls the resolution ladder could not attribute (R5 / D17).
     ///
     /// Persisted with the generation so a reader can tell "nothing calls this"
@@ -288,7 +327,7 @@ impl AnalysisStatus {
     /// turns that into the persisted status, so `devmap build` and the daemon's
     /// resync cannot word or order it differently.
     #[must_use]
-    pub fn qualified_by(self, reason: &str) -> AnalysisStatus {
+    pub(crate) fn qualified_by(self, reason: &str) -> AnalysisStatus {
         match self {
             AnalysisStatus::Ok => AnalysisStatus::Partial {
                 reason: reason.to_string(),
@@ -299,6 +338,19 @@ impl AnalysisStatus {
                 }
             }
         }
+    }
+}
+
+impl AnalysisSummary {
+    /// Qualify this summary's status by `reason`, a cause no file accounts for
+    /// (see [`AnalysisStatus::qualified_by`]), and record that in
+    /// [`Self::partial_causes`]. The one way `devmap build` and the daemon add
+    /// such a reason, so the count and the sentence cannot disagree.
+    pub fn qualify(&mut self, reason: &str) {
+        self.status = std::mem::take(&mut self.status).qualified_by(reason);
+        self.partial_causes
+            .get_or_insert_with(PartialCauses::default)
+            .corpus_wide = true;
     }
 }
 
