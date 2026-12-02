@@ -9577,19 +9577,12 @@ pub(crate) mod tests {
         fn wait_for_quiet_child(state: &TerminalSessions, cid: &str) {
             const QUIET_MS: u64 = 1_000;
             let started = clock_ms();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-            loop {
+            let quiet = crate::test_support::wait_until(std::time::Duration::from_secs(20), || {
                 let tel = state.orchestration.telemetry_for(cid).unwrap();
                 let last = tel.0.lock().unwrap().last_output_ms;
-                if clock_ms().saturating_sub(last.max(started)) >= QUIET_MS {
-                    return;
-                }
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the child kept printing for 20 s"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
+                clock_ms().saturating_sub(last.max(started)) >= QUIET_MS
+            });
+            assert!(quiet, "the child kept printing for 20 s");
         }
 
         let (_trusted, repo) = init_trusted_repo();
